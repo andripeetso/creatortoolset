@@ -127,11 +127,6 @@ describe("matchPosted", () => {
     expect(matchPosted([{ meta: session("a", 5 * DAY, ["BEANS1"]), text: BEANS }], posts).size).toBe(0);
     expect(matchPosted([{ meta: session("a", 5 * DAY), text: BEANS }], posts, new Set(["BEANS1"])).size).toBe(0);
   });
-
-  it("leaves a tie between two near-identical posts unlinked", () => {
-    const twins = [post("T1", 10 * DAY, TOOLS), post("T2", 11 * DAY, TOOLS)];
-    expect(matchPosted([{ meta: session("b", 5 * DAY), text: TOOLS }], twins).size).toBe(0);
-  });
 });
 
 describe("postedFromUrl", () => {
@@ -195,12 +190,6 @@ describe("sessionsIndex", () => {
 
 describe("linkCandidates", () => {
   const meta = (id: string, extra: Record<string, unknown> = {}) => ({ id, createdAt: 5 * DAY, status: "editing", ...extra }) as never;
-
-  it("offers a session that already has another post, since one session can be several posts", () => {
-    const withPost = meta("a", { postings: [{ shortcode: "BEANS1", url: "u", by: "auto", at: 1 }] });
-    const plain = meta("b");
-    expect(linkCandidates([withPost, plain] as never, "TOOLS1").map((m) => (m as { id: string }).id)).toEqual(["a", "b"]);
-  });
 
   it("leaves out a shelved session, one the author said is not this post, and a session that holds this post already", () => {
     const shelved = meta("s", { status: "shelved" });

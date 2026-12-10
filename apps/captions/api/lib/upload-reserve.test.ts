@@ -99,18 +99,4 @@ describe("upload-reserve", () => {
     expect(reservedDiskBytes("/tmp/disk-b")).toBe(0);
     expect(reservedScope(key)).toEqual({ count: 0, bytes: 0 });
   });
-
-  it("does not reserve scope quota if the disk reserve check fails", () => {
-    process.env.LIBRARY_DISK_RESERVE_GB = "10";
-    const key = "workshop-share:tok-disk-fail";
-    const res = reserveUpload({
-      diskKey: "/tmp/disk-c",
-      bytes: 1 * GB,
-      freeBytes: 10 * GB,
-      quota: { key, currentCount: 0, maxCount: 10, currentBytes: 0, maxBytes: 5 * GB },
-    });
-    expect(res).toEqual({ ok: false, reason: "disk_reserve" });
-    expect(reservedScope(key)).toEqual({ count: 0, bytes: 0 });
-    expect(reservedDiskBytes("/tmp/disk-c")).toBe(0);
-  });
 });

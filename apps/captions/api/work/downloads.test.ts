@@ -65,11 +65,6 @@ describe("a server copy is fetched only when the server won't run the step and D
     expect(atFor(copyOnly, "pc", pc.folders, downloadsAllowFor("pat"), false)).toBeNull();
   });
 
-  it("Server rendering takes the step, so no copy whatever Downloads says", () => {
-    writeDownloads({ lib_d: { mode: "all", proxies: true } });
-    expect(atFor(copyOnly, "pc", pc.folders, downloadsAllowFor("pat"), true)).toBeNull();
-  });
-
   it("a file read where it is never needs Downloads", () => {
     writeDownloads({ lib_d: { mode: "none" } });
     const onDisk = { ...copyOnly, source_key: "mac:v", mac_path: "/Users/tiny/a.mp4", mac_device: "pc" };

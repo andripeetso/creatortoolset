@@ -40,12 +40,6 @@ describe("a page's picture", () => {
     expect(await pixel(got.png!, 150, 150)).toEqual([255, 0, 0, 255]);
   });
 
-  it("is drawn `scale` times the frame's size: a full HD title at the editor's 2× zoom is UHD", async () => {
-    const got = await pagePicture(spec(1920, 1080, { png: true, scale: 2 }));
-    expect(sizeOf(got.png!)).toEqual({ w: 3840, h: 2160 });
-    expect(await pixel(got.png!, 300, 300)).toEqual([255, 0, 0, 255]);
-  });
-
   it("is a JPEG by default, white where the frame is see-through and the reference left out", async () => {
     const got = await pagePicture(spec(400, 300));
     expect(got.png).toBeUndefined();

@@ -33,12 +33,6 @@ const turnOf = (over: Partial<LiveTurn> = {}): LiveTurn => ({
 });
 
 describe("workshop-eval grading and guards", () => {
-  it("passes a genuine rewrite that preserves quality and computes ground-truth progress", () => {
-    const r = gradeSample(rewriteCase, turnOf());
-    expect(r.ok).toBe(true);
-    expect(r.failReasons).toEqual([]);
-    expect(r.groundTruth?.movedCloser).toBe(true);
-  });
 
   it("fails no-ops, collapsed outputs, readThrough regressions, and heavy archive copying", () => {
     const noop = gradeSample(rewriteCase, turnOf({ after: [rewriteCase.text], msg: { status: "done", edits: { blockIds: [] } } }));

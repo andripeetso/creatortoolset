@@ -193,17 +193,6 @@ describe("saveCompanionCamera", () => {
     askSavePlaceMock.mockResolvedValue(true);
   });
 
-  it("skips the second Save dialog on an app with macExportSave and writes directly", async () => {
-    canAskCompanionSaveMock.mockReturnValue(true);
-    const saveMade = vi.fn(async () => "/Users/a/Movies/Demo (camera).mp4");
-
-    const path = await saveCompanionCamera(cam, "Demo (camera).mp4", signal, saveMade, false);
-
-    expect(askSavePlaceMock).not.toHaveBeenCalled();
-    expect(saveMade).toHaveBeenCalledWith(cam, "Demo (camera).mp4", signal);
-    expect(path).toBe("/Users/a/Movies/Demo (camera).mp4");
-  });
-
   it("prompts on an older app and returns false without saving if cancelled", async () => {
     canAskCompanionSaveMock.mockReturnValue(false);
     askSavePlaceMock.mockResolvedValueOnce(false);

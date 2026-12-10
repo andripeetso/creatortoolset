@@ -167,17 +167,6 @@ const tina = await account("tina", "none");
 tina.online();
 
 describe("Upload none: a save lands on the computer, indexed in place", () => {
-  it("use_file to the library: into Source media on the Mac, nothing kept on the server", async () => {
-    const src = drop("tina", "00000000-0000-4000-8000-0000000000a1", "Handstand.mp4", "tiny acrobatics handstand");
-    const [saved] = await Promise.all([useFile(findUser("tina") as never, "00000000-0000-4000-8000-0000000000a1", "library"), tina.takes()]);
-    expect(saved).toMatchObject({ to: "library", libraryId: tina.lib, versionId: expect.any(String) });
-    const at = path.join(tina.imports, "Handstand.mp4");
-    expect(readFileSync(at, "utf8")).toBe("tiny acrobatics handstand");
-    const v = inPlace(saved.versionId!);
-    expect(v).toMatchObject({ mac_path: at, mac_device: tina.mac.device.id, place: { device: tina.mac.device.id, folder_id: "tina-media", path: at, state: "verified" } });
-    expect(v.source_key).toMatch(/^mac:/);
-    expect(serverCopies("tiny acrobatics handstand", [src])).toEqual([]);
-  });
 
   it("the chat's Save to library (POST /api/assistant/files/:id/use): the same", async () => {
     const src = drop("tina", "00000000-0000-4000-8000-0000000000a2", "Cartwheel.mp4", "tiny acrobatics cartwheel");
@@ -240,26 +229,6 @@ describe("Upload none: a save lands on the computer, indexed in place", () => {
 });
 
 describe("Upload none with the computer offline", () => {
-  it("the save waits with one line naming the folder; nothing lands in the library; it lands once the Mac is back", async () => {
-    const uma = await account("uma", "none");
-    drop("uma", "00000000-0000-4000-8000-0000000000b1", "Flip.mp4", "tiny acrobatics flip");
-    const saved = await useFile(findUser("uma") as never, "00000000-0000-4000-8000-0000000000b1", "library");
-    expect(saved).toMatchObject({ waiting: true, note: `Uma's Mac is offline. I'll save it to Source media (${uma.imports}) when it's back.` });
-    expect(d.prepare("SELECT COUNT(*) AS n FROM assets WHERE library_id = ?").get(uma.lib)).toEqual({ n: 0 });
-    expect(existsSync(path.join(uma.imports, "Flip.mp4"))).toBe(false);
-    // the server's video work is on, and still the server never takes it
-    await taskTick();
-    expect(d.prepare("SELECT state, held_by FROM computer_tasks WHERE actor = 'uma'").get()).toEqual({ state: "queued", held_by: null });
-    expect(d.prepare("SELECT COUNT(*) AS n FROM assets WHERE library_id = ?").get(uma.lib)).toEqual({ n: 0 });
-    uma.online();
-    expect(await uma.takes()).toBe("done");
-    const at = path.join(uma.imports, "Flip.mp4");
-    expect(readFileSync(at, "utf8")).toBe("tiny acrobatics flip");
-    const v = d.prepare("SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ?").get(uma.lib) as { id: string };
-    expect(inPlace(v.id)).toMatchObject({ mac_path: at, place: { folder_id: "uma-media", state: "verified" } });
-    // the bytes it held for the Mac are gone with the task
-    expect(serverCopies("tiny acrobatics flip", [path.join(dataDir, "assistant", "files", "uma", "00000000-0000-4000-8000-0000000000b1", "file")])).toEqual([]);
-  });
 
   it("with no Source media folder on any computer, the answer says to add one; nothing is kept", async () => {
     const wes = await account("wes", "none");

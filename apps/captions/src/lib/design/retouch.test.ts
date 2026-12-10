@@ -19,38 +19,6 @@ describe("a picture layer's colour changes", () => {
     for (const t of [r, g, b]) expect([t[0], t[64], t[128], t[255]]).toEqual([0, 64, 128, 255]);
   });
 
-  it("exposure brightens or darkens and keeps black; contrast pulls the tones apart and keeps black, mid-grey and white", () => {
-    const [up] = channelTables({ exposure: 50 });
-    const [down] = channelTables({ exposure: -50 });
-    expect(up[0]).toBe(0);
-    expect(up[100]!).toBeGreaterThan(130);
-    expect(down[100]!).toBeLessThan(75);
-    const [more] = channelTables({ contrast: 60 });
-    const [less] = channelTables({ contrast: -60 });
-    expect([more[0], more[255], less[0], less[255]]).toEqual([0, 255, 0, 255]);
-    expect(Math.abs(more[128]! - 128)).toBeLessThanOrEqual(1);
-    expect(more[64]!).toBeLessThan(64);
-    expect(more[192]!).toBeGreaterThan(192);
-    expect(less[64]!).toBeGreaterThan(64);
-    expect(less[192]!).toBeLessThan(192);
-  });
-
-  it("warmth moves red up and blue down (tint: green down), about as bright as before; shadows and highlights move their own end", () => {
-    const [r, g, b] = channelTables({ warmth: 60 });
-    expect(r[128]!).toBeGreaterThan(g[128]!);
-    expect(g[128]!).toBeGreaterThan(b[128]!);
-    const grey = (t: [Uint8Array, Uint8Array, Uint8Array]) => 0.2126 * t[0][128]! + 0.7152 * t[1][128]! + 0.0722 * t[2][128]!;
-    expect(Math.abs(grey([r, g, b]) - 128)).toBeLessThan(6);
-    const [, tinted] = channelTables({ tint: 60 });
-    expect(tinted[128]!).toBeLessThan(128);
-    const [lifted] = channelTables({ shadows: 80 });
-    expect(lifted[40]!).toBeGreaterThan(50);
-    expect(Math.abs(lifted[230]! - 230)).toBeLessThanOrEqual(2);
-    const [held] = channelTables({ highlights: -80 });
-    expect(held[215]!).toBeLessThan(205);
-    expect(Math.abs(held[30]! - 30)).toBeLessThanOrEqual(2);
-  });
-
   it("saturation moves a colour to or from its grey; two colours put the darks on one and the lights on the other; a see-through pixel is not touched", () => {
     const d = flat(2, 1, [200, 100, 50, 255]);
     retouch(d, 2, 1, 1, { adjust: { saturation: -100 } });

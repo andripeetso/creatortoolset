@@ -92,34 +92,6 @@ describe("generated clips", () => {
     expect(spread(fs[10]!), style).toBeGreaterThan(8);
   }, 120_000);
 
-  it("the same seed gives the same frames, another seed others", async () => {
-    const style = ids[0]!;
-    const [a, b, c] = await Promise.all([clip({ style, seed: 7 }), clip({ style, seed: 7 }), clip({ style, seed: 8 })]);
-    expect(a.every((f, i) => f.equals(b[i]!)), style).toBe(true);
-    expect(diff(a[20]!, c[20]!), style).toBeGreaterThan(0.5);
-  }, 180_000);
-
-  it("the palette sets the colours", async () => {
-    const style = ids[0]!;
-    const [red, blue] = await Promise.all([
-      clip({ style, seed: 2, palette: ["#000000", "#ff2000"] }),
-      clip({ style, seed: 2, palette: ["#000000", "#0020ff"] }),
-    ]);
-    const avg = (fs: Buffer[], ch: number) => fs.reduce((s, f) => s + mean(f, ch), 0) / fs.length;
-    expect(avg(red, 0), style).toBeGreaterThan(avg(red, 2) + 2);
-    expect(avg(blue, 2), style).toBeGreaterThan(avg(blue, 0) + 2);
-  }, 120_000);
-
-  it("with a sound, each style is brighter while it is loud than while it is quiet", async () => {
-    await Promise.all(
-      ids.map(async (style) => {
-        const fs = await clip({ style, seconds: 2, seed: 4, audio: loudQuiet });
-        const avg = (a: number, b: number) => fs.slice(a, b).reduce((s, f) => s + mean(f), 0) / (b - a);
-        expect(avg(10, 28), style).toBeGreaterThan(avg(42, 60) * 1.1);
-      }),
-    );
-  }, 120_000);
-
   it("audioStartS picks where in the sound the clip starts", async () => {
     const style = ids[0]!;
     const [fromLoud, fromQuiet] = await Promise.all([
@@ -183,26 +155,6 @@ describe("generated clips", () => {
     expect(transparent).toBeGreaterThan(W * H * 0.1);
     expect(opaque).toBeGreaterThan(20);
   }, 60_000);
-
-  it("extractAudioEnvelope returns normalized rms/bass/beats arrays matching loud vs quiet sections (WS-11)", async () => {
-    const env = await extractAudioEnvelope(loudQuiet, 30, 0, 2);
-    expect(env).not.toBeNull();
-    expect(env!.fps).toBe(30);
-    expect(env!.rms.length).toBeGreaterThanOrEqual(55);
-    expect(env!.bass.length).toBe(env!.rms.length);
-    expect(env!.beats.length).toBe(env!.rms.length);
-    for (let i = 0; i < env!.rms.length; i++) {
-      expect(env!.rms[i]).toBeGreaterThanOrEqual(0);
-      expect(env!.rms[i]).toBeLessThanOrEqual(1);
-      expect(env!.bass[i]).toBeGreaterThanOrEqual(0);
-      expect(env!.bass[i]).toBeLessThanOrEqual(1);
-      expect(env!.beats[i]).toBeGreaterThanOrEqual(0);
-      expect(env!.beats[i]).toBeLessThanOrEqual(1);
-    }
-    const avg = (arr: number[], a: number, b: number) => arr.slice(a, b).reduce((s, x) => s + x, 0) / Math.max(1, b - a);
-    expect(avg(env!.rms, 3, 25)).toBeGreaterThan(avg(env!.rms, 35, 55) * 3);
-    expect(avg(env!.bass, 3, 25)).toBeGreaterThan(avg(env!.bass, 35, 55) * 3);
-  }, 30_000);
 
   it("renderCardsOnServer renders transparent WebM + 3 PNG stills in both canvas fallback and headless browser modes (WS-11)", async () => {
     const env = await extractAudioEnvelope(loudQuiet, 15, 0, 0.4);

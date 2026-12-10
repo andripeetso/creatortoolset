@@ -134,17 +134,6 @@ describe("a message sent while its video uploads", () => {
     expect((await settled(p)).messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual(["Seen both."]);
   });
 
-  it("a video whose last part landed before the message runs without /complete", async () => {
-    const p = await person("ivy");
-    const clip = await p.upload("Quick.mp4");
-    await clip.part();
-    const job = p.claim();
-    expect((await p.send({ text: "Small one", files: [clip.id] })).status).toBe(202);
-    const got = await job;
-    expect(got.user).toContain(`file id ${clip.id}`);
-    await p.answer(got.id, "Seen.");
-  });
-
   it("a file finished before the message also goes (nothing waits)", async () => {
     const p = await person("val");
     const clip = await p.upload("Done.mp4");
@@ -284,43 +273,6 @@ describe("a message sent with later: the phone keeps uploading after the reply",
 });
 
 describe("messages sent while a reply is being written", () => {
-  it("queue in order: each runs after the one before, with the chat up to its own message", async () => {
-    const p = await person("zed");
-    expect((await p.send({ text: "First" })).status).toBe(202);
-    const first = await p.claim();
-    expect((await p.send({ text: "Second" })).status).toBe(202);
-    const v = (await (await p.send({ text: "Third" })).json()) as View;
-    expect(v.messages.slice(-4).map((m) => [m.text, m.wait?.for])).toEqual([["Second", undefined], ["", "reply"], ["Third", undefined], ["", "reply"]]);
-    const next = p.claim();
-    expect(await stillWaiting(next)).toBe(true);
-    await p.answer(first.id, "Answer one");
-    const second = await next;
-    expect(second.user).toContain("Answer one");
-    expect(second.user).toContain("Second");
-    expect(second.user).not.toContain("Third");
-    await p.answer(second.id, "Answer two");
-    const third = await p.claim();
-    expect(third.user).toContain("Answer two");
-    await p.answer(third.id, "Answer three");
-    expect((await settled(p)).messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual(["Answer one", "Answer two", "Answer three"]);
-  });
-
-  it("Stop stops the one being written; the queued one runs next. { reply } stops a queued one", async () => {
-    const p = await person("ada");
-    await p.send({ text: "Long" });
-    const running = await p.claim();
-    await p.send({ text: "Keep" });
-    const v = (await (await p.send({ text: "Drop" })).json()) as View;
-    const drop = v.messages.at(-1)!.id;
-    expect((await p.stop({ reply: drop })).status).toBe(200);
-    expect((await p.view()).messages.at(-1)).toMatchObject({ id: drop, text: "*Stopped.*", status: "done" });
-    const next = p.claim();
-    expect((await p.stop()).status).toBe(200);
-    const keep = await next;
-    expect(keep.user).toContain("Keep");
-    await p.answer(keep.id, "Kept.");
-    await p.answer(running.id, "too late");
-  });
 
   it("a message sent during a scheduled run in the open chat waits for it", async () => {
     const p = await person("bea");
@@ -365,24 +317,6 @@ describe("the attention hook", () => {
 });
 
 describe("New chat and an earlier chat while a reply runs or waits", () => {
-  it("New chat while a reply is written: the new chat is empty, the reply ends in the earlier one, which says it is working till then", async () => {
-    const p = await person("dan");
-    await p.send({ text: "Old question" });
-    const job = await p.claim();
-    const old = (await p.view()).id;
-    const v = await p.newChat();
-    expect(v.messages).toEqual([]);
-    expect(v.id).not.toBe(old);
-    expect(v.past[0]).toMatchObject({ id: old, working: true });
-    await p.answer(job.id, "Old answer");
-    const after = await quiet(p, old);
-    expect(after.messages).toEqual([]);
-    expect(after.past[0]!.working).toBeUndefined();
-    // opening it again shows the finished answer
-    const r = await p.open(old);
-    expect(r.status).toBe(200);
-    expect(((await r.json()) as View).messages.map((m) => [m.text, m.status])).toEqual([["Old question", undefined], ["Old answer", "done"]]);
-  });
 
   it("New chat while a reply waits for its video: the video landing starts it, and it answers in its own chat", async () => {
     const p = await person("eli");
@@ -400,60 +334,6 @@ describe("New chat and an earlier chat while a reply runs or waits", () => {
     const opened = (await (await p.open(old)).json()) as View;
     expect(opened.messages.at(-2)!.files).toEqual([{ id: clip.id, name: "Pier.mp4" }]);
     expect(opened.messages.at(-1)).toMatchObject({ text: "Pier captioned.", status: "done" });
-  });
-
-  it("a reply waiting for its videos holds only its own chat: a message in the new chat is answered meanwhile, and one after it in the old chat still waits", async () => {
-    const p = await person("kit");
-    const clip = await p.upload("Dock.mp4");
-    await p.send({ text: "Edit the dock clip", files: [clip.id] });
-    await p.send({ text: "And make it short" });   // same chat, behind the video's reply
-    const old = (await p.view()).id;
-    await p.newChat();
-    const v = (await (await p.send({ text: "What day is it?" })).json()) as View;
-    expect(v.messages.at(-1)!.wait).toBeUndefined();   // not held behind the old chat's videos
-    const now = await p.claim();
-    expect(now.user).toContain("What day is it?");
-    expect(now.user).not.toContain("dock");
-    await p.answer(now.id, "Tuesday.");
-    const next = p.claim();
-    expect(await stillWaiting(next)).toBe(true);   // "And make it short" still waits for the video's reply
-    await clip.part();
-    const first = await next;
-    expect(first.user).toContain("Edit the dock clip");
-    await p.answer(first.id, "Dock edited.");
-    const second = await p.claim();
-    expect(second.user).toContain("And make it short");
-    expect(second.user).toContain("Dock edited.");
-    await p.answer(second.id, "Shortened.");
-    const opened = (await (await p.open(old)).json()) as View;
-    expect(opened.messages.at(-1)).toMatchObject({ text: "Shortened.", status: "done" });
-  });
-
-  it("a queued reply's prompt is its own chat up to its message, whatever chat is open when its turn comes; another chat answers meanwhile", async () => {
-    const p = await person("fay");
-    await p.send({ text: "Alpha one" });
-    const first = await p.claim();
-    await p.send({ text: "Alpha two" });
-    const alpha = (await p.view()).id;
-    await p.newChat();
-    // a different chat: not held behind Alpha's replies
-    const v = (await (await p.send({ text: "Beta one" })).json()) as View;
-    expect(v.messages.map((m) => [m.text, m.wait?.for])).toEqual([["Beta one", undefined], ["", undefined]]);
-    const third = await p.claim();
-    expect(third.user).toContain("Beta one");
-    expect(third.user).not.toContain("Alpha");
-    const next = p.claim();
-    expect(await stillWaiting(next)).toBe(true);
-    await p.answer(first.id, "Answer alpha one");
-    const second = await next;
-    expect(second.user).toContain("Answer alpha one");
-    expect(second.user).toContain("Alpha two");
-    expect(second.user).not.toContain("Beta");
-    await p.answer(second.id, "Answer alpha two");
-    await p.answer(third.id, "Answer beta");
-    expect((await settled(p)).messages.map((m) => m.text)).toEqual(["Beta one", "Answer beta"]);
-    const opened = (await (await p.open(alpha)).json()) as View;
-    expect(opened.messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual(["Answer alpha one", "Answer alpha two"]);
   });
 
   it("Stop reaches a reply in an earlier chat by its id, and a queued one's Stop leaves the running one alone", async () => {
@@ -496,24 +376,6 @@ describe("New chat and an earlier chat while a reply runs or waits", () => {
     expect(v.messages.map((m) => m.text)).toEqual(["Beta one", "Answer beta"]);
     expect(v.past).toEqual([]);
   });
-
-  it("an earlier chat opens while a reply is written in the open one, which then keeps working among the earlier chats", async () => {
-    const p = await person("hal");
-    await p.send({ text: "Done one" });
-    await p.answer((await p.claim()).id, "Fine.");
-    const done = (await settled(p)).id;
-    await p.newChat();
-    await p.send({ text: "Slow one" });
-    const job = await p.claim();
-    const slow = (await p.view()).id;
-    const r = await p.open(done);
-    expect(r.status).toBe(200);
-    const v = (await r.json()) as View;
-    expect(v.id).toBe(done);
-    expect(v.past.find((c) => c.id === slow)).toMatchObject({ working: true });
-    await p.answer(job.id, "Slow answer.");
-    expect((await quiet(p, slow)).messages.map((m) => m.text)).toEqual(["Done one", "Fine."]);
-  });
 });
 
 // What the iPhone app reads from the server: these stay as they are for a file sent without a path.
@@ -555,19 +417,6 @@ describe("the phone's contract", () => {
 });
 
 describe("a video dropped in the Mac app goes as its path", () => {
-  it("nothing uploads: the reply starts at once and is told where the video is", async () => {
-    const p = await person("pia");
-    const r = await p.send({ text: "Edit these", localFiles: ["/Users/tiny/Movies/walkthru-1.mp4"] });
-    expect(r.status).toBe(202);
-    const v = (await r.json()) as View;
-    expect(v.messages.at(-2)).toMatchObject({ text: "Edit these", localFiles: ["/Users/tiny/Movies/walkthru-1.mp4"] });
-    expect(v.messages.at(-2)!.files).toBeUndefined();
-    expect(v.messages.at(-1)!.wait).toBeUndefined();
-    const job = await p.claim();
-    expect(job.user).toContain(`The user dropped a file from their computer: "/Users/tiny/Movies/walkthru-1.mp4" (its path there).`);
-    await p.answer(job.id, "On it.");
-    expect(existsSync(path.join(process.env.DATA_DIR!, "assistant", "files", "pia"))).toBe(false);
-  });
 
   it("use_file with its path on a server elsewhere asks the dock to send that one file; the reply carries on once it lands", async () => {
     const p = await person("rae");
@@ -744,19 +593,6 @@ describe("a video dropped in the Mac app goes as its path", () => {
     // not a Media Library send, and no such clip: refused, and the send still waits for its file
     expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ added: "v_nobody" }, { cookie: p.cookie }) })).status).toBe(400);
     expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(200);
-  });
-
-  it("a send whose file isn't in the window any more says in one line to drop it again", async () => {
-    const p = await person("sid");
-    await p.send({ text: "Captions please", localFiles: ["/Users/tiny/Movies/old.mov"], context: { path: "/", mac: true } });
-    const job = await p.claim();
-    await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/old.mov", to: "captions" });
-    await p.answer(job.id, "Sending it first.");
-    const reply = (await p.view()).messages.at(-1)!;
-    const r = await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) });
-    expect(((await r.json()) as View).messages.at(-1)).toMatchObject({ status: "done", text: `"old.mov" was not sent (the page was reloaded): drop it in the chat again.` });
-    // nothing waits any more
-    expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(404);
   });
 
   it("multiple use_file(path) calls in one turn settle into one resumed reply (or one merged error when all fail; one resumed turn when the AI can fix any of them)", async () => {

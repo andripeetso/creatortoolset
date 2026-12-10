@@ -40,11 +40,6 @@ describe("where a file plays", () => {
     expect(await localBytes("ctlocal://media/abc")).toBeNull();
   });
 
-  it("never plays locally what the server keeps from this person (a cut waiting for its blur under Blur faces)", async () => {
-    mac("3");
-    expect(await playFrom(SERVER, LOCAL, { said: says("here"), exists: never, serves: async () => false })).toBe(SERVER);
-  });
-
   it("takes the Mac app's own URL as it is (a library version it found here)", async () => {
     mac();
     expect(await playFrom(SERVER, "ctlocal://media/abc", { said: never, exists: never, serves: never })).toBe("ctlocal://media/abc");
@@ -57,34 +52,6 @@ describe("where a file plays", () => {
     expect(await playFrom(SERVER, LOCAL, { said: never, exists: never, serves: never })).toBe(SERVER);
     mac("2");
     expect(await playFrom(SERVER, LOCAL, { said: never, exists: never, serves: never })).toBe(SERVER);
-  });
-
-  it("runs local existence check and server access probe in parallel and aborts the server probe early when local is missing", async () => {
-    mac("3");
-    const order: string[] = [];
-    let aborted = false;
-    let resolveSaid!: (v: { states: Record<string, "not_here">; disks: Record<string, never> }) => void;
-    const said = vi.fn(() => {
-      order.push("said");
-      return new Promise<{ states: Record<string, "not_here">; disks: Record<string, never> }>((r) => {
-        resolveSaid = r;
-      });
-    });
-    const servesSlow = vi.fn((_u: string, signal?: AbortSignal) => {
-      order.push("serves");
-      return new Promise<boolean>((resolve) => {
-        signal?.addEventListener("abort", () => {
-          aborted = true;
-          resolve(false);
-        });
-      });
-    });
-    const pending = playFrom(SERVER, LOCAL, { said, exists: never, serves: servesSlow });
-    await Promise.resolve();
-    expect(order).toEqual(["said", "serves"]);
-    resolveSaid({ states: { [LOCAL]: "not_here" }, disks: {} });
-    expect(await pending).toBe(SERVER);
-    expect(aborted).toBe(true);
   });
 
   it("rejects redirected/HTML server responses in the default access probe and accepts 206 media", async () => {

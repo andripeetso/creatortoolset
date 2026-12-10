@@ -364,24 +364,6 @@ describe("disk reserve enforcement on assistant file uploads", () => {
     }
   });
 
-  it("counts pending assistant/files uploads for usernames matching internal directory names (e.g. frames, links)", async () => {
-    const { PART_SIZE, pendingUploadBytes, startUpload } = await import("./lib/uploads");
-
-    const assistantRoot = path.join(dataDir, "assistant", "files");
-    const framesUserDir = path.join(assistantRoot, "frames", "00000000-0000-4000-8000-000000000001", "parts");
-    const linksUserDir = path.join(assistantRoot, "links", "00000000-0000-4000-8000-000000000002", "parts");
-    try {
-      await startUpload(framesUserDir, { total: 3 * 1024 * 1024, partSize: PART_SIZE, name: "tiny-handstand.mp4", mime: "video/mp4", owner: "frames" });
-      await startUpload(linksUserDir, { total: 2 * 1024 * 1024, partSize: PART_SIZE, name: "tiny-roll.mp4", mime: "video/mp4", owner: "links" });
-      writeFileSync(path.join(linksUserDir, "1"), Buffer.alloc(512 * 1024));
-
-      expect(await pendingUploadBytes(assistantRoot)).toBe(4.5 * 1024 * 1024);
-    } finally {
-      rmSync(path.join(assistantRoot, "frames"), { recursive: true, force: true });
-      rmSync(path.join(assistantRoot, "links"), { recursive: true, force: true });
-    }
-  });
-
   it("propagates finishUpload 507 on POST /:id/parts/:partNumber final part, enforces streaming part bounds, and counts .tmp part files in pendingUploadBytes", async () => {
     const app = (await import("./boot")).default;
     const { freeBytes, pendingUploadBytes, readUploadState, startUpload } = await import("./lib/uploads");

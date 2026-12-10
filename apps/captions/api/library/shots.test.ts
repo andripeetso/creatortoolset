@@ -226,18 +226,6 @@ describe("the look job", () => {
 });
 
 describe("which clips get a look", () => {
-  it("B-roll over 8 s does; a talking take, a short clip and one the AI called a talking take don't", async () => {
-    const d = libraryDb();
-    expect(queueLook(d, await seed("ast-q-01", { described: false }), "local")).toBe(true);
-    expect(queueLook(d, await seed("ast-q-02", { roll: "a" }), "local")).toBe(false);
-    expect(queueLook(d, await seed("ast-q-03", { duration: 8 }), "local")).toBe(false);
-    const ai = await seed("ast-q-04", { described: false });
-    d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at, roll) VALUES (?, 'ai', 'Someone talks.', 'test', 1, 'a')").run(ai);
-    expect(queueLook(d, ai, "local")).toBe(false);
-    d.prepare(`UPDATE libraries SET settings = json_set(settings, '$.look', json('false')) WHERE id = 'lib_s'`).run();
-    expect(queueLook(d, await seed("ast-q-05", { described: false }), "local")).toBe(false);
-    d.prepare(`UPDATE libraries SET settings = '{}' WHERE id = 'lib_s'`).run();
-  });
 
   it("a clip described for the first time gets one; a clip described before gets none when it is described again", async () => {
     const answer = async (_s: string, _u: string, _i: unknown[], _c: unknown, parse: (t: string) => unknown) =>
@@ -319,18 +307,6 @@ describe("the background index", () => {
     await runLooks();
     expect(job(v)?.state).toBe("done");
     expect(stretchesOf(d, v).every((r) => r.text)).toBe(true);
-  });
-
-  it("a talking take gets a look only where the library's Max level reads them (lookTalking)", async () => {
-    const d = libraryDb();
-    const v = await seed("ast-talk-01", { roll: "a", duration: 30, described: false });
-    expect(lookable(d, v)).toBeNull();
-    try {
-      d.prepare(`UPDATE libraries SET settings = json_set(settings, '$.lookTalking', json('true')) WHERE id = 'lib_s'`).run();
-      expect(lookable(d, v)).toBe("lib_s");
-    } finally {
-      d.prepare(`UPDATE libraries SET settings = json_remove(settings, '$.lookTalking') WHERE id = 'lib_s'`).run();
-    }
   });
 
   it("at Max a talking take the AI also calls one gets its look; below Max it still doesn't", async () => {

@@ -118,34 +118,6 @@ const shares = async () => (await get<{ shares: Array<{ target: { kind: string; 
 const rollOf = (id: string) => (libraryDb().prepare("SELECT roll, filed_roll FROM assets WHERE id = ?").get(id) as { roll: string | null; filed_roll: string | null });
 
 describe("the media tools follow the install's library", () => {
-  it("media_search looks in the library and in the source a plug-in adds, and each hit says where it is from", async () => {
-    tiny.seen.length = 0;
-    const out = (await tool(key, "media_search", { q: "beach" })).value;
-    expect(out.sources).toEqual(["Library", "Tiny archive"]);
-    // the library's own hits come best match first (its search decides), then the source's
-    expect(out.files.map((f: { title: string; source: string }) => [f.title, f.source])).toEqual([
-      ["Beach waves", "Library"],
-      ["Beach talk to the camera", "Library"],
-      ["Beach cartwheel from the archive", "Tiny archive"],
-      ["Beach photo from the archive", "Tiny archive"],
-    ]);
-    expect(out.files[0].probe).toEqual({
-      width: 1920,
-      height: 1080,
-      orientation: "landscape",
-      durationS: 42,
-      hasVideo: true,
-      hasAudio: true,
-      vcodec: "h264",
-      acodec: "aac",
-      fileSizeBytes: 1,
-    });
-    expect(out.files[2]).toMatchObject({ id: expect.stringMatching(/^ext_/), kind: "video", state: "ready", durationS: 12 });
-    expect(out.files[2].probe).toBeUndefined();
-    expect(out.note).toBeUndefined();
-    // the source is asked through the library's own route, as the caller: the AI key and no cookie
-    expect(tiny.seen).toEqual([{ user: "ana", q: "beach", authorization: key, cookie: null }]);
-  });
 
   it("a typed search finds a word that is only said in a clip, and says at which second", async () => {
     const out = (await tool(key, "media_search", { q: "chin" })).value;

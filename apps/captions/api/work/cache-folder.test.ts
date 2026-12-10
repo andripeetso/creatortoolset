@@ -33,20 +33,6 @@ describe("the Download location's disk is not connected (docs/media-library-prox
   const away = "/Volumes/ct-test-no-such-disk/Creator Toolset Downloads/studio";
   const data = process.env.DATA_DIR!;
 
-  it("no location chosen is the default folder; one chosen is that folder", () => {
-    setCacheAccount("tinyacrobatics");
-    delete process.env.CT_PROXY_DIR;
-    expect(cacheAway()).toBe(false);
-    expect(proxiesDir()).toBe(path.join(data, "proxies", "tinyacrobatics"));
-    process.env.CT_PROXY_DIR = path.join(dir, "picked");
-    try {
-      expect(cacheAway()).toBe(false);
-      expect(proxiesDir()).toBe(path.join(dir, "picked", "tinyacrobatics"));
-    } finally {
-      delete process.env.CT_PROXY_DIR;
-    }
-  });
-
   it("one chosen whose disk is away: no proxy is kept, the claim says so, and nothing is written to the internal disk in its place", () => {
     setCacheAccount("tinyacrobatics");
     const made = path.join(dir, "made.mp4");

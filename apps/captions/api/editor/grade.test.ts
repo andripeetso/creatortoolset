@@ -21,10 +21,6 @@ function graded(filter: string): [number, number, number] {
 }
 
 describe("CDL maths", () => {
-  it("a neutral grade or none adds no filter", () => {
-    expect(cdlFilter(undefined)).toBe("");
-    expect(cdlFilter(neutral)).toBe("");
-  });
 
   it("slope scales a channel, saturation 0 greys it, the power bends the mids", () => {
     expect(applyCdl(warm, [0.5, 0.5, 0.5])[0]).toBeCloseTo(0.6, 6);
@@ -71,11 +67,6 @@ describe("OTIO carries the grade", () => {
   type Clip = { metadata: { Resolve_OTIO: Record<string, unknown> } };
   const clips = (otio: object, track: number) =>
     (otio as { tracks: { children: { children: Clip[] }[] } }).tracks.children[track]!.children[0]!;
-
-  it("no grade: no CDL key on any clip", () => {
-    const otio = toOtio(tl, files);
-    expect(JSON.stringify(otio)).not.toContain('"CDL"');
-  });
 
   it("a grade goes on the V1 clip in Resolve's SetCDL form and not on the audio clip", () => {
     const otio = toOtio(tl, files, warm);

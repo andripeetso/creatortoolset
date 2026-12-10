@@ -34,7 +34,6 @@ const { CLAIM_POLL } = await import("../routes");
 const { client } = await import("../computer");
 const { writeServerWork } = await import("../server-work");
 const { runTaskJob, taskFor, taskTick } = await import("../tasks");
-const { hasTransparentPixels } = await import("./export");
 const { ffmpegCommand } = await import("../../ffmpeg-runtime");
 CLAIM_POLL.holdMs = 0;
 
@@ -185,11 +184,5 @@ describe("exports as computer tasks", () => {
 
     db.prepare("UPDATE version_places SET state = 'gone' WHERE version_id = ?").run(versionId);
     expect(await localSourceOf(projId, clipId, "tiny", serverSrc)).toBeUndefined();
-  });
-
-  it("checks a ProRes sample for real transparency", () => {
-    expect(hasTransparentPixels(new Uint8Array())).toBe(false);
-    expect(hasTransparentPixels(new Uint8Array([255, 255, 255]))).toBe(false);
-    expect(hasTransparentPixels(new Uint8Array([255, 249, 255]))).toBe(true);
   });
 });

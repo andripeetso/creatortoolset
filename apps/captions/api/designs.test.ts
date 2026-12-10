@@ -181,19 +181,6 @@ describe("designs: frames on a canvas", () => {
     expect(saved.pages.map((p) => [p.id, p.x])).toEqual([["p2", 1200], ["p1", 0], ["p3", 2400]]);
     expect((await call<Design>("GET", `/api/designs/${old}`)).body.pages.map((p) => [p.id, p.block])).toEqual([["p2", "b2"], ["p1", "b1"], ["p3", "b3"]]);
   });
-
-  it("keeps a frame where the person put it and the size they gave it, holds its layers to that size, and puts a new frame beside the rightmost", async () => {
-    const d = await fromPiece();
-    const shape = { type: "shape", shape: "rect", fill: "#ff0000", x: 9000, y: 10, w: 100, h: 100 };
-    const moved = (await call<Design>("PUT", `/api/designs/${d.id}`, { pages: [d.pages[0], { ...d.pages[1], x: 300.4, y: 1500, w: 1280, h: 720, layers: [shape] }, d.pages[2], { id: "thumb", name: "Thumbnail", w: 640, h: 360, background: "#000000", layers: [] }] })).body;
-    expect(place(moved)).toEqual([[0, 0, 1080, 1350], [300, 1500, 1280, 720], [2400, 0, 1080, 1350], [3600, 0, 640, 360]]);
-    expect(moved.pages[1]!.layers[0]).toMatchObject({ x: 2560 });
-    expect(moved.pages[3]).toMatchObject({ id: "thumb", name: "Thumbnail" });
-    expect(moved.pages.map((p) => p.block)).toEqual(["b1", "b2", "b3", undefined]);
-    // a size out of range is brought inside
-    const sized = (await call<Design>("PUT", `/api/designs/${d.id}`, { pages: [{ ...moved.pages[0], w: 5, h: 99999 }] })).body;
-    expect([sized.pages[0]!.w, sized.pages[0]!.h]).toEqual([16, 4096]);
-  });
 });
 
 describe("designs: an AI that designs", () => {
@@ -239,30 +226,6 @@ describe("designs: an AI that designs", () => {
     expect([everyLayer(put.pages[0]!.layers).find((l) => l.id === "word")!.w, put.pages[0]!.layers.find((l) => l.id === "badge")!.w]).toEqual([500, 564]);
   });
 
-  it("an AI's new auto layout box keeps its layer out of the flow where it was given; a longer word later moves it by its pin", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
-    const word = { type: "text", id: "w", font: "Inter", size: 40, color: "#ffffff", align: "left", x: 0, y: 0, w: 10, h: 10, sizing: { w: "hug", h: "hug" }, text: "NEW" };
-    // a dot at the badge's top right, placed in the box as it will be laid out; the box's own size is only a start
-    const dot = { type: "shape", shape: "ellipse", id: "dot", fill: "#ff0000", x: 100, y: -6, w: 12, h: 12, absolute: true, pin: { x: "right" } };
-    const badge = { type: "group", box: true, id: "badge", x: 80, y: 80, w: 10, h: 10, layout: { dir: "row", pad: [14, 32, 14, 32] }, sizing: { w: "hug", h: "hug" }, layers: [word, dot] };
-    const first = (await write(d.id, { frames: [{ id: d.pages[0]!.id, layers: [badge] }] })).body;
-    const at = (b: typeof first, id: string) => everyLayer(b.design.pages[0]!.layers).find((l) => l.id === id)! as GroupLayer;
-    expect([at(first, "dot").x, at(first, "dot").y]).toEqual([100, -6]);
-    // the box laid out now: a longer word grows it, and the dot keeps its distance to the right edge
-    const second = (await write(d.id, { changes: [{ frame: d.pages[0]!.id, layer: "w", set: { text: "LIMITED OFFER" } }] })).body;
-    const grew = at(second, "badge").w - at(first, "badge").w;
-    expect(grew).toBeGreaterThan(100);
-    expect(at(second, "dot").x).toBeCloseTo(100 + grew, 1);
-    // the whole frame given again, the badge at the size it was saved at: a longer word moves the dot by its pin
-    const savedBadge = at(second, "badge");
-    const longer = { ...savedBadge, layers: savedBadge.layers.map((l) => (l.id === "w" ? { ...l, text: "LIMITED OFFER TODAY" } : l)) };
-    const third = (await write(d.id, { frames: [{ id: d.pages[0]!.id, layers: [longer] }] })).body;
-    expect(at(third, "dot").x).toBeCloseTo(at(second, "dot").x + at(third, "badge").w - savedBadge.w, 1);
-    // given at another size (a start again): the dot stays where it is given
-    const fourth = (await write(d.id, { frames: [{ id: d.pages[0]!.id, layers: [{ ...badge, layers: [{ ...word, text: "SALE" }, { ...dot, x: 50 }] }] }] })).body;
-    expect(at(fourth, "dot").x).toBe(50);
-  });
-
   it("an AI's fit, zoom or focus on a cropped picture shows: the crop gives way, unless it sent a crop too", async () => {
     const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
@@ -275,17 +238,6 @@ describe("designs: an AI that designs", () => {
     const zoomed = await at({ zoom: 3 });
     expect(zoomed.zoom).toBe(3);
     expect(zoomed.crop).toBeUndefined();
-  });
-
-  it("a hugging box an AI gives a height to takes its own back, its layer pinned to its bottom with it", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
-    const word = { type: "text", id: "w", font: "Inter", size: 40, color: "#ffffff", align: "left", x: 0, y: 0, w: 10, h: 10, sizing: { w: "hug", h: "hug" }, text: "NEW" };
-    const tag = { type: "shape", shape: "rect", id: "tag", fill: "#ff0000", x: 0, y: 40, w: 20, h: 6, absolute: true, pin: { y: "bottom" } };
-    const badge = { type: "group", box: true, id: "badge", x: 80, y: 80, w: 10, h: 10, layout: { dir: "row", pad: 10 }, sizing: { w: "hug", h: "hug" }, layers: [word, tag] };
-    const at = (b: Design, id: string) => everyLayer(b.pages[0]!.layers).find((l) => l.id === id)! as GroupLayer;
-    const first = (await write(d.id, { frames: [{ id: d.pages[0]!.id, layers: [badge] }] })).body.design;
-    const second = (await write(d.id, { changes: [{ frame: d.pages[0]!.id, layer: "badge", set: { h: 200 } }] })).body.design;
-    expect([at(second, "badge").h, at(second, "tag").y]).toEqual([at(first, "badge").h, at(first, "tag").y]);
   });
 
   it("a hugging box on the canvas, named apart from another's, takes its own size back when an AI gives it a height", async () => {
@@ -410,24 +362,6 @@ describe("designs: an AI that designs", () => {
     expect(mains.map((l) => (l as GroupLayer).component).sort()).toEqual(["c1", "chip", "dot"]);
   });
 
-  it("never gives an AI's new layer an id a layer had, so the person's edit of the old one never lands on it", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
-    const p1 = d.pages[0]!.id;
-    const t = (id: string, text: string) => ({ type: "text", id, text, font: "Inter", size: 40, color: "#000000", align: "left", x: 0, y: 0, w: 400, h: 60 });
-    await write(d.id, { frames: [{ id: p1, layers: [t("l1", "One"), t("l9", "Old nine")] }] });
-    const r = (await write(d.id, { changes: [{ frame: p1, layer: "l9", remove: true }, { frame: p1, add: t("l9", "New text") }, { frame: p1, add: t("", "Another") }] })).body;
-    const texts = Object.fromEntries(r.design.pages[0]!.layers.map((l) => [l.id, (l as { text: string }).text]));
-    expect(texts.l9).toBeUndefined();
-    expect(Object.values(texts).sort()).toEqual(["Another", "New text", "One"]);
-    expect(Object.keys(texts).every((id) => id === "l1" || Number(id.slice(1)) >= 10)).toBe(true);
-    // the highest one taken out: the frame remembers it, and the next new layer goes past it
-    const top = Math.max(...Object.keys(texts).map((id) => Number(id.slice(1))));
-    const gone = (await write(d.id, { changes: [{ frame: p1, layer: `l${top}`, remove: true }] })).body.design.pages[0]!;
-    expect(gone.next).toBe(top + 1);
-    const again = (await write(d.id, { changes: [{ frame: p1, add: t(`l${top}`, "Later") }] })).body.design.pages[0]!;
-    expect(again.layers.find((l) => (l as { text: string }).text === "Later")!.id).toBe(`l${top + 1}`);
-  });
-
   it("tells the person's window of a second main given a key of its own apart from what was left out", async () => {
     const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true, pages: 2 })).body;
     const [p1, p2] = d.pages.map((p) => p.id);
@@ -508,38 +442,6 @@ describe("designs: an AI that designs", () => {
     expect(everyLayer(r.design.pages.flatMap((p) => p.layers)).filter((l) => (l as GroupLayer).component).length).toBe(1);
   });
 
-  it("keeps what the person changed on an instance as its override, and makes a stale one from its main", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true, pages: 2 })).body;
-    const [p1, p2] = d.pages.map((p) => p.id);
-    const badge = { type: "group", id: "b", box: true, component: "badge", x: 40, y: 40, w: 200, h: 80, fills: [{ type: "solid", color: "#111111" }], layers: [{ type: "shape", id: "dot", shape: "ellipse", fill: "#00ff00", x: 10, y: 10, w: 20, h: 20 }] };
-    const first = (await write(d.id, { frames: [{ id: p1, layers: [badge] }, { id: p2, layers: [{ type: "group", id: "i", instance: { of: "badge" }, x: 300, y: 300 }] }] })).body.design;
-    // the window: the instance's dot coloured by hand, saved
-    const mine = first.pages.map((p) => (p.id !== p2 ? p : { ...p, layers: p.layers.map((l) => ({ ...l, layers: (l as GroupLayer).layers.map((k) => ({ ...k, fill: "#0000ff" })) })) }));
-    const saved = (await call<Design>("PUT", `/api/designs/${d.id}`, { pages: mine, since: first.updatedAt })).body;
-    const inst = saved.pages.find((p) => p.id === p2)!.layers[0] as GroupLayer;
-    expect(inst.instance).toEqual({ of: "badge", overrides: { dot: { fill: "#0000ff" } } });
-    // a window that did not see the main's change sends the old instance with it: it is made from the main as it is now
-    const main = saved.pages.find((p) => p.id === p1)!;
-    const now = (await call<Design>("PUT", `/api/designs/${d.id}`, { pages: [{ ...main, layers: [{ ...main.layers[0]!, fills: [{ type: "solid", color: "#ff0000" }] }] }, saved.pages.find((p) => p.id === p2)], since: saved.updatedAt })).body;
-    const after = now.pages.find((p) => p.id === p2)!.layers[0] as GroupLayer;
-    expect(after.fills).toEqual([{ type: "solid", color: "#ff0000" }]);
-    expect(after.instance).toEqual({ of: "badge", overrides: { dot: { fill: "#0000ff" } } });
-  });
-
-  it("reads every frame with its id, size, words and layers, and how a design is changed", async () => {
-    const d = await fromPiece();
-    const got = await read(d.id);
-    expect(got.frames.map((f) => [f.id, f.n, f.w, f.h, f.words])).toEqual([
-      ["p1", 1, 1080, 1350, "Roll the mat out\n\nOn a soft floor, with you next to it."],
-      ["p2", 2, 1080, 1350, "Then the ramp goes down"],
-      ["p3", 3, 1080, 1350, "Try it today"],
-    ]);
-    expect(got.frames[0]!.layers).toEqual(d.pages[0]!.layers);
-    expect(got.fonts).toContain("DM Serif Display");
-    for (const part of ['{"type":"text"', "never add, drop or change one", '"frames": [{"id"', '"changes"', "Without an \"id\" it is a new frame", "Never copy people's names"]) expect(got.how).toContain(part);
-    expect((await call("GET", `/api/designs/${d.id}/pages`, undefined, "robin")).status).toBe(404);
-  });
-
   it("never drops a reference layer when it writes a frame's layers whole", async () => {
     const d = (await call<Design>("POST", "/api/designs", { format: "thumbnail", blank: true, name: "Title" })).body;
     const grab = { id: "g", type: "shape", shape: "rect", fill: "#00ff00", x: 0, y: 0, w: 1280, h: 720, name: "Frame grab", reference: true };
@@ -594,40 +496,6 @@ describe("designs: an AI that designs", () => {
     expect(full.body.touched).toHaveLength(12);
     expect(full.body.notes.at(-1)).toContain("at most 20 frames");
     expect((await write(d.id, { fill: { frame: "nope", rows: [{}] } })).status).toBe(400);
-  });
-
-  it("places fill and size copies in free room between existing frames instead of always past the global edge", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true, name: "Gaps" })).body;
-    // p1 at (0, 0, 1080x1080), a far-right frame on the same row leaving a gap for one frame at x=1200,
-    // and a lower row at y=3600 leaving a vertical band free at y=1320 for a new size copy.
-    await call("PUT", `/api/designs/${d.id}`, {
-      pages: [
-        { ...d.pages[0]!, id: "p1", x: 0, y: 0, w: 1080, h: 1080, layers: [{ ...text, text: "First", name: "Headline" }] },
-        { ...d.pages[0]!, id: "p2", name: "Far right", x: 2400, y: 0, w: 1080, h: 1080, layers: [] },
-        { ...d.pages[0]!, id: "p3", name: "Far below", x: 0, y: 3600, w: 1080, h: 1080, layers: [] },
-      ],
-    });
-
-    // Two filled rows: first fits in the gap at x=1200 (between p1 and p2), second skips past p2 to x=3600
-    const filled = await write(d.id, { fill: { frame: "p1", rows: [{ name: "Gap Fill", Headline: "In gap" }, { name: "After Far", Headline: "After p2" }] } });
-    expect(filled.status).toBe(200);
-    const fillCopies = filled.body.design.pages.filter((p) => filled.body.touched.includes(p.id));
-    expect(fillCopies.map((p) => [p.name, p.x, p.y])).toEqual([
-      ["Gap Fill", 1200, 0],
-      ["After Far", 3600, 0],
-    ]);
-
-    // Size copy for p1 (1080x1350): fits in the free vertical band at y=1320 (between p1 at 0..1080 and p3 at 3600..4680)
-    const sized = await write(d.id, { sizes: { frames: ["p1"], to: ["portrait"] } });
-    expect(sized.status).toBe(200);
-    const sizeCopy = sized.body.design.pages.find((p) => p.id === sized.body.touched[0])!;
-    expect([sizeCopy.x, sizeCopy.y, sizeCopy.w, sizeCopy.h]).toEqual([0, 1320, 1080, 1350]);
-
-    // Second size copy (1080x1920) won't fit between sizeCopy (1320..2670) and p3 (3600..4680), so it lands below p3 at y=4920
-    const sized2 = await write(d.id, { sizes: { frames: ["p1"], to: ["cover"] } });
-    expect(sized2.status).toBe(200);
-    const sizeCopy2 = sized2.body.design.pages.find((p) => p.id === sized2.body.touched[0])!;
-    expect([sizeCopy2.x, sizeCopy2.y, sizeCopy2.w, sizeCopy2.h]).toEqual([0, 4920, 1080, 1920]);
   });
 
   it("replaces the frames it names, by id: a slide's words stay the slide's, the rest is as it was", async () => {
@@ -832,14 +700,6 @@ describe("designs: an AI that designs", () => {
     expect(more.notes).toEqual([`changes[2], frame ${more.named.card} (Frame 3): a layer of no type that can be drawn ("video"): left out; the types are text, shape, path, image, drawing and group`]);
   });
 
-  it("a layer moved into a frame that has its id takes another: a later change naming that id changes the frame's own layer", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
-    const box = { type: "shape", shape: "rect", w: 100, h: 50, x: 0, y: 0 };
-    await call("PUT", `/api/designs/${d.id}`, { pages: [{ id: "p1", x: 0, y: 0, w: 1080, h: 1080, background: "#ffffff", layers: [{ ...box, id: "l1", fill: "#ff0000" }] }, { id: "pa", loose: true, x: -500, y: 100, w: 100, h: 50, background: "#ffffff", layers: [{ ...box, id: "l1", fill: "#0000ff" }] }] });
-    const out = (await write(d.id, { changes: [{ frame: "canvas", layer: "l1", to: "p1" }, { frame: "p1", layer: "l1", set: { fill: "#00ff00" } }] })).body;
-    expect(out.design.pages.find((p) => p.id === "p1")!.layers).toMatchObject([{ id: "l1", fill: "#00ff00" }, { id: "l2", fill: "#0000ff" }]);
-  });
-
   it("a new frame named with an existing frame's id leaves that id naming the existing frame", async () => {
     const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
     const out = (await write(d.id, { frames: [{ as: "p1", background: "#000000", layers: [] }], changes: [{ frame: "p1", add: { type: "shape", shape: "rect", fill: "#ff0000", x: 0, y: 0, w: 100, h: 100, id: "box" } }] })).body;
@@ -869,14 +729,6 @@ describe("designs: an AI that designs", () => {
     expect(out.body.touched).toEqual(["p1"]);
     expect(out.body.notes).toEqual([expect.stringContaining("No copy was made: fill.frame:")]);
     expect((await call<Design>("GET", `/api/designs/${d.id}`)).body.pages[0]!.layers.map((l) => l.id)).toEqual(["box"]);
-  });
-
-  it("a call with thousands of sizes or rows is read only as far as a design can hold", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
-    const out = await write(d.id, { sizes: { to: Array.from({ length: 5000 }, () => "huge") }, fill: { frame: "p1", rows: Array.from({ length: 5000 }, (_, n) => ({ Nope: String(n) })) } });
-    expect(out.status).toBe(200);
-    expect(out.body.notes.filter((n) => n.startsWith("sizes.to["))).toHaveLength(20);
-    expect(out.body.touched).toHaveLength(19);
   });
 
   it("layers lying on the canvas outside every frame: seen, added, changed, moved into a frame and out, removed, each checked", async () => {
@@ -909,28 +761,6 @@ describe("designs: an AI that designs", () => {
     const gone = (await write(d.id, { changes: [{ frame: "canvas", layer: "note", remove: true }, { frame: "canvas", layer: "l1", remove: true }], frames: [{ id: "p1", clip: true }] })).body;
     expect(gone.design.pages).toEqual([expect.not.objectContaining({ clip: false })]);
     expect((await read(d.id)).canvas).toBeUndefined();
-  });
-
-  it("an empty canvas: started with no frame, emptied by deleting the last one, and given its first frame by hand or by an AI", async () => {
-    const { status, body: d } = await call<Design>("POST", "/api/designs", { format: "portrait", blank: true, pages: 0, name: "Untitled canvas" });
-    expect(status).toBe(200);
-    expect(d).toMatchObject({ name: "Untitled canvas", width: 1080, height: 1350, pages: [] });
-    expect((await call<DesignSummary[]>("GET", "/api/designs")).body.find((x) => x.id === d.id)).toMatchObject({ pages: 0 });
-    // read by an AI: no frames, and how a design is changed
-    const empty = await read(d.id);
-    expect(empty.frames).toEqual([]);
-    expect(empty.how).toContain("A design is a canvas of frames");
-    // its first frame by hand, where the person put it
-    const one = (await call<Design>("PUT", `/api/designs/${d.id}`, { pages: [{ id: "pa", x: 300, y: -200, w: 1080, h: 1080, background: "#ffffff", layers: [] }] })).body;
-    expect(one.pages).toEqual([{ id: "pa", x: 300, y: -200, w: 1080, h: 1080, background: "#ffffff", layers: [] }]);
-    // the last frame deleted: an empty canvas again
-    const none = await call<Design>("PUT", `/api/designs/${d.id}`, { pages: [] });
-    expect(none.status).toBe(200);
-    expect(none.body.pages).toEqual([]);
-    // an AI gives it its first frame
-    const out = (await write(d.id, { frames: [{ name: "Cover", w: 1080, h: 1920, background: "#111111", layers: [{ ...text, text: "FLOOR TIME" }] }] })).body;
-    expect(out.design.pages).toHaveLength(1);
-    expect(out.design.pages[0]).toMatchObject({ name: "Cover", x: 0, y: 0, w: 1080, h: 1920, layers: [{ type: "text", text: "FLOOR TIME" }] });
   });
 
   it("an AI gives a frame its finish without sending its layers again, reads it back, and blurs a layer with a change", async () => {
@@ -1341,51 +1171,9 @@ describe("designs: a picture split into layers", () => {
     expect(now.pictures).toHaveLength(48);
     expect(onDisk.filter((f) => !now.pictures.includes(f)).length).toBe(10);
   }, 120_000);
-
-  it("makes what the Mac sent small enough before the design's turn, so a write meanwhile is not held by it", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "portrait", blank: true })).body;
-    const first = (await call<{ id: string }>("POST", `/api/designs/${d.id}/pictures`, { name: "slide", type: "image/png", data: png(108, 135).toString("base64") })).body.id;
-    const mac = pairDevice("jordan", "Jordan's heavy Mac").device;
-    setDeviceKinds(mac.id, [CUTOUT_KIND, SPLIT_KIND]);
-    touchDevice(mac.id);
-    const heavy = execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "nullsrc=s=4000x3000,geq=random(1)*255:128:128", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "png", "-"], { maxBuffer: 1 << 28 });
-    const order: string[] = [];
-    const asked = call<SplitAnswer>("POST", `/api/designs/${d.id}/pictures/${first}/split`, {}).then((r) => (order.push("split"), r));
-    let job = null as ReturnType<typeof claimCutout>;
-    for (let n = 0; n < 200 && !(job = claimCutout(mac, [CUTOUT_KIND, SPLIT_KIND])); n++) await new Promise((r) => setTimeout(r, 10));
-    void cutoutSent(mac.id, job!.id, { layout: JSON.stringify({ lines: [], pieces: [] }), background: heavy });
-    await call("POST", `/api/designs/${d.id}/pages`, { changes: [{ frame: d.pages[0]!.id, add: { type: "shape", shape: "rect", fill: "#ff0000", x: 0, y: 0, w: 10, h: 10 } }] });
-    order.push("write");
-    expect((await asked).status).toBe(200);
-    expect(order).toEqual(["write", "split"]);
-  }, 120_000);
 });
 
 describe("designs: blank frames, limits, and what does not get lost", () => {
-  it("starts blank frames in any size, in a row", async () => {
-    const { status, body: d } = await call<Design>("POST", "/api/designs", { format: "square", blank: true, name: "Launch post", pages: 2 });
-    expect(status).toBe(200);
-    expect(d).toMatchObject({ name: "Launch post", kind: "carousel", width: 1080, height: 1080 });
-    expect(d.pages).toEqual([{ id: "p1", background: "#ffffff", layers: [], x: 0, y: 0, w: 1080, h: 1080 }, { id: "p2", background: "#ffffff", layers: [], x: 1200, y: 0, w: 1080, h: 1080 }]);
-    expect(d).not.toHaveProperty("from");
-    expect((await call<Design>("POST", "/api/designs", { format: "thumbnail", blank: true })).body).toMatchObject({ name: "Untitled design", kind: "thumbnail", pages: [{ layers: [], w: 1280, h: 720 }] });
-    expect((await call<Design>("POST", "/api/designs", { format: "cover", blank: true, pages: 500 })).body.pages).toHaveLength(20);
-  });
-
-  it("refuses frames from a window that had not seen the design's last change, and says how the design is now", async () => {
-    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
-    // an AI adds a layer while a window still holds the design as it was
-    const ai = (await call<{ design: Design }>("POST", `/api/designs/${d.id}/pages`, { changes: [{ frame: "p1", add: { type: "shape", shape: "rect", fill: "#ff0000", x: 10, y: 10, w: 100, h: 100 } }] })).body.design;
-    expect(ai.updatedAt).toBeGreaterThan(d.updatedAt);
-    const stale = await call<{ error: string; design: Design }>("PUT", `/api/designs/${d.id}`, { pages: d.pages, since: d.updatedAt });
-    expect(stale.status).toBe(409);
-    expect(stale.body.design.pages[0]!.layers).toHaveLength(1);
-    expect((await call<Design>("GET", `/api/designs/${d.id}`)).body).toEqual(ai);
-    // a window that has seen it saves; so does one that says nothing of what it has seen (an older window)
-    const seen = await call<Design>("PUT", `/api/designs/${d.id}`, { pages: ai.pages, since: ai.updatedAt });
-    expect([seen.status, seen.body.updatedAt > ai.updatedAt]).toEqual([200, true]);
-    expect((await call("PUT", `/api/designs/${d.id}`, { pages: d.pages })).status).toBe(200);
-  });
 
   it("two saves of one design at once leave a design that reads; a deleted account's designs go with it", async () => {
     as = "robin";

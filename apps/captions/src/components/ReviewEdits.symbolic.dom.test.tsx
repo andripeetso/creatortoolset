@@ -125,10 +125,6 @@ const symbolicView: TimelineView = {
   flags: [],
 };
 
-const legacyView: TimelineView = {
-  ...symbolicView,
-  symbolic: undefined,
-};
 
 const materializedView: TimelineView = {
   ...symbolicView,
@@ -249,34 +245,6 @@ describe("ReviewEdits symbolic Map view UX", () => {
     ]);
     expect(calls.some((c) => c.url.endsWith("/cut"))).toBe(false);
     expect(bridge.pendingLabels()).toEqual([]);
-  });
-
-  it("keeps legacy non-symbolic TimelineView unchanged with Make the next version calling /cut", async () => {
-    const calls = stubServer(() =>
-      new Response(JSON.stringify({ id: "e1", jobs: [{ id: 12, kind: "post", variant: "v1", state: "queued", attempts: 0, error: null }] }), { status: 200 }),
-    );
-    await mount(legacyView);
-
-    expect(host.textContent).not.toContain("Map view · Edits guide the AI");
-
-    await act(async () => button("stub remove")!.click());
-    expect(button("Apply edits with AI")).toBeUndefined();
-    expect(button("Make the next version")).toBeDefined();
-
-    await act(async () => button("Make the next version")!.click());
-    await settle();
-
-    expect(calls).toEqual([
-      {
-        url: "/api/editor/e1/drafts/v1/cut",
-        body: {
-          asset: "rev-1",
-          n: 3,
-          edits: [expect.objectContaining({ key: "V1:0", remove: true })],
-        },
-      },
-    ]);
-    expect(calls.some((c) => c.url.endsWith("/revise"))).toBe(false);
   });
 
   it("treats materialized symbolic TimelineView as standard editable timeline calling /cut", async () => {

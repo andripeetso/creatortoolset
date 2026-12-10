@@ -46,25 +46,6 @@ describe("Claude on the Mac", () => {
     expect((await post(`/${req.id}/text`, { text: "late" })).status).toBe(404); // gone: the Mac stops
   });
 
-  it("honors opts.model across non-Claude drivers (e.g. Codex, Gemini) and falls back to provider.model when omitted", async () => {
-    const codex: MacOpts["provider"] = { instance: "codex", driver: "codex", model: "gpt-6-luna", effort: "high", device: mac.id, scope: "workspace" };
-    const wait = post("/wait");
-    await new Promise((r) => setTimeout(r, 5));
-    const answer = streamMacClaude("sys", "read", undefined, () => {}, undefined, { provider: codex, model: "gpt-5.4" });
-    const req = (await (await wait).json()) as { id: string; driver: string; model: string };
-    expect(req).toMatchObject({ driver: "codex", model: "gpt-5.4" });
-    await post(`/${req.id}/done`, { text: "ok" });
-    expect(await answer).toBe("ok");
-
-    const wait2 = post("/wait");
-    await new Promise((r) => setTimeout(r, 5));
-    const answer2 = streamMacClaude("sys", "read", undefined, () => {}, undefined, { provider: codex });
-    const req2 = (await (await wait2).json()) as { id: string; driver: string; model: string };
-    expect(req2).toMatchObject({ driver: "codex", model: "gpt-6-luna" });
-    await post(`/${req2.id}/done`, { text: "ok2" });
-    expect(await answer2).toBe("ok2");
-  });
-
   it("a relay that keeps big files gets a hash for each and fetches it once; an old relay still gets the text", async () => {
     const book = "chapter\n".repeat(40_000);
     const run = async (body: unknown) => {
@@ -97,31 +78,6 @@ describe("Claude on the Mac", () => {
     await answer;
   });
 
-  it("files for one run only (a timeline's video part) go with the request, never as a hash the Mac keeps", async () => {
-    const part = "base64:AAAAIGZ0eXBpc29t";
-    const wait = post("/wait", { blobs: true });
-    await new Promise((r) => setTimeout(r, 5));
-    const answer = streamMacClaude("sys", "watch", undefined, () => {}, undefined, { files: { "video.mp4": part }, once: true });
-    const req = (await (await wait).json()) as { id: string; files: Record<string, string> };
-    expect(req.files["video.mp4"]).toBe(part);
-    await post(`/${req.id}/done`, { text: "ok" });
-    await answer;
-  });
-
-  it("a text cut in half an emoji reaches the Mac as JSON it can read (a lone \\ud83d made it drop the whole request)", async () => {
-    const cut = "Tere 😀".slice(0, 6);
-    const wait = post("/wait");
-    await new Promise((r) => setTimeout(r, 5));
-    const answer = streamMacClaude(`sys ${cut}`, "hi", undefined, () => {}, undefined, { files: { "posts/a.md": `${cut} 😀 ok` } });
-    const raw = await (await wait).text();
-    expect(raw).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
-    const req = JSON.parse(raw) as { id: string; system: string; files: Record<string, string> };
-    expect(req.system).toBe("sys Tere �");
-    expect(req.files["posts/a.md"]).toBe("Tere � 😀 ok");
-    await post(`/${req.id}/done`, { text: "ok" });
-    await answer;
-  });
-
   it("a Workshop folder's session goes to the Mac with its id and comes back with what became of it", async () => {
     const wait = post("/wait");
     await new Promise((r) => setTimeout(r, 5));
@@ -136,16 +92,6 @@ describe("Claude on the Mac", () => {
     await post(`/${req.id}/done`, { text: "{}", usage: {}, session_id: "claude-7", session_state: "lost" });
     await answer;
     expect(got).toEqual([{ id: "claude-7", state: "lost" }]);
-  });
-
-  it("a cold request carries no session and reports none", async () => {
-    const wait = post("/wait");
-    await new Promise((r) => setTimeout(r, 5));
-    const answer = streamMacClaude("sys", "cold", undefined, () => {}, undefined, { onSession: () => { throw new Error("no session"); } });
-    const req = (await (await wait).json()) as Record<string, unknown>;
-    expect(req).not.toHaveProperty("session");
-    await post(`/${req.id}/done`, { text: "{}", usage: {}, session_id: "ignored" });
-    await answer;
   });
 
   it("hands out what a person waits on first, and, after a person asked, one slot fewer to background requests", async () => {

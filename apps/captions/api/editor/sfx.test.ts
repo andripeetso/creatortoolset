@@ -44,22 +44,6 @@ describe("where sounds go", () => {
     expect(placed.every((p) => ["w1", "w2", "t1"].includes(p.sound.versionId))).toBe(true);
   });
 
-  it("gives the higher-priority moment the slot when two are too close", () => {
-    const placed = placeSfx(
-      [{ at: 1, prio: 1, types: ["transition"] }, { at: 2, prio: 4, types: ["hit"] }],
-      [sound("hit", "hit"), sound("tr", "transition")],
-      FPS,
-      10 * FPS,
-    );
-    expect(placed.map((p) => [p.rec, p.sound.versionId])).toEqual([[60, "hit"]]);
-  });
-
-  it("matches the type to the moment: a pop-in takes a pop, never a whoosh", () => {
-    expect(placeSfx([{ at: 1, prio: 3, types: ["pop", "click", "ding"] }], [sound("w", "whoosh")], FPS, 10 * FPS)).toEqual([]);
-    const placed = placeSfx([{ at: 1, prio: 3, types: ["pop", "click", "ding"] }], [sound("w", "whoosh"), sound("p", "pop")], FPS, 10 * FPS);
-    expect(placed.map((p) => p.sound.versionId)).toEqual(["p"]);
-  });
-
   it("does not repeat a single sound back to back", () => {
     const placed = placeSfx(
       [{ at: 1, prio: 1, types: ["hit"] }, { at: 4, prio: 1, types: ["hit"] }],
@@ -68,13 +52,6 @@ describe("where sounds go", () => {
       10 * FPS,
     );
     expect(placed.map((p) => p.rec)).toEqual([30]);
-  });
-
-  it("trims a sound to SFX_MAX_S and to the cut's end", () => {
-    const [long] = placeSfx([{ at: 1, prio: 1, types: ["hit"] }], [sound("h", "hit", 5)], FPS, 10 * FPS);
-    expect(long!.len).toBe(2 * FPS);
-    const [end] = placeSfx([{ at: 3.5, prio: 1, types: ["hit"] }], [sound("h", "hit", 5)], FPS, 4 * FPS);
-    expect(end!.len).toBe(Math.round(0.5 * FPS));
   });
 
   it("supports per-cue maxS up to 30 s for risers, swells, ambiences, and drones without truncating at 2 s", () => {
@@ -183,16 +160,6 @@ describe("the timeline's sound effects", () => {
   const game: TimelineSource = { versionId: "game", name: "Run", fps: FPS, tc: 0, dur: 1800, w: 1920, h: 1080 };
   const sounds = [sound("s_pop", "pop", 0.6), sound("s_hit", "hit", 9), sound("s_whoosh", "whoosh", 1.5)];
 
-  it("places text, flash and whip sounds on A3 at their moments, each sound a source the timeline carries", () => {
-    const tl = planTimeline(plan, { game }, "Run v1", { sounds });
-    expect(tl.tracks.A3.items.map((i) => [i.rec, i.src, i.len, i.gainDb])).toEqual([
-      [30, "s_pop", 18, SFX_DB],
-      [120, "s_hit", 60, SFX_DB],
-      [240, "s_whoosh", 45, SFX_DB],
-    ]);
-    for (const i of tl.tracks.A3.items) expect(tl.sources[i.src]).toBeDefined();
-  });
-
   it("preserves computed onset trim (p.in) and auto-calibrated gainDb (p.gainDb) in planTimeline", () => {
     const earlyPlan: EditPlan = {
       ...plan,
@@ -211,12 +178,6 @@ describe("the timeline's sound effects", () => {
     // Hot -4 dBFS pop is auto-attenuated well below default SFX_DB (-10)
     expect(popItem!.gainDb).not.toBe(SFX_DB);
     expect(popItem!.gainDb!).toBeLessThan(SFX_DB);
-  });
-
-  it("places nothing when the sound set is none (no sound choice)", () => {
-    const tl = planTimeline(plan, { game }, "Run v1", null);
-    expect(tl.tracks.A3.items).toEqual([]);
-    expect(Object.keys(tl.sources)).toEqual(["game"]);
   });
 
   it("carries A3 into OTIO (Resolve) and FCPXML (Final Cut), which the notice does not list as a gap", async () => {

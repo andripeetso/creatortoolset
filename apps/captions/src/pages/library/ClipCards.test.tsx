@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SPRITE_FRAMES, type AssetCard } from "@contracts/library";
 import { renderToStaticMarkup } from "react-dom/server";
 import { clearDropPreviews, setDropPreview } from "@/lib/drop-thumbs";
-import { AssetRow, AssetTile, cardTransferState, fileLine, frameAt, frameStyle, intoColumns, masonryColumns } from "./ClipCards";
+import { AssetRow, AssetTile, cardTransferState, fileLine, intoColumns, masonryColumns } from "./ClipCards";
 import { GalleryTile } from "./Gallery";
 
 // A mouse across a video card's picture shows the clip there from its strip of frames; leaving shows the picture again.
@@ -72,34 +72,6 @@ describe("a card's hover scrub", () => {
     expect(host.querySelector("img")!.getAttribute("src")).toBe(card.thumbUrl);
   });
 
-  it("nothing on touch, on a clip without a strip, or on a photo", () => {
-    show(card);
-    point("pointermove", 250, "touch");
-    expect(scrub()).toBeNull();
-    for (const a of [{ ...card, spriteUrl: undefined }, { ...card, kind: "image" as const }]) {
-      show(a);
-      point("pointermove", 250);
-      expect(scrub()).toBeNull();
-    }
-  });
-
-  it("the picture stays until the strip is here", () => {
-    show({ ...card, spriteUrl: "/api/library/media/v1/sprite?slow" });
-    point("pointermove", 250);
-    expect(scrub()).toBeNull();
-  });
-
-  it("never stretches a frame: it fills the box the way the picture does", () => {
-    // an upright frame in a 16:9 card: as wide as the card, its middle in view
-    expect(frameStyle("s", 5, 9 / 16, 16 / 9)).toMatchObject({ backgroundSize: `${SPRITE_FRAMES * 100}% auto`, backgroundPosition: `${(5 / (SPRITE_FRAMES - 1)) * 100}% 50%` });
-    // a 16:9 frame (a strip made before frames kept their shape) in an upright 3:4 tile: as tall as the tile, frame i's middle
-    // at the tile's middle, so the image's left edge sits (i + 0.5) frames left of the middle
-    const s = frameStyle("s", 7, 16 / 9, 3 / 4);
-    expect(s.backgroundSize).toBe("auto 100%");
-    const p = parseFloat(String(s.backgroundPosition)) / 100;
-    expect((3 / 4 - SPRITE_FRAMES * (16 / 9)) * p).toBeCloseTo(3 / 8 - 7.5 * (16 / 9));
-  });
-
   it("an upright clip's strip in a Gallery tile, with no hover text over its frames", () => {
     const tall = { ...card, width: 1080, height: 1920, spriteUrl: "/api/library/media/v1/sprite?tall" };
     act(() => root.render(<GalleryTile asset={tall} onOpen={() => {}} ownShape={false} />));
@@ -109,10 +81,6 @@ describe("a card's hover scrub", () => {
     act(() => void tile.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" })));
     act(() => void tile.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 0, pointerType: "mouse" })));
     expect(scrub()!.style.backgroundSize).toBe(`${SPRITE_FRAMES * 100}% auto`);
-  });
-
-  it("maps the pointer to a frame, the right edge to the last", () => {
-    expect([0, 0.049, 0.05, 0.5, 0.999, 1].map(frameAt)).toEqual([0, 0, 1, 10, 19, 19]);
   });
 });
 

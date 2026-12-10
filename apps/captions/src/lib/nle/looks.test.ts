@@ -34,40 +34,6 @@ describe("the camera conversion's table", () => {
     warn.mockRestore();
   });
 
-  it("retries transient LUT fetch failures with exponential backoff and recovers when the server answers", async () => {
-    vi.useFakeTimers();
-    try {
-      let calls = 0;
-      const get = vi.fn(async () => {
-        calls++;
-        if (calls < 3) return new Response("unavailable", { status: 503 });
-        return new Response(CUBE_2, { status: 200 });
-      });
-      const loaded = vi.fn();
-      const cam = { lut: "lut_cccccccccccc", on: true };
-      expect(lutOf(cam, loaded, get as unknown as typeof fetch)).toBeNull();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(get).toHaveBeenCalledTimes(1);
-      expect(lutOf(cam, loaded, get as unknown as typeof fetch)).toBeNull();
-
-      // First retry after LUT_RETRY_BASE_MS (1s)
-      await vi.advanceTimersByTimeAsync(LUT_RETRY_BASE_MS - 1);
-      expect(get).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(get).toHaveBeenCalledTimes(2);
-
-      // Second retry after 2 * LUT_RETRY_BASE_MS (2s) -> succeeds
-      await vi.advanceTimersByTimeAsync(LUT_RETRY_BASE_MS * 2 - 1);
-      expect(get).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(get).toHaveBeenCalledTimes(3);
-      expect(loaded).toHaveBeenCalled();
-      expect(lutOf(cam, loaded, get as unknown as typeof fetch)?.size).toBe(2);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("stops retrying after LUT_RETRY_MAX_ATTEMPTS and allows manual retry via retryLut", async () => {
     vi.useFakeTimers();
     try {

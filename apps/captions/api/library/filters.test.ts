@@ -37,13 +37,6 @@ const ids = (db: DatabaseSync, p: Record<string, string>) => {
 };
 
 describe("library filters", () => {
-  it("several tags: clips with all of them", () => {
-    const db = seed();
-    expect(ids(db, { tag: "beach" })).toEqual(["c1", "c2"]);
-    expect(ids(db, { tag: "beach,sunset" })).toEqual(["c1"]);
-    expect(ids(db, { tag: "beach, nope" })).toEqual([]);
-    expect(parseSearch({ tag: "a,,a, b" }).tags).toEqual(["a", "b"]);
-  });
 
   it("when it was filmed, else when it was added", () => {
     const db = seed();

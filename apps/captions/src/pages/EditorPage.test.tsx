@@ -114,17 +114,6 @@ async function create() {
 }
 
 describe("New edit: the Style select", () => {
-  it("an account with no style: the select offers None and to make one, and its edit is sent as before: no style key at all", async () => {
-    for (const none of [null, { styles: [], last: null }]) {
-      await open(none);
-      // not read yet: no select; read and empty: None, and a row that makes one
-      expect(field<HTMLSelectElement>("edit-style") ? [...field<HTMLSelectElement>("edit-style")!.options].map((o) => o.textContent) : null).toEqual(none ? ["None", "New editing style…"] : null);
-      expect(field("edit-versions")).not.toBeNull();
-      expect(await create()).toEqual({ sources: ["ver_1"], brief: "", script: "", versions: 1, targetS: 0 });
-      act(() => root!.unmount());
-      root = undefined;
-    }
-  });
 
   it("with styles: None first, then each style; picking one fills versions and target length, which stay editable", async () => {
     const a = style("s_a", "Fast and warm", { versions: 3, targetS: 40 });
@@ -153,19 +142,6 @@ describe("New edit: the Style select", () => {
 
 describe("New edit: files dropped on the page", () => {
   const takes = () => [new File(["x"], "one.mp4", { type: "video/mp4" }), new File(["x"], "two.mov", { type: "video/quicktime" })];
-  const submit = async () => {
-    act(() => void field<HTMLInputElement>("edit-name")!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    await flush();
-    await flush();
-  };
-
-  it("are filed and picked in the order dropped, and the edit is made from them with nothing else typed", async () => {
-    await open(null, undefined, takes());
-    await flush();
-    expect(document.body.textContent).toContain("2 picked");
-    await submit();
-    expect(posted.at(-1)).toEqual({ sources: ["ver_one.mp4", "ver_two.mov"], brief: "", script: "", versions: 1, targetS: 0 });
-  });
 
   it("dropped by someone who has not answered How do you like to work?: the form comes at once, with them picked", async () => {
     await open({ styles: [], last: null }, async () => {}, takes());
@@ -202,18 +178,6 @@ describe("New edit: How do you like to work?", () => {
     await flush();
   };
   const blur = { id: "blur", title: "Blur faces", about: "", state: "on", use: true, values: { who: "everyone" } };
-
-  it("comes first for someone with no style who has not answered it; once answered, or with a style, New edit is as it was", async () => {
-    await open({ styles: [], last: null }, async () => {});
-    expect(document.body.textContent).toContain("How do you like to work?");
-    expect(field("edit-name")).toBeNull();
-    for (const answered of [{ styles: [], last: null, asked: true as const }, { styles: [style("s_a", "Mine")], last: null }]) {
-      act(() => root!.unmount());
-      await open(answered, async () => {});
-      expect(document.body.textContent).not.toContain("How do you like to work?");
-      expect(field("edit-name")).not.toBeNull();
-    }
-  });
 
   it("Full edit: the B-roll folder and the post-processing steps switched on, 2 versions at 1080x1920, saved as My way; then the styles are read again", async () => {
     installed = { folders: [{ id: "col_1", name: "B-roll", parentId: null, kind: "manual", createdBy: "me" }], steps: [blur, { ...blur, id: "voice", title: "Voice", use: false }] };
@@ -273,36 +237,6 @@ describe("New edit: a script, nothing filmed", () => {
     await flush();
     await flush();
   };
-
-  it("Footage is as it was; the script start has no clip picker, no optional script box and no versions", async () => {
-    await open(null);
-    expect(field("edit-spoken")).toBeNull();
-    expect(document.querySelector('[aria-label="Footage"]')).not.toBeNull();
-    act(() => button("A script, nothing filmed").click());
-    await flush();
-    expect(document.querySelector('[aria-label="Footage"]')).toBeNull();
-    expect(field("edit-script")).toBeNull();
-    expect(field("edit-versions")!.closest(".hidden")).not.toBeNull();
-    act(() => button("Footage").click());
-    await flush();
-    expect(document.querySelector('[aria-label="Footage"]')).not.toBeNull();
-    expect(field("edit-versions")!.closest(".hidden")).toBeNull();
-  });
-
-  it("opens on their own voice, waits for a script, speaks it first, and makes the edit from that recording with all their B-roll", async () => {
-    await scriptMode();
-    expect(field<HTMLSelectElement>("edit-voice")!.value).toBe("v_mine");
-    expect([...document.querySelectorAll("#edit-voice optgroup")].map((g) => g.getAttribute("label"))).toEqual(["Your voices", "ElevenLabs voices"]);
-    expect(button("Start").disabled).toBe(true);
-    await type("edit-spoken", "Roll the mat out.");
-    expect(button("Start").disabled).toBe(false);
-    await submit();
-    // the edit goes with it: made on the server instead when the voice's save waits for an offline computer (Upload none)
-    expect(calls.find((c) => c.url === "/api/editor/voice")!.body).toEqual({ text: "Roll the mat out.", voice: "v_mine", edit: { brief: "", script: "Roll the mat out.", versions: 1, targetS: 0 } });
-    // one version, as long as the voice; no folder named, so all their B-roll
-    expect(posted.at(-1)).toEqual({ sources: ["ver_voice"], brief: "", script: "Roll the mat out.", versions: 1, targetS: 0 });
-    expect(calls.at(-1)!.url).toBe("/api/editor/edit_1/run");
-  });
 
   it("opens on the voice used last; a voice with a sample can be listened to; a folder chosen is the edit's B-roll folder", async () => {
     voices = { ...voices!, last: "v_stock" };

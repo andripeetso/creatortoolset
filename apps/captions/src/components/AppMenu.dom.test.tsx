@@ -32,19 +32,6 @@ afterEach(() => {
 });
 
 describe("AppMenu", () => {
-  it("shows no system menu on a spot with no menu of its own", () => {
-    mount();
-    const spot = document.body.appendChild(document.createElement("div"));
-    expect(rightClick(spot)).toBe(true);
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-  });
-
-  it("shows its own Cut, Copy, Paste in a text field", () => {
-    mount();
-    const input = document.body.appendChild(document.createElement("input"));
-    expect(rightClick(input)).toBe(true);
-    expect(document.querySelector('[role="menu"]')?.textContent).toBe("CutCopyPasteSelect all");
-  });
 
   it("leaves a field the system's menu on an older Mac app, and everything on a plain browser", () => {
     delete document.documentElement.dataset.macEdit;

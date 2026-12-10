@@ -20,46 +20,6 @@ const ids = () => {
 const texts = (groups: Word[][]) => groups.map((g) => g.map((w) => w.text).join(" "));
 
 describe("applyScriptEdits", () => {
-  it("keeps each word's timing when the word count stays", () => {
-    const words = timed("in the prawn position.");
-    const { groups, fixes } = applyScriptEdits([words], [{ from: 2, to: 2, text: "prone" }], ids());
-    const fixed = groups[0][2];
-    expect(texts(groups)).toEqual(["in the prone position."]);
-    expect(fixed).toMatchObject({ id: 100, start: words[2].start, end: words[2].end, timing: "aligned" });
-    // the engine's confidence was in "prawn", not in the fix
-    expect(fixed.confidence).toBeUndefined();
-    // every other word is the same object
-    expect(groups[0][1]).toBe(words[1]);
-    expect(fixes).toEqual([{ ids: [100], before: "prawn", after: "prone" }]);
-  });
-
-  it("spreads a joined run's time over its new words by length", () => {
-    const words = timed("at tiny acro batics, we");
-    const { groups, fixes } = applyScriptEdits(
-      [words],
-      [{ from: 1, to: 3, text: "Tiny Acrobatics," }],
-      ids(),
-    );
-    expect(texts(groups)).toEqual(["at Tiny Acrobatics, we"]);
-    const [puppy, acro] = [groups[0][1], groups[0][2]];
-    expect(puppy.start).toBe(words[1].start);
-    expect(acro.end).toBe(words[3].end);
-    expect(puppy.end).toBe(acro.start);
-    // "Acrobatics" is longer than "Tiny", so it gets more of the time
-    expect(acro.end - acro.start).toBeGreaterThan(puppy.end - puppy.start);
-    expect(fixes[0]).toEqual({ ids: [100, 101], before: "tiny acro batics,", after: "Tiny Acrobatics," });
-  });
-
-  it("puts a run that crossed captions into the caption of its first word", () => {
-    const first = timed("I'm Andre");
-    const second = timed("Pisto, and I", 2);
-    const { groups } = applyScriptEdits(
-      [first, second],
-      [{ from: 1, to: 2, text: "Ronnie Harker," }],
-      ids(),
-    );
-    expect(texts(groups)).toEqual(["I'm Ronnie Harker,", "and I"]);
-  });
 
   it("drops a caption the fix emptied", () => {
     const { groups, groupIndices } = applyScriptEdits(

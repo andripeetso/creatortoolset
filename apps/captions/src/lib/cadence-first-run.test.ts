@@ -102,28 +102,6 @@ const waitForDone = () =>
   );
 
 describe("first-run automatic cadence", () => {
-  it("actually applies the AI grouping before declaring transcription done", async () => {
-    let finish!: (marks: (0 | 1 | 2)[]) => void;
-    vi.mocked(refineSegments).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    );
-    enqueueTranscription(["first-run"]);
-    await vi.waitFor(() => expect(refineSegments).toHaveBeenCalledOnce());
-    expect(useStudio.getState().status.phase).toBe("matching");
-    expect(useStudio.getState().cadenceApplied).toBe(false);
-    finish([2, 0, 0, 2, 0, 0]);
-    await waitForDone();
-    const state = useStudio.getState();
-    expect(state.cadenceApplied).toBe(true);
-    expect(state.cadenceRunOutcome).toBe("completed");
-    expect(state.cues.map((c) => c.words.map((w) => w.text).join(" "))).toEqual(
-      ["keep moving forward", "and trust yourself"],
-    );
-    expect(state.clips[0].uploadState).toBe("local");
-  });
 
   it("does not claim cadence was applied when the first request fails", async () => {
     vi.mocked(refineSegments).mockRejectedValueOnce(

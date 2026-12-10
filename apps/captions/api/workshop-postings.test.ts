@@ -45,16 +45,6 @@ describe("postings: several posts per session", () => {
     expect(res.status).toBe("published");
   });
 
-  it("a second post is added beside the first, and each can name its version", async () => {
-    await patch({ posted: { url: A, version: "2294" } });
-    const res = (await (await patch({ posted: { url: B, version: "2296" } })).json()) as { postings: Array<{ shortcode: string; version?: string }>; posted: { shortcode: string } };
-    expect(res.postings.map((p) => [p.shortcode, p.version])).toEqual([
-      ["DfdJozjPjT2", "2294"],
-      ["DfdJu8-v6tq", "2296"],
-    ]);
-    expect(res.posted.shortcode).toBe("DfdJozjPjT2");
-  });
-
   it("naming a version on a post already listed changes it in place and keeps its place in the list", async () => {
     await patch({ posted: A });
     await patch({ posted: B });

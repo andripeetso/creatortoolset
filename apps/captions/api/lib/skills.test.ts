@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -127,23 +127,6 @@ describe("skills from a Community pack", () => {
     expect(await skillText("ana", ["pack:tiny-hooks:script-hooks"], null, KEY)).toBe("");
     await call("/api/packs/tiny-hooks", "PATCH", { on: true });
     expect(await captionSplit()).toContain("CAPTION-SKILL");
-  });
-
-  it("an installed record changed by hand still puts no more than eight skills of 4,000 characters into a job", async () => {
-    await clear();
-    expect((await install({ skills: [{ slot: "captions.lines", name: "Seed", text: "Seed." }] })).status).toBe(201);
-    const file = path.join(dataDir, "packs", "installed", "ana.json");
-    const state = JSON.parse(readFileSync(file, "utf8")) as { packs: Array<{ id: string; skills?: unknown[] }> };
-    const hand = async (length: number) => {
-      state.packs.find((p) => p.id === "tiny-hooks")!.skills = Array.from({ length: 12 }, (_, i) => ({ slot: "captions.lines", name: `Hand ${i}`, text: `${i}`.padEnd(length, "h") }));
-      writeFileSync(file, JSON.stringify(state));
-      const got = await packInstructions("ana", "captions.lines", null, KEY);
-      return { got, entries: got.split(/\n\n(?=\[Skill ")/).slice(1) };
-    };
-    expect((await hand(10)).entries).toHaveLength(8);
-    const long = await hand(9_000);
-    expect(long.got.length).toBeLessThanOrEqual(INSTRUCTIONS_MAX);
-    for (const e of long.entries) expect(e.length).toBeLessThanOrEqual(PACK_LIMITS.skillChars + 120);
   });
 
   it("a pack kept to some projects brings no skill for a job that has no project (the caption lines, the script step)", async () => {

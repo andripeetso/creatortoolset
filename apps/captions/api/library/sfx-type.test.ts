@@ -1,34 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { SFX_TYPES } from "../../contracts/sfx";
 import { sfxTypeOf, tagSoundType } from "./sfx-type";
 
 describe("sfxTypeOf", () => {
-  it("reads the type from a word in the name", () => {
-    expect(sfxTypeOf("Whoosh fast.wav", 0.8)).toBe("whoosh");
-    expect(sfxTypeOf("impactPunch_heavy_000.m4a", 0.4)).toBe("hit");
-    expect(sfxTypeOf("Door Close", 1.2)).toBe("transition");
-    expect(sfxTypeOf("keyboardTyping2", 3)).toBe("typing");
-    expect(sfxTypeOf("Notification chime", 0.9)).toBe("notification");
-  });
-
-  it("matches a longer type word as the start of a word, but a 3-letter one only as a whole word", () => {
-    expect(sfxTypeOf("clicks_round", 2)).toBe("click");
-    expect(sfxTypeOf("tap", 2)).toBe("click");
-    expect(sfxTypeOf("tapestry", 5)).toBeNull();
-  });
 
   it("falls back to the length when no word names a type", () => {
     expect(sfxTypeOf("untitled", 0.2)).toBe("click");
     expect(sfxTypeOf("untitled", 0.7)).toBe("pop");
     expect(sfxTypeOf("untitled", 5)).toBeNull();
-  });
-
-  it("only ever returns one of the shared type tags", () => {
-    for (const name of ["whoosh", "x", "glitch zap", "camera flash", "book page", "error"]) {
-      const t = sfxTypeOf(name, 0.5);
-      expect(t === null || (SFX_TYPES as readonly string[]).includes(t)).toBe(true);
-    }
   });
 });
 

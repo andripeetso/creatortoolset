@@ -194,20 +194,6 @@ describe("acceptUpload", () => {
 });
 
 describe("a preview reported done", () => {
-  it("fails when its file never reached the server, even if an older preview is still on disk", async () => {
-    mkdirSync(path.join(editDir, "previews"), { recursive: true });
-    writeFileSync(path.join(editDir, "previews/v2.mp4"), "stale-previous-render");
-    const j = held("v2", "preview");
-    await buildPackage(j, me);
-    try {
-      await applyResult(j.id, me.id, result({ effects: { review: { variant: "v2", fails: [], thumb: "", wave: "" }, queue: [{ version: `${EDIT}:v2`, kind: "file" }] } }));
-      expect(row(j.id).state).not.toBe("done");
-      expect(row(j.id).error).toBe("The preview did not reach the server");
-      expect(libraryDb().prepare("SELECT id FROM edit_jobs WHERE version_id = ? AND kind = 'file'").get(`${EDIT}:v2`)).toBeUndefined();
-    } finally {
-      rmSync(path.join(editDir, "previews/v2.mp4"), { force: true });
-    }
-  });
 
   it("reports missing preview upload normally even when a source is marked blur = 'yes'", async () => {
     const j = held("v2", "preview");

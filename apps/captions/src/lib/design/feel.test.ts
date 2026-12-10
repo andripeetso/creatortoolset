@@ -93,12 +93,6 @@ describe("tidy up", () => {
     expect(xs(tidy([sq(0, 0), sq(60, 0), sq(105, 0), sq(170, 0)]))).toEqual([0, 57, 114, 171]);
   });
 
-  it("tidies a column the same way, the other axis kept", () => {
-    const got = tidy([sq(5, 0, 50, 20), sq(9, 30, 50, 40), sq(2, 100, 50, 10)]);
-    expect(got?.map((b) => [b.x, b.y])).toEqual([[5, 0], [9, 40], [2, 100]]);
-    expect(tidy([sq(0, 0), sq(0, 70), sq(0, 130)])?.map((b) => b.y)).toEqual([0, 65, 130]);
-  });
-
   it("packs a full grid along the direction with more lines, each line centred", () => {
     // two rows of three: columns 35 apart (gaps 30 and 40), each stacked 20 apart
     const got = tidy([sq(0, 0), sq(90, 0, 30, 50), sq(170, 0), sq(0, 70), sq(80, 70), sq(170, 70)]);

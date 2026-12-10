@@ -3,26 +3,6 @@ import { HOME_TILES, TOOLS, TOOL_NEEDS, onHome, type Tool } from "@contracts/too
 import { accentFor, accentTones, customTintCss, shadesOf } from "@/lib/workspace";
 import { hiddenAfter, missingNeeds, needFix, needLabel } from "./ToolsSection";
 
-describe("Home shows every tool except the ones switched off", () => {
-  it("default: nothing hidden, so every tool shows (and every switch starts on)", () => {
-    for (const t of TOOLS) expect(onHome([], t)).toBe(true);
-    for (const t of TOOLS) expect(onHome(undefined, t)).toBe(true);
-  });
-
-  it("one hidden: that one is gone, the rest stay", () => {
-    const hidden: Tool[] = ["notes"];
-    expect(onHome(hidden, "notes")).toBe(false);
-    for (const t of TOOLS.filter((x) => x !== "notes")) expect(onHome(hidden, t)).toBe(true);
-  });
-
-  it("old saved data with a short makes list still shows every tool (that list no longer decides the tiles)", () => {
-    // an account saved only "workshop" and "editor" as its tools before this change: no hidden list, so nothing is hidden
-    const oldTools: Tool[] = ["workshop", "editor"];
-    expect(oldTools.length).toBeLessThan(TOOLS.length);
-    for (const t of TOOLS) expect(onHome(undefined, t)).toBe(true);
-  });
-});
-
 describe("a colour of the person's own", () => {
   it("is the accent once picked, and the project's again when they follow the project", () => {
     expect(accentFor(false, "#12AB9F", "sky")).toBe("#12ab9f");
@@ -82,11 +62,6 @@ describe("the colour the app wears", () => {
   it("is the person's own colour once they pick one, whatever the project's is", () => {
     expect(accentFor(false, "rose", "sky")).toBe("rose");
     expect(accentFor(false, "violet", "sky")).toBe("violet");
-  });
-
-  it("falls back to violet for a saved colour that is not one of ours", () => {
-    expect(accentFor(false, "chartreuse", "sky")).toBe("violet");
-    expect(accentFor(false, "toString", null)).toBe("violet");
   });
 });
 

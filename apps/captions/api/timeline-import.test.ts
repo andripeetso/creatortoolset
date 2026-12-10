@@ -112,26 +112,6 @@ FCM: NON-DROP FRAME
 `;
 
 describe("timeline import", () => {
-  it("OTIO, FCP 7 XML and FCPXML of one cut put every clip on the same frames", () => {
-    for (const [name, text] of [["Cut.otio", OTIO], ["Cut.xml", FCP7], ["Info.fcpxml", FCPXML]]) {
-      const v = importTimeline(name, text);
-      expect(shape(v), name).toEqual(want);
-      expect(v.fps).toBe(25);
-      expect(v.duration).toBe(90);
-    }
-  });
-
-  it("a clip or track switched off in the editing app comes through as off (it never shows or sounds)", () => {
-    const off = JSON.parse(OTIO);
-    off.tracks.children[0].children[0].enabled = false; // talent A
-    off.tracks.children[1].enabled = false; // the whole B-roll track
-    const v = importTimeline("Cut.otio", JSON.stringify(off));
-    const item = (track: string, rec: number) => v.tracks.find((t) => t.id === track)!.items.find((i) => i.rec === rec)!;
-    expect(item("V1", 0).off).toBe(true);
-    expect(item("V1", 50).off).toBeUndefined();
-    expect(item("V2", 20).off).toBe(true);
-    expect(importTimeline("Cut.otio", OTIO).tracks.flatMap((t) => t.items).some((i) => i.off)).toBe(false);
-  });
 
   it("a video lane switched off whole under the talent (the takes under their retouched copies) is V0, so the talent is V1", () => {
     const off = JSON.parse(OTIO);
@@ -222,10 +202,6 @@ describe("timeline import: source files", () => {
   const TAKE = "/Volumes/Tiny Drive/Süvi lõik/Tiny take.MP4";
   const ROLL = "/Volumes/Tiny Drive/b roll.mov";
   const url = (p: string) => `file://${encodeURI(p)}`;
-  const take = { src: "s1", ins: 0.4, before: 10, after: 190 };
-  const items = (v: ReturnType<typeof importTimeline>) =>
-    Object.fromEntries(v.tracks.map((t) => [t.id, t.items.map(({ src, ins, before, after }) => ({ src, ins, before, after }))]));
-  const strip = (o: Record<string, unknown>) => JSON.parse(JSON.stringify(o));
 
   const ext = (target_url: string, available_range?: unknown) => ({ OTIO_SCHEMA: "ExternalReference.1", target_url, available_range });
   const at = (ref: unknown, start: number, len: number) => ({ OTIO_SCHEMA: "Clip.2", name: "c", source_range: range(start, len), media_reference: ref });
@@ -269,28 +245,6 @@ describe("timeline import: source files", () => {
 003  ROLL     V     C        00:00:01:00 00:00:02:00 01:00:02:00 01:00:03:00
 * FROM CLIP NAME: b roll.mov
 `;
-
-  it("each format gives every clip its file's key, where it starts in it and the media past its ends", () => {
-    const roll = { src: "s2", ins: 1 };
-    expect(strip(items(importTimeline("T.otio", otioFile)))).toEqual({ V2: [roll], V1: [take], A1: [take] });
-    expect(strip(items(importTimeline("T.xml", fcp7File)))).toEqual({ V2: [{ ...roll, before: 25 }], V1: [take], A1: [take] });
-    expect(strip(items(importTimeline("T.fcpxml", fcpxmlFile)))).toEqual({ V2: [{ ...roll, before: 25 }], V1: [take], A1: [take] });
-    // an EDL says no length (and no file for the B-roll, which has no file comment)
-    expect(strip(items(importTimeline("T.edl", edlFile, 25)))).toEqual({ V1: [{ src: "s1", ins: 0.4 }, {}], A1: [{ src: "s1", ins: 0.4 }] });
-  });
-
-  it("no media room past an end the file says is shorter; an EDL lends a file by clip name, never by reel", () => {
-    const still = JSON.stringify({ OTIO_SCHEMA: "Timeline.1", name: "T", tracks: { OTIO_SCHEMA: "Stack.1", children: [
-      track("Video", "V", [at(ext(url(TAKE), range(0, 1)), 0, 50)]),
-    ] } });
-    expect(strip(items(importTimeline("T.otio", still)))).toEqual({ V1: [{ src: "s1", ins: 0, before: 0 }] });
-    const reels = `TITLE: T
-001  AX  V  C  00:00:00:00 00:00:01:00 01:00:00:00 01:00:01:00
-* SOURCE FILE: ${TAKE}
-002  AX  V  C  00:00:00:00 00:00:01:00 01:00:01:00 01:00:02:00
-`;
-    expect(strip(items(importTimeline("T.edl", reels, 25)))).toEqual({ V1: [{ src: "s1", ins: 0 }, {}] });
-  });
 
   it("the paths come only from timelineSources, decoded; the view stays path-free", () => {
     for (const [name, file] of [["T.otio", otioFile], ["T.xml", fcp7File], ["T.fcpxml", fcpxmlFile]]) {

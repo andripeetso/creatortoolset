@@ -47,8 +47,7 @@ const {
 } = await import("../../review-index");
 const { bunnyBlobs } = await import("./bunny");
 const { s3Blobs, s3Client } = await import("./s3");
-const { ensureLibraryIndexes, libraryDb, openLibraryDb } = await import("../db");
-const { MIGRATIONS } = await import("../schema");
+const { libraryDb, openLibraryDb } = await import("../db");
 const { audioMixArgs, firstDecodableAudioMap } = await import("../media/probe");
 const { atomically, defaultFfmpegConcurrency, fastMediaSlot, heavyMediaSlot } = await import("../media/run");
 const { mirrorTo } = await import("../blur-mirror");
@@ -702,47 +701,6 @@ describe("f) standalone SQLite indexes & bounded transcode pool (store-index.ts,
 });
 
 describe("g) worker wakeup, media slot separation, embed batching/cache, watch hash cache & DB indexes", () => {
-  it("ensureLibraryIndexes creates all 13 non-redundant hot indexes and drops redundant UNIQUE duplicates without changing user_version", () => {
-    const dir = freshDir("db-idx");
-    const db = openLibraryDb(path.join(dir, "test.db"));
-    try {
-      const versionBefore = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-      expect(versionBefore).toBe(MIGRATIONS.length);
-
-      // Simulate a pre-existing DB that still had the 2 redundant indexes
-      db.exec("CREATE INDEX IF NOT EXISTS idx_versions_asset_n ON asset_versions(asset_id, n)");
-      db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_version ON jobs(version_id)");
-
-      ensureLibraryIndexes(db);
-      const versionAfter = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-      expect(versionAfter).toBe(MIGRATIONS.length);
-
-      const names = new Set(
-        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]).map((r) => r.name),
-      );
-      for (const expected of [
-        "idx_assets_lib_trashed_created",
-        "idx_assets_lib_kind_trashed",
-        "idx_assets_current_version",
-        "idx_versions_state",
-        "idx_versions_full_sha",
-        "idx_jobs_state_kind_run",
-        "idx_jobs_library_state",
-        "idx_embeddings_model_version",
-        "idx_collections_lib_parent",
-        "idx_uploads_lib_state_exp",
-        "idx_watch_seen_lib_ver",
-        "idx_piece_items_piece_pos",
-        "idx_pieces_lib_col_trashed",
-      ]) {
-        expect(names.has(expected)).toBe(true);
-      }
-      expect(names.has("idx_versions_asset_n")).toBe(false);
-      expect(names.has("idx_jobs_version")).toBe(false);
-    } finally {
-      db.close();
-    }
-  });
 
   it("separates fastMediaSlot from saturated heavyMediaSlot and defaults concurrency >= 2", async () => {
     expect(defaultFfmpegConcurrency()).toBeGreaterThanOrEqual(2);

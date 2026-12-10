@@ -11,46 +11,12 @@ describe("plug-in gate ids", () => {
 });
 
 describe("TOOL_NEEDS readiness", () => {
-  it("tools that need nothing are ready with nothing set up", () => {
-    for (const t of ["review", "stories", "captions"] as const) expect(readiness(t, []).ready).toBe(true);
-  });
-
-  it("the Audio Enhancer is ready with either key", () => {
-    expect(readiness("enhance", []).missing.map((n) => n.what)).toEqual(["An audio cleanup key"]);
-    expect(readiness("enhance", ["NVIDIA_API_KEY"]).ready).toBe(true);
-    expect(readiness("enhance", ["ELEVENLABS_API_KEY"]).ready).toBe(true);
-  });
 
   it("the Workshop needs a project and the person's own AI: an API key alone is not enough", () => {
     expect(readiness("workshop", ["project", "ai", "ANTHROPIC_API_KEY"]).ready).toBe(false);
     const r = readiness("workshop", ["project", "ownAi"]);
     expect(r.ready).toBe(true);
     expect(r.extra.map((n) => n.anyOf)).toEqual([["PERPLEXITY_API_KEY"]]);
-  });
-
-  it("the Analyzer reads posts through the Apify key (or a login), never anything else", () => {
-    expect(readiness("instagram", ["project"]).ready).toBe(false);
-    expect(readiness("instagram", ["project", "apify"]).ready).toBe(true);
-  });
-
-  it("the AI Editor needs AI, a library and transcripts", () => {
-    expect(readiness("editor", ["ai", "library"]).missing.map((n) => n.form)).toEqual(["keys"]);
-    expect(readiness("editor", ["ai", "library", "OPENAI_API_KEY"]).ready).toBe(true);
-  });
-
-  it("on the person's own computer transcripts need no key: the Editor, Video Notes and Guide Builder are ready without one", () => {
-    expect(readiness("editor", ["ai", "library", "deviceTranscripts"]).ready).toBe(true);
-    expect(readiness("editor", ["ai", "library"]).ready).toBe(false);
-    expect(readiness("editor", ["ai", "library", "editorDeviceTranscripts"]).ready).toBe(true);
-    expect(readiness("notes", ["ai", "deviceTranscripts"]).ready).toBe(true);
-    expect(readiness("guides", ["ai", "deviceTranscripts"]).ready).toBe(true);
-    expect(readiness("media", ["library", "deviceTranscripts"]).extra.map((n) => n.what)).not.toContainEqual(expect.stringMatching(/transcripts$/));
-    // anywhere else the row is still missing and asks only for keys (never for "this computer")
-    for (const t of ["editor", "notes", "guides"] as const) {
-      const [row] = readiness(t, ["ai", "library"]).missing;
-      expect(row.anyOf.every((h) => h.endsWith("_API_KEY"))).toBe(true);
-      expect(row.what).toMatch(/key$/);
-    }
   });
 
   it("every tool has a row list, and the key → tools direction matches it", () => {

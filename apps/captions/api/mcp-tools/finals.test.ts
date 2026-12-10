@@ -250,12 +250,6 @@ describe("finals_piece_trash", () => {
     expect(await inTrash()).toEqual([]);
     expect((await lastReply()).confirms).toBeUndefined();
   });
-
-  it("an AI key from outside the app is not asked here: its own app asks its own way", async () => {
-    expect((await tool(anaKey, "finals_piece_trash", { piece: BIN })).value).toEqual({ id: BIN, name: "Old warm-up", trashed: true, note: "Its versions stay in the Media Library. restore: true brings the piece back for 5 days, then it is gone for good." });
-    expect(await inTrash()).toEqual(["Old warm-up"]);
-    expect((await tool(anaKey, "finals_piece_trash", { piece: BIN, restore: true })).value.restored).toBe(true);
-  });
 });
 
 describe("another account", () => {

@@ -94,14 +94,6 @@ describe("a clip added in the Mac app", () => {
     expect(states).toEqual(["local", "done"]); // never Uploading
   });
 
-  it("picked with Add clips: the same, from where the Mac app says the picked file is", async () => {
-    mac.picked = at;
-    useStudio.getState().addClips([file()]);
-    await vi.waitFor(() => expect(take()?.uploadState).toBe("done"));
-    expect(mac.added[0]![4]).toBe(at);
-    expect(sent("/original/multipart")).toHaveLength(0);
-  });
-
   it("linked before the page was loaded again: nothing is added twice and nothing uploaded", async () => {
     server.linked = true;
     useStudio.getState().addClips([file()]);

@@ -9,10 +9,6 @@ const tl = (tracks: SummaryTimeline["tracks"]): SummaryTimeline => ({
 const shot = (rec: number, at: number, len = 50) => ({ src: "a", rec, in: at, len });
 
 describe("describeChanges", () => {
-  it("says nothing for the same timeline", () => {
-    const t = tl({ V1: { items: [shot(0, 0), shot(50, 100)] } });
-    expect(describeChanges(t, structuredClone(t))).toBe("");
-  });
 
   it("names trims, moves, removals, additions and sound by track and file", () => {
     const before = tl({

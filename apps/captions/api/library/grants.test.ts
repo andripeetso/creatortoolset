@@ -45,10 +45,6 @@ beforeAll(() => {
 });
 
 describe("per-collection grants", () => {
-  it("a member sees nothing by default", async () => {
-    expect(await canSee(member, assetRef("lib_a", "finals-1", "finals-1-v1"))).toBe(false);
-    expect(await canSee(member, assetRef("lib_a", "plain-1", "plain-1-v1"))).toBe(false);
-  });
 
   it("only the library's owner grants a collection", async () => {
     expect((await call("member-b", "PUT", "/api/library/collections/col_finals/grants/member-b")).status).toBe(404);

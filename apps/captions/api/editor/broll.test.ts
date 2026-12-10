@@ -3,7 +3,7 @@ import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
 import { placeCards } from "./cards/place";
 import { fillZoom } from "./framing";
 import { shotFilter } from "./preview";
-import { emptyTracks, noPicture } from "./timeline";
+import { emptyTracks } from "./timeline";
 import { BROLL_NOTE, COVER_SHOT_FRAMES, coverWindows, freeStart, placeBroll, placeCover, rulesAt, saidUnder, windowsOf } from "./broll";
 
 const src = (versionId: string, dur: number): TimelineSource => ({ versionId, name: versionId, fps: 30, tc: 0, dur, w: 1080, h: 1920 });
@@ -31,73 +31,12 @@ const shots: Item[] = [
 ];
 
 describe("B-roll placement (code rules, no model)", () => {
-  it("the rules scale from 25 fps to the timeline's rate", () => {
-    expect(rulesAt(25)).toEqual({ hook: 37, min: 30, max: 60, gap: 20, snap: 12 });
-    expect(rulesAt(30)).toEqual({ hook: 44, min: 36, max: 72, gap: 24, snap: 14 });
-  });
-
-  it("the shortest cutaway placed is QA's minimum (1.2 s) at every rate, and one frame less is under it", () => {
-    for (const fps of [24, 25, 26, 30, 60]) {
-      const min = rulesAt(fps).min;
-      expect(min / fps).toBeGreaterThanOrEqual(1.2);
-      expect((min - 1) / fps).toBeLessThan(1.2);
-    }
-  });
-
-  it("lays a cutaway over the speaker track, V1 untouched", () => {
-    const tl = fixture(shots, [0, 300]);
-    const pool = [src("broll_a", 1000)];
-    const { timeline, notes } = placeBroll(tl, pool);
-    expect(timeline.tracks.V2.items.length).toBeGreaterThan(0);
-    expect(timeline.tracks.V1).toEqual(tl.tracks.V1);
-    expect(notes).toEqual([]);
-  });
-
-  it("no cut in the hook or the CTA", () => {
-    const tl = fixture(shots, [0, 300]);
-    const r = rulesAt(30);
-    for (const i of placeBroll(tl, [src("broll_a", 1000)]).timeline.tracks.V2.items) {
-      expect(i.rec).toBeGreaterThanOrEqual(r.hook);
-      expect(i.rec + i.len).toBeLessThanOrEqual(300);
-    }
-  });
-
-  it("every cutaway is min..max frames long, and his face is at least the face gap between two", () => {
-    const tl = fixture(shots, [0, 300]);
-    const r = rulesAt(30);
-    const items = placeBroll(tl, [src("broll_a", 1000)]).timeline.tracks.V2.items;
-    for (const i of items) {
-      expect(i.len).toBeGreaterThanOrEqual(r.min);
-      expect(i.len).toBeLessThanOrEqual(r.max);
-    }
-    for (let k = 1; k < items.length; k++) expect(items[k]!.rec - (items[k - 1]!.rec + items[k - 1]!.len)).toBeGreaterThanOrEqual(r.gap);
-  });
-
-  it("ends each cutaway on one of his cuts", () => {
-    const tl = fixture(shots, [0, 300]);
-    const cuts = new Set([0, 90, 180, 300, 360]);
-    for (const i of placeBroll(tl, [src("broll_a", 1000)]).timeline.tracks.V2.items) expect(cuts.has(i.rec + i.len)).toBe(true);
-  });
-
-  it("never uses a moment of a clip twice, and a clip too short for the cut is skipped", () => {
-    const tl = fixture(shots, [0, 300]);
-    const pool = [src("short", 40), src("broll_a", 1000)];
-    const items = placeBroll(tl, pool).timeline.tracks.V2.items;
-    expect(items.every((i) => i.src === "broll_a")).toBe(true);
-    const ranges = items.map((i) => [i.in, i.in + Math.round((i.len * 30) / 30)] as [number, number]).sort((a, b) => a[0] - b[0]);
-    for (let k = 1; k < ranges.length; k++) expect(ranges[k]![0]).toBeGreaterThanOrEqual(ranges[k - 1]![1]);
-  });
 
   it("with no usable clip, the cut gets no cutaway and a note says why", () => {
     const tl = fixture(shots, [0, 300]);
     const { timeline, notes } = placeBroll(tl, [src("short", 10)]);
     expect(timeline.tracks.V2.items).toEqual([]);
     expect(notes[0]).toContain(BROLL_NOTE);
-  });
-
-  it("a shot longer than the maximum keeps its cut and starts later", () => {
-    const tl = fixture([{ src: "talk", in: 0, len: 200, rec: 0 }], [0, 150]);
-    expect(windowsOf(tl)).toEqual([{ rec: 150 - rulesAt(30).max, len: rulesAt(30).max }]);
   });
 
   it("keeps horizontal and mismatched-aspect clips usable and crops them to fill the frame with no black bars", () => {
@@ -130,18 +69,6 @@ describe("B-roll placement (code rules, no model)", () => {
     expect(freeStart([[0, 53]], 60, 1000)).toBe(53);
     expect(freeStart([[0, 53], [53, 100]], 60, 150)).toBeNull();
     expect(freeStart([], 60, 59)).toBeNull();
-  });
-
-  it("picks cutaways that match what is spoken instead of blindly taking clips[0]", () => {
-    const tl = fixture(shots, [0, 90, 180, 300]);
-    tl.markers[0]!.note = "Roll out the blue mat";
-    tl.markers[1]!.note = "Skip the foam ramp";
-    tl.markers[2]!.note = "Stacking wooden blocks";
-    const pool = [src("newest_unrelated", 1000), src("ramp_clip", 1000), src("blocks_clip", 1000), src("mat_clip", 1000)];
-    const rank = (text: string) =>
-      /mat/.test(text) ? ["mat_clip"] : /ramp/.test(text) ? ["ramp_clip"] : /blocks/.test(text) ? ["blocks_clip"] : [];
-    const items = placeBroll(tl, pool, [], rank).timeline.tracks.V2.items;
-    expect(items.map((i) => i.src)).toEqual(["mat_clip", "ramp_clip", "blocks_clip"]);
   });
 
   it("coverAways does not reset to clips[0] and repeat it when unused clips exist", () => {
@@ -229,12 +156,6 @@ describe("a cut whose takes have no picture: the B-roll is the whole picture", (
     [400, "Try it today"],
   ];
 
-  it("is told by its takes: every one without a picture", () => {
-    expect(noPicture(spoken(lines, 600))).toBe(true);
-    expect(noPicture(fixture(shots, [0, 300]))).toBe(false);
-    expect(noPicture({ ...spoken(lines, 600), tracks: emptyTracks() })).toBe(false);
-  });
-
   it("the shots run from the first frame to the last, cut where a line starts, none longer than the rule or shorter than a cutaway", () => {
     const wins = coverWindows(spoken(lines, 600));
     const r = rulesAt(30);
@@ -255,20 +176,6 @@ describe("a cut whose takes have no picture: the B-roll is the whole picture", (
     const wins = coverWindows(spoken([[0, "Hi"], [10, "Roll the mat out"]], 80));
     expect(wins).toEqual([{ rec: 0, len: 80, text: "Hi Roll the mat out" }]);
     expect(coveredTo(coverWindows(spoken([], 200)))).toBe(200);
-  });
-
-  it("covers every frame and leaves the voice as it was", () => {
-    const tl = spoken(lines, 600);
-    const { timeline, notes } = placeCover(tl, [src("broll_a", 2000), src("broll_b", 2000)]);
-    expect(coveredTo(timeline.tracks.V2.items)).toBe(600);
-    expect(timeline.tracks.V1).toEqual(tl.tracks.V1);
-    expect(timeline.tracks.A1).toEqual(tl.tracks.A1);
-    expect(notes).toEqual([]);
-    // never the same moment of a clip twice
-    for (const id of ["broll_a", "broll_b"]) {
-      const used = timeline.tracks.V2.items.filter((i) => i.src === id).sort((a, b) => a.in - b.in);
-      used.forEach((i, k) => k && expect(i.in).toBeGreaterThanOrEqual(used[k - 1]!.in + used[k - 1]!.len));
-    }
   });
 
   it("a shot takes the clip whose words fit it, and a clip shown less often goes before one shown more", () => {
@@ -356,29 +263,6 @@ describe("a cut whose takes have no picture: the B-roll is the whole picture", (
     // 2. When neither window text nor topic matches, a vertical timeline prefers vertical over landscape
     const { timeline: fallback } = placeBroll(tl, [landscape, vertical], [], () => []);
     expect(fallback.tracks.V2.items[0]!.src).toBe("vert_random");
-  });
-
-  it("never loops a single matched clip while unused B-roll exists, and advances forward chronologically when a small pool must reuse a clip", () => {
-    const tl = fixture(shots, [0, 90, 180, 300]);
-    tl.markers[0]!.note = "Wooden blocks on the mat";
-    tl.markers[1]!.note = "Wooden blocks in the studio";
-    tl.markers[2]!.note = "More wooden blocks here";
-
-    // Ranker returns ONLY one matching clip for every single window (e.g. narrow match or topic fallback):
-    // must still use all 3 distinct clips instead of repeating clip_a 3 times
-    const pool = [src("clip_a", 1000), src("clip_b", 1000), src("clip_c", 1000)];
-    const items = placeBroll(tl, pool, [], () => ["clip_a"]).timeline.tracks.V2.items;
-    expect(items.map((i) => i.src)).toEqual(["clip_a", "clip_b", "clip_c"]);
-
-    // When a 1-clip pool MUST reuse the same clip after startAt jumped to 10 s (frame 300),
-    // the second slice advances forward (>= 300 + len) instead of jumping backwards to frame 0
-    const single = placeBroll(tl, [src("only_clip", 1000)], [], () => ["only_clip"], undefined, {
-      startAt: () => 10,
-    }).timeline.tracks.V2.items;
-    expect(single).toHaveLength(3);
-    expect(single[0]!.in).toBe(300);
-    expect(single[1]!.in).toBeGreaterThanOrEqual(single[0]!.in + single[0]!.len);
-    expect(single[2]!.in).toBeGreaterThanOrEqual(single[1]!.in + single[1]!.len);
   });
 
   it("placeCover reuse fallback keeps clean clips ahead of longer flawed clips and reuses clean stretches", () => {

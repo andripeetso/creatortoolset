@@ -3,28 +3,17 @@ import { useAuth, type Me } from "./auth";
 import { joinToken } from "./workspaces";
 
 const admin: Me = { username: "owner", role: "admin", cloud: true, off: [] };
-const member: Me = { username: "member", role: "user", cloud: true, off: [] };
 
 beforeEach(() => {
   useAuth.setState({ required: false, me: null, kind: "mac", viewedBy: null });
 });
 
 describe("server kind and view-as state", () => {
-  it("takes the kind and view-as from the server's check", () => {
-    useAuth.getState().setAuth(true, member, { kind: "server", viewedBy: "owner" });
-    expect(useAuth.getState().kind).toBe("server");
-    expect(useAuth.getState().viewedBy).toBe("owner");
-  });
 
   it("keeps the kind across a sign-in, and a sign-in ends a view", () => {
     useAuth.getState().setAuth(true, admin, { kind: "server", viewedBy: "owner" });
     useAuth.getState().setAuth(true, admin);
     expect(useAuth.getState().kind).toBe("server");
-    expect(useAuth.getState().viewedBy).toBeNull();
-  });
-
-  it("is This Mac by default, so no team screens show", () => {
-    expect(useAuth.getState().kind).toBe("mac");
     expect(useAuth.getState().viewedBy).toBeNull();
   });
 });

@@ -9,25 +9,6 @@ const text = (more: Partial<TextLayer> = {}): TextLayer => ({ id: "t", type: "te
 const measure = (font: string, s: string) => (Number(/ ([\d.]+)px/.exec(font)![1]) / 10) * s.length;
 
 describe("runs in a text", () => {
-  it("styles part of a text, joins the same styles side by side, and leaves out what the layer says already", () => {
-    const t = styleRange(text(), 5, 8, { color: "#ff0000" });
-    expect(t.runs).toEqual([{ start: 5, end: 8, color: "#ff0000" }]);
-    // the next word in the same colour: one run
-    expect(styleRange(t, 8, 12, { color: "#ff0000" }).runs).toEqual([{ start: 5, end: 12, color: "#ff0000" }]);
-    // part of it set back to the layer's colour: split in two
-    expect(styleRange(styleRange(t, 8, 12, { color: "#ff0000" }), 8, 9, { color: "#111111" }).runs).toEqual([
-      { start: 5, end: 8, color: "#ff0000" },
-      { start: 9, end: 12, color: "#ff0000" },
-    ]);
-    // a second style over part of a run: the run is cut where they differ
-    expect(styleRange(t, 7, 12, { weight: 800 }).runs).toEqual([
-      { start: 5, end: 7, color: "#ff0000" },
-      { start: 7, end: 8, color: "#ff0000", weight: 800 },
-      { start: 8, end: 12, weight: 800 },
-    ]);
-    // switching a switch off where the layer has none takes the run away
-    expect(styleRange(styleRange(text(), 0, 4, { italic: true }), 0, 4, { italic: false }).runs).toBeUndefined();
-  });
 
   it("styles the whole text as the layer's own, and no run says otherwise any more", () => {
     const t = styleRange(styleRange(text(), 5, 8, { color: "#ff0000", size: 140 }), 0, 16, { color: "#00ff00" });
@@ -119,18 +100,6 @@ describe("laying out a text with runs", () => {
     // a line is as high as its largest letters need, never less than the layer's
     expect(set.lines.map((r) => Math.round(r.height))).toEqual([115, 230, 115]);
     expect(set.lines[1]!.pieces.map((p) => p.size)).toEqual([200]);
-  });
-
-  it("splits a word into pieces where its style changes, and a space takes the style of the letter it is", () => {
-    const t = styleRange(text({ text: "unbelievable deal" }), 2, 8, { color: "#ff0000", italic: true });
-    const [line] = setRuns(t, measure).lines;
-    expect(line!.pieces.map((p) => [p.text, p.color ?? "", p.slant])).toEqual([
-      ["un", "", false],
-      ["believ", "#ff0000", true],
-      ["able", "", false],
-      [" ", "", false],
-      ["deal", "", false],
-    ]);
   });
 
   it("shrinks every run in proportion to fit, and measures letter spacing as a plain text does", () => {

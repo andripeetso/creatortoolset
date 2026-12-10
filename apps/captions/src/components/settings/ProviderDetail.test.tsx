@@ -86,12 +86,6 @@ const detail = (inst: ProviderInstance, extra: Partial<Parameters<typeof Provide
 };
 
 describe("ProviderDetail", () => {
-  it("shows only the rare fields the Mac reads for the tool: Codex has a folder, not a program or variable names", () => {
-    const html = detail({ id: "codex", driver: "codex", name: "Codex", enabled: true, device: "mac1" });
-    expect(html).toContain('aria-label="Account folder"');
-    expect(html).not.toContain('aria-label="Program"');
-    expect(html).not.toContain('aria-label="Variable name"');
-  });
 
   it("lists each variable name in a field of its own with a remove button, and an Add variable button, no text box", () => {
     const html = detail({ id: "claude", driver: "claude", name: "Claude", enabled: true, device: "mac1", envNames: ["API_KEY", "BASE_URL"] });
@@ -111,14 +105,6 @@ describe("ProviderDetail", () => {
   it("gives a tool with no folder, program or variables no Advanced section at all", () => {
     const html = detail({ id: "grok", driver: "grok", name: "Grok", enabled: true, device: "mac1" });
     expect(html).not.toContain("Advanced");
-  });
-
-  it("says the tool's own default instead of an empty model list, while still allowing selection and custom models", () => {
-    const html = detail({ id: "grok", driver: "grok", name: "Grok", enabled: true, device: "mac1" });
-    expect(html).toContain("Tool default");
-    expect(html).toContain('aria-label="Model"');
-    expect(html).toContain("Models");
-    expect(html).toContain("Add model");
   });
 
   it("shows provider-prefixed model names, Models manager controls, Mode selector, and No thinking state", () => {

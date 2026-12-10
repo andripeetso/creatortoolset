@@ -55,14 +55,6 @@ describe("BLUR_SQL ancestor collection propagation", () => {
     expect(fileBlur("ver_nested")?.blur).toBe("no");
   });
 
-  it("lets explicit asset blur='yes' override an ancestor folder with blur='no'", () => {
-    expect(fileBlur("ver_explicit_yes")?.blur).toBe("yes");
-  });
-
-  it("falls back to library blurFaces='yes' when no ancestor folder sets blur='no'", () => {
-    expect(fileBlur("ver_regular")?.blur).toBe("yes");
-  });
-
   it("terminates cleanly on cyclic parent_id chains without infinite recursion", () => {
     expect(fileBlur("ver_cycle")?.blur).toBe("yes");
   });

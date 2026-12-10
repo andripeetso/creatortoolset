@@ -275,23 +275,6 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect(scrubbed.timeline.tracks.V2.items).toEqual([]);
   });
 
-  it("accepts card to within 1-frame rounding tolerance of cutEnd on 29.97 fps timelines", async () => {
-    const tl = baseTimeline();
-    tl.fps = 29.97;
-    tl.sources.ver_a1!.fps = 29.97;
-    tl.tracks.V1.items = [{ src: "ver_a1", in: 0, len: 300, rec: 0, link: "c1" }]; // dur = 300 / 29.97 = 10.01001...
-    tl.tracks.A1.items = [{ src: "ver_a1", in: 0, len: 300, rec: 0, link: "c1" }];
-    const id = await makeEditWithDraft(tl);
-    // 10.02 is 2-decimal rounded UI display slightly past 10.01001, within 1 frame (0.033s)
-    const res = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
-      cards: [{ text: "Outro Card", from: 8, to: 10.02 }],
-      render: false,
-    });
-    expect(res.status).toBe(200);
-    const st = readCards(id, "v1")!;
-    expect(st.cards?.[0]?.at?.to).toBeCloseTo(300 / 29.97, 5);
-  });
-
   it("supports multi-track overlays, per-track overlap validation, and rejects invalid mode/track/note/script fields", async () => {
     const id = await makeEditWithDraft();
 

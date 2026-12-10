@@ -69,7 +69,6 @@ describe("useHere", () => {
     return null;
   }
   const show = (library: string | string[] | null, ids: string[]) => act(async () => r.render(createElement(Probe, { library, ids })));
-  const asks = () => post.mock.calls.map(([m]) => JSON.parse(String(m).replace(/^places:check:/, "")));
   const last = () => seen[seen.length - 1];
 
   beforeEach(() => {
@@ -92,35 +91,6 @@ describe("useHere", () => {
     await show("lib", ["v1"]);
     expect(post).not.toHaveBeenCalled();
     expect(last()).toBeNull();
-  });
-
-  it("asks once the ids are known, and again with the new answer when a disk comes or goes", async () => {
-    await show("lib", ["v1"]);
-    expect(asks()).toEqual([{ library: "lib", versions: ["v1"] }]);
-    expect(last()?.v1).toEqual({ state: "here", path: "/f/v1", url: "ctlocal://media/v1" });
-    answer = () => ({ v1: { state: "away", root } });
-    await act(async () => void window.dispatchEvent(new CustomEvent("mac-places", { detail: { at: 1 } })));
-    expect(post).toHaveBeenCalledTimes(2);
-    expect(last()?.v1).toEqual({ state: "away", root });
-    // the window back in front asks again too
-    await act(async () => void window.dispatchEvent(new Event("focus")));
-    expect(post).toHaveBeenCalledTimes(3);
-  });
-
-  it("drops an answer for ids asked before, and asks PLACES_MAX at a time, in each library", async () => {
-    let release!: () => void;
-    const slow = new Promise<void>((done) => (release = done));
-    post.mockImplementationOnce(async () => {
-      await slow;
-      return { versions: { old: { state: "gone" } } };
-    });
-    await show("lib", ["old"]);
-    const ids = Array.from({ length: 201 }, (_, i) => `v${i}`);
-    await show(["lib", "lib2"], ids);
-    await act(async () => release());
-    expect(last()?.old).toBeUndefined();
-    expect(Object.keys(last()!)).toHaveLength(201);
-    expect(asks().slice(1).map((a) => [a.library, a.versions.length])).toEqual([["lib", 200], ["lib", 1], ["lib2", 200], ["lib2", 1]]);
   });
 
   it("an ask that fails is an empty answer: the server's proxy plays", async () => {

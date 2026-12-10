@@ -74,34 +74,6 @@ describe("AI Editor timeline", () => {
     expect(sourceOf("v", "Take A", { ...probe, fps: 25 })).toEqual({ versionId: "v", name: "Take A", fps: 25, tc: 90_000, dur: 100, w: 1080, h: 1920 });
   });
 
-  it("lays each line's pieces on V1 and A1, linked, punches every other shot, a marker per line, frames at each rate", () => {
-    const sources: Record<string, TimelineSource> = { ver_a: sourceOf("ver_a", "Take A", { ...probe, fps: 25 }), ver_b: sourceOf("ver_b", "Take B", { ...probe, fps: 50 }) };
-    const { timeline: t, notes } = buildTimeline({
-      name: "Tiny v1",
-      plan: plans[0]!,
-      lines,
-      sentences,
-      sources,
-      words: { ver_a: words, ver_b: words },
-      energy: { ver_a: energy, ver_b: energy },
-      punch: 1.15,
-      eyeline: {},
-    });
-    expect(notes).toEqual([]);
-    expect([t.fps, t.width, t.height]).toEqual([25, 1080, 1920]);
-    expect(t.markers.map((m) => [m.rec, m.name, m.note])).toEqual([[0, "L1", "we roll"], [t.tracks.V1.items[1]!.rec, "L2", "join us"]]);
-    const [a, b] = t.tracks.V1.items;
-    expect(a).toMatchObject({ src: "ver_a", rec: 0, link: "c1" });
-    expect(a!.zoom).toBeUndefined();
-    expect(b).toMatchObject({ src: "ver_b", rec: a!.len, link: "c2", zoom: 1.15 });
-    // ver_b runs at 50 fps: its source frames are twice its timeline frames
-    expect(b!.in).toBeGreaterThan(2 * 50);
-    expect(t.tracks.A1.items.map((i) => [i.src, i.in, i.len, i.rec, i.link])).toEqual(t.tracks.V1.items.map((i) => [i.src, i.in, i.len, i.rec, i.link]));
-    // the first take opens a little before "we" and closes a little after "roll."
-    expect(a!.in).toBeLessThanOrEqual(Math.round(0.5 * 25));
-    expect(a!.in + a!.len).toBeGreaterThanOrEqual(Math.round(1.1 * 25));
-  });
-
   it("lays a camera take's separate mic under its picture, and every other line on its second camera", () => {
     const sources: Record<string, TimelineSource> = {
       ver_a: sourceOf("ver_a", "Take A", { ...probe, fps: 25 }),

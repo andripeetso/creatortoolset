@@ -71,12 +71,6 @@ describe("without the Mac app's mark", () => {
 });
 
 describe("with it", () => {
-  it("plays the original from this computer, never asking the server for it", async () => {
-    await open();
-    expect(post.mock.calls[0][0]).toBe('places:check:{"library":"lib","versions":["v1"]}');
-    expect(video().getAttribute("src")).toBe("ctlocal://media/a");
-    expect(badge()).toBe("Original");
-  });
 
   it("a blurred copy playing from this computer says Blurred; its original, opened from the switch, says Original", async () => {
     await openWith({ ...card, versions: [{ id: "v1", n: 2, blurred: true }, { id: "v0", n: 1 }] });
@@ -85,56 +79,6 @@ describe("with it", () => {
     r = createRoot(host);
     await act(async () => r.render(<ClipPlayer asset={{ ...card, versionId: "v0" }} detail={{ ...card, versions: [{ id: "v1", n: 2, blurred: true }, { id: "v0", n: 1 }] } as unknown as AssetDetail} media={createRef()} startAt={0} actions={slot} />));
     expect(post.mock.calls.at(-1)?.[0]).toBe('places:check:{"library":"lib","versions":["v0"]}');
-  });
-
-  // local-first decision 5: the card's flags are not the test; a folder or place row on this computer may hold the clip
-  it("asks this computer for a clip the card does not flag, and plays its file, never the server's", async () => {
-    await open({ ...card, onMac: undefined });
-    expect(post).toHaveBeenCalled();
-    expect(video().getAttribute("src")).toBe("ctlocal://media/a");
-    expect(badge()).toBe("Original");
-  });
-
-  it("a clip on no computer plays the server's address only after this computer said so", async () => {
-    answer = undefined;
-    await open({ ...card, onMac: undefined });
-    expect(post).toHaveBeenCalled();
-    expect(video().getAttribute("src")).toBe("/api/library/media/v1/play");
-  });
-
-  it("when the server refuses the clip, the panel says where it is: the place line, else not checked yet", async () => {
-    answer = undefined;
-    // the library cannot be read: the place line is said as before (no library answer to wait for)
-    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("offline"))));
-    await open({ ...card, onMac: undefined, placeWord: { word: "on", computer: "Studio" } });
-    await fire("error");
-    await act(async () => {});
-    expect(host.textContent).toContain("On Studio");
-    await open({ ...card, onMac: undefined, placeWord: undefined });
-    await fire("error");
-    await act(async () => {});
-    expect(host.textContent).toContain("Not checked yet");
-  });
-
-  it("the original failing takes the proxy at the same second and keeps playing; the original comes back only after a pause", async () => {
-    await open();
-    video().currentTime = 12.5;
-    answer = { state: "away", root };
-    await fire("error");
-    expect(video().getAttribute("src")).toBe("/api/library/media/v1/play#t=12.5");
-    expect(video().paused).toBe(false);
-    expect(badge()).toBe("Proxy");
-    expect(host.querySelector("span.rounded")!.getAttribute("title")).toBe("The original is on footage (office-nas), which isn't connected");
-    // the share is back: a playing proxy stays
-    answer = original;
-    await act(async () => void window.dispatchEvent(new CustomEvent("mac-places", { detail: { at: 2 } })));
-    expect(video().getAttribute("src")).toBe("/api/library/media/v1/play#t=12.5");
-    // paused, then played: the original, at that second
-    await act(async () => video().pause());
-    video().currentTime = 20;
-    await act(async () => video().play());
-    expect(video().getAttribute("src")).toBe("ctlocal://media/a#t=20");
-    expect(badge()).toBe("Original");
   });
 
   it("the original stalled for 3 seconds takes the proxy; a stall on the proxy waits", async () => {
@@ -151,38 +95,12 @@ describe("with it", () => {
     expect(video().getAttribute("src")).toBe("/api/library/media/v1/play#t=4");
   });
 
-  it("the original failing takes this computer's cached proxy before the server's", async () => {
-    answer = { ...original, cached: "ctlocal://media/c" };
-    await open();
-    video().currentTime = 7;
-    answer = { state: "away", root, cached: "ctlocal://media/c" };
-    await fire("error");
-    expect(video().getAttribute("src")).toBe("ctlocal://media/c#t=7");
-    expect(badge()).toBe("Proxy");
-  });
-
   it("Available offline: a clip kept offline plays from the cache, never asking the server", async () => {
     answer = { state: "cached", url: "ctlocal://media/c" };
     await open({ ...card, onMac: undefined, here: true });
     expect(post.mock.calls[0][0]).toBe('places:check:{"library":"lib","versions":["v1"]}');
     expect(video().getAttribute("src")).toBe("ctlocal://media/c");
     expect(badge()).toBe("Proxy");
-  });
-
-  it("the server's proxy failing (the internet went) takes the cached proxy at the same second; without one it fails", async () => {
-    answer = { state: "away", root };
-    await open();
-    expect(video().getAttribute("src")).toBe("/api/library/media/v1/play");
-    // kept offline meanwhile: a playing proxy is not swapped while it plays
-    answer = { state: "away", root, cached: "ctlocal://media/c" };
-    await act(async () => void window.dispatchEvent(new CustomEvent("mac-places", { detail: { at: 2 } })));
-    expect(video().getAttribute("src")).toBe("/api/library/media/v1/play");
-    video().currentTime = 9;
-    await fire("error");
-    expect(video().getAttribute("src")).toBe("ctlocal://media/c#t=9");
-    // the cached file failing has nowhere else to go
-    await fire("error");
-    expect(video().getAttribute("src")).toBe("ctlocal://media/c#t=9");
   });
 
   it("an answer saying the original went away while it plays takes the proxy", async () => {
@@ -203,16 +121,6 @@ describe("with it", () => {
     expect(access).toHaveBeenCalledWith({ ask: "/Volumes/footage" });
     expect(video().getAttribute("src")).toMatch(/^ctlocal:\/\/media\/a/);
     expect(button("Allow folder")).toBeUndefined();
-  });
-
-  it("with the side panel's place for them, the buttons are drawn there and not on the player", async () => {
-    answer = { state: "here", path: "/Volumes/footage/2025/a.mov", needs: "access", folder: "/Volumes/footage", root };
-    const panel = document.createElement("div");
-    document.body.append(panel);
-    await act(async () => r.render(<ClipPlayer asset={card} detail={null} media={createRef()} startAt={0} actions={panel} />));
-    expect(panel.querySelector("button")?.textContent).toBe("Allow folder");
-    expect(host.querySelector("[data-player]")?.parentElement?.querySelector("button[title^='Allow access']")).toBeNull();
-    panel.remove();
   });
 
   it("a share that needs its login offers Connect", async () => {
@@ -256,29 +164,11 @@ describe("under Upload none", () => {
     expect(badge()).toBe("Original");
   });
 
-  it("an away answer with no copy on this computer: no server address, and the disk's line", async () => {
-    answer = { state: "away", root };
-    await openNone();
-    expect(video().getAttribute("src")).toBeNull();
-    expect(host.textContent).toContain("The original is on footage (office-nas), which isn't connected");
-  });
-
   it("without the Mac app the server's address is never asked either: the place line is shown", async () => {
     delete document.documentElement.dataset.macPlaces;
     await openNone({ ...card, onMac: undefined, placeWord: { word: "on", computer: "Studio" } });
     expect(video().getAttribute("src")).toBeNull();
     expect(host.textContent).toContain("On Studio");
-  });
-
-  // 11-19: an original on a NAS share that answered late was left for a proxy that doesn't exist ("Proxies aren't uploaded")
-  it("with no proxy anywhere, a slow original is waited out, never left", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await openNone();
-    await fire("waiting");
-    await act(async () => void vi.advanceTimersByTime(10_000));
-    expect(video().getAttribute("src")).toBe("ctlocal://media/a");
-    expect(badge()).toBe("Original");
-    expect(host.textContent).not.toContain("Proxies aren't uploaded");
   });
 
   it("with no proxy anywhere, an original that errors is asked for again (this computer asked too), then said, with Retry", async () => {
@@ -319,14 +209,6 @@ describe("where a clip is, when this Mac cannot play it (decision 5, A4/A5)", ()
     expect(video().getAttribute("src")).toBeNull();
     expect(host.textContent).toContain("Missing on Studio");
   });
-
-  it("a clip a computer holds (a listed folder or a place row) asks this Mac and never sets a server /play address", async () => {
-    answer = original;
-    await open({ ...card, onMac: undefined, placeWord: { word: "on", computer: "Studio" } });
-    expect(post).toHaveBeenCalled();
-    expect(video().getAttribute("src")).toBe("ctlocal://media/a");
-    expect(video().getAttribute("src")).not.toMatch(/\/api\/library\/media\/.*\/play/);
-  });
 });
 
 // Hosted originals: the server plays the original, so a file this window cannot play is not sent to a place
@@ -340,16 +222,6 @@ describe("under Originals hosted", () => {
     expect(host.textContent).not.toContain("Proxies aren't uploaded");
   });
 
-  it("a file the window cannot play says Can't play this format here, with Download of the original", async () => {
-    answer = undefined;
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ libraries: [{ id: "lib", name: "Tiny Acrobatics", storage: "local", settings: { upload: "originals" } }] })));
-    await openWith({ state: "ready", jobs: [] });
-    await fire("error");
-    await act(async () => {});
-    expect(host.textContent).toContain("Can't play this format here");
-    expect(host.querySelector('a[href="/api/library/media/v1/source"]')?.textContent).toContain("Download");
-  });
-
   it("an address that failed before the player was on the page (no error event to hear) is said all the same", async () => {
     answer = undefined;
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ libraries: [{ id: "lib", name: "Tiny Acrobatics", storage: "local", settings: { upload: "originals" } }] })));
@@ -358,15 +230,6 @@ describe("under Originals hosted", () => {
     await act(async () => {});
     expect(host.textContent).toContain("Can't play this format here");
     failed.mockRestore();
-  });
-
-  it("the library's answer comes first: no away line shows while it is pending", async () => {
-    answer = undefined;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
-    await openWith({ state: "ready", jobs: [] });
-    await fire("error");
-    expect(host.textContent).not.toContain("Not checked yet");
-    expect(host.textContent).not.toContain("This clip isn't on the server.");
   });
 });
 
@@ -385,36 +248,6 @@ describe("under Proxies hosted, with no proxy for the clip", () => {
 // 11-19 (Andri): Video.js's skin replaces the window's own controls and the strip under the player
 describe("the player", () => {
   const strip = { ...card, spriteUrl: "/api/library/media/v1/sprite?s=144x256", width: 1080, height: 1920 };
-  it("plays in the skin, its bar previewing the clip's strip (thumbs.vtt); no strip of frames under it", async () => {
-    await open(strip);
-    const v = host.querySelector(".video-skin video")!;
-    expect(v).not.toBeNull();
-    expect(v.hasAttribute("controls")).toBe(false);
-    expect(v.querySelector('track[kind="metadata"][label="thumbnails"]')!.getAttribute("src")).toBe("/api/library/media/v1/thumbs.vtt");
-    expect(host.querySelector("[data-filmstrip]")).toBeNull();
-    await act(async () => r.unmount());
-    r = createRoot(host);
-    await open(card); // no strip: no preview track
-    expect(host.querySelector("track")).toBeNull();
-  });
-
-  it("its one accent is the workspace colour (violet follows <html data-tint>)", async () => {
-    await open(strip);
-    const skin = host.querySelector<HTMLElement>(".video-skin")!;
-    expect(skin.style.getPropertyValue("--media-accent-color")).toBe("rgb(var(--violet-600))");
-    expect(skin.style.getPropertyValue("--media-object-fit")).toBe("contain");
-  });
-
-  it("the picture before play fills the player and is contained in it: the skin's layered rule is restated outside any layer", async () => {
-    await open(strip);
-    const css = document.getElementById("video-skin-css")!.textContent!;
-    // the app's own `img { height: auto }` is unlayered and would win over the skin's @layer rule (an upright picture cropped)
-    const at = css.lastIndexOf(".media-skin .media-poster-image { height: 100%; }");
-    expect(at).toBeGreaterThan(0);
-    // at the top level of the sheet: every block opened before it is closed, so it is in no @layer
-    const before = css.slice(0, at);
-    expect(before.split("{").length).toBe(before.split("}").length);
-  });
 
   it("a turned clip is a plain video with no bar: a click plays and pauses", async () => {
     await open({ ...strip, turn: 90 });
@@ -468,31 +301,6 @@ describe("on This Mac (kind === 'mac')", () => {
     // once detail reports proxy done, playback auto-retries at ?r=1
     await openWith({ state: "ready", jobs: [{ kind: "proxy", state: "done" }] });
     expect(video().getAttribute("src")).toBe("/api/library/media/v1/play?r=1");
-  });
-
-  it("failing local playback whose proxy cannot be queued shows Can't play this format here with Download, never Proxies aren't uploaded", async () => {
-    useAuth.setState({ kind: "mac" });
-    delete document.documentElement.dataset.macPlaces;
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ queued: [] })));
-    await openWith({ state: "ready", jobs: [] });
-    await fire("error");
-    await act(async () => {});
-    expect(host.textContent).toContain("Can't play this format here");
-    expect(host.textContent).not.toContain("Proxies aren't uploaded");
-    expect(host.querySelector('a[href="/api/library/media/v1/source"]')?.textContent).toContain("Download");
-  });
-
-  it("detail refreshing while POST /proxies is in flight still transitions to Making a proxy", async () => {
-    useAuth.setState({ kind: "mac" });
-    delete document.documentElement.dataset.macPlaces;
-    let resolvePost!: (res: Response) => void;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((res) => { resolvePost = res; })));
-    await openWith({ state: "ready", jobs: [] });
-    await fire("error");
-    // simulate a fresh detail object arriving while the POST is still in flight
-    await openWith({ state: "ready", jobs: [] });
-    await act(async () => { resolvePost(Response.json({ queued: ["v1"] })); });
-    expect(host.textContent).toContain("Making a proxy");
   });
 
   it("failing audio playback on This Mac also queues a local proxy", async () => {

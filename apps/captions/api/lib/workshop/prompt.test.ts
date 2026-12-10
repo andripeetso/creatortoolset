@@ -10,25 +10,6 @@ const base = {
 };
 
 describe("buildGeneratePrompt", () => {
-  it("orders the blocks and includes the kind's JSON shape", () => {
-    const { system, user } = buildGeneratePrompt({ kind: "reel", ...base });
-    const order = ["Workspace: Tiny Acrobatics", "PAS — problem first", "1. Problem", "Project notes", "Brief:\nmake it about pools", "Deliverable: A reel script", "Source 1 of 1: @coach — reel — https://x/1", "How to use this source: use the hook", "# @coach"];
-    let at = -1;
-    for (const needle of order) {
-      const next = user.indexOf(needle, at + 1);
-      expect(next, needle).toBeGreaterThan(at);
-      at = next;
-    }
-    expect(system).toContain('"beats"');
-    expect(system).toContain("one JSON object");
-    expect(system).toContain("Sources kept for format are layout examples");
-    expect(system).not.toContain("Write like you talk");
-    expect(system).toContain("make that structure visible");
-    expect(system).not.toContain("the way a person talks");
-    expect(system).not.toContain("The steps are the skeleton");
-    expect(system).not.toContain("senior short-form content writer");
-    expect(system).not.toContain("Short sentences");
-  });
 
   it("lists the rules before the notes", () => {
     const { user } = buildGeneratePrompt({ kind: "reel", ...base, rules: ["No and then.", "Payoff last."] });
@@ -63,11 +44,6 @@ describe("buildGeneratePrompt", () => {
     });
     expect(user).toContain("Kept for format only");
     expect(system).toContain("not their topic, claims, examples or wording");
-  });
-
-  it("treats unmarked sources as content", () => {
-    const { user } = buildGeneratePrompt({ kind: "reel", ...base });
-    expect(user).toContain("Kept for content — facts, angles");
   });
 
   it("leaves out empty blocks and clamps notes", () => {

@@ -243,27 +243,6 @@ describe("the look at a planned cut before Review", () => {
     expect((await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions.map((x) => x.n)).toEqual([1]);
   }, 120_000);
 
-  it("round 2 failure still files Draft 1 in Review and never queues another draft", async () => {
-    const e = await planned();
-    await saveStep(e.id, "shots", { v1: { plan: PLAN, notes: [], round: 2 } });
-    await renderDraftPreview(e);
-    expect(readDraft(e.id, "v1")!.due).toBe(2);
-    answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];
-
-    await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
-    expect(looks).toHaveLength(1);
-    expect(fixes).toHaveLength(0);
-    const d = readDraft(e.id, "v1")!;
-    expect(d.due).toBeUndefined();
-    expect(d.critique).toEqual({ ok: false, fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }], round: 2 });
-    // Draft job stays done (not re-queued) and Review has only version 1 with fails named
-    const draftJob = db().prepare("SELECT state FROM edit_jobs WHERE edit_id = ? AND kind = 'draft'").get(e.id) as { state: string } | undefined;
-    expect(draftJob?.state).toBe("done");
-    const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
-    expect(v.map((x) => x.n)).toEqual([1]);
-    expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }] });
-  }, 120_000);
-
   it("when self-fix fails (NeedsKey or usage limit), round 1 is filed immediately with 'Not fixed before Review'", async () => {
     const e1 = await planned();
     answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];

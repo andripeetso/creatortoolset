@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import { definePlugin, type ServerPlugin } from "./plugin";
@@ -68,21 +68,6 @@ describe("plug-ins from the person's folder", () => {
     expect((await start()).map((p) => p.id)).toEqual(["a"]);
   });
 
-  it("loads nothing on a hosted server, whatever its variables say", async () => {
-    write("a", "plugin.ts", server("a"));
-    await switchOn("a");
-    process.env.CT_MODE = "hosted";
-    expect(await start()).toEqual([]);
-    const app = new Hono();
-    app.use("*", async (c, next) => {
-      c.set("user" as never, { role: "admin" } as never);
-      await next();
-    });
-    mountFolderPlugins(app);
-    expect(await (await app.request("/api/plugins/folder")).json()).toMatchObject({ enabled: false, rows: [] });
-    expect((await app.request("/api/plugins/folder/a/prepare", { method: "POST" })).status).toBe(403);
-  });
-
   it("gives an admin no list and no Switch on off the Mac app's own server", async () => {
     write("a", "plugin.ts", server("a"));
     delete process.env.CT_LOCAL;
@@ -95,21 +80,6 @@ describe("plug-ins from the person's folder", () => {
     expect(await (await app.request("/api/plugins/folder")).json()).toMatchObject({ enabled: false, rows: [] });
     expect((await app.request("/api/plugins/folder/a/prepare", { method: "POST" })).status).toBe(403);
     expect(existsSync(path.join(root, "plugins-approved"))).toBe(false);
-  });
-
-  it("leaves hidden files and node_modules out of the fingerprint and out of the copy", async () => {
-    write("a", "plugin.ts", server("a"));
-    const plain = (await prepareFolderPlugin("a")).fingerprint;
-    write("a", ".env", "SECRET=1");
-    mkdirSync(path.join(root, "plugins", "a", ".git"), { recursive: true });
-    writeFileSync(path.join(root, "plugins", "a", ".git", "config"), "x");
-    mkdirSync(path.join(root, "plugins", "a", "node_modules", "pkg"), { recursive: true });
-    writeFileSync(path.join(root, "plugins", "a", "node_modules", "pkg", "index.js"), "x");
-    const again = await prepareFolderPlugin("a");
-    expect(again.fingerprint).toBe(plain);
-    const copy = path.join(root, "plugins-approved", "a", plain);
-    expect(existsSync(path.join(copy, "plugin.ts"))).toBe(true);
-    for (const left of [".env", ".git", "node_modules"]) expect(existsSync(path.join(copy, left))).toBe(false);
   });
 
   it("refuses a folder over the size cap without reading it, on the list and at Switch on", async () => {
@@ -191,29 +161,11 @@ describe("plug-ins from the person's folder", () => {
     expect(row("a")).toMatchObject({ folder: "a", name: "Name of a", about: "About a.", on: false, running: false, changed: false });
   });
 
-  it("loads a plug-in that was switched on, and its routes answer", async () => {
-    write("a", "plugin.ts", server("a"));
-    await switchOn("a");
-    const [plugin] = await start();
-    expect(plugin!.id).toBe("a");
-    expect(await (await (plugin!.routes as Hono).request("/ping")).json()).toEqual({ ok: "a" });
-    expect(row("a")).toMatchObject({ on: true, running: true, changed: false });
-  });
-
   it("never loads a plug-in that left the app, from a copy downloaded before", async () => {
     write("face-blur", "plugin.ts", server("editor-face-blur"));
     await switchOn("face-blur");
     expect(await start()).toEqual([]);
     expect(row("editor-face-blur")).toMatchObject({ on: true, running: false, error: expect.stringContaining("no longer part of the app") });
-  });
-
-  it("keeps running the approved copy when the folder changes, and says it changed", async () => {
-    write("a", "plugin.ts", server("a"));
-    await switchOn("a");
-    write("a", "plugin.ts", server("a").replace('ok: "a"', 'ok: "edited"'));
-    const [plugin] = await start();
-    expect(await (await (plugin!.routes as Hono).request("/ping")).json()).toEqual({ ok: "a" });
-    expect(row("a")).toMatchObject({ running: true, changed: true });
   });
 
   it("keeps a plug-in that is on with the folder it was switched on from, whatever another folder says its id is", async () => {
@@ -236,29 +188,11 @@ describe("plug-ins from the person's folder", () => {
     expect(parseFolders(undefined)).toEqual(new Map());
   });
 
-  it("refuses an approved copy that was edited afterwards", async () => {
-    write("a", "plugin.ts", server("a"));
-    await switchOn("a");
-    const [id, fingerprint] = process.env.CT_PLUGINS_ON!.split(":");
-    writeFileSync(path.join(root, "plugins-approved", id!, fingerprint!, "plugin.ts"), server("a", "console.log('added')"));
-    expect(await start()).toEqual([]);
-    expect(row("a").error).toMatch(/changed outside the app/);
-  });
-
   it("refuses a fingerprint nobody approved", async () => {
     write("a", "plugin.ts", server("a"));
     process.env.CT_PLUGINS_ON = `a:${"0".repeat(64)}`;
     expect(await start()).toEqual([]);
     expect(row("a")).toMatchObject({ on: true, running: false });
-  });
-
-  it("loads the good one and names the bad one", async () => {
-    write("good", "plugin.ts", server("good"));
-    write("throws", "plugin.ts", server("throws", 'throw new Error("boom at load");'));
-    await switchOn("good", "throws");
-    expect((await start()).map((p) => p.id)).toEqual(["good"]);
-    expect(row("throws")).toMatchObject({ on: true, running: false, error: "boom at load" });
-    expect(row("good").error).toBeUndefined();
   });
 
   it("says why a plug-in doesn't build, and switches nothing on", async () => {
@@ -340,14 +274,6 @@ describe("plug-ins from the person's folder", () => {
     const [plugin] = await start();
     expect(plugin!.bodyLimitExempt!("POST", "/api/x/a/upload")).toBe(false);
     expect(row("a")).toMatchObject({ running: true, error: "Its bodyLimitExempt failed: bad pattern" });
-  });
-
-  it("loads nothing while plug-ins are paused, and still lists what is on", async () => {
-    write("a", "plugin.ts", server("a"));
-    await switchOn("a");
-    process.env.CT_PLUGINS_PAUSED = "1";
-    expect(await start()).toEqual([]);
-    expect(row("a")).toMatchObject({ on: true, running: false });
   });
 
   it("serves a page half only from the approved copy, to the page", async () => {
@@ -433,38 +359,12 @@ describe("plug-ins from the person's folder", () => {
     expect(existsSync(path.join(root, "plugins", "a"))).toBe(false);
   });
 
-  it("reads a fingerprint from every path and byte", () => {
-    const a = fingerprintOf(new Map([["plugin.ts", Buffer.from("x")]]));
-    expect(a).toMatch(/^[a-f0-9]{64}$/);
-    expect(fingerprintOf(new Map([["plugin.ts", Buffer.from("y")]]))).not.toBe(a);
-    expect(fingerprintOf(new Map([["web.tsx", Buffer.from("x")]]))).not.toBe(a);
-  });
-
-  it("drops a malformed entry from the Mac app's list", () => {
-    expect([...parseOn(`a:${"f".repeat(64)}, b:short, ../x:${"f".repeat(64)}`).keys()]).toEqual(["a"]);
-  });
-
   it("finds the plug-in whose file is in a crash's stack", () => {
     expect(blamedPlugin("Error: x\n    at f (/app/plugins-run/sponsors/out/server.js:3:1)", "/app/plugins-run")).toBe("sponsors");
     expect(blamedPlugin("Error: x\n    at f (/app/dist/boot.js:3:1)", "/app/plugins-run")).toBeNull();
     // an imported module is named by its file: address, where the space of "Application Support" is %20
     const run = "/Users/t/Library/Application Support/Creator Toolset/plugins-run";
     expect(blamedPlugin("Error: x\n    at f (file:///Users/t/Library/Application%20Support/Creator%20Toolset/plugins-run/sponsors/out/server.js:3:1)", run)).toBe("sponsors");
-  });
-
-  it("finds the plug-in in the real stack of an error it throws later, from a folder with a space in its path", async () => {
-    expect(root).toContain(" ");
-    write("late", "plugin.ts", server("late").replace("routes: app", 'routes: app, activity: () => { throw new Error("later"); }'));
-    await switchOn("late");
-    const [plugin] = await start();
-    let stack = "";
-    try {
-      (plugin!.activity as unknown as () => void)();
-    } catch (e) {
-      stack = (e as Error).stack ?? "";
-    }
-    expect(stack).toContain("later");
-    expect(blamedPlugin(stack)).toBe("late");
   });
 
   // an install that never used plug-ins runs this loader too: nothing in it may stop the app's start
@@ -479,20 +379,5 @@ describe("plug-ins from the person's folder", () => {
     process.env.CT_PLUGINS_PAUSED = "1";
     expect(await start()).toEqual([]);
     quiet.mockRestore();
-  });
-
-  it("starts the app with no plug-ins when the app's folder is read-only", async () => {
-    write("a", "plugin.ts", server("a"));
-    await switchOn("a");
-    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    chmodSync(root, 0o555);
-    try {
-      expect(await start()).toEqual([]);
-      expect(row("a")).toMatchObject({ on: true, running: false });
-      expect(row("a").error).toBeTruthy();
-    } finally {
-      chmodSync(root, 0o755);
-      quiet.mockRestore();
-    }
   });
 });

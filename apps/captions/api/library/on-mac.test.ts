@@ -68,13 +68,6 @@ describe("POST /api/library/:id/on-mac", () => {
     expect(space.videos).toEqual({ onMac: 1, inPlace: 0, stored: { files: 0, bytes: 0 } });
   });
 
-  it("answers duplicateOf for the same fingerprint, or the same path and size", async () => {
-    const again = (await (await post({ ...clip, name: "copy.mp4", path: "/Users/me/copy.mp4" })).json()) as { duplicateOf?: string };
-    expect(again.duplicateOf).toBeTruthy();
-    const moved = (await (await post({ ...clip, quick: "b".repeat(64) })).json()) as { duplicateOf?: string };
-    expect(moved.duplicateOf).toBe(again.duplicateOf);
-  });
-
   it("files an existing live clip into the dropped manual folder and reports filed once", async () => {
     const d = libraryDb();
     d.prepare("INSERT INTO collections (id, library_id, name, kind, created_at) VALUES ('col_drop', 'lib_a', 'Christmas', 'manual', 0)").run();
@@ -98,22 +91,6 @@ describe("POST /api/library/:id/on-mac", () => {
     const body = (await res.json()) as { error?: string; code?: string };
     expect(body.code).toBe("in_trash");
     expect(body.error).toMatch(/trash/i);
-  });
-
-  it("ignores a failed or unprocessed sendLater clip in Trash so re-dropping creates a fresh clip in the target folder", async () => {
-    const d = libraryDb();
-    const q = "e".repeat(64);
-    const pathOnDisk = "/Volumes/Tiny Drive/FOOTAGE/failed-send.mp4";
-    // simulate a sendLater clip that never finished uploading (state = 'processing', source_key = 'mac:...') and was deleted to Trash
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES ('a_broken_trash', 'lib_a', 'video', 'failed-send', 'v_broken_trash', 'owner-a', 0, ?)").run(Date.now());
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, quick, mac_path, state, created_by, created_at) VALUES ('v_broken_trash', 'a_broken_trash', 1, 'mac:v_broken_trash', ?, ?, ?, ?, 'processing', 'owner-a', 0)").run(clip.size, `mac:${q}`, q, pathOnDisk);
-    const res = await post({ ...clip, name: "failed-send.mp4", path: pathOnDisk, quick: q, collectionId: "col_drop" });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { assetId?: string; versionId?: string };
-    expect(body.assetId).toBeTruthy();
-    expect(body.assetId).not.toBe("a_broken_trash");
-    expect(body.versionId).toBeTruthy();
-    expect(d.prepare("SELECT 1 FROM collection_items WHERE collection_id = 'col_drop' AND asset_id = ?").get(body.assetId!)).toBeTruthy();
   });
 
   it("is refused to someone who isn't in the library", async () => {

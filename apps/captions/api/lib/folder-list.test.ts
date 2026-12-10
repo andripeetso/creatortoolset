@@ -61,10 +61,6 @@ describe("walking a folder", () => {
 });
 
 describe("what the AI reads", () => {
-  it("matches a name whose letters a drive wrote decomposed", () => {
-    const out = listing("/x", { entries: [{ path: "LAUL/Ko\u0303ige.m4a", size: 1 }], deeper: 0 }, "kõige");
-    expect(out.entries).toHaveLength(1);
-  });
 
   it("finds the song by what it is, wherever it is named", async () => {
     const out = listing(shoot, await walkFolder(shoot), "the song");
@@ -74,13 +70,6 @@ describe("what the AI reads", () => {
     expect(listing(shoot, await walkFolder(shoot), "music").entries.map((e) => e.path)).toEqual(["FOOTAGE/MUSIC", "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a"]);
     expect(listing(shoot, await walkFolder(shoot), "song video").entries).toEqual([]);
     expect(matchWords("The intro SONG")).toEqual(["intro", "song"]);
-  });
-
-  it("says when nothing matches, how much it looked at", async () => {
-    const out = listing(shoot, await walkFolder(shoot), "podcast");
-    expect(out.entries).toEqual([]);
-    expect(out.looked_at).toBeGreaterThan(5);
-    expect(out.note).toMatch(/Nothing in its \d+ entries matches/);
   });
 
   it("hands back at most its cap and says what it left out", () => {

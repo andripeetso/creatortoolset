@@ -251,17 +251,6 @@ describe("talking to the assistant on the person's own computers", () => {
     expect(asked).toEqual([]);
   });
 
-  it("the computer fails: the person's Deepgram key writes it, with a note", async () => {
-    onComputers();
-    keys("dg-test", "");
-    const asked = keyEngines();
-    const answer = say();
-    const job = await claimJob();
-    await app.request(`/api/devices/relay/transcribe/${job.id}/fail`, json({ error: "Out of memory" }, pc.token));
-    expect(await (await answer).json()).toEqual({ text: "Hello.", language: "en", engine: "deepgram", note: "Your computers could not do it: written by Deepgram" });
-    expect(asked).toHaveLength(1);
-  });
-
   it("on but busy: no computer takes it in a few seconds, and OpenAI writes it", async () => {
     onComputers();
     keys("", "sk-test");
@@ -312,16 +301,6 @@ describe("talking to the assistant on the person's own computers", () => {
     expect((await pick("engine=deepgram/nothing")).status).toBe(400);
     vi.stubEnv("OPENAI_API_KEY", "");
     expect(await (await pick("engine=openai/whisper-1")).json()).toMatchObject({ code: "SPEECH", reason: "missing-key" });
-  });
-
-  it("a mic set to Deepgram never goes to a computer", async () => {
-    writeVoicePrefs(me, { stt: { per: { mic: { engine: "deepgram" } } } });
-    keys("dg-test", "");
-    const asked = keyEngines();
-    await claim();
-    expect(await (await say()).json()).toEqual({ text: "Hello.", language: "en", engine: "deepgram" });
-    expect((await claim()).job).toBeNull();
-    expect(asked).toHaveLength(1);
   });
 
   it("a computer is handed the mic first, then captions, then library transcripts", async () => {

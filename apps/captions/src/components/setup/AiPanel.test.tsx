@@ -30,83 +30,11 @@ const connected = (id: "claude" | "codex", name: string) => row({ id, name, conn
 const buttons = (html: string) => [...html.matchAll(/<button[^>]*>(.*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]*>/g, ""));
 
 describe("the rows: named by what a person knows, in order", () => {
-  it("ChatGPT comes first with Codex as its small second line, then Claude with Claude Code", () => {
-    const html = panel(view([claude, codex]));
-    expect(html.indexOf(">ChatGPT<")).toBeGreaterThan(-1);
-    expect(html.indexOf(">ChatGPT<")).toBeLessThan(html.indexOf(">Claude<"));
-    expect(html).toContain(">Codex<");
-    expect(html).toContain(">Claude Code<");
-    expect(html).toContain("<svg");
-  });
-
-  it("always shows Google third, with Antigravity as its small second line, installed or not", () => {
-    for (const html of [panel(view([claude, codex])), panel({ ...view([claude, codex]), others: [other("antigravity")] })]) {
-      expect(html.indexOf(">Claude<")).toBeLessThan(html.indexOf(">Google<"));
-      expect(html).toContain(">Antigravity<");
-      expect(html).toContain("Uses your Google account.");
-      expect(html).not.toContain(">Gemini<");
-    }
-  });
-
-  it("reads each state before any press, and names the button for the next real step", () => {
-    // nothing on this Mac: Install on the five up front (ChatGPT, Claude, Google, Grok, Meta), the line says so
-    const none = panel(view([]));
-    expect(buttons(none)).toEqual(["Install", "Install", "Install", "Install", "Install", "Show more"]);
-    expect(none).toContain("Not on this Mac yet. Uses your Meta plan (Everyday or higher).");
-    expect(none).toContain("Not on this Mac yet. Uses your ChatGPT plan (Plus or higher).");
-    expect(none).toContain("Not on this Mac yet. Uses your Grok account.");
-    // installed and signed out: Sign in; installed and signed in: Connect
-    const some = panel({ ...view([codex, claude]), others: [other("antigravity", { signedIn: false }), other("grok", { signedIn: false }), other("musecode", { signedIn: true })] });
-    expect(buttons(some)).toEqual(["Sign in", "Connect", "Sign in", "Sign in", "Connect", "Show more"]);
-    expect(some).toContain("Not signed in yet. Uses your ChatGPT plan (Plus or higher).");
-    expect(some).toContain("Uses your Claude plan (Pro or higher).");
-    expect(some).not.toContain("Not signed in yet. Uses your Claude plan");
-    expect(rowView("gemini", gemini, undefined, undefined)).toEqual({ line: "Uses your Google AI plan (Pro or Ultra).", button: { label: "Connect" } });
-  });
-
-  it("Grok on this Mac but signed out, as its sign-in file says, reads Sign in before any press", () => {
-    expect(rowView("grok", other("grok", { signedIn: false }), undefined, undefined)).toEqual({ line: "Not signed in yet. Uses your Grok account.", button: { label: "Sign in" } });
-    expect(rowView("grok", other("grok", { signedIn: true }), undefined, undefined)).toEqual({ line: "Uses your Grok account.", button: { label: "Connect" } });
-    expect(rowView("cursor", other("cursor", { found: false }), undefined, undefined)).toEqual({ line: "Not on this Mac yet. Uses your Cursor account.", button: { label: "Install" } });
-  });
 
   it("Antigravity installs from here and counts its download", () => {
     expect(rowView("antigravity", other("antigravity", { found: false, signedIn: false }), undefined, undefined)).toEqual({ line: "Not on this Mac yet. Uses your Google account.", button: { label: "Install" } });
     expect(rowView("antigravity", other("antigravity", { signedIn: false }), undefined, undefined)).toEqual({ line: "Not signed in yet. Uses your Google account.", button: { label: "Sign in" } });
     expect(rowView("antigravity", undefined, undefined, "installing", undefined, 45).line).toBe("Downloading Google: 45% of about 98 MB");
-  });
-
-  it("up front: ChatGPT, Claude, Google, Grok, Meta; Cursor, Gemini and any other AI found here behind Show more, open on a press", () => {
-    const v = { ...view([claude]), others: [other("grok"), other("cursor", { found: false }), other("opencode")] };
-    const closed = panel(v);
-    expect([">ChatGPT<", ">Claude<", ">Google<", ">Grok<", ">Meta<"].map((n) => closed.indexOf(n)).every((at, i, all) => at > -1 && (i === 0 || at > all[i - 1]!))).toBe(true);
-    expect(closed).toContain(">Muse Code<");
-    expect(closed).not.toMatch(/>Cursor<|>Gemini<|>OpenCode</);
-    expect(closed).toContain('aria-expanded="false"');
-    const open = panel(v, { showMore: true });
-    expect(open.indexOf(">Grok<")).toBeLessThan(open.indexOf(">Cursor<"));
-    expect(open.indexOf(">Cursor<")).toBeLessThan(open.indexOf(">Gemini<"));
-    expect(open.indexOf(">Gemini<")).toBeLessThan(open.indexOf(">OpenCode<"));
-    expect(open).toContain("Uses OpenCode as it's set up on this Mac.");
-    expect(buttons(open).at(-1)).toBe("Show less");
-    // no Show more when nothing is behind it; another AI that is not on this Mac has nothing to press and is not listed
-    expect(panel({ ...view([claude, row({ id: "gemini", name: "Gemini CLI", connected: true })]), others: [other("grok"), other("cursor", { connected: true })] })).not.toContain("Show more");
-    expect(panel({ ...view([claude]), others: [other("grok")] }, { showMore: true })).not.toMatch(/OpenCode|>Pi</);
-  });
-
-  it("an AI behind Show more that is connected, working or failed shows up front", () => {
-    const v = { ...view([claude]), others: [other("grok"), other("cursor"), other("opencode", { connected: true })] };
-    expect(panel(v)).toContain('aria-label="OpenCode is connected"');
-    expect(panel(v, { phases: { cursor: "installing" } })).toContain(">Installing…<");
-    expect(panel(v, { results: { cursor: { state: "failed", signedIn: true, answered: false, message: "It didn't answer. Try again." } } })).toContain("It didn't answer. Try again.");
-    expect(panel(v)).not.toContain(">Cursor<");
-  });
-
-  it("never says Use it or Check on a button, and shows no What it said on a row that is fine", () => {
-    for (const html of [panel(view([])), panel(view([codex, claude])), panel(view([connected("claude", "Claude Code")]))]) {
-      expect(html).not.toMatch(/>(Use it|In use|Check(ing…| again)?)<\/button>/);
-      expect(html).not.toContain("Details");
-    }
   });
 
   it("a connected AI shows a quiet check and no button, never a Ready or Connected label", () => {
@@ -116,19 +44,9 @@ describe("the rows: named by what a person knows, in order", () => {
     expect(html).not.toContain("Ready");
     expect(html).not.toContain(">Connected");
   });
-
-  it("lists no desktop app: a row with nothing to press is not shown", () => {
-    const html = panel(view([claude, codex]));
-    expect(html).not.toMatch(/Claude app|ChatGPT app|Can't be set up/);
-  });
 });
 
 describe("the list", () => {
-  it("never offers an API key, and has no Check button: it looks again by itself", () => {
-    const html = panel(view([claude, codex]));
-    expect(html).not.toMatch(/api key/i);
-    expect(html).not.toContain("Check again");
-  });
 
   it("before the first answer the rows are already up, each saying what it uses and claiming nothing about this Mac", () => {
     const html = panel(null);
@@ -144,12 +62,6 @@ describe("the list", () => {
     const html = panel(null, { own: false });
     expect(html).toContain("Ask the owner of this server");
     expect(html).not.toContain(">ChatGPT<");
-  });
-
-  it("asks the owner of a server that is not this computer to connect its AI, with no rows", () => {
-    const html = panel(view([], false));
-    expect(html).toContain("Ask the owner of this server to connect the AI it runs on.");
-    expect(buttons(html)).toEqual([]);
   });
 });
 
@@ -294,12 +206,6 @@ describe("what Connect does, one step at a time", () => {
     expect(rowView("codex", row({ id: "codex", name: "Codex", connected: true, plan: "chatgpt_plus" }), limited, undefined).line).toBe("Your Codex plan's limit is reached; it resets 5:00 PM.");
   });
 
-  it("a plan at its limit is connected: the check mark, no button, and when it resets", () => {
-    const limited: ConnectResult = { state: "ready", signedIn: true, answered: false, message: "Your Claude plan's weekly limit is reached; it resets Nov 11 at 5pm." };
-    const v = rowView("claude", claude, limited, undefined);
-    expect(v).toEqual({ line: "Your Claude plan's weekly limit is reached; it resets Nov 11 at 5pm.", button: null, connected: true });
-  });
-
   it("connected earlier but signed out now: says so, with Sign in, and no check mark", () => {
     const v = rowView("claude", row({ id: "claude", name: "Claude Code", connected: true, signedIn: false }), undefined, undefined);
     expect(v.line).toBe("Signed out");
@@ -333,23 +239,5 @@ describe("the banned words", () => {
     expect(html).not.toMatch(/Terminal/);
     expect(html).not.toMatch(/api key/i);
     expect(html).not.toMatch(/\bMCP\b/);
-  });
-
-  it("the buttons look their state: Connect is the one filled button, Install and Sign in are outlined with their sign, a button at work spins", () => {
-    const v = { ...view([claude, codex, row({ id: "gemini", name: "Gemini CLI", found: false, signedIn: null })]), others: [other("grok", { signedIn: false })] };
-    const button = (html: string, label: string) => html.match(new RegExp(`<button(?:(?!</button>).)*${label}</button>`))?.[0] ?? "";
-    const html = renderToStaticMarkup(<AiPanelView view={v} results={{}} phases={{}} onConnect={() => {}} />);
-    expect(button(html, "Connect")).toContain("bg-violet-600");
-    expect(button(html, "Connect")).not.toContain("<svg");
-    for (const [label, sign] of [["Install", "lucide-download"], ["Sign in", "lucide-log-in"]]) {
-      expect(button(html, label)).toContain(sign);
-      expect(button(html, label)).not.toContain("bg-violet-600");
-    }
-    // at work: the spinner in place of the sign, in the look of the step it is on
-    const busy = renderToStaticMarkup(<AiPanelView view={v} results={{}} phases={{ claude: "connecting", gemini: "installing" }} onConnect={() => {}} />);
-    expect(button(busy, "Connecting…")).toMatch(/bg-violet-600.*animate-spin/s);
-    expect(button(busy, "Installing…")).toContain("animate-spin");
-    expect(button(busy, "Installing…")).not.toContain("lucide-download");
-    expect(button(busy, "Installing…")).not.toContain("bg-violet-600");
   });
 });

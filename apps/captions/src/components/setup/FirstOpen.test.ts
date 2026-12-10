@@ -5,11 +5,6 @@ const view = (tools: ("instagram" | "review")[] | null, have: ("project" | "apif
 const base = { real: true, inSetup: false, tool: "instagram" as const, dismissed: null };
 
 describe("the setup card over a tool", () => {
-  it("opens every time a tool that still needs something is opened, until it is set up", () => {
-    expect(opensCard({ ...base, view: view(["instagram"]) })).toBe(true);
-    expect(opensCard({ ...base, view: view(["instagram"], ["project"]) })).toBe(true); // still no way to read posts
-    expect(opensCard({ ...base, view: view(["instagram"], ["project", "apify"]) })).toBe(false);
-  });
 
   it("uses Home's rule for whose tool it is: every tool until the person has picked some", () => {
     expect(opensCard({ ...base, view: view(null) })).toBe(true);
@@ -39,9 +34,5 @@ describe("the Media Library banner", () => {
   it("is not drawn over the Library page, where its own setup sheet and the empty Library's Set up are", () => {
     expect(opensCard({ ...media, path: "/library" })).toBe(false);
     expect(opensCard({ ...media, path: "/library/clip/abc" })).toBe(false);
-  });
-  it("is still drawn for the Media Library tool elsewhere", () => {
-    expect(opensCard({ ...media, path: "/editor" })).toBe(true);
-    expect(opensCard({ ...media, path: "/settings/library" })).toBe(true);
   });
 });

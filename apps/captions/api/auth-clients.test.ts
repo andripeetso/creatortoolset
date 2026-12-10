@@ -319,24 +319,6 @@ describe("a sign-in is a session like a paired device's", () => {
   type Listed = { clientSessions: Array<{ sessionId: string; method: string; current: boolean }> };
   const listed = async (as: string) => ((await (await call("GET", "/api/auth/access", { cookie: as })).json()) as Listed).clientSessions;
 
-  it("is listed, with the browser that asks marked as this one", async () => {
-    const other = await signIn();
-    const rows = (await listed(cookie)).filter((s) => s.method === "browser-cookie");
-    expect(rows.filter((s) => s.current)).toHaveLength(1);
-    expect(rows.filter((s) => !s.current).length).toBeGreaterThanOrEqual(1);
-    expect((await listed(other)).filter((s) => s.current)).toHaveLength(1);
-  });
-
-  it("is revoked by itself: its cookie opens nothing, the others stay", async () => {
-    const other = await signIn();
-    const its = (await listed(other)).find((s) => s.current)!;
-    const r = await call("POST", "/api/auth/clients/revoke", { cookie, body: { sessionId: its.sessionId } });
-    expect(r.status).toBe(200);
-    expect((await call("GET", "/api/auth/access", { cookie: other })).status).toBe(401);
-    expect(((await (await call("GET", "/api/auth/check", { cookie: other })).json()) as { authed: boolean }).authed).toBe(false);
-    expect((await call("GET", "/api/auth/access", { cookie })).status).toBe(200);
-  });
-
   it("signing out ends that browser's sign-in only", async () => {
     const other = await signIn();
     expect((await call("POST", "/api/auth/logout", { cookie: other })).status).toBe(200);

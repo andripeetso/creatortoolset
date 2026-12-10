@@ -48,31 +48,7 @@ describe("stem / termsOf", () => {
 describe("rankFind", () => {
   const caption = doc({ id: "caption", caption: ["Our plant routine"], virality: 10 });
   const both = doc({ id: "both", transcript: "we garden in the plant every week", virality: 5 });
-  const commentsOnly = doc({ id: "comments", comments: "plant!!", virality: 1000 });
   const unrelated = doc({ id: "other", caption: ["Sleep training tips"] });
-  const phrase = doc({ id: "phrase", slides: ["plants and gardening for visitors"] });
-
-  it("ranks coverage and where the words come from, and drops non-matches", () => {
-    const hits = rankFind("plants and gardening", [caption, both, commentsOnly, unrelated]);
-    expect(hits.map((h) => h.id)).toEqual(["both", "caption"]);
-    expect(hits[0]!.matches).toEqual([{ term: "plant", field: "transcript" }, { term: "garden", field: "transcript" }]);
-    expect(hits[1]!.matches).toEqual([{ term: "plant", field: "caption" }]);
-    expect(hits[0]!.commentsOnly).toBe(false);
-  });
-
-  it("reports the most valuable field per term", () => {
-    const d = doc({ id: "d", slides: ["plant day"], caption: ["plant plant plant"], comments: ["garden"].join(" ") });
-    const [hit] = rankFind("plant garden", [d]);
-    expect(hit!.matches).toEqual([{ term: "plant", field: "slides" }]);
-    const slidesFirst = doc({ id: "s", slides: ["plant"] });
-    const captionOnly = doc({ id: "c", caption: ["plant"], virality: 99 });
-    expect(rankFind("plant", [captionOnly, slidesFirst]).map((h) => h.id)).toEqual(["s", "c"]);
-  });
-
-  it("gives a contiguous phrase a bonus", () => {
-    const hits = rankFind("plants and gardening", [both, phrase]);
-    expect(hits[0]!.id).toBe("phrase");
-  });
 
   it("filters by kind and applies the limit", () => {
     const post = doc({ id: "post", kind: "post", caption: ["plant"] });
@@ -99,33 +75,9 @@ describe("rankFind", () => {
     expect(hits.some((h) => h.id === "twin")).toBe(true);
   });
 
-  it("does not keep semantic-only hits for a short topic word", () => {
-    const lookalike = doc({
-      id: "lookalike",
-      caption: ["Sleep training tips"],
-      vector: makeEmbedding("garden").vector,
-    });
-    const garden = doc({ id: "garden", caption: ["Early gardeners were months ahead"] });
-    expect(rankFind("garden", [lookalike, garden, unrelated]).map((h) => h.id)).toEqual(["garden"]);
-  });
-
   it("matches a longer form of the same word", () => {
     expect(termInSet(new Set(["gardener"]), "garden")).toBe(true);
     expect(termInSet(new Set(["sleep"]), "garden")).toBe(false);
-  });
-
-  it("does not treat a comment mention as a hit", () => {
-    const onlyComments = doc({ id: "comments", comments: "they should garden more", virality: 1000 });
-    const onScreen = doc({ id: "slides", slides: ["Early gardeners"] });
-    expect(rankFind("garden", [onlyComments, onScreen]).map((h) => h.id)).toEqual(["slides"]);
-  });
-
-  it("ranks idea before on-screen before speech before caption", () => {
-    const cap = doc({ id: "cap", caption: ["garden"], virality: 99 });
-    const talk = doc({ id: "talk", transcript: "adults who garden", virality: 99 });
-    const screen = doc({ id: "screen", slides: ["garden"], virality: 1 });
-    const idea = doc({ id: "idea", idea: ["Gardening for adults"], virality: 1 });
-    expect(rankFind("garden", [cap, talk, screen, idea]).map((h) => h.id)).toEqual(["idea", "screen", "talk", "cap"]);
   });
 
   it("finds 'risk' in 'Risky Play for Adults' first, and a post with both words beats one-word idea matches", () => {

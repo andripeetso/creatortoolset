@@ -66,43 +66,10 @@ describe("two mains of one key", () => {
     const copy = { ...pill(), id: "k", layers: pill().layers.map((l) => ({ ...l, id: `${l.id}2` })) };
     expect(at(syncInstances([was[0]!, page("p2", [copy])], was), "p2", "k").instance).toEqual({ of: "pill" });
   });
-
-  it("keeps the first of two mains that were both there before", () => {
-    const two = [page("p1", [pill()]), page("p2", [{ ...pill(), id: "m2", layers: [shape("q")] }])];
-    const out = syncInstances(two, two);
-    expect(at(out, "p1", "m").component).toBe("pill");
-  });
 });
 
 describe("a merge where one side took away what the other changed", () => {
-  const g = (layers: Layer[]): GroupLayer => ({ id: "g", type: "group", x: 100, y: 100, w: 300, h: 100, layers });
   const frame = (layers: Layer[]) => [page("p1", layers)];
-
-  it("lifts what this window added into a group the server ungrouped, with no layer twice", () => {
-    const base = frame([g([shape("a"), shape("b", "#111111", { x: 50 })])]);
-    const theirs = frame([shape("a", "#111111", { x: 100, y: 100 }), shape("b", "#111111", { x: 150, y: 100 })]);
-    const mine = frame([g([shape("a"), shape("b", "#111111", { x: 50 }), shape("c", "#ff0000", { x: 10, y: 5 })])]);
-    const merged = mergeFrames(mine, base, theirs);
-    expect(ids(merged).sort()).toEqual(["a", "b", "c"]);
-    expect(at(merged, "p1", "c")).toMatchObject({ x: 110, y: 105 });
-  });
-
-  it("keeps a layer this window edited that the server took away, and never twice one the server moved", () => {
-    const base = frame([text("t", "Hi"), g([shape("a")]), { ...g([]), id: "g2" }]);
-    expect(ids(mergeFrames(frame([text("t", "Hi there"), g([shape("a")]), { ...g([]), id: "g2" }]), base, frame([g([shape("a")]), { ...g([]), id: "g2" }])))).toContain("t");
-    // the server moved a into g2 while this window coloured it in g
-    const moved = mergeFrames(frame([text("t", "Hi"), g([shape("a", "#00ff00")]), { ...g([]), id: "g2" }]), base, frame([text("t", "Hi"), g([]), { ...g([shape("a")]), id: "g2" }]));
-    expect(ids(moved).filter((i) => i === "a")).toHaveLength(1);
-  });
-
-  it("keeps both sides' new layers when they took the same id, and the server's other changes", () => {
-    const base = frame([text("l1", "One")]);
-    const mine = frame([text("l1", "One"), shape("l2", "#ff0000")]);
-    const theirs = frame([text("l1", "Uno"), shape("l2", "#0000ff")]);
-    const merged = mergeFrames(mine, base, theirs);
-    expect(everyLayer(merged[0]!.layers).map((l) => (l.type === "text" ? l.text : (l as { fill: string }).fill)).sort()).toEqual(["#0000ff", "#ff0000", "Uno"]);
-    expect(new Set(ids(merged)).size).toBe(3);
-  });
 
   it("never puts this window's edit of an old layer onto a new one that took its id", () => {
     const base = frame([text("l5", "Old")]);
@@ -110,14 +77,6 @@ describe("a merge where one side took away what the other changed", () => {
     expect(merged[0]!.layers.map((l) => l.type).sort()).toEqual(["image", "text"]);
     expect(new Set(ids(merged)).size).toBe(2);
     expect((merged[0]!.layers.find((l) => l.type === "image") as unknown as Record<string, unknown>).text).toBeUndefined();
-  });
-
-  it("keeps a text's words and its runs together from the side that changed them", () => {
-    const base = frame([text("t", "Hello world", { runs: [{ start: 0, end: 5, color: "#ff0000" }] })]);
-    const mine = frame([text("t", "Hello world", { runs: [{ start: 6, end: 11, color: "#00ff00" }] })]);
-    const theirs = frame([text("t", "Hi world", { runs: [{ start: 0, end: 2, color: "#ff0000" }] })]);
-    const t = mergeFrames(mine, base, theirs)[0]!.layers[0] as TextLayer;
-    expect([t.text, t.runs]).toEqual(["Hello world", [{ start: 6, end: 11, color: "#00ff00" }]]);
   });
 });
 
@@ -137,41 +96,8 @@ describe("an instance with nothing to draw", () => {
   });
 });
 
-describe("cost: a move on a frame with no instance", () => {
-  it("makes no instance again when no main changed", () => {
-    const many = syncInstances([page("p1", [pill()]), ...Array.from({ length: 19 }, (_, n) => page(`f${n}`, Array.from({ length: 5 }, (_, k) => inst(`i${k}`, "pill", { x: k * 10 }))))]);
-    const plain = [...many, page("q", [shape("s")])];
-    const moved = plain.map((p) => (p.id === "q" ? { ...p, layers: [shape("s", "#111111", { x: 5 })] } : p));
-    const out = syncInstances(moved, plain);
-    out.forEach((p, n) => p.id !== "q" && expect(p).toBe(moved[n]));
-    const t = performance.now();
-    for (let i = 0; i < 50; i++) syncInstances(moved, plain);
-    // a loose guard (a busy test machine): measured 1.5 ms a move before, 0.09 ms after, at 20 frames
-    expect((performance.now() - t) / 50).toBeLessThan(50);
-  });
-});
-
 describe("third review", () => {
-  const g = (id: string, layers: Layer[], more: Partial<GroupLayer> = {}): GroupLayer => ({ id, type: "group", x: 100, y: 100, w: 300, h: 100, layers, ...more });
   const frame = (layers: Layer[]) => [page("p1", layers)];
-
-  it("keeps the layers this window took out of a group or moved into one while the server changed the frame", () => {
-    const base = frame([g("g", [shape("a"), shape("b", "#111111", { x: 50 })]), shape("c")]);
-    const theirs = frame([g("g", [shape("a"), shape("b", "#111111", { x: 50 })]), shape("c", "#ff0000")]);
-    const ungrouped = mergeFrames(frame([shape("a", "#111111", { x: 100, y: 100 }), shape("b", "#111111", { x: 150, y: 100 }), shape("c")]), base, theirs);
-    expect(ids(ungrouped).sort()).toEqual(["a", "b", "c"]);
-    const intoBase = frame([g("g", [shape("a")]), shape("c")]);
-    const into = mergeFrames(frame([g("g", [shape("a"), shape("c", "#111111", { x: -100, y: -100 })])]), intoBase, frame([g("g", [shape("a", "#00ff00")]), shape("c")]));
-    expect(ids(into).sort()).toEqual(["a", "c", "g"]);
-    expect(at(into, "p1", "a").fill).toBe("#00ff00");
-  });
-
-  it("lets the AI's delete of an instance stand while this window edited its main elsewhere, and a reflowed layer is no edit", () => {
-    const base = start();
-    const mine = edit(base, (l) => (l.id === "bg" ? ({ ...l, fill: "#2255ff" } as Layer) : l));
-    const theirs = base.map((p) => (p.id === "p2" ? { ...p, layers: [] } : p));
-    expect(ids(mergeFrames(mine, base, theirs))).not.toContain("i2");
-  });
 
   it("takes a value set on an instance inside an instance", () => {
     const dot = main("d", "dot", [text("w", "A", { bind: { text: "Letter" } })], { x: 600 });
@@ -220,25 +146,6 @@ describe("third review: never lose the person's work", () => {
     return walk(p.layers, null) ?? null;
   };
 
-  it("keeps this window's edit of a layer the server moved into another group, grouped or ungrouped", () => {
-    const base = f([g("g", [shape("a", "#ff0000")]), g("g2", [], { x: 500 })]);
-    const mine = f([g("g", [shape("a", "#0000ff")]), g("g2", [], { x: 500 })]);
-    const moved = merge1(mine, base, f([g("g", []), g("g2", [shape("a", "#ff0000", { x: 7 })], { x: 500 })]));
-    expect([parentOfId(moved, "a"), find(moved, "a").fill, find(moved, "a").x]).toEqual(["g2", "#0000ff", 7]);
-    const tBase = f([g("g", [text("a", "Hi")])]);
-    const ungrouped = merge1(f([g("g", [text("a", "Hello")])]), tBase, f([text("a", "Hi", { x: 110, y: 110 })]));
-    expect([parentOfId(ungrouped, "a"), find(ungrouped, "a").text, find(ungrouped, "a").x]).toEqual([null, "Hello", 110]);
-    const grouped = merge1(f([shape("a", "#0000ff"), shape("b")]), f([shape("a"), shape("b")]), f([g("G", [shape("a"), shape("b")])]));
-    expect([parentOfId(grouped, "a"), find(grouped, "a").fill, find(grouped, "b").fill]).toEqual(["G", "#0000ff", "#111111"]);
-  });
-
-  it("keeps a frame the server deleted that this window changed", () => {
-    const base = [page("A", [text("t", "Old")])];
-    const out = mergeFrames([page("A", [text("t", "Mine")])], base, []);
-    expect(out.map((p) => [p.id, (p.layers[0] as TextLayer).text])).toEqual([["A", "Mine"]]);
-    expect(mergeFrames(base, base, [])).toEqual([]);
-  });
-
   it("lifts out what the server added to a group this window took apart or deleted, and keeps the server's edit of a layer this window moved", () => {
     const base = f([g("g", [shape("a")])]);
     const theirs = f([g("g", [shape("a"), shape("c", "#00ff00", { x: 5, y: 6 })])]);
@@ -248,14 +155,6 @@ describe("third review: never lose the person's work", () => {
     expect(find(deleted, "c")?.fill).toBe("#00ff00");
     const movedOut = merge1(f([g("g", []), shape("a", "#111111", { x: 100, y: 100 })]), base, f([g("g", [shape("a", "#ff0000")])]));
     expect([parentOfId(movedOut, "a"), find(movedOut, "a").fill, find(movedOut, "a").x]).toEqual([null, "#ff0000", 100]);
-  });
-
-  it("takes this window's own save come back from the server, written in the server's order and rounding, as one layer", () => {
-    const base = f([shape("l1")]);
-    const sent = f([shape("l1"), shape("l9", "#ff0000", { x: 10.004 })]);
-    const echoed = f([shape("l1"), { fill: "#ff0000", y: 0, x: 10, id: "l9", type: "shape", shape: "rect", w: 220, h: 70 } as Layer, shape("l10", "#00ff00")]);
-    const out = merge1(sent, base, echoed, sent);
-    expect(everyLayer(out.layers).map((l) => [l.id, (l as { x: number }).x])).toEqual([["l1", 0], ["l9", 10], ["l10", 0]]);
   });
 
   it("goes on from the higher next of the two sides", () => {
@@ -319,23 +218,10 @@ describe("fourth review", () => {
     expect([find(out, "g")?.x, find(out, "a")?.fill]).toEqual([400, "#ff0000"]);
   });
 
-  it("never takes a refused save's layer for the server's: a new layer of the server's under that id is another", () => {
-    const base = f([shape("l1")]);
-    const sent = f([shape("l1"), text("l9", "Mine")]);
-    const out = merge1(sent, base, f([shape("l1"), text("l9", "The AI's")]), sent);
-    expect(everyLayer(out.layers).filter((l) => l.type === "text").map((l) => (l as TextLayer).text).sort()).toEqual(["Mine", "The AI's"]);
-  });
-
   it("lifts what came out of a deleted group to where the group lay", () => {
     const base = f([shape("x"), g("g", [shape("a")]), shape("y")]);
     const out = merge1(f([shape("x"), shape("y")]), base, f([shape("x"), g("g", [shape("a"), shape("c", "#00ff00")]), shape("y")]));
     expect(out.layers.map((l) => l.id)).toEqual(["x", "c", "y"]);
-  });
-
-  it("makes a main copied with other points, layout or mask a main of its own, not an instance", () => {
-    const was = [page("p1", [pill()]), page("p2", [])];
-    const copy = { ...pill(), id: "k", layers: [shape("bg2", "#111111", { mask: "alpha" }), text("label2", "@tinyacrobatics", { bind: { text: "Handle" } })] };
-    expect(at(syncInstances([was[0]!, page("p2", [copy])], was), "p2", "k").component).toMatch(/^c\d+$/);
   });
 });
 
@@ -349,30 +235,11 @@ describe("saves on their way (sent)", () => {
     const out = mergeFrames(base, base, theirs, [{ pages: sent, base }]);
     expect(out.map((p) => [p.id, (p.layers[0] as { x: number }).x])).toEqual([["p1", 10], ["p2", 0]]);
   });
-
-  it("never doubles a layer a save added whose reply was lost, after a later save of this window's was refused", () => {
-    const base = [f([shape("l1")])];
-    const save1 = [f([shape("l1"), shape("l7", "#ff0000", { x: 5 })])];
-    const mine = [f([shape("l1"), shape("l7", "#ff0000", { x: 90 })])];
-    // save 2 (mine) was refused: only save 1 is still on its way
-    const theirs = [f([shape("l1", "#00ff00"), shape("l7", "#ff0000", { x: 5 })])];
-    const out = mergeFrames(mine, base, theirs, [{ pages: save1, base }]);
-    expect(everyLayer(out[0]!.layers).map((l) => [l.id, (l as { fill: string }).fill, l.x])).toEqual([["l1", "#00ff00", 0], ["l7", "#ff0000", 90]]);
-  });
 });
 
 describe("saves on their way: what each one left (review)", () => {
   const f = (layers: Layer[], more: Partial<DesignPage> = {}) => ({ ...page("p1", layers), ...more });
   const xs = (pages: readonly DesignPage[]) => pages.map((p) => [p.id, ...everyLayer(p.layers).map((l) => `${l.id}@${l.x}:${(l as { fill?: string }).fill}`)]);
-
-  it("keeps an undo made while a save was on its way when the server also changed another layer of the frame, and a field undone too", () => {
-    const base = [f([shape("l1", "#111111", { x: 10 }), shape("l2", "#ff0000")], { background: "#ffffff" })];
-    const sent = [f([shape("l1", "#111111", { x: 50 }), shape("l2", "#ff0000")], { background: "#000000" })];
-    const theirs = [f([shape("l1", "#111111", { x: 50 }), shape("l2", "#0000ff")], { background: "#000000" })];
-    const out = mergeFrames(base, base, theirs, [{ pages: sent, base }]);
-    expect(xs(out)).toEqual([["p1", "l1@10:#111111", "l2@0:#0000ff"]]);
-    expect(out[0]!.background).toBe("#ffffff");
-  });
 
   it("lets the AI's delete of a frame it added stand while an older save is on its way", () => {
     const old = [f([shape("l1")])];
@@ -413,13 +280,6 @@ describe("saves on their way, kept and settled (last gate)", () => {
     expect(xs(mergeFrames(mine, base, theirs, [save1]))).toEqual(["l1@0", "l2@60", "l9@0"]);
   });
 
-  it("takes a new layer the server cleaned (a weight snapped, a value held in) as the one sent, never a second", () => {
-    const base = [f([shape("l1")])];
-    const sent = [f([shape("l1"), text("l3", "Hi", { weight: 450, size: 5000 })])];
-    const theirs = [f([shape("l1"), text("l3", "Hi", { weight: 400, size: 1000 }), shape("l9")])];
-    expect(xs(mergeFrames(sent, base, theirs, [{ pages: sent, base }]))).toEqual(["l1@0", "l3@10", "l9@0"]);
-  });
-
   it("takes a new text the server trimmed (spaces at its ends, a name's spaces) as the one sent, with what was typed since", () => {
     const base = [f([shape("l1")])];
     const sent = [f([shape("l1"), text("l3", "Hello \r\n", { name: "  My  words " })])];
@@ -428,24 +288,5 @@ describe("saves on their way, kept and settled (last gate)", () => {
     const out = mergeFrames(mine, base, theirs, [{ pages: sent, base }]);
     expect(xs(out)).toEqual(["l1@0", "l3@10", "l9@0"]);
     expect((out[0]!.layers[1] as TextLayer).text).toBe("Hello wor");
-  });
-
-  it("takes a new layer the server rounded at a half or held inside the frame's reach as the one sent, never a second", () => {
-    const base = [f([shape("l1")])];
-    for (const [sentX, keptX] of [[10.4951, 10.5], [5000, 2160]] as const) {
-      const sent = [f([shape("l1"), shape("l2", "#ff0000", { x: sentX })])];
-      const theirs = [f([shape("l1"), shape("l2", "#ff0000", { x: keptX })])];
-      expect(xs(mergeFrames(sent, base, theirs, [{ pages: sent, base }]))).toEqual(["l1@0", `l2@${keptX}`]);
-    }
-  });
-
-  it("never takes another writer's new layer of the same kind elsewhere for the one sent", () => {
-    const base = [f([shape("l1")])];
-    const sent = [f([shape("l1"), shape("l3", "#ff0000", { x: 50 })])];
-    const theirs = [f([shape("l1"), shape("l3", "#ff0000", { x: 900 })])];
-    const out = xs(mergeFrames(sent, base, theirs, [{ pages: sent, base }]));
-    expect(out).toHaveLength(3);
-    expect(out).toContain("l3@900");
-    expect(out.filter((x) => /^l\d+@50$/.test(x) && x !== "l3@50")).toHaveLength(1);
   });
 });

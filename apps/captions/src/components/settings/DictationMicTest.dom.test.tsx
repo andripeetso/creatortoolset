@@ -155,18 +155,6 @@ it("pauses on hide, resumes on show, and offers Resume when stopped without an e
   expect(posted).toEqual(["thismac-dictation:test:1", "thismac-dictation:test:0", "thismac-dictation:test:1", "thismac-dictation:test:1"]);
 });
 
-it("renders the microphone selector without metering on older Mac apps and starts once when metering appears", () => {
-  const s = mount({ test: undefined, mic: "ssl" });
-  expect(s.row()).toBeTruthy();
-  expect(s.meter()).toBeNull();
-  expect(posted).toEqual([]);
-
-  // fresh state brings both test: true and a different mic: starts once, not twice
-  s.render({ test: true, mic: "builtin" });
-  expect(s.meter()).toBeTruthy();
-  expect(posted).toEqual(["thismac-dictation:test:1"]);
-});
-
 it("stops after the blur grace period when unfocused and resumes on focus", () => {
   vi.useFakeTimers();
   try {

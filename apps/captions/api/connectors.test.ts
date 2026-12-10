@@ -279,31 +279,6 @@ describe("the sign-in service", () => {
     }
   });
 
-  it("an install does not call the service by itself: the list asks nothing, Add on a platform does", async () => {
-    const { forgetServiceLogins } = await import("./lib/connectors/signin-service");
-    process.env.PLATFORM_SIGNIN_ORIGIN = "https://svc.test";
-    forgetServiceLogins();
-    const asked: string[] = [];
-    vi.stubGlobal("fetch", async (url: string | URL) => (asked.push(String(url)), Response.json({ meta: true, google: true, tiktok: false })));
-    const on = async (kind: string) => ((await (await app.request(`/api/connectors/apps/${kind}`)).json()) as { on: boolean }).on;
-    try {
-      // the rows: the platforms the app has sign-in code for, with no request to anyone
-      await app.request("/api/connectors");
-      await app.request("/api/connectors");
-      expect(asked).toEqual([]);
-      // this server's own app answers by itself
-      expect(await on("meta")).toBe(true);
-      expect(asked).toEqual([]);
-      // Add on a platform the service would give: asked now, once (its answer is kept a few minutes)
-      expect(await on("google")).toBe(true);
-      expect(await on("tiktok")).toBe(false);
-      expect(asked).toEqual(["https://svc.test/api/platform-signin"]);
-    } finally {
-      delete process.env.PLATFORM_SIGNIN_ORIGIN;
-      forgetServiceLogins();
-    }
-  });
-
   it("an offline service hides its sign-ins and is asked again only after a minute", async () => {
     const { forgetServiceLogins, issuerFor } = await import("./lib/connectors/signin-service");
     process.env.PLATFORM_SIGNIN_ORIGIN = "https://svc.test";

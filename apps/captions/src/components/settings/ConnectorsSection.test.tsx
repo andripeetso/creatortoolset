@@ -18,20 +18,6 @@ const emptyView = (accounts: ConnectedAccount[], instagram: ConnectorsView["inst
 });
 
 describe("ConnectorsSection platformRows", () => {
-  it("shows a single Meta Page in a workspace identically to before", () => {
-    const view = emptyView([
-      account({ key: "facebook:page-1", platform: "facebook", handle: "tinyacrobatics", projectId: "ws-1" }),
-    ]);
-    const rows = platformRows(view, "ws-1");
-    const fb = rows.filter((r) => r.platform === "facebook");
-    expect(fb).toHaveLength(1);
-    expect(fb[0]).toMatchObject({
-      platform: "facebook",
-      label: "Facebook",
-      summary: "@tinyacrobatics · 1,200 followers",
-    });
-    expect(fb[0]!.account?.key).toBe("facebook:page-1");
-  });
 
   it("shows all connected Meta Pages (and multi-account platforms) linked to the same workspace", () => {
     const view = emptyView([

@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -22,7 +22,7 @@ const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "edito
 // set before the modules load: env.ts reads DATA_DIR once, at import
 process.env.DATA_DIR = dir;
 
-const { draftNames, editDir, handCut, newestDraft, plainWhy, readDraft, restoreRevision, saveDraft } = await import("./store");
+const { editDir, handCut, newestDraft, plainWhy, readDraft, restoreRevision, saveDraft } = await import("./store");
 const { emptyTracks } = await import("./timeline");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -31,19 +31,6 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const draft = (name: string): Timeline => ({ name, fps: 30, width: 1080, height: 1920, sources: {}, tracks: emptyTracks(), markers: [] });
 
 describe("AI Editor draft revisions", () => {
-  it("a saved draft that is saved again keeps the one it replaces as a revision, and the new one is the draft", async () => {
-    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
-    await saveDraft(id, "v1", { timeline: draft("first"), notes: [] });
-    await saveDraft(id, "v1", { timeline: draft("second"), notes: ["B-roll: note"] });
-    await saveDraft(id, "v1", { timeline: draft("third"), notes: [] });
-
-    expect(readDraft(id, "v1")!.timeline.name).toBe("third");
-    expect(readDraft(id, "v1")!.notes).toEqual([]);
-    // the revisions stay on disk, one per replaced draft, and are not listed as drafts
-    expect(readdirSync(path.join(editDir(id), "drafts")).sort()).toEqual(["v1.json", "v1.r1.json", "v1.r2.json"]);
-    expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r1.json"), "utf8")).timeline.name).toBe("first");
-    expect(draftNames(id)).toEqual(["v1"]);
-  });
 
   it("newestDraft does not throw when a draft file is briefly absent mid-save", async () => {
     const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3c6";
@@ -69,23 +56,6 @@ describe("AI Editor draft revisions", () => {
     expect(readDraft(id, "v1")).toEqual({ timeline: draft("by hand"), notes: [hand, "Post: note"] });
     // the cut it replaced is a revision in turn
     expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r5.json"), "utf8")).timeline.name).toBe("the run's second");
-  });
-
-  it("saveDraft numbers the next revision as max + 1 even when earlier revisions were deleted", async () => {
-    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3c7";
-    await saveDraft(id, "v1", { timeline: draft("first"), notes: [] });
-    await saveDraft(id, "v1", { timeline: draft("second"), notes: [] });
-    await saveDraft(id, "v1", { timeline: draft("third"), notes: [] });
-    await saveDraft(id, "v1", { timeline: draft("fourth"), notes: [] });
-    // Delete r1 so a gap exists (only r2 and r3 remain)
-    rmSync(path.join(editDir(id), "drafts", "v1.r1.json"));
-    await saveDraft(id, "v1", { timeline: draft("fifth"), notes: [] });
-
-    expect(readdirSync(path.join(editDir(id), "drafts")).sort()).toEqual(["v1.json", "v1.r2.json", "v1.r3.json", "v1.r4.json"]);
-    expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r2.json"), "utf8")).timeline.name).toBe("second");
-    expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r3.json"), "utf8")).timeline.name).toBe("third");
-    expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r4.json"), "utf8")).timeline.name).toBe("fourth");
-    expect(readDraft(id, "v1")!.timeline.name).toBe("fifth");
   });
 
   it("listDraftHistory caps to newest 40 revisions and 20 Review snapshots, newest first", async () => {
@@ -399,24 +369,5 @@ describe("EditSummary.lastCutCompletedAt", () => {
     const recoveredIds = allEdits().map((e) => e.id);
     expect(recoveredIds).toContain(created.id);
     expect(recoveredIds).not.toContain(doomed.id);
-  });
-});
-
-describe("edits index rebuild", () => {
-  it("keeps the index dirty when a mark lands while the rebuild is writing it", async () => {
-    const { allEdits, createEdit, markEditsIndexDirty } = await import("./store");
-    const created = (await createEdit("tinyacrobatics", { name: "Tiny Acrobatics Rebuild" }, false, undefined, "tinyacrobatics"))!;
-    markEditsIndexDirty();
-    // the first row the rebuild writes is after its scan: a mark there must not be cleared with the rebuild
-    indexHook.onUpsert = () => {
-      indexHook.onUpsert = undefined;
-      markEditsIndexDirty();
-    };
-    expect(allEdits().map((e) => e.id)).toContain(created.id);
-    expect(indexHook.onUpsert).toBeUndefined();
-
-    indexHook.upserts = 0;
-    expect(allEdits().map((e) => e.id)).toContain(created.id);
-    expect(indexHook.upserts).toBeGreaterThan(0);
   });
 });

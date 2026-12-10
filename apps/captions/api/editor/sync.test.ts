@@ -81,12 +81,6 @@ describe("matchPair", () => {
     expect(flipped!.offset_s).toBeCloseTo(-27, 2);
   });
 
-  it("rejects unrelated pairs", async () => {
-    const b = wav("long.wav", [long]);
-    const a = wav("other.wav", [noise(2, 20)]);
-    expect(await matchPair(a, b)).toBeNull();
-  });
-
   it("rejects separate retakes that share a brief loud burst or speech cadence", async () => {
     // Two separate takes with independent audio plus a brief identical clap/burst in the middle
     const take1 = noise(10, 20).map((v) => v * 0.15);

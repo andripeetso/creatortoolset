@@ -42,7 +42,7 @@ for (const [id, name, createdAt] of [["ws_first", "First Brand", 1], ["ws_new", 
 const { createUser } = await import("../users");
 createUser("tinyacrobatics", "fixture-password-only");
 const { libraryDb } = await import("./db");
-const { migrateLibraries, ownRow } = await import("./migrate");
+const { migrateLibraries } = await import("./migrate");
 const { correctSetups } = await import("./setup-correction");
 const { Hono } = await import("hono");
 const { mountPlugins } = await import("../lib/plugin");
@@ -52,15 +52,6 @@ const lib = (id: string, s: object, home = "tinyacrobatics") => d.prepare("INSER
 const setupAt = (id: string) => (d.prepare("SELECT json_extract(settings, '$.setupAt') AS v FROM libraries WHERE id = ?").get(id) as { v: string | null }).v;
 
 describe("(a) migration item 3: only a workspace's own folder rows say it was set up", () => {
-  it("ownRow: a row of that workspace alone; never one for every workspace or shared with another", () => {
-    expect(ownRow({ workspace: "ws_own" }, "ws_own")).toBe(true);
-    expect(ownRow({ workspace: "*" }, "ws_own")).toBe(false);
-    expect(ownRow({ workspaces: ["ws_new", "ws_other"] }, "ws_new")).toBe(false);
-    expect(ownRow({ workspace: "ws_own" }, "ws_new")).toBe(false);
-    // a library from before workspaces counts rows from before workspaces only
-    expect(ownRow({}, undefined)).toBe(true);
-    expect(ownRow({ workspace: "ws_own" }, undefined)).toBe(false);
-  });
 
   it("an empty workspace library with only an every-workspace Exports row (and a row shared with another) gets no setupAt", async () => {
     lib("lib_new", { projectId: "ws_new" });

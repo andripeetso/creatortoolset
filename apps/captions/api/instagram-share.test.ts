@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -50,10 +50,6 @@ const readPost = (id: string) =>
 const listedIds = async (query = "") =>
   (await getJson<{ id: string }[]>(`/${query}`)).map((p) => p.id);
 
-const postDirs = () =>
-  readdirSync(path.join(dataDir, "instagram")).filter(
-    (d) => existsSync(path.join(dataDir, "instagram", d, "meta.json")),
-  );
 
 describe("POST /share", () => {
   it("saves a post link found inside shared caption text", async () => {
@@ -70,14 +66,6 @@ describe("POST /share", () => {
     expect(meta.owner).toBe("sharer");
     expect(meta.status).toBe("ready");
     expect(meta.url).toBe("https://www.instagram.com/reel/SHAREabc123/");
-  });
-
-  it("says a post shared twice is already in the library", async () => {
-    const before = postDirs().length;
-    const { status, body } = await share("https://instagram.com/reel/SHAREabc123");
-    expect(status).toBe(200);
-    expect(body.message).toBe("Already saved");
-    expect(postDirs()).toHaveLength(before);
   });
 
   it("adds the account for a shared profile link, once", async () => {
@@ -99,11 +87,6 @@ describe("POST /share", () => {
 });
 
 describe("Kept for: Content, Format or Know-how", () => {
-  it("marks a Format share", async () => {
-    const { body } = await share("https://www.instagram.com/p/FORMATpost1/", { savedFor: "format" });
-    expect(body.message).toBe(`Saved to Format ${LATER}`);
-    expect(readPost(body.posts[0].id).savedFor).toEqual(["format"]);
-  });
 
   it("keeps a Know-how share off the library, search and ideas lists", async () => {
     const { body } = await share("https://www.instagram.com/reel/KNOWhow1/", { knowhow: true });

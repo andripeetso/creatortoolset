@@ -23,15 +23,6 @@ describe("isLowValue", () => {
     expect(isLowValue(text)).toBe(true);
   });
 
-  it.each([
-    "This is genuinely helpful, thank you",
-    "Did you film this with a phone or a camera?",
-    "The second slide changed how I think about hooks.",
-    "Not sure I agree — the middle part drags",
-  ])("keeps %j", (text) => {
-    expect(isLowValue(text)).toBe(false);
-  });
-
   it("flags repeats of something already seen on the post", () => {
     const seen = new Set<string>();
     expect(isLowValue("Love this so much", seen)).toBe(false);

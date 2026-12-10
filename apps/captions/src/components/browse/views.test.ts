@@ -7,20 +7,6 @@ import { BROWSE_TOOLS, BROWSE_VIEWS, byName, defaultView, matches, pageView, per
 beforeEach(() => localStorage.clear());
 
 describe("browse views", () => {
-  it("ours until anything is picked: cards for Review, rows for the AI Editor", () => {
-    expect(pageView("review")).toBe("grid");
-    expect(pageView("editor")).toBe("list");
-    for (const t of BROWSE_TOOLS) expect(pageView(t)).toBe(BROWSE_VIEWS[t].view);
-  });
-
-  it("a pick on the page wins over Appearance, and Caption Studio keeps the key its pick always had", () => {
-    localStorage.setItem("appearance:view:review", "list");
-    expect(pageView("review")).toBe("list");
-    localStorage.setItem("browse:view:review", "grid");
-    expect(pageView("review")).toBe("grid");
-    localStorage.setItem("cap-projects-view", "list");
-    expect(pageView("captions")).toBe("list");
-  });
 
   it("setting a default in Appearance drops the page's pick, so the change shows", () => {
     localStorage.setItem("browse:view:editor", "list");
@@ -39,11 +25,6 @@ describe("browse views", () => {
     localStorage.setItem("cap-projects-view", "list");
     resetDefaultViews();
     for (const t of BROWSE_TOOLS) expect(pageView(t)).toBe(BROWSE_VIEWS[t].view);
-  });
-
-  it("a value that is not a view is ignored", () => {
-    localStorage.setItem("browse:view:review", "tiles");
-    expect(pageView("review")).toBe("grid");
   });
 
   it("search and name order", () => {

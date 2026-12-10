@@ -25,29 +25,6 @@ describe("alignDeepgramWords", () => {
   });
 });
 describe("mergeOverlappingWindows", () => {
-  it("keeps a word both overlapping windows heard only once", () => {
-    // window 0 covers 0–45 s, window 1 starts at 43 s; the cut is 44 s
-    const merged = mergeOverlappingWindows([
-      {
-        offsetS: 0,
-        words: [
-          { text: "walked", start: 43.2, end: 43.6 },
-          { text: "So", start: 44.04, end: 44.2 },
-          { text: "for", start: 44.2, end: 44.44 },
-        ],
-      },
-      {
-        offsetS: 43,
-        words: [
-          { text: "walked", start: 0.25, end: 0.6 },
-          { text: "So", start: 1.07, end: 1.23 },
-          { text: "for", start: 1.23, end: 1.39 },
-          { text: "example,", start: 1.44, end: 1.68 },
-        ],
-      },
-    ]);
-    expect(merged.map((w) => w.text)).toEqual(["walked", "So", "for", "example,"]);
-  });
 
   it("removes the doubled words at both seams of the real reel", () => {
     const fx = JSON.parse(

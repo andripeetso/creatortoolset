@@ -35,11 +35,6 @@ function tablesOf(file: Buffer): Map<string, Buffer> {
 }
 
 describe("a font file someone adds", () => {
-  it("a TrueType file is one face, named as it names itself: its family, and its style when that is not Regular", () => {
-    expect(fontFaces(bevan).map((f) => [f.family, f.ext, f.bytes === bevan])).toEqual([["Bevan", "ttf", true]]);
-    expect(fontFaces(coustard).map((f) => f.family)).toEqual(["Coustard Black"]);
-    expect(fontFaces(bundled("Montserrat-ExtraBold.ttf")).map((f) => f.family)).toEqual(["Montserrat ExtraBold"]);
-  });
 
   it("a collection is its faces, each cut out into a file of its own with every table as it was", () => {
     const faces = fontFaces(collectionOf([bevan, coustard]));

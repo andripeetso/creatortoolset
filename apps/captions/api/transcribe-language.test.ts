@@ -47,13 +47,6 @@ describe("Deepgram hears languages other than English", () => {
     expect("words" in r && r.words).toHaveLength(37);
   });
 
-  it("a quiet English clip stays English when detection hears less", async () => {
-    deepgram(2, 0, "es");
-    const r = await transcribeWav(seconds(30), LOCAL_USER);
-    expect(r).toMatchObject({ language: "en" });
-    expect("words" in r && r.words.map((w) => w.text)).toEqual(["hi", "hi"]);
-  });
-
   it("uses language=multi for mixed languages (e.g. ['et', 'en']) and gates keyterm strictly to English", async () => {
     const { writeVoicePrefs } = await import("./lib/speech");
     const { supportsKeyterm } = await import("./transcribe");

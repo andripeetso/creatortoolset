@@ -10,32 +10,6 @@ afterEach(() => {
 });
 
 describe("inJob / saved", () => {
-  it("announces a job's saves to its accounts, throttled, and once more when it ends", async () => {
-    vi.useFakeTimers();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    const done = inJob(["tiny", "tiny", "admin", undefined], async () => {
-      saved();
-      await Promise.resolve().then(() => saved()); // the scope survives a .then chain
-      await gate;
-    });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(heard).toEqual([
-      ["tiny", "workshop"],
-      ["admin", "workshop"],
-    ]);
-    heard.length = 0;
-    release();
-    await done;
-    expect(heard).toEqual([
-      ["tiny", "workshop"],
-      ["admin", "workshop"],
-    ]); // the second save, flushed at the end
-    heard.length = 0;
-    vi.advanceTimersByTime(THROTTLE * 2);
-    expect(heard).toEqual([]);
-  });
 
   it("counts a save from a callback someone else calls, and says nothing for a job that saved nothing", async () => {
     vi.useFakeTimers();

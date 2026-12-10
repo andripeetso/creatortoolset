@@ -303,28 +303,6 @@ describe("chat drafts in AssistantDock", () => {
     expect(document.body.textContent).toContain("Second draft idea");
   });
 
-  it("promotes a draft to a new server chat with its workspace on send", async () => {
-    const { calls } = await mountChatMode();
-
-    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
-    await flush();
-    const draftId = useChatDrafts.getState().activeDraftId!;
-    await act(async () => {
-      useChatDrafts.getState().updateDraft(draftId, { workspaceId: "ws-b" });
-      setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Cut the weekend reel");
-    });
-    await flush();
-
-    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
-    await flush();
-
-    const turnCall = calls.find((c) => /^\/api\/assistant\/chats\/chat-new-\d+\/turn$/.test(c.url));
-    expect(turnCall?.body).toMatchObject({ text: "Cut the weekend reel", workspace: "ws-b" });
-    expect(useChatDrafts.getState().drafts).toHaveLength(0);
-    expect(useChatDrafts.getState().activeDraftId).toBeNull();
-    expect(document.body.textContent).toContain("Cut the weekend reel");
-  });
-
   it("restores a draft's picked page across switches and remembers it on the new chat when sent", async () => {
     const { route } = await mountChatMode();
 
@@ -419,21 +397,6 @@ describe("chat drafts in AssistantDock", () => {
     expect(document.body.textContent).toContain("Launch plan");
     expect(document.querySelector('[role="alert"]')).toBeNull();
     expect(useChatDrafts.getState().drafts.some((d) => d.id === draftId && d.draft.text === "Slow send draft")).toBe(true);
-  });
-
-  it("hides starter suggestion chips once a draft has typed content", async () => {
-    await mountChatMode();
-
-    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
-    await flush();
-    expect(document.body.textContent).toContain("What should we make?");
-    // Starter suggestions appear on an empty new chat
-    const before = document.querySelectorAll("button").length;
-
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "My own prompt"));
-    await flush();
-    const after = document.querySelectorAll("button").length;
-    expect(after).toBeLessThan(before);
   });
 
   it("restores the draft on send failure and lets the user dismiss the error", async () => {

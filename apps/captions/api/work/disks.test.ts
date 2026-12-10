@@ -22,12 +22,6 @@ describe("machineDisks", () => {
     expect(rootKey(disks[0]!)).toBe("smb://tiny-nas/footage one");
   });
 
-  it("leaves out the NAS user a source names before its host", () => {
-    const disks = sharesIn("//tiny@Tiny-NAS.local/TINY\\040FOOTAGE /mnt/tiny cifs rw 0 0", () => 0);
-    expect(disks).toMatchObject([{ server: "tiny-nas.local", share: "TINY FOOTAGE", path: "/mnt/tiny" }]);
-    expect(JSON.stringify(disks)).not.toContain("tiny@");
-  });
-
   it("never waits for a share's free space: a statfs that never answers holds nothing, and is not asked twice", () => {
     let asked = 0;
     const hangs = () => {

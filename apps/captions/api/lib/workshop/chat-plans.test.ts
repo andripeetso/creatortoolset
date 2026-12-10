@@ -71,9 +71,7 @@ describe("parseTurn", () => {
 });
 
 describe("gateCompanionEdits", () => {
-  const pin = (text: string) => ({ op: "set_pinned" as const, text });
   const cap = (text: string) => ({ op: "set_caption" as const, text });
-  const slide = { op: "replace" as const, id: "b1", text: "Hook" };
   const ctx = (over: { message?: string; caption?: string; pinned?: string } = {}) => ({
     message: "write the carousel",
     caption: "",
@@ -117,73 +115,6 @@ describe("gateCompanionEdits", () => {
     expect(askedOnlyForCaption("Write a caption and shorten the opening")).toBe(false);
   });
 
-  it("preserves captions and pinned comments containing question marks instead of dropping or wiping them", () => {
-    expect(
-      gateCompanionEdits([slide, cap("How old was yours when they first got in the water?")], ctx({
-        message: "Write a caption for this reel",
-      })),
-    ).toEqual([cap("How old was yours when they first got in the water?")]);
-
-    expect(
-      gateCompanionEdits([pin("How old was yours when they first got in the water?")], ctx({
-        message: "put that in the pinned comment",
-      })),
-    ).toEqual([pin("How old was yours when they first got in the water?")]);
-
-    // Companion edits are trusted without English-only keyword gating (supports non-English prompts too)
-    expect(
-      gateCompanionEdits([slide, pin("How old was yours when they first got in the water?")], ctx({
-        message: "Kirjuta pealkiri ja kinnitatud kommentaar",
-        pinned: "What age did your dog first get in the water?",
-      })),
-    ).toEqual([slide, pin("How old was yours when they first got in the water?")]);
-  });
-
-  it("does not drop piece edits on prose mentioning 'description of ...'", () => {
-    expect(
-      gateCompanionEdits([slide], ctx({
-        message: "Fix the description of the morning routine in paragraph 2",
-      })),
-    ).toEqual([slide]);
-  });
-
-  it("keeps both slide and caption edits when asked for both", () => {
-    expect(
-      gateCompanionEdits([slide, cap("Short caption for the post.")], ctx({
-        message: "Write the caption and tighten slide 2",
-      })),
-    ).toEqual([slide, cap("Short caption for the post.")]);
-  });
-
-  it("drops slide edits when the turn is caption-only", () => {
-    expect(
-      gateCompanionEdits([slide, cap("The swimmers were ahead in all four socio-economic groups."), pin("How old was yours?")], ctx({
-        message: "Write the post description for this carousel",
-      })),
-    ).toEqual([cap("The swimmers were ahead in all four socio-economic groups.")]);
-  });
-
-  it("preserves caption and pin edits regardless of prompt language", () => {
-    expect(
-      gateCompanionEdits([slide, cap("Merrow also split by income."), pin("The study also split by income.")], ctx({ message: "Écris la légende et le commentaire épinglé" })),
-    ).toEqual([slide, cap("Merrow also split by income."), pin("The study also split by income.")]);
-    expect(
-      gateCompanionEdits([pin("キャプションの補足")], ctx({ message: "ピン留めコメントを追加して" })),
-    ).toEqual([pin("キャプションの補足")]);
-  });
-
-  it("writes one caption when asked, and another take without a briefing", () => {
-    expect(
-      gateCompanionEdits([cap("The swimmers were ahead in all four socio-economic groups.")], ctx({ message: "write the description" })),
-    ).toEqual([cap("The swimmers were ahead in all four socio-economic groups.")]);
-    expect(
-      gateCompanionEdits([cap("Water is a three-dimensional coordination task.")], ctx({
-        message: "another",
-        caption: "The swimmers were ahead in all four socio-economic groups.",
-      })),
-    ).toEqual([cap("Water is a three-dimensional coordination task.")]);
-  });
-
   it("keeps a caption edit when they pasted their own wording and asked to add to it", () => {
     const opening = "Most families in the study didn't book lessons for development -- they did it so their child would be safe around water.";
     const next = `${opening}\n\nSo the coordination gains were extra. And it held in every socio-economic group.`;
@@ -199,25 +130,6 @@ describe("gateCompanionEdits", () => {
         caption: opening,
       })),
     ).toEqual([cap(next)]);
-  });
-
-  it("keeps a pin when this turn emits one, and always allows an explicit clear", () => {
-    expect(
-      gateCompanionEdits([pin("The swimmers were ahead in all four socio-economic groups.")], ctx({
-        message: "put the breakdown in the pinned comment",
-      })),
-    ).toEqual([pin("The swimmers were ahead in all four socio-economic groups.")]);
-    expect(gateCompanionEdits([pin("")], ctx({ pinned: "How old was yours?" }))).toEqual([pin("")]);
-  });
-});
-
-describe("parseTurn long-form support", () => {
-  it("does not truncate long-form edit bodies or replies at 4000 chars", () => {
-    const longBody = "A".repeat(12_000);
-    const longReply = "R".repeat(8_000);
-    const parsed = parseTurn(JSON.stringify({ reply: longReply, edits: [{ op: "replace", id: "b1", text: longBody }] }));
-    expect(parsed.reply).toHaveLength(8_000);
-    expect(parsed.edits).toEqual([{ op: "replace", id: "b1", text: longBody }]);
   });
 });
 

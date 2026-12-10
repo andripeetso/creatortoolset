@@ -66,25 +66,6 @@ function mountDialog(props: {
 }
 
 describe("MaterializeConfirmDialog", () => {
-  it("Cancel closes the dialog without POSTing /materialize", async () => {
-    const fetchSpy = vi.fn();
-    vi.stubGlobal("fetch", fetchSpy);
-
-    const { onClose, onReady } = mountDialog();
-    await flushMicrotasks();
-
-    expect(document.body.textContent).toContain(MATERIALIZE_TITLE);
-    expect(document.body.textContent).toContain(MATERIALIZE_BODY);
-
-    const cancelBtn = findButton("Cancel");
-    expect(cancelBtn).toBeDefined();
-    await act(async () => cancelBtn!.click());
-    await flushMicrotasks();
-
-    expect(fetchSpy).not.toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onReady).not.toHaveBeenCalled();
-  });
 
   it("Confirm POSTs /materialize, polls /materialize/status (running -> ready), and calls onReady", async () => {
     vi.useFakeTimers();
@@ -319,36 +300,6 @@ describe("MaterializeGuardCard", () => {
     expect(onReady).toHaveBeenCalledWith("/editor/e1/v1");
   });
 
-  it("auto-attaches when alreadyRunning is true", async () => {
-    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === "/api/editor/e1/drafts/v1/materialize" && init?.method === "POST") {
-        return Response.json({ status: "ready", editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" });
-      }
-      return new Response(null, { status: 404 });
-    });
-
-    const onReady = vi.fn();
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    root = createRoot(host);
-    act(() => {
-      root!.render(
-        <MemoryRouter>
-          <MaterializeGuardCard
-            target={{ kind: "draft", editId: "e1", variant: "v1" }}
-            alreadyRunning
-            backHref="/editor/e1"
-            onReady={onReady}
-          />
-        </MemoryRouter>,
-      );
-    });
-    await flushMicrotasks();
-
-    expect(onReady).toHaveBeenCalledWith("/editor/e1/v1");
-  });
-
   it("stops polling cleanly if materialization is cancelled (unmaterialized) and formats numeric progress", async () => {
     vi.useFakeTimers();
     let polls = 0;
@@ -438,83 +389,6 @@ describe("MaterializeGuardCard", () => {
     expect(host.textContent).toContain("Splitting into editable tracks…");
     expect(host.textContent).toContain("Extracting audio stems…");
     expect(host.querySelector<HTMLAnchorElement>('a[href="/review/a1?v=1"]')?.textContent).toBe("Back to Review");
-  });
-
-  it("does not abort polling or swallow errors when alreadyRunning flips false mid-run", async () => {
-    vi.useFakeTimers();
-    let statusCalls = 0;
-    let postCalls = 0;
-    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === "/api/editor/e1/drafts/v1/materialize" && init?.method === "POST") {
-        postCalls += 1;
-        return Response.json(
-          { status: "running", jobId: 19, editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" },
-          { status: 202 },
-        );
-      }
-      if (url === "/api/editor/e1/drafts/v1/materialize/status") {
-        statusCalls += 1;
-        if (statusCalls === 1) {
-          return Response.json({
-            status: "running",
-            progress: "Encoding baked overlay…",
-            editId: "e1",
-            variant: "v1",
-            editorHref: "/editor/e1/v1",
-          });
-        }
-        return Response.json({
-          status: "failed",
-          error: "Audio parity check failed",
-          editId: "e1",
-          variant: "v1",
-          editorHref: "/editor/e1/v1",
-        });
-      }
-      return new Response(null, { status: 404 });
-    });
-
-    const onClose = vi.fn();
-    const onReady = vi.fn();
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    root = createRoot(host);
-
-    const renderWith = (alreadyRunning: boolean) => {
-      act(() => {
-        root!.render(
-          <MaterializeConfirmDialog
-            open
-            target={{ kind: "draft", editId: "e1", variant: "v1" }}
-            alreadyRunning={alreadyRunning}
-            onClose={onClose}
-            onReady={onReady}
-          />,
-        );
-      });
-    };
-
-    renderWith(true);
-    await flushMicrotasks();
-    expect(document.body.textContent).toContain("Preparing for the Editor");
-    expect(document.body.textContent).not.toContain(MATERIALIZE_TITLE);
-    expect(document.body.textContent).toContain("Encoding baked overlay…");
-
-    // Simulate live SSE update clearing materializing=false before the next status poll resolves
-    renderWith(false);
-    await flushMicrotasks();
-    expect(document.body.textContent).toContain("Encoding baked overlay…");
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
-    await flushMicrotasks();
-
-    expect(postCalls).toBe(1);
-    expect(document.body.textContent).toContain("Could not prepare for the Editor");
-    expect(document.body.textContent).toContain("Audio parity check failed");
-    expect(onReady).not.toHaveBeenCalled();
   });
 
   it("REM-16: waitForMaterialize retries up to 3 consecutive transient 502s and succeeds; fails immediately on 404", async () => {

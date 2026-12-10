@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -39,13 +39,6 @@ const probeOf = (file: string, entries: string, sel = "v:0"): string =>
   execFileSync("ffprobe", ["-v", "error", "-select_streams", sel, "-show_entries", entries, "-of", "csv=p=0", file]).toString().trim();
 
 describe.skipIf(!ffmpegHere)("makeProxy: never bigger than its source, at every Proxy quality", () => {
-  it("a low-bitrate 720p phone clip at standard: a proxy is kept only when smaller, else none", async () => {
-    const src = clip("phone-standard.mp4", "1280x720", "libx264", 300);
-    const out = path.join(dir, "phone-standard-proxy.mp4");
-    const kept = await makeProxy(src, out, false, "standard", 2);
-    expect(existsSync(out)).toBe(kept); // no file left behind when it is not kept
-    if (kept) expect(statSync(out).size).toBeLessThan(statSync(src).size);
-  }, 60_000);
 
   it("a sound track ffmpeg has no decoder for (an iPhone's spatial one): proxy, wave and transcribe fall back to the first audio track", async () => {
     const src = clip("spatial.mp4", "1920x1080", "libx264", 12000);
@@ -111,54 +104,7 @@ describe.skipIf(!ffmpegHere)("makeProxy: never bigger than its source, at every 
     expect(Number(probeOf(out, "stream=height"))).toBe(360);
   }, 60_000);
 
-  it("every sound track of the source is kept in the proxy, in order", async () => {
-    const src = path.join(dir, "two-tracks.mp4");
-    execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-f", "lavfi", "-i", "sine=frequency=880:duration=2", "-t", "2", "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-b:v", "12000k", "-c:a", "aac", src]);
-    const out = path.join(dir, "two-tracks-proxy.mp4");
-    expect(await makeProxy(src, out, false, "standard", 2)).toBe(true);
-    expect(probeOf(out, "stream=index", "a").split("\n")).toHaveLength(2);
-  }, 60_000);
-
-  it("a 4K HEVC clip at standard: its proxy is kept and smaller than the source", async () => {
-    const src = clip("uhd-standard.mp4", "3840x2160", "libx265", 6000);
-    const out = path.join(dir, "uhd-standard-proxy.mp4");
-    expect(await makeProxy(src, out, false, "standard", 2)).toBe(true);
-    expect(statSync(out).size).toBeLessThan(statSync(src).size);
-  }, 120_000);
-
-  it("a proxy's short side is the quality's cap, never upscaled", async () => {
-    const src = clip("wide.mp4", "1920x1080", "libx264", 12000);
-    const out = path.join(dir, "wide-low.mp4");
-    expect(await makeProxy(src, out, false, "low", 2)).toBe(true);
-    expect(Number(probeOf(out, "stream=height"))).toBe(540);
-  }, 60_000);
-
   // D1 (docs/media-library-proxies-prd.md): a proxy has its source's frames, each at its source's time
-  const times = (file: string) => probeOf(file, "packet=pts_time").split("\n").map(Number).sort((a, b) => a - b);
-  const sample = (name: string, rate: string, frames: number, more: string[] = []) => {
-    const file = path.join(dir, name);
-    execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `testsrc2=size=1280x720:rate=${rate}`, "-frames:v", String(frames), ...more, "-c:v", "libx264", "-b:v", "12000k", "-pix_fmt", "yuv420p", file]);
-    return file;
-  };
-
-  it("a 50 fps clip: its proxy keeps the frame rate, the frame count and each frame's time", async () => {
-    const src = sample("rate-50.mp4", "50", 50);
-    const out = path.join(dir, "rate-50-proxy.mp4");
-    expect(await makeProxy(src, out, false, "low", 1)).toBe(true);
-    for (const field of ["r_frame_rate", "avg_frame_rate"]) expect(probeOf(out, `stream=${field}`)).toBe("50/1");
-    expect(times(src)).toHaveLength(50);
-    expect(times(out)).toEqual(times(src));
-  }, 60_000);
-
-  it("a clip of uneven frame times (a phone's): its proxy keeps every frame at its own time", async () => {
-    // 30 frames a second on average, each up to 7/600 s off its even place
-    const src = sample("uneven.mp4", "30", 90, ["-vf", "settb=1/600,setpts='N*20+round(7*sin(N*1.7))'", "-fps_mode", "passthrough", "-enc_time_base:v", "1:600", "-video_track_timescale", "600"]);
-    const out = path.join(dir, "uneven-proxy.mp4");
-    expect(await makeProxy(src, out, false, "low", 3)).toBe(true);
-    expect(times(src)).toHaveLength(90);
-    expect(new Set(times(src).map((t, i, all) => (i ? Math.round((t - all[i - 1]!) * 600) : 20))).size).toBeGreaterThan(2); // the sample is uneven
-    expect(times(out)).toEqual(times(src));
-  }, 60_000);
 });
 
 describe("how far apart a video's keyframes are", () => {

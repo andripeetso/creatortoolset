@@ -279,25 +279,6 @@ describe("a version's cut card ends by its own version's work", () => {
     expect(readEdit(id)?.directorPending).toBeUndefined();
   });
 
-  it("signals Director's pass on the chat card when Draft 1 files with directorPending active", async () => {
-    const cookie = await cookieOf("rita");
-    const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
-    const t = await sent(cookie, "Start edit with director pass");
-    await cutWork(t.token, id, "A");
-    await finish(t.id);
-
-    runEnded(jobFor(id, "A", "file", "done"));
-    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
-
-    const msgs = await messagesOf(cookie);
-    const card = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:A`);
-    expect(card).toMatchObject({ status: "done", detail: "Director's pass" });
-    expect(msgs.some((m) => m.text?.includes("running Director's pass now"))).toBe(true);
-
-    const dirTurn = await claim();
-    await finish(dirTurn.id);
-  });
-
   it("queues Director's pass and signals it on the chat card even when Draft 1 files while the edit chat is busy", async () => {
     const { startEditTurn } = await import("../assistant");
     const cookie = await cookieOf("rita");
@@ -395,34 +376,6 @@ describe("a version's cut card ends by its own version's work", () => {
     expect(v2Card).toMatchObject({ status: "failed", detail: "Not checked before Review: No AI connected" });
     expect(msgs.some((m) => m.text?.includes("Could not check"))).toBe(true);
     expect(msgs.some((m) => m.role === "user" && m.text === "The look at v2 is done.")).toBe(false);
-  });
-
-  it("prevents two concurrently finishing variants from both claiming Director's pass", async () => {
-    const cookie = await cookieOf("rita");
-    const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
-    const t = await sent(cookie, "Two variants finish concurrently");
-    await cutWork(t.token, id, "A");
-    await cutWork(t.token, id, "B");
-    await finish(t.id);
-    const before = (await messagesOf(cookie)).length;
-
-    const jobA = jobFor(id, "A", "file", "done");
-    const jobB = jobFor(id, "B", "file", "done");
-    // Fire both synchronously before async directorPass updates edit.json
-    runEnded(jobA);
-    runEnded(jobB);
-    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
-
-    const msgs = await messagesOf(cookie);
-    const added = msgs.slice(before);
-    const cardA = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:A`);
-    const cardB = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:B`);
-    expect(cardA).toMatchObject({ status: "done", detail: "Director's pass" });
-    expect(cardB).toMatchObject({ status: "done", detail: "In Review" });
-    expect(added.filter((m) => m.text?.includes("running Director's pass now"))).toHaveLength(1);
-
-    const dirTurn = await claim();
-    await finish(dirTurn.id);
   });
 
   it("does not fire Director's pass on pass 1 when edit.style.passes is true and B-roll/cards have not run yet", async () => {

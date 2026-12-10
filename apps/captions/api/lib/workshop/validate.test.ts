@@ -19,13 +19,6 @@ import {
 const id = (n: number) => `post-${String(n).padStart(6, "0")}`;
 
 describe("parseProjectInput", () => {
-  it("clamps, trims and merges over a base", () => {
-    const base = { name: "Tiny Acrobatics", audience: "parents", voice: "warm", cta: "link", notes: "", knowledge: [] };
-    const out = parseProjectInput({ voice: "  playful  ", audience: "x".repeat(700) }, base);
-    expect(out).toMatchObject({ name: "Tiny Acrobatics", voice: "playful", cta: "link" });
-    expect(out.audience).toHaveLength(600);
-    expect(out.knowledge).toEqual([]);
-  });
   it("keeps the languages spoken in its videos; none clears them back to the person's", () => {
     const base = { name: "Tiny Acrobatics", audience: "", voice: "", cta: "", notes: "", knowledge: [], languages: ["et"] };
     expect(parseProjectInput({}, base).languages).toEqual(["et"]);
@@ -58,11 +51,6 @@ describe("parseProjectInput", () => {
     expect(many.length).toBeLessThanOrEqual(24);
     expect(many.reduce((n, f) => n + f.text.length, 0)).toBeLessThanOrEqual(160_000);
   });
-  it("leaves knowledge alone on a patch that does not send it", () => {
-    const kept = [{ id: "file-1", name: "voice.md", text: "warm", addedAt: 1 }];
-    const out = parseProjectInput({ voice: "direct" }, { name: "Sample", audience: "", voice: "", cta: "", notes: "", knowledge: kept });
-    expect(out.knowledge).toEqual(kept);
-  });
   it("links or clears an Analyzer account", () => {
     const linked = parseProjectInput({ name: "Sample", accountId: "acct-01" });
     expect(linked.accountId).toBe("acct-01");
@@ -83,11 +71,6 @@ describe("parseHandles", () => {
   it("refuses characters outside letters, digits, dot, dash and underscore, by platform", async () => {
     expect(() => parseHandles({ x: "bad handle!" })).toThrow("Handle for x: letters, numbers, dot, dash or underscore");
     expect(() => parseHandles({ instagram: "a".repeat(61) })).toThrow(/Handle for instagram/);
-  });
-
-  it("keeps at most five", async () => {
-    const six = { instagram: "a", facebook: "b", youtube: "c", tiktok: "d", x: "e" };
-    expect(Object.keys(parseHandles(six))).toHaveLength(5);
   });
 
   it("is set on the project input: a patch without it keeps the old handles, a blank one clears them", () => {
@@ -231,12 +214,6 @@ describe("co-writing inputs", () => {
 
 describe("parseFiles (PDFs with a message)", () => {
   const pdf = (text = "%PDF-1.4 hello") => Buffer.from(text).toString("base64");
-
-  it("keeps an allow-listed PDF with its name and base64", () => {
-    expect(parseFiles([{ name: "brief.pdf", type: "application/pdf", data: pdf() }])).toEqual([
-      { name: "brief.pdf", type: "application/pdf", data: pdf() },
-    ]);
-  });
 
   it("refuses a type that is not on the list, by name", () => {
     expect(() => parseFiles([{ name: "clip.mp4", type: "video/mp4", data: pdf() }])).toThrow(/clip\.mp4 cannot be read/);

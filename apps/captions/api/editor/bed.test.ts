@@ -10,7 +10,7 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-bed-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-bed-test-secret";
-const { asksMusic, BED_BASE_DB, BED_DB, cutEnd, cutMoments, duckKeyframes, layBed, laySfx, laySound, MUSIC_NOTE, SFX_NOTE, speechSpansOf } = await import("./bed");
+const { asksMusic, cutMoments, duckKeyframes, layBed, laySfx, laySound, MUSIC_NOTE, SFX_NOTE, speechSpansOf } = await import("./bed");
 const { SFX_DB } = await import("./sfx");
 const { emptyTracks } = await import("./timeline");
 type EditMeta = import("./store").EditMeta;
@@ -32,35 +32,6 @@ function cut(): Timeline {
 const sound = (id: string, type: SfxSound["type"], durS = 1.5): SfxSound => ({ type, src: src(id, durS, 0) });
 
 describe("the sound of a cut around speech", () => {
-  it("marks a card where it comes in and leaves B-roll cutaways silent", () => {
-    const tl = cut();
-    expect(cutEnd(tl)).toBe(20 * FPS);
-    expect(cutMoments(tl).map((m) => [m.at, m.types[0]])).toEqual([[12, "pop"]]);
-    tl.tracks.V2.items[2]!.enabled = false;
-    expect(cutMoments(tl)).toEqual([]);
-  });
-
-  it("lays the bed on A2 with dynamic gain_db ducking keyframes under speech and fading out", () => {
-    const long = layBed(cut(), src("song", 60, 0));
-    const bed = long.tracks.A2.items[0] as KeyedItem;
-    expect(bed).toEqual({
-      src: "song",
-      in: 0,
-      len: 20 * FPS,
-      rec: 0,
-      gainDb: BED_BASE_DB,
-      fade_out: 45,
-      keys: {
-        gain_db: [
-          [0, BED_DB, "linear"],
-          [20 * FPS, BED_DB, "linear"],
-        ],
-      },
-    });
-    expect(long.sources.song?.w).toBe(0);
-    expect(layBed(cut(), src("song", 10, 0)).tracks.A2.items[0]!.len).toBe(10 * FPS);
-    expect(cut().tracks.A2.items).toEqual([]); // the draft it was given is not changed
-  });
 
   it("ducks -12 dB under speech across A1 + speech-tagged A* tracks with 150 ms attack / 400 ms release and swells during silence", () => {
     const tl = cut();

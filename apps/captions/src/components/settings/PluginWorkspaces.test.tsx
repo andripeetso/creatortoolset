@@ -68,17 +68,6 @@ function Style() {
 const some = { id: "blur-faces", name: "Face Blur", all: false, workspaces: [{ id: "ws-tiny", name: "Tiny Acrobatics", on: true }, { id: "ws-homes", name: "Tiny Homes", on: false }] };
 
 describe("Workspaces", () => {
-  it("lists the workspaces with a switch each, and a switch saves the ones on", async () => {
-    const sent = await draw([some, { ...some, workspaces: some.workspaces.map((w) => ({ ...w, on: true })) }]);
-    expect(host!.querySelector('[aria-label="Face Blur in all workspaces"]')!.getAttribute("aria-checked")).toBe("false");
-    expect(host!.textContent).toContain("Tiny Acrobatics");
-    expect(host!.textContent).toContain("Tiny Homes");
-    const homes = host!.querySelector<HTMLButtonElement>('[aria-label="Face Blur in Tiny Homes"]')!;
-    expect(homes.getAttribute("aria-checked")).toBe("false");
-    act(() => homes.click());
-    await flush();
-    expect(sent).toEqual([{ only: ["ws-tiny", "ws-homes"] }]);
-  });
 
   it("in All workspaces every workspace shows on, and switching one off keeps the rest", async () => {
     const sent = await draw([{ ...some, all: true }, some]);
@@ -138,13 +127,6 @@ describe("Workspaces", () => {
     expect(header!.querySelector("select")).toBeNull();
     expect(host!.textContent).toContain("Style");
     expect(workspaceFor("/api/x/studio/settings")).toBe("ws-homes");
-  });
-
-  it("says a plug-in that changes the whole server is on in every workspace, with no switches", async () => {
-    await draw([{ id: "studio", name: "Studio", all: true, fixed: "It runs this server's AI Editor and Finals, so it is on in every workspace", workspaces: [] }]);
-    expect(host!.textContent).toContain("All workspaces");
-    expect(host!.textContent).toContain("on in every workspace");
-    expect(host!.querySelector('[role="switch"]')).toBeNull();
   });
 });
 

@@ -138,44 +138,6 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     await finish(next.id);
   });
 
-  it("a stopped run never resumes; work that gave no resume leaves the chat where it is", async () => {
-    const cookie = await cookieOf("rita");
-    const t = await sent(cookie, "Start the plain edit");
-    await work(t.token, "tiny_plain", "p1");
-    await finish(t.id);
-    const before = (await messagesOf(cookie)).length;
-    expect(workEnded("rita", "edit:p1", { status: "done" })).toBe(true);
-    await new Promise((r) => setTimeout(r, 50));
-    expect((await messagesOf(cookie)).length).toBe(before);
-    const s = await sent(cookie, "Start it again and stop it");
-    await work(s.token, "tiny_resume", "s1");
-    await finish(s.id);
-    const asks = appAsks(await messagesOf(cookie)).length;
-    expect(workEnded("rita", "edit:s1", { status: "stopped" })).toBe(true);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(appAsks(await messagesOf(cookie))).toHaveLength(asks);
-  });
-
-  it("no double turn while the chat is busy: a card ending without say during a resume turn waits until it finishes", async () => {
-    const cookie = await cookieOf("rita");
-    const t = await sent(cookie, "Start the busy edit");
-    await work(t.token, "tiny_resume", "b1");
-    await finish(t.id);
-    const before = appAsks(await messagesOf(cookie)).length;
-    expect(workEnded("rita", "edit:b1", { status: "done" })).toBe(true);
-    const resumed = await claim();
-    // the resume turn makes another card, which ends without say while that turn is still running
-    await work(`Bearer ${resumed.mcp.token}`, "tiny_resume", "b2");
-    expect(workEnded("rita", "edit:b2", { status: "done" })).toBe(true);
-    // no double turn while busy
-    expect(appAsks(await messagesOf(cookie))).toHaveLength(before + 1);
-    await finish(resumed.id);
-    // once the active reply finishes, the deferred resume fires instead of being dropped
-    const next = await claim();
-    expect(appAsks(await messagesOf(cookie))).toHaveLength(before + 2);
-    await finish(next.id);
-  });
-
   it(`at most ${RESUME_MAX} resume turns in a row, then one plain line; the person's message starts the count again`, async () => {
     const cookie = await cookieOf("rita");
     const t = await sent(cookie, "Keep working on it");

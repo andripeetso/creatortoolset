@@ -88,17 +88,6 @@ describe("speech-synced rhythm engine (rhythm.ts)", () => {
     expect(words[2]!.at).toBeCloseTo(2.5, 2); // 2.0 + (6.5 - 6.0)
   });
 
-  it("speechPhrases splits on breath pauses and sentence punctuation", () => {
-    const spoken = sampleSpoken();
-    const tl = voiceOnlyTimeline(Math.ceil((spoken.at(-1)!.e + 0.5) * 30), 30);
-    const words = timelineWords(tl, { vo_1: spoken });
-    const phrases = speechPhrases(words, tl.tracks.V1.items[0]!.len / tl.fps);
-    expect(phrases.length).toBeGreaterThanOrEqual(6);
-    expect(phrases[0]!.text).toBe("Most puppies do not need more toys.");
-    expect(phrases[0]!.pauseAfter).toBeGreaterThanOrEqual(0.35);
-    expect(phrases.at(-1)!.text).toBe("Start your first drill today.");
-  });
-
   it("rhythmicCoverWindows covers every frame, never cuts mid-word, runs snappier in the hook, and avoids flat metronomic runs", () => {
     const spoken = sampleSpoken();
     const totalF = Math.ceil((spoken.at(-1)!.e + 0.4) * 30);

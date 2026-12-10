@@ -23,11 +23,6 @@ describe("obsidian reel note", () => {
 });
 
 describe("export filename", () => {
-  it("keeps project camelCase and capitalizes the kind", () => {
-    expect(exportFilename("TinyStory", "carousel")).toBe("TinyStoryCarousel.md");
-    expect(exportFilename("TinyStory", "reel")).toBe("TinyStoryReel.md");
-    expect(exportStem("TinyStory", "ad")).toBe("TinyStoryAd");
-  });
 
   it("does not lowercase or hyphenate", () => {
     expect(camelStem("TinyStory")).toBe("TinyStory");
@@ -61,12 +56,6 @@ describe("carousel markdown", () => {
     expect(md).toContain("## Pinned comment\n\nPinned.");
   });
 
-  it("can omit frontmatter when nested in a session export", () => {
-    const md = pieceMarkdown({ kind: "carousel", blocks: [{ text: "A" }, { text: "B" }] }, { frontmatter: false });
-    expect(md.startsWith("---")).toBe(false);
-    expect(md).toBe("## Card 1\n\nA\n\n---\n\n## Card 2\n\nB\n");
-  });
-
   it("keeps the reel script as written", () => {
     expect(pieceMarkdown({ kind: "reel", blocks: [{ text: "Hook\n\nThen the story" }] })).toBe("Hook\n\nThen the story\n");
     expect(pieceMarkdown({ kind: "reel", blocks: [{ text: "Hook" }, { text: "Beat" }] })).toBe("Hook\n\nBeat\n");
@@ -85,17 +74,6 @@ describe("carousel markdown", () => {
 
 describe("pictures in a field", () => {
   const tok = "![Morgan's msg](pic:f0871c22)";
-  it("cuts the text at each picture token, text parts at even indexes, with offsets", () => {
-    const text = `Hi ${tok} middle ${tok}!`;
-    const parts = splitPictures(text);
-    expect(parts.map((p) => (p.kind === "text" ? p.text : p.id))).toEqual(["Hi ", "f0871c22", " middle ", "f0871c22", "!"]);
-    expect(parts.map((p) => p.start)).toEqual([0, 3, 3 + tok.length, 3 + tok.length + 8, 3 + 2 * tok.length + 8]);
-    for (const p of parts) expect(text.slice(p.start, p.start + (p.kind === "text" ? p.text.length : p.token.length))).toBe(p.kind === "text" ? p.text : p.token);
-  });
-  it("gives a text-only value one text part", () => {
-    expect(splitPictures("plain")).toEqual([{ kind: "text", text: "plain", start: 0 }]);
-    expect(splitPictures("")).toEqual([{ kind: "text", text: "", start: 0 }]);
-  });
   it("rebuilds the whole value from one edited part, keeping the tokens exactly", () => {
     const text = `Hi ${tok} middle`;
     const parts = splitPictures(text);

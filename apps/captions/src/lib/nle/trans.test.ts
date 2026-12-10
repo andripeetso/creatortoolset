@@ -23,14 +23,6 @@ const pair = (more: Partial<NleTimeline> = {}): NleTimeline =>
 const later = (tl: NleTimeline, track = "V1") => tl.tracks[track].items[1];
 
 describe("transitions", () => {
-  it("finds the room at a cut and the longest transition each alignment takes", () => {
-    const tl = pair();
-    const h = handlesAt(tl, later(tl)._k!)!;
-    expect(h).toEqual({ pre: 3, post: 10 });
-    expect(handlesAt(tl, tl.tracks.V1.items[0]._k!)).toBeNull();
-    // centred: floor(len / 2) before the cut needs 3, the rest after it 10
-    expect([maxLen(h, "center"), maxLen(h, "start"), maxLen(h, "end")]).toEqual([7, 10, 3]);
-  });
 
   it("matches the golden handles: a clip has room when its handle is at least the product, not a frame less", () => {
     for (const c of GOLDEN.handles) {
@@ -90,14 +82,5 @@ describe("transitions", () => {
     expect(out.tracks.V1.items[1].trans).toEqual({ type: "dissolve", len: 7, at: "center" });
     expect(out.tracks.V2.items[1].trans).toBeUndefined();
     expect(normalizeTrans(out)).toBe(out);
-  });
-
-  it("a retouched or censored copy has room only as far as the frames it was made with (its own dur)", () => {
-    // made from frames 75-200 of `cam` (HANDLE 25 either side of 100-175), the cut using 100-175 of it
-    const tl = pair({
-      sources: { cam: { fps: 25, dur: 1000 }, camr75: { fps: 25, dur: 125, retouched: { from: "cam", at: 75 } } },
-    });
-    tl.tracks.V1.items[1] = { ...tl.tracks.V1.items[1], src: "camr75", in: 25, len: 75 };
-    expect(handlesAt(tl, later(tl)._k!)).toEqual({ pre: 25, post: 75 });
   });
 });

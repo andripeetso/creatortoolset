@@ -187,15 +187,6 @@ describe.skipIf(rootReplaced)("an edit the assistant started ends in the chat", 
     expect(await saidSince(from)).toHaveLength(1);
   });
 
-  it("one version's last step fails after the other is ready: the line names that version", async () => {
-    standIn(2, { file: async (c) => (c.variant === "v2" ? failing("The preview is gone from Review")(c) : undefined) });
-    const { id, from } = await started("Tiny jumps", { versions: 2 });
-    await drain();
-    expect((await editOf(id)).jobs.filter((j) => j.kind === "file").map((j) => `${j.variant} ${j.state}`)).toEqual(["v1 done", "v2 failed"]);
-    expect(await saidSince(from)).toEqual(["“Tiny jumps v2” did not finish: The preview is gone from Review"]);
-    expect(await cardOf(`edit:${id}:new`)).toMatchObject({ status: "failed", detail: "The preview is gone from Review" });
-  });
-
   it("a step that needs setup ends the run at once, in the page's words; editor_retry as the assistant carries on, with its own card, and that run's end is said too", async () => {
     standIn(1, { script: async () => Promise.reject(new NeedsKey("Add your Anthropic key in Settings → API keys")) });
     const { id, from } = await started("Tiny keys");

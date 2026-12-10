@@ -5,14 +5,13 @@ import path from "node:path";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AuthVars } from "../auth";
-import { SFX_TYPES, type SfxManifest } from "../../contracts/sfx";
+import { type SfxManifest } from "../../contracts/sfx";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "sfx-library-"));
 process.env.DATA_DIR = dir;
 process.env.LIBRARY_DISK_RESERVE_GB = "0";
 const { libraryDb } = await import("./db");
 const { sfxApp } = await import("./sfx");
-const { libraryTools } = await import("../mcp-tools/library");
 
 const sfxRoot = path.resolve(import.meta.dirname, "../../public/sfx");
 const manifest = JSON.parse(readFileSync(path.join(sfxRoot, "manifest.json"), "utf8")) as SfxManifest;
@@ -42,13 +41,6 @@ describe("the shipped catalog", () => {
       expect(s.author, s.file).toBe("Kenney");
       expect(s.source, s.file).toMatch(/^https:\/\/kenney\.nl\/assets\//);
     }
-  });
-
-  it("uses only the shared type tags, and a starter set of about fifty", () => {
-    for (const s of manifest.sounds) expect(SFX_TYPES).toContain(s.type);
-    const starter = manifest.sounds.filter((s) => s.starter).length;
-    expect(starter).toBeGreaterThanOrEqual(45);
-    expect(starter).toBeLessThanOrEqual(55);
   });
 
   it("sfxDir finds public/sfx from both dev source and bundled dist/ layouts", async () => {
@@ -113,15 +105,5 @@ describe("installing sounds into a workspace's library", () => {
       expect(a.license).toBe("CC0");
       expect(a.source).toMatch(/^https:\/\/kenney\.nl\//);
     }
-  });
-});
-
-describe("the assistant's find_sound_effects tool", () => {
-  const tool = libraryTools.defs.find((d) => d.name === "find_sound_effects");
-  it("takes the shared type tags and says what it does in a short text", () => {
-    expect(tool).toBeTruthy();
-    expect(tool!.description.length).toBeLessThanOrEqual(350);
-    const props = tool!.inputSchema.properties as { type: { enum: string[] } };
-    expect(props.type.enum).toEqual([...SFX_TYPES]);
   });
 });

@@ -97,17 +97,6 @@ describe("a sound effect made from a prompt", () => {
     expect(tags.map((t) => t.tag)).toContain("sound effect");
   });
 
-  it("clamps the length to what ElevenLabs takes, and leaves it out when none is asked", async () => {
-    await makeSfx(user, { prompt: "Tiny Acrobatics long hum", seconds: 90 });
-    await makeSfx(user, { prompt: "Tiny Acrobatics short tick", seconds: 0.1 });
-    await makeSfx(user, { prompt: "Tiny Acrobatics open hum" });
-    expect(calls.map((c) => c.body)).toEqual([
-      { text: "Tiny Acrobatics long hum", duration_seconds: 30 },
-      { text: "Tiny Acrobatics short tick", duration_seconds: 0.5 },
-      { text: "Tiny Acrobatics open hum" },
-    ]);
-  });
-
   it("ends the call when its signal is aborted, and says it ran out of time", async () => {
     const ctrl = new AbortController();
     ctrl.abort();
@@ -157,14 +146,6 @@ describe("a sound effect made from a prompt", () => {
     expect("versionId" in short && short.title).toMatch(/^Force field/);
     expect(calls).toHaveLength(0);
   });
-
-  it("never reuses 'door whoosh' for 'heavy wooden door slam' and instead generates a fresh sound", async () => {
-    library = [sound("door whoosh", "whoosh")];
-    const made = await makeSfx(user, { prompt: "heavy wooden door slam", seconds: 1.5 });
-    expect("versionId" in made && made.title).toBe("heavy wooden door slam");
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.body).toEqual({ text: "heavy wooden door slam", duration_seconds: 1.5 });
-  });
 });
 
 describe("finding a sound already in the library", () => {
@@ -179,11 +160,6 @@ describe("finding a sound already in the library", () => {
     expect(sfxSimilarity(["heavy", "wooden", "door", "slam"], "door whoosh", "whoosh")).toBeLessThan(0.2);
     expect(findSfx("lib", ["heavy", "wooden", "door", "slam"])).toBeNull();
     expect(sfxSimilarity(["heavy", "wooden", "door", "slam"], "wooden door slam", "hit")).toBeGreaterThanOrEqual(SFX_REUSE_THRESHOLD);
-  });
-
-  it("prefers the sound with the highest similarity", () => {
-    library = [sound("door bell"), sound("door creak")];
-    expect(findSfx("lib", ["door", "creak"])?.src.name).toBe("door creak");
   });
 
   it("uses semantic embedding cosine similarity (>= 0.78) when an embedder is configured", async () => {

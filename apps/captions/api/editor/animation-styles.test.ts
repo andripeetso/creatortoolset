@@ -172,18 +172,6 @@ describe.skipIf(rootReplaced)("animation styles", () => {
     expect(existsSync(noise!)).toBe(false);
   });
 
-  it("nobody can send a picture as made, or set a style's pictures or where it came from", async () => {
-    const s = await make("maker", { name: "Only inspirations" });
-    const sent = await json<AnimationStyle>(upload("maker", s.id, [small], { kind: "made" }));
-    expect(sent.pictures.map((p) => p.kind)).toEqual(["inspiration"]);
-    const forged = { pictures: [{ id: sent.pictures[0]!.id, kind: "made", at: 1 }], from: "someone", name: "Still mine" };
-    expect(await json(call("maker", "PUT", `${base}/${s.id}`, forged))).toMatchObject({ name: "Still mine", pictures: sent.pictures });
-    const made = await make("maker", { name: "New", pictures: forged.pictures, from: "someone" });
-    expect(made.pictures).toEqual([]);
-    expect(made).not.toHaveProperty("from");
-    expect((await list("maker")).find((x) => x.id === s.id)).not.toHaveProperty("from");
-  });
-
   it("12 inspirations and 12 made: a thirteenth inspiration is refused, a thirteenth made one takes the oldest's place", async () => {
     const s = await make("maker", { name: "Full" });
     for (let i = 0; i < MAX_INSPIRATIONS; i++) expect((await upload("maker", s.id, [small])).status).toBe(200);

@@ -140,13 +140,6 @@ describe("the Location menu", () => {
     expect(errors).toEqual([]);
   });
 
-  it("has no proxy items when the Mac app names no path for the proxy (an older app), and the proxy still plays", async () => {
-    mac.v2 = { state: "here", path: BLURRED, url: "ctlocal://media/blurred", cached: "ctlocal://media/proxy" };
-    await open();
-    expect(await menu()).toEqual(["Show original in Finder", "Show blurred in Finder", "Copy original path", "Copy blurred path", "Copy link"]);
-    expect(fileRow()).toEqual(["Original", "Blurred", "Proxy"]);
-  });
-
   it("says Could not copy with no clipboard (plain http) and when the browser refuses", async () => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
     await open();

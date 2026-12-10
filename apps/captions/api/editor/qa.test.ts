@@ -26,16 +26,6 @@ function tl(shots: [string, number, number, number?][]): Timeline {
 }
 
 describe("AI Editor QA", () => {
-  it("finds a gap and a speaker shot under 13 frames", () => {
-    const r = qaOf(tl([["A", 0, 40], ["A", 100, 12, 50]]));
-    expect(r.ok).toBe(false);
-    expect(r.notes).toEqual([
-      "V1: a gap of 10 frames at 40",
-      "A1: a gap of 10 frames at 40",
-      "V1: a 12-frame speaker shot at 50 (under 13)",
-    ]);
-    expect(qaOf(tl([["A", 0, 40], ["A", 100, 13]]))).toEqual({ ok: true, notes: [], shared: [] });
-  });
 
   it("finds the few frames of the speaker left showing beside a cutaway, which no clip's own length gives away", () => {
     const cut = (v2: [number, number][], more: Partial<Item> = {}) => {

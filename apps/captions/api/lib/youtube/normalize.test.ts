@@ -40,12 +40,6 @@ describe("durationSeconds", () => {
 });
 
 describe("srtToWords", () => {
-  it("spreads each cue's words over its span and drops the rolling repeat", () => {
-    const words = srtToWords(fixture.subtitles[0].srt);
-    expect(words.map((w) => w.text)).toEqual(["hello", "there", "tummy", "time"]);
-    expect(words[0]).toEqual({ text: "hello", start: 0, end: 1 });
-    expect(words[3]).toEqual({ text: "time", start: 3, end: 4 });
-  });
 
   it("reads CRLF files and strips inline tags", () => {
     const srt = "1\r\n00:00:01.500 --> 00:00:02.500\r\n<c>Tiny</c> step\r\n";

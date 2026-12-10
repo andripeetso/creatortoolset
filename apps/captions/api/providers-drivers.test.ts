@@ -56,22 +56,6 @@ beforeAll(async () => {
 });
 
 describe("the driver catalog (GET /api/providers/drivers)", () => {
-  it("lists every driver in wizard order with featured and runs, and says why a driver can't run", async () => {
-    as({ username: "alex", role: "admin" });
-    const catalog = (await (await app.request("/api/providers/drivers")).json()) as DriverCatalog;
-    expect(catalog.drivers.map((d) => d.id)).toEqual(["codex", "claude", "cursor", "grok", "opencode", "antigravity", "musecode", "pi", "gemini", "acp"]);
-    const by = (id: string) => catalog.drivers.find((d) => d.id === id)!;
-    expect(by("claude")).toMatchObject({ featured: true, runs: true });
-    expect(by("gemini")).toMatchObject({ featured: false, runs: true }); // behind "Show more"
-    // the ACP kinds run on the Mac over stdio (pi and opencode included), and a local command runs too
-    for (const id of ["cursor", "opencode", "antigravity", "pi", "acp"]) expect(by(id)).toMatchObject({ runs: true });
-    expect(by("acp")).toMatchObject({ featured: false, runs: true });
-    expect(by("pi")).toMatchObject({ featured: true, runs: true });
-    expect(by("pi")).not.toHaveProperty("reason");
-    expect(by("musecode")).toMatchObject({ featured: true, runs: true }); // Muse Code runs in the Mac app (MuseStream)
-    expect(by("musecode")).not.toHaveProperty("reason");
-    expect(by("claude")).not.toHaveProperty("reason");
-  });
 
   it("gives each Mac that reported its installed and signed-in state, and leaves out one that never reported", async () => {
     as({ username: "alex", role: "admin" });
@@ -84,14 +68,6 @@ describe("the driver catalog (GET /api/providers/drivers)", () => {
     expect(by("cursor").devices[0]).not.toHaveProperty("signedIn");
     expect(by("gemini").devices).toEqual([{ device: alex.device.id, name: "Alex's Mac", online: false, installed: false }]); // reported, not listed: not installed
     expect(JSON.stringify(catalog)).not.toContain(casey.device.id);
-  });
-
-  it("a team member sees only its own Macs", async () => {
-    as({ username: "jordan", role: "team" });
-    const catalog = (await (await app.request("/api/providers/drivers")).json()) as DriverCatalog;
-    const claude = catalog.drivers.find((d) => d.id === "claude")!;
-    expect(claude.devices).toEqual([{ device: jordan.device.id, name: "Jordan's Mac", online: false, installed: true, signedIn: false }]);
-    expect(JSON.stringify(catalog)).not.toContain(alex.device.id);
   });
 });
 

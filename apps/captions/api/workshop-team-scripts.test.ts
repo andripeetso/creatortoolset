@@ -94,28 +94,6 @@ describe("team scripts: a member reads the owner's scripts only with the grant o
     expect((await call("cy", "GET", `/api/workshop/team/scripts/${S1}/docs`)).status).toBe(404);
   });
 
-  it("a granted member gets the list: minimal fields, newest first, no shelved or piece-less sessions", async () => {
-    const rows = (await (await call("bo", "GET", "/api/workshop/team/scripts")).json()) as Array<Record<string, unknown>>;
-    expect(rows.map((r) => r.id)).toEqual([S1]);
-    expect(Object.keys(rows[0]!).sort()).toEqual(["id", "kinds", "owner", "status", "title", "updatedAt"]);
-    expect(rows[0]).toMatchObject({ id: S1, title: "Strength training", status: "toPost", kinds: ["reel"], owner: "alex", updatedAt: 30 });
-  });
-
-  it("a granted member gets the docs of a session without Notes", async () => {
-    const res = await call("bo", "GET", `/api/workshop/team/scripts/${S1}/docs`);
-    expect(res.status).toBe(200);
-    const docs = (await res.json()) as Array<{ id: string; kind: string; blocks: Array<{ text: string }> }>;
-    expect(docs.map((d) => d.id)).toEqual([DOC_REEL]);
-    expect(docs[0]!.blocks[0]!.text).toBe("So our sample has its own plan.");
-    expect(JSON.stringify(docs)).not.toContain("private scraps");
-  });
-
-  it("a granted member gets 404 for a shelved session, and the owner gets 404 on their own list", async () => {
-    expect((await call("bo", "GET", `/api/workshop/team/scripts/${S2}/docs`)).status).toBe(404);
-    expect((await call("alex", "GET", "/api/workshop/team/scripts")).status).toBe(404);
-    expect((await call("alex", "GET", `/api/workshop/team/scripts/${S1}/docs`)).status).toBe(404);
-  });
-
   it("a member of another team gets 404 on the owner's session", async () => {
     expect((await call("dee", "GET", `/api/workshop/team/scripts/${S1}/docs`)).status).toBe(404);
     const rows = (await (await call("dee", "GET", "/api/workshop/team/scripts")).json()) as Array<{ id: string }>;

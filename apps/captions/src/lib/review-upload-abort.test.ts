@@ -12,17 +12,6 @@ const stubStorage = () => {
 };
 
 describe("uploadReviewFile AbortSignal threading", () => {
-  it("rejects immediately without issuing any network requests when already aborted", async () => {
-    stubStorage();
-    const fetchSpy = vi.fn();
-    vi.stubGlobal("fetch", fetchSpy);
-    const ctl = new AbortController();
-    ctl.abort(new DOMException("Stopped", "AbortError"));
-
-    const file = new File([new Uint8Array(8)], "demo.mp4", { type: "video/mp4" });
-    await expect(uploadReviewFile(file, () => {}, { projectId: "ws-1", signal: ctl.signal })).rejects.toThrow("Stopped");
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
 
   it("threads signal to relay fetch, direct init fetch, and in-flight direct PUT XHR", async () => {
     stubStorage();

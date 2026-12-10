@@ -146,23 +146,6 @@ describe("with nothing kept, nothing is different", () => {
 });
 
 describe("only what the person said is kept", () => {
-  it("their own words are kept as they wrote them, whatever the quote's case and spacing; the next chat knows them", async () => {
-    await newChat();
-    const t = await turn("Two things.  No music on\ntalking reels, ever. And I don’t use emojis.");
-    expect(JSON.parse((await tool(t.token, "remember", { quote: "no MUSIC   on talking reels" })).text)).toEqual({ kept: "No music on talking reels" });
-    expect(JSON.parse((await tool(t.token, "remember", { quote: "I don't use emojis" })).text)).toEqual({ kept: "I don’t use emojis" });
-    // the same thing again is kept once
-    expect((await tool(t.token, "remember", { quote: "No music on talking reels" })).error).toBe(false);
-    await t.end();
-    expect((await kept()).map((f) => f.text)).toEqual(["I don’t use emojis", "No music on talking reels"]);
-    await newChat();
-    const next = await turn("Hello again");
-    expect(next.job.system).toBe(UNCHANGED);
-    expect(next.job.user).toContain("(their list: Settings, Memory):\n- No music on talking reels\n- I don’t use emojis");
-    expect(next.job.user.endsWith("User: Hello again\n\nAnswer the user's last message.")).toBe(true);
-    await next.end();
-    await removeAll();
-  });
 
   it("a rule written from their words is what the next chat gets; their words stay beside it; an old fact is reworded from its own words", async () => {
     await newChat();

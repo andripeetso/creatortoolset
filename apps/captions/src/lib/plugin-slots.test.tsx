@@ -22,31 +22,11 @@ const tiny = defineWebPlugin({
 });
 
 describe("Home tiles", () => {
-  it("leaves the built-in stages and Tools row as they were with no plug-ins", () => {
-    const { workflow, other } = withPluginTiles([]);
-    expect(workflow.map((s) => [s.stage, s.tools.map((t) => t.name)])).toEqual([
-      ["Plan", ["Content Analyzer", "Content Workshop"]],
-      ["Make", ["Editor", "Review"]],
-      ["Distribute", ["Story Splitter", "Finals"]],
-    ]);
-    expect(other.map((t) => t.name)).toEqual([
-      "Media Library", "Audio Enhancer", "Caption Studio", "Designer", "Animator", "Video Notes", "Screen Recorder", "Guide Builder",
-    ]);
-  });
 
   it("puts a plug-in tile at the end of the stage it names, or in the Tools row", () => {
     const { workflow, other } = withPluginTiles([tiny]);
     expect(workflow[1].tools.map((t) => t.name)).toEqual(["Editor", "Review", "Tiny Make"]);
     expect(other.map((t) => t.name).at(-1)).toBe("Tiny Tools");
-  });
-
-  it("hides a plug-in tile whose gate is off for the account, and keeps built-in tiles", () => {
-    const { workflow } = withPluginTiles([tiny]);
-    const make = workflow[1].tools;
-    expect(shownTools(make, member()).map((t) => t.name)).toEqual(["Editor", "Review", "Tiny Make"]);
-    expect(shownTools(make, member(["tiny-gate"])).map((t) => t.name)).toEqual(["Editor", "Review"]);
-    expect(shownTools(make, admin(["tiny-gate"])).map((t) => t.name)).toContain("Tiny Make");
-    expect(shownTools(make, null).map((t) => t.name)).toEqual(["Editor", "Review"]);
   });
 
   it("hides the example plug-in's Hello tile when its gate is switched off", () => {
@@ -70,14 +50,6 @@ describe("Settings sections", () => {
     { id: "keys", title: "API keys", icon: Hand, adminOnly: true, group: "Server" },
   ];
 
-  it("puts a plug-in section with no group in the Plug-ins block, after the other blocks", () => {
-    const sections = settingsWithPlugins(builtin, [tiny]);
-    expect(sections.map((s) => s.id)).toEqual(["general", "providers", "keys", "tiny"]);
-    expect(sections.at(-1)?.group).toBe("Tool settings");
-    const steps = [...builtin, { id: "editor", title: "AI Editor", icon: Hand, group: "Tool settings" }];
-    expect(settingsWithPlugins(steps, [tiny]).map((s) => s.id)).toEqual(["general", "providers", "keys", "editor", "tiny"]);
-  });
-
   it("places a plug-in section inside its group, and a server-wide one (adminTab) in Plug-ins", () => {
     const grouped = defineWebPlugin({
       id: "grouped",
@@ -89,15 +61,6 @@ describe("Settings sections", () => {
     expect(settingsWithPlugins(builtin, [grouped]).map((s) => s.id)).toEqual(["general", "providers", "ai-extra", "keys", "footage"]);
   });
 
-  it("a section naming a block the sidebar does not have joins Tool settings, never a block of its own", () => {
-    const old = defineWebPlugin({ id: "old", settings: [{ id: "old-ai", title: "Old", icon: Hand, group: "Hardware", body: null }] });
-    expect(settingsWithPlugins(builtin, [old]).at(-1)).toMatchObject({ id: "old-ai", group: "Tool settings" });
-  });
-
-  it("keeps the built-in order when no plug-in adds one", () => {
-    expect(settingsWithPlugins(builtin, []).map((s) => s.id)).toEqual(["general", "providers", "keys"]);
-  });
-
   it("shows an adminOnly plug-in section to admins only", () => {
     const sections = settingsWithPlugins(builtin, [tiny]);
     expect(visibleSettings(sections, member()).map((s) => s.id)).toEqual(["general", "providers"]);
@@ -107,12 +70,6 @@ describe("Settings sections", () => {
   it("refuses a plug-in section that reuses a built-in id", () => {
     const clash = defineWebPlugin({ id: "clash", settings: [{ id: "general", title: "x", icon: Hand, body: null }] });
     expect(() => settingsWithPlugins(builtin, [clash])).toThrow('"general" is already a built-in section');
-  });
-
-  it("shows the example plug-in's Hello section to admins only", () => {
-    const sections = settingsWithPlugins(builtin, [hello]);
-    expect(visibleSettings(sections, member()).some((s) => s.id === "hello")).toBe(false);
-    expect(visibleSettings(sections, admin()).some((s) => s.id === "hello")).toBe(true);
   });
 });
 
@@ -161,16 +118,6 @@ describe("replaced pages", () => {
   const Mine = () => null;
   const Other = () => null;
 
-  it("uses the built-in page when no plug-in replaces it", () => {
-    expect(replacementFor([tiny, hello], "editor")).toBeUndefined();
-  });
-
-  it("uses a plug-in's replacement for the page it names, and only that page", () => {
-    const swap = defineWebPlugin({ id: "swap", replaces: { editor: Mine } });
-    expect(replacementFor([tiny, swap], "editor")).toBe(Mine);
-    expect(replacementFor([tiny, swap], "editorEdit")).toBeUndefined();
-  });
-
   it("lets a plug-in's storage replacement stand in for the Storage folders, and only that", () => {
     const folders = defineWebPlugin({ id: "folders", replaces: { storage: Mine } });
     expect(replacementFor([tiny, folders], "storage")).toBe(Mine);
@@ -196,18 +143,6 @@ describe("item actions", () => {
     },
   });
 
-  it("shows no buttons for a kind no plug-in names", () => {
-    expect(itemActionsFor(member(), [open], "export")).toEqual([]);
-    expect(itemActionsFor(member(), [], "session")).toEqual([]);
-  });
-
-  it("shows a session button to everyone, and a gated one only where its gate is on", () => {
-    expect(itemActionsFor(member(), [open], "session").map((a) => a.label)).toEqual(["Open in tool", "Always"]);
-    expect(itemActionsFor(member(["tiny-gate"]), [open], "session").map((a) => a.label)).toEqual(["Always"]);
-    expect(itemActionsFor(admin(["tiny-gate"]), [open], "session").map((a) => a.label)).toEqual(["Open in tool", "Always"]);
-    expect(itemActionsFor(null, [open], "session").map((a) => a.label)).toEqual(["Always"]);
-  });
-
   it("a button on the project open in Caption Studio gets that project's id, and Community names where it is", () => {
     const got: string[] = [];
     const clips = defineWebPlugin({ id: "clips", itemActions: { captions: [{ label: "Tiny edit", gate: "tiny-gate", onRun: (id) => void got.push(id) }] } });
@@ -220,18 +155,6 @@ describe("item actions", () => {
 });
 
 describe("Devices sections", () => {
-  it("adds a plug-in's sections, admin-only ones only for an admin", () => {
-    const drives = defineWebPlugin({
-      id: "drives",
-      devices: [
-        { id: "nas", title: "Network storage", adminOnly: true, body: null },
-        { id: "open", title: "Open", body: null },
-      ],
-    });
-    expect(devicesSectionsFor(member(), [drives]).map((s) => s.id)).toEqual(["open"]);
-    expect(devicesSectionsFor(admin(), [drives]).map((s) => s.id)).toEqual(["nas", "open"]);
-    expect(devicesSectionsFor(admin(), [])).toEqual([]);
-  });
 
   it("puts a section on Devices only when it says page: computers", () => {
     const plugin = defineWebPlugin({

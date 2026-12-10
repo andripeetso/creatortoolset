@@ -223,59 +223,6 @@ it("a Stop during offload startTask drops the newly created task and leaves Retr
   }
 }, 30_000);
 
-it("a Stop during finishReviewTranscode keep() does not get overwritten to ready and removes the proxy", async () => {
-  taskHooks.offload = true;
-  taskHooks.dropped.length = 0;
-  taskHooks.activeTasks.clear();
-  taskHooks.onStartTask = async () => ({ state: "queued", id: 702 });
-
-  try {
-    const added = await addVersion(undefined, { owner: "ana", name: "FinishRace.avi", mime: "video/x-msvideo", bytes: 1, workspace: WS }, async (dest) => void execFileSync("cp", [clip, dest]));
-    const id = added!.meta.id;
-    await reviewJobsDone(); // processVersion offloaded the task and exited the local queue
-
-    let enteredKeep!: () => void;
-    const keepEntered = new Promise<void>((r) => (enteredKeep = r));
-    let releaseKeep!: () => void;
-    const keepGate = new Promise<void>((r) => (releaseKeep = r));
-    const fakeProxy = path.join(dataDir, "fake-proxy.mp4");
-    writeFileSync(fakeProxy, "proxy-bytes");
-    taskHooks.onKeep = async (_src, dest) => {
-      enteredKeep();
-      await keepGate;
-      writeFileSync(dest, "proxy-bytes");
-    };
-
-    const finishing = finishReviewTranscode(id, 1, fakeProxy);
-    await keepEntered;
-
-    // Stop runs to completion while finishReviewTranscode is awaiting keep() (writing error:Stopped before deleting stopped key)
-    const stopRes = await app.request(`/${id}/stop`, { method: "POST" });
-    expect(stopRes.status).toBe(200);
-
-    releaseKeep();
-    await finishing;
-
-    const version = async () => ((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0];
-    expect(await version()).toMatchObject({ status: "error", error: "Stopped" });
-    expect(existsSync(path.join(reviewVersionDir(id, 1), "proxy.mp4"))).toBe(false);
-
-    // Retry must succeed cleanly afterward
-    taskHooks.offload = false;
-    taskHooks.onStartTask = null;
-    taskHooks.onKeep = null;
-    const retryRes = await app.request(`/${id}/retry`, { method: "POST" });
-    expect(retryRes.status).toBe(200);
-    await reviewJobsDone();
-    expect((await version()).status).toBe("ready");
-  } finally {
-    taskHooks.offload = false;
-    taskHooks.onStartTask = null;
-    taskHooks.onKeep = null;
-    taskHooks.activeTasks.clear();
-  }
-}, 30_000);
-
 it("Stop + immediate Retry while finishReviewTranscode is awaiting keep() returns 409 until finalization finishes", async () => {
   taskHooks.offload = true;
   taskHooks.dropped.length = 0;

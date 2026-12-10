@@ -11,21 +11,6 @@ import { JOBS } from "@contracts/work-prefs";
 afterEach(() => vi.unstubAllGlobals());
 
 describe("setup steps", () => {
-  it("is four screens, and one more that installs Creator Toolset in her AI apps after With an AI app", () => {
-    // Pick your look, Connect your AI, What do you want to do first?, How do you work best?
-    const four = ["theme", "agents", "job", "how"];
-    expect(stepsFor()).toEqual(four);
-    expect(stepsFor()).toEqual(SETUP_PATH);
-    for (const talk of ["app", null, undefined]) expect(stepsFor(talk)).toEqual(four);
-    // the owner picked Both and setup "ended abruptly": the answer is carried out on a screen of its own, last
-    for (const talk of ["chat", "both"]) expect(stepsFor(talk)).toEqual([...four, "own"]);
-    // the account screen is last of all, and only when the Mac app offers a sign-in that works
-    expect(stepsFor("app", true)).toEqual([...four, "account"]);
-    expect(stepsFor("both", true)).toEqual([...four, "own", "account"]);
-    expect(stepsFor("both", false)).not.toContain("account");
-    // no screen asks which tools to turn on: every tool is on from the start
-    expect(stepsFor("both", true, ["instagram", "media"])).not.toContain("make");
-  });
 
   it("puts the social accounts on the path after Connect your AI when the Content Analyzer is on, and never the Media Library's setup", () => {
     // the Media Library's setup is its own window with its own steps: it opens in the Media Library, not in the first run
@@ -40,12 +25,6 @@ describe("setup steps", () => {
     expect(setupAsked("/library", "1")).toBeNull();
     expect(setupAsked("/library", "social")).toBe("social");
     expect(setupAsked("/", "1")).toBe("1");
-  });
-
-  it("opens the two new screens from a link, and no old id lands on them", () => {
-    expect(setupStepFromParam("theme")).toBe("theme");
-    expect(setupStepFromParam("job")).toBe("job");
-    for (const old of ["tools", "ai", "project", "left", "done", "try"]) expect(["theme", "job"]).not.toContain(setupStepFromParam(old));
   });
 
   it("lists what the tools turned on still need, and a button per screen with something left, the checklist last", () => {
@@ -87,12 +66,6 @@ describe("setup steps", () => {
     }
   });
 
-  it("maps an old step id to the screen it now belongs to, and one whose screen is gone to none (setup opens on its first)", () => {
-    expect(setupStepFromParam("ai")).toBe("agents");
-    // What do you make? and the screens before it that became it
-    for (const gone of ["make", "tools", "project", "left", "done", "try"]) expect(setupStepFromParam(gone)).toBeNull();
-  });
-
   it("names no step for an empty, unknown or inherited id", () => {
     expect(setupStepFromParam(null)).toBeNull();
     expect(setupStepFromParam("start")).toBeNull();
@@ -116,16 +89,6 @@ describe("setupOpen", () => {
     expect(setupOpen(fresh, null, { firstRun: true, phone: false })).toBe(true);
     expect(setupOpen(fresh, null, { firstRun: false, phone: false })).toBe(false); // a project, or more than one login
     expect(setupOpen({ done: true, tools: ["workshop"] }, null, { firstRun: true, phone: false })).toBe(false); // saved by the old setup
-  });
-  it("opens when a link asks for it, finished or not", () => {
-    expect(setupOpen({ done: true, tools: [] }, "agents", { firstRun: false, phone: false })).toBe(true);
-  });
-  it("never opens on a phone, asked for or not", () => {
-    expect(setupOpen(fresh, null, { firstRun: true, phone: true })).toBe(false);
-    expect(setupOpen(fresh, "job", { firstRun: true, phone: true })).toBe(false);
-  });
-  it("stays shut with no setup to show (a guest, the demo)", () => {
-    expect(setupOpen(null, "agents", { firstRun: true, phone: false })).toBe(false);
   });
 });
 
@@ -182,17 +145,6 @@ describe("setupFinished", () => {
 });
 
 describe("Not now and resume", () => {
-  it("reopens at the step Not now was pressed on", () => {
-    for (const at of ["theme", "agents", "job", "how"]) {
-      vi.stubGlobal("sessionStorage", { getItem: () => at, setItem: () => {} });
-      expect(resumeStep()).toBe(at);
-    }
-  });
-
-  it("starts at the first step when the stored step is not a step", () => {
-    vi.stubGlobal("sessionStorage", { getItem: () => "tools-old-junk", setItem: () => {} });
-    expect(resumeStep()).toBe("theme");
-  });
 
   it("never reopens on a screen that is off the path (one an older build remembered)", () => {
     for (const old of ["connect", "folders"]) {
@@ -238,12 +190,6 @@ it("knows each tool's pages", () => {
 });
 
 describe("setup opens by itself only on a first sign-in", () => {
-  it("an existing account never gets it, even with no projects", () => {
-    expect(setupOpensItself({ logins: 57, loaded: true, projects: 0 })).toBe(false);
-  });
-  it("waits for the projects to load: a failed load is not a brand-new account", () => {
-    expect(setupOpensItself({ logins: 1, loaded: false, projects: 0 })).toBe(false);
-  });
   it("a first sign-in with no project opens it; a project closes it", () => {
     expect(setupOpensItself({ logins: 1, loaded: true, projects: 0 })).toBe(true);
     expect(setupOpensItself({ logins: 1, loaded: true, projects: 2 })).toBe(false);

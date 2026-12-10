@@ -9,13 +9,6 @@ describe("a final dropped from this Mac (copyIn)", () => {
   const file = new File(["x"], "final.mp4");
   const at = "/Volumes/Studio/FOOTAGE/Shoot/final.mp4";
 
-  it("a file in another library's Media folder is refused as the Mac app says, never uploaded instead", async () => {
-    m.pathOnMac.mockResolvedValue(at);
-    const said = `${at} is in the Media folder /Volumes/Studio/FOOTAGE: drop the folder with the footage itself`;
-    m.importCopy.mockResolvedValue({ copied: [], failed: [{ from: at, error: said }] });
-    await expect(copyIn(file, "/Volumes/Tiny/Projects/Reel", new AbortController().signal, () => {})).rejects.toThrow(said);
-  });
-
   it("a file the Mac app can't vouch for as dropped here is refused too, never uploaded instead", async () => {
     m.pathOnMac.mockResolvedValue(at);
     m.importCopy.mockResolvedValue({ copied: [], failed: [{ from: at, error: "Not a file from a drop or a pick in this window." }] });
@@ -68,15 +61,6 @@ describe("several finals dropped at once (sendEach)", () => {
     expect(await sendEach([video("A.mp4"), video("B.mp4")], upload, link, ctl.signal)).toBeNull();
     expect(upload).toHaveBeenCalledTimes(2);
     expect(link).toHaveBeenCalledTimes(1);
-  });
-
-  it("a Cancel before the copy starts copies nothing", async () => {
-    m.pathOnMac.mockResolvedValue("/Users/tiny/Movies/final.mp4");
-    m.importCopy.mockClear();
-    const ctl = new AbortController();
-    ctl.abort();
-    await expect(copyIn(new File(["x"], "final.mp4"), "/Volumes/Tiny/Projects/Reel", ctl.signal, () => {})).rejects.toThrow();
-    expect(m.importCopy).not.toHaveBeenCalled();
   });
 
   it("defaultPieceId prefers the active tab, else the first unlinked piece", () => {

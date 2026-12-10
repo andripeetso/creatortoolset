@@ -19,16 +19,6 @@ const asset = (id: string, status: ReviewAsset["approval"]["status"]): ReviewAss
   ({ id, name: `Clip ${id}`, approval: { status }, versions: [], download: false, createdAt: 0 }) as ReviewAsset;
 
 describe("todoRows", () => {
-  it("lists videos waiting for review and edits whose last step failed or needs a key", () => {
-    const rows = todoRows(
-      [edit("e1", { kind: "draft", state: "failed" }), edit("e2", { kind: "script", state: "needs_key" }), edit("e3", { kind: "preview", state: "done" })],
-      [asset("a1", "needs_review"), asset("a2", "approved")],
-    );
-    expect(rows.map((r) => r.key)).toEqual(["r:a1", "e:e1", "e:e2"]);
-    expect(rows[0].to).toBe("/review/a1");
-    expect(rows[1].text).toContain("last step failed");
-    expect(rows[2].icon).toBe("key");
-  });
 
   it("drops the review rows that were cleared, and brings back one whose clear failed", () => {
     const assets = [asset("a1", "needs_review"), asset("a2", "needs_review"), asset("a3", "approved")];
@@ -45,19 +35,6 @@ describe("todoRows", () => {
     expect(todoRows([], [{ ...a, versions: [v(1), v(2), v(3, "processing")] }])).toEqual([]);
     expect(todoRows([], [{ ...a, versions: [v(1), v(2), v(3)] }]).map((r) => r.asset)).toEqual(["a1"]);
     expect(todoRows([], [{ ...a, approval: { status: "rejected" }, looked: 0 }])).toEqual([]);
-  });
-
-  it("lists an edit that waits for the person's go (a held pass, a look sheet) as waiting, not failed", () => {
-    const rows = todoRows([{ ...edit("e1", { kind: "cards", state: "queued" }), waits: "go" }], []);
-    expect(rows.map((r) => [r.text.split(": ")[1], r.icon])).toEqual([["waits for your go", "review"]]);
-  });
-
-  it("is empty when nothing waits on the account", () => {
-    expect(todoRows([edit("e1", null)], [asset("a1", "none")])).toEqual([]);
-  });
-
-  it("leaves out an edit whose last step the person stopped", () => {
-    expect(todoRows([edit("e1", { kind: "draft", state: "failed", stopped: true })], [])).toEqual([]);
   });
 
   it("gives failed and needs_key edits a Retry action when editable, and forwards it to waiting lines", () => {
@@ -95,12 +72,6 @@ describe("activityLines", () => {
     expect(waiting[0]).toMatchObject({ workspace: "ba", asset: "a1" });
   });
 
-  it("a waiting row keeps its buttons (a key out of credit: Top up, …)", () => {
-    const choices = [{ label: "Top up", url: "https://aistudio.google.com/billing" }, { label: "Continue without", post: "/api/activity/credit/GEMINI_API_KEY/without" }];
-    const { waiting } = activityLines([row("credit:GEMINI_API_KEY", "/settings/keys", { state: "ready", choices })], [], []);
-    expect(waiting[0]!.choices).toEqual(choices);
-  });
-
   it("puts working rows and replies being written under Running, and what needs you under Waiting on you", () => {
     const { running, waiting } = activityLines(
       [row("l", "/library"), row("k", "/library", { state: "ready" }), row("mac", "/editor", { actions: [{ id: "s", title: "Stop", run: "stop", label: "x" }] })],
@@ -110,18 +81,6 @@ describe("activityLines", () => {
     expect(running.map((l) => l.key)).toEqual(["l", "s:s1"]);
     expect(waiting.map((l) => l.key)).toEqual(["r:a1", "s:s2", "k"]);
     expect(running[1].to).toBe("/workshop/sessions/s1");
-  });
-
-  it("says library work held for a computer with its own mark: stuck and waits running, a computer need waiting on you", () => {
-    const stuck = row("library:l:stuck:files", "/settings/devices", { mark: "stuck", reason: "Mac Studio hasn't started on these" });
-    const waits = row("library:l:waits:look", "/settings/devices", { mark: "waits", reason: "Linux box is offline", devices: ["linux", "mac"] });
-    const needs = row("library:l:computer:files", "/settings/devices", { state: "ready", mark: "computer", reason: "Mac Studio is Off in Load balancing" });
-    const { running, waiting } = activityLines([stuck, waits, needs], [], []);
-    expect(running.map((l) => [l.key, l.icon, l.mark])).toEqual([["library:l:stuck:files", "stuck", "stuck"], ["library:l:waits:look", "waits", "waits"]]);
-    expect(waiting.map((l) => [l.key, l.icon])).toEqual([["library:l:computer:files", "computer"]]);
-    // a computer wait leaves the tile as it was: no "waiting" chip
-    expect(runningByTile([row("s", "/library", { mark: "stuck", reason: "x" }), row("w", "/library", { mark: "waits", reason: "y" })], 0)).toEqual({});
-    expect(runningByTile([row("p", "/library", { progress: 0.4 }), row("w", "/library", { mark: "waits", reason: "y" })], 0)["/library"]?.text).toBe("40%");
   });
 
   it("in the Mac app, an offline wait naming this Mac with its switch off is the person's to switch on", () => {

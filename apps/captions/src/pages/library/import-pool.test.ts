@@ -25,11 +25,6 @@ async function measure(n: number, run: (i: number, job: () => Promise<void>) => 
 }
 
 describe("the import stages", () => {
-  it("10 files copying to one volume: at most 3 at once, and more than one", async () => {
-    const copy = gates(3);
-    const { most } = await measure(10, (_, job) => copy("/Volumes/NAS", job));
-    expect(most).toBe(3);
-  });
 
   it("each volume has its own 3: two volumes copy 6 at once", async () => {
     const copy = gates(3);

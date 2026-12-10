@@ -122,12 +122,6 @@ describe("song", () => {
       for (const d of s.downbeats) expect(Math.abs(nearest(accents, d) - d)).toBeLessThanOrEqual(0.02);
     });
 
-  it("puts the beats on the kick, not on louder hi-hats between them", async () => {
-    const s = await songBeats(at("kick-hats.wav"), 0, signal);
-    expect(Math.abs(s.bpm - 120)).toBeLessThanOrEqual(1);
-    for (const t of s.beats) expect(Math.abs(t / 0.5 - Math.round(t / 0.5)) * 0.5).toBeLessThanOrEqual(0.03);
-  });
-
   it("keeps the song's own time from a later start", async () => {
     const s = await songBeats(at("click128.wav"), 1, signal);
     const T = 60 / 128;

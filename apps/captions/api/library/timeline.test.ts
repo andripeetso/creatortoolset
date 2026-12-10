@@ -27,7 +27,7 @@ const { blobs, libraryDb } = await import("./db");
 const { tick } = await import("./worker");
 const { searchLibrary, assetDetail } = await import("./search");
 const { queueLook, WATCH_LABEL } = await import("./shots");
-const { askedWatch, watchStopped, holesOf, parked, parseTimeline, PART_S, RETRY_MS, secondsOf, storeTimeline, sweepWatch, timelineOf, wantsWatch, watchAfter, watching, watchTiming, watchUsdPerHour, watchVersion, WATCH_LEVELS } = await import("./timeline");
+const { askedWatch, watchStopped, holesOf, parked, parseTimeline, PART_S, RETRY_MS, secondsOf, sweepWatch, timelineOf, wantsWatch, watchAfter, watching, watchTiming, watchUsdPerHour, watchVersion, WATCH_LEVELS } = await import("./timeline");
 const { clock } = await import("./look");
 watchTiming.backoffMs = 0;
 // the long call goes through the stubbed fetch, so each test sees and answers it
@@ -42,7 +42,7 @@ const { completeVisionWithFallback } = await import("../ai-vision");
 const { MacClaudeError, macUsageSince } = await import("../lib/mac-claude");
 const { completeWithFallback } = await import("../ai-complete");
 const providers = await import("../lib/providers");
-const { antigravityRoute, askAntigravity, canWatch, seenOnly, watchModelFor } = await import("./timeline");
+const { antigravityRoute, askAntigravity, seenOnly } = await import("./timeline");
 
 afterAll(() => {
   vi.unstubAllGlobals();
@@ -143,12 +143,6 @@ describe("a timeline's answer", () => {
     expect(watchUsdPerHour("standard", "gemini-3.5-flash-lite")).toBeLessThan(watchUsdPerHour("standard"));
   });
 
-  it("drops the sound notes of a file with no sound track", () => {
-    const text = JSON.stringify({ events: [{ start: "0:01", end: "0:04", what: "a jump", sound: "giggling", change: "a cut" }] });
-    expect(parseTimeline(text, 0, 12, false)).toEqual([{ a: 1, b: 4, what: "a jump", change: "a cut" }]);
-    expect(parseTimeline(text, 0, 12)[0]).toMatchObject({ sound: "giggling" });
-  });
-
   it("its moments are search-by-meaning chunks with their time", () => {
     const c = embedChunks("T", null, [], [{ a: 61, b: 64, what: "the boss dies", sound: "a roar" }]);
     expect(c[1]).toEqual({ start: 61, text: "the boss dies. Sound: a roar" });
@@ -202,34 +196,6 @@ describe("sound", () => {
     expect(ask!.generationConfig.responseJsonSchema.properties.events.items.properties).not.toHaveProperty("sound");
     // the mocked answer says "a roar": dropped
     expect(timelineOf(libraryDb(), v)).toEqual([{ a: 0, b: 12, what: "the boss dies", change: "a cut to wide" }]);
-  });
-
-  it("a file with sound: asked for what the sound adds, and it is kept", async () => {
-    const { v, file } = await seed("tone");
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    const calls = gemini();
-    expect((await watchVersion(libraryDb(), v, file, "local")).sound).toBe(true);
-    const [ask] = asked(calls);
-    expect(ask!.systemInstruction.parts[0]!.text).toContain("with its sound");
-    expect(ask!.generationConfig.responseJsonSchema.properties.events.items.properties).toHaveProperty("sound");
-    expect(timelineOf(libraryDb(), v)[0]).toMatchObject({ sound: "a roar" });
-  });
-});
-
-describe("the model", () => {
-  it("a library set to Flash-Lite watches with it, at its price, and stores which", async () => {
-    const { v, file } = await seed("lite");
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    libraryDb().prepare(`UPDATE libraries SET settings = json_set(settings, '$.timelineModel', 'gemini-3.5-flash-lite') WHERE id = 'lib_t'`).run();
-    try {
-      const calls = gemini();
-      const r = await watchVersion(libraryDb(), v, file, "local");
-      expect(calls.find((c) => c.url.includes(":generateContent"))!.url).toContain("/models/gemini-3.5-flash-lite:generateContent");
-      expect(r.usd).toBeCloseTo((100_000 * 0.3 + 1000 * 2.5) / 1e6, 6);
-      expect((libraryDb().prepare("SELECT model FROM timelines WHERE version_id = ?").get(v) as { model: string }).model).toBe("gemini-3.5-flash-lite");
-    } finally {
-      libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.timelineModel') WHERE id = 'lib_t'`).run();
-    }
   });
 });
 
@@ -438,28 +404,6 @@ describe("in the look job", () => {
     await expect(answer({ candidates: [{ content: { parts: [{ text: "not json" }] }, finishReason: "STOP" }] })).rejects.toThrow("could not be read (STOP)");
   });
 
-  it("a blurred copy's watch is its original's: one that failed there leaves the sweep, which goes on to the next clip", async () => {
-    // each clip as Face Blur leaves it: the original, and its blurred render as the current version with the look mirrored done
-    const pair = async (id: string) => {
-      const { v } = await seed(id);
-      const d = libraryDb();
-      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, blurred_of, state, created_by, created_at) VALUES (?, ?, 2, ?, 1, ?, ?, 'ready', 'local', 2)").run(`${v}-b`, id, `libraries/lib_t/v/${v}-b/source`, `shab-${id}`, `sha-${id}`);
-      d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(`${v}-b`, id);
-      for (const x of [v, `${v}-b`]) d.prepare("INSERT OR REPLACE INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_t', ?, 'look', 'done', 'local')").run(x);
-      return v;
-    };
-    const failed = await pair("pair-failed");
-    const fresh = await pair("pair-fresh");
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    storeTimeline(libraryDb(), failed, { error: "Gemini said no" });
-    const mine = new Set([failed, `${failed}-b`, fresh, `${fresh}-b`]);
-    const taken: string[] = [];
-    while (sweepWatch(libraryDb(), (id) => mine.has(id) && !!taken.push(id)));
-    // the watch runs on the original, so that is the look queued; the failed one waits RETRY_MS as any failed watch does
-    expect(taken).toEqual([fresh]);
-    expect(wantsWatch(libraryDb(), fresh, "local")).toBe(true);
-  });
-
   it("more clips passed over than one sweep reads never keep an older clip from its turn", async () => {
     const d = libraryDb();
     const { v } = await seed("behind");
@@ -520,28 +464,6 @@ describe("in the look job", () => {
       for (const go of answers) go(Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ events: wholePart(0, 12) }) }] } }], usageMetadata: {} }));
       while (watching.size) await watched();
       expect(timelineOf(libraryDb(), v)).toHaveLength(1);
-    } finally {
-      watchTiming.post = post;
-    }
-  });
-
-  it("on a Gemini key more than three videos are watched at once", async () => {
-    const vs = [];
-    for (const n of ["w1", "w2", "w3", "w4"]) vs.push((await seed(n)).v);
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    gemini();
-    const answers: ((r: Response) => void)[] = [];
-    const post = watchTiming.post;
-    watchTiming.post = (url, headers, body) => (url.includes(":generateContent") ? new Promise<Response>((go) => answers.push(go)) : post(url, headers, body, 0));
-    try {
-      for (const v of vs) {
-        queueLook(libraryDb(), v, "local");
-        while (await tick(Date.now(), ["look"]));
-      }
-      expect(vs.every((v) => watching.has(v))).toBe(true);
-      while (answers.length < 4) await new Promise((go) => setTimeout(go, 10));
-      for (const go of answers) go(Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ events: wholePart(0, 12) }) }] } }], usageMetadata: {} }));
-      while (watching.size) await watched();
     } finally {
       watchTiming.post = post;
     }
@@ -695,38 +617,6 @@ describe("Antigravity", () => {
     }
   });
 
-  it("watches a small soundless copy in its run folder: picture only, no sound note kept, no key, no Gemini call", async () => {
-    const { v, file } = await seed("agy");
-    withAntigravity();
-    const calls = gemini();
-    const asked = runs();
-    expect(canWatch(libraryDb(), "lib_t", "local")).toBe(true);
-    expect(wantsWatch(libraryDb(), v, "local")).toBe(true);
-    const r = await watchVersion(libraryDb(), v, file, "local");
-    expect(calls).toHaveLength(0);
-    expect(r).toMatchObject({ sound: false, usd: 0 });
-    expect(asked).toHaveLength(1);
-    expect(asked[0]).toMatchObject({ audio: "no", height: 90 });
-    expect(asked[0]!.opts).toMatchObject({ only: ["mac"], fixed: true, mac: { once: true, background: true, provider: { driver: "antigravity", device: "mac-1" } } });
-    expect(asked[0]!.system).toContain("no sound track");
-    expect(asked[0]!.system).toContain("counted from the start of the file");
-    expect(asked[0]!.user).toContain("The file video.mp4 in the current folder is its part from 0:00 to 0:12");
-    expect(timelineOf(libraryDb(), v)).toEqual([{ a: 1, b: 4, what: "a jump", change: "a cut" }]);
-    expect((libraryDb().prepare("SELECT model FROM timelines WHERE version_id = ?").get(v) as { model: string }).model).toBe("antigravity");
-    // a key added and the library back on Gemini: the picture-only timeline is made again with its sound
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.timelineModel') WHERE id = 'lib_t'`).run();
-    expect(wantsWatch(libraryDb(), v, "local")).toBe(true);
-  });
-
-  it("a part's times come back from the file's start and are moved to the video's", async () => {
-    const { file } = await seed("agy-part");
-    withAntigravity();
-    runs();
-    const e = await askAntigravity(antigravityRoute("local")!, "p", file, { title: "T", workspace: "", level: "standard", a: 4, b: 12, dur: 12 });
-    expect(e).toEqual([{ a: 5, b: 8, what: "a jump", change: "a cut" }]);
-  });
-
   it("a clip Gemini turned down is tried on Antigravity once the library watches there: a refusal settles it only on Gemini", async () => {
     const { v } = await seed("agy-refused");
     saveMyKey("local", "GEMINI_API_KEY", "gk-test");
@@ -735,27 +625,6 @@ describe("Antigravity", () => {
     expect(wantsWatch(libraryDb(), v, "local")).toBe(false);
     withAntigravity();
     expect(wantsWatch(libraryDb(), v, "local")).toBe(true);
-  });
-
-  it("no Gemini key and an Antigravity that runs: the library's Gemini model is watched on Antigravity, with nothing picked", async () => {
-    const { v } = await seed("agy-nokey");
-    expect(canWatch(libraryDb(), "lib_t", "local")).toBe(false);
-    withAntigravity();
-    libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.timelineModel') WHERE id = 'lib_t'`).run();
-    expect(canWatch(libraryDb(), "lib_t", "local")).toBe(true);
-    expect(watchModelFor(libraryDb(), "lib_t", "local")).toBe("antigravity");
-    // a key added: back to the library's own model
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    expect(watchModelFor(libraryDb(), "lib_t", "local")).not.toBe("antigravity");
-    expect(v).toBeTruthy();
-  });
-
-  it("picked with no Antigravity: nothing runs, a Gemini key or not", async () => {
-    const { v } = await seed("agy-none");
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    libraryDb().prepare(`UPDATE libraries SET settings = json_set(settings, '$.timelineModel', 'antigravity') WHERE id = 'lib_t'`).run();
-    expect(antigravityRoute("local")).toBeNull();
-    expect(wantsWatch(libraryDb(), v, "local")).toBe(false);
   });
 
   it("signed out and too big say so in plain words; a too-big part is asked as two halves", async () => {

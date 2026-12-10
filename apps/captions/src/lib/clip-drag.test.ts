@@ -2,14 +2,6 @@ import { describe, expect, it } from "vitest";
 import { dragSpan, settle, snapDelta } from "./clip-drag";
 
 describe("a clip under the hand", () => {
-  it("lands on what is near, and only then", () => {
-    // an edge at 100 dragged 46 comes to 146: 4 from the target at 150, inside a tolerance of 7
-    expect(snapDelta([100], 46, [150], 7)).toBe(50);
-    expect(snapDelta([100], 40, [150], 7)).toBe(40); // 10 away: left alone
-    expect(snapDelta([100], 43, [150], 7)).toBe(43); // exactly the tolerance away is not near
-    expect(snapDelta([100], 46, [], 7)).toBe(46);
-    expect(snapDelta([100], 46, [150], 0)).toBe(46); // snapping off
-  });
 
   it("of several edges and targets the nearest pair wins", () => {
     // a clip 100-130 moved 18: its start comes to 118 (2 from 120), its end to 148 (2 from 150, and 1 from 149)

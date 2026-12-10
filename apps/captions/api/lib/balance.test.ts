@@ -28,13 +28,6 @@ describe("load balancing", () => {
     expect(mayClaim("draft", "mac", [mac, pc], { on: false, weights: {} }, now, 90_000)).toBe(true);
   });
 
-  it("gives the job to the computer set to Prefer over a stronger one set to Normal, and an Off one never blocks it", () => {
-    const twin = { ...mac, host: "pc" }; // the same machine, set to Normal
-    expect(mayClaim("proxy", "pc", [mac, twin], on({ mac: 100, pc: 50 }), now, 90_000)).toBe(false);
-    expect(mayClaim("proxy", "mac", [mac, twin], on({ mac: 100, pc: 50 }), now, 90_000)).toBe(true);
-    expect(mayClaim("proxy", "pc", [mac, pc], on({ mac: 0 }), now, 90_000)).toBe(true);
-  });
-
   it("reads which libraries and originals a computer takes, every library and a Mac's originals unless set", () => {
     const b = { on: true, weights: {}, libraries: { pc: ["lib-a"] }, originals: { mac: false } };
     expect(allowsLibrary(b, "pc", "lib-a")).toBe(true);

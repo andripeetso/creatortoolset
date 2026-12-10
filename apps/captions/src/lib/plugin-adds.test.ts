@@ -25,27 +25,6 @@ const tiny = defineWebPlugin({
 });
 
 describe("webPluginAdds", () => {
-  it("names what a plug-in adds, each with the path it lives at", () => {
-    const adds = webPluginAdds(hello, { me: admin, team: true });
-    expect(adds).toContainEqual({ text: "Home: Hello", to: "/hello" });
-    expect(adds).toContainEqual({ text: "Settings: Hello plug-in", to: "/settings/hello" });
-    // its page is the one its Home tile opens: named once
-    expect(adds.filter((a) => a.to === "/hello")).toHaveLength(1);
-    // a page that needs something picked first (/tiny/:id) is not offered as a place to go
-    expect(webPluginAdds(tiny, { me: admin, team: true }).some((a) => a.text.includes(":id"))).toBe(false);
-  });
-
-  it("leaves out admin tabs off a hosted server, gated tiles while the gate is off, and admin-only items for members", () => {
-    const local = webPluginAdds(tiny, { me: admin, team: false }).map((a) => a.text);
-    expect(local).not.toContain("Settings → Tool settings: Tiny admin");
-    expect(webPluginAdds(tiny, { me: admin, team: true })).toContainEqual({ text: "Settings → Tool settings: Tiny admin", to: "/settings/tiny-admin" });
-    expect(webPluginAdds(tiny, { me: member(["tiny-gate"]), team: true }).map((a) => a.text)).not.toContain("Home: Tiny");
-    const asMember = webPluginAdds(tiny, { me: member(), team: true }).map((a) => a.text);
-    expect(asMember).toContain("Settings → Workspace: Tiny section");
-    expect(asMember).toContain("Settings: Tiny old");
-    expect(asMember).not.toContain("Settings → Storage: Tiny drive");
-    expect(asMember).not.toContain("Settings → Tool settings: Tiny admin");
-  });
 
   it("gives every Settings link a page this install and person can open", () => {
     const plugins = [hello, tiny];

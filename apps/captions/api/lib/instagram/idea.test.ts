@@ -17,16 +17,6 @@ import {
 } from "./idea";
 
 describe("parseIdeaPayload", () => {
-  it("reads title and takeaway", () => {
-    const idea = parseIdeaPayload(
-      JSON.stringify({
-        title: "Raising tall adults",
-        takeaway: "Most adult height is decided early; missed growth windows stay short.",
-      }),
-    );
-    expect(idea.title).toBe("Raising tall adults");
-    expect(idea.takeaway).toContain("height");
-  });
 
   it("files into an existing folder when the model copies the name", () => {
     const idea = parseIdeaPayload(

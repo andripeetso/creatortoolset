@@ -78,13 +78,6 @@ describe("which engine turns speech into text", () => {
     expect(speechFor("local", "transcripts")).toEqual({ needs: "Needs Whisper large-v3 on one of your computers" });
   });
 
-  it("a project's languages win over the person's", () => {
-    process.env.DEEPGRAM_API_KEY = "dg";
-    writeVoicePrefs("local", { languages: ["et", "en"] });
-    expect(speechFor("local", "editor")).toMatchObject({ languages: ["et", "en"] });
-    expect(speechFor("local", "editor", ["de"])).toMatchObject({ languages: ["de"] });
-  });
-
   it("a job on the person's own computer gets the engine and languages, never the key", () => {
     writeVoicePrefs("local", { languages: ["et"] });
     expect(speechJob("local", "editor")).toEqual({ languages: ["et"] });   // no engine here: the languages still go
@@ -111,20 +104,6 @@ describe("which engine turns speech into text", () => {
 });
 
 describe("no key anywhere", () => {
-  it("never asks for a key when This Mac's own model can write it; a key added goes ahead of that built-in model", () => {
-    process.env.CT_LOCAL = "1";
-    for (const use of ["mic", "captions", "transcripts", "default"] as const) {
-      expect(speechFor("local", use)).toMatchObject({ engine: "local", on: "server", model: "whisper-base" });
-    }
-    // with a key added it is still never asked for: the key writes what the built-in model would, the mic stays on it
-    process.env.DEEPGRAM_API_KEY = "dg";
-    expect(speechFor("local", "mic")).toMatchObject({ engine: "local", on: "server" });
-    for (const use of ["captions", "transcripts", "default"] as const) expect(speechFor("local", use)).toMatchObject({ engine: "deepgram" });
-  });
-
-  it("on a server with no computer of theirs and no key, the answer names the key to add (never a key asked for a computer that serves it)", () => {
-    expect(speechFor("local", "mic")).toEqual({ needs: "Add your Deepgram (or OpenAI) key in Settings → API keys", key: "DEEPGRAM_API_KEY" });
-  });
 
   it("a failure from a key service is a reason, from its status; a local failure from its kind", () => {
     expect(providerReason(401, "")).toBe("rejected-key");

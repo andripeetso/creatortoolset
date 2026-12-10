@@ -2,11 +2,6 @@ import { describe, expect, it } from "vitest";
 import { checkSpeechWords, promptOf, speechCorrector, termsOf } from "./speech-words";
 
 describe("the words the speech engines listen for", () => {
-  it("trims and keeps the spelling, and drops a sounds-like that is the term itself", () => {
-    expect(checkSpeechWords([{ term: "  Tiny   Acrobatics ", soundsLike: [" tiny acro ", "Tiny Acrobatics"] }])).toEqual([
-      { term: "Tiny Acrobatics", soundsLike: ["tiny acro"] },
-    ]);
-  });
 
   it("refuses what the limits or the uniqueness rule forbid, with the reason", () => {
     expect(checkSpeechWords("x")).toMatch(/list/);

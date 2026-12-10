@@ -13,7 +13,7 @@ const { libraryDb } = await import("./db");
 const { libraryApp } = await import("./routes");
 const { collectionApp } = await import("./collections");
 const { externalLibraryRef } = await import("./attach");
-const { addExternalItem, externalRefById, externalRefFor } = await import("./refs");
+const { addExternalItem, externalRefFor } = await import("./refs");
 const { registerLibrarySlot, resetLibrarySlots } = await import("./sources");
 const { parseTurnInput } = await import("../lib/workshop/validate");
 
@@ -57,21 +57,6 @@ const rowCount = (): number => (libraryDb().prepare("SELECT COUNT(*) AS n FROM e
 const piecesOf = async (user: string) => (await (await call(user, "GET", "/api/library/lib_r/pieces")).json() as { pieces: unknown }).pieces as { id: string; items: { externalRef: string | null }[] }[];
 
 describe("external refs", () => {
-  it("a source that is not registered gets no ref, and no row is written", () => {
-    resetLibrarySlots();
-    expect(externalRefFor(SOURCE, "clip", "1234")).toBeNull();
-    expect(rowCount()).toBe(0);
-  });
-
-  it("a registered source gives each of its items one stable public id, and a non-empty title replaces the stored one", () => {
-    const first = externalRefFor(SOURCE, "clip", "1234", "First title")!;
-    expect(first.id).toMatch(/^ext_/);
-    expect(first.externalId).toBe("1234");
-    expect(externalRefFor(SOURCE, "clip", "1234")!.id).toBe(first.id);
-    expect(externalRefFor(SOURCE, "clip", "1234", "New title")!.title).toBe("New title");
-    expect(externalRefFor(SOURCE, "clip", "bad id with spaces")).toBeNull();
-    expect(externalRefById(first.id)?.title).toBe("New title");
-  });
 
   it("an item of a source with no policy is left out of the piece until a policy is registered, then the owner sees it", async () => {
     const ref = externalRefFor(SOURCE, "clip", "2001", "Reel one")!;

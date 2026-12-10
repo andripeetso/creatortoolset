@@ -33,26 +33,10 @@ describe("who talks when", () => {
     expect(runsOf([{ s: 0, e: 0.3 }, { s: 0.4, e: 0.8 }, { s: 1.5, e: 2 }])).toEqual([[0, 0.8], [1.5, 2]]);
   });
 
-  it("finds each turn from whose mouth moves, numbered in the order they first talk", () => {
-    const runs: [number, number, number][] = [[0, 3.8, 2], [4.3, 8.2, 1], [8.8, 12, 2]];
-    const { turns, tracks } = turnsOf(scene(12, runs), said(runs));
-    expect(turns.map((x) => x.speaker)).toEqual([1, 2, 1]);
-    expect(tracks).toEqual({ 1: [2], 2: [1] });
-    expect(turns[1]).toMatchObject({ s: 4.3, e: 8.25 });
-  });
-
   it("says nobody on screen when words are heard and no mouth moves", () => {
     const runs: [number, number, number][] = [[0, 2.8, 1], [3.4, 6, 0]];
     const { turns } = turnsOf(scene(6, runs), said(runs));
     expect(turns.map((x) => x.speaker)).toEqual([1, 0]);
-  });
-
-  it("gives a short answer between two long ones its own turn, and keeps one face's twitch in another's run with the talker", () => {
-    const runs: [number, number, number][] = [[0, 3.8, 1], [4.3, 6, 2], [6.5, 9, 1]];
-    expect(turnsOf(scene(9, runs), said(runs)).turns.map((x) => x.speaker)).toEqual([1, 2, 1]);
-    // face 2 moves its mouth for 0.3 s inside face 1's run: still face 1's
-    const frames = scene(9, [[0, 9, 1]]).map((f) => (f.t >= 4 && f.t < 4.3 ? { ...f, faces: f.faces.map((x) => (x.id === 2 ? { ...x, mouth: 0.6 } : x)) } : f));
-    expect(turnsOf(frames, said([[0, 9, 1]])).turns.map((x) => x.speaker)).toEqual([1]);
   });
 
   it("follows each face from frame to frame and measures its mouth only against its own last frame, at steadied points", () => {

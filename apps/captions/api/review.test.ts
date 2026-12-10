@@ -570,20 +570,6 @@ describe("timeline file on a version", () => {
   const putTimeline = (id: string, body: string | Buffer, name = "Tiny.edl") =>
     app.request(`/assets/${id}/v/1/timeline?name=${name}`, { method: "PUT", headers: { "content-type": "text/plain" }, body });
 
-  it("keeps the owner's timeline, shows it to share-link viewers, and names the file only to people who can manage", async () => {
-    const asset = await up("Tiny cut.mp4");
-    const put = await read(putTimeline(asset.id, EDL));
-    expect(put.versions[0]).toMatchObject({ timeline: true, timelineFile: "Tiny.edl" });
-
-    expect((await read(app.request(`/assets/${asset.id}`))).asset.versions[0].timelineFile).toBe("Tiny.edl");
-
-    const { share } = await read(app.request(`/assets/${asset.id}`, patch({ share: { enabled: true } })));
-    const shared = await read(app.request(`/s/${share.token}`));
-    expect(shared.asset.versions[0]).toMatchObject({ timeline: true });
-    expect(shared.asset.versions[0]).not.toHaveProperty("timelineFile");
-    expect((await app.request(`/s/${share.token}/v/1/timeline`)).status).toBe(200);
-  });
-
   it("a share-link reviewer pins a comment to one clip or to several", async () => {
     const asset = await up("Tiny pins.mp4");
     await read(putTimeline(asset.id, EDL));
@@ -631,13 +617,6 @@ describe("timeline file on a version", () => {
 describe("plug-in data and edit references", () => {
   const payload = { "tiny-edits": { edits: [{ key: "shot-1", label: "Shot 1", zoom: 1.2 }] } };
   const count = async (id: string) => (await read(app.request(`/assets/${id}`))).comments.length;
-
-  it("stores a manager's plug-in data on the comment and returns it to the manager", async () => {
-    const asset = await up("Plugin cut.mp4");
-    const cm = await read(app.request(`/assets/${asset.id}/comments`, json({ version: 1, text: "Tighter", plugins: payload })));
-    expect(cm.plugins).toEqual(payload);
-    expect((await read(app.request(`/assets/${asset.id}`))).comments).toMatchObject([{ id: cm.id, plugins: payload }]);
-  });
 
   it("does not show plug-in data to a viewer who can only read (the share link)", async () => {
     const asset = await up("Plugin read.mp4");

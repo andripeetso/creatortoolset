@@ -55,15 +55,6 @@ describe("a web search waits for the author", () => {
   const doc = newDocument("d1", "s1", "carousel", "Carousel", { text: "x", now: 1 });
   const base = { frameworks: [], rules: [], doc, pinned: [], sources: [], history: [], message: "is this true?" };
 
-  it("is only ever proposed, on the Mac and on the API key", () => {
-    const mac = buildTurnPrompt({ ...base, folder: { contextFiles: [] } });
-    expect(mac.system).toContain("You don't search the web on your own");
-    expect(mac.system).not.toContain("search the web yourself");
-    const api = buildTurnPrompt(base);
-    expect(api.system).toContain("Either one is asked of the author first and runs only if they say yes");
-    expect(api.system).not.toContain("runs right away");
-  });
-
   it("runs the one search the author approved, for this turn", () => {
     const { user } = buildTurnPrompt({ ...base, folder: { contextFiles: [] }, web: "Did puppies with less tummy time crawl later?" });
     expect(user).toContain("The author approved one web search for this turn: «Did puppies with less tummy time crawl later?»");

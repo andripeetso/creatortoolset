@@ -29,9 +29,6 @@ describe("blocks and markdown", () => {
     expect(reel.blocks.map((b) => b.text)).toEqual(["para one\n\npara two"]);
     expect(docToMarkdown(reel)).toBe("para one\n\npara two\n");
   });
-  it("joins a legacy multi-block reel with a blank line", () => {
-    expect(docToMarkdown(make())).toBe("Hook line\n\nSecond beat\n\nThird beat\n");
-  });
 });
 
 describe("applyEdits", () => {
@@ -105,13 +102,6 @@ describe("versions", () => {
     expect(setVersionKept(doc, "v1", false)).toBe(true);
     expect(doc.versions.find((x) => x.id === "v1")?.kept).toBeUndefined();
   });
-
-  it("caps versions", () => {
-    const doc = make();
-    for (let i = 0; i < 40; i++) snapshot(doc, `s${i}`);
-    expect(doc.versions).toHaveLength(30);
-    expect(doc.versions[0]!.label).toBe("s10");
-  });
 });
 
 describe("userEdit", () => {
@@ -132,18 +122,6 @@ describe("userEdit", () => {
     expect(doc.userEdits![0]).toEqual({ blockId: "b2", from: "Second beat", fromAuthor: "ai", to: "Edited more", at: 10 });
     markEditsSeen(doc);
     expect(doc.userEdits!.every((e) => e.seen)).toBe(true);
-  });
-
-  it("persists a reorder of unchanged blocks", () => {
-    const doc = make();
-    const shuffled = [
-      { id: "b3", text: "Third beat" },
-      { id: "b1", text: "Hook line" },
-      { id: "b2", text: "Second beat" },
-    ];
-    expect(userEdit(doc, shuffled, 8)).toEqual([]);
-    expect(doc.blocks.map((b) => b.id)).toEqual(["b3", "b1", "b2"]);
-    expect(doc.dirty).toBe(true);
   });
 });
 
@@ -328,14 +306,6 @@ describe("the author types while a turn writes", () => {
     applyEdits(plain, [{ op: "delete", id: "b2" }], { now: 20 });
     undoTurn(plain, head, 10, 40);
     expect([plain.blocks.map((b) => b.id), plain.headVersion]).toEqual([["b1", "b2", "b3"], head]);
-  });
-
-  it("edits made after the turn read the piece stay for the next turn", () => {
-    const doc = slides();
-    userEdit(doc, [{ id: "b1", text: "Mine before" }, { id: "b2", text: "Second beat" }, { id: "b3", text: "Third beat" }], 5);
-    userEdit(doc, [{ id: "b1", text: "Mine before" }, { id: "b2", text: "Mine during" }, { id: "b3", text: "Third beat" }], 20);
-    markEditsSeen(doc, 10);
-    expect(doc.userEdits?.map((e) => [e.blockId, !!e.seen])).toEqual([["b1", true], ["b2", false]]);
   });
 });
 

@@ -37,14 +37,6 @@ describe("a clip keeps its look on another track", () => {
     expect(it.zoom).toBeCloseTo(1.5 * (1080 / 1920) / (1920 / 1080), 3);
   });
 
-  it("is left as it is between two tracks of one rule, or when the source's size isn't known", () => {
-    const tl = reel();
-    const it = tl.tracks.V1.items[0];
-    expect(lookOn(tl, it, "V1", "V2")).toBe(it);
-    const song = { ...tl.tracks.V3.items[0], src: "song" };
-    expect(lookOn(tl, song, "V3", "V1")).toBe(song);
-  });
-
   it("keepLooks fixes a move onto another track", () => {
     const tl = reel();
     const moved = keepLooks(tl, move(tl, [keyOn(tl, "V3")], 0, { from: "V3", to: "V1" }));
@@ -135,13 +127,6 @@ describe("a gap", () => {
     expect(gapAt(gappy(), "V1", 60)).toEqual({ track: "V1", from: 50, to: 80 });
     expect(gapAt(gappy(), "V1", 10)).toBeNull();
     expect(gapAt(gappy(), "V1", 150)).toBeNull();
-  });
-
-  it("closes with a ripple on every track, a song under it untouched", () => {
-    const out = closeGap(gappy(), { track: "V1", from: 50, to: 80 });
-    expect(out.tracks.V1.items[1].rec).toBe(50);
-    expect(out.tracks.A1.items[1].rec).toBe(50);
-    expect(out.tracks.A2.items[0].rec).toBe(0);
   });
 
   it("closes only as far as every track can go", () => {

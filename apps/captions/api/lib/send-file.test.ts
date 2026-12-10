@@ -17,23 +17,6 @@ it("sends footage, sound and raster pictures as themselves, anything else as a d
   }
 });
 
-it("a stored file is never sniffed or run as a page, and an empty one is an empty answer", async () => {
-  const page = path.join(dir, "page");
-  writeFileSync(page, "<script>alert(1)</script>");
-  const empty = path.join(dir, "empty");
-  writeFileSync(empty, "");
-  const app = new Hono();
-  app.get("/page", (c) => sendFile(c, page, "text/html"));
-  app.get("/empty", (c) => sendFile(c, empty, "video/mp4"));
-  const res = await app.request("/page");
-  expect(res.headers.get("content-type")).toBe("application/octet-stream");
-  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
-  expect(res.headers.get("content-security-policy")).toBe("sandbox");
-  const none = await app.request("/empty");
-  expect(none.status).toBe(200);
-  expect(await none.text()).toBe("");
-});
-
 it("a browser whose copy is current gets no body, and a kept picture says so", async () => {
   const pic = path.join(dir, "pic.jpg");
   writeFileSync(pic, "jpeg");

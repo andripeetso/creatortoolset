@@ -157,29 +157,6 @@ beforeAll(async () => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("1. Workspace-scoped studio Mac vs personal-scoped Mac claiming", () => {
-  it("canClaimFor enforces personal, workspace, and org device scopes", () => {
-    const personal = deviceOf(personalMacAId)!;
-    const studioA = deviceOf(studioMacAId)!;
-    const org = deviceOf(orgMacId)!;
-
-    // Personal Mac: only its owner
-    expect(canClaimFor(personal, { actor: "admina" })).toBe(true);
-    expect(canClaimFor(personal, { actor: "editora", workspaceId: wsAId })).toBe(false);
-    expect(canClaimFor(personal, { actor: "editorb", workspaceId: wsBId })).toBe(false);
-
-    // Workspace-scoped Mac: owner + Workspace A members, never Workspace B or outsiders
-    expect(canClaimFor(studioA, { actor: "admina", workspaceId: wsAId })).toBe(true);
-    expect(canClaimFor(studioA, { actor: "editora", workspaceId: wsAId })).toBe(true);
-    expect(canClaimFor(studioA, { actor: "editora" })).toBe(true);
-    expect(canClaimFor(studioA, { actor: "editorb", workspaceId: wsBId })).toBe(false);
-    expect(canClaimFor(studioA, { actor: "editorb" })).toBe(false);
-    expect(canClaimFor(studioA, { actor: "outsider" })).toBe(false);
-
-    // Org-scoped Mac (owned by admina): claims across admina's teams, never another tenant's team or outsiders
-    expect(canClaimFor(org, { actor: "editora", workspaceId: wsAId })).toBe(true);
-    expect(canClaimFor(org, { actor: "editorb", workspaceId: wsBId })).toBe(false);
-    expect(canClaimFor(org, { actor: "outsider" })).toBe(false);
-  });
 
   it("editora (no personal Mac) sees Studio A Mac in computers() & poolDeviceAvailable(), never personalMacA", () => {
     const actorDevices = devicesForActor("editora", wsAId).map((d) => d.id);

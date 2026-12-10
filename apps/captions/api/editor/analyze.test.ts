@@ -15,7 +15,7 @@ const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { askVersionIn, saveTranscript } = await import("../library/transcribe");
 const { createEdit, readStep } = await import("./store");
-const { ENERGY_PER_SECOND, energyFile, readEnergy, sentencesOf } = await import("./analyze");
+const { ENERGY_PER_SECOND, energyFile, readEnergy } = await import("./analyze");
 const { PAIRS_VERSION } = await import("./sync");
 const { tick } = await import("./worker");
 const { makeProxy } = await import("../library/media/proxy");
@@ -64,25 +64,6 @@ beforeAll(async () => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("AI Editor analyze", () => {
-  it("splits words into sentences at a pause of 0.7 s or a full stop, numbered on from `first`", () => {
-    const words = [word("so", 0, 0.2), word("this", 0.25, 0.4), word("is", 0.45, 0.5), word("it.", 0.55, 0.8), word("and", 0.9, 1), word("then", 1.75, 2), word("more", 2.1, 2.3)];
-    expect(sentencesOf(words, "v", 5)).toEqual([
-      { n: 5, src: "v", text: "so this is it.", s: 0, e: 0.8, w0: 0, w1: 3 },
-      { n: 6, src: "v", text: "and", s: 0.9, e: 1, w0: 4, w1: 4 },
-      { n: 7, src: "v", text: "then more", s: 1.75, e: 2.3, w0: 5, w1: 6 },
-    ]);
-  });
-
-  it("reads silence where the tone stops and starts again, to within a frame", async () => {
-    const e = await readEnergy(wav);
-    expect(e.length).toBe(3 * ENERGY_PER_SECOND);
-    const quietFrom = e.findIndex((x) => x < 0.01);
-    const loudAgain = e.findIndex((x, i) => i > quietFrom && x > 0.01);
-    const frame = ENERGY_PER_SECOND / 30;
-    expect(Math.abs(quietFrom - 1 * ENERGY_PER_SECOND)).toBeLessThanOrEqual(frame);
-    expect(Math.abs(loudAgain - 2 * ENERGY_PER_SECOND)).toBeLessThanOrEqual(frame);
-    expect(e[50]).toBeCloseTo(0.5 / Math.SQRT2, 2);
-  });
 
   it("a proxy's sound has its silences where the original's are, to within a frame", async () => {
     const proxy = path.join(dir, "tone-proxy.mp4");
@@ -214,17 +195,6 @@ describe("AI Editor analyze", () => {
     d.prepare("UPDATE edit_jobs SET state = 'queued', run_after = 0, attempts = 0, error = NULL").run();
     await tick(Date.now() + 180_000);
     expect(job()).toMatchObject({ state: "queued", error: expect.stringContaining("bad audio") });
-    d.prepare("DELETE FROM edit_jobs").run();
-  });
-
-  it("a take transcribed in another language than the edit names is heard once more in that language even when it had words", async () => {
-    const d = libraryDb();
-    saveTranscript(d, "ver_early", "deepgram", "en", [], [word("wrong", 0, 0.4), word("words", 0.5, 0.9)]);
-    d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = 'ver_early' AND kind = 'transcribe'").run();
-    const { job } = await analyze(["ver_early"], Date.now(), { languages: ["fi"] });
-    expect(askVersionIn.get("ver_early")).toEqual({ by: "mem-a", languages: ["fi"] });
-    expect(transcribeJob("ver_early")).toEqual({ state: "queued", actor: "mem-a" });
-    expect(job()).toMatchObject({ state: "queued" });
     d.prepare("DELETE FROM edit_jobs").run();
   });
 

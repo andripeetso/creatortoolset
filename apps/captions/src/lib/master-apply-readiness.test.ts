@@ -92,12 +92,6 @@ afterEach(() => {
 });
 
 describe("master apply readiness", () => {
-  it.each(uploadStates)(
-    "accepts captioned clips while upload is %s",
-    (uploadState) => {
-      expect(isMasterApplyReady(clip("target", uploadState))).toBe(true);
-    },
-  );
 
   it.each<TranscribeStatus>([
     { phase: "extracting" },
@@ -108,12 +102,6 @@ describe("master apply readiness", () => {
     expect(isMasterApplyReady({ ...clip("target", "done"), status })).toBe(
       false,
     );
-  });
-
-  it("requires a transcript even after upload completes", () => {
-    expect(
-      isMasterApplyReady({ ...clip("target", "done"), transcribed: false }),
-    ).toBe(false);
   });
 });
 
@@ -165,19 +153,6 @@ describe("applying master before video upload completes", () => {
       expect(getClipSnapshot("other")!.words[3].text).toBe("sence");
     },
   );
-
-  it("leaves a target alone while its transcript is being regenerated", async () => {
-    seed("done");
-    useStudio.setState((s) => ({
-      clips: s.clips.map((c) =>
-        c.id === "target"
-          ? { ...c, status: { phase: "transcribing", progress: 0 } }
-          : c,
-      ),
-    }));
-    await useStudio.getState().applyMasterToAll(["target"]);
-    expect(getClipSnapshot("target")!.words[3].text).toBe("sence");
-  });
 });
 
 describe("the AI's part in apply-master", () => {

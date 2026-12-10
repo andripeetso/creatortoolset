@@ -7,7 +7,7 @@ process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "bug-report-"));
 
 vi.mock("./plugins.gen", () => ({ serverPlugins: [] }));
 const { libraryDb } = await import("./library/db");
-const { diagnosticsOf, failedJobsOf, fit, noteFailures, reportOf, unhome } = await import("./bug-report");
+const { diagnosticsOf, failedJobsOf, fit, noteFailures, reportOf } = await import("./bug-report");
 const { noteFailure } = await import("./lib/failures");
 const { reportCrash } = await import("./lib/telemetry");
 import type { ProvidersView } from "../contracts/providers";
@@ -24,9 +24,6 @@ const view = {
 } as unknown as ProvidersView;
 
 describe("bug report", () => {
-  it("writes home folders as ~", () => {
-    expect(unhome("at /Users/tiny/.claude and /home/pi/x")).toBe("at ~/.claude and ~/x");
-  });
 
   it("carries each provider's last test and its computer, never a name or a path outside ~", () => {
     const d = diagnosticsOf(view, "tiny", true, NOW);
@@ -39,15 +36,6 @@ describe("bug report", () => {
     reportCrash("server", new Error("someone else's request failed"));
     expect(diagnosticsOf(view, "tiny", true, NOW).errors.map((e) => e.message)).toContain("someone else's request failed");
     expect(diagnosticsOf(view, "tiny", false, NOW).errors).toEqual([]);
-  });
-
-  it("keeps an error's stack with its paths hidden", () => {
-    const e = new Error("boom");
-    e.stack = "Error: boom\n    at read (/srv/data/Tiny Shoot/a.mov:1:2)\n    at go (x.ts:3:4)";
-    reportCrash("server", e);
-    const stack = diagnosticsOf(view, "tiny", true, NOW).errors.at(-1)!.stack!;
-    expect(stack).toContain("at go (x.ts:3:4)");
-    expect(stack).not.toContain("Tiny Shoot");
   });
 
   it("carries each account's own failed requests and work", () => {

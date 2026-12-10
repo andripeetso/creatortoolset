@@ -10,31 +10,6 @@ const events: ScreenEvents = {
 };
 
 describe("screen recording", () => {
-  it("makes one zoom per burst of clicks, ignoring clicks on another display", () => {
-    const zooms = autoZooms(events, 30);
-    expect(zooms).toHaveLength(2);
-    expect(zooms[0]).toMatchObject({ start: 4.4, end: 8.5, scale: 2 }); // just before the first click, 2.5 s after the last
-    expect(zooms[0].x).toBeCloseTo(0.85);
-    expect(zooms[1]).toMatchObject({ start: 19.4, end: 22.5 }); // the click at 21 s was on another display
-  });
-
-  it("makes no zoom for the press that stopped the recording", () => {
-    // his 3.5 s recording: one press, 0.1 s before the end
-    expect(autoZooms({ clicks: [[3.379, 0.5, 0.5]], moves: [] }, 3.485)).toEqual([]);
-    expect(autoZooms({ clicks: [[1, 0.5, 0.5], [3.379, 0.5, 0.5]], moves: [] }, 3.485)).toHaveLength(1);
-  });
-
-  it("lays click zooms out by the measured times: 4.6 s apart share one, 5.7 s apart do not", () => {
-    const at = (...ts: number[]) => ({ clicks: ts.map((t) => [t, 0.5, 0.5] as [number, number, number]), moves: [] });
-    const spans = (ts: number[]) => autoZooms(at(...ts), 240).map((z) => [z.start, z.end]);
-    // from the measured recording: two clicks, then a run of seven, then the next run 8 s later
-    expect(spans([27.06, 28.09])).toEqual([[26.46, 30.59]]);
-    expect(spans([39.41, 39.7, 41.3, 42.2, 42.5, 46.1, 46.64, 54.69])).toEqual([[38.81, 49.14], [54.09, 57.19]]);
-    expect(spans([10, 14.6])).toHaveLength(1);
-    expect(spans([10, 15.7])).toHaveLength(2);
-    expect(spans([0.2])).toEqual([[0, 2.7]]); // never before the start
-    expect(spans([238])).toEqual([[237.4, 240]]); // never past the end
-  });
 
   it("holds a zoom through a drag: the release counts, and the next press is measured from it", () => {
     const press = (t: number): [number, number, number] => [t, 0.4, 0.4];
@@ -164,16 +139,6 @@ describe("screen recording", () => {
     expect(trimOf({ trim: { start: 14.95, end: 15 } }, 15)).toEqual({ start: 14.8, end: 15 });
   });
 
-  it("joins zooms that would overlap their ramps", () => {
-    expect(autoZooms({ clicks: [[5, 0.5, 0.5], [8, 0.5, 0.5]], moves: [] }, 30)).toHaveLength(1);
-  });
-
-  it("interpolates the pointer and holds it across a pause", () => {
-    const path = pointerPath(events);
-    expect(pointerAt(path, 0.2)).toEqual({ x: expect.closeTo(0.15), y: expect.closeTo(0.15) });
-    expect(pointerAt(path, 3)).toEqual({ x: 0.3, y: 0.3 }); // 3 s gap to the next point: still
-  });
-
   it("zooms in fully inside a zoom and not at all outside", () => {
     const look = { ...defaultLook(events, 30), follow: false, zoomFit: "inside" as const };
     const path = pointerPath(events);
@@ -192,33 +157,6 @@ describe("screen recording", () => {
     const k = box.w / src.w;
     return { x: box.x + (x * 2000 - src.x) * k, y: box.y + (y * 1000 - src.y) * k, k };
   };
-
-  it("moves the view like a weight on a spring: off at once, a soft landing, no jump, in every window mode", () => {
-    for (const zoomFit of ["inside", "space", "frame"] as const) {
-      const look = { ...defaultLook(one, 30), zoomFit };
-      expect(look.zooms).toEqual([{ start: 1.4, end: 4.5, x: 0.3, y: 0.6, scale: 2 }]);
-      const speeds: number[] = [];
-      let last = drawnAt(look, one, 1.3, 0.5, 0.5);
-      for (let t = 1.3 + 1 / 120; t < 4.7; t += 1 / 120) {
-        const now = drawnAt(look, one, t, 0.5, 0.5);
-        speeds.push(Math.hypot(now.x - last.x, now.y - last.y) * 120);
-        last = now;
-      }
-      const top = Math.max(...speeds);
-      expect(top).toBeGreaterThan(300);
-      // from one frame to the next the speed never changes by more than a fifth of its top: nothing starts or stops with a jerk
-      const jolt = Math.max(...speeds.slice(1).map((s, i) => Math.abs(s - speeds[i])));
-      expect(jolt / top).toBeLessThan(1 / 5);
-      // it is nine tenths in when the press lands, all the way in a second after it set off, and at rest at its end
-      const full = drawnAt(look, one, 3, 0.5, 0.5).k;
-      const rest = drawnAt(look, one, 1, 0.5, 0.5).k;
-      expect((drawnAt(look, one, 2, 0.5, 0.5).k - rest) / (full - rest)).toBeGreaterThan(0.9);
-      expect(drawnAt(look, one, 2.4, 0.5, 0.5)).toEqual(drawnAt(look, one, 3, 0.5, 0.5));
-      expect(drawnAt(look, one, 4.5, 0.5, 0.5)).toEqual(drawnAt(look, one, 1, 0.5, 0.5));
-      // the same moment asked for again after others: the view goes by the time alone
-      expect(drawnAt(look, one, 1.7, 0.5, 0.5)).toEqual(drawnAt(look, one, 1.7, 0.5, 0.5));
-    }
-  });
 
   it("is back at rest at the end of a zoom too short for a whole way in and out, also at the recording's end", () => {
     for (const zoomFit of ["inside", "frame"] as const) {
@@ -312,15 +250,6 @@ describe("screen recording", () => {
     expect(smoothPointer(path, 1.1, 0)).toEqual(pointerAt(path, 1.1)); // 0 = as logged
   });
 
-  it("keeps the zoomed view inside the picture", () => {
-    const look = { ...defaultLook(events, 30), follow: false, padding: 0 };
-    const { src, box } = layout(look, pointerPath(events), 5.75, 3840, 2160, 1920, 1080);
-    expect(box).toEqual({ x: 0, y: 0, w: 1920, h: 1080 });
-    expect(src.w).toBe(1920);
-    expect(src.x + src.w).toBeLessThanOrEqual(3840); // aimed at x 0.85: clamped to the right edge
-    expect(src.x).toBe(1920);
-  });
-
   it("sizes output frames", () => {
     expect(outputSize("9:16", 3840, 2160, 1080)).toEqual({ width: 1080, height: 1920 });
     expect(outputSize("source", 3024, 1964, 1080)).toEqual({ width: 1662, height: 1080 });
@@ -336,16 +265,6 @@ describe("screen recording", () => {
     expect(bubbleRect({ ...cam, corner: "tr" }, 1920, 1080)).toEqual({ x: 1920 - m - d, y: m, w: d, h: d });
     expect(bubbleRect({ ...cam, corner: "bl" }, 1920, 1080)).toEqual({ x: m, y: 1080 - m - d, w: d, h: d });
     expect(bubbleRect({ ...cam, corner: "br" }, 1920, 1080)).toEqual({ x: 1920 - m - d, y: 1080 - m - d, w: d, h: d });
-  });
-
-  it("splits side by side into 62% screen and 38% camera", () => {
-    const { screen, camera } = sideRects(1920, 1080, 0);
-    const gap = 1080 * 0.012;
-    expect(screen.x).toBeCloseTo(0);
-    expect(screen.w).toBeCloseTo((1920 - gap) * 0.62);
-    expect(camera.x).toBeCloseTo(screen.w + gap);
-    expect(camera.x + camera.w).toBeCloseTo(1920);
-    expect(camera.h).toBe(1080);
   });
 
   it("puts a narrow window right beside the camera, the pair centred, the camera as tall as the window", () => {

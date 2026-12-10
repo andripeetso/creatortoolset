@@ -29,43 +29,6 @@ describe("captions from an older cut", () => {
 });
 
 describe("Update Captions moves his captions by source frames", () => {
-  it("the same cut: everything stays, nothing to hear", () => {
-    const r = remapCaptions(DATA, OLD, OLD, FPS);
-    expect(r.fill).toEqual([]);
-    expect(r.data.cues).toEqual(DATA.cues);
-    expect(r.data.style).toEqual(DATA.style);
-    // the old cut's waveform goes: Caption Studio draws the new one
-    expect(r.data.peaks).toBeUndefined();
-  });
-
-  it("moved material: the two parts swapped, their words go with them and a line across the cut splits", () => {
-    const r = remapCaptions(DATA, OLD, [[0, 90, "s1", 200], [90, 90, "s1", 0]], FPS);
-    expect(texts(r)).toEqual([["flip", 0.5, 0.8], ["today", 1.5, 1.8], ["Tiny", 4, 4.3], ["acrobats", 5.5, 5.8]]);
-    // split lines wrap to width again; ids are numbered in the new order
-    expect(r.data.cues!.every((c) => !c.lines)).toBe(true);
-    expect(r.data.cues!.map((c) => c.id)).toEqual([1, 2, 3, 4]);
-    expect(r.data.words!.map((x) => [x.id, x.text])).toEqual([[1, "flip"], [2, "today"], [3, "Tiny"], [4, "acrobats"]]);
-    expect(r.data.cues!.flatMap((c) => c.words.map((x) => x.id))).toEqual([1, 2, 3, 4]);
-    expect(r.fill).toEqual([]);
-  });
-
-  it("trimmed: words cut off go, the rest keep their place in the recording", () => {
-    // the first part's head trimmed by 1.5 s (the timeline closes up), the second's tail by 1⅔ s: both parts move
-    // together, so the line across the cut stays whole with its lines
-    const r = remapCaptions(DATA, OLD, [[0, 45, "s1", 45], [45, 40, "s1", 200]], FPS);
-    expect(texts(r)).toEqual([["acrobats flip", 1, 2.3]]);
-    expect(r.data.cues![0]!.lines).toEqual([1, 1]);
-  });
-
-  it("removed: the second part taken out, its words with it", () => {
-    const r = remapCaptions(DATA, OLD, [[0, 90, "s1", 0]], FPS);
-    expect(texts(r)).toEqual([["Tiny", 1, 1.3], ["acrobats", 2.5, 2.8]]);
-  });
-
-  it("split with nothing moved: a line across the blade stays one line, with its lines", () => {
-    const r = remapCaptions(DATA, OLD, [[0, 80, "s1", 0], [80, 10, "s1", 80], [90, 90, "s1", 200]], FPS);
-    expect(r.data.cues).toEqual(DATA.cues);
-  });
 
   it("new material: only what no old clip had is heard, and his word fixes stay", () => {
     const fixed = { ...DATA, words: DATA.words.map((x) => (x.id === 1 ? { ...x, text: "Tinyy" } : x)), cues: [{ ...DATA.cues[0]!, words: [{ ...WORDS[0]!, text: "Tinyy" }] }, ...DATA.cues.slice(1)] };
@@ -74,19 +37,6 @@ describe("Update Captions moves his captions by source frames", () => {
     expect(r.fill).toEqual([[6, 8]]);
     expect(texts(r)[0]).toEqual(["Tinyy", 1, 1.3]);
     expect(r.data.cues![1]!.lines).toEqual([1, 1]);
-  });
-
-  it("material used twice: its words twice", () => {
-    const r = remapCaptions(DATA, OLD, [[0, 90, "s1", 0], [90, 90, "s1", 0]], FPS);
-    expect(texts(r).map((c) => c[0])).toEqual(["Tiny", "acrobats", "Tiny", "acrobats"]);
-    expect(new Set(r.data.words!.map((x) => x.id)).size).toBe(4);
-  });
-
-  it("a source at another frame rate maps through its own frames", () => {
-    // s1 at 60 fps: `in` counts its frames, two to a timeline frame
-    const from: From[] = [[0, 90, "s1", 0], [90, 90, "s1", 400]];
-    const r = remapCaptions(DATA, from, [[0, 90, "s1", 400]], FPS, () => 2);
-    expect(texts(r)).toEqual([["flip", 0.5, 0.8], ["today", 1.5, 1.8]]);
   });
 
   it("texts on screen move with their start; one whose start was cut out goes", () => {

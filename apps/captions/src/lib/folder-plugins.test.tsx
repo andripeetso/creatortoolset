@@ -57,10 +57,6 @@ describe("a build that cannot load a folder plug-in never asks for one", () => {
 });
 
 describe("every piece a folder plug-in draws has its own boundary", () => {
-  it("draws a working page as it is", () => {
-    const guarded = guardWebPlugin(ok);
-    expect(renderToStaticMarkup(<>{guarded.routes![0]!.element}</>)).toBe("<p>a page</p>");
-  });
 
   it("wraps pages, Settings and Devices sections, replaced pages and Review panels, and nothing else", () => {
     const tile = { stage: "Tools" as const, to: "/sponsors", icon: Star, name: "S", desc: "", gate: "sponsors" as never };

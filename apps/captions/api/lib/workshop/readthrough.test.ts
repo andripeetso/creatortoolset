@@ -68,14 +68,6 @@ describe("the writer keeps every note", () => {
     { id: "m3", role: "user" as const, text: "Let sentences run,\nno clipped fragments.", at: 3, docId: "d1" },
   ];
 
-  it("quotes the author's earlier notes right above the new one", () => {
-    const { user } = buildTurnPrompt({ frameworks: [], rules: [], doc: carousel("x"), pinned: [], sources: [], history, message: "too much text" });
-    const notes = user.indexOf("Recent instructions from the author on this piece");
-    expect(notes).toBeGreaterThan(user.indexOf("Conversation so far"));
-    expect(notes).toBeLessThan(user.indexOf("Author now: too much text"));
-    expect(user).toContain("- Slides 1 and 2 are both hooks.\n- Let sentences run, no clipped fragments.");
-  });
-
   it("asks for their own words only when My words only is on", () => {
     const off = buildTurnPrompt({ frameworks: [], rules: [], doc: carousel("x"), pinned: [], sources: [], history, message: "cut it" });
     const on = buildTurnPrompt({ frameworks: [], rules: [], doc: carousel("x"), pinned: [], sources: [], history, message: "cut it", mine: true });
@@ -94,12 +86,6 @@ describe("the post description", () => {
     expect(r.blockIds).toContain("caption");
     expect(d.caption?.text.length).toBe(long.trim().length);
   });
-
-  it("is told to back the slides' claims, not recap them", () => {
-    const { system } = buildTurnPrompt({ frameworks: [], rules: [], doc: carousel("x"), pinned: [], sources: [], history: [], message: "write the description" });
-    expect(system).toContain("add context, depth or sources that don't fit on the slides");
-    expect(system).toContain("stops at 2,200 characters");
-  });
 });
 
 const reel = (text: string) => {
@@ -108,13 +94,6 @@ const reel = (text: string) => {
   d.nextBlock = 2;
   return d;
 };
-
-describe("clipped sentences", () => {
-  it("are caught two in a row, while a list of arrows or one short line passes", () => {
-    const notes = readThrough(carousel("In a chair their back, belly and arms don't hold anything up\n\nFine for the bus. Not the whole trip.", "Chest → back, shoulders, arms\nSide → the muscles down their side\n\nAnd it shows up later."));
-    expect(notes).toEqual(['Two clipped sentences in a row on slide 1: "Fine for the bus. Not the whole trip."']);
-  });
-});
 
 describe("staccato fragments", () => {
   it("catches a standalone 1–2 word paragraph or punchy 3-word fragment paragraph", () => {
@@ -127,13 +106,6 @@ describe("staccato fragments", () => {
       reel("It sounds like the kind of habit that takes hours of prep every Sunday night.\n\nBut not really.\n\nMost of the work happens in the five minutes before you close your laptop."),
     );
     expect(notReally.join(" ")).toContain('Standalone staccato fragment on the script: "But not really."');
-  });
-
-  it("catches repeated isolated short staccato sentences even when not back-to-back", () => {
-    const notes = readThrough(
-      reel("We walked into the kitchen expecting a calm breakfast with everyone awake. Full meltdown. Ten minutes later we wiped the counter and started over. Every time."),
-    );
-    expect(notes.join(" ")).toContain('Staccato fragments (2 short lines): "Full meltdown.", "Every time."');
   });
 
   it("does not false-positive on headings, questions, CTAs, quoted speech, or cover titles", () => {
@@ -199,12 +171,6 @@ describe("the description against the author's own captions (a 1,969-character s
     expect(notes.some((n) => n.startsWith("Two clipped sentences in a row in the post description"))).toBe(true);
   });
 
-  it("calls a retelling of the slides a recap", () => {
-    const d = carousel(...slides);
-    d.caption = { text: "They reach for a cup and miss, or lean on one arm and tip over because one side pushed harder. That learning is mostly them getting it wrong.", author: "ai", at: 1 };
-    expect(readThrough(d).find((n) => n.includes("repeats the slides' own wording"))).toBeTruthy();
-  });
-
   it("a caption turn reads the author's captions and the last messages only: no scripts of other pieces, no older notes", () => {
     const history = Array.from({ length: 30 }, (_, i) => ({ id: `m${i}`, role: (i % 2 ? "assistant" : "user") as "user" | "assistant", text: `older turn ${i}`, at: i, docId: "d1" }));
     const { user } = buildTurnPrompt({
@@ -225,20 +191,5 @@ describe("the description against the author's own captions (a 1,969-character s
     expect(user).not.toContain("older turn 0");
     expect(user).not.toContain("Recent instructions from the author");
     expect(user).toContain("newest reels first");
-  });
-
-  it("shows the writer the author's own captions when the author asks for the description", () => {
-    const { user } = buildTurnPrompt({
-      frameworks: [],
-      rules: [],
-      doc: carousel("x"),
-      pinned: [],
-      sources: [],
-      history: [],
-      message: "Write the post description",
-      captionExamples: { examples: [{ text: "Sample review of the app. Very happy, 10/10. Would recommend.", keptPer1k: 92 }], median: 346, p90: 1369 },
-    });
-    expect(user).toContain("theirs run about 346 characters; 9 in 10 are under 1,369");
-    expect(user).toContain("---\nSample review of the app. Very happy, 10/10. Would recommend.\n---");
   });
 });

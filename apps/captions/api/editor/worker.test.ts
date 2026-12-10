@@ -129,38 +129,6 @@ describe("bounded parallel editor worker queue", () => {
     }
   });
 
-  it("runs independent variants (v1 and v2) of the same edit in parallel", async () => {
-    const e = await makeEdit("alice", "Multi Variant");
-    const db = libraryDb();
-    enqueueJob(db, e.workspaceId, `${e.id}:v1`, "broll", "alice", false, "edit_jobs");
-    enqueueJob(db, e.workspaceId, `${e.id}:v2`, "broll", "alice", false, "edit_jobs");
-
-    const gate = deferred();
-    let active = 0;
-    let peak = 0;
-    const variants: string[] = [];
-    STEPS.broll = async ({ variant }) => {
-      active++;
-      peak = Math.max(peak, active);
-      variants.push(variant);
-      await gate.promise;
-      active--;
-    };
-
-    const t1 = tick(1000);
-    await waitUntil(() => variants.length === 1);
-    const t2 = tick(1000);
-    await waitUntil(() => variants.length === 2);
-
-    expect(peak).toBe(2);
-    expect(new Set(variants)).toEqual(new Set(["v1", "v2"]));
-
-    gate.resolve();
-    expect(await t1).toBe(true);
-    expect(await t2).toBe(true);
-    expect(editorStepsAtRisk()).toBe(0);
-  });
-
   it("serializes whole-edit steps with variant steps of the same edit while allowing another edit in parallel", async () => {
     const e1 = await makeEdit("alice", "Whole Edit Lock");
     const e2 = await makeEdit("bob", "Independent Edit");

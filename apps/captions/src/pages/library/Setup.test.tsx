@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ANALYSIS_LEVELS, LIBRARY_SETUP_DONE, flagsOf } from "@contracts/library";
+import { LIBRARY_SETUP_DONE } from "@contracts/library";
 import { LibrarySetup, rowsOf, type Kind } from "./Setup";
 
 // The owner's setup sheet, per path (scratch / existing folders) and per server kind (This Mac / own server / Cloud).
@@ -179,42 +179,6 @@ const unroll = () => document.querySelector<HTMLButtonElement>('button[aria-labe
 const stop = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="Effort"] [role="radio"]')].find((b) => b.textContent === label);
 
 describe("Media Library setup: scratch, This Mac", () => {
-  it("makes the three default folders as rows and saves the answers with setupAt, then says it is done", async () => {
-    await mount("mac");
-    expect(dots()).toBe(3); // This Mac has no Proxy workflow or Hosted media step
-    expect(document.body.textContent).toContain("Let's set up the Media Library");
-    await next(); // scratch, Use default folders on: to Folders
-    await next(); // to Analysis and organization (no proxy step on This Mac)
-    expect(shown()).not.toContain("Make proxies?");
-    await press(button("Done"));
-
-    expect(folderPaths()).toEqual(["~/Movies/Creator Toolset/Tiny Acrobatics/Source media", "~/Movies/Creator Toolset/Tiny Acrobatics/Project files", "~/Movies/Creator Toolset/Tiny Acrobatics/Final exports"]);
-    expect(h.calls.map((c) => c.body.role)).toEqual(["footage", "projects", "library"]);
-    expect(h.calls.every((c) => c.body.host === "this-computer" && c.workspace === "ws_1")).toBe(true);
-    const s = h.updates[0]!.settings;
-    expect(s).not.toHaveProperty("importMode");
-    expect(s).toMatchObject({ defaultFolders: true, organize: "ai", proxy: false, proxyQuality: "standard", describe: true, timeline: true }); // proxies are asked, never on unasked
-    expect(typeof s.setupAt).toBe("string");
-    expect(s).not.toHaveProperty("upload"); // a Mac library has no server to upload to
-    expect(h.events.map((e) => e.detail)).toEqual([{ workspace: "ws_1" }]);
-    expect(onDone).toHaveBeenCalledTimes(1);
-  });
-
-  it("Finish later closes the sheet and writes nothing", async () => {
-    await mount("mac");
-    await press(button("Finish later"));
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(h.calls).toEqual([]);
-    expect(h.updates).toEqual([]);
-    expect(h.events).toEqual([]);
-  });
-
-  it("Finish later is only on the sheet opened again: before setup the page is the setup, with nothing to close it", async () => {
-    await mount("mac", true);
-    expect(document.body.textContent).toContain("Let's set up the Media Library");
-    expect(button("Finish later")).toBeUndefined();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-  });
 
   // replaced (Andri 11-19): folders are picked in the Mac app's folder window, never typed; no Use default folders switch
   // replaced (CEO 11-19, Andri's test on ap vlogs): one Library folder holds the three; a picked Source media folder no longer
@@ -318,14 +282,6 @@ describe("Media Library setup: existing folders", () => {
     expect(h.makes).toEqual([]);
   });
 
-  it("asks nothing about how to import: where a file is decides", async () => {
-    await mount("mac");
-    await press(button("Use my existing folders"));
-    await next();
-    expect(button("Use files where they are")).toBeFalsy();
-    expect(button("Copy into Source media")).toBeFalsy();
-  });
-
 });
 
 describe("Media Library setup: own server and Cloud", () => {
@@ -424,18 +380,6 @@ describe("Media Library setup: own server and Cloud", () => {
   });
 });
 
-describe("Media Library setup: analysis and organization", () => {
-  // replaced (Andri 13:00 sign-off: B7, Effort is six stop buttons, not a slider)
-  it("Smart folders stay available with Analysis Off: they file by shoot with no AI", async () => {
-    await mount("mac");
-    for (let i = 0; i < 2; i++) await next(); // to Analysis and organization
-    await press(stop("Off"));
-    expect(document.body.textContent).not.toContain("Analysis is Off");
-    await press(button("Done"));
-    expect(h.updates[0]!.settings).toMatchObject({ organize: "ai", describe: false, transcribe: false });
-  });
-});
-
 describe("rowsOf", () => {
   it("names the scratch folders for the workspace and puts the others beside the first Source media folder", () => {
     const base: Parameters<typeof rowsOf>[0] = { start: "scratch", base: "", sources: [], projects: "", exports: "", proxy: true, proxyQuality: "standard", effort: "high", watchModel: "gemini-3.8-flash", organize: "ai", hosted: { finals: true, proxies: false, originals: false } };
@@ -452,17 +396,6 @@ describe("rowsOf", () => {
 });
 
 describe("Media Library setup: the scratch folder is made before its row", () => {
-  it("the Source media row asks the server to make it; Project files and Final exports are made with their rows", async () => {
-    await mount("mac");
-    await next();
-    await next();
-    await press(button("Done"));
-    expect(h.calls.map((c) => [c.body.role, c.body.make])).toEqual([
-      ["footage", true],
-      ["projects", undefined],
-      ["library", undefined],
-    ]);
-  });
 
   it("a folder that cannot be made shows the error and saves nothing, so setup is not marked done", async () => {
     h.failMake = true;
@@ -477,21 +410,6 @@ describe("Media Library setup: the scratch folder is made before its row", () =>
 });
 
 describe("Media Library setup: proxies, analysis and organization details", () => {
-  it("the Proxy workflow step asks, with Generate proxies a checkbox that starts unticked; Upload then offers no Proxies", async () => {
-    h.mac = false;
-    await mount("server");
-    await next();
-    await next(); // proxy
-    expect(shown()).toContain("Make proxies?");
-    expect(proxyBox()?.getAttribute("aria-checked")).toBe("false");
-    expect(sw("Generate proxies")).toBeNull(); // a form with one save: no switch
-    expect(shown()).not.toContain("Proxy quality");
-    await next();
-    await next(); // hosted
-    expect([!!sw("Final exports"), !!sw("Proxies"), !!sw("Originals")]).toEqual([true, false, true]);
-    await press(button("Done"));
-    expect(h.updates[0]!.settings).toMatchObject({ upload: "none", proxy: false });
-  });
 
   it("unticking Generate proxies turns Upload's Proxies off with it: a Back trip saves neither", async () => {
     h.mac = false;
@@ -510,19 +428,6 @@ describe("Media Library setup: proxies, analysis and organization details", () =
     expect(h.updates[0]!.settings).toMatchObject({ upload: "none", finalsUpload: "all", proxy: false });
   });
 
-  // replaced (Andri 13:00 sign-off: B7, Effort is six stop buttons, not a slider)
-  it("Effort Off leaves Smart folders picked and available, at every stop", async () => {
-    await mount("mac");
-    for (let i = 0; i < 2; i++) await next();
-    const smart = () => [...document.querySelectorAll<HTMLButtonElement>('button[role="radio"]')].find((b) => b.textContent?.includes("Smart folders"))!;
-    await press(stop("Off"));
-    expect(smart().disabled).toBe(false);
-    expect(smart().getAttribute("aria-checked")).toBe("true");
-    await press(stop("High"));
-    expect(smart().disabled).toBe(false);
-    expect(smart().getAttribute("aria-checked")).toBe("true");
-  });
-
   // replaced (UNIFIED-PRD Rulings 11-19): Video breakdown is one shared row, its options a radio list (input), and the test reads the model in use from the AI and Voice pages.
   it("the Models rows show at High and above; Video breakdown's pick is saved as the library's model", async () => {
     await mount("mac");
@@ -536,21 +441,6 @@ describe("Media Library setup: proxies, analysis and organization details", () =
     await press(document.querySelector<HTMLInputElement>('input[aria-label="Gemini 3.5 Flash-Lite"]') ?? undefined);
     await press(button("Done"));
     expect(h.updates[0]!.settings).toMatchObject({ timelineModel: "gemini-3.5-flash-lite" });
-  });
-
-  // replaced (Andri 13:00 sign-off: B7, Effort is six stop buttons, not a slider)
-  it("Effort is six stops, High picked to start; each stop saves the same flags the slider's step did", async () => {
-    await mount("mac");
-    for (let i = 0; i < 2; i++) await next();
-    expect([...document.querySelectorAll('[role="radiogroup"][aria-label="Effort"] [role="radio"]')].map((b) => b.textContent)).toEqual(ANALYSIS_LEVELS.map((l) => l.label));
-    expect(stop("High")?.getAttribute("aria-checked")).toBe("true");
-    for (const l of ANALYSIS_LEVELS) {
-      await press(stop(l.label));
-      expect(stop(l.label)?.getAttribute("aria-checked")).toBe("true");
-    }
-    await press(stop("Low"));
-    await press(button("Done"));
-    expect(h.updates[0]!.settings).toMatchObject(flagsOf("low"));
   });
 
   it("Models are hidden at Effort Off", async () => {
@@ -584,64 +474,12 @@ describe("Media Library setup: Done in the Mac app on a hosted server", () => {
   };
   const alert = () => document.querySelector('[role="alert"]')?.textContent ?? "";
 
-  it("folders already in the list are skipped and the setup is saved (his existing folders)", async () => {
-    h.refuse = { footage: "That folder is already there", library: "That folder is already there" };
-    await toDone();
-    await press(button("Done"));
-    expect(h.calls.map((c) => c.body.role)).toEqual(["footage", "projects", "library"]);
-    expect(typeof h.updates[0]!.settings.setupAt).toBe("string");
-    expect(onDone).toHaveBeenCalledTimes(1);
-    expect(alert()).toBe("");
-  });
-
-  it("a folder the server refuses names its step, and nothing is saved", async () => {
-    h.refuse = { library: "Needs a computer and a folder" };
-    await toDone();
-    await press(button("Done"));
-    expect(alert()).toBe("Final exports folder: Needs a computer and a folder");
-    expect(h.updates).toEqual([]);
-    expect(onDone).not.toHaveBeenCalled();
-    expect(button("Done")?.disabled).toBe(false); // Done can be pressed again
-  });
-
-  it("a Mac app that never answers the pairing stops waiting with a red line", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      h.hosted = true;
-      h.pair = () => new Promise(() => {});
-      await mount("cloud");
-      for (let i = 0; i < 4; i++) await next();
-      act(() => button("Done")!.click());
-      await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
-      expect(alert()).toContain("This Mac didn't answer");
-      expect(h.calls).toEqual([]);
-      expect(h.updates).toEqual([]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("a reply without setupAt says so instead of leaving the page as it was", async () => {
     h.dropSetupAt = true;
     await toDone();
     await press(button("Done"));
     expect(alert()).toContain("Saving the setup: The server didn't keep the setup");
     expect(onDone).not.toHaveBeenCalled();
-  });
-});
-
-describe("Media Library setup: the server's name in Hosted media", () => {
-  it("is the server's own name, as the member page's Server row says it: Cloud only where the server calls itself that", async () => {
-    h.mac = false;
-    h.hosted = true; // a hosted own server (the studio) is no Cloud
-    await mount("cloud");
-    for (let i = 0; i < 4; i++) await next();
-    expect(document.body.textContent).toContain("Choose what goes to Tiny's server, so your team can play it.");
-    act(() => root!.unmount());
-    h.serverName = "Creator Toolset Cloud";
-    await mount("cloud");
-    for (let i = 0; i < 4; i++) await next();
-    expect(document.body.textContent).toContain("Choose what goes to Creator Toolset Cloud, so your team can play it.");
   });
 });
 

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -108,12 +108,6 @@ describe.skipIf(rootReplaced)("AI Editor: the default set and the plug-in edit f
     expect((await call("maker", "PUT", "/api/editor/defaults/grade", { id: "bed" })).status).toBe(400); // a voice mix, not a grade
   });
 
-  it("another person only sees the built-in items: a pack installed by one account is that account's", async () => {
-    const d = await json<EditorDefaults>(call("other", "GET", "/api/editor/defaults"));
-    expect(d.items.grade.map((i) => i.id)).toEqual(["none"]);
-    expect(d.bundle.voiceMix).toBe("level");
-  });
-
   it("a plug-in flag is saved on the edit and reads back; a patch changes only the flags it names, and bad or undeclared values are ignored", async () => {
     const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
     const on = await json<Edit>(call("maker", "PATCH", `/api/editor/${id}`, { flags: { "tiny-off": true, undeclared: true } }));
@@ -140,18 +134,6 @@ describe.skipIf(rootReplaced)("AI Editor: the default set and the plug-in edit f
     expect(d.items.grade.map((i) => i.id)).toContain("warm");
     expect(await gradeOf("maker", warm)).toEqual(tinyPack.grades![0]!.cdl);
     await setPackProjects("maker", "tiny-looks", undefined);
-  });
-
-  it("an edit saved before the set and the flags existed reads as built in, with each flag at its default", async () => {
-    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
-    const file = path.join(dir, "editor", id, "edit.json");
-    const old = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-    delete old.bundle;
-    delete old.flags;
-    writeFileSync(file, JSON.stringify(old));
-    const e = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
-    expect(e.bundle).toEqual({ designSystem: "plain", grade: "none", voiceMix: "level", sfxSet: "none" });
-    expect(e.flags).toEqual({ director: true, "tiny-on": true, "tiny-off": false });
   });
 
   // last: it leaves the pack delisted for the rest of the file

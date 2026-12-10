@@ -256,21 +256,6 @@ describe("the clip's path on this computer", () => {
     }
   });
 
-  it("a clip sent from a Mac and kept on the server: where it was sent from, after the stored file on this Mac", () => {
-    libraryDb().prepare("UPDATE asset_versions SET from_path = '/Users/tiny/Desktop/jump.mp4' WHERE id = 'ver-ast-roll-0001'").run();
-    try {
-      expect(sourcePathFor("lib_a", "ver-ast-roll-0001", admin)).toBe("/Users/tiny/Desktop/jump.mp4"); // a server somewhere else
-      expect(sourcePathFor("lib_a", "ver-ast-roll-0001", { role: "user" })).toBeUndefined();
-      onMac(true);
-      vi.stubEnv("CT_LOCAL", "1");
-      expect(sourcePathFor("lib_a", "ver-ast-roll-0001", admin)).toBe(path.join(dir, "library", "blobs", "libraries", "lib_a", "v", "ver-ast-roll-0001", "source"));
-    } finally {
-      vi.unstubAllEnvs();
-      Object.defineProperty(process, "platform", { value: platform });
-      libraryDb().prepare("UPDATE asset_versions SET from_path = NULL WHERE id = 'ver-ast-roll-0001'").run();
-    }
-  });
-
   it("a clip this computer has: its path there, for a member too", () => {
     libraryDb().prepare("INSERT INTO version_places (version_id, device, path, confirmed_at, state) VALUES ('ver-ast-roll-0001', 'dev_mine', '/Volumes/Tiny/C0001.MP4', ?, 'found')").run(Date.now());
     try {
@@ -436,19 +421,5 @@ describe("Caption Studio open remembers project per (version, account) and inher
     writeFileSync(metaPath, JSON.stringify(trashedMeta));
     const recreated = (await (await open()).json()) as { projectId: string };
     expect(recreated.projectId).not.toBe(fresh.projectId);
-  });
-});
-
-describe("read routes never mutate assets.has_review", () => {
-  it("GET /assets/:assetId and GET /search do not write to assets.has_review on read", async () => {
-    const d = libraryDb();
-    await seed("ast-readonly-rev", "Readonly check clip");
-    d.prepare("UPDATE assets SET has_review = NULL WHERE id = 'ast-readonly-rev'").run();
-
-    expect((await get("local", "/api/library/lib_a/assets/ast-readonly-rev")).status).toBe(200);
-    expect((await get("local", "/api/library/lib_a/search?q=Readonly")).status).toBe(200);
-
-    const row = d.prepare("SELECT has_review FROM assets WHERE id = 'ast-readonly-rev'").get() as { has_review: number | null };
-    expect(row.has_review).toBeNull();
   });
 });

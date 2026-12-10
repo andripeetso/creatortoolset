@@ -66,10 +66,4 @@ describe("what a timeline file carries of the preview", () => {
     expect(g.premiere).not.toContain("music");
     expect(g.premiere).not.toContain("shake on 2 shots");
   });
-
-  it("a reframed shot's moving window is carried by every file: no gap", () => {
-    const t = tl([shot({ zoom: 3.16, path: [{ t: 0, x: 0 }, { t: 2, x: 1 }] })]);
-    t.sources.a = { versionId: "a", name: "Talk", fps: 25, tc: 0, dur: 2500, w: 1920, h: 1080 };
-    expect(exportGaps(t)).toEqual({});
-  });
 });

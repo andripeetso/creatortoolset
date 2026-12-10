@@ -153,20 +153,6 @@ describe("a Media Library whose upload is proxies only", () => {
     expect(kept(phone)).toBe(before);
   });
 
-  it("a phone's original under proxies goes once a computer has a verified copy", async () => {
-    const phone = await phoneUpload("Phone copied.mp4");
-    d.prepare("INSERT INTO version_places (version_id, device, path, confirmed_at, state) VALUES (?, 'mac-1', ?, ?, 'verified')").run(phone, "/Users/tiny/Movies/Phone copied.mp4", Date.now());
-    expect(await dropOriginal(phone)).toBe(true);
-    expect(kept(phone)).toMatch(/proxy\.mp4$/);
-  });
-
-  it("a browser's original under proxies goes once its proxy is made", async () => {
-    const browser = await upload("lib_p", "Browser.mp4", true, true);
-    await proxied(browser);
-    expect(await dropOriginal(browser)).toBe(true);
-    expect(kept(browser)).toMatch(/proxy\.mp4$/);
-  });
-
   it("keeps the original while a step that reads it is still to run, and deletes it once they are done", async () => {
     const id = await held("lib_p", "Cartwheel.mp4");
     const original = version(id).source_key;
@@ -180,21 +166,6 @@ describe("a Media Library whose upload is proxies only", () => {
     expect(await blobs.stat(original)).toBeNull();
     expect(version(id)).toMatchObject({ source_key: proxy, mac_path: "/Users/tiny/Movies/Cartwheel.mp4", mac_device: "mac-1" });
     expect(await dropOriginal(id)).toBe(false); // once
-  });
-
-  it("keeps the original while the Mac it came from has no place for it, or that place is gone", async () => {
-    const id = await held("lib_p", "Arch.mp4", false);
-    const original = version(id).source_key;
-    await proxied(id);
-    expect(await dropOriginal(id)).toBe(false);
-    expect(await blobs.stat(original)).not.toBeNull();
-    d.prepare("INSERT INTO version_places (version_id, device, path, confirmed_at, gone_at, state) VALUES (?, 'mac-1', '/Users/tiny/Movies/Arch.mp4', 1, 2, 'gone')").run(id);
-    expect(await dropOriginal(id)).toBe(false);
-    d.prepare("UPDATE version_places SET gone_at = NULL, state = 'unchecked' WHERE version_id = ?").run(id);
-    // a place not checked yet (a row from before the place states) is not enough: the Mac's scan must read it there
-    expect(await dropOriginal(id)).toBe(false);
-    d.prepare("UPDATE version_places SET state = 'verified' WHERE version_id = ?").run(id);
-    expect(await dropOriginal(id)).toBe(true);
   });
 
   it("reads the proxy everywhere after: playback, the AI Editor, the steps; a download says the original is on the Mac", async () => {

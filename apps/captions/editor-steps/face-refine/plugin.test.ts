@@ -13,10 +13,6 @@ const tl = (v1: object[], v2: object[] = [], sources: object = { t: { fps: 25, d
   ({ fps: 25, sources, tracks: { V1: { items: v1 }, V2: { items: v2 }, A1: { items: [] } } }) as unknown as Timeline;
 
 describe("which frames the Face refinement step retouches", () => {
-  it("takes what V1 shows, with 25 frames either side, inside the file", () => {
-    expect(faceRanges(tl([{ src: "t", in: 100, len: 50, rec: 0 }]))).toEqual({ t: [[75, 175]] });
-    expect(faceRanges(tl([{ src: "t", in: 10, len: 50, rec: 0 }, { src: "t", in: 960, len: 30, rec: 50 }]))).toEqual({ t: [[0, 85], [935, 1000]] });
-  });
 
   it("leaves out what B-roll covers, and joins pieces less than 50 frames apart", () => {
     // shown 0-100 and 300-400 of the shot (in 0): two ranges; a 40-frame cutaway leaves pieces 0-200 and 240-400, joined

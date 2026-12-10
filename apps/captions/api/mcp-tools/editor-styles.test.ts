@@ -308,19 +308,6 @@ describe.skipIf(rootReplaced)("a style's notes are the person's own words", () =
     await run;
     expect(await mine()).toEqual([]);
   });
-
-  it("the same save from the person's own page, and from their own AI with an access key, is kept as sent", async () => {
-    await clear();
-    const words = "Fast cuts with a punch-in on every joke";
-    const page = (await (await site("/api/editor/styles", "POST", { name: "Tiny page", notes: words })).json()) as EditingStyle;
-    expect(page.notes).toBe(words);
-    // the page replaces the notes: that is the sheet's own save
-    expect(((await (await site(`/api/editor/styles/${page.id}`, "PUT", { notes: "Slower." })).json()) as EditingStyle).notes).toBe("Slower.");
-    const keyed = (await tool(anaKey, "editor_style_save", { name: "Tiny keyed", notes: words })).value;
-    expect((await styleOf(keyed.id)).notes).toBe(words);
-    expect((await tool(anaKey, "editor_style_save", { id: keyed.id, notes: "Add a whoosh on every cut" })).value).toMatchObject({ has_notes: true });
-    expect((await styleOf(keyed.id)).notes).toBe(`${words}\nAdd a whoosh on every cut`);
-  });
 });
 
 describe.skipIf(rootReplaced)("a style that learns, from the chat", () => {

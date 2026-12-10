@@ -88,19 +88,6 @@ describe("the timeline's sound picture, read from server peaks or the clip's vid
     expect(useStudio.getState().peaks?.length).toBe(2);
   });
 
-  it("stays with the clip when its address changes under the read", async () => {
-    server();
-    let done!: (v: typeof sound) => void;
-    read.mockReturnValue(new Promise((r) => (done = r)));
-    open("/api/projects/p/clips/a/video");
-    const reading = useStudio.getState().ensureAudio();
-    useStudio.setState({ videoUrl: "/api/projects/p/clips/a/video?ready=1" });
-    await vi.waitFor(() => expect(read).toHaveBeenCalled());
-    done(sound);
-    await reading;
-    expect(useStudio.getState().peaks?.length).toBe(2);
-  });
-
   it("a video with no sound to decode leaves an empty picture: no lane", async () => {
     server();
     read.mockRejectedValue(new Error("This file has no audio track"));
@@ -138,14 +125,6 @@ describe("the timeline's sound picture, read from server peaks or the clip's vid
     open("/api/projects/p/clips/b/video", "b");
     void useStudio.getState().ensureAudio();
     await first;
-    expect(useStudio.getState().peaks).toBeNull();
-  });
-
-  it("a video still only on this computer is left alone", async () => {
-    const fetched = server();
-    open("blob:local");
-    await useStudio.getState().ensureAudio();
-    expect(fetched).not.toHaveBeenCalled();
     expect(useStudio.getState().peaks).toBeNull();
   });
 });

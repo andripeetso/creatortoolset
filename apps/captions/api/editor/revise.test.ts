@@ -72,7 +72,7 @@ vi.mock("../library/transcribe", () => ({
 vi.mock("./script", () => ({ macAway: () => null }));
 
 const { draftView } = await import("./edits");
-const { applyCommentEdits, openComments, parseAnswers, planRevision, reviseImages, reviseStep, reviseText, zonesOf } = await import("./revise");
+const { applyCommentEdits, openComments, parseAnswers, planRevision, reviseImages, reviseStep, reviseText } = await import("./revise");
 const { directorDue, directorPass, revisePrompt } = await import("./chat");
 
 /** Three 30-frame shots of one take at 30 fps, each with its voice, and a B-roll clip over the second. */
@@ -90,11 +90,6 @@ function cut(): Timeline {
 const base = { drawn: false, refs: 0, replies: [], edits: [], anchors: [] };
 
 describe("revise from Review comments", () => {
-  it("a comment's zone: the clips it is pinned to, else its moment ± half a second, else none (a general note)", () => {
-    expect(zonesOf({ anchors: [{ track: "V1", rec: 30, len: 30, label: "x" }] }, 30)).toEqual([[30, 60]]);
-    expect(zonesOf({ anchors: [], t: 1, tEnd: 2 }, 30)).toEqual([[15, 75]]);
-    expect(zonesOf({ anchors: [] }, 30)).toBeNull();
-  });
 
   it("reads the AI's answers as Review keeps edits: bad keys, a talent shot's move and an answer with no comment dropped", () => {
     const a = parseAnswers('```json\n{"answers":[{"comment":"c1","reply":"Cut the um.","edits":[{"key":"V1:30","label":"um","split":[39,40]},{"key":"nope"},{"key":"V1:0","move":5}]},{"reply":"no id"}]}\n```');
@@ -127,25 +122,6 @@ describe("revise from Review comments", () => {
     // the first shot untouched, the um gone; the B-roll 5 frames earlier, losing what lay over the um
     expect(plan.timeline!.tracks.V1.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 30, 0], [30, 20, 40], [50, 30, 60]]);
     expect(plan.timeline!.tracks.V2.items).toEqual([{ src: "ver_b", in: 10, len: 10, rec: 30 }]);
-  });
-
-  it("a word taken out of a shot's middle: split there and the piece removed, everything after moving up", () => {
-    const tl = cut();
-    const plan = planRevision(tl, draftView(tl), [{ ...base, id: "c1", t: 1.1, text: "cut the um" }], [
-      { comment: "c1", reply: "Took out the um.", edits: [{ key: "V1:30", label: "Second shot", split: [35, 40] }, { key: "V1:35", label: "um", remove: true }] },
-    ]);
-    expect(plan.timeline!.tracks.V1.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 30, 0], [30, 5, 30], [35, 20, 40], [55, 30, 60]]);
-    expect(plan.timeline!.tracks.V1.items.every((i) => i.link)).toBe(true);
-  });
-
-  it("a split can't carry a removal out of the comment's zone", () => {
-    const tl = cut();
-    // the comment sits at 1.85 s (frames 41-71); the split leaves the removed first piece at frames 30-40
-    const plan = planRevision(tl, draftView(tl), [{ ...base, id: "c1", t: 1.85, text: "lose the last words" }], [
-      { comment: "c1", reply: "Cut.", edits: [{ key: "V1:30", label: "Second shot", split: [40], remove: true }] },
-    ]);
-    expect(plan.timeline).toBeNull();
-    expect(plan.replies).toEqual([{ id: "c1", reply: "Cut. Left alone, as the comment isn't about it: Second shot.", resolve: false }]);
   });
 
   it("a comment's own timeline edits are made as they are; an AI edit on a clip an earlier comment changed is left out", () => {

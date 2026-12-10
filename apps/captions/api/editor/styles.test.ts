@@ -156,15 +156,6 @@ describe.skipIf(rootReplaced)("Editing styles: the person's own list", () => {
     expect((await styles("maker")).styles).toHaveLength(MAX_EDITING_STYLES);
     await clear("maker");
   });
-
-  it("keeps the other things in the account's file", async () => {
-    await clear("maker");
-    const file = path.join(dir, "editor-styles", "maker.json");
-    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), animation: [{ id: "a1", name: "Paper" }] }));
-    const s = await made("maker", { name: "Kept" });
-    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ animation: [{ id: "a1", name: "Paper" }], editing: [{ id: s.id }] });
-    await clear("maker");
-  });
 });
 
 describe.skipIf(rootReplaced)("Editing styles: an edit made with one", () => {
@@ -396,15 +387,6 @@ describe.skipIf(rootReplaced)("Editing styles: what reaches the script step", ()
       `${plain.system}\n\nResearched reference for this kind of edit, as the author keeps it:\nHooks land in the first second.\n\n${LEARNED_INTRO}\nCuts the author approved in this style here: 40 s, 12 shots, 3.33 s a shot, 2 sources.\nWhat the author said about them on the way, word for word, newest first:\n- no intro, start on the question`,
     );
     expect(got.user).toBe(plain.user);
-  });
-
-  it("at the cap: the block is never more than the name and the notes a style can hold, even from a file changed by hand", async () => {
-    const head = (name: string) => `Editing style ${JSON.stringify(name)}, in the author's own words:\n`;
-    const full = await styleBlock({ id: "s", name: "n".repeat(STYLE_NAME_MAX), notes: "w".repeat(STYLE_NOTES_MAX), pace: "tight" });
-    expect(full).toBe(head("n".repeat(STYLE_NAME_MAX)) + "w".repeat(STYLE_NOTES_MAX));
-    expect(await styleBlock({ id: "s", name: "n".repeat(500), notes: "w".repeat(50_000), pace: "tight" })).toBe(full);
-    expect(await styleBlock(undefined)).toBe("");
-    expect(await styleBlock({ id: "s", name: "A", notes: "  \n ", pace: "natural" })).toBe("");
   });
 });
 

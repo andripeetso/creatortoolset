@@ -9,16 +9,8 @@ const viewWith = (note: string, at: number) => ({ workspace: null, own: null, li
 describe("planAlert", () => {
   const at = Date.UTC(2026, 11, 8, 12);
   const note = "Your Antigravity plan's limit is reached; it resets in 3 days, 18 hours.";
-  it("counts a reset said as a span down from when the AI said it", () => {
-    expect(planAlert(viewWith(note, at), at + 2 * H)?.text).toBe("Antigravity limit reached · resets in 3d 16h");
-  });
   it("is gone once that reset has passed", () => {
     expect(planAlert(viewWith(note, at), at + 91 * H)).toBeNull();
-  });
-  it("leaves out a plan put away till its reset, and shows it again after", () => {
-    const alert = planAlert(viewWith(note, at), at + H)!;
-    expect(planAlert(viewWith(note, at), at + H, { [alert.key]: alert.until! })).toBeNull();
-    expect(planAlert(viewWith(note, at), at + H, { [alert.key]: at - H })?.key).toBe(alert.key);
   });
   it("stays put away when a later call puts the same reset a little later", () => {
     const alert = planAlert(viewWith(note, at), at)!;

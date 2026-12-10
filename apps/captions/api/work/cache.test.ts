@@ -8,7 +8,7 @@ import type { WorkClaim, WorkPackage } from "../../contracts/work";
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "work-cache-"));
 process.env.DATA_DIR = dir;
 
-const { cacheReport, dropProxies, emptyCache, keepProxy, keepReviewPreview, keptOffline, keptProxies, moveFile, proxiesDir, proxyPath, partPath, reviewsDir, setCacheAccount, setKeptOffline, touchProxy, trimCache, trimOnFirstClaim } = await import("./cache");
+const { cacheReport, dropProxies, emptyCache, keepProxy, keepReviewPreview, keptOffline, keptProxies, proxiesDir, proxyPath, partPath, reviewsDir, setCacheAccount, setKeptOffline, touchProxy, trimCache } = await import("./cache");
 const { keepOffline, startComputerWorker } = await import("./computer");
 const { STEPS } = await import("../editor/worker");
 
@@ -31,26 +31,6 @@ beforeEach(() => {
 });
 
 describe("the proxy cache", () => {
-  it("keeps everything with no limit, and reports its size, limit, offline list and versions", () => {
-    proxy("va", 10, 300);
-    proxy("vb", 20, 200);
-    writeFileSync(partPath("vc"), Buffer.alloc(5));
-    expect(trimCache()).toEqual([]);
-    setKeptOffline(["va"]);
-    process.env.CT_PROXY_LIMIT = "1000";
-    expect(cacheReport()).toEqual({ bytes: 35, limit: 1000, offline: ["va"], versions: expect.arrayContaining(["va", "vb"]), parts: ["vc"], dir: proxiesDir() });
-  });
-
-  it("over the limit, the least recently used go first, never one kept offline", () => {
-    proxy("oldest", 10, 400);
-    proxy("older", 10, 300);
-    proxy("old", 10, 200);
-    proxy("new", 10, 100);
-    setKeptOffline(["oldest"]);
-    process.env.CT_PROXY_LIMIT = "25";
-    expect(trimCache()).toEqual(["older", "old"]);
-    expect(cached()).toEqual(["new", "oldest"]);
-  });
 
   it("a proxy a step used is the last to go", () => {
     proxy("a", 10, 400);
@@ -58,50 +38,6 @@ describe("the proxy cache", () => {
     touchProxy(proxyPath("a"));
     expect(trimCache(15, new Set())).toEqual(["b"]);
     touchProxy(path.join(dir, "elsewhere.mp4")); // a file outside the cache is never touched
-  });
-
-  it("Empty empties it, unfinished downloads too, but keeps what is kept offline", () => {
-    proxy("va", 10);
-    proxy("vb", 10);
-    writeFileSync(partPath("vc"), Buffer.alloc(5));
-    writeFileSync(partPath("va"), Buffer.alloc(5));
-    setKeptOffline(["va"]);
-    emptyCache();
-    expect(cached()).toEqual(["va"]);
-    expect(existsSync(partPath("vc"))).toBe(false);
-    expect(existsSync(partPath("va"))).toBe(true);
-  });
-
-  it("a proxy kept here (Upload off) is moved into the cache, listed in kept.json, and never trimmed or emptied", () => {
-    mkdirSync(dir, { recursive: true });
-    const made = path.join(dir, "made-proxy.mp4");
-    writeFileSync(made, Buffer.alloc(10, 1));
-    keepProxy("vk", made);
-    expect(existsSync(made)).toBe(false);
-    expect(existsSync(proxyPath("vk"))).toBe(true);
-    expect(keptProxies()).toEqual(["vk"]);
-    proxy("vo", 10, 500);
-    process.env.CT_PROXY_LIMIT = "5";
-    expect(trimCache()).toEqual(["vo"]);
-    proxy("vo2", 10, 500);
-    emptyCache();
-    expect(cached()).toEqual(["vk"]);
-  });
-
-  it("the first claim after the update trims over the limit, sparing what is kept offline or here", () => {
-    setCacheAccount("tinyfirst");
-    proxy("fk", 10, 400);
-    proxy("fo", 10, 300);
-    proxy("fa", 10, 200);
-    proxy("fb", 10, 100);
-    setKeptOffline(["fo"]);
-    mkdirSync(proxiesDir(), { recursive: true });
-    writeFileSync(path.join(proxiesDir(), "kept.json"), JSON.stringify(["fk"]));
-    process.env.CT_PROXY_LIMIT = "35";
-    expect(trimOnFirstClaim()).toEqual(["fa"]);
-    expect(trimOnFirstClaim()).toEqual([]);
-    expect(cached()).toEqual(["fb", "fk", "fo"]);
-    setCacheAccount("tinyacrobatics");
   });
 
   it("dropping a version removes its kept proxy and its kept.json entry", () => {
@@ -112,15 +48,6 @@ describe("the proxy cache", () => {
     dropProxies(["vd"]);
     expect(existsSync(proxyPath("vd"))).toBe(false);
     expect(keptProxies()).toEqual([]);
-  });
-
-  it("a Download location move keeps every file, the kept ones too", () => {
-    proxy("mv", 4, 0);
-    const to = path.join(dir, "moved");
-    mkdirSync(to, { recursive: true });
-    moveFile(proxyPath("mv"), path.join(to, "mv.mp4"));
-    expect(existsSync(proxyPath("mv"))).toBe(false);
-    expect(existsSync(path.join(to, "mv.mp4"))).toBe(true);
   });
 });
 

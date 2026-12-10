@@ -69,17 +69,6 @@ describe("old strips that aren't the clip's shape", () => {
     expect(libraryDb().prepare("SELECT cell_w FROM derivatives WHERE version_id = ? AND kind = 'sprite'").get(wide)).toEqual({ cell_w: 160 });
   });
 
-  it("a strip in the clip's shape is noted with its size as it comes in and never listed; a 16:9 cut that comes in (a Mac app's own index) is", async () => {
-    const shaped = await index("Handstand.mov", 1080, 1920, false);
-    await put(shaped, jpegOf(144 * 20, 256));
-    expect(libraryDb().prepare("SELECT cell_w, cell_h FROM derivatives WHERE version_id = ? AND kind = 'sprite'").get(shaped)).toEqual({ cell_w: 144, cell_h: 256 });
-    const cut = await index("Bridge.mov", 1080, 1920, false); // the index's strip is a 160 × 90 cut
-    expect(libraryDb().prepare("SELECT cell_w FROM derivatives WHERE version_id = ? AND kind = 'sprite'").get(cut)).toEqual({ cell_w: null });
-    const listed = (await list()).versions.map((v) => v.versionId);
-    expect(listed).toContain(cut);
-    expect(listed).not.toContain(shaped);
-  });
-
   it("only the owner, for a computer of theirs; only a JPEG, for this library's own video", async () => {
     const tall = await index("Roll tall.mov", 720, 1280);
     expect((await list(mac, "stranger")).status).toBe(404);

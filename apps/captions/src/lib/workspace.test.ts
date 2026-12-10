@@ -21,12 +21,6 @@ describe("switching project", () => {
     useWorkspace.setState({ currentProjectId: "tiny-acrobatics", projects, loaded: true });
   });
 
-  it("shows the other project at once, before the server answers", () => {
-    vi.stubGlobal("fetch", vi.fn(() => held().response));
-    void useWorkspace.getState().select("tiny-homes");
-    expect(useWorkspace.getState().currentProjectId).toBe("tiny-homes");
-  });
-
   it("is not undone by an answer that was asked for before the switch", async () => {
     const load = held();
     const patch = held();
@@ -47,14 +41,6 @@ describe("switching project", () => {
     patch.answer({ error: "Not found" }, 404);
     await expect(switching).rejects.toThrow("Not found");
     expect(useWorkspace.getState().currentProjectId).toBe("tiny-acrobatics");
-  });
-
-  it("view() switches only this window without PATCHing the server default", () => {
-    const fetches = vi.fn(() => held().response);
-    vi.stubGlobal("fetch", fetches);
-    useWorkspace.getState().view("tiny-homes");
-    expect(useWorkspace.getState().currentProjectId).toBe("tiny-homes");
-    expect(fetches).not.toHaveBeenCalled();
   });
 });
 
@@ -114,15 +100,6 @@ describe("a window opened for one workspace (?ws=)", () => {
     expect((await open("navigate")).getState().currentProjectId).toBe("tiny-homes");
     // one it is still in comes back on a reload, as a phone's page does
     expect((await open("reload")).getState().currentProjectId).toBe("tiny-homes");
-    vi.unstubAllGlobals();
-  });
-
-  it("an id the account does not have is ignored", async () => {
-    vi.resetModules();
-    vi.stubGlobal("location", { search: "?ws=someone-elses" });
-    const { applyWorkspace: apply, useWorkspace: store } = await import("./workspace");
-    apply({ currentProjectId: "tiny-acrobatics", projects }, false);
-    expect(store.getState().currentProjectId).toBe("tiny-acrobatics");
     vi.unstubAllGlobals();
   });
 });

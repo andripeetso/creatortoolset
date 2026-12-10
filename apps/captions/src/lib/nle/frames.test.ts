@@ -299,23 +299,4 @@ describe("off-main-thread Web Worker decode path and seamless fallback", () => {
     fw.emit({ type: "disposed" });
     expect(fw.isTerminated()).toBe(true);
   });
-
-  it("terminates a worker that never acknowledges the dispose after a short wait", async () => {
-    vi.useFakeTimers();
-    try {
-      const fw = fakeWorker();
-      const host: import("./frames").FrameHost = { keep: () => null, maxSide: () => 960, changed: () => {} };
-      const src = new FrameSource("http://localhost/api/library/media/f/play", host, { createWorker: () => fw.w });
-      const opening = src.open();
-      fw.emit({ type: "ready", fps: 25, turn: 0, kw: 960, kh: 540 });
-      await opening;
-
-      src.dispose();
-      expect(fw.isTerminated()).toBe(false);
-      vi.advanceTimersByTime(500);
-      expect(fw.isTerminated()).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
 });

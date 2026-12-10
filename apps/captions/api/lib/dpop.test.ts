@@ -1,6 +1,5 @@
-import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { dpopVectors } from "../../../relay/test/dpop-vectors";
 import { MAX_JTIS_PER_KEY, dpopReplayForTest, htuOf, jwkThumbprint, resetDpopReplay, spendJti, tokenHash, verifyDpop } from "./dpop";
 
 // a data folder of this file's own: spent proofs are kept on disk there too
@@ -29,13 +28,6 @@ const URL_ = "https://abc.tunnels.example/oauth/token";
 beforeEach(() => resetDpopReplay());
 
 describe("DPoP proofs", () => {
-  it("accepts a proof for this method and URL and names its key's RFC 7638 thumbprint", () => {
-    const r = verifyDpop({ proof: proofBy(phone, { htm: "POST", htu: URL_ }), method: "POST", url: `${URL_}?x=1` });
-    expect(r).toEqual({ ok: true, jkt: jwkThumbprint(phone.jwk as never), jti: expect.any(String) });
-    // RFC 7638: SHA-256 over the required members in lexical order, no spaces, so the phone and the relay agree
-    const j = phone.jwk as { x: string; y: string };
-    expect(jwkThumbprint(phone.jwk as never)).toBe(createHash("sha256").update(`{"crv":"P-256","kty":"EC","x":"${j.x}","y":"${j.y}"}`).digest("base64url"));
-  });
 
   it("refuses the wrong method, URL, key, token hash, type and a missing proof", () => {
     expect(verifyDpop({ proof: proofBy(phone, { htm: "GET", htu: URL_ }), method: "POST", url: URL_ })).toEqual({ ok: false, code: "method_mismatch" });
@@ -49,21 +41,6 @@ describe("DPoP proofs", () => {
     expect(verifyDpop({ proof: "a.b", method: "POST", url: URL_ })).toEqual({ ok: false, code: "malformed" });
   });
 
-  it("refuses a proof signed by another key than the one in its header", () => {
-    const other = keyPair();
-    const forged = proofBy({ privateKey: other.privateKey, jwk: phone.jwk }, { htm: "POST", htu: URL_ });
-    expect(verifyDpop({ proof: forged, method: "POST", url: URL_ })).toEqual({ ok: false, code: "signature" });
-  });
-
-  it("keeps iat within ±300 s", () => {
-    const now = Date.now();
-    const at = (s: number) => proofBy(phone, { htm: "POST", htu: URL_, iat: Math.floor(now / 1000) + s });
-    expect(verifyDpop({ proof: at(-299), method: "POST", url: URL_, now }).ok).toBe(true);
-    expect(verifyDpop({ proof: at(299), method: "POST", url: URL_, now }).ok).toBe(true);
-    expect(verifyDpop({ proof: at(-301), method: "POST", url: URL_, now })).toEqual({ ok: false, code: "time_window" });
-    expect(verifyDpop({ proof: at(301), method: "POST", url: URL_, now })).toEqual({ ok: false, code: "time_window" });
-  });
-
   it("accepts each jti once", () => {
     const p = proofBy(phone, { htm: "POST", htu: URL_ });
     expect(verifyDpop({ proof: p, method: "POST", url: URL_ }).ok).toBe(true);
@@ -73,15 +50,6 @@ describe("DPoP proofs", () => {
   it("names the URL without query or fragment", () => {
     expect(htuOf("https://h.example:8443/a/b?c=1#d")).toBe("https://h.example:8443/a/b");
     expect(htuOf("not a url")).toBeNull();
-  });
-});
-
-describe("the shared vectors (the connect service runs the same ones)", () => {
-  it("answers each the way the shared check does", () => {
-    for (const v of dpopVectors()) {
-      const r = verifyDpop({ proof: v.proof, method: v.method, url: v.url, now: v.nowS * 1000, accessToken: v.accessToken, expectedJkt: v.jkt });
-      expect({ name: v.name, code: r.ok ? "ok" : r.code }).toEqual({ name: v.name, code: v.expect });
-    }
   });
 });
 

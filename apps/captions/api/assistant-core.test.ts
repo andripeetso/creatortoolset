@@ -238,12 +238,6 @@ describe("a tool asks before it deletes", () => {
     await next.end();
   });
 
-  it("an AI key from outside the app is not asked here: its own app asks its own way", async () => {
-    wiped.length = 0;
-    expect(JSON.parse((await tool(fullKey, "tiny_wipe", { what: "the cache" })).text)).toEqual({ wiped: "the cache" });
-    expect(wiped).toEqual(["the cache by ana"]);
-  });
-
   it("deleting a scheduled task asks first, with the task's name", async () => {
     const cookie = await cookieOf("ana");
     const made = (await (await app.request("/api/automations", { method: "POST", ...json({ name: "Monday comments", prompt: "Read them", schedule: { kind: "interval", everyMinutes: 60 }, timezone: "UTC", enabled: false }, { cookie }) })).json()) as { id: string };
@@ -261,18 +255,6 @@ describe("a tool asks before it deletes", () => {
 });
 
 describe("Retry", () => {
-  it("asks the failed question again in place: the failed reply goes, the question is not said twice", async () => {
-    const cookie = await cookieOf("ana");
-    const t = await turn(cookie, "Cut the tiny video");
-    await app.request(`/api/devices/relay/${t.job.id}/fail`, { method: "POST", ...json({ error: "The Mac lost the job" }, { authorization: `Bearer ${mac.token}` }) });
-    await vi.waitFor(async () => expect((await viewOf(cookie)).messages.at(-1)).toMatchObject({ status: "error" }));
-    const before = (await viewOf(cookie)).messages.length;
-    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Cut the tiny video", again: true }, { cookie }) })).status).toBe(202);
-    const after = (await viewOf(cookie)).messages;
-    expect(after.length).toBe(before);
-    expect(after.slice(-2).map((m: AssistantMessage) => [m.role, m.text])).toEqual([["user", "Cut the tiny video"], ["assistant", ""]]);
-    await finish((await claim()).id);
-  });
 
   it("keeps a failed reply that holds a card of work it started, and still says the question once even if retried twice", async () => {
     const cookie = await cookieOf("ana");

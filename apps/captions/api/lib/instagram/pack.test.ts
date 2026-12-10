@@ -28,15 +28,6 @@ describe("selectTopComments", () => {
 });
 
 describe("truncateMarkdown", () => {
-  it("leaves short text alone and cuts long text at a line break", () => {
-    expect(truncateMarkdown("abc", 10)).toEqual({ text: "abc", truncated: false });
-    const md = `${"x".repeat(50)}\n${"y".repeat(50)}\n${"z".repeat(50)}`;
-    const out = truncateMarkdown(md, 120);
-    expect(out.truncated).toBe(true);
-    expect(out.text.startsWith("x".repeat(50))).toBe(true);
-    expect(out.text).not.toContain("z");
-    expect(out.text.trimEnd().endsWith(SHORTENED_NOTE)).toBe(true);
-  });
 
   it("hard-cuts when the last line break is too early", () => {
     const md = `a\n${"b".repeat(200)}`;

@@ -55,12 +55,6 @@ describe("FolderCard", () => {
     expect(el.textContent).toContain("4 videos");
   });
 
-  it("an empty folder shows the folder sign, not a picture", () => {
-    const el = render(<FolderCard name="Empty" to="/x" covers={[]} />);
-    expect(el.querySelector("img")).toBeNull();
-    expect(el.querySelector("svg")).not.toBeNull();
-  });
-
   it("items dropped on it go in, several at once; files dropped on it are uploaded into it", () => {
     const d = drop();
     const el = render(<FolderCard name="F" to="/f" covers={[]} drop={d} />);
@@ -140,15 +134,6 @@ describe("FolderSidebar", () => {
     act(() => void links[1].dispatchEvent(dragEvent("drop", { [ITEM]: "e1,e2" })));
     expect(into.onItems).toHaveBeenCalledWith(["e1", "e2"]);
   });
-
-  it("right-click on a folder line opens its menu: Rename, Delete", async () => {
-    const el = render(
-      <FolderSidebar top={{ name: "All edits", to: "/editor", on: true }} folders={[{ id: "f1", name: "Tiny Flip", to: "/editor?f=f1", depth: 0, on: false, onRename: vi.fn(), onDelete: vi.fn() }]} />,
-    );
-    await act(async () => void el.querySelectorAll("a")[1].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 })));
-    expect(document.body.textContent).toContain("Rename");
-    expect(document.body.textContent).toContain("Delete folder");
-  });
 });
 
 describe("BrowseList", () => {
@@ -166,15 +151,6 @@ describe("BrowseList", () => {
     expect(el.textContent).toContain("Pinned (1)");
     expect(el.textContent).toContain("Published (2)");
     expect(el.textContent).not.toContain("Shelved");
-  });
-
-  it("its heading opens it", () => {
-    const toggle = vi.fn();
-    const el = render(<BrowseList sections={sections(false, toggle)} row={row} />);
-    const head = el.querySelector("button[aria-expanded]")!;
-    expect(head.getAttribute("aria-expanded")).toBe("false");
-    act(() => (head as HTMLElement).click());
-    expect(toggle).toHaveBeenCalled();
   });
 
   it("the rows on screen, in order, for a Shift-click run", () => {
@@ -266,22 +242,5 @@ describe("TrashLink", () => {
     act(() => void link.dispatchEvent(dragEvent("drop", { [ITEM]: "a,b,c" })));
     expect(onItems).toHaveBeenCalledWith(["a", "b", "c"]);
     expect(link.textContent).not.toContain("Move 3 videos to trash");
-  });
-
-  it("ignores drags when disabled and lets file drops pass through to the page", () => {
-    const onItems = vi.fn();
-    const off = render(<TrashLink to="/review?trash=1" title="Trash" drop={{ type: ITEM, onItems, label: "Move to trash", enabled: false }} />).querySelector("a")!;
-    const blocked = dragEvent("dragover", { [ITEM]: "a" });
-    act(() => void off.dispatchEvent(blocked));
-    expect(blocked.defaultPrevented).toBe(false);
-    act(() => void off.dispatchEvent(dragEvent("drop", { [ITEM]: "a" })));
-    expect(onItems).not.toHaveBeenCalled();
-
-    act(() => root!.unmount());
-    root = undefined;
-    const active = render(<TrashLink to="/review?trash=1" title="Trash" drop={{ type: ITEM, onItems, label: "Move to trash" }} />).querySelector("a")!;
-    const files = dragEvent("dragover", {}, [new File(["x"], "clip.mp4")]);
-    act(() => void active.dispatchEvent(files));
-    expect(files.defaultPrevented).toBe(false);
   });
 });

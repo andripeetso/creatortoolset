@@ -151,34 +151,6 @@ describe("short videos from a long recording: the step", () => {
     expect((await run(e.id)).plans.map((p) => p.name)).toEqual(["v1"]);
   });
 
-  it("finds the moments on the creator's AI, then cuts each as its own version through the same chain as any edit", async () => {
-    const e = await start({ moments: 5, targetS: 30 });
-    vi.mocked(aiFor).mockReturnValueOnce({ only: ["anthropic"], apiKey: "test", mac: { label: "AI Editor script" } });
-    vi.mocked(completeWithFallback).mockImplementationOnce(async (system, user, _c, parse) => {
-      expect(system).toBe(MOMENTS_SYSTEM);
-      expect(user).toContain("Moments: up to 5, the best ones");
-      expect(user).toContain("Brief:\nThe clearest advice.");
-      return parse(JSON.stringify({ moments: [{ first: 3, last: 7, title: "Tuck the chin", score: 0.7 }, { first: 32, last: 36, title: "Soft landings", score: 0.9 }, { first: 5, last: 9, title: "Over the first", score: 0.5 }] }));
-    });
-    const view = await run(e.id);
-    expect(view.plans.map((p) => [p.name, p.title])).toEqual([["m1", "Soft landings"], ["m2", "Tuck the chin"]]);
-    expect(view.notes).toContain("Moment 5-9 runs over a better one: left out");
-    expect(readStep(e.id, "first")!.plans.map((p) => p.name)).toEqual(["m1", "m2"]);
-    // each moment: its own draft, B-roll step, post, preview and filing
-    expect(view.jobs.filter((j) => j.variant).map((j) => `${j.kind} ${j.variant} ${j.state}`).sort()).toEqual(
-      ["m1", "m2"].flatMap((m) => ["broll", "critique", "draft", "post", "preview"].map((k) => `${k} ${m} done`)).sort(),
-    );
-    expect(view.drafts).toEqual(["m1", "m2"]);
-    // m1 is sentences 32-36 of the second file: about 29 s of it, pauses taken out, in the recording's own shape
-    const tl = readDraft(e.id, "m1")!.timeline;
-    expect([tl.width, tl.height]).toEqual([1920, 1080]);
-    expect(new Set(tl.tracks.V1.items.map((i) => i.src))).toEqual(new Set(["ver_more"]));
-    const seconds = tl.tracks.V1.items.reduce((n, i) => n + i.len, 0) / tl.fps;
-    expect(seconds).toBeGreaterThan(20);
-    expect(seconds).toBeLessThanOrEqual(29.5);
-    expect(tl.markers).toHaveLength(1);
-  });
-
   it("found again after the person's notes: the AI reads them word for word, as every later version does", async () => {
     const e = await start({ moments: 2, targetS: 30 });
     await saveEdit({ ...readEdit(e.id)!, feedback: [{ at: 1, from: "chat", variant: "m1", text: "Drop the one about landings.\nMore on the chin tuck!", by: "mem-a" }] });

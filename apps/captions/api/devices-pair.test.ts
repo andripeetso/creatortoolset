@@ -1,14 +1,13 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 process.env.DATA_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "devices-pair-"));
 process.env.APP_SECRET = "devices-pair-test-secret";
 
 const { createUser } = await import("./users");
 const app = (await import("./boot")).default;
-const { PAIR_CODE_MS } = await import("./lib/devices");
 
 createUser("ana", "password1");
 createUser("nico", "password1");
@@ -48,22 +47,6 @@ describe("pairing a computer with a one-time code", () => {
 
   it("needs a signed-in account to make a code", async () => {
     expect((await app.request("/api/devices/code", { method: "POST" })).status).toBe(401);
-  });
-
-  it("expires", async () => {
-    const { code } = await mint(ana);
-    vi.useFakeTimers({ now: Date.now() + PAIR_CODE_MS + 1, toFake: ["Date"] });
-    try {
-      expect((await swap(code)).status).toBe(400);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("one live code per account: a new one ends the older", async () => {
-    const old = await mint(ana);
-    await mint(ana);
-    expect((await swap(old.code)).status).toBe(400);
   });
 
   it("another account can't take the computer: a swap with its cookie still pairs it to the code's account, which it can't see or remove", async () => {

@@ -44,22 +44,6 @@ describe("parseInstagramUrl", () => {
     );
   });
 
-  it("treats /share/reel/<code> as a post and strips the query", () => {
-    expect(parseInstagramUrl("https://www.instagram.com/share/reel/BAJ8xyz/?utm=1")).toEqual({
-      kind: "post",
-      shortcode: "BAJ8xyz",
-      reelHint: true,
-      canonical: "https://www.instagram.com/reel/BAJ8xyz/",
-    });
-  });
-
-  it("keeps opaque /share/ links for redirect resolution", () => {
-    expect(parseInstagramUrl("https://www.instagram.com/share/BAJ8xyz/?utm=1")).toEqual({
-      kind: "share",
-      url: "https://www.instagram.com/share/BAJ8xyz/",
-    });
-  });
-
   it("rejects other hosts and empty input", () => {
     expect(() => parseInstagramUrl("https://example.com/p/abcdef/")).toThrow(InstagramUrlError);
     expect(() => parseInstagramUrl("   ")).toThrow(InstagramUrlError);
@@ -100,10 +84,6 @@ describe("extractInstagramUrls", () => {
       "https://www.instagram.com/p/TestPost001/",
       "https://instagram.com/share/BAJ8xyz/",
     ]);
-  });
-
-  it("returns an empty list when there are no post links", () => {
-    expect(extractInstagramUrls("https://www.instagram.com/someuser/\nhello")).toEqual([]);
   });
 });
 

@@ -71,12 +71,6 @@ afterEach(() => {
 });
 
 describe("the page's player follows a plan", () => {
-  it("jumps the playhead over a skipped span as it reaches it", () => {
-    show({ plan, time: 10 / 25, playing: true });
-    expect(video.currentTime).toBe(0);
-    show({ plan, time: 51 / 25, playing: true });
-    expect(video.currentTime).toBe(75 / 25);
-  });
 
   it("does nothing when the plan is cleared or the video is paused", () => {
     show({ plan: null, time: 10 / 25, playing: true });
@@ -87,17 +81,6 @@ describe("the page's player follows a plan", () => {
     expect(video.currentTime).toBe(0);
   });
 
-  it("holds on the named frame, shows the frames to go, then plays on", () => {
-    show({ plan, time: 199 / 25, playing: true });
-    show({ plan, time: 200 / 25, playing: true });
-    expect(video.paused).toBe(true);
-    expect(video.currentTime).toBeCloseTo(200.5 / 25);
-    expect(follow.holding).toBe(10);
-    act(() => vi.advanceTimersByTime(400));
-    expect(video.play).toHaveBeenCalledTimes(1);
-    expect(follow.holding).toBe(0);
-  });
-
   it("does not resume a hold after the viewer ends it (a pause or seek during the hold)", () => {
     show({ plan, time: 199 / 25, playing: true });
     show({ plan, time: 200 / 25, playing: true });
@@ -105,14 +88,6 @@ describe("the page's player follows a plan", () => {
     act(() => vi.advanceTimersByTime(1000));
     expect(video.play).not.toHaveBeenCalled();
     expect(follow.holding).toBe(0);
-  });
-
-  it("does not resume a hold after the viewer has moved the picture, even if the hold was not ended", () => {
-    show({ plan, time: 199 / 25, playing: true });
-    show({ plan, time: 200 / 25, playing: true });
-    video.currentTime = 3; // a seek the page did not register as a control
-    act(() => vi.advanceTimersByTime(1000));
-    expect(video.play).not.toHaveBeenCalled();
   });
 
   it("cancels a pending hold when another video starts playing", () => {

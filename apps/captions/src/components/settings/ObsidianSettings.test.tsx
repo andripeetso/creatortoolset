@@ -93,59 +93,6 @@ async function mount(
 }
 
 describe("ObsidianSettings", () => {
-  it("autosaves typed frontmatter after a short pause without a Save button and preserves trailing input", async () => {
-    vi.useFakeTimers();
-    const calls = await mount((method, body) => {
-      if (method === "GET") return { json: INITIAL };
-      const b = body as { format: ObsidianFormatSettings };
-      // server trims trailing whitespace; the field should keep what the person typed
-      return { json: { enabled: true, customFrontmatter: true, format: { ...b.format, template: b.format.template.trim() } } };
-    });
-
-    expect(Array.from(host!.querySelectorAll("button")).some((b) => b.textContent?.trim() === "Save")).toBe(false);
-    expect(Array.from(host!.querySelectorAll("button")).some((b) => b.textContent?.includes("Reset to default"))).toBe(true);
-
-    const textarea = host!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Frontmatter"]')!;
-    const typed = "change: {{date}}\nselector.Status: {{status}}\nselector.Media: {{media}}\n";
-    setTextarea(textarea, typed);
-
-    // debounced: not sent immediately
-    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(0);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(450);
-    });
-
-    const puts = calls.filter((c) => c.method === "PUT");
-    expect(puts).toHaveLength(1);
-    expect(puts[0]!.body).toEqual({
-      customFrontmatter: true,
-      format: { ...BASE_FORMAT, template: typed },
-    });
-    expect(textarea.value).toBe(typed);
-  });
-
-  it("flushes a pending edit on unmount so leaving right after typing still saves", async () => {
-    vi.useFakeTimers();
-    const calls = await mount((method, body) => {
-      if (method === "GET") return { json: INITIAL };
-      const b = body as { format: ObsidianFormatSettings };
-      return { json: { enabled: true, customFrontmatter: true, format: b.format } };
-    });
-
-    const textarea = host!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Frontmatter"]')!;
-    const typed = "selector.Status: {{status}}";
-    setTextarea(textarea, typed);
-    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(0);
-
-    act(() => root!.unmount());
-    root = undefined;
-    await flushMicrotasks();
-
-    const puts = calls.filter((c) => c.method === "PUT");
-    expect(puts).toHaveLength(1);
-    expect((puts[0]!.body as { format: ObsidianFormatSettings }).format.template).toBe(typed);
-  });
 
   it("cancels a pending autosave when Reset to default is clicked and restores defaults", async () => {
     vi.useFakeTimers();

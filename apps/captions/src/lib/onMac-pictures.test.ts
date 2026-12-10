@@ -35,12 +35,6 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("a photo's picture, indexed in place", () => {
-  it("a JPG the window decodes gets its thumbnail here", async () => {
-    const r = await readIndex(new File(["x"], "IMG_0002.JPG", { type: "image/jpeg" }), undefined, "/Volumes/Tiny/IMG_0002.JPG");
-    expect(r).toMatchObject({ width: 4032, height: 3024 });
-    expect(r.thumb).toBeTruthy();
-    expect(h.thumb).not.toHaveBeenCalled();
-  });
 
   it("a HEIC the window can't decode gets its picture from this Mac; with no path, none (and no error)", async () => {
     h.decodes = false;

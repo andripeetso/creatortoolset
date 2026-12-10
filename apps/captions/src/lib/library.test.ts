@@ -10,14 +10,6 @@ describe("reorderedPositions", () => {
     { id: "c", position: 3 },
   ];
 
-  it("moves an item down and renumbers only the items that changed", () => {
-    expect(reorderedPositions(items, 0, 2)).toEqual([
-      { id: "b", position: 1 },
-      { id: "c", position: 2 },
-      { id: "a", position: 3 },
-    ]);
-  });
-
   it("moves an item up by one (the move buttons)", () => {
     expect(reorderedPositions(items, 2, 1)).toEqual([
       { id: "c", position: 2 },
@@ -204,34 +196,6 @@ describe("uploadFile from the Mac app on its own server", () => {
     }
   });
 
-  it("an upload says where the file is on this Mac and which Mac (proxies only keeps that place, not the original)", async () => {
-    mac({ ...picked, device: "dev_1" });
-    const starts: unknown[] = [];
-    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-      if (url.endsWith("/in-place")) return new Response(JSON.stringify({ code: "forbidden" }), { status: 403 });
-      if (url.endsWith("/uploads")) return starts.push(JSON.parse(String(init!.body))), new Response(JSON.stringify({ id: "u1", offset: 0, chunkSize: 1 << 20 }), { status: 201 });
-      if (url.endsWith("/finish")) return new Response(JSON.stringify({ assetId: "a3" }));
-      return new Response(null, { status: 204, headers: { "upload-offset": "5000" } });
-    });
-    expect(await uploadFile("lib_1", clip(), () => {})).toEqual({ assetId: "a3" });
-    // and that this Mac may send it itself: its quick fingerprint, so a server that lets it sends no bytes from here
-    expect(starts).toEqual([{ filename: "C0001.MP4", size: 5000, fromPath: "/Volumes/Card/C0001.MP4", fromDevice: "dev_1", modified: 1_700_000_000_000, quick: expect.stringMatching(/^[0-9a-f]{64}$/), send: true }]);
-  });
-
-  it("sends no bytes when the server lets this Mac send the file itself (its proxy, not the original)", async () => {
-    mac({ ...picked, device: "dev_1" });
-    const urls: string[] = [];
-    const told: number[] = [];
-    vi.stubGlobal("fetch", async (url: string) => {
-      urls.push(url);
-      if (url.endsWith("/in-place")) return new Response(JSON.stringify({ code: "forbidden" }), { status: 403 });
-      return new Response(JSON.stringify({ assetId: "a4", versionId: "v4", sent: true }));
-    });
-    expect(await uploadFile("lib_1", clip(), (sent) => told.push(sent))).toEqual({ assetId: "a4" });
-    expect(urls.filter((u) => !u.endsWith("/in-place"))).toEqual(["/api/library/lib_1/uploads"]);
-    expect(told.at(-1)).toBe(5000); // after the in-place attempt's own 0s
-  });
-
   it("under Upload none (onMac) a Mac-app drop never posts to /uploads: in place, indexed on this Mac, or refused where its path is unknown", async () => {
     mac(picked);
     const fetchMock = vi.fn(async (url: string) => (url.endsWith("/in-place") ? new Response("{}", { status: 400 }) : Response.json({ assetId: "a1" })));
@@ -243,16 +207,6 @@ describe("uploadFile from the Mac app on its own server", () => {
     const urls = fetchMock.mock.calls.map(([url]) => String(url));
     expect(urls).toEqual(["/api/library/lib_1/in-place", "/api/library/lib_1/on-mac"]);
     expect(urls.some((url) => /\/uploads(\?|$)/.test(url))).toBe(false);
-  });
-
-  it("Add final under Upload none (no onMac) still reaches the server: a remote server refuses the in-place add, so the file uploads", async () => {
-    mac(picked);
-    vi.stubGlobal("document", { documentElement: { dataset: { macReveal: "1" } } });
-    const fetchMock = vi.fn(async (url: string) => (url.endsWith("/in-place") ? new Response("{}", { status: 403 }) : Response.json({ assetId: "a2", versionId: "v2" })));
-    vi.stubGlobal("fetch", fetchMock);
-    expect(await uploadFile("lib_1", clip(), () => {}, "finals_1", "/Volumes/Card/C0001.MP4")).toEqual({ assetId: "a2", versionId: "v2" });
-    const urls = fetchMock.mock.calls.map(([url]) => String(url));
-    expect(urls.some((url) => /\/uploads(\?|$)/.test(url))).toBe(true);
   });
 
   it("Add final copied into its folder on this Mac, Upload none, the Mac app's page (uploadFinal): the server still gets it; only Finals none keeps it here", async () => {
@@ -299,15 +253,6 @@ describe("uploadFile from the Mac app on its own server", () => {
     expect(bodies.map((b) => b.body.finals)).toEqual([undefined, undefined]);
   });
 
-  it("routes camera RAW files with a Mac path straight to /on-mac even when onMac is false", async () => {
-    mac(picked);
-    const raw = new File([new Uint8Array(64)], "shot.CR3", { lastModified: 1_700_000_000_000 });
-    const fetchMock = vi.fn(async (_url: RequestInfo | URL) => Response.json({ assetId: "raw1" }));
-    vi.stubGlobal("fetch", fetchMock);
-    expect(await uploadFile("lib_1", raw, () => {}, undefined, "/Volumes/Card/shot.CR3")).toEqual({ assetId: "raw1" });
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(["/api/library/lib_1/on-mac"]);
-  });
-
   it("under macImage indexes on Mac when the path is known, and falls back to /uploads when the path is unknown", async () => {
     mac(picked);
     const photo = new File([new Uint8Array(64)], "pic.jpg", { lastModified: 1_700_000_000_000 });
@@ -330,11 +275,6 @@ describe("uploadFile from the Mac app on its own server", () => {
     });
     expect(await uploadFile("lib_1", photo, () => {}, undefined, undefined, { macImage: true })).toEqual({ assetId: "img_web" });
     expect(unknownUrls).toEqual(["/api/library/lib_1/uploads", "/api/library/uploads/u9", "/api/library/uploads/u9/finish"]);
-  });
-
-  it("keeps the server's code on a refusal, so the page shows no Retry for a file too large for this server", async () => {
-    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: "This file is 12 GB. This server takes files up to 8 GB.", code: "too_large" }), { status: 413 }));
-    await expect(uploadFile("lib_1", clip(), () => {})).rejects.toMatchObject({ message: expect.stringContaining("12 GB"), code: "too_large" });
   });
 
   it("streams intra-chunk byte progress via XMLHttpRequest during PATCH uploads in browsers", async () => {

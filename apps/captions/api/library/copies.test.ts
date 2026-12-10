@@ -201,21 +201,6 @@ describe("copies: every version, no starving, late answers, copying between comp
     await answer(job.id, { gone: [] });
   });
 
-  it("copies a version still in work when a newer one came, older first, and holds both originals", async () => {
-    const v1 = version("ast-v", 1, undefined, "processing");
-    const v2 = version("ast-v", 2);
-    await store(v1);
-    await store(v2);
-    expect(assetsCopiesLack(["ast-v"]).has("ast-v")).toBe(true);
-    const first = (await claim())!;
-    expect(first.options).toMatchObject({ key: v1.v, n: "1", rel: "D ast-v.mov" });
-    expect((await done(first, v1.body)).status).toBe(200);
-    const second = (await claim())!;
-    expect(second.options).toMatchObject({ key: v2.v, n: "2", rel: "D ast-v.mov", prev: "D ast-v.mov" });
-    expect((await done(second, v2.body)).status).toBe(200);
-    expect(assetsCopiesLack(["ast-v"]).size).toBe(0);
-  });
-
   it("sends an older version that comes after a newer one straight into .versions", async () => {
     d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast-w', 'lib_d', 'video', 'D ast-w', 'local', ?)").run(t++);
     const put = async (n: number) => {

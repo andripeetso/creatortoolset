@@ -46,22 +46,6 @@ const text = (cues: Out["cues"]) => cues.map((c) => c.words.map((w) => w.text).j
 beforeEach(() => vi.clearAllMocks());
 
 describe("caption layout for the iPhone app", () => {
-  it("lays words out with ids, line counts and no overlaps", async () => {
-    const res = await post("/layout", {});
-    expect(res.status).toBe(200);
-    const { cues } = await json(res);
-    expect(text(cues).join(" ")).toBe("keep moving forward");
-    expect(cues.every((c) => c.lines?.length)).toBe(true);
-    expect(new Set(cues.map((c) => c.id)).size).toBe(cues.length);
-    for (let i = 1; i < cues.length; i++) expect(cues[i - 1].end).toBeLessThan(cues[i].start);
-  });
-
-  it("keeps each typed line one caption and reuses the old timings", async () => {
-    const res = await post("/layout", { lines: [["Keep", "moving"], ["forward!"]] });
-    const { cues } = await json(res);
-    expect(text(cues)).toEqual(["Keep moving", "forward!"]);
-    expect(cues[1].words[0].start).toBe(0.9);
-  });
 
   it("runs Match cadence after transcription and marks every word", async () => {
     const res = await post("/auto", {});

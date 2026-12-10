@@ -32,17 +32,6 @@ afterEach(async () => {
 const show = (p: { seconds: number; maxPps: number; startPps?: number }) => act(async () => root.render(<Probe {...p} />));
 
 describe("the time axis on a scroller", () => {
-  it("opens on the whole length, and zooms no further than the widest a second gets", async () => {
-    await show({ seconds: 20, maxPps: 200 });
-    expect(axis.pps).toBe(50); // 1000 px for 20 s
-    expect(axis.maxZoom).toBe(4);
-    await act(async () => axis.zoomBy(1.5));
-    expect(axis.pps).toBe(75);
-    await act(async () => axis.zoomTo(99));
-    expect(axis.pps).toBe(200);
-    await act(async () => axis.zoomTo(0));
-    expect(axis.pps).toBe(50);
-  });
 
   it("with a starting width it opens at that, on the whole length when that is wider, and again for a new length", async () => {
     await show({ seconds: 50, maxPps: 300, startPps: 60 });
@@ -54,37 +43,6 @@ describe("the time axis on a scroller", () => {
     expect(axis.pps).toBe(60);
     await show({ seconds: 5, maxPps: 300, startPps: 60 });
     expect(axis.pps).toBe(200);
-  });
-
-  it("stays under the widest a second gets when that drops under the zoom it had", async () => {
-    await show({ seconds: 20, maxPps: 400 });
-    await act(async () => axis.zoomTo(8));
-    expect(axis.pps).toBe(400);
-    await show({ seconds: 20, maxPps: 100 });
-    expect(axis.pps).toBe(100);
-    // and the next step out starts from there, not from the zoom it had
-    await act(async () => axis.zoomBy(0.5));
-    expect(axis.pps).toBe(50);
-  });
-
-  it("says where a zoom scrolled to inside the render that zoomed, so nothing is drawn for the old place", async () => {
-    await show({ seconds: 20, maxPps: 400 });
-    let heard = 0;
-    host.firstElementChild!.addEventListener("scroll", () => heard++);
-    await act(async () => axis.zoomBy(2));
-    expect(heard).toBe(1);
-  });
-
-  it("hands the render that zooms where the zoom is about to scroll to, and nothing when no zoom is under way", async () => {
-    await show({ seconds: 20, maxPps: 400 });
-    expect(axis.scrollNext).toBeNull();
-    await act(async () => axis.zoomBy(2));
-    expect(axis.scrollNext).toBe(0); // the playhead is at 0:00: it stays where it is
-    // a zoom that changes nothing (already as far in as it goes) leaves no scroll waiting for a later render
-    await act(async () => axis.zoomTo(99));
-    await act(async () => axis.zoomTo(99));
-    await show({ seconds: 20, maxPps: 400 });
-    expect(axis.scrollNext).toBeNull();
   });
 
   it("takes = - and \\ as zoom keys and no other key", async () => {

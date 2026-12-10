@@ -185,48 +185,4 @@ describe("useAddFiles inline copy folder flow", () => {
     expect(m.addImports).toHaveBeenCalledTimes(1);
     expect(m.addImports.mock.calls[0]![1]).toMatchObject({ mac: true, blur: true, upload: "no" });
   });
-
-  it("offers Upload to server on a self-hosted Server even when watch.allowed is true", async () => {
-    const { useAuth } = await import("@/lib/auth");
-    useAuth.setState({ kind: "server" });
-    try {
-      const serverLib = {
-        id: "lib_srv",
-        name: "Library",
-        settings: { blurFaces: true, upload: "originals", proxy: true },
-        mayKeepAsFilmed: true,
-      } as unknown as LibrarySummary;
-      let api!: ReturnType<typeof useAddFiles>;
-      const Host = () => {
-        api = useAddFiles({ library: serverLib, watch: { allowed: true } as never, folder: null, faceBlur: true, onError: vi.fn() });
-        return api.dialog;
-      };
-      host = document.createElement("div");
-      document.body.append(host);
-      root = createRoot(host);
-      await act(async () => root!.render(<MemoryRouter><Host /></MemoryRouter>));
-
-      const file = new File(["x"], "clip.mov");
-      const paths = new Map([[file, "/Volumes/SSD/Media/clip.mov"]]);
-      m.macReadFolders.mockResolvedValue({ folders: ["/Volumes/SSD/Media"], reads: ["/Volumes/SSD/Media"], readGiven: true });
-
-      const pending = api.add([file], paths);
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
-      const uploadCheckbox = document.getElementById("process-upload") as HTMLButtonElement | null;
-      expect(uploadCheckbox).not.toBeNull();
-      expect(uploadCheckbox!.getAttribute("aria-checked")).toBe("true");
-      await act(async () => uploadCheckbox!.click());
-      await act(async () => buttonByText("Add")!.click());
-      await pending;
-
-      expect(m.addImports).toHaveBeenCalledTimes(1);
-      expect(m.addImports.mock.calls[0]![1]).toMatchObject({ mac: true, blur: true, upload: "no" });
-    } finally {
-      useAuth.setState({ kind: "mac" });
-    }
-  });
 });

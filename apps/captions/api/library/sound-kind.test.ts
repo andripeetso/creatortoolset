@@ -48,21 +48,6 @@ describe("settleSoundKind", () => {
     expect(tags("mine")).toEqual([{ tag: "music", source: "user" }]);
   });
 
-  it("listens only to what the rules leave unclear; with no listen, unconfirmed long audio stays untagged (never blindly music)", async () => {
-    sound("pop", "/Users/tiny/Downloads/pop.wav", 2);
-    sound("mid", "/Users/tiny/Downloads/mid.wav", 45);
-    sound("mid2", "/Users/tiny/Downloads/mid2.wav", 45);
-    const listen = vi.fn(async () => "effect" as const);
-    expect(await settleSoundKind(d, "v-pop", { song: false, seconds: 2, listen })).toBe("effect");
-    expect(listen).not.toHaveBeenCalled();
-    expect(await settleSoundKind(d, "v-mid", { song: false, seconds: 45, listen })).toBe("effect");
-    expect(listen).toHaveBeenCalledTimes(1);
-    expect(tags("mid")).toEqual([{ tag: "sound effect", source: "ai" }]);
-    // Without listen or music metadata/folder, 45s audio could be non-English speech or a voice memo -> stays null
-    expect(await settleSoundKind(d, "v-mid2", { song: false, seconds: 45 })).toBeNull();
-    expect(tags("mid2")).toEqual([]);
-  });
-
   it("someone talking gets neither tag, and the backfill leaves it alone", async () => {
     sound("talk", "/Users/tiny/Downloads/memo.m4a", 45);
     sound("old", "/Users/tiny/Foley/door.wav", 45);

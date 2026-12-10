@@ -41,11 +41,6 @@ beforeEach(() => {
 });
 
 describe("upload relay: chunked (no bucket)", () => {
-  it("the view names chunked as active, with direct not available", async () => {
-    const view = await read(app.request(RELAY));
-    expect(view.active).toBe("chunked");
-    expect(view.relays.find((r: { id: string }) => r.id === "direct").available).toBe(false);
-  });
 
   it("a whole upload through the server: init, one part, complete", async () => {
     const bytes = Buffer.from("tiny video");

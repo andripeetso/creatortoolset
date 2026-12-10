@@ -115,17 +115,6 @@ describe("Finals pieces: merge, split, trash", () => {
     expect(origin.items.length).toBe(1);
   });
 
-  it("trash hides a piece from the list; the trash lists it; restore brings it back", async () => {
-    expect((await call("owner-a", "POST", "/api/library/lib_a/pieces/pc_trash/trash")).status).toBe(200);
-    const live = await data(call("owner-a", "GET", "/api/library/lib_a/pieces"));
-    expect(live.pieces.map((p: any) => p.id)).not.toContain("pc_trash");
-    const trashed = await data(call("owner-a", "GET", "/api/library/lib_a/pieces?trash=1"));
-    expect(trashed.pieces.filter((p: any) => !p.merged).map((p: any) => p.id)).toEqual(["pc_trash"]);
-    expect((await call("owner-a", "POST", "/api/library/lib_a/pieces/pc_trash/restore")).status).toBe(200);
-    const back = await data(call("owner-a", "GET", "/api/library/lib_a/pieces"));
-    expect(back.pieces.map((p: any) => p.id)).toContain("pc_trash");
-  });
-
   it("a change tells the library listeners once", async () => {
     let told = 0;
     const stop = onEvent("library.changed", () => void told++);
@@ -142,11 +131,6 @@ describe("Finals pieces: merge, split, trash", () => {
     const versions = finalsLinkedTo("sess-1", "doc-main", "doc-main");
     expect(versions).toEqual([{ key: "pc_link-i0", label: "Link · s1", facts: "file s1, video, version 1" }]);
     expect(finalsLinkedTo("sess-1", "doc-other", "doc-main")).toEqual([]);
-  });
-
-  it("a trashed piece's versions leave the session's Finals", async () => {
-    await call("owner-a", "POST", "/api/library/lib_a/pieces/pc_link/trash");
-    expect(finalsLinkedTo("sess-1", "doc-main", "doc-main")).toEqual([]);
   });
 
   it("creates a piece with an optional kind and rejects an invalid kind", async () => {

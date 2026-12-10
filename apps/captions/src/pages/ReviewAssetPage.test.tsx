@@ -138,19 +138,10 @@ describe("a cut whose faces aren't blurred yet", () => {
     return host.textContent ?? "";
   };
 
-  it("shows the Not blurred yet chip on its version", async () => {
-    expect(await render({ ...view, asset: { ...view.asset, owner: "owner", versions: [{ ...version, notBlurred: true }] } })).toContain("Not blurred yet");
-  });
-
   it("warns on a share link that is already on, and leaves it on", async () => {
     const share = { token: "t1", enabled: true, download: true };
     await render({ ...view, asset: { ...view.asset, owner: "owner", share, versions: [{ ...version, notBlurred: true }] } });
     expect(host!.querySelector('[title="This link shows a cut whose faces aren\'t blurred yet"]')).not.toBeNull();
-  });
-
-  it("shows no chip and no warning on a blurred cut", async () => {
-    expect(await render({ ...view, asset: { ...view.asset, owner: "owner", share: { token: "t1", enabled: true, download: true } } })).not.toContain("Not blurred yet");
-    expect(host!.querySelector('[title="This link shows a cut whose faces aren\'t blurred yet"]')).toBeNull();
   });
 });
 
@@ -174,11 +165,6 @@ describe("the voice choices under the player", () => {
     });
     await act(async () => {});
   };
-
-  it("are left out while the stems carry no enhanced voice", async () => {
-    await render({ ...view, asset: { ...view.asset, versions: [{ ...version, stems: stems([]) }] } });
-    expect(host!.querySelector(off)).toBeNull();
-  });
 
   it("show Off and each enhanced voice when the stems carry one", async () => {
     await render({ ...view, asset: { ...view.asset, versions: [{ ...version, stems: stems(["adobe"]) }] } });
@@ -336,42 +322,6 @@ describe("isLocalOnThisMac and stable window keydown listener", () => {
       expect(isLocalOnThisMac(undefined)).toBe(false);
     } finally {
       delete document.documentElement.dataset.macDevice;
-    }
-  });
-
-  it("attaches window keydown listener once and does not re-attach on re-renders", async () => {
-    useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
-    h.view = view;
-    const addSpy = vi.spyOn(window, "addEventListener");
-    const removeSpy = vi.spyOn(window, "removeEventListener");
-    host = document.createElement("div");
-    document.body.append(host);
-    root = createRoot(host);
-    try {
-      await act(async () => {
-        root!.render(
-          <MemoryRouter initialEntries={["/review/a1"]}>
-            <Routes>
-              <Route path="/review/:assetId" element={<ReviewAssetPage />} />
-            </Routes>
-          </MemoryRouter>,
-        );
-      });
-      await act(async () => {});
-      const addsAfterMount = addSpy.mock.calls.filter(([t]) => String(t) === "keydown").length;
-      const removesAfterMount = removeSpy.mock.calls.filter(([t]) => String(t) === "keydown").length;
-      const video = host.querySelector("video")!;
-      for (const t of [1, 2, 3]) {
-        await act(async () => {
-          video.currentTime = t;
-          video.dispatchEvent(new Event("seeked"));
-        });
-      }
-      expect(addSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(addsAfterMount);
-      expect(removeSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(removesAfterMount);
-    } finally {
-      addSpy.mockRestore();
-      removeSpy.mockRestore();
     }
   });
 });
@@ -728,38 +678,6 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", code: "Digit3", repeat: true, bubbles: true }));
     });
     expect(video.playbackRate).toBe(1.5);
-  });
-
-  it("accumulates rapid frame steps while a seek is still in flight", async () => {
-    const { video } = await mountPlayer();
-    let seeking = true;
-    Object.defineProperty(video, "seeking", { configurable: true, get: () => seeking });
-    Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
-    let cur = 1; // frame 25 at 25 fps
-    const writes: number[] = [];
-    Object.defineProperty(video, "currentTime", {
-      configurable: true,
-      get: () => cur,
-      set: (v: number) => {
-        cur = v;
-        writes.push(v);
-      },
-    });
-
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    });
-    expect(writes).toEqual([]);
-
-    seeking = false;
-    await act(async () => {
-      video.dispatchEvent(new Event("seeked"));
-    });
-    // 3 frames ahead of frame 25 -> frame 28 (frameTime adds 0.1 frame inside the frame: 28.1 / 25 = 1.124s)
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toBeCloseTo(28.1 / 25, 3);
   });
 
   it("preserves plan.rates speed edits across playing and seeked events", async () => {

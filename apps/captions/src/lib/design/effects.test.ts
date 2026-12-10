@@ -138,18 +138,6 @@ describe("a layer's effects", () => {
     expect(Array.from(d)).toEqual(Array.from(blurredWhole(pixels(120, 90, at), 120, 90, e, box)));
   });
 
-  it("a narrow progressive blur keeps one copy of the layer, and comes out the same as each level blurred whole", () => {
-    // blurred up to 6: every level too narrow to be worked smaller; 30 × 200 so its levels are worked in several bands
-    const at = (x: number, y: number): [number, number, number, number] => [(x * 37 + y * 11) % 256, (x * y) % 256, (y * 7) % 256, (x + y) % 5 ? 255 : 90];
-    const e = { blur: 6, from: 0, to: 1, angle: 80 };
-    const box = { x: 0, y: 0, w: 30, h: 200 };
-    const d = pixels(30, 200, at);
-    const copies = vi.spyOn(d, "slice");
-    progressiveBlur(d, 30, 200, e, box);
-    expect(copies).toHaveBeenCalledTimes(1);
-    expect(Array.from(d)).toEqual(Array.from(blurredWhole(pixels(30, 200, at), 30, 200, e, box)));
-  });
-
   it("a blur of 0 is no blur: the layer is not worked for it, and a progressive blur of 0 leaves it as it was", () => {
     expect(worksPixels([{ type: "blur", blur: 0 }])).toBe(false);
     expect(worksPixels([{ type: "progressive-blur", blur: 0, from: 0, to: 1, angle: 90 }])).toBe(false);

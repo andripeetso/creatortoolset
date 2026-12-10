@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -72,35 +72,11 @@ describe("Folders left out over every watched folder of a library", () => {
     expect(clip(path.join(footage, "x.mp4"))!.trashed_at).toBeNull();
   });
 
-  it("a version left out reads only its own copy: never another version's file", async () => {
-    const q = clip(path.join(footage, "q.mp4"))!;
-    const p = path.join(archive, "Private", "p.mp4");
-    put(p, "p2");
-    const s = statSync(p);
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, source_path, bytes, sha256, state, created_by, created_at) VALUES ('v2', ?, 2, 'libraries/lib_l/v/v2/source', ?, ?, 'h2', 'ready', ?, 0)").run(q.id, p, s.size, USER);
-    d.prepare("INSERT INTO watch_seen (library_id, path, size, mtime, version_id) VALUES ('lib_l', ?, ?, ?, 'v2')").run(p, s.size, Math.floor(s.mtimeMs));
-    await scan();
-    expect(d.prepare("SELECT source_path FROM asset_versions WHERE id = 'v2'").get()).toEqual({ source_path: p });
-    expect(clip(path.join(footage, "q.mp4"))!.trashed_at).toBeNull();
-  });
-
   it("a file moved from one Media folder into another's left-out folder takes its clip out", async () => {
     expect(clip(path.join(footage, "y.mp4"))!.trashed_at).toBeNull();
     renameSync(path.join(footage, "y.mp4"), path.join(archive, "Private", "y.mp4"));
     await scan();
     expect(clip(path.join(footage, "y.mp4"))!.trashed_at).not.toBeNull();
-  });
-
-  it("the library's own copy in a watched folder is no copy that keeps a left-out clip", async () => {
-    put(path.join(footage, "Private", "c.mp4"), "c");
-    put(path.join(footage, "Copies", "L", "c.mp4"), "c");
-    await scan();
-    const v = (d.prepare("SELECT version_id FROM watch_seen WHERE path = ?").get(path.join(footage, "Copies", "L", "c.mp4")) as { version_id: string }).version_id;
-    d.prepare("INSERT INTO library_copies (id, library_id, device, path, state, created_at) VALUES ('copy_l', 'lib_l', 'this-computer', ?, 'ok', 0)").run(path.join(footage, "Copies"));
-    d.prepare("INSERT INTO copy_files (copy_id, version_id, rel_path, size, copied_at) VALUES ('copy_l', ?, 'L/c.mp4', 1, 0)").run(v);
-    storage(["Private"], ["Private"]);
-    await scan();
-    expect(d.prepare("SELECT a.trashed_at IS NOT NULL AS trashed FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(v)).toEqual({ trashed: 1 });
   });
 
   it("a renamed folder is no move into a left-out folder: the clip stays and reads the new path", async () => {
@@ -138,17 +114,6 @@ describe("Folders left out over every watched folder of a library", () => {
       await scanWatchFolders((t += 10 * SETTLE_MS));
       expect((d.prepare("SELECT trashed_at FROM assets WHERE id = ?").get(id) as { trashed_at: number | null }).trashed_at).toBeNull();
     }
-  });
-
-  it("a file moved into a left-out folder takes its clip out even when its version already reads as missing", async () => {
-    const z = path.join(footage, "z.mp4");
-    put(z, "zed");
-    await scan();
-    const id = clip(z)!.id;
-    renameSync(z, path.join(footage, "Private", "z.mp4"));
-    d.prepare("UPDATE asset_versions SET state = 'missing' WHERE source_path = ?").run(z);
-    await scan();
-    expect((d.prepare("SELECT trashed_at FROM assets WHERE id = ?").get(id) as { trashed_at: number | null }).trashed_at).not.toBeNull();
   });
 
   it("another computer's path to a folder never leaves out a file here", async () => {

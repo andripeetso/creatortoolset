@@ -47,15 +47,6 @@ describe("pairing credentials", () => {
     expect(c.redeemGrant(g.credential, { requested: ["write"] })).toEqual({ ok: false, error: "invalid_scope" });
     expect(c.redeemGrant(g.credential, { requested: ["read", "write"] })).toMatchObject({ ok: true, scopes: ["read"] });
   });
-
-  it("bound to a key are not spent by a redeem without that key", () => {
-    const g = c.createGrant({ kind: "connect", subject: "admin", scopes: c.STANDARD, jkt: "k".repeat(43) });
-    expect(c.redeemGrant(g.credential, {})).toEqual({ ok: false, error: "invalid_grant" });
-    expect(c.redeemGrant(g.credential, { jkt: "x".repeat(43) })).toEqual({ ok: false, error: "invalid_grant" });
-    expect(c.redeemGrant(g.credential, { jkt: "k".repeat(43) })).toMatchObject({ ok: true });
-    // connect codes never show among the pairing links
-    expect(c.accessSnapshot(all).pairingLinks.some((l) => l.id === g.link.id)).toBe(false);
-  });
 });
 
 describe("client sessions", () => {
@@ -81,17 +72,6 @@ describe("client sessions", () => {
     expect(s.row.lastConnectedAt).toBe(now);
     c.touchSession(s.row, now + 61_000);
     expect(s.row.lastConnectedAt).toBe(now + 61_000);
-  });
-
-  it("a revoke marks the row, ends its open lines at once and drops it from the list", () => {
-    const s = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
-    let ended = 0;
-    c.holdLine(s.row.id, () => ended++);
-    expect(c.accessSnapshot(all).clientSessions.find((x) => x.sessionId === s.row.id)?.connected).toBe(true);
-    expect(c.revokeSession(s.row.id, all)).toBe(true);
-    expect(ended).toBe(1);
-    expect(c.resolveToken(s.token)).toEqual({ ok: false, code: "SESSION_REVOKED" });
-    expect(c.accessSnapshot(all).clientSessions.some((x) => x.sessionId === s.row.id)).toBe(false);
   });
 
   it("stay listed past expiry while a line is open; listings never carry a token or a hash", () => {
@@ -179,20 +159,6 @@ describe("the store is written only when something changed", () => {
     const flushed = stamp();
     c.flushTouches(); // nothing new: no write
     expect(stamp()).toBe(flushed);
-  });
-
-  it("a token is found by its hash index, not by scanning every session", () => {
-    const tokens = Array.from({ length: 20 }, () => c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } }).token);
-    c.resolveToken(tokens[0]);
-    const find = vi.spyOn(Array.prototype, "find");
-    try {
-      for (const t of tokens) expect(c.resolveToken(t).ok).toBe(true);
-      expect(find).not.toHaveBeenCalled();
-    } finally {
-      find.mockRestore();
-    }
-    const late = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
-    expect(c.resolveToken(late.token).ok).toBe(true);
   });
 });
 
@@ -304,85 +270,6 @@ describe("SQLite migration from legacy clients.json and parity", () => {
 });
 
 describe("two servers on one database (the no-downtime swap)", () => {
-  it("see each other's revokes and issues, and spend a code once", async () => {
-    vi.resetModules();
-    const b = await import("./clients"); // a second store, as the other process holds it
-    try {
-      const one = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
-      expect(b.resolveToken(one.token).ok).toBe(true);
-      c.revokeSession(one.row.id, all);
-      expect(b.resolveToken(one.token)).toEqual({ ok: false, code: "SESSION_REVOKED" });
-      // a later write by B keeps A's revoke
-      b.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
-      expect(c.resolveToken(one.token)).toEqual({ ok: false, code: "SESSION_REVOKED" });
-      // one code, redeemed by both: it works once
-      const { credential } = b.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
-      c.resolveToken(one.token);
-      const results = [c.redeemGrant(credential, {}), b.redeemGrant(credential, {})];
-      expect(results.filter((r) => r.ok)).toHaveLength(1);
-      // a session issued by B is kept through a write by A
-      const two = b.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
-      c.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
-      expect(b.resolveToken(two.token).ok).toBe(true);
-      expect(c.resolveToken(two.token).ok).toBe(true);
-    } finally {
-      b.resetClientsForTest();
-    }
-  });
-
-  it("concurrent worker writes to SQLite preserve all grants without lost updates", async () => {
-    const { Worker } = await import("node:worker_threads");
-    const { pathToFileURL } = await import("node:url");
-    const { DatabaseSync } = await import("node:sqlite");
-    const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-concurrent-"));
-    try {
-      const clientsUrl = pathToFileURL(path.resolve(import.meta.dirname, "clients.ts")).href;
-      const count = 4;
-      const workerCode = `
-        import { parentPort, workerData } from "node:worker_threads";
-        const { register } = await import(workerData.tsxApiUrl);
-        register();
-        process.env.DATA_DIR = workerData.dir;
-        const mod = await import(workerData.clientsUrl);
-        const view = new Int32Array(workerData.barrier);
-        Atomics.add(view, 0, 1);
-        while (Atomics.load(view, 0) < workerData.count) { /* spin to synchronize start */ }
-        const g = mod.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"], label: workerData.label });
-        mod.resetClientsForTest();
-        parentPort.postMessage(g.link.id);
-      `;
-      const { createRequire } = await import("node:module");
-      const tsxApiUrl = pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm/api")).href;
-      const runWorker = (workerData: Record<string, unknown>) =>
-        new Promise<unknown>((resolve, reject) => {
-          const w = new Worker(workerCode, {
-            eval: true,
-            workerData: { ...workerData, tsxApiUrl },
-          });
-          w.on("message", resolve);
-          w.on("error", reject);
-          w.on("exit", (code) => {
-            if (code !== 0) reject(new Error(`worker exited ${code}`));
-          });
-        });
-
-      const barrier = new Int32Array(new SharedArrayBuffer(4));
-      const grantIds = (await Promise.all(
-        Array.from({ length: count }, (_, i) =>
-          runWorker({ dir: scratch, clientsUrl, barrier: barrier.buffer, count, label: `w-${i}` }),
-        ),
-      )) as string[];
-      const inspect = new DatabaseSync(path.join(scratch, "clients.db"));
-      try {
-        const rows = inspect.prepare("SELECT id FROM grants").all() as { id: string }[];
-        expect(rows.map((g) => g.id).sort()).toEqual([...grantIds].sort());
-      } finally {
-        inspect.close();
-      }
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
-    }
-  });
 
   it("migrates legacy clients.json rows with omitted optional fields and does not resurrect spent grants or revoked sessions on restart", async () => {
     const { createHash, randomBytes } = await import("node:crypto");

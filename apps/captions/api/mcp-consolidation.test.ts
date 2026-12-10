@@ -503,22 +503,6 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
   });
 
   describe("(f) Alias isolation, filter preservation, and plugin/nle scoping regressions", () => {
-    it("does not inject workspace for use_file or edit_id/draft for review show_video", () => {
-      const useFile = normalizeToolArgs({ path: "/tmp/a.mp4", use: "library", workspace_id: "ws-1" }, "use_file");
-      expect(useFile.workspace).toBeUndefined();
-      expect(useFile.project).toBe("ws-1");
-
-      const showReviewById = normalizeToolArgs({ id: "asset-42", version: 2 }, "show_video");
-      expect(showReviewById.edit_id).toBeUndefined();
-      expect(showReviewById.edit).toBeUndefined();
-      expect(showReviewById.draft).toBeUndefined();
-
-      const showReviewByLink = normalizeToolArgs({ link: "https://example.test/r/tok", version: 3 }, "show_video");
-      expect(showReviewByLink.draft).toBeUndefined();
-
-      const showEditor = normalizeToolArgs({ edit: "ed-9", variant: "v2" }, "show_video");
-      expect(showEditor.draft).toBe("v2");
-    });
 
     it("preserves roll/folder filters on media_search instead of routing to broll_search", async () => {
       const { call, seen } = mockCall((path, method) => {

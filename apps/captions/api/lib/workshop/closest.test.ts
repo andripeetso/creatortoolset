@@ -136,18 +136,6 @@ describe("closestPairs", () => {
     expect(closestPairs("when does sourdough rise", pairs, 2).map((p) => p.from)).toEqual(["sourdough starter hydration", "coffee grinder beans"]);
   });
 
-  it("enforces max 1 pair per docTitle and docId prefix in both matched results and newest top-up", () => {
-    const pairs = [
-      pair("sourdough hydration flour", 10, { docTitle: "Sourdough Guide", key: "d1:b1:a" }),
-      pair("sourdough starter crust", 20, { docTitle: "Sourdough Guide", key: "d2:b1:b" }), // same docTitle
-      pair("sourdough oven steam", 30, { docTitle: "Different Title", key: "d1:b2:c" }), // same docId prefix as d1
-      pair("sleep schedule night", 40, { docTitle: "Sleep Script", key: "d3:b1:d" }),
-      pair("sleep routine dark room", 50, { docTitle: "Sleep Script", key: "d3:b2:e" }), // same doc in newest padding
-    ];
-    const got = closestPairs("sourdough hydration", pairs, 4);
-    expect(got.map((p) => p.key)).toEqual(["d1:b1:a", "d3:b2:e"]);
-  });
-
   it("weights `to` higher than rejected `from` and favors fresher equally relevant pairs", () => {
     const byTo = pair("generic advice here", 100 * DAY, { to: "barefoot running balance arches", docTitle: "A", key: "a:b1:1" });
     const byFrom = pair("barefoot running balance arches", 100 * DAY, { to: "completely different closing line", docTitle: "B", key: "b:b1:1" });

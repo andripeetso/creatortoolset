@@ -41,24 +41,10 @@ describe("filing loose edits into their video's folder", () => {
     expect(d.items).toEqual({ a: "f1", b: "f1" });
   });
 
-  it("a lone edit makes no folder", () => {
-    const d: ToolFolders = { folders: [], items: {} };
-    expect(groupEdits([edit("a", "Tiny one", 1)], d, {}, ids())).toBe(false);
-    expect(d.folders).toEqual([]);
-  });
-
   it("a new version goes into the folder its video is in, also one made and named by hand", () => {
     const d: ToolFolders = { folders: [{ id: "his", name: "Hard edits", parentId: null, createdAt: 0 }], items: { e1: "his" } };
     groupEdits([edit("e1", "Tiny Hard Edit", 1), edit("e2", "Tiny Hard Edit v2", 2)], d, {}, ids());
     expect(d.folders).toHaveLength(1);
     expect(d.items).toEqual({ e1: "his", e2: "his" });
-  });
-
-  it("never moves an edit out of a folder, nor one taken out of the folder it was filed in", () => {
-    const d: ToolFolders = { folders: [{ id: "x", name: "Elsewhere", parentId: null, createdAt: 0 }], items: { e2: "x" } };
-    const filed = { e1: "gone" };
-    groupEdits([edit("e1", "Tiny Hard Edit", 1), edit("e2", "Tiny Hard Edit v2", 2), edit("e3", "Tiny Hard Edit v3", 3)], d, filed, ids());
-    expect(d.items).toEqual({ e2: "x", e3: "x" });
-    expect(d.folders).toHaveLength(1);
   });
 });

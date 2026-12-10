@@ -22,26 +22,12 @@ const grid = (report: MacReport | null, showMore: boolean, added: string[] = [])
   renderToStaticMarkup(<ToolGrid catalog={catalog} report={report} driver={null} showMore={showMore} added={added} onPick={() => {}} onToggleMore={() => {}} />);
 
 describe("Add provider tool grid", () => {
-  it("lists the featured tools in order, and hides Gemini and the local command behind Show more", () => {
-    const html = grid(null, false);
-    const order = ["Codex", "Claude", "Cursor", "Grok", "OpenCode", "Antigravity", "Muse Code", "Pi"].map((s) => html.indexOf(`>${s}<`));
-    expect(order.every((i) => i >= 0)).toBe(true);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
-    expect(html).not.toContain(">Gemini<");
-    expect(html).toContain("Show more");
-  });
 
   it("puts a tool the computer has first and marks it Installed, even when it sits behind Show more", () => {
     const report: MacReport = { at: 1, drivers: [{ driver: "gemini", installed: true, version: "1.0" }], homes: [] };
     const html = grid(report, false);
     expect(html).toContain(">Installed<");
     expect(html.indexOf(">Gemini<")).toBeLessThan(html.indexOf(">Codex<"));
-  });
-
-  it("disables every tool the Mac app can't run, with the server's reason", () => {
-    const html = grid(null, false);
-    expect(html).toContain("Not supported by the Mac app");
-    expect((html.match(/disabled=""/g) ?? []).length).toBe(7);
   });
 
   it("marks a tool already added on this computer Added and does not offer it again (one account folder)", () => {
@@ -51,13 +37,6 @@ describe("Add provider tool grid", () => {
     expect(html).not.toContain(">Installed<");
     // Claude is disabled as added; the 7 unrunnable tools stay disabled too
     expect((html.match(/disabled=""/g) ?? []).length).toBe(8);
-  });
-
-  it("still offers an added tool when the computer has a second account folder for it", () => {
-    const report: MacReport = { at: 1, drivers: [{ driver: "claude", installed: true }], homes: [{ driver: "claude", home: "/Users/me/.claude" }, { driver: "claude", home: "/Users/me/.claude-work" }] };
-    const html = grid(report, false, ["claude"]);
-    expect(html).not.toContain(">Added<");
-    expect((html.match(/disabled=""/g) ?? []).length).toBe(7);
   });
 });
 

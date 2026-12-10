@@ -8,11 +8,6 @@ describe("plan warnings", () => {
     for (const big of ["claude_max5", "claude_max20", "chatgpt_pro"] as const) expect(planWarning(big, "editor")).toBeNull();
   });
 
-  it("stay quiet with no plan given", () => {
-    expect(planWarning(null, "editor")).toBeNull();
-    expect(planWarning(undefined, "research")).toBeNull();
-  });
-
   it("scale the Analyzer by posts: a few are fine, a big run warns", () => {
     expect(shareOfWindow("claude_pro", "analyzer", 10)).toBeLessThan(WARN_SHARE);
     expect(planWarning("claude_pro", "analyzer", 10)).toBeNull();

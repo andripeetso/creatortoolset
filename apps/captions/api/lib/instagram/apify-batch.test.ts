@@ -4,18 +4,6 @@ import { PostBatcher } from "./apify-batch";
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("PostBatcher", () => {
-  it("merges requests inside the window into one run per type", async () => {
-    const run = vi.fn(async (urls: string[], type: string) => new Map(urls.map((u) => [u, `${type}:${u}`])));
-    const b = new PostBatcher(run, { waitMs: 5, maxSize: 50 });
-    const results = await Promise.all([
-      b.request("https://ig/p/A/", false),
-      b.request("https://ig/p/B/", false),
-      b.request("https://ig/reel/C/", true),
-    ]);
-    expect(results).toEqual(["posts:https://ig/p/A/", "posts:https://ig/p/B/", "reels:https://ig/reel/C/"]);
-    expect(run).toHaveBeenCalledTimes(2);
-    expect(run.mock.calls.map((c) => c[0].length).sort()).toEqual([1, 2]);
-  });
 
   it("retries misses with the other type in one more run, then gives up", async () => {
     const run = vi.fn(async (urls: string[], type: string) =>

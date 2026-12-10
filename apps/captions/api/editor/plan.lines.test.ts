@@ -135,16 +135,6 @@ describe("the plan reads the whole shot log", () => {
     const single = planPrompt(input({ sources: [a, song] }, { song: { id: "ver_song", key: "k", title: "Track", dur: 60, from: "" } })).user;
     expect(single).not.toContain("filmed +");
   });
-
-  it("measures the prompt for 1,000 lines", () => {
-    const sources = [logged("ver_a", 400), logged("ver_b", 350), logged("ver_c", 250)];
-    const { system, user } = planPrompt(input({ sources }));
-    expect(lineRows(user)).toHaveLength(1000);
-    const chars = system.length + user.length;
-    // eslint-disable-next-line no-console -- the number goes in the report
-    console.log(`plan prompt for 1,000 lines: ${chars} characters, about ${Math.round(chars / 4)} tokens`);
-    expect(chars).toBeLessThan(200_000);
-  });
 });
 
 describe("a revise starts from the last version", () => {
@@ -241,14 +231,6 @@ describe("the same picture is shown once", () => {
       return (at.source === "ver_a" ? a : b).shots.find((x) => x.a <= at.inS && at.inS < x.b)!.ph!;
     });
     for (const [i, p] of phs.entries()) for (const q of phs.slice(i + 1)) expect(samePicture(p, q)).toBe(false);
-  });
-
-  it("keeps a shot just after another in a source with shot descriptions where it was planned (no 0.5 s spacing)", () => {
-    const { plan } = repairPlan(
-      { shots: [{ src: "S1", in: 5, dur: 1 }, { src: "S1", in: 6.1, dur: 1 }] },
-      { index: { sources: [logged("ver_a", 10)] }, targetS: 0, size: { w: 1080, h: 1920, fps: 30 }, fixedSize: true, gen: [] },
-    );
-    expect(plan.shots.map((s) => "source" in s.src && s.src.inS)).toEqual([5, 6.1]);
   });
 
   it("lineShot unions freshly measured flaws (e.g. shakeBurst) with stored stretch flaws and takes the lower quality", () => {

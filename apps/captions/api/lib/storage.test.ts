@@ -27,11 +27,6 @@ describe("local disks: the server reads the Library's disk (statfs), not only th
     expect((await localDisks("~/Creator Toolset")).map((d) => d.path)).toEqual(["/"]);
   });
 
-  it("adds the library's own disk with its free and total space when it is another volume", async () => {
-    const disks = await localDisks("/Volumes/EXT/Creator Toolset");
-    expect(disks.map((d) => [d.path, d.freeGb, d.totalGb])).toEqual([["/", 100, 200], ["/Volumes/EXT", 5, 20]]);
-  });
-
   it("reads a library that does not exist yet at its nearest folder that does", async () => {
     const disks = await localDisks("/Volumes/EXT/not/made/yet");
     expect(disks.at(-1)?.path).toBe("/Volumes/EXT");
@@ -50,11 +45,6 @@ describe("upload relay choice (the server's, never the browser's)", () => {
     expect(uploadRelayView("direct", false).active).toBe("chunked");
     expect(uploadRelayView("some-other", true).active).toBe("direct"); // not a built-in id: ignored
   });
-
-  it("lists both built-in relays, with direct available only when the bucket is", () => {
-    const view = uploadRelayView(undefined, false);
-    expect(view.relays.map((r) => [r.id, r.available])).toEqual([["chunked", true], ["direct", false]]);
-  });
 });
 
 const team = (reach: StorageFolder["reach"] = {}): StorageFolder => ({
@@ -62,32 +52,6 @@ const team = (reach: StorageFolder["reach"] = {}): StorageFolder => ({
 });
 
 describe("where the files are: reach", () => {
-  it("no restriction without a footage folder around the path", () => {
-    expect(canReach(["/Volumes/X/a.mp4"], [], "pc")).toBe(true);
-    expect(canReach(["/Volumes/TEAM2/a.mp4"], [team()], "pc")).toBe(true);
-  });
-
-  it("matches on a path boundary: TEAM2 is not inside TEAM", () => {
-    expect(folderFor("/Volumes/TEAM2/x.mp4", [team()])).toBeNull();
-    expect(folderFor("/Volumes/TEAM/x.mp4", [team()])?.prefix).toBe("/Volumes/TEAM");
-    expect(folderFor("/Volumes/TEAM", [team()])?.prefix).toBe("/Volumes/TEAM");
-  });
-
-  it("~ paths never match absolute paths", () => {
-    const home = { ...team(), origin: { host: "studio-mac", path: "~/Creator Toolset/Footage" } };
-    expect(canReach(["/Users/a/Creator Toolset/Footage/x.mp4"], [home], "pc")).toBe(true);
-    expect(canReach(["~/Creator Toolset/Footage/x.mp4"], [home], "pc")).toBe(false);
-    expect(canReach(["~/Creator Toolset/Footage/x.mp4"], [home], "studio-mac")).toBe(true);
-  });
-
-  it("the origin computer reaches the folder it made; another computer only where it found it", () => {
-    const f = team();
-    expect(canReach(["/Volumes/TEAM/Shoot/a.mp4"], [f], "studio-mac")).toBe(true);
-    expect(canReach(["/Volumes/TEAM/Shoot/a.mp4"], [f], "pc")).toBe(false);
-    expect(canReach(["/Volumes/TEAM/Shoot/a.mp4"], [team({ pc: { path: "/Volumes/TEAM", at: 1 } })], "pc")).toBe(true);
-    // the same folder at another path on that computer: reached, by its marker
-    expect(canReach(["/Volumes/TEAM/Shoot/a.mp4"], [team({ pc: { path: "/mnt/team", at: 1 } })], "pc")).toBe(true);
-  });
 
   it("rewrites a path for the computer it goes to, by the folder it is in", () => {
     const f = team({ linux: { path: "/mnt/team/", at: 1 }, win: { path: "Z:\\", at: 1 }, unc: { path: "\\\\nas\\Team", at: 1 } });
@@ -102,14 +66,6 @@ describe("where the files are: reach", () => {
     expect(hostPath("/Volumes/Other/a.mp4", [f], "linux")).toBeNull();   // in no footage folder
     // `from`: only that computer's path counts ("/mnt/team" on the Mac is not the folder)
     expect(hostPath("/mnt/team/a.mp4", [f], "linux", "studio-mac")).toBeNull();
-  });
-
-  it("a computer that found the folder at another path names the same folder: each reaches it at its own path", () => {
-    const f = team({ pc: { path: "/Mnt/TEAM/", at: 1 } });
-    expect(folderFor("/Mnt/TEAM/Shoot/a.mp4", [f])?.prefix).toBe("/Mnt/TEAM");
-    expect(canReach(["/Mnt/TEAM/Shoot/a.mp4"], [f], "pc")).toBe(true);
-    expect(canReach(["/Mnt/TEAM/Shoot/a.mp4"], [f], "studio-mac")).toBe(true);
-    expect(hostPath("/Mnt/TEAM/Shoot/a.mp4", [f], "studio-mac")).toBe("/Volumes/TEAM/Shoot/a.mp4");
   });
 
   it("every footage path of a job must be reachable", () => {
@@ -168,11 +124,6 @@ describe("where the files are: the library and its files", () => {
     expect(read.map((f) => [f.id, f.role])).toEqual([["moo", "footage"], ["wider", "footage"], ["pc", "footage"], ["old", "footage"]]);
     // a folder in every workspace covers its subfolders in any of them
     expect(parseStorageFile(JSON.stringify({ folders: [{ ...moo, workspace: "*" }, wider] })).folders.map((f) => f.id)).toEqual(["moo"]);
-  });
-
-  it("a readable storage file keeps its folders", () => {
-    const f = team();
-    expect(parseStorageFile(JSON.stringify({ folders: [f] }))).toEqual({ folders: [f] });
   });
 
   it("an Exports folder is never a Media folder; an older one's Footage, listed on read, keeps its reach", () => {

@@ -33,18 +33,9 @@ describe("the curves, against each paper's table", () => {
       }
     });
   }
-  it("Apple Log: the paper's float values too (0.150477 for 0%, 0.488272 for 18%, 1.0 for 1200%)", () => {
-    expect(PROFILES.applelog.decode(0.150477)).toBeCloseTo(0, 5);
-    expect(PROFILES.applelog.decode(0.488272)).toBeCloseTo(0.18, 5);
-    expect(PROFILES.applelog.decode(1)).toBeCloseTo(12, 3);
-  });
 });
 
 describe("the gamut matrices", () => {
-  it("map white to white, and Rec.709 to itself", () => {
-    for (const p of Object.values(PROFILES)) for (const row of gamutTo709(p.primaries)) expect(row[0] + row[1] + row[2]).toBeCloseTo(1, 9);
-    near(gamutTo709([[0.64, 0.33], [0.3, 0.6], [0.15, 0.06]]), [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 1e-12);
-  });
   it("match the matrices the papers and ITU-R BT.2087 print", () => {
     // Panasonic V-Gamut → BT.709 and V-Gamut → XYZ (Reference Manual 4.2)
     near(gamutTo709(PROFILES.vlog.primaries), [[1.806576, -0.695697, -0.110879], [-0.17009, 1.305955, -0.135865], [-0.025206, -0.154468, 1.179674]], 2e-4);

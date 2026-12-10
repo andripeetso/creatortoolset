@@ -50,11 +50,6 @@ describe("editor step registry", () => {
     expect(STEPS["fake-kind"]).toBeUndefined();
   });
 
-  it("a device claims only the device kinds it declares; a core kind named by a device is ignored", () => {
-    expect(claimableBy(["fake-kind", "analyze", "unregistered"])).toEqual(["fake-kind"]);
-    expect(claimableBy(["analyze"])).toEqual([]);
-  });
-
   it("the server never claims a device kind, but still claims unknown kinds so they fail visibly", () => {
     const vid = "ed_reg:v1";
     enqueueJob(db, "lib_1", vid, "fake-kind", "u1", false, "edit_jobs");

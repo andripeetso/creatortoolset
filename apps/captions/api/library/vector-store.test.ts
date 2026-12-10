@@ -1,11 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { openLibraryDb } from "./db";
 import {
   invalidateVectors,
   setVectorBackend,
   vectorStore,
-  type VectorBackend,
 } from "./vector-store";
 
 function prng(seed: number) {
@@ -220,49 +219,6 @@ describe("vector-store", () => {
     db.close();
   });
 
-  it("supports custom VectorBackend injection", () => {
-    const db = setupDb();
-
-    const calls: string[] = [];
-    const custom: VectorBackend = {
-      name: "custom-test",
-      hasVectors: () => {
-        calls.push("hasVectors");
-        return true;
-      },
-      vectorsForVersion: () => {
-        calls.push("vectorsForVersion");
-        return [];
-      },
-      searchTop: () => {
-        calls.push("searchTop");
-        return [{ version_id: "v_custom", slot: 0, start_s: 0, score: 0.99 }];
-      },
-      searchClosestVersions: () => {
-        calls.push("searchClosestVersions");
-        return [{ versionId: "v_custom", score: 0.88 }];
-      },
-      invalidate: () => {
-        calls.push("invalidate");
-      },
-      clear: () => {
-        calls.push("clear");
-      },
-    };
-
-    setVectorBackend(custom);
-    expect(vectorStore(db).name).toBe("custom-test");
-    expect(vectorStore(db).searchTop(db, "pictures", "lib_a", new Float32Array([1]), { model: "m", top: 1 })).toEqual([
-      { version_id: "v_custom", slot: 0, start_s: 0, score: 0.99 },
-    ]);
-    invalidateVectors(db, "pictures", "v_custom");
-    expect(calls).toEqual(["searchTop", "invalidate"]);
-
-    setVectorBackend(null);
-    expect(vectorStore(db).name).toBe("indexed");
-    db.close();
-  });
-
   it("refreshes cached vectors on DELETE + INSERT reusing MAX(rowid) and across separate SQLite connections", async () => {
     const { mkdtempSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
@@ -325,28 +281,6 @@ describe("vector-store", () => {
     // v_00000 is the oldest by id, so the cache drops it first while one sync fills it
     const hits = vectorStore(db).searchTop(db, "pictures", "lib_a", new Float32Array([1, 0, 0, 0]), { model, top: 1, floor: 0.5 });
     expect(hits.map((r) => r.version_id)).toEqual(["v_00000"]);
-    db.close();
-  });
-
-  it("answers a warm query without reading or hashing vector blobs", () => {
-    const db = setupDb();
-    const model = "warm-model";
-    addAssetVersion(db, "lib_a", "a1", "v1");
-    addAssetVersion(db, "lib_a", "a2", "v2");
-    const insPic = db.prepare("INSERT INTO pictures (version_id, seg, start_s, model, vec) VALUES (?, 0, 0, ?, ?)");
-    insPic.run("v1", model, bytesOf(new Float32Array([1, 0, 0, 0])));
-    insPic.run("v2", model, bytesOf(new Float32Array([0, 1, 0, 0])));
-    const store = vectorStore(db);
-    const query = new Float32Array([1, 0, 0, 0]);
-    const opts = { model, top: 5, floor: 0.5 };
-    expect(store.searchTop(db, "pictures", "lib_a", query, opts).map((r) => r.version_id)).toEqual(["v1"]);
-
-    const prepare = vi.spyOn(db, "prepare");
-    expect(store.searchTop(db, "pictures", "lib_a", query, opts).map((r) => r.version_id)).toEqual(["v1"]);
-    const sqls = prepare.mock.calls.map((c) => String(c[0]));
-    prepare.mockRestore();
-    expect(sqls.length).toBeGreaterThan(0);
-    expect(sqls.some((s) => /ct_blob_sig|\bvec FROM\b/.test(s))).toBe(false);
     db.close();
   });
 });

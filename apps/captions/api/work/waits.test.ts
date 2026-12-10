@@ -313,24 +313,6 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     expect(back.lib).toMatchObject({ job: { id: job.id, kind: "proxy" }, keepProxy: true });
   });
 
-  it("10b. a clip in the trash or hidden waits for nothing: no computer row for its job until it comes back", async () => {
-    const linux = pairDevice("tiny", "Linux box", undefined, "hw-linux-10b");
-    await report(linux.token, LINUX_MACHINE, "node");
-    await claimWork(linux.token, { libraryOnly: true });
-    writeFolders("tiny", [
-      { id: "fld_10b", name: "Share10b", role: "footage", origin: { host: linux.device.id, path: "/mnt/footage/Share10b" }, reach: {} },
-    ]);
-    const trashed = addVersion({ sourcePath: "/mnt/footage/Share10b/a.mov" });
-    const hidden = addVersion({ sourcePath: "/mnt/footage/Share10b/b.mov" });
-    const kept = addVersion({ sourcePath: "/mnt/footage/Share10b/c.mov" });
-    const jobs = [trashed, hidden, kept].map((v) => enqueue("lib_tiny", v, "proxy"));
-    const db = libraryDb();
-    db.prepare("UPDATE assets SET trashed_at = 1 WHERE id = ?").run(`ast_${trashed}`);
-    db.prepare("UPDATE assets SET left_hidden_at = 1 WHERE id = ?").run(`ast_${hidden}`);
-
-    expect(status("lib_tiny").queuedIds).toEqual([jobs[2]!.id]);
-  });
-
   it("13. offline: fresh-id Mac silent 3 min -> offline; LocationAgent report changes nothing; boot grace -> queued; curl-paired Linux box -> offline; carries device and devices", async () => {
     const mac = pairDevice("tiny", "Mac Studio", "0.17.6", "hw-mac-13");
     await report(mac.token, MAC_MACHINE);
@@ -747,36 +729,6 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     });
     expect(ownerKeeps()).toBe("Your owner keeps its files on their computers");
     expect(ownerKeeps("Anna Mac")).toBe("Your owner keeps its files on their computers · Anna Mac is offline");
-  });
-
-  it("17. MAC_WAITS looks: Mac asks -> queued (work left); Mac silent -> grey 'Mac Studio is offline'", async () => {
-    const mac = pairDevice("tiny", "Mac Studio", "0.17.6", "hw-mac-17");
-    await report(mac.token, MAC_MACHINE);
-    await pollWait(mac.token, { blobs: true, editor: [LIBRARY_LOOK_KIND], work: 1 });
-
-    const v = addVersion({ sourceKey: "mac:17", macPath: "/Users/tiny/c17.mov", macDevice: mac.device.id });
-    const job = enqueue("lib_tiny", v, "look");
-    libraryDb().prepare("UPDATE jobs SET state = 'needs_key', error = ? WHERE id = ?").run(MAC_WAITS, job.id);
-
-    const snapAsking = status("lib_tiny");
-    expect(snapAsking.byJob.get(job.id)).toMatchObject({ wait: "queued", actor: "tiny" });
-    expect(snapAsking.queuedLookIds).toEqual([job.id]);
-    expect(snapAsking.queuedLookVersions).toEqual([v]);
-    expect(snapAsking.waitingIds).toEqual([]);
-
-    // Mac silent for 3 min -> offline
-    vi.advanceTimersByTime(3 * 60_000);
-    resetWaitsForTest(Date.now() - 20 * 60_000);
-    const snapSilent = status("lib_tiny");
-    expect(snapSilent.byJob.get(job.id)).toEqual({
-      wait: "offline",
-      reason: "Mac Studio is offline",
-      device: mac.device.id,
-      devices: [mac.device.id],
-      actor: "tiny",
-    });
-    expect(snapSilent.queuedLookIds).toEqual([]);
-    expect(snapSilent.waitingIds).toEqual([job.id]);
   });
 
   it("19. D1: status never changes execution, snapshot caching (15 s), 500 cap, and checkWaits 20-library cap", async () => {

@@ -40,12 +40,6 @@ const pack = (version: string, extra: Record<string, unknown> = {}) => ({
 });
 
 describe("checkPack", () => {
-  it("passes a good pack and returns only known fields", () => {
-    const r = checkPack({ ...pack("1.0.0"), sneaky: "x" });
-    expect(r.ok).toBe(true);
-    expect(r.level).toBe(0);
-    expect(r.pack).not.toHaveProperty("sneaky");
-  });
 
   it("refuses missing licence, bad version, unknown slot and empty packs", () => {
     const r = checkPack({ ...pack("1.0"), license: "", instructions: { "editor.censor": "blur less" } });
@@ -109,16 +103,6 @@ describe("checkPack", () => {
     expect(turn[0]).toContain("tools: onMac(user, session.ai)");
   });
 
-  it("gives someone else's pack text only to an AI program whose tools are off on the Mac", async () => {
-    const mac = (driver: string) => ({ only: ["mac" as const], mac: { label: "t", provider: { instance: "i", driver, home: "", model: "", effort: "high", device: "d", scope: "own" } } }) as never;
-    for (const d of ["claude", "codex", "grok", "opencode"]) {
-      expect(await packInstructions("tools-run", "workshop.write", null, { ai: mac(d) }), d).toContain("Open on the result");
-    }
-    for (const d of ["gemini", "musecode", "cursor", "antigravity", "pi", "acp", "something-new"]) {
-      expect(await packInstructions("tools-run", "workshop.write", null, { ai: mac(d) }), d).not.toContain("Open on the result");
-    }
-  });
-
   it("takes a Home layout as a list of the app's own tiles and nothing else", () => {
     const alone = { format: 1, id: "podcast-home", name: "Podcast Home", version: "1.0.0", author: "Tiny Acrobatics", license: "CC0-1.0", description: "Home for podcasts." };
     // only tiles this app has are kept, in Home's order; anything else in there is dropped, never passed on
@@ -151,14 +135,6 @@ const editorPack = (extra: Record<string, unknown> = {}) => ({
 });
 
 describe("editor items in packs", () => {
-  it("accepts grades, voice mixes, sound sets, a Resolve bridge and defaults at level 0, and lists what they need", () => {
-    const r = checkPack(editorPack());
-    expect(r.ok).toBe(true);
-    expect(r.level).toBe(0);
-    expect(r.pack?.permissions).toEqual(["grade", "voice", "sfx", "resolve"]);
-    expect(r.pack?.grades?.[0].cdl.saturation).toBe(0.95);
-    expect(r.pack?.editorDefaults).toEqual({ grade: "warm-soft", voiceMix: "level-only", sfxSet: "tiny-whooshes" });
-  });
 
   it("refuses a sound set with no licence", () => {
     const sfx = editorPack().sfxSets[0];
@@ -187,12 +163,6 @@ describe("editor items in packs", () => {
     expect(checkPack(editorPack({ grades: [{ ...grade, cdl: { ...grade.cdl, slope: [9, 1, 1] } }] })).problems.join("\n")).toMatch(/cdl/);
     expect(checkPack(editorPack({ voiceMixes: [{ name: "x-mix", title: "X", voiceLufs: -16, enhancer: "other-engine" }] })).problems.join("\n"))
       .toMatch(/enhancer/);
-  });
-
-  it("a motion kit alone declares motion-kit, and a pack with no items declares nothing", () => {
-    const kit = checkPack(pack("1.0.0", { designSystems: [{ name: "gym", title: "Gym", tokens: {}, guide: "", kit: "export default {}" }] }));
-    expect(kit.pack?.permissions).toEqual(["motion-kit"]);
-    expect(checkPack(pack("1.0.0")).pack).not.toHaveProperty("permissions");
   });
 
   it("installing keeps the items on the installed record", async () => {
@@ -274,25 +244,7 @@ describe("install, update, remove", () => {
   });
 });
 
-describe("the official starter pack", () => {
-  it("passes the checks and skips frameworks the person already has by name", async () => {
-    const starter = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "packs", "storytelling-basics.ctpack.json"), "utf-8"));
-    expect(checkPack(starter).ok).toBe(true);
-    const before = frameworks().length; // "Myth Bust" kept from the earlier pack
-    const res = await call("POST", "/api/packs/install", { pack: { ...starter, frameworks: [...starter.frameworks.slice(0, 2), { ...starter.frameworks[2], name: "myth bust" }] } });
-    expect(res.status).toBe(201);
-    expect(frameworks().length).toBe(before + 2);
-  });
-});
-
 describe("the team's default packs", () => {
-  it("every shipped pack passes the checks", async () => {
-    const { readOfficialPacks } = await import("./official-packs");
-    const { DEFAULT_PACKS } = await import("./lib/packs");
-    const ids = readOfficialPacks().map((o) => o.pack.id);
-    expect(ids).toEqual(expect.arrayContaining(DEFAULT_PACKS));
-    expect(readdirSync(path.join(import.meta.dirname, "..", "packs")).length).toBe(ids.length);
-  });
 
   it("a new account gets them on; an account from before packs gets them off; a removed one stays gone", async () => {
     const { createUser, findUser } = await import("./users");

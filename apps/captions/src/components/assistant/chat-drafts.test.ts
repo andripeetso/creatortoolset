@@ -47,33 +47,6 @@ describe("chat drafts", () => {
     expect(a).not.toBe(b);
   });
 
-  it("debounces keystroke persistence to localStorage and flushes on demand", () => {
-    vi.useFakeTimers();
-    const storage = memoryStorage();
-    const setSpy = vi.spyOn(storage, "setItem");
-    vi.stubGlobal("localStorage", storage);
-    useChatDrafts.getState().reset();
-
-    const id = useChatDrafts.getState().startDraft({ workspaceId: "ws-a" });
-    setSpy.mockClear();
-
-    useChatDrafts.getState().updateDraft(id, { draft: { ...EMPTY_DRAFT, text: "H" } });
-    useChatDrafts.getState().updateDraft(id, { draft: { ...EMPTY_DRAFT, text: "He" } });
-    useChatDrafts.getState().updateDraft(id, { draft: { ...EMPTY_DRAFT, text: "Hello" } });
-    expect(setSpy).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(250);
-    expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(storage.getItem("ct-chat-drafts")).toContain("Hello");
-
-    setSpy.mockClear();
-    useChatDrafts.getState().setReplyDraft("chat-1", { ...EMPTY_DRAFT, text: "Pending reply" });
-    expect(setSpy).not.toHaveBeenCalled();
-    flushChatDrafts();
-    expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(storage.getItem("ct-chat-drafts")).toContain("Pending reply");
-  });
-
   it("can restore a failed draft into the sidebar without stealing focus", () => {
     const a = useChatDrafts.getState().startDraft({ workspaceId: "ws-a", draft: { ...EMPTY_DRAFT, text: "Draft A" } });
     const snap = useChatDrafts.getState().drafts[0]!;

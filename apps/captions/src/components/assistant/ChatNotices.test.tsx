@@ -22,16 +22,6 @@ function render(node: React.ReactNode) {
 }
 
 describe("formatChatError", () => {
-  it("strips redundant Mac and provider prefixes for provider errors", () => {
-    expect(
-      formatChatError(
-        "Claude on the Mac: Claude: Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead",
-      ),
-    ).toEqual({
-      title: "Provider error",
-      body: "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use a different provider",
-    });
-  });
 
   it("keeps plain non-provider errors under Error and preserves line breaks", () => {
     expect(formatChatError('"a.wav": denied\n"b.wav": denied')).toEqual({

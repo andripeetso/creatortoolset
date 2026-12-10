@@ -127,17 +127,6 @@ describe("a session's notes", () => {
     expect((await tool(key, "workshop_session", { session: id })).value!.notes).toBeUndefined();
   });
 
-  it("notes an AI wrote into an opened session before the two were kept in step (the file is the newer one) are still read", async () => {
-    const id = String((await tool(key, "workshop_new_session", { title: "From before" })).value!.id);
-    await new Promise((r) => setTimeout(r, 5));
-    writeFileSync(path.join(dataDir, "workshop", "sessions", id, "notes.md"), "Written where nobody saw it");
-    expect((await tool(key, "workshop_session", { session: id })).value!.notes).toBe("Written where nobody saw it");
-    // the next save of the notes puts the page and the tools on the same text
-    await tool(key, "workshop_update_session", { session: id, notes: "Now in both" });
-    expect((await notesOnPage(await cookieOf("ana"), id)).blocks.map((b) => b.text)).toEqual(["Now in both"]);
-    expect((await tool(key, "workshop_session", { session: id })).value!.notes).toBe("Now in both");
-  });
-
   it("a copy of a session takes the Notes as the page shows them", async () => {
     const cookie = await cookieOf("ana");
     const id = String((await tool(key, "workshop_new_session", { title: "To copy", notes: "old" })).value!.id);

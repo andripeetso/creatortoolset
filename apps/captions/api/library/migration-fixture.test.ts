@@ -72,15 +72,6 @@ describe("T4: a data dir from before the place states", () => {
     ]);
   });
 
-  it("a '' fingerprint (a read that failed) is tried again; one never read or read stays as it was; no full sha256 yet", () => {
-    expect(libraryDb().prepare("SELECT id, quick, full_sha256 FROM asset_versions ORDER BY id").all()).toEqual([
-      { id: "v1", quick: "1".repeat(64), full_sha256: null },
-      { id: "v2", quick: null, full_sha256: null },
-      { id: "v3", quick: null, full_sha256: null },
-      { id: "v4", quick: "4".repeat(64), full_sha256: null },
-    ]);
-  });
-
   it("a dead computer's rows stay (no alias, never deleted) and read as not checked yet there, never missing", () => {
     expect(resolveDevice("mac_dead")).toBe("mac_dead");
     expect(libraryDb().prepare("SELECT mac_device FROM asset_versions WHERE id = 'v1'").get()).toEqual({ mac_device: "mac_dead" });

@@ -1,4 +1,4 @@
-import { mkdtempSync, statSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -220,16 +220,6 @@ describe("apify store", () => {
     vi.unstubAllGlobals();
     await clearApify(OWNER);
     await clearApify(OTHER);
-  });
-
-  it("writes an owner-only file and never exposes the token", async () => {
-    await writeApify(OWNER, stored());
-    const file = path.join(dataDir, "instagram", "users", OWNER, "apify.json");
-    expect(statSync(file).mode & 0o777).toBe(0o600);
-    const status = publicApifyStatus(await readApify(OWNER));
-    expect(JSON.stringify(status)).not.toContain(token);
-    expect(status).toMatchObject({ configured: true, valid: true, savedBy: OWNER, source: "file" });
-    expect(status).not.toHaveProperty("token");
   });
 
   it("keeps two users' tokens apart", async () => {

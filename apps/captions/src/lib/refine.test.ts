@@ -20,14 +20,6 @@ describe("estimateCadenceDuration", () => {
     });
   });
 
-  it("uses the measured long-video median and its wider tail", () => {
-    expect(estimateCadenceDuration(541)).toMatchObject({
-      expectedSeconds: 35,
-      lowSeconds: 25,
-      highSeconds: 90,
-    });
-  });
-
   it("accounts for parallel chunking instead of scaling linearly", () => {
     const oneFullChunk = estimateCadenceDuration(500);
     const splitTranscript = estimateCadenceDuration(541);

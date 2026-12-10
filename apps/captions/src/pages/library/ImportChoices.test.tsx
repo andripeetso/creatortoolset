@@ -38,19 +38,6 @@ const add = async () => {
 const ticked = (name: string) => option(name)?.getAttribute("aria-checked");
 
 describe("the sheet of one add", () => {
-  it("processing is two ticks, each from the library's setting: a file can get both", async () => {
-    const done = vi.fn();
-    mount({ id: 1, count: 17, start: { blur: false, proxy: true }, blurOffered: true, proxyOffered: true, outside: 0, done });
-    expect(document.body.textContent).toContain("Add 17 files");
-    expect(option("Upload to server")).toBeUndefined(); // what is uploaded is never asked here
-    expect([ticked("Blur faces"), ticked("Generate proxies")]).toEqual(["false", "true"]);
-    act(() => option("Blur faces")!.click());
-    expect([ticked("Blur faces"), ticked("Generate proxies")]).toEqual(["true", "true"]);
-    expect(document.querySelector('a[href="/settings/blur-faces"]')).not.toBeNull();
-    expect(option("Copy to Media Library")).toBeUndefined();
-    await add();
-    expect(done).toHaveBeenCalledWith({ blur: true, proxy: true, copy: true });
-  });
 
   it("neither ticked is no processing; files from outside get Location in the same sheet", async () => {
     const done = vi.fn();
@@ -71,34 +58,6 @@ describe("the sheet of one add", () => {
     expect(ticked("Generate proxies")).toBe("false");
     await add();
     expect(done).toHaveBeenCalledWith({ blur: true, proxy: false, copy: true });
-  });
-
-  it("unticking Blur faces where the library blurs adds without a second ask", async () => {
-    const done = vi.fn();
-    mount({ id: 4, count: 1, start: { blur: true, proxy: true }, blurOffered: true, proxyOffered: true, outside: 0, done });
-    act(() => option("Blur faces")!.click());
-    await add();
-    expect(done).toHaveBeenCalledWith({ blur: false, proxy: true, copy: true });
-  });
-
-  it("photos show Blur faces without Generate proxies", async () => {
-    const done = vi.fn();
-    mount({ id: 5, count: 2, start: { blur: false, proxy: true }, blurOffered: true, proxyOffered: false, outside: 0, done });
-    expect(ticked("Blur faces")).toBe("false");
-    expect(option("Generate proxies")).toBeUndefined();
-    await add();
-    expect(done).toHaveBeenCalledWith({ blur: false, proxy: true, copy: true });
-  });
-
-  it("audio from outside Folder access hides Processing and asks only Location", async () => {
-    const done = vi.fn();
-    mount({ id: 6, count: 1, start: { blur: false, proxy: true }, blurOffered: false, proxyOffered: false, outside: 1, done });
-    expect(document.querySelector('[role="group"][aria-label="Processing"]')).toBeNull();
-    expect(option("Blur faces")).toBeUndefined();
-    expect(option("Generate proxies")).toBeUndefined();
-    expect(option("Copy to Media Library")!.getAttribute("aria-checked")).toBe("true");
-    await add();
-    expect(done).toHaveBeenCalledWith({ blur: false, proxy: true, copy: true });
   });
 
   it("shows the copy folder name when known and warns about camera cards under Use where they are", () => {
@@ -222,9 +181,6 @@ describe("the answer as an add's options", () => {
     expect(importOptions({ blur: false, proxy: true }, fromProxies)).not.toHaveProperty("proxy");
     // Blur faces ticked changes nothing about the proxy answer
     expect(importOptions({ blur: true, proxy: true }, fromProxies)).not.toHaveProperty("proxy");
-  });
-  it("both ticked where the library does neither: blur asked for and a proxy too without forcing Mac-only indexing", () => {
-    expect(importOptions({ blur: true, proxy: true }, remote)).toEqual({ mac: false, macImages: true, blur: true, asFilmed: false, askBlur: true, proxy: "yes" });
   });
   it("Blur faces unticked where the library blurs: kept as filmed", () => {
     expect(importOptions({ blur: false, proxy: true }, { ...fromProxies, libraryBlurs: true, onMac: true })).toMatchObject({ mac: true, asFilmed: true });

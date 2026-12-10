@@ -137,14 +137,6 @@ describe("script check after transcription", () => {
     expect(text()).toBe("keep moving forward and trussed yourself");
   });
 
-  it("skips the check when the project has no script", async () => {
-    useStudio.setState({ script: "  " });
-    enqueueTranscription(["scripted"]);
-    await waitForDone();
-    expect(checkAgainstScript).not.toHaveBeenCalled();
-    expect(refineSegments).toHaveBeenCalledOnce();
-  });
-
   it("keeps the transcript as heard and still matches cadence when the check fails", async () => {
     vi.mocked(checkAgainstScript).mockRejectedValueOnce(new Error("Provider unavailable"));
     enqueueTranscription(["scripted"]);

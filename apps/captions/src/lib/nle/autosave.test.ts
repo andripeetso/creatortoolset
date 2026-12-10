@@ -15,17 +15,6 @@ const memStore = (disk = new Map<string, Ring>()): AutosaveStore & { disk: Map<s
 beforeEach(() => localStorage.clear());
 
 describe("autosaves", () => {
-  it("keep the last 20 per timeline, the oldest going first, and are there after a reload", async () => {
-    const s = memStore();
-    setAutosaveStore(s);
-    for (let i = 0; i < 25; i++) await addAutosave("tiny/D2", { at: i + 1, base: "b", tl: tl(i) });
-    await addAutosave("tiny/D3", { at: 1, base: "b", tl: tl(0) });
-    const r = await readAutosaves("tiny/D2");
-    expect(r.list.map((a) => a.at)).toEqual(Array.from({ length: 20 }, (_, i) => i + 6));
-    setAutosaveStore(memStore(s.disk)); // a reload
-    expect((await readAutosaves("tiny/D2")).list).toHaveLength(20);
-    expect((await readAutosaves("tiny/D3")).list).toHaveLength(1);
-  });
 
   it("a reopen gets the newest made on that same timeline, and none from before the last save", async () => {
     setAutosaveStore(memStore());

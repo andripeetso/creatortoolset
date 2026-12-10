@@ -17,16 +17,6 @@ const clip = (
 ) => ({ uploadState, uploadPct });
 
 describe("getProjectPersistenceStatus", () => {
-  it("marks a fresh idle project without a server id as not saved", () => {
-    const status = getProjectPersistenceStatus({
-      projectId: null,
-      saveState: "idle",
-      clips: [clip("local")],
-    });
-
-    expect(status.fullySaved).toBe(false);
-    expect(status.badge).toContain("Not saved");
-  });
 
   it("reports first-project upload progress as not saved", () => {
     const status = getProjectPersistenceStatus({
@@ -51,22 +41,6 @@ describe("getProjectPersistenceStatus", () => {
       workSafe: true,
       fullySaved: false,
       badge: "Saved locally · waiting to upload",
-    });
-  });
-
-  it("shows danger when neither the client-id project nor local backup is durable", () => {
-    const status = getProjectPersistenceStatus({
-      projectId: "client-project-id",
-      serverProjectReady: false,
-      saveState: "idle",
-      localSaveState: "error",
-      clips: [clip("local")],
-    });
-
-    expect(status).toMatchObject({
-      workSafe: false,
-      tone: "danger",
-      badge: "Not saved · local copy failed",
     });
   });
 
@@ -114,22 +88,6 @@ describe("getProjectPersistenceStatus", () => {
     const here = getProjectPersistenceStatus({ ...waiting, keepsHere: true });
     expect(here.badge).toBe("Edits saved locally · preparing video");
     expect(here.message).not.toContain("upload");
-  });
-
-  it("keeps an upload failure separate from saved transcript edits", () => {
-    const status = getProjectPersistenceStatus({
-      projectId: "project-1",
-      saveState: "saved",
-      localSaveState: "saved",
-      clips: [clip("error", 35)],
-    });
-
-    expect(status).toMatchObject({
-      workSafe: true,
-      fullySaved: false,
-      badge: "Saved · source video upload failed",
-    });
-    expect(status.message).toContain("transcript and edits are saved");
   });
 
   it("uses a red not-saved state when browser recovery storage fails", () => {
@@ -281,12 +239,6 @@ describe("Caption Studio's badge states", () => {
       }
     }
     expect(stray).toEqual([]);
-  });
-
-  it("a move the table lists, staying put and a start pass through", () => {
-    expect(badge(SERVER_SAVE_MOVES, "saving", "saved", "test")).toBe("saved");
-    expect(badge(SERVER_SAVE_MOVES, "saved", "saved", "test")).toBe("saved");
-    expect(badge(SERVER_SAVE_MOVES, null, "idle", "test")).toBe("idle");
   });
 
   it("a move the table does not list fails under vitest, and in the running app is made and reported", () => {

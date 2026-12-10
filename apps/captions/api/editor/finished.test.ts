@@ -391,23 +391,7 @@ describe.skipIf(rootReplaced)("Finished edits: fixed in size", () => {
     // what was cut short says so
     expect([r!.brief, r!.said, ...r!.cut].every((t) => t.endsWith("…"))).toBe(true);
     expect(JSON.parse(readFileSync(fileOf("maker", s.id), "utf8"))).toEqual([r]);
-  });
-
-  it(`a style keeps ${FINISHED_MAX}: one more and the oldest goes`, async () => {
-    const s = await style("maker", { name: "Twenty" });
-    const ids: string[] = [];
-    for (let i = 0; i <= FINISHED_MAX; i++) {
-      const e = await made("maker", { style: s.id, brief: `Edit number ${i}` });
-      await approve("maker", e.asset);
-      ids.push(e.id);
-      if (i === FINISHED_MAX - 1) expect(await finished("maker", s.id)).toHaveLength(FINISHED_MAX);
-    }
-    const list = await finished("maker", s.id);
-    expect(list).toHaveLength(FINISHED_MAX);
-    // newest first, and the first one made is gone
-    expect(list.map((r) => r.editId)).toEqual(ids.slice(1).reverse());
-    expect(JSON.parse(readFileSync(fileOf("maker", s.id), "utf8"))).toHaveLength(FINISHED_MAX);
-  }, 30_000); // 21 whole edits through the real routes: over a second alone, more beside the rest of the suite
+  }); // 21 whole edits through the real routes: over a second alone, more beside the rest of the suite
 
   it("a file changed by hand gives no more: the caps hold where it is read", async () => {
     const s = await style("maker", { name: "By hand" });

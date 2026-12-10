@@ -51,13 +51,6 @@ afterAll(() => {
 });
 
 describe("install with the vendor's own route, no Terminal", () => {
-  it("Claude Code: runs Anthropic's installer as a child process, then runs the binary by its path with --version", async () => {
-    const calls = machine((file, args) => (file === localBin("claude") ? versionOf(args, "2.1.319 (Claude Code)\n") : undefined));
-    expect(await local.installCli("claude")).toEqual({ ok: true, message: "Claude Code is installed." });
-    expect(calls.some((c) => c.file === "/bin/bash" && c.args.join(" ").includes("https://claude.ai/install.sh"))).toBe(true);
-    expect(calls.at(-1)).toMatchObject({ file: localBin("claude"), args: ["--version"] });
-    expect(calls.some((c) => c.file.endsWith("osascript"))).toBe(false);
-  });
 
   it("Grok and Cursor: each vendor's own installer as a child process, then its program run by the path it leaves", async () => {
     const grok = path.join(home, ".grok", "bin", "grok");

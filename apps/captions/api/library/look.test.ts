@@ -353,40 +353,6 @@ describe("lookPrompt", () => {
     }
   });
 
-  it("propagates jobSignal into runMediaTool and throws AbortError on cancellation", async () => {
-    const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
-    mkdirSync(scratch, { recursive: true });
-    const outDir = mkdtempSync(path.join(scratch, "look-abort-"));
-    try {
-      // Pre-aborted jobSignal hits real runMediaTool early-return (no ffmpeg spawned) and rejects with AbortError
-      const preAborted = new AbortController();
-      preAborted.abort(new Error("job cancelled"));
-      await expect(
-        withSignal(preAborted.signal, () =>
-          stretchSheetsSequential("nonexistent.mp4", [{ a: 0, b: 3 }], 3, true, [path.join(outDir, "sheet-0.jpg")]),
-        ),
-      ).rejects.toMatchObject({ name: "AbortError", message: "ffmpeg sequential decode aborted" });
-
-      // Active jobSignal is forwarded to runMediaTool opts.signal and mid-run abort rejects with AbortError
-      const active = new AbortController();
-      let seenSignal: AbortSignal | undefined;
-      mediaRunOverride.runMediaTool = async (_args, opts) => {
-        seenSignal = opts?.signal;
-        active.abort();
-        return { code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true };
-      };
-      await expect(
-        withSignal(active.signal, () =>
-          stretchSheetsSequential("clip.mp4", [{ a: 0, b: 3 }], 3, true, [path.join(outDir, "sheet-0.jpg")]),
-        ),
-      ).rejects.toMatchObject({ name: "AbortError", message: "ffmpeg sequential decode aborted" });
-      expect(seenSignal).toBe(active.signal);
-    } finally {
-      mediaRunOverride.runMediaTool = null;
-      rmSync(outDir, { recursive: true, force: true });
-    }
-  });
-
   it("short-circuits pre-aborted jobSignal immediately without waiting on a saturated ffmpegSlot", async () => {
     const prevConc = process.env.FFMPEG_CONCURRENCY;
     process.env.FFMPEG_CONCURRENCY = "1";

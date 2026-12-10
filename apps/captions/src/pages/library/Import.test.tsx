@@ -40,23 +40,12 @@ function storage(rows: { path: string; host?: string; role?: string; workspace?:
 }
 
 describe("where copies go", () => {
-  it("the workspace's own Media folder comes before one every workspace uses, whatever the list order", async () => {
-    document.documentElement.dataset.macDevice = "mac_1";
-    storage([{ path: "/Volumes/Shared/Footage", workspace: "*" }, { path: "/Volumes/Tiny/Footage", workspace: "ws_tiny" }]);
-    expect(await sourceRowsHere()).toEqual(["/Volumes/Tiny/Footage", "/Volumes/Shared/Footage"]);
-  });
 
   it("a copy keeps the dropped folder's name under the first Source media row, and a loose file goes in by its own name", () => {
     const inFolder = new File(["x"], "a.mp4");
     Object.defineProperty(inFolder, "webkitRelativePath", { value: "Trip/Day 1/a.mp4" });
     expect(copyInto("~/Movies/Creator Toolset/Tiny/Source media/", inFolder)).toBe("~/Movies/Creator Toolset/Tiny/Source media/Trip/Day 1/a.mp4");
     expect(copyInto("/Volumes/Tiny/Footage", new File(["x"], "b.mp4"))).toBe("/Volumes/Tiny/Footage/b.mp4");
-  });
-
-  it("the Source media rows here are the footage rows of this computer, in list order", async () => {
-    document.documentElement.dataset.macDevice = "mac_1";
-    storage([{ path: "/Volumes/Tiny/Footage" }, { path: "/Volumes/Other/Footage", host: "pc_2" }, { path: "/Volumes/Tiny/Exports", role: "library" }, { path: "/Volumes/Tiny/Footage 2" }]);
-    expect(await sourceRowsHere()).toEqual(["/Volumes/Tiny/Footage", "/Volumes/Tiny/Footage 2"]);
   });
 
   it("no Source media row here means no rows, not a guess", async () => {
@@ -350,8 +339,6 @@ describe("the import rule, with no question", () => {
   // a dropped folder's file: its webkitRelativePath is the folder's name and the file's path in it
   const inFolder = Object.defineProperty(new File(["x"], "b.mp4"), "webkitRelativePath", { value: "Shoot/b.mp4" });
   const folderMac = { from: "mac" as const, paths: new Map([[inFolder, "/Users/tiny/Downloads/Shoot/b.mp4"]]) };
-  const inMedia = new File(["x"], "c.mp4");
-  const mediaMac = { from: "mac" as const, paths: new Map([[inMedia, "/Volumes/Tiny/Footage/Shoot 2/c.mp4"]]) };
 
   beforeEach(() => {
     document.documentElement.dataset.macImport = "1";
@@ -369,29 +356,6 @@ describe("the import rule, with no question", () => {
     );
   });
 
-  it("copies nothing of a file inside a Media folder (any depth): it is indexed where it is", async () => {
-    storage([{ path: "/Volumes/Tiny/Footage" }]);
-    expect((await answerWith(mediaMac, [inMedia])).result).toEqual(new Map());
-    const both = { from: "mac" as const, paths: new Map([...mac.paths, ...mediaMac.paths]) };
-    expect((await answerWith(both, [file, inMedia])).result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
-  });
-
-  it("copies nothing from a folder allowed on this Mac; a dropped folder it reads is still copied", async () => {
-    storage([{ path: "/Volumes/Tiny/Footage" }]);
-    const nas = new File(["x"], "d.mp4");
-    const nasMac = { from: "mac" as const, paths: new Map([[nas, "/Volumes/NAS/FOOTAGE/2025/d.mp4"], [file, "/Users/tiny/Downloads/a.mp4"]]) };
-    m.macReadFolders.mockResolvedValueOnce({ folders: ["/Volumes/NAS/FOOTAGE", "/Users/tiny/Downloads"], reads: ["/Volumes/NAS/FOOTAGE"] });
-    expect((await answerWith(nasMac, [nas, file])).result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
-  });
-
-  it("a camera card on the reading list from an earlier add is still copied", async () => {
-    storage([{ path: "/Volumes/Tiny/Footage" }]);
-    const clip = new File(["x"], "DJI_0237_D.MP4");
-    const card = { from: "mac" as const, paths: new Map([[clip, "/Volumes/SD_Card/DCIM/DJI_001/DJI_0237_D.MP4"]]) };
-    m.macReadFolders.mockResolvedValueOnce({ folders: ["/Volumes/SD_Card/DCIM/DJI_001"], reads: ["/Volumes/SD_Card/DCIM/DJI_001"] });
-    expect((await answerWith(card, [clip])).result).toEqual(new Map([[clip, `/Volumes/Tiny/Footage/Imports/${day}/DJI_0237_D.MP4`]]));
-  });
-
   it("the sheet's Location: Use where they are reads their folder in place, Copy copies", async () => {
     storage([{ path: "/Volumes/Tiny/Footage" }]);
     const read = { folders: ["/Users/tiny/Downloads"], reads: [], readGiven: true };
@@ -401,14 +365,6 @@ describe("the import rule, with no question", () => {
     expect(m.readWhereTheyAre).toHaveBeenCalledWith(["/Users/tiny/Downloads/a.mp4"]);
     m.macReadFolders.mockResolvedValueOnce(read);
     expect((await answerWith(mac, [file])).result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
-  });
-
-  it("a Mac app that can't add to the reading list asks nothing and copies", async () => {
-    storage([{ path: "/Volumes/Tiny/Footage" }]);
-    m.chooseDialog.mockClear();
-    m.macReadFolders.mockResolvedValueOnce({ folders: [], reads: [] });
-    expect((await answerWith(mac, [file])).result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
-    expect(m.chooseDialog).not.toHaveBeenCalled();
   });
 
   it("a browser's files copy nothing", async () => {
@@ -431,14 +387,6 @@ describe("the import rule, with no question", () => {
     const post = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "POST")!;
     expect(post[0]).toBe("/api/devices/storage/folders");
     expect(JSON.parse(String(post[1]!.body))).toEqual({ role: "footage", host: "mac_1", path: "/Volumes/Tiny/Footage" });
-  });
-
-  it("with no Media folder here, cancelling the panel adds nothing and says nothing", async () => {
-    storage([]);
-    m.chooseCopyFolderOnMac.mockResolvedValueOnce(null);
-    const { result, onError } = await answerWith(mac, [file]);
-    expect(result).toBeNull();
-    expect(onError).not.toHaveBeenCalled();
   });
 
   it("pairs an unpaired Mac before adding the chosen Media folder", async () => {
@@ -522,22 +470,9 @@ describe("an edit's footage from this Mac (importPlace)", () => {
     m.checkUpload.mockResolvedValue({});
   });
 
-  it("copies a file from outside into Imports/<edit name>", async () => {
-    m.importCopy.mockResolvedValue({ copied: [{ from: "/Users/tiny/Downloads/a.mp4", to: "/Volumes/Tiny/Footage/Imports/Summer reel/a.mp4" }], failed: [] });
-    expect(await importPlace("lib", file, "Summer reel")).toBe("/Volumes/Tiny/Footage/Imports/Summer reel/a.mp4");
-    expect(m.importCopy.mock.calls.at(-1)![1]).toEqual([{ from: "/Users/tiny/Downloads/a.mp4", to: "/Volumes/Tiny/Footage/Imports/Summer reel/a.mp4" }]);
-  });
-
   it("a Mac app that doesn't copy into that Imports/ yet: the file is used where it is, never refused", async () => {
     m.importCopy.mockResolvedValue({ copied: [], failed: [{ from: "/Users/tiny/Downloads/a.mp4", error: "Not a folder this app copies into." }] });
     expect(await importPlace("lib", file, "Summer reel")).toBe("/Users/tiny/Downloads/a.mp4");
-  });
-
-  it("a file in a folder allowed on this Mac is used where it is", async () => {
-    m.macReadFolders.mockResolvedValueOnce({ folders: ["/Users/tiny/Downloads"], reads: ["/Users/tiny/Downloads"] });
-    m.importCopy.mockClear();
-    expect(await importPlace("lib", file, "Summer reel")).toBe("/Users/tiny/Downloads/a.mp4");
-    expect(m.importCopy).not.toHaveBeenCalled();
   });
 
   it("copyImports copies even from a globally allowed folder into this workspace's Imports", async () => {

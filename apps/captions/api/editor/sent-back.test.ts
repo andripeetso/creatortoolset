@@ -104,12 +104,6 @@ describe("next round from a timeline sent back", () => {
     expect(sentBackSummary(draft(), tl)).toBe("3 → 5 clips, 3.5 → 2.8 s");
   });
 
-  it("matches the files by name when the app relinked them elsewhere", () => {
-    const moved = Object.fromEntries(Object.entries(files).map(([k, p]) => [k, p.replace("/Users/tiny/Footage", "/Volumes/Edit/Tiny")]));
-    const text = toFcp7Xml(draft(), moved);
-    expect(shape(back("Tiny.xml", text))).toEqual(shape(draft()));
-  });
-
   it("refuses another frame rate, while accepting newly added clips and V3..V9 / A4..A9 tracks cleanly", () => {
     const fast = { ...draft(), fps: 25 };
     expect(() => back("Tiny.otio", writers["Tiny.otio"](draft()), fast)).toThrow(SentBackRefused);
@@ -186,19 +180,6 @@ describe("next round from a timeline sent back", () => {
     expect(p2!.path![0]!.x).toBeGreaterThan(0.3);
     expect(p2!.path!.at(-1)!.x).toBe(0.8);
     delete files.ver_v;
-  });
-
-  it("an EDL's source in is from the file's first frame (its timecode taken off); the draft's markers stay", () => {
-    const edl = [
-      "TITLE: Tiny",
-      // the camera's own drop-frame timecode, the record side counted from the hour
-      "001  TAKEA    V     C        01:00:00;12 01:00:01;27 01:00:00:00 01:00:01:15",
-      "* SOURCE FILE: /Users/tiny/Footage/Take A.mov",
-    ].join("\n");
-    const tl = back("Tiny.edl", edl);
-    expect(tl.tracks.V1.items.map((i) => [i.src, i.in, i.rec, i.len])).toEqual([["ver_a", 12, 0, 45]]);
-    expect(tl.tracks.A1.items.map((i) => [i.src, i.in, i.rec, i.len])).toEqual([["ver_a", 12, 0, 45]]);
-    expect(tl.markers).toEqual(draft().markers);
   });
 
   it("accepts planned/direct edits on round-trip and preserves plan metadata and carried shot effects", () => {

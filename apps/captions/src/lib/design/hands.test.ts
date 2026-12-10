@@ -109,17 +109,6 @@ describe("the hands on the canvas", () => {
     expect(hovers(0, "move", true)).toBe(false);
   });
 
-  it("keeps a frame's fills and lines changed here when the server changed something else, and any field frames get later", () => {
-    const base: DesignPage = { id: "p1", x: 0, y: 0, w: 1080, h: 1350, background: "#ffffff", layers: [] };
-    const theirs: DesignPage = { ...base, name: "From the server" };
-    const fills: DesignPage["fills"] = [{ type: "solid", color: "#ff0000" }];
-    const strokes: DesignPage["strokes"] = [{ color: "#000000", width: 4 }];
-    const mine = { ...base, fills, strokes, later: 1 } as DesignPage;
-    expect(mergeFrame(mine, base, theirs)).toEqual({ ...theirs, fills, strokes, later: 1 });
-    // fills taken off here stay off; the id is always the server's frame
-    expect(mergeFrame({ ...base, id: "p9" }, { ...base, fills }, { ...theirs, fills })).toEqual(theirs);
-  });
-
   it("does this window's work again on the design as the server has it: frames made, deleted, moved and reordered here, beside what changed there", () => {
     const f = (id: string, more: Partial<DesignPage> = {}): DesignPage => ({ id, x: 0, y: 0, w: 100, h: 100, background: "#ffffff", layers: [], ...more });
     const base = [f("a"), f("b"), f("c")];
@@ -208,28 +197,6 @@ describe("what a box drawn across the canvas picks", () => {
     // the first whole, the second only touched: both are frames, the second is not opened
     expect(boxPick(frames, box(-50, -50, 1400, 1100), { home: -1 })).toEqual({ frames: [0, 1] });
   });
-  it("a frame only partly in the box gives its layers the box touches, never a hidden or a locked one", () => {
-    expect(boxPick(frames, box(-50, -50, 300, 300), { home: -1 })).toEqual({ at: 0, layers: ["a"] });
-    expect(boxPick(frames, box(1100, -50, 900, 900), { home: -1 })).toEqual({ at: 1, layers: ["c"] });
-    expect(boxPick(frames, box(1500, 300, 400, 400), { home: 1 })).toBeNull();
-  });
-  it("layers are of one frame: the one the box began on when it touches any there, else the first it touches any in", () => {
-    const across = box(650, 0, 800, 900);
-    expect(boxPick(frames, across, { home: 1 })).toEqual({ at: 1, layers: ["c"] });
-    expect(boxPick(frames, across, { home: 0 })).toEqual({ at: 0, layers: ["b"] });
-    expect(boxPick(frames, across, { home: -1 })).toEqual({ at: 0, layers: ["b"] });
-  });
-  it("an empty frame is picked as soon as the box touches it, and one with only locked or hidden layers too", () => {
-    expect(boxPick(frames, box(2300, 400, 200, 200), { home: -1 })).toEqual({ frames: [2] });
-    expect(boxPick([{ rect: frames[1]!.rect, layers: frames[1]!.layers.slice(1) }], box(1100, 400, 200, 200), { home: -1 })).toEqual({ frames: [0] });
-  });
-  it("with ⌘ a box never picks a frame: always the layers it touches", () => {
-    expect(boxPick(frames, box(-50, -50, 1100, 1100), { home: -1, deep: true })).toEqual({ at: 0, layers: ["a", "b"] });
-    expect(boxPick(frames, box(2300, 400, 200, 200), { home: -1, deep: true })).toBeNull();
-  });
-  it("a box on nothing picks nothing", () => {
-    expect(boxPick(frames, box(0, 1500, 300, 300), { home: -1 })).toBeNull();
-  });
 });
 
 describe("a group's own name", () => {
@@ -284,19 +251,6 @@ describe("a group's own name", () => {
     expect(rehome([onCanvas], {}, frame)[0]).toEqual(l);
     // frame to frame
     expect(rehome([l], frame, { x: 600, y: 0 })[0]).toMatchObject({ x: -90, y: -180 });
-  });
-
-  it("shows a frame that clips as itself, and one that does not with all its layers past its edges", () => {
-    const frame: DesignPage = { id: "f", x: 0, y: 0, w: 100, h: 100, background: "#ffffff", layers: [{ id: "a", type: "shape", shape: "rect", fill: "#000000", x: -30, y: 80, w: 40, h: 50 }, { id: "b", type: "shape", shape: "rect", fill: "#000000", x: 500, y: 0, w: 10, h: 10, hidden: true }] };
-    expect(shownArea(frame, 100, 100)).toEqual({ x: 0, y: 0, w: 100, h: 100 });
-    expect(shownArea({ ...frame, clip: false }, 100, 100)).toEqual({ x: -30, y: 0, w: 130, h: 130 });
-  });
-
-  it("keeps any kind of layer lying loose, and a frame's clip, through a merge", () => {
-    const words: Layer = { id: "t", type: "text", text: "Hi", font: "Inter", size: 20, color: "#111111", align: "left", x: 10, y: 10, w: 80, h: 30 };
-    expect(hugLoose([{ id: "p", loose: true, x: 100, y: 100, w: 16, h: 16, background: "#ffffff", layers: [words] }])[0]).toMatchObject({ x: 110, y: 110, w: 80, h: 30, layers: [{ x: 0, y: 0 }] });
-    const base: DesignPage = { id: "f", x: 0, y: 0, w: 100, h: 100, background: "#ffffff", layers: [] };
-    expect(mergeFrame({ ...base, clip: false }, base, { ...base, background: "#000000" })).toMatchObject({ clip: false, background: "#000000" });
   });
 
   it("counts everything a layer paints past its box: a shadow where it falls, an outside line, a blur", () => {

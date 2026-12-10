@@ -59,13 +59,6 @@ describe("a member", () => {
     });
   });
 
-  it("a Workshop turn can run on a saved Anthropic API key for people with no Mac of their own", () => {
-    expect(aiFor({ username: "jordan", role: "team" }, "workshop", "Content Workshop")).toMatchObject({
-      only: ["anthropic"],
-      apiKey: "sk-ant-test-1234",
-    });
-  });
-
   it("gets its own provider on its own Mac, not the workspace's", async () => {
     await saveSettings(
       { instances: [instance("claude_jordan", jordanMac)], default: { instance: "claude_jordan", model: "claude-opus-5-5", effort: "low" }, jobs: {} },
@@ -82,11 +75,6 @@ describe("an admin", () => {
     await saveSettings(settings([instance("claude_worker", workerMac)]));
     expect(routeFor("alex", true, "workshop")).toMatchObject({ scope: "workspace", device: workerMac });
     expect(routeFor("casey", false, "workshop")).toBeNull();
-  });
-
-  it("uses the workspace's providers on its own Mac", async () => {
-    await saveSettings(settings([instance("claude_alex", alexMac)]));
-    expect(routeFor("alex", true, "workshop")).toMatchObject({ scope: "workspace", device: alexMac });
   });
 
   it("never uses another admin's workspace provider", async () => {

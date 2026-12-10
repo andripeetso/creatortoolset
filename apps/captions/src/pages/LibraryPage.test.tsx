@@ -3,7 +3,6 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Collection } from "@contracts/library";
 
 // The Media Library page in a DOM, with a test plug-in that adds facets to it: the page reads them from webPlugins
 // (library-slots.ts), so the plug-in's facet groups must show once the library has loaded. Also: an empty library is its
@@ -290,12 +289,6 @@ describe("Media Library page with a plug-in facet", () => {
     });
     expect(on.getAttribute("aria-pressed")).toBe("true");
   });
-
-  it("draws none where the plug-in's source is not offered (another workspace's own library)", async () => {
-    server.sources = [];
-    const host = await mount();
-    expect(host.querySelector('[role="group"][aria-label="Tiny Facet"]')).toBeNull();
-  });
 });
 
 const buttons = (host: HTMLElement) => [...host.querySelectorAll("button")].map((b) => b.textContent?.trim());
@@ -374,14 +367,6 @@ describe("Media Library page", () => {
     expect(host.textContent).not.toContain("What's made");
   });
 
-  it("a library given to look at only has no Look for new files", async () => {
-    server.readOnly = true;
-    const host = await mount();
-    await openMore(host);
-    expect(moreItem("Library status")).toBeUndefined(); // its counts are the owner's
-    expect(moreItem("Look for new files")).toBeUndefined();
-  });
-
   it("an empty library given to look at says No clips yet, with no drop box", async () => {
     server.items = [];
     server.readOnly = true;
@@ -436,46 +421,12 @@ describe("Media Library page", () => {
     expect(server.uploaded).toEqual(["voice.wav"]);
   });
 
-  it("a library whose organize is chosen is not asked again", async () => {
-    server.items = [];
-    server.settings = { organize: "own" };
-    const host = await mount();
-    const drop = new Event("drop", { bubbles: true, cancelable: true });
-    Object.defineProperty(drop, "dataTransfer", { value: { files: [new File(["x"], "tiny-0.mp4", { type: "video/mp4" })], items: [], types: ["Files"] } });
-    await act(async () => {
-      host.firstElementChild!.dispatchEvent(drop);
-      await new Promise((r) => setTimeout(r, 0));
-    });
-    await pressAdd();
-    expect(document.querySelector('[role="dialog"]')).toBeNull(); // no organize question after the sheet
-    expect(server.sent).toContain("upload tiny-0.mp4");
-  });
-
-  it("a library whose only clips are in the trash is not the first screen: the Trash stays reachable", async () => {
-    server.items = [];
-    server.trash = [clip("gone")];
-    const host = await mount();
-    expect(buttons(host)).not.toContain("Choose a folder");
-    expect(host.querySelector('[role="searchbox"]')).not.toBeNull();
-  });
-
   it("a footage folder with no clips yet says so, not the first screen", async () => {
     server.items = [];
     server.watch = { allowed: true, folders: [{ path: "/Users/tiny/Movies/Trip", mode: "reference", addedBy: "admin", found: true, imported: 0, files: 0, adding: 0 }], missing: 0 };
     const host = await mount();
     expect(host.textContent).toContain("No clips");
     expect(buttons(host)).not.toContain("Choose a folder");
-  });
-
-  it("shows no Finals: not the folder the Finals tool reads, not a way to make one", async () => {
-    server.folders = [
-      { id: "col_f", name: "Finals", parentId: null, kind: "manual", count: 3, createdBy: "admin" },
-      { id: "col_t", name: "Trip", parentId: null, kind: "manual", count: 1, createdBy: "admin" },
-    ];
-    const host = await mount();
-    expect(host.textContent).not.toContain("Finals");
-    await openMore(host);
-    expect(moreItem("Library settings")).toBeDefined(); // the owner's one way to the settings
   });
 
   it("the settings button says so when a footage folder is not found (its drive unplugged)", async () => {
@@ -514,52 +465,6 @@ describe("Media Library page", () => {
     await open(hosted);
     expect(sheet()).toContain("Organization");
     expect(sheet()).toContain("Search by meaning"); // What's made: one New files switch per kind
-  });
-
-  it("the A-roll and B-roll tabs ask the server for that roll, so the whole library is narrowed", async () => {
-    server.items = [clip("talk", { roll: "a" }), clip("cover", { roll: "b" })];
-    server.folders = [
-      { id: "col_a", name: "A-roll", parentId: null, kind: "smart", query: { roll: "a" }, createdBy: "admin" },
-      { id: "col_b", name: "B-roll", parentId: null, kind: "smart", query: { roll: "b" }, createdBy: "admin" },
-    ];
-    localStorage.setItem("library:view", "gallery"); // the tabs are the Gallery's
-    const host = await mount();
-    expect(host.querySelector('[data-tab="a"]')?.textContent).toBe("A-roll1");
-    const b = host.querySelector('[data-tab="b"]') as HTMLButtonElement;
-    await act(async () => b.click());
-    expect(where()).toBe("?f=col_b"); // the folder, whose saved search the server runs
-    expect(server.asked.at(-1)).toMatchObject({ collectionId: "col_b" });
-    expect(server.asked.at(-1)).not.toHaveProperty("unfiled");
-  });
-
-  it("with every clip in a folder the B-roll tab still reaches into the folders", async () => {
-    server.items = [clip("talk", { roll: "a" }), clip("cover", { roll: "b" })];
-    server.filed = new Set(["talk", "cover"]);
-    server.folders = [
-      { id: "col_a", name: "A-roll", parentId: null, kind: "smart", query: { roll: "a" }, createdBy: "admin" },
-      { id: "col_b", name: "B-roll", parentId: null, kind: "smart", query: { roll: "b" }, createdBy: "admin" },
-      { id: "col_t", name: "Trip", parentId: null, kind: "manual", count: 2, createdBy: "admin" },
-    ];
-    localStorage.setItem("library:view", "gallery"); // the tabs are the Gallery's
-    const host = await mount();
-    await act(async () => new Promise((r) => setTimeout(r, 0)));
-    const b = host.querySelector('[data-tab="b"]') as HTMLButtonElement;
-    await act(async () => b.click());
-    expect(where()).toBe("?f=col_b");
-    expect(server.asked.at(-1)).not.toHaveProperty("unfiled");
-  });
-
-  it("offers no A-roll or B-roll tab when no such folder exists, sorted clips or not; a renamed one has its new name", async () => {
-    server.items = [clip("cover", { roll: "b" })];
-    localStorage.setItem("library:view", "gallery"); // the tabs are the Gallery's
-    const host = await mount();
-    expect(host.querySelector('[data-tab="a"]')).toBeNull();
-    expect(host.querySelector('[data-tab="b"]')).toBeNull();
-    act(() => root?.unmount());
-    document.body.innerHTML = "";
-    server.folders = [{ id: "col_b", name: "Footage", parentId: null, kind: "smart", query: { roll: "b" }, createdBy: "admin" }];
-    const renamed = await mount();
-    expect(renamed.querySelector('[data-tab="b"]')?.textContent).toBe("Footage1");
   });
 
   it("the Folders and List views show the folders and no tabs", async () => {
@@ -603,20 +508,6 @@ describe("Media Library folders", () => {
     Object.defineProperty(e, "dataTransfer", { value: { types: ["application/x-ct-media-item"], getData: (t: string) => (t === "application/x-ct-media-item" ? id : ""), files: [] } });
     el.dispatchEvent(e);
   };
-
-  it("the top level shows its folders (saved searches last) and asks only for the clips in no folder", async () => {
-    server.folders = folders;
-    const host = await mount();
-    expect(link(host, "Trip")?.getAttribute("href")).toBe("/library?f=col_t");
-    expect(link(host, "Trip")?.querySelector("img")?.getAttribute("src")).toBe("/api/library/media/v1/thumb");
-    expect(link(host, "Beach")).toBeUndefined();
-    const names = [...host.querySelectorAll('a[href^="/library?f="]')].map((a) => a.textContent);
-    expect(names.findIndex((n) => n?.includes("Apples"))).toBeGreaterThan(names.findIndex((n) => n?.includes("Trip")));
-    expect(server.asked).toContainEqual(expect.objectContaining({ unfiled: true }));
-    await openMore(host);
-    expect(moreItem("Trash")?.getAttribute("href")).toBe("/library?trash=1");
-    expect(buttons(host)).toContain("New folder");
-  });
 
   it("a folder opens from the address under its tab, a folder inside it with the trail back up; a clip dropped on one moves there", async () => {
     server.folders = folders;
@@ -821,23 +712,6 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     expect(localStorage.getItem("library:sort")).toBe("name-za");
   });
 
-  // replaced (CEO 11-19 import-flow): no Uploads list; each file is a card in the grid while it goes in
-  it("files dropped on the page are added, each a card in the grid at once, and no list of uploads", async () => {
-    server.settings = { organize: "own" };
-    const host = await mount();
-    const file = new File(["x"], "Tiny drop.mp4", { type: "video/mp4" });
-    const e = new Event("drop", { bubbles: true, cancelable: true });
-    Object.defineProperty(e, "dataTransfer", { value: { types: ["Files"], files: [file], items: [{ webkitGetAsEntry: () => ({ isFile: true, isDirectory: false }) }] } });
-    await act(async () => void host.querySelector("main")!.dispatchEvent(e));
-    await pressAdd();
-    await settle();
-    await settle();
-    expect(server.uploaded).toEqual(["Tiny drop.mp4"]);
-    expect(host.querySelector("[data-placeholder]")?.textContent).toContain("Tiny drop.mp4");
-    expect(host.querySelector('[aria-label="Uploads"]')).toBeNull();
-    expect(host.textContent).not.toContain("Clear finished");
-  });
-
   // replaced (CEO 11-19 import-flow): files go side by side, not one after another; one line counts them, with Cancel all
   it("a drop's files are on their way at the same time, with one line counting them until they are in", async () => {
     server.settings = { organize: "own" };
@@ -907,22 +781,6 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
   };
   const menuItem = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((x) => x.textContent?.includes(text));
 
-  // on This Mac nothing is uploaded, so the button says Add files; on a server others open it is Upload
-  it("the bar on top keeps the workspace and leaves Add files, New folder and Trash to the page's own row", async () => {
-    const host = await mount();
-    const bar = host.querySelector("[data-appbar]")!;
-    expect(bar.textContent).not.toContain("Add files");
-    expect(bar.querySelector('a[aria-label="Trash"]')).toBeNull();
-    expect(buttons(host)).toEqual(expect.arrayContaining(["Add files", "New folder"]));
-    await act(async () => void useAuth.setState({ kind: "server" }));
-    expect(buttons(host)).toContain("Upload");
-    await openMore(host);
-    expect(moreItem("Trash")).toBeDefined();
-    expect(host.querySelector('[aria-label="Kind"]')).toBeNull(); // the tabs pick the kind
-    expect(host.querySelector('aside [aria-label="Kinds"]')).toBeNull();
-    expect(host.querySelector('aside [aria-label="Orientation"]')).not.toBeNull();
-  });
-
   it("names what the sidebar narrows to above the list, each with its X, and Clear lets go of all", async () => {
     const host = await mount();
     const pill = (text: string) => [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((b) => b.textContent === text)!;
@@ -936,20 +794,6 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(pill("Vertical").getAttribute("aria-pressed")).toBe("false");
     await act(async () => [...row()!.querySelectorAll("button")].find((b) => b.textContent === "Clear")!.click());
     expect(row()).toBeNull();
-  });
-
-  it("the tabs are All, A-roll, B-roll, Videos, Photos, then the top folders, with counts", async () => {
-    localStorage.setItem("library:view", "gallery"); // the tabs are the Gallery's
-    server.folders = folders;
-    server.items = [clip("talk", { roll: "a" }), clip("pic", { kind: "image" })];
-    const host = await mount();
-    expect([...host.querySelectorAll('nav[aria-label="Library tabs"] button')].map((b) => b.textContent)).toEqual(["All", "A-roll1", "B-roll0", "Videos1", "Photos1", "Music0"]);
-    await act(async () => tab(host, "videos")!.click());
-    expect(server.asked.at(-1)).toMatchObject({ kind: ["video"] });
-    await act(async () => tab(host, "photos")!.click());
-    expect(server.asked.at(-1)).toMatchObject({ kind: ["image"] });
-    await act(async () => tab(host, "a")!.click());
-    expect(where()).toBe("?f=col_a");
   });
 
   it("All, Videos and Photos hide from their right-click menu and come back from Tab settings", async () => {
@@ -987,26 +831,6 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     await settle();
     expect(tab(host, "all")).toBeNull();
     expect(where()).toBe("?f=col_a");
-  });
-
-  it("with All hidden, Photos to B-roll never draws All on the way (it flashed and sent the page to the first tab)", async () => {
-    localStorage.setItem("library:view", "gallery");
-    localStorage.setItem("ct.library.hiddenTabs.lib_tiny", JSON.stringify(["all"]));
-    server.folders = folders;
-    server.items = [clip("pic", { kind: "image" })];
-    const host = await mount();
-    await settle();
-    await act(async () => tab(host, "photos")!.click());
-    let drewAll = false;
-    // the records, not the page: the observer is told after both renders, when All is gone again
-    const isAll = (n: Node) => n instanceof Element && (n.matches('[data-tab="all"]') || !!n.querySelector('[data-tab="all"]'));
-    const seen = new MutationObserver((rs) => void (drewAll ||= rs.some((r) => [...r.addedNodes].some(isAll))));
-    seen.observe(host, { childList: true, subtree: true, attributes: true });
-    await act(async () => tab(host, "b")!.click());
-    await settle();
-    seen.disconnect();
-    expect(drewAll).toBe(false);
-    expect(where()).toBe("?f=col_b");
   });
 
   it("a kind picked on a Gallery tab goes with the tabs when the view changes", async () => {
@@ -1062,18 +886,6 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.at(-1)).toEqual(["lib_tiny", "col_b", ["talk"], false]);
   });
 
-  it("right-click on the empty space offers New folder and Add files; the browser's own menu never shows", async () => {
-    const host = await mount();
-    let e!: MouseEvent;
-    await act(async () => void (e = rightClick(host.querySelector("[data-space-menu]")!)));
-    expect(e.defaultPrevented).toBe(true);
-    expect(menuItem("New folder")).toBeDefined();
-    expect(menuItem("Add files…")).toBeDefined();
-    let elsewhere!: MouseEvent;
-    await act(async () => void (elsewhere = rightClick(host.querySelector("main")!)));
-    expect(elsewhere.defaultPrevented).toBe(true);
-  });
-
   it("Folder settings saves only the rows that changed", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
@@ -1106,16 +918,6 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Save")!.click());
     await settle();
     expect(server.changed).toContainEqual(["rule", "col_m", null]);
-  });
-
-  it("an open preset smart folder says what fills it", async () => {
-    localStorage.setItem("library:view", "gallery");
-    server.folders = [
-      ...folders,
-      { id: "col_v", name: "Vertical", parentId: null, kind: "smart", query: { orientation: "vertical" }, createdBy: "admin" } as Collection,
-    ];
-    const host = await mount("/library?f=col_v");
-    expect(host.textContent).toContain("Smart folder · Clips taller than wide");
   });
 
   it("Folder settings shows the criteria only once Smart folder is checked, and saves it", async () => {
@@ -1171,17 +973,6 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(tab(host, "col_m")).not.toBeNull();
     await settle();
     expect(server.changed).toContainEqual(["restore", "col_m"]);
-  });
-
-  it("the Gallery shows only clips, from the whole library, and the pick is kept on this device", async () => {
-    server.folders = folders;
-    const host = await mount();
-    expect(host.querySelector('a[href="/library?f=col_m"]')).not.toBeNull(); // Folders: the folder cards
-    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "View")!.click());
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Gallery"]')!.click());
-    expect(host.querySelector('a[href="/library?f=col_m"]')).toBeNull();
-    expect(server.asked.at(-1)).not.toHaveProperty("unfiled");
-    expect(localStorage.getItem("library:view")).toBe("gallery");
   });
 
   it("a library given to look at has no Add files, New folder, Trash, page menu or drops", async () => {

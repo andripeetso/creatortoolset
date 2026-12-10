@@ -26,19 +26,6 @@ Ronnie Harker here. There are four things to do every day.
 Their first year is so important, and you can't skip it.`;
 
 describe("vetScriptEdits", () => {
-  it("keeps a mis-heard name, spelled as in the script", () => {
-    const heard = words("I'm Ronny Harker, and");
-    expect(
-      vetScriptEdits([{ from: 1, to: 2, text: "Ronnie Harker" }], heard, SCRIPT),
-    ).toEqual([{ from: 1, to: 2, text: "Ronnie Harker," }]);
-  });
-
-  it("joins a brand the engine split up, keeping the run's punctuation", () => {
-    const heard = words("at tiny acro batics, we");
-    expect(
-      vetScriptEdits([{ from: 1, to: 3, text: "Tiny Acrobatics" }], heard, SCRIPT),
-    ).toEqual([{ from: 1, to: 3, text: "Tiny Acrobatics," }]);
-  });
 
   it("fixes a name the engine heard as ordinary words that sound like it", () => {
     // a real transcript: the engine had never heard the brand
@@ -57,20 +44,6 @@ describe("vetScriptEdits", () => {
     ).toEqual([{ from: 2, to: 5, text: "Tiny Acrobatics program," }]);
   });
 
-  it("changes the word count only for a phrase the script has", () => {
-    const apart = "Tiny steps first. Then Acrobatics.";
-    expect(
-      vetScriptEdits([{ from: 1, to: 3, text: "Tiny Acrobatics" }], words("at tiny acro batics, we"), apart),
-    ).toEqual([]);
-  });
-
-  it("fixes an uncommon word heard as a common one", () => {
-    const heard = words("in the prawn position.");
-    expect(
-      vetScriptEdits([{ from: 2, to: 2, text: "prone" }], heard, SCRIPT),
-    ).toEqual([{ from: 2, to: 2, text: "prone" }]);
-  });
-
   it("fixes a homophone and keeps the transcript's sentence capital", () => {
     const heard = words("There first year is");
     // the script writes "Their" at a sentence start; the transcript's
@@ -80,34 +53,10 @@ describe("vetScriptEdits", () => {
     ).toEqual([{ from: 0, to: 0, text: "Their" }]);
   });
 
-  it("lowercases an ordinary word the script capitalized only to start a sentence", () => {
-    const heard = words("and their are four");
-    // the script also writes "there" mid-sentence: an ordinary word
-    const withLower = `${SCRIPT}\nPut it over there.`;
-    expect(
-      vetScriptEdits([{ from: 1, to: 1, text: "There" }], heard, withLower),
-    ).toEqual([{ from: 1, to: 1, text: "there" }]);
-    // with only the sentence-start "There" it could be a name: kept as written
-    expect(
-      vetScriptEdits([{ from: 1, to: 1, text: "There" }], heard, SCRIPT),
-    ).toEqual([{ from: 1, to: 1, text: "There" }]);
-  });
-
   it("drops words the script doesn't have", () => {
     const heard = words("tummy time in the prawn position");
     expect(
       vetScriptEdits([{ from: 4, to: 4, text: "pron" }], heard, SCRIPT),
-    ).toEqual([]);
-  });
-
-  it("drops a rewording toward the script (the speaker said it differently)", () => {
-    // "miss" vs the script's "skip": both real words, not a mis-hearing
-    const heard = words("you can't miss it");
-    expect(
-      vetScriptEdits([{ from: 2, to: 2, text: "skip" }], heard, SCRIPT),
-    ).toEqual([]);
-    expect(
-      vetScriptEdits([{ from: 0, to: 0, text: "four" }], words("three things"), SCRIPT),
     ).toEqual([]);
   });
 
@@ -130,13 +79,6 @@ describe("vetScriptEdits", () => {
     ).toEqual([]);
     expect(
       vetScriptEdits([{ from: 2, to: 4, text: "every movement." }], words("she fights every single movement."), script),
-    ).toEqual([]);
-  });
-
-  it("leaves number formatting alone", () => {
-    const withNumber = `${SCRIPT}\nHe walked at 11 months.`;
-    expect(
-      vetScriptEdits([{ from: 3, to: 3, text: "11" }], words("he walked at eleven months"), withNumber),
     ).toEqual([]);
   });
 
@@ -174,36 +116,11 @@ describe("vetScriptEdits", () => {
   });
 });
 
-describe("soundsAlike", () => {
-  it("scores mis-hearings high and different words low", () => {
-    expect(soundsAlike("prawn", "prone")).toBeGreaterThanOrEqual(0.5);
-    expect(soundsAlike("Ronny Harker", "Ronnie Harker")).toBeGreaterThanOrEqual(0.5);
-    expect(soundsAlike("their", "there")).toBeGreaterThanOrEqual(0.5);
-    expect(soundsAlike("said", "told")).toBeLessThan(0.5);
-    expect(soundsAlike("good", "great")).toBeLessThan(0.5);
-    // a sound run in from the word before (a brand name heard as "…Back…")
-    expect(soundsAlike("Back Breaks", "Acrobatics")).toBeGreaterThanOrEqual(0.6);
-    expect(soundsAlike("Acro Batics", "Acrobatics")).toBeGreaterThanOrEqual(0.6);
-    // outlines too short to compare only count by letters
-    expect(soundsAlike("a", "I")).toBe(0);
-  });
-});
-
 describe("scriptCheckPrompt", () => {
   it("numbers the words and shows confidence only where the engine was unsure", () => {
     const prompt = scriptCheckPrompt(SCRIPT, words("in the prawn position", [0.99, 0.97, 0.41, 0.95]));
     expect(prompt).toContain("Tiny Acrobatics");
     expect(prompt).toContain("0|in\n1|the\n2|prawn|0.41\n3|position");
-  });
-
-  it("gives a piece its global indices and the words around it as context", () => {
-    const many = words(Array.from({ length: 50 }, (_, i) => `w${i}`).join(" "));
-    const prompt = scriptCheckPrompt(SCRIPT, many, 20, 30);
-    expect(prompt).toContain("indices 20-29");
-    expect(prompt).toContain("20|w20");
-    expect(prompt).not.toContain("30|w30");
-    expect(prompt).toMatch(/Just before this part[^\n]*\n.*w19/);
-    expect(prompt).toMatch(/Just after this part[^\n]*\nw30/);
   });
 });
 

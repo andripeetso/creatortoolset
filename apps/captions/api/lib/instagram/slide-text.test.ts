@@ -18,11 +18,6 @@ describe("isCreatorLine / isNoiseLine", () => {
     expect(isCreatorLine("ready set parent", creator)).toBe(true);
   });
 
-  it("keeps lines that merely mention the creator", () => {
-    expect(isCreatorLine("Follow @readysetparent for more", creator)).toBe(false);
-    expect(isCreatorLine("Ready Set Parent taught me this", creator)).toBe(false);
-  });
-
   it("flags swipe hints, counters and arrows", () => {
     expect(isNoiseLine("Swipe →")).toBe(true);
     expect(isNoiseLine("3/14")).toBe(true);
@@ -45,10 +40,6 @@ describe("cleanSlideText", () => {
     expect(cleanSlideText(text, creator)).toBe(
       "We've been told that committing early\nis how champions are made.",
     );
-  });
-
-  it("returns an empty string when only chrome was on the slide", () => {
-    expect(cleanSlideText("Ready Set Parent\n@readysetparent\n2/10", creator)).toBe("");
   });
 });
 

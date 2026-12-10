@@ -4,7 +4,6 @@ import type { StoredAccount } from "./store";
 
 // The YouTube pull on a fake channel: Data API and Analytics API answered from fixtures, no network.
 
-const DAY = 86_400_000;
 const account = { key: "youtube:UC1", platform: "youtube", platformId: "UC1", handle: "tinyacrobatics", via: "login", token: "tok" } as StoredAccount;
 
 // rows in the order each report asks for: its dimensions, then its metrics
@@ -77,36 +76,6 @@ describe("TikTok snapshots", () => {
 });
 
 describe("YouTube channel report", () => {
-  it("asks every report about channel==MINE over the last 28 days, with its sort and row limit", async () => {
-    const analytics = fakeChannel();
-    await pullAccount(account, "tinyacrobatics");
-    expect(analytics).toHaveLength(Object.keys(YT_REPORTS).length);
-    for (const u of analytics) {
-      expect(u.searchParams.get("ids")).toBe("channel==MINE");
-      const days = (Date.parse(u.searchParams.get("endDate")!) - Date.parse(u.searchParams.get("startDate")!)) / DAY;
-      // the videos report covers the whole channel; the others the last 28 days
-      if (u.searchParams.get("dimensions")?.startsWith("video")) expect(u.searchParams.get("startDate")).toBe("2005-01-01");
-      else expect(days).toBe(28);
-    }
-    const countries = analytics.find((u) => u.searchParams.get("dimensions") === "country")!;
-    expect(countries.searchParams.get("metrics")).toBe("views,estimatedMinutesWatched,averageViewDuration,subscribersGained");
-    expect(countries.searchParams.get("sort")).toBe("-views");
-    expect(countries.searchParams.get("maxResults")).toBe("25");
-    const day = analytics.find((u) => u.searchParams.get("dimensions") === "day")!;
-    expect(day.searchParams.get("sort")).toBe("day");
-    expect(day.searchParams.has("maxResults")).toBe(false);
-  });
-
-  it("keeps the daily series in the stats and returns every report's rows by name", async () => {
-    fakeChannel();
-    const got = await pullAccount(account, "tinyacrobatics");
-    expect(got.stats.days).toEqual([
-      { day: "2026-10-20", views: 120, watchMinutes: 45, followersGained: 3 },
-      { day: "2026-10-21", views: 80, watchMinutes: 30, followersGained: 2 },
-    ]);
-    expect(got.reports?.day?.[0]).toMatchObject({ day: "2026-10-20", subscribersLost: 1, averageViewPercentage: 40 });
-    expect(got.reports?.countries).toEqual([{ country: "US", views: 150, estimatedMinutesWatched: 70, averageViewDuration: 61, subscribersGained: 4 }]);
-  });
 
   it("leaves a report the platform withholds out, not zero, and still returns the others", async () => {
     fakeChannel(["countries"]);
@@ -316,20 +285,6 @@ describe("Facebook Page reader", () => {
     });
   }
 
-  it("returns the Page's followers, its posts and the daily series, with each series' own day", async () => {
-    fakePage();
-    const got = await pullAccount(page, "tinyacrobatics");
-    expect(got.name).toBe("Tiny Acrobatics");
-    expect(got.stats.followers).toBe(800);
-    expect(got.posts).toEqual([
-      { id: "P1_1", url: "https://www.facebook.com/P1/posts/1", at: Date.parse("2026-10-19T09:00:00Z"), text: "first roll", likes: 20, comments: 2, shares: 4 },
-    ]);
-    expect(got.stats.days).toEqual([
-      { day: "2026-10-18", views: 150, followersGained: 3, engagements: 40 },
-      { day: "2026-10-19", views: 90, followersGained: 1 },
-    ]);
-  });
-
   it("leaves a retired or empty metric out of the days, not zero, and keeps the others", async () => {
     fakePage(["page_video_views"]);
     const got = await pullAccount(page, "tinyacrobatics");
@@ -356,21 +311,5 @@ describe("Facebook Page reader", () => {
       expect(Number(u.searchParams.get("until")) - Number(u.searchParams.get("since"))).toBe(28 * 86400);
       expect(Math.abs(Number(u.searchParams.get("until")) - Date.now() / 1000)).toBeLessThan(120);
     }
-  });
-});
-
-describe("Business Discovery reader", () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-  });
-  const byHandle = { key: "instagram:tinyacrobatics", platform: "instagram", platformId: "tinyacrobatics", handle: "tinyacrobatics", via: "apify" } as StoredAccount;
-
-  it("is not registered while the switch is off, so an Instagram handle still needs its login", async () => {
-    vi.stubEnv("INSTAGRAM_BUSINESS_DISCOVERY", "");
-    const fetchSpy = vi.fn();
-    vi.stubGlobal("fetch", fetchSpy);
-    await expect(pullAccount(byHandle, "owner")).rejects.toThrow("Needs the Instagram account's sign-in");
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

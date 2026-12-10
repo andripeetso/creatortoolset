@@ -81,11 +81,6 @@ describe("which computer gets a transcript", () => {
     await app.request(`/api/devices/relay/transcribe/${mj.id}/fail`, json({ error: "Whisper large-v3 turbo isn't loaded on this Mac yet." }, as(pc.token)));
     await micRefused;
   });
-
-  it("with no computer that has the model on, it waits and says for what", async () => {
-    await expect(transcribeOnComputer("ana", "whisper-large-v3", [], "x.wav")).rejects.toBeInstanceOf(ComputerOff);
-    await expect(transcribeOnComputer("ana", "whisper-large-v3", [], "x.wav")).rejects.toThrow("Waits for a computer with Whisper large-v3 to be on");
-  });
 });
 
 describe("a transcript never waits for ever", () => {

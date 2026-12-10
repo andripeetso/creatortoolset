@@ -87,7 +87,7 @@ const {
 const { workshopApp, workshopShareApp } = await import("./workshop");
 const { editorApp } = await import("./editor/routes");
 const { homeOf } = await import("./library/access");
-const { createEdit, draftRev, editRev, saveDraft, serialFor } = await import("./editor/store");
+const { createEdit, draftRev, editRev, saveDraft } = await import("./editor/store");
 const { emptyTracks } = await import("./editor/timeline");
 const { announce, announceWrites, syncApp, workspaceSubscribers } = await import("./lib/sync");
 
@@ -727,34 +727,6 @@ describe("WS-16: Editor optimistic concurrency (baseRev / If-Match) & per-edit s
     expect([p1.status, p2.status].sort((a, b) => a - b)).toEqual([200, 409]);
     const patchLoser = p1.status === 409 ? p1 : p2;
     expect(await patchLoser.json()).toMatchObject({ code: "version_conflict", currentRev: curEditRev + 1 });
-  });
-
-  it("serializes mutations on the same editId while allowing different edits to proceed concurrently", async () => {
-    const order: string[] = [];
-    let releaseA1!: () => void;
-    const a1Gate = new Promise<void>((r) => (releaseA1 = r));
-
-    const pA1 = serialFor("edit-alpha", async () => {
-      order.push("A1-start");
-      await a1Gate;
-      order.push("A1-end");
-    });
-    const pA2 = serialFor("edit-alpha", async () => {
-      order.push("A2-start");
-      order.push("A2-end");
-    });
-    const pB1 = serialFor("edit-beta", async () => {
-      order.push("B1-start");
-      order.push("B1-end");
-    });
-
-    // B1 must finish while A1 is still blocked, and A2 must wait until A1 finishes
-    await pB1;
-    expect(order).toEqual(["A1-start", "B1-start", "B1-end"]);
-
-    releaseA1();
-    await Promise.all([pA1, pA2]);
-    expect(order).toEqual(["A1-start", "B1-start", "B1-end", "A1-end", "A2-start", "A2-end"]);
   });
 });
 

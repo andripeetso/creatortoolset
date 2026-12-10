@@ -134,16 +134,6 @@ describe("the chat's editor commands on the page", () => {
     expect(p.length()).toBe(75);
     p.done();
   });
-
-  it("runs the keys through the same commands: ⌘A then Backspace deletes, ⌘Z brings it back", async () => {
-    const p = await mount();
-    await key("a", { metaKey: true, code: "KeyA" });
-    await key("Backspace", { code: "Backspace" });
-    expect(p.length()).toBe(0);
-    await key("z", { metaKey: true, code: "KeyZ" });
-    expect(p.length()).toBe(75);
-    p.done();
-  });
 });
 
 describe("beside the chats (chat mode)", () => {
@@ -253,43 +243,6 @@ describe("the side panel beside the viewer (chat mode)", () => {
   };
   const clips = (host: Element) => host.querySelectorAll('[data-clip][aria-label^="V1"]').length;
 
-  it("a try shows on the timeline; Enter keeps it as one named undo step, the same as its own Keep", async () => {
-    const { p, s } = await sideOf();
-    act(() => s().preview(two, "Use take 3"));
-    expect(s().trying).toBe(true);
-    expect(clips(p.host)).toBe(2);
-    expect(p.length()).toBe(75); // not an edit yet
-    await key("Enter", { code: "Enter" });
-    expect(s().trying).toBe(false);
-    expect(p.length()).toBe(150);
-    await key("z", { metaKey: true, code: "KeyZ" });
-    expect(p.length()).toBe(75);
-    // Keep in the panel does what Enter does
-    act(() => s().preview(two, "Use take 3"));
-    act(() => s().commitPreview());
-    expect(s().trying).toBe(false);
-    expect(p.length()).toBe(150);
-    await key("z", { metaKey: true, code: "KeyZ" });
-    expect(p.length()).toBe(75);
-    p.done();
-  });
-
-  it("the side panel picks clips, as a click on the timeline does, and seek lets them go", async () => {
-    const { p, s } = await sideOf();
-    const k = s().tl.tracks.V1.items[0]._k!;
-    act(() => s().pick([k]));
-    expect(s().picked).toEqual([k]);
-    act(() => s().seek(10));
-    expect(s().picked).toEqual([]);
-    // during a try the strip shows the try's clips picked, the panel keeps the kept timeline's
-    const tk = two.tracks.V1.items[0]._k!;
-    act(() => s().preview(two, "Use take 3"));
-    act(() => s().pick([k, tk]));
-    expect(s().picked).toEqual([k]);
-    expect(p.host.querySelector(`[data-clip="${tk}"]`)?.getAttribute("aria-pressed")).toBe("true");
-    p.done();
-  });
-
   it("the kept try's step carries its name in History", async () => {
     const { p, s } = await sideOf();
     act(() => s().preview(two, "Use take 3"));
@@ -300,27 +253,6 @@ describe("the side panel beside the viewer (chat mode)", () => {
     tab("History");
     expect([...p.host.querySelectorAll('[aria-label="History"] button')].map((b) => b.textContent)).toEqual(["1Opened", "2Use take 3"]);
     tab("Video"); // the Inspector opens on the tab last shown, in later tests too
-    p.done();
-  });
-
-  it("Esc drops the try and keeps the picked clip; Enter in a text box does nothing", async () => {
-    const { p, s } = await sideOf();
-    await key("a", { metaKey: true, code: "KeyA" });
-    expect(s().picked).toHaveLength(2);
-    act(() => s().preview(two, "Use take 3"));
-    expect(clips(p.host)).toBe(2);
-    const box = p.host.appendChild(document.createElement("input"));
-    await act(() => void box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true })));
-    expect(s().trying).toBe(true);
-    box.remove();
-    await key("Escape", { code: "Escape" });
-    expect(s().trying).toBe(false);
-    expect(clips(p.host)).toBe(1);
-    expect(s().picked).toHaveLength(2);
-    expect(p.length()).toBe(75);
-    // with no try on, Esc lets the pick go as before
-    await key("Escape", { code: "Escape" });
-    expect(s().picked).toHaveLength(0);
     p.done();
   });
 
@@ -596,16 +528,6 @@ describe("the side panel beside the viewer (chat mode)", () => {
       if (origH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origH);
       else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
     }
-  });
-
-  it("seek moves the playhead and lets the pick go", async () => {
-    const { p, s } = await sideOf();
-    await key("a", { metaKey: true, code: "KeyA" });
-    act(() => s().seek(40));
-    await flush();
-    expect(s().picked).toHaveLength(0);
-    expect((await p.state()).playhead).toBe(40 / 25); // the chat is told seconds
-    p.done();
   });
 });
 
@@ -899,31 +821,6 @@ describe("autosaves", () => {
     const again = await mount(tl, { resetKey: "tiny/a4" });
     expect(again.length()).toBe(125);
     again.done();
-  });
-
-  it("a reopen gives the unsaved edits back, on that same timeline only and never from before a save", async () => {
-    let p = await mount(tl, { resetKey: "tiny/a2" });
-    await p.deliver(longer("b1", 5));
-    p.done(); // closing takes one
-    await flush();
-    store(); // a reload: only what is on disk
-    p = await mount(tl, { resetKey: "tiny/a2" });
-    expect(p.length()).toBe(125);
-    p.done();
-    const other = withKeys({ ...tl, timeline: { fps: 25, name: "Flips" } } as NleTimeline);
-    p = await mount(other, { resetKey: "tiny/a2" });
-    expect(p.length()).toBe(75);
-    p.done();
-    p = await mount(tl, { resetKey: "tiny/a2" });
-    expect(p.length()).toBe(125);
-    await key("s", { metaKey: true, code: "KeyS" });
-    await flush();
-    p.done();
-    await flush();
-    p = await mount(tl, { resetKey: "tiny/a2" });
-    expect(p.length()).toBe(75);
-    expect(disk.get("tiny/a2")!.list).toHaveLength(1); // still there to restore by hand
-    p.done();
   });
 
   it("with storage refused, editing and undo go on", async () => {

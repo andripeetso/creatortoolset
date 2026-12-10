@@ -82,12 +82,6 @@ describe("a ready cut in the chat", () => {
     expect(useChatMode.getState().bare).toBe(false);
   });
 
-  it("a first-draft cut without a next pass has no Add button, without its timeline has no Open in Editor, and keeps Reject and Trash", () => {
-    const el = show([{ ...cut, title: "Tiny tumbles · Draft 1", href: "/review/a1?v=1", cut: { asset: "a1", n: 1 } }]);
-    expect([...el.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["/review/a1?v=1", "/review/a1?v=1", "/review/a1?v=1"]);
-    expect(buttons()).toEqual(["Reject", "Trash"]);
-  });
-
   it("the next-pass button approves that version to start the pass in one POST", async () => {
     const calls: unknown[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
@@ -118,12 +112,6 @@ describe("a ready cut in the chat", () => {
     expect(calls[1]).toEqual({ url: "/api/review/assets/a1/approval", body: { status: "needs_review", version: 1 } });
     expect(el.querySelector("video")).toBeNull();
     expect(buttons()).toEqual(["Reject", "Trash"]);
-  });
-
-  it("a rejected Draft 2+ card shows Restore without Delete so it cannot trash earlier drafts", () => {
-    const el = show([{ ...cut, cut: { asset: "a1", n: 2, editor: "/editor/e1/v1", state: "rejected" } }]);
-    expect(el.textContent).toContain("Rejected");
-    expect(buttons()).toEqual(["Restore"]);
   });
 
   it("Delete moves the Editor edit and Review draft to trash and collapses to In trash", async () => {

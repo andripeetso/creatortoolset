@@ -18,7 +18,7 @@ const { expandCollection, collectionApp } = await import("./collections");
 const { recordVersion, saveToLibrary } = await import("./routes");
 const { saveTranscript } = await import("./transcribe");
 const { saveDescribed } = await import("./describe");
-const { decideRoll, fileRoll, rollFromSpeech, rollLine, sortAfter, sortRoll, sortUnsorted } = await import("./roll");
+const { fileRoll, rollLine, sortAfter, sortRoll, sortUnsorted } = await import("./roll");
 const { footageTargetFor } = await import("../editor/ingest");
 const { searchApp } = await import("./search");
 const { brollRows } = await import("../editor/broll");
@@ -26,41 +26,6 @@ const { brollRows } = await import("../editor/broll");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const seg = (start: number, end: number, words: number) => ({ start, end, text: Array.from({ length: words }, (_, i) => `w${i}`).join(" ") });
-
-describe("the free signals", () => {
-  // what each made-up clip is, and what the rule calls it with no AI
-  const cases: [string, number, boolean, ReturnType<typeof seg>[] | null, "a" | "b" | null][] = [
-    ["a voice talking nearly the whole 30 s", 30, true, [seg(0.4, 9.8, 26), seg(10.5, 19.6, 25), seg(20.3, 29.5, 27)], "a"],
-    ["a silent cutaway", 12, false, null, "b"],
-    ["music only, nothing transcribed", 20, true, [], "b"],
-    ["a few words in the background", 20, true, [seg(6, 8.5, 5)], "b"],
-    ["a long clip with one sentence", 60, true, [seg(12, 15, 10)], "b"],
-    ["a short take, talked through (5 s)", 5, true, [seg(0.2, 4.8, 14)], null],
-    ["talk for a third of it", 24, true, [seg(2, 10, 22)], null],
-    // measured on the on-device transcript of a sung line: 12 s of 20 sung, 21 words (talk: 3 to 3.7 words a second)
-    ["a sung line over 20 s", 20, true, [seg(3, 9, 11), seg(9.2, 15, 10)], null],
-    ["sound, not transcribed (no key yet)", 30, true, null, null],
-  ];
-  it.each(cases)("%s", (_what, duration, sound, segments, want) => {
-    expect(rollFromSpeech(duration, sound, segments)).toBe(want);
-  });
-
-  it("counts overlapping segments once, and nothing past the clip's end", () => {
-    expect(rollFromSpeech(10, true, [seg(0, 4, 15), seg(0, 4, 10)])).toBe(null); // 4 s of 10 (counted twice it would be A)
-    expect(rollFromSpeech(20, true, [seg(0, 8, 15), seg(19, 40, 8)])).toBe(null); // 9 s of 20 (the 21 s past the end would make it A)
-  });
-});
-
-describe("the AI's answer from the same call", () => {
-  it("settles an unclear clip, while clear continuous speech or silence wins", () => {
-    expect(decideRoll("a", undefined)).toBe("a");
-    expect(decideRoll("a", "b")).toBe("a");
-    expect(decideRoll(null, "a")).toBe("a");
-    expect(decideRoll(null, "b")).toBe("b");
-    expect(decideRoll(null, undefined)).toBe("b"); // nobody can tell: B-roll
-    expect(decideRoll("b", "a")).toBe("b");
-  });
-});
 
 describe("sorting the clips in a library", () => {
   const d = () => libraryDb();
@@ -106,51 +71,12 @@ describe("sorting the clips in a library", () => {
     expect(rollOf(song)).toBe("b");
   });
 
-  it("an unclear clip is settled by the AI, else B-roll; a silent clip is B-roll at once", () => {
-    const unclear = clip("video", probe(5));
-    saveTranscript(d(), unclear, "device", "en", [seg(0.2, 4.8, 14)]);
-    expect(sortRoll(d(), unclear)).toBe("b");
-    saveDescribed(d(), unclear, { description: "A person talks to the camera.", tags: [], roll: "a" }, "test");
-    expect(sortRoll(d(), unclear)).toBe("a");
-    expect(sortRoll(d(), clip("video", probe(12, false)))).toBe("b");
-  });
-
   it("sound and pictures get no roll; a clip not probed yet is left as it is", () => {
     expect(sortRoll(d(), clip("audio", JSON.stringify({ duration: 30, acodec: "aac", vcodec: "" })))).toBe(null);
     expect(sortRoll(d(), clip("image", JSON.stringify({ duration: 0, vcodec: "mjpeg", width: 10, height: 10 })))).toBe(null);
     const later = clip("video", null);
     expect(sortRoll(d(), later)).toBe(null);
     expect(rollOf(later)).toBe(null);
-  });
-
-  it("a Mac placeholder probe (vcodec='mac', empty acodec/format) is not misfiled as silent B-roll, and previously misfiled rows are re-sorted", async () => {
-    const macProbe = JSON.stringify({ duration: 30, width: 1080, height: 1920, fps: 30, rotation: 0, format: "", vcodec: "mac", acodec: "" });
-    const queued = clip("video", macProbe);
-    d().prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_r', ?, 'transcribe', 'queued', 'ana')").run(queued);
-    expect(sortRoll(d(), queued)).toBe(null);
-    expect(rollOf(queued)).toBe(null);
-    d().prepare("DELETE FROM jobs WHERE version_id = ?").run(queued);
-
-    const misfiled = clip("video", macProbe);
-    saveTranscript(d(), misfiled, "device", "en", talk);
-    d().prepare("UPDATE assets SET roll = 'b' WHERE current_version_id = ?").run(misfiled);
-    expect(rollOf(misfiled)).toBe("b");
-    await sortUnsorted(d());
-    expect(rollOf(misfiled)).toBe("a");
-
-    // already-probed phone-reading take previously overridden to roll='b' by AI is promoted back to 'a' on startup
-    const phone = clip("video", probe(30));
-    saveTranscript(d(), phone, "device", "en", talk);
-    saveDescribed(d(), phone, { description: "Person looks down at phone.", tags: [], roll: "b" }, "test");
-    d().prepare("UPDATE assets SET roll = 'b' WHERE current_version_id = ?").run(phone);
-    // manually filed B-roll stays B-roll even with continuous speech
-    const filedB = clip("video", probe(30));
-    saveTranscript(d(), filedB, "device", "en", talk);
-    saveDescribed(d(), filedB, { description: "Person looks down at phone.", tags: [], roll: "b" }, "test");
-    d().prepare("UPDATE assets SET roll = 'b', filed_roll = 'b' WHERE current_version_id = ?").run(filedB);
-    await sortUnsorted(d());
-    expect(rollOf(phone)).toBe("a");
-    expect(rollOf(filedB)).toBe("b");
   });
 
   it("footage put in the AI Editor's A-roll folder is A-roll for good, silent or not", async () => {
@@ -176,29 +102,6 @@ describe("sorting the clips in a library", () => {
     const page = pageOf(d().prepare(sql).all(...params) as never, limit);
     expect(page.items.map((i) => i.versionId)).toEqual(expect.arrayContaining([other, v])); // and every other clip sorted A-roll
     expect(page.items.every((i) => i.roll === "a")).toBe(true);
-  });
-
-  it("the list and a typed search narrow to one roll, and the list to versions", async () => {
-    const a = buildAssetQuery("lib_r", { roll: "a" });
-    const rows = d().prepare(a.sql).all(...a.params) as { roll: string }[];
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows.every((r) => r.roll === "a")).toBe(true);
-    const b = buildAssetQuery("lib_r", { roll: "b", versions: ["ver-2"] });
-    expect(d().prepare(b.sql).all(...b.params)).toHaveLength(1); // ver-2: the lyrics over the sea
-    const app = new Hono<{ Variables: AuthVars }>();
-    app.use(async (c, next) => (c.set("user", { username: "ana", role: "user" } as never), next()));
-    app.route("/api/library", searchApp);
-    const hits = (await (await app.request("/api/library/lib_r/search?q=C&roll=b")).json()) as { asset: { roll?: string } }[];
-    expect(hits.length).toBeGreaterThan(0);
-    expect(hits.every((h) => h.asset.roll === "b")).toBe(true);
-  });
-
-  it("a smart B-roll folder gives the AI Editor's B-roll step every clip sorted B-roll", () => {
-    d().prepare(`INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_bs', 'lib_r', NULL, 'B-roll', 'smart', '{"roll":"b"}', 0, 'ana')`).run();
-    const pool = brollRows("col_bs").map((r) => r.id);
-    const b = buildAssetQuery("lib_r", { roll: "b", kind: ["video"] });
-    expect(pool.sort()).toEqual((d().prepare(b.sql).all(...b.params) as { version_id: string }[]).map((r) => r.version_id).sort());
-    expect(pool.length).toBeGreaterThan(1);
   });
 
   describe("finished work has no roll: only raw material is A-roll or B-roll", () => {

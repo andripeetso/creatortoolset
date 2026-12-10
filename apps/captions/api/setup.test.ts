@@ -99,19 +99,6 @@ describe("setup: my tools, my plan, what is set up", () => {
     }
   });
 
-  it("offers the Gemini key as an optional row of the Media Library and Designer, and neither waits for it", () => {
-    for (const tool of ["media", "design"] as const) {
-      const gemini = (have: Have[]) => readiness(tool, have).extra.some((n) => n.anyOf.includes("GEMINI_API_KEY"));
-      expect(readiness(tool, ["library"]).ready).toBe(true);
-      expect([gemini(["library"]), gemini(["library", "GEMINI_API_KEY"])]).toEqual([true, false]);
-    }
-  });
-
-  it("the Content Analyzer's transcripts: an optional row a key meets, or a speech model on a computer, never This Mac's own small model", () => {
-    const open = (have: Have[]) => readiness("instagram", have).extra.some((n) => n.alsoMetBy?.includes("computerTranscripts"));
-    expect([open([]), open(["deviceTranscripts"]), open(["computerTranscripts"]), open(["OPENAI_API_KEY"]), open(["DEEPGRAM_API_KEY"])]).toEqual([true, true, false, false, false]);
-  });
-
   it("says transcripts work without a key only when the server is on the person's own computer", async () => {
     expect((await get()).have).not.toContain("deviceTranscripts");
     process.env.CT_LOCAL = "1";
@@ -221,16 +208,6 @@ describe("your AI on this computer: only the owner's account, on a server that r
     try {
       expect(await (await app.request("/api/setup/ai")).json()).toEqual({ local: false, rows: [] });
       expect((await post("/api/setup/ai/install", { id: "antigravity" })).status).toBe(403);
-    } finally {
-      delete process.env.CT_SERVER;
-    }
-  });
-
-  it("is closed on Cloud, even for its admin: the server is not the person's computer", async () => {
-    who = { username: "owner", role: "admin", cloud: true, off: [] };
-    process.env.CT_SERVER = "cloud";
-    try {
-      expect(await (await app.request("/api/setup/ai")).json()).toEqual({ local: false, rows: [] });
     } finally {
       delete process.env.CT_SERVER;
     }

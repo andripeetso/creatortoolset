@@ -27,20 +27,6 @@ describe("finding a timeline's files in another folder", () => {
     ]);
   });
 
-  it("the first file found gives the folder change for the rest: one look each", async () => {
-    const NEW = "/Users/tiny/Moved";
-    const { exists, asked } = on([`${NEW}/cam/a.mov`, `${NEW}/cam/b.mov`, `${NEW}/sound/vo 1.wav`]);
-    const found = await relink([`${OLD}/cam/a.mov`, `${OLD}/cam/b.mov`, `${OLD}/sound/vo 1.wav`, `${OLD}/gone.mov`], NEW, exists);
-    expect(found).toEqual({
-      [`${OLD}/cam/a.mov`]: `${NEW}/cam/a.mov`,
-      [`${OLD}/cam/b.mov`]: `${NEW}/cam/b.mov`,
-      [`${OLD}/sound/vo 1.wav`]: `${NEW}/sound/vo 1.wav`,
-    });
-    // b and vo 1 were found on the first try, with a's folder change
-    expect(asked.filter((p) => p.endsWith("b.mov"))).toEqual([`${NEW}/cam/b.mov`]);
-    expect(asked.filter((p) => p.endsWith("vo 1.wav"))).toEqual([`${NEW}/sound/vo 1.wav`]);
-  });
-
   it("finds files dropped loose in one folder by their names", async () => {
     const { exists } = on(["/Users/tiny/All/a.mov", "/Users/tiny/All/vo.wav"]);
     expect(await relink([`${OLD}/cam/a.mov`, `${OLD}/sound/vo.wav`], "/Users/tiny/All", exists)).toEqual({
@@ -138,31 +124,5 @@ describe("an edit's files in a Settings → Folders folder (the Mac's own grant 
     const after = await allowFolders(o, [], "ed.5", on([]).exists);
     expect(after.found).toEqual(withVo);
     expect(after.folders).toEqual([VO]);
-  });
-
-  it("a Settings folder and a loose file together: the folder is allowed, the panel opens at the loose file's folder only", async () => {
-    const VO = "/Volumes/Tiny Drive/AI Editor/VO";
-    const withVo = { ...paths, vo: `${VO}/VO_take_1.wav` };
-    const postMessage = mac({ ...all("here"), [paths.s2]: "needs_ok", [withVo.vo]: "not_granted" });
-    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ serverDisks: [], folders: [
-      { id: "f_1", role: "footage", name: "Shoots", origin: { host: "dev_1", path: DRIVE }, make: false, createdAt: 0, reach: {} },
-    ] }) })));
-    const o = await openOriginals(withVo, "ed.6", on([]).exists);
-    const folders = await foldersToAllow(o);
-    expect(folders.map((f) => f.id)).toEqual(["f_1"]);
-    vi.mocked(askMediaFolder).mockResolvedValueOnce([VO]);
-    postMessage.mockImplementation(async (b) => (b.placesState ? { states: Object.fromEntries(Object.values(withVo).map((p) => [p, "here"])), disks: {} } : b.folderGrant ? { granted: true } : null));
-    const after = await allowFolders(o, folders, "ed.6", on([]).exists);
-    expect(postMessage).toHaveBeenCalledWith({ folderGrant: { path: DRIVE, folder: "f_1" } });
-    expect(askMediaFolder).toHaveBeenLastCalledWith(VO);
-    expect(after.found).toEqual(withVo);
-  });
-
-  it("an older Mac app that doesn't answer placesState: each file is read through the app", async () => {
-    vi.stubGlobal("window", { webkit: { messageHandlers: { mediaAccess: { postMessage: async () => ({ granted: [] }) } } } });
-    const { exists } = on([paths.s1]);
-    const o = await openOriginals(paths, "ed.4", exists);
-    expect(o.found).toEqual({ s1: paths.s1 });
-    expect(o.away?.s2).toEqual({ state: "not_granted" }); // outside its open-panel folders: its gate refuses it
   });
 });

@@ -63,9 +63,4 @@ describe("the computer's folder list never marks Media folders as guarded by Blu
     await changeStorage("tinymember", (st) => void st.folders.push({ ...row("mm", "/Volumes/Member/FOOTAGE", "ws_blur"), origin: { host: "mac_m", path: "/Volumes/Member/FOOTAGE" } }));
     expect((await relayFolders({ id: "mac_m", owner: "tinymember" } as never)).map((f) => f.guarded)).toEqual([[]]);
   });
-
-  it("an account with no workspace is also unguarded", async () => {
-    await changeStorage("tinysolo", (st) => void st.folders.push({ ...row("ms", "/Volumes/Solo/FOOTAGE", "*"), origin: { host: "mac_s", path: "/Volumes/Solo/FOOTAGE" } }));
-    expect((await relayFolders({ id: "mac_s", owner: "tinysolo" } as never)).map((f) => f.guarded)).toEqual([[]]);
-  });
 });

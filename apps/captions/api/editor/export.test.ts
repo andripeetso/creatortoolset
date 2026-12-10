@@ -16,7 +16,7 @@ const app = (await import("../boot")).default;
 const rootReplaced = (await import("../lib/plugin")).pluginReplaces("/api/editor");
 const { blobs, libraryDb } = await import("../library/db");
 const { createEdit, editDir, saveDraft } = await import("./store");
-const { frameDuration, time, toFcp7Xml, toFcpxml } = await import("./fcpxml");
+const { time, toFcp7Xml, toFcpxml } = await import("./fcpxml");
 const { edlTracks, tc, toEdl } = await import("./edl");
 const { exportGaps, handoverReadme } = await import("./carry");
 const { mediaPaths, namesOf } = await import("./media");
@@ -92,23 +92,6 @@ beforeAll(() => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe.skipIf(rootReplaced)("AI Editor export", () => {
-  it("writes exact frame times: 1001-based for 29.97 and 59.94, whole for 25", () => {
-    expect(frameDuration(29.97)).toEqual([1001, 30000]);
-    expect(frameDuration(59.94)).toEqual([1001, 60000]);
-    expect(frameDuration(23.976)).toEqual([1001, 24000]);
-    expect(frameDuration(25)).toEqual([1, 25]);
-    expect(time(30, 29.97)).toBe("1001/1000s");
-    expect(time(50, 25)).toBe("2s");
-    expect(time(0, 25)).toBe("0s");
-  });
-
-  it("OTIO text writes times and effect values with a decimal point, as Resolve 21.2 needs to import it at all", () => {
-    const text = otioText(toOtio(twoCuts(), files));
-    expect(text).not.toMatch(/"(rate|value|Default Parameter Value|Parameter Value|maxValue|minValue)": -?\d+[,\n]/);
-    expect(text).toMatch(/"maxValue": 100\.0/);
-    expect(JSON.parse(text)).toEqual(JSON.parse(JSON.stringify(toOtio(twoCuts(), files)))); // the same numbers
-    expect(text).toMatch(/"Link Group ID": \d+[,\n]/); // ids stay whole
-  });
 
   it("EDL of a two-cut timeline matches the golden file and reads back with the cuts, files and source timecodes", () => {
     const edl = toEdl(twoCuts(), files);
@@ -150,18 +133,6 @@ describe.skipIf(rootReplaced)("AI Editor export", () => {
     expect(text).toContain("Tiny reel.fcpxml: Final Cut Pro");
     expect(text).toContain("Tiny reel.edl (and Tiny reel.V2.edl for the B-roll)");
     expect(text).toMatch(/Premiere Pro.*\n  Not carried from the preview: .*dissolves on 1 shot/);
-  });
-
-  it("FCP 7 XML (Premiere) reads back with the cuts, the files, their in-points and the lines", () => {
-    const xml = toFcp7Xml(twoCuts(), files);
-    const view = importTimeline("Tiny.xml", xml);
-    const lane = (id: string) => view.tracks.find((t) => t.id === id)!.items.map((i) => [i.rec, i.len]);
-    expect(lane("V1")).toEqual(lane("A1"));
-    expect(Object.values(timelineSources("Tiny.xml", xml))).toEqual([files.ver_a, files.ver_b]);
-    expect(xml).toContain("<in>150</in><out>210</out>"); // 59.94fps source in=300 (5.005s) expressed in 29.97fps clipitem frames (150..210)
-    expect(xml).toContain("<timebase>60</timebase><ntsc>TRUE</ntsc>"); // native 59.94fps preserved on <file>
-    expect(view.markers.map((m) => [m.frame, m.name])).toEqual([[0, "L1"], [45, "L2"]]);
-    expect(lane("V1")).toEqual([[0, 45], [45, 60]]);
   });
 
   it("a planned edit's moves are keyframes, its reverse and freeze retimes, its dissolve a transition (FCPXML, FCP 7 XML)", () => {

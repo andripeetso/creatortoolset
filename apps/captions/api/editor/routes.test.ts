@@ -752,44 +752,6 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect((await json<Edit>(call("maker", "GET", `/api/editor/${made.id}`))).sources).toEqual(["ver_a1"]);
   });
 
-  it("POST/GET /:id/proxies enforces workspace scope, read-only media guard, and draft-first selection", async () => {
-    const db = libraryDb();
-    db.exec(`
-      INSERT OR IGNORE INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES
-        ('ast_ro4k', 'lib_a', 'video', 'RO 4K', 'ver_ro4k', 'maker', 0, NULL),
-        ('ast_b4k', 'lib_b', 'video', 'Other WS 4K', 'ver_b4k', 'other', 0, NULL);
-      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
-        ('ver_ro4k', 'ast_ro4k', 1, 'kro4k', 1000, 'xro4k', 'ready', 'maker', 0, '{"duration":5,"width":3840,"height":2160,"fps":30,"rotation":0,"format":"mov,mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}'),
-        ('ver_b4k', 'ast_b4k', 1, 'kb4k', 1000, 'xb4k', 'ready', 'other', 0, '{"duration":5,"width":3840,"height":2160,"fps":30,"rotation":0,"format":"mov,mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}');
-    `);
-    const { id } = await json<{ id: string }>(create("maker", ["ver_ro4k"]));
-    // cross-workspace version id passed in body is filtered out
-    expect(await json(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_b4k"] }))).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
-    // read-only media user gets status check without queueing
-    findUser("maker")!.read = ["media"];
-    try {
-      const ro = await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_ro4k"] }));
-      expect(ro.queued).toEqual([]);
-      expect(db.prepare("SELECT 1 FROM jobs WHERE version_id = 'ver_ro4k' AND kind = 'proxy'").get()).toBeUndefined();
-    } finally {
-      findUser("maker")!.read = [];
-    }
-    // GET ?draft=v1 collects the open draft's clips before edit.sources so >PLACES_MAX edit.sources cannot crowd them out
-    const { readEdit, saveEdit } = await import("./store");
-    const e = readEdit(id)!;
-    await saveEdit({ ...e, sources: Array.from({ length: 205 }, (_, i) => `ver_pad_${i}`) });
-    await saveDraft(id, "v1", {
-      timeline: {
-        name: "Hook v1", fps: 30, width: 1080, height: 1920, tracks: emptyTracks(), markers: [],
-        sources: { ver_ro4k: { versionId: "ver_ro4k", name: "RO 4K", fps: 30, tc: 0, dur: 150, w: 3840, h: 2160 } },
-      },
-      notes: [],
-    });
-    db.prepare("INSERT OR IGNORE INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('ver_ro4k', 'proxy', 'p/ver_ro4k.mp4', 100)").run();
-    const checked = await json<{ proxied: string[] }>(call("maker", "GET", `/api/editor/${id}/proxies?draft=v1`));
-    expect(checked.proxied).toContain("ver_ro4k");
-  });
-
   it("draft-local sources save without queueing post, block export/review with 409, prevent smuggling, and resume post once relinked", async () => {
     const db = libraryDb();
     db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a1'").run(

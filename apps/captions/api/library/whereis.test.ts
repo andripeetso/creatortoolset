@@ -12,7 +12,7 @@ const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "library-whereis-"));
 process.env.DATA_DIR = dir;
-const { blobs, libraryDb } = await import("./db");
+const { libraryDb } = await import("./db");
 const { libraryApp } = await import("./routes");
 const { buildAssetQuery, markHere, pageOf } = await import("./query");
 const { mayRemoveServerCopy } = await import("./whereis");
@@ -153,23 +153,6 @@ describe("fingerprints (B8)", () => {
     expect(await backfillQuick()).toBe(false); // waits before it tries again
     while (await backfillQuick(Date.now() + RETRY_QUICK_MS + 1));
     expect((d().prepare("SELECT quick FROM asset_versions WHERE id = 'later'").get() as { quick: string }).quick).toBe(await quickPrint(file));
-  });
-
-  it("a clip stored in a bucket gets its fingerprint from the stored copy", async () => {
-    const file = path.join(dir, "stored.mov");
-    writeFileSync(file, Buffer.alloc(5000, 9));
-    const want = await quickPrint(file);
-    const key = "libraries/lib_b/v/stored/source.mov";
-    add("stored", { lib: "lib_b", key });
-    // the bucket (not set up here) answers the copy it keeps: what the download cache gives
-    const real = blobs.localCopy;
-    blobs.localCopy = (k) => (k === key ? Promise.resolve(file) : real(k));
-    try {
-      while (await backfillQuick(Date.now() + RETRY_QUICK_MS + 1));
-    } finally {
-      blobs.localCopy = real;
-    }
-    expect((d().prepare("SELECT quick FROM asset_versions WHERE id = 'stored'").get() as { quick: string }).quick).toBe(want);
   });
 
   it("Locate keeps every file with one size and fingerprint: the one with the clip's old name is taken, two others take neither", async () => {

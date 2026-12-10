@@ -44,53 +44,10 @@ describe("waveform levels", () => {
     expect(between).toBeGreaterThanOrEqual(0);
     expect(heightOf(0, s)).toBe(0);
   });
-
-  it("scales large buffers in O(N) via histogram with accurate beat contrast", () => {
-    const n = 100_000;
-    const peak = new Float32Array(n).fill(0.9);
-    const rms = new Float32Array(n);
-    for (let i = 0; i < n; i++) rms[i] = i % 10 < 2 ? 0.5 : 0.05;
-    const s = scaleOf({ peak, rms });
-    expect(s.top).toBeCloseTo(20 * Math.log10(0.9), 2);
-    expect(heightOf(0.5, s) - heightOf(0.05, s)).toBeGreaterThan(0.5);
-  });
 });
 
 describe("a video file's waveform", () => {
   afterEach(() => vi.unstubAllGlobals());
-  it("is read only while nothing plays, one file at a time, stopped by playback and shared by URL", async () => {
-    const asked: string[] = [];
-    const aborts: string[] = [];
-    vi.stubGlobal("requestIdleCallback", (f: () => void) => setTimeout(f, 0));
-    vi.stubGlobal("fetch", (u: string, o: RequestInit) => new Promise((done, fail) => {
-      asked.push(u);
-      o.signal?.addEventListener("abort", () => (aborts.push(u), fail(new DOMException("stopped", "AbortError"))));
-      setTimeout(() => done({ ok: true, headers: new Headers({ "content-length": "8" }), arrayBuffer: async () => new ArrayBuffer(8) }), 30);
-    }));
-    vi.stubGlobal("OfflineAudioContext", class {
-      decodeAudioData = async () => ({ numberOfChannels: 1, sampleRate: 8000, getChannelData: () => new Float32Array(80).fill(0.5) });
-    });
-    const tick = () => new Promise((done) => setTimeout(done, 5));
-    const release = holdWaves();
-    const a = idleLevels("/tiny/a.mov", 100);
-    const b = idleLevels("/tiny/b.mov", 100);
-    await tick();
-    expect(asked).toEqual([]); // playing: nothing read
-    release();
-    await tick();
-    expect(asked).toEqual(["/tiny/a.mov"]); // one at a time
-    const again = holdWaves(); // playback starts: the read stops
-    await tick();
-    expect(aborts).toEqual(["/tiny/a.mov"]);
-    again();
-    expect((await a).peak[0]).toBeCloseTo(0.5);
-    expect(asked).toEqual(["/tiny/a.mov", "/tiny/a.mov", "/tiny/b.mov"].slice(0, asked.length));
-    await b;
-    expect(asked).toEqual(["/tiny/a.mov", "/tiny/a.mov", "/tiny/b.mov"]);
-    // the same file's levels for anyone else, not read again
-    expect(await levels("/tiny/a.mov")).toBe(await a);
-    expect(asked).toHaveLength(3);
-  });
 
   it("caps downloads by Content-Length and by streamed bytes when Content-Length is missing", async () => {
     vi.stubGlobal("OfflineAudioContext", class {

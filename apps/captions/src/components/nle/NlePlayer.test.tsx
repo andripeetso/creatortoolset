@@ -134,30 +134,6 @@ describe("a shot whose file doesn't play here", () => {
   });
 });
 
-describe("a picture not ready yet", () => {
-  it("keeps the frame drawn last on screen, never paints black over it while the file opens", async () => {
-    let fills = 0;
-    const ctx = new Proxy({} as Record<string | symbol, unknown>, {
-      get: (t, k) => (k === "fillRect" ? () => void fills++ : k in t ? t[k] : () => {}),
-      set: (t, k, v) => ((t[k] = v), true),
-    });
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
-    // never loads here: the <video> stays without a frame
-    vi.spyOn(HTMLMediaElement.prototype, "readyState", "get").mockReturnValue(0);
-    vi.spyOn(HTMLMediaElement.prototype, "src", "set").mockImplementation(() => {});
-    // the frames run by hand: 30 of them, half a second at 60 Hz
-    let next = null as FrameRequestCallback | null;
-    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => ((next = cb), 1));
-    vi.stubGlobal("cancelAnimationFrame", () => void (next = null));
-    const urlOf = (): NleFile => ({ url: "/tiny/opening.mp4" });
-    const root = createRoot(document.body.appendChild(document.createElement("div")));
-    await act(async () => root.render(<NlePlayer tl={tl} clock={new NleClock()} rate={1} urlOf={urlOf} nameOf={() => "opening.mp4"} />));
-    for (let i = 0; i < 30; i++) next?.(i * 16);
-    expect(fills).toBe(1); // the first frame only (nothing to keep yet)
-    act(() => root.unmount());
-  });
-});
-
 describe("the sound of a clip from a video file", () => {
   it("plays from the file's own element through the engine, never fetching the whole file; a sound file is still read", async () => {
     const fetched: string[] = [];

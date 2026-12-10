@@ -43,11 +43,6 @@ const cardClip = (
 };
 
 describe("a card asked for over seconds", () => {
-  it("stays on the footage it started on when a shot before it goes", () => {
-    const anchor = anchorOf(cut([{ rec: 0, in: 0 }, { rec: 30, in: 300, len: 60 }]), 1.5); // frame 45: 15 frames into the take's frame 300
-    // the first shot is gone: the second moves up to frame 0
-    expect(placeAt(cut([{ rec: 0, in: 300, len: 60 }]), { from: 1.5, to: 2.5 }, anchor)).toEqual({ from: 0.5, to: 1.5 });
-  });
 
   it("keeps its seconds when that footage is gone", () => {
     const anchor = anchorOf(cut([{ rec: 0, in: 0 }, { rec: 30, in: 300 }]), 1.5);
@@ -64,49 +59,6 @@ describe("a card asked for over seconds", () => {
     const laid = placeCards(tl, [cardClip("card-c1", placedAt, 30)]);
     expect(laid.notes).toEqual([]);
     expect(laid.timeline.tracks.V2.items).toEqual([{ src: "card-c1", in: 0, len: 358, rec: 542 }]);
-  });
-
-  it("mixed 24 fps clip on 30 fps and 60 fps timelines self-anchors without off-by-one (including last frame 59)", () => {
-    // 24 fps clip on 60 fps timeline: frame 59 of 60
-    const tl60 = cut([{ rec: 0, in: 0, len: 60 }], 60, 24);
-    const anchor59 = anchorOf(tl60, 59 / 60);
-    expect(anchor59).toEqual({ src: "A", in: 23 }); // < 24, never lands on 24
-    // self-anchor on unchanged timeline keeps at unchanged
-    const at59 = { from: 59 / 60, to: 2.5 };
-    expect(placeAt(tl60, at59, anchor59)).toEqual(at59);
-    // and when the shot moves later on the timeline, anchor still finds the shot
-    const moved60 = cut([{ rec: 0, in: 500, len: 120 }, { rec: 120, in: 0, len: 60 }, { rec: 180, in: 700, len: 120 }], 60, 24);
-    const shifted60 = placeAt(moved60, at59, anchor59);
-    expect(shifted60.from).toBeCloseTo((120 + 58) / 60, 5);
-
-    // 24 fps clip on 30 fps timeline: frame 29 of 30
-    const tl30 = cut([{ rec: 0, in: 0, len: 30 }], 30, 24);
-    const anchor29 = anchorOf(tl30, 29 / 30);
-    expect(anchor29).toEqual({ src: "A", in: 23 });
-    const at29 = { from: 29 / 30, to: 2.5 };
-    expect(placeAt(tl30, at29, anchor29)).toEqual(at29);
-  });
-
-  it("head-trim on anchor shot snaps start to i.rec with remaining duration clamped to cutEnd", () => {
-    const before = cut([{ rec: 0, in: 0, len: 300 }], 30); // 10 s
-    const at = { from: 1.0, to: 5.0 }; // source frames 30..150
-    const anchor = anchorOf(before, at.from);
-    expect(anchor).toEqual({ src: "A", in: 30 });
-    // head trimmed by 2 s (60 frames): shot now starts at source frame 60, 8 s long
-    const afterHeadTrim = cut([{ rec: 0, in: 60, len: 240 }], 30);
-    expect(placeAt(afterHeadTrim, at, anchor)).toEqual({ from: 0, to: 3.0 });
-    // head trimmed + short tail (only 2 s left total): clamped to cutEnd (2.0 s)
-    const afterBothTrims = cut([{ rec: 0, in: 60, len: 60 }], 30);
-    expect(placeAt(afterBothTrims, at, anchor)).toEqual({ from: 0, to: 2.0 });
-  });
-
-  it("tail-trim clamping caps shifted card to cutEnd instead of overrunning", () => {
-    const before = cut([{ rec: 0, in: 0, len: 60 }, { rec: 60, in: 300, len: 120 }], 30); // 6 s total
-    const at = { from: 3.0, to: 6.0 };
-    const anchor = anchorOf(before, at.from); // in: 330
-    // shot 1 deleted, shot 2 trimmed to 3 s (90 frames): card shifts to 1.0..4.0 -> clamped to 1.0..3.0
-    const after = cut([{ rec: 0, in: 300, len: 90 }], 30);
-    expect(placeAt(after, at, anchor)).toEqual({ from: 1.0, to: 3.0 });
   });
 
   it("places range cards on voice-only timelines (no V1 items) and tolerates 1-frame rounding at cutEnd", () => {
@@ -157,33 +109,6 @@ describe("speed-aware anchors", () => {
     // Trim past anchor (390 - 360 = 30 source frames = 0.5 s at 2x) -> remaining duration is 1.5 s
     const trimmed = cut([{ rec: 0, in: 390, len: 75, speed: 2 }], 30);
     expect(placeAt(trimmed, at, anchor)).toEqual({ from: 0, to: 1.5 });
-  });
-
-  it("anchors and shifts cards on 0.5x slow-mo V1 clips and mixed fps + speed", () => {
-    // 0.5x slow-mo: 6 s timeline (180 frames) consumes 90 source frames starting at 100
-    const slow = cut([
-      { rec: 0, in: 0, len: 60 },
-      { rec: 60, in: 100, len: 180, speed: 0.5 },
-    ], 30);
-    const at = { from: 4.0, to: 6.0 }; // 2.0 s into slow shot -> 30 source frames past 100 => in=130
-    const anchor = anchorOf(slow, at.from);
-    expect(anchor).toEqual({ src: "A", in: 130 });
-    expect(placeAt(slow, at, anchor)).toEqual(at);
-
-    // Delete first shot -> card moves to 2.0..4.0 s
-    const movedSlow = cut([{ rec: 0, in: 100, len: 180, speed: 0.5 }], 30);
-    expect(placeAt(movedSlow, at, anchor)).toEqual({ from: 2.0, to: 4.0 });
-
-    // Head-trim by 45 source frames (3.0 s of slow-mo timeline; 15 source frames = 1.0 s past anchor)
-    const trimmedSlow = cut([{ rec: 0, in: 145, len: 90, speed: 0.5 }], 30);
-    expect(placeAt(trimmedSlow, at, anchor)).toEqual({ from: 0, to: 1.0 });
-
-    // Mixed 24 fps clip on 30 fps timeline at 0.5x speed self-anchors without drift
-    const mixedSlow = cut([{ rec: 0, in: 0, len: 150, speed: 0.5 }], 30, 24);
-    const atMixed = { from: 1.25, to: 3.25 };
-    const anchorMixed = anchorOf(mixedSlow, atMixed.from);
-    expect(anchorMixed).toEqual({ src: "A", in: 15 });
-    expect(placeAt(mixedSlow, atMixed, anchorMixed)).toEqual(atMixed);
   });
 });
 

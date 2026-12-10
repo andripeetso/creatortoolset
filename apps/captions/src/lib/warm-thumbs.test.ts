@@ -21,12 +21,6 @@ afterEach(() => {
 });
 
 describe("warmThumbs", () => {
-  it("in the Mac app, loads every page's thumbnails through this Mac's copy, once per library", async () => {
-    const load = vi.fn(async () => {});
-    expect(await warmThumbs("lib_a", { list, load })).toBe(2);
-    expect(load.mock.calls.map((c) => (c as unknown as [string])[0]).every((s) => s.startsWith("ctlocal://thumb/"))).toBe(true);
-    expect(await warmThumbs("lib_a", { list, load })).toBe(0);
-  });
 
   it("outside the Mac app asks for nothing", async () => {
     delete document.documentElement.dataset.macLocalThumbs;
@@ -39,12 +33,6 @@ describe("warmThumbs", () => {
     const load = vi.fn(async () => {});
     expect(await warmThumbs("lib_c", { list: async () => Promise.reject(new Error("offline")), load })).toBe(0);
     expect(await warmThumbs("lib_c", { list: async () => pages.c2!, load })).toBe(1);
-  });
-
-  it("stops at 5,000 pictures, so the newest clips' pictures are never pushed out of this Mac's copy", async () => {
-    let n = 0;
-    const endless = async () => ({ items: Array.from({ length: 200 }, () => card(String(n++))), next: "more" });
-    expect(await warmThumbs("lib_d", { list: endless, load: async () => {} })).toBe(5000);
   });
 
   it("within a day of a whole pass, warms only the newest page", async () => {

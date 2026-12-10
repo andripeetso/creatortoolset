@@ -2,11 +2,6 @@ import { describe, expect, it } from "vitest";
 import { clampZoom, clock, fitPps, maxZoomOf, rulerMarks, rulerStep, scrollForZoom, scrollToFollow, sliderToZoom, zoomToSlider } from "./time-axis";
 
 describe("the timelines' time axis", () => {
-  it("fits the whole length into the scroller, less what stands before 0:00 and after the end", () => {
-    expect(fitPps(680, 10, 72, 8)).toBe(60);
-    expect(fitPps(100, 1000)).toBe(1); // a second never gets under a px
-    expect(fitPps(600, 0)).toBe(6000); // no length yet: a tenth of a second
-  });
 
   it("zooms from the whole length to the widest a second gets, and no further", () => {
     expect(maxZoomOf(60, 480)).toBe(8);

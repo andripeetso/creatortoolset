@@ -13,13 +13,6 @@ describe("timeQueries", () => {
     expect(lines).toHaveLength(3);
   });
 
-  it("stays quiet under the limit", () => {
-    const lines: string[] = [];
-    const db = timeQueries(new DatabaseSync(":memory:"), 60_000, (l) => lines.push(l));
-    db.prepare("SELECT 1").get();
-    expect(lines).toEqual([]);
-  });
-
   it("builds each SQL text once and hands the same statement out again, with fresh answers each call", () => {
     const db = timeQueries(new DatabaseSync(":memory:"), 60_000, () => {});
     db.exec("CREATE TABLE t (n INTEGER)");

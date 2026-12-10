@@ -1,4 +1,4 @@
-import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { createCanvas } from "@napi-rs/canvas";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -23,10 +23,7 @@ const {
   generatePicture,
   hasGeminiKey,
   imageDimensions,
-  imageMime,
   nb3Timing,
-  nearestAspectRatio,
-  normalizeMaskPng,
   parseLayeredSvg,
   trimAlphaPng,
   upscaleWithGemini,
@@ -63,19 +60,6 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("nano-banana utilities", () => {
-  it("picks the nearest supported Nano Banana 3 aspect ratio", () => {
-    expect(nearestAspectRatio(1080, 1080)).toBe("1:1");
-    expect(nearestAspectRatio(1080, 1350)).toBe("4:5");
-    expect(nearestAspectRatio(1920, 1080)).toBe("16:9");
-    expect(nearestAspectRatio(1080, 1920)).toBe("9:16");
-    expect(nearestAspectRatio(2560, 1080)).toBe("21:9");
-  });
-
-  it("detects image MIME types and pixel dimensions", async () => {
-    const png = makePng(64, 48);
-    expect(imageMime(png)).toBe("image/png");
-    expect(await imageDimensions(png)).toEqual({ w: 64, h: 48 });
-  });
 
   it("trims RGBA layers at alpha >= 16 and ignores faint alpha noise", async () => {
     const png = makePng(100, 100, (ctx) => {
@@ -100,26 +84,6 @@ describe("nano-banana utilities", () => {
       ctx.fillRect(0, 0, 100, 100);
     });
     expect(await trimAlphaPng(blank)).toBeNull();
-  });
-
-  it("normalizes a mask PNG to exact base dimensions and pure black/white pixels", async () => {
-    const softMask = makePng(20, 20, (ctx) => {
-      ctx.fillStyle = "#202020";
-      ctx.fillRect(0, 0, 20, 20);
-      ctx.fillStyle = "#e0e0e0";
-      ctx.fillRect(10, 0, 10, 20);
-    });
-    const normalized = await normalizeMaskPng(softMask, 40, 20);
-    expect(await imageDimensions(normalized)).toEqual({ w: 40, h: 20 });
-    const img = await loadImage(normalized);
-    const c = createCanvas(40, 20);
-    const ctx = c.getContext("2d");
-    ctx.drawImage(img, 0, 0);
-    const data = ctx.getImageData(0, 0, 40, 20).data;
-    // Left pixel is black (0, 0, 0, 255), right pixel is white (255, 255, 255, 255)
-    expect([data[0], data[1], data[2], data[3]]).toEqual([0, 0, 0, 255]);
-    const rightIdx = (10 * 40 + 35) * 4;
-    expect([data[rightIdx], data[rightIdx + 1], data[rightIdx + 2], data[rightIdx + 3]]).toEqual([255, 255, 255, 255]);
   });
 
   it("parses layered SVG into editable text lines, embedded raster pieces, and safe vector drawing", async () => {

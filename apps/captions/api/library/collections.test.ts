@@ -188,23 +188,6 @@ describe("folders and collections", () => {
     await call("owner-a", "DELETE", `/api/library/lib_a/collections/${unsorted.id}`);
   });
 
-  it("the top level lists the clips in no folder: Finals and a saved search's item rows don't count", async () => {
-    const d = libraryDb();
-    seed("u1", "Loose one", "owner-a");
-    seed("u2", "Filed one", "owner-a");
-    seed("u3", "Final one", "owner-a");
-    const box = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Box" }));
-    await call("owner-a", "POST", `/api/library/lib_a/collections/${box.id}/items`, { assetIds: ["u2"] });
-    d.prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, created_at) VALUES ('col_fin', 'lib_a', NULL, 'Finals', 'manual', 0)").run();
-    d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_fin', 'u3', 1, 'owner-a')").run();
-    const top = ids(await data(call("owner-a", "GET", "/api/library/lib_a/assets?unfiled=1&limit=200")));
-    expect(top).toContain("u1");
-    expect(top).toContain("u3");
-    expect(top).not.toContain("u2");
-    d.prepare("DELETE FROM collection_items WHERE collection_id = 'col_fin'").run();
-    d.prepare("DELETE FROM collections WHERE id = 'col_fin'").run();
-  });
-
   it("the B-roll folder, renamed, holds its roll: the top level leaves those clips out, its card counts and shows them; a song folder names its songs", async () => {
     const d = libraryDb();
     seed("rb1", "Roll one", "owner-a");

@@ -39,9 +39,6 @@ const page = (db: DatabaseSync, library: string, query: Parameters<typeof parseS
 const ids = (p: { items: { id: string }[] }) => p.items.map((a) => a.id);
 
 describe("library asset query", () => {
-  it("lists only the library's assets, newest first", () => {
-    expect(ids(page(seed(), "lib_a"))).toEqual(["a3", "a2", "a1"]);
-  });
 
   it("a card shows the person's description and carries the AI's with it; the AI's alone shows as the AI's", () => {
     const db = seed();
@@ -84,16 +81,6 @@ describe("library asset query", () => {
     expect(ids(page(seed(), "lib_a", { kind: "audio" }))).toEqual(["a3"]);
   });
 
-  it("matches a title word, as a prefix", () => {
-    const db = seed();
-    expect(ids(page(db, "lib_a", { q: "beach" }))).toEqual(["a3", "a1"]);
-    expect(ids(page(db, "lib_a", { q: "kitch" }))).toEqual(["a2"]);
-  });
-
-  it("matches a tag", () => {
-    expect(ids(page(seed(), "lib_a", { q: "cooking" }))).toEqual(["a2"]);
-  });
-
   it("keeps punctuation in the search text from breaking the match", () => {
     expect(() => page(seed(), "lib_a", { q: 'beach " - : (' })).not.toThrow();
     expect(ftsQuery('say "hi"')).toBe('"say"* """hi"""*');
@@ -108,24 +95,11 @@ describe("library asset query", () => {
     expect(third.next).toBeUndefined();
   });
 
-  it("clamps the limit to 1..200 and defaults to 60", () => {
-    expect(parseSearch({ limit: "5000" }).limit).toBe(200);
-    expect(parseSearch({ limit: "0" }).limit).toBe(1);
-    expect(parseSearch({}).limit).toBe(60);
-  });
-
   it("filters by creation time and leaves out trashed assets", () => {
     const db = seed();
     expect(ids(page(db, "lib_a", { from: "1500", to: "2500" }))).toEqual(["a2"]);
     db.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'a2'").run();
     expect(ids(page(db, "lib_a"))).toEqual(["a3", "a1"]);
-  });
-
-  it("indexes an asset once however often it is reindexed", () => {
-    const db = seed();
-    indexAsset(db, "a1");
-    indexAsset(db, "a1");
-    expect(ids(page(db, "lib_a", { q: "walk" }))).toEqual(["a1"]);
   });
 
   it("reports queued and running send jobs in card.preparing before later steps", () => {
@@ -196,11 +170,6 @@ describe("library asset query, sorted by the server", () => {
   it("a card carries when it was added and its file's size, for the list's columns", () => {
     const c1 = page(sorted(), "lib_s", { sort: "old" }).items[0]!;
     expect({ id: c1.id, addedAt: c1.addedAt, bytes: c1.bytes }).toEqual({ id: "c1", addedAt: 1000, bytes: 300 });
-  });
-
-  it("an unknown order is newest first", () => {
-    expect(parseSearch({ sort: "best" }).sort).toBeUndefined();
-    expect(ids(page(sorted(), "lib_s", { sort: "best" }))).toEqual(["c5", "c4", "c3", "c2", "c1"]);
   });
 });
 

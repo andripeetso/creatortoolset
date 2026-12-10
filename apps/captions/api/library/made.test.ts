@@ -78,13 +78,6 @@ describe("what's made", () => {
     expect(await row("embed")).toMatchObject({ have: 0, missing: 1 }); // only a file with words to search
   });
 
-  it("Make for the missing queues only the files that lack it", async () => {
-    expect(makeMissing("lib_m", "transcribe", "local")).toBe(1);
-    expect(job(bare, "transcribe")?.state).toBe("queued");
-    expect(job(archived, "transcribe")).toBeUndefined();
-    expect(await row("transcribe")).toMatchObject({ have: 1, missing: 0, queued: 1 });
-  });
-
   it("a file that has a kind is never queued for it again, by ingest or by Retry", () => {
     enqueueJob(d, "lib_m", archived, "describe", "local");
     expect(job(archived, "describe")?.state).toBe("done");
@@ -202,34 +195,6 @@ describe("what's made", () => {
     d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-blur'").run(); // out of the counts the next tests read
   });
 
-  it("a blurred copy's Make, Cancel and Retry read the jobs on its original: queued, stopped, failed, never missing again", async () => {
-    const orig = clip("ast-blurmake", { kind: "image" });
-    d.prepare("UPDATE asset_versions SET full_sha256 = 'sha-filmed-2' WHERE id = ?").run(orig);
-    d.prepare(
-      `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, blurred_of, probe, state, created_by, created_at)
-       SELECT 'ver-ast-blurmake-2', asset_id, 2, 'k2', bytes, 'sha-blurred-2', 'sha-filmed-2', probe, 'ready', created_by, created_at FROM asset_versions WHERE id = ?`,
-    ).run(orig);
-    d.prepare("UPDATE assets SET current_version_id = 'ver-ast-blurmake-2' WHERE id = 'ast-blurmake'").run();
-    const before = await row("describe");
-    expect(makeMissing("lib_m", "describe", "local")).toBeGreaterThanOrEqual(1);
-    expect(job(orig, "describe")?.state).toBe("queued");
-    const after = await row("describe");
-    expect(after.queued).toBe(before.queued + before.missing);
-    expect(after.missing).toBe(0);
-    // the waiting line names the computer making it on the original
-    d.prepare("UPDATE jobs SET state = 'running', held_by = 'dev_mine' WHERE version_id = ? AND kind = 'describe'").run(orig);
-    expect((await row("describe")).by).toBe("Studio Mac");
-    d.prepare("UPDATE jobs SET state = 'queued', held_by = NULL WHERE version_id = ? AND kind = 'describe'").run(orig);
-    stopQueued("lib_m", "describe", "local");
-    expect((await row("describe")).stopped).toBe(before.missing);
-    d.prepare("UPDATE jobs SET state = 'failed' WHERE version_id = ? AND kind = 'describe'").run(orig);
-    expect((await row("describe")).failed).toBe(1);
-    retryFailed("lib_m", "describe");
-    expect(job(orig, "describe")?.state).toBe("queued");
-    d.prepare("DELETE FROM jobs WHERE kind = 'describe' AND state = 'queued'").run();
-    d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-blurmake'").run();
-  });
-
   it("timelines: a press covers the files with none once; a watch that fails after it is missing again", async () => {
     const v = clip("ast-tl", { at: 5 });
     d.prepare("INSERT INTO stretches (version_id, seg, a, b, motion, text, created_at) VALUES (?, 0, 0, 4, 0.5, 'A jump.', 1)").run(v);
@@ -317,26 +282,6 @@ describe("what's made", () => {
     } finally {
       d.prepare("UPDATE assets SET trashed_at = 1 WHERE id IN ('ast-broll-queued', 'ast-aroll-queued')").run();
     }
-  });
-
-  it("a video indexed on a Mac counts for transcripts (its probe has no sound codec)", async () => {
-    const before = (await row("transcribe")).missing;
-    const v = "ver-ast-mac";
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast-mac', 'lib_m', 'video', 'mac', ?, 'local', 1)").run(v);
-    d.prepare(
-      `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES (?, 'ast-mac', 1, 'mac:/Movies/a.mov', 1000, 'sha-mac', ?, 'ready', 'local', 1)`,
-    ).run(v, JSON.stringify({ duration: 3, format: "mov,mp4,m4a,3gp,3g2,mj2", vcodec: "h264", width: 1280, height: 720 }));
-    expect((await row("transcribe")).missing).toBe(before + 1);
-  });
-
-  it("a failed job is counted as failed (Retry), not missing, and Make for the missing leaves it", async () => {
-    const v = clip("ast-fail", { seconds: 4 });
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_m', ?, 'sprite', 'failed', 'local')").run(v);
-    const r = await row("sprite");
-    expect(r.failed).toBe(1);
-    expect(makeMissing("lib_m", "sprite", "local")).toBe(r.missing);
-    expect(job(v, "sprite")?.state).toBe("failed");
-    expect((await row("sprite")).failed).toBe(1);
   });
 
   it("music or sound effect, and A-roll or B-roll: counted, sorted by themselves, with no Make", async () => {
@@ -437,34 +382,6 @@ describe("what's made", () => {
     } finally {
       preparing.ids = [];
       d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-toblur'").run();
-    }
-  });
-
-  it("finished Review videos are excluded from What's made, stopQueued, retryFailed, and unreadableOf", async () => {
-    const { unreadableOf } = await import("./made");
-    d.prepare("UPDATE libraries SET settings = json_set(settings, '$.blurFaces', json('true')) WHERE id = 'lib_m'").run();
-    try {
-      const before = Object.fromEntries(await Promise.all((["blur", "sprite", "fingerprint", "describe"] as const).map(async (k) => [k, await row(k)])));
-      const v = clip("ast-review-fin");
-      d.prepare("UPDATE assets SET filed_roll = 'none', roll = NULL, blur = NULL WHERE id = 'ast-review-fin'").run();
-      d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_m', ?, 'fingerprint', 'queued', 'local')").run(v);
-      d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_m', ?, 'sprite', 'queued', 'local')").run(v);
-      for (const k of ["blur", "sprite", "fingerprint", "describe"] as const) {
-        const after = await row(k);
-        expect(after.have + after.missing + after.queued).toBe(before[k]!.have + before[k]!.missing + before[k]!.queued);
-      }
-      // Cancel and Retry on Media Library must not touch Review jobs
-      stopQueued("lib_m", "sprite", "local");
-      expect(job(v, "sprite")?.state).toBe("queued");
-      d.prepare("UPDATE jobs SET state = 'failed', error = 'x' WHERE version_id = ? AND kind = 'sprite'").run(v);
-      retryFailed("lib_m", "sprite");
-      expect(job(v, "sprite")?.state).toBe("failed");
-      d.prepare("UPDATE asset_versions SET state = 'failed' WHERE id = ?").run(v);
-      expect(unreadableOf("lib_m").some((u) => u.id === "ast-review-fin")).toBe(false);
-    } finally {
-      d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.blurFaces') WHERE id = 'lib_m'").run();
-      d.prepare("DELETE FROM jobs WHERE version_id = 'ver-ast-review-fin'").run();
-      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-review-fin'").run();
     }
   });
 

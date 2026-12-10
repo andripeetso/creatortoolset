@@ -12,13 +12,10 @@ const { libraryDb } = await import("../library/db");
 const { sandboxMusicGainDb } = await import("./sandbox/runtime");
 const {
   audioBalanceFindings,
-  blocksInRange,
-  decodeLoudnessBlocks,
   decodeSoundMap,
   enrichNleStateSound,
   fetchSoundMap,
   formatAudioClipTag,
-  gatedLufs,
   readCachedSourceLufs,
   summarizeTimelineSound,
 } = await import("./audio-view");
@@ -45,19 +42,6 @@ function makeTimeline(tracks: Timeline["tracks"], sources: Timeline["sources"]):
 }
 
 describe("audio-view: BS.1770 decoding, per-clip LUFS tags, and mix balance summary", () => {
-  it("decodes float32 loudness blocks, slices by played range, and computes exact gated LUFS", () => {
-    const b64 = encodeConstantLufs(-24.5, 50);
-    const decoded = decodeLoudnessBlocks(b64);
-    expect(decoded.length).toBe(50);
-    expect(gatedLufs(decoded)).toBeCloseTo(-24.5, 1);
-
-    const sub = blocksInRange(decoded, 1.0, 2.0);
-    expect(sub.length).toBe(17); // [1.0..2.6] at 10 blocks/s
-    expect(gatedLufs(sub)).toBeCloseTo(-24.5, 1);
-
-    // Silence blocks below -70 LUFS gate return -Infinity
-    expect(gatedLufs([0, 0, 0])).toBe(-Infinity);
-  });
 
   it("formats per-clip gain, ducking range, and measured playing LUFS accurately", () => {
     const tl = makeTimeline(

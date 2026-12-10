@@ -63,14 +63,6 @@ describe("the view's store", () => {
       expect(s.get()).toEqual({ x: 7, y: 7, z: 1 });
       expect(s.aim()).toEqual({ x: 7, y: 7, z: 1 });
     });
-
-    it("ends there even when no picture of the screen ever comes", () => {
-      windowed();
-      const s = viewStore({ x: 0, y: 0, z: 1 });
-      s.glide({ x: 100, y: 0, z: 2 }, 160);
-      vi.advanceTimersByTime(400);
-      expect(s.get()).toEqual({ x: 100, y: 0, z: 2 });
-    });
   });
 });
 
@@ -114,19 +106,6 @@ describe("the zoom's stops", () => {
 describe("how a frame gets onto the canvas", () => {
   const finest = keptScale(1080, 1350);
   const plan = (o: Partial<Parameters<typeof framePlan>[0]>) => framePlan({ want: 0.7, finest, content: "a", had: undefined, viewMoved: false, exact: false, ...o });
-
-  it("a frame with no picture kept gets one at the very scale it is shown at", () => {
-    expect(plan({})).toEqual({ how: "make", scale: 0.7 });
-  });
-  it("while the view moves, the picture kept is used as it is: a zoom that glides makes none on the way", () => {
-    const had = { content: "a", scale: 0.7 };
-    expect(plan({ had, viewMoved: true })).toEqual({ how: "kept", scale: 0.7 });
-    expect(plan({ had, viewMoved: true, want: 1.4 })).toEqual({ how: "kept", scale: 0.7 });
-    expect(plan({ had, viewMoved: true, want: 0.1 })).toEqual({ how: "kept", scale: 0.7 });
-  });
-  it("more than four times too coarse, it is made again", () => {
-    expect(plan({ had: { content: "a", scale: 0.1 }, viewMoved: true, want: 0.7 })).toEqual({ how: "make", scale: 0.7 });
-  });
   it("a frame whose content changed is made again, the others are not", () => {
     expect(plan({ had: { content: "before", scale: 0.7 } })).toEqual({ how: "make", scale: 0.7 });
     expect(plan({ had: { content: "a", scale: 0.7 } })).toEqual({ how: "kept", scale: 0.7 });

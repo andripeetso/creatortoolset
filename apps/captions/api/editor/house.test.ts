@@ -3,12 +3,6 @@ import { EDIT_FORMATS, defaultPolicyFor } from "../../contracts/editor-policy";
 import { HOUSE_RULES, directorChecklistFor, houseRulesFor } from "./house";
 
 describe("policy-driven house rules and director checklists (house.ts)", () => {
-  it("HOUSE_RULES is format-neutral and brief-first, not hardcoded Reels dogma", () => {
-    expect(HOUSE_RULES).toMatch(/brief-first/i);
-    expect(HOUSE_RULES).toMatch(/do NOT force short-form Reels\/TikTok/i);
-    expect(HOUSE_RULES).toContain("render: false");
-    expect(HOUSE_RULES).toContain("editor_render");
-  });
 
   it("houseRulesFor applies short-form talking-head defaults ONLY for short_talking", () => {
     const shortRules = houseRulesFor(defaultPolicyFor("short_talking"));

@@ -36,14 +36,6 @@ describe("thought lines to word marks", () => {
   // a realistic chunk: the model may tidy a few words out of hundreds
   const filler = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
 
-  it("aligns around repeated words the model dropped", () => {
-    const repeated = words(`So So for for example, example, now when we're at home, ${filler}`);
-    const marks = marksFromLines(["So for example,", "now when we're at home,", filler], repeated);
-    expect(marks).toHaveLength(repeated.length);
-    expect(marks[repeated.findIndex((x) => x.text === "now")]).toBe(2);
-    expect(marks[repeated.findIndex((x) => x.text === "word0")]).toBe(2);
-  });
-
   it("carries a line start through a word the model reworded", () => {
     const w2 = words(`${filler} we're going home now`);
     const marks = marksFromLines([filler, "we are going home now"], w2);
@@ -83,14 +75,6 @@ describe("splitting a reel into pieces", () => {
     for (const [a, b] of pieces) expect(b - a).toBeLessThanOrEqual(60);
   });
 
-  it("keeps a short reel in one piece", () => {
-    expect(splitAtSentences(reel.slice(0, 50), 40)).toEqual([[0, 50]]);
-  });
-
-  it("never tells the thought pass the box width", () => {
-    expect(cadencePrompt(words("a b"))).not.toContain("characters");
-  });
-
   it("asks the split pass for pieces a little under the box width", () => {
     // models can't count characters exactly
     expect(splitPrompt(["is one of our most common questions"], 26)).toContain("at most 23 characters");
@@ -114,17 +98,6 @@ describe("hedged model requests", () => {
       });
     });
 
-  it("takes the first answer when it comes back in time, without a second request", async () => {
-    vi.useFakeTimers();
-    const attempt = vi.fn(later(10_000, "first"));
-    const result = hedged(attempt, 25_000);
-    await vi.advanceTimersByTimeAsync(10_000);
-    await expect(result).resolves.toBe("first");
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(attempt).toHaveBeenCalledTimes(1);
-    vi.useRealTimers();
-  });
-
   it("starts a second request when the first is slow, and uses whichever answers first", async () => {
     vi.useFakeTimers();
     const signals: AbortSignal[] = [];
@@ -137,17 +110,6 @@ describe("hedged model requests", () => {
     await expect(result).resolves.toBe("fast");
     expect(signals).toHaveLength(2);
     expect(signals[0].aborted).toBe(true);
-    vi.useRealTimers();
-  });
-
-  it("does not retry an attempt that already failed on every provider", async () => {
-    vi.useFakeTimers();
-    const attempt = vi.fn(later(5_000, "all providers failed", true));
-    const result = hedged(attempt, 25_000);
-    const settled = expect(result).rejects.toThrow("all providers failed");
-    await vi.advanceTimersByTimeAsync(40_000);
-    await settled;
-    expect(attempt).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
   });
 

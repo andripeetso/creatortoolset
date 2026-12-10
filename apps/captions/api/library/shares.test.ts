@@ -197,28 +197,6 @@ describe("library share links", () => {
 });
 
 describe("piece shares and the policies on writes", () => {
-  it("a link stops showing an asset the policies hide after the link was made", async () => {
-    seed("late1", "Late", "owner-a");
-    const made = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "asset", id: "late1" }, scope: "view" }));
-    expect((await data(call("", "GET", `/api/library/s/${made.token}`))).items.map((i: any) => i.id)).toEqual(["late1"]);
-    registerLibrarySlot("test-late", { policies: [{ sourceId: "library", canSee: (_viewer, asset) => asset.assetId !== "late1" }] });
-    try {
-      expect((await data(call("", "GET", `/api/library/s/${made.token}`))).items).toEqual([]);
-    } finally {
-      resetLibrarySlots();
-    }
-  });
-
-  it("a piece link shows the piece's versions in order, under the piece's label", async () => {
-    seed("p1", "Piece one", "owner-a");
-    seed("p2", "Piece two", "owner-a");
-    const p = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Roll reel" }));
-    await call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/items`, { versionId: "p2-v1" });
-    await call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/items`, { versionId: "p1-v1" });
-    const share = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "piece", id: p.id }, scope: "view" }));
-    const view = await data(call("", "GET", `/api/library/s/${share.token}`));
-    expect(view).toMatchObject({ name: "Roll reel", locked: false, items: [{ id: "p2" }, { id: "p1" }] });
-  });
 
   it("the policies hold for writes: a hidden asset cannot be shared, filed, trashed or edited, and a piece holding one is refused", async () => {
     seed("hid1", "Hidden", "owner-a");

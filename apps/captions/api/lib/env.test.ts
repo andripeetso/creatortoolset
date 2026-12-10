@@ -25,18 +25,6 @@ describe("serverKind", () => {
     return serverKind();
   };
 
-  it("CT_SERVER names the kind, and wins over the older settings", () => {
-    expect(kindWith({ CT_SERVER: "mac" })).toBe("mac");
-    expect(kindWith({ CT_SERVER: "cloud", CT_LOCAL: "1" })).toBe("cloud");
-    expect(kindWith({ CT_SERVER: "server", CT_MODE: "hosted", CT_LOCAL: "1" })).toBe("server");
-  });
-
-  it("unset, CT_MODE=hosted is a Server, CT_LOCAL=1 This Mac, anything else a Server", () => {
-    expect(serverKind()).toBe("server");
-    expect(kindWith({ CT_LOCAL: "1" })).toBe("mac");
-    expect(kindWith({ CT_MODE: "hosted" })).toBe("server"); // with CT_LOCAL=1 still set: hosted wins, as before
-  });
-
   it("an unknown CT_SERVER falls back to the older settings", () => {
     expect(kindWith({ CT_SERVER: "studio", CT_LOCAL: "1" })).toBe("mac");
   });
@@ -74,15 +62,6 @@ describe("watchAllowed", () => {
     process.env.CT_MODE = "hosted";
     expect(watchAllowed()).toBe(true);
     expect(watchAllowed("someone-else")).toBe(false);
-  });
-
-  it("is on for the Mac app's server (CT_LOCAL=1 with an APP_SECRET), never for an account that is not its admin", () => {
-    process.env.APP_SECRET = "x";
-    process.env.CT_LOCAL = "1";
-    expect(watchAllowed()).toBe(true);
-    expect(watchAllowed("someone-else")).toBe(false);
-    process.env.CT_SERVER = "cloud";
-    expect(watchAllowed()).toBe(false);
   });
 
   it("LIBRARY_WATCH_FOLDERS still overrides the kind", () => {

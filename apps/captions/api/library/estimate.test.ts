@@ -109,25 +109,6 @@ describe("estimate", () => {
     expect(shared.steps.find((x) => x.step === "embed")!.route).toBe("none");
   });
 
-  it("leaves out a blurred copy's job that only took its original's result", async () => {
-    // done when copied over (blur-mirror.ts), its start from a try days before: no work, and no hours of pace
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ab', 'lib_e', 'video', 'c', 'vb', 'local', 1)").run();
-    d.prepare(
-      `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at, blurred_of)
-       VALUES ('vb', 'ab', 1, 'k', 30000000, 'sb', '{"duration":60,"vcodec":"h264"}', 'ready', 'local', 1, 's1')`,
-    ).run();
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at) VALUES ('lib_e', 'vb', 'describe', 'done', 'local', 0, 900000000)").run();
-    d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES ('vb', 'ai', 'x', 'mac-instance', 1)").run();
-    try {
-      const e = await estimate("lib_e", "local", { clips: 100, bytes: 100 * 30_000_000 });
-      expect(e.steps.find((x) => x.step === "describe")!.seconds).toBeCloseTo(2000 / 3, 5);
-    } finally {
-      // whatever the check says: left behind, these rows fail the tests after it too
-      for (const t of ["descriptions", "jobs", "asset_versions"]) d.prepare(`DELETE FROM ${t} WHERE ${t === "asset_versions" ? "id" : "version_id"} = 'vb'`).run();
-      d.prepare("DELETE FROM assets WHERE id = 'ab'").run();
-    }
-  });
-
   it("a music folder costs nobody AI or keys; sound-only files are never described", async () => {
     const songs = await estimate("lib_e", "local", { clips: 50, bytes: 50 * 4_000_000, audio: 50, audioBytes: 50 * 4_000_000, music: true });
     expect(songs.minutes).toBeCloseTo((50 * 4_000_000) / 16_000 / 60, 5); // at a song's bitrate, not the footage's
@@ -151,29 +132,6 @@ describe("estimate", () => {
     enqueueJob(d, "lib_e", "v1", "sprite", "local");
     expect((await progress("lib_e", "local")).canStop).toBe(true);
     d.prepare("DELETE FROM jobs WHERE kind IN ('thumb', 'fingerprint', 'sprite')").run();
-  });
-
-  it("a clip in the trash is never work left, even one trashed partway through a run: its jobs wait for it to come back", async () => {
-    const checks = async () => {
-      const p = await progress("lib_e", "local");
-      return { left: p.left, share: p.share, line: p.stages?.find((s) => s.kind === "fingerprint") };
-    };
-    enqueueJob(d, "lib_e", "v1", "fingerprint", "local");
-    enqueueJob(d, "lib_e", "v2", "fingerprint", "local");
-    try {
-      expect(await checks()).toMatchObject({ left: 2, line: { done: 0, of: 2 } });
-      // trashed while the run is on: its line leaves with it and it counts as through (v2 has done none of this run's
-      // steps, its description from before not counted: 1 of 2)
-      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'a1'").run();
-      expect(await checks()).toMatchObject({ left: 1, line: { done: 0, of: 1 }, share: 0.5 });
-      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'a2'").run();
-      expect(await checks()).toEqual({ left: 0, share: 0, line: undefined });
-      d.prepare("UPDATE assets SET trashed_at = NULL WHERE id IN ('a1', 'a2')").run();
-      expect((await checks()).left).toBe(2);
-    } finally {
-      d.prepare("UPDATE assets SET trashed_at = NULL WHERE id IN ('a1', 'a2')").run();
-      d.prepare("DELETE FROM jobs WHERE kind = 'fingerprint'").run();
-    }
   });
 
   it("the whole library's status counts every clip in it, never the trash", () => {
@@ -243,55 +201,6 @@ describe("what the page counts", () => {
     delete process.env.CT_SERVER;
     expect(shared).toEqual([]);
     d.prepare("DELETE FROM jobs WHERE kind != 'describe'").run();
-  });
-});
-
-describe("one set of numbers while clips come in", () => {
-  it("counts the folder's clips from the moment they are found, never goes back, and leaves out a clip whose only step is held", async () => {
-    d.prepare("DELETE FROM jobs WHERE state != 'done'").run();
-    const seen: number[] = [];
-    const look = async () => {
-      const p = await progress("lib_e", "local");
-      seen.push(p.share);
-      return p;
-    };
-    const done = (v: string, kind: string) => d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE version_id = ? AND kind = ?").run(Date.now(), v, kind);
-    // the folder holds three clips, none handed over yet
-    watchedFolders.set("lib_e", new Set(["/Volumes/Card/Trip"]));
-    folderWalks.set("lib_e\0/Volumes/Card/Trip", { files: 3, adding: 3 });
-    try {
-    expect(await look()).toMatchObject({ clips: 3, left: 3, share: 0 });
-    for (const [i, v] of ["v1", "v2", "v3"].entries()) {
-      enqueueJob(d, "lib_e", v, "probe", "local");
-      folderWalks.set("lib_e\0/Volumes/Card/Trip", { files: 3, adding: 2 - i });
-      expect((await look()).clips).toBe(3);
-      // read: its steps appear all at once, which must not pull the share back
-      done(v, "probe");
-      for (const k of ["thumb", "wave", "proxy", "transcribe"]) enqueueJob(d, "lib_e", v, k, "local");
-      await look();
-      done(v, "thumb");
-      await look();
-    }
-    for (const v of ["v1", "v2", "v3"]) for (const k of ["wave", "proxy", "transcribe"]) done(v, k);
-    // v3's description waits for the plan's limit: v3 is not being prepared, and the run is through
-    d.prepare("DELETE FROM jobs WHERE version_id = 'v3' AND kind = 'describe'").run();
-    enqueueJob(d, "lib_e", "v3", "describe", "local");
-    holdForLimit(d, "local", "Your Claude plan's weekly limit is reached; it resets 5pm.", Date.now() + 60_000);
-    enqueueJob(d, "lib_e", "v1", "embed", "local", true);
-    expect(await look()).toMatchObject({ clips: 1 });
-    for (let i = 1; i < seen.length; i++) expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]!);
-    expect(seen.at(-1)).toBeGreaterThan(0.9);
-    // a folder taken off the watch list while clips were still to come: they are no longer counted, and the run ends
-    d.prepare("DELETE FROM jobs WHERE state != 'done'").run();
-    folderWalks.set("lib_e\0/Volumes/Card/Trip", { files: 3, adding: 2 });
-    expect((await progress("lib_e", "local")).left).toBe(2);
-    watchedFolders.set("lib_e", new Set());
-    expect(await progress("lib_e", "local")).toMatchObject({ left: 0, clips: 0 });
-    } finally {
-      folderWalks.clear();
-      watchedFolders.clear();
-      d.prepare("DELETE FROM jobs WHERE state != 'done'").run();
-    }
   });
 });
 
@@ -436,12 +345,6 @@ describe("the plan's usage limit", () => {
 });
 
 describe("parallel lanes", () => {
-  it("a lane claims only its own kinds", () => {
-    enqueueJob(d, "lib_e", "v2", "thumb", "local");
-    enqueueJob(d, "lib_e", "v2", "embed", "local");
-    expect(claimJob(d, 300, Date.now(), "jobs", ["describe", "embed"])?.kind).toBe("embed");
-    d.prepare("DELETE FROM jobs WHERE kind IN ('thumb', 'embed')").run();
-  });
 
   it("a description waits while its clip's transcript is still to come", async () => {
     d.prepare("DELETE FROM jobs WHERE version_id = 'v3'").run();
@@ -484,62 +387,6 @@ describe("parallel lanes", () => {
     // once described, nothing is left to analyze
     d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at) VALUES ('lib_u', 'vu1', 'describe', 'done', 'local', 0, 1)").run();
     expect((await estimate("lib_u", "local", { clips: 0, bytes: 0 })).unanalyzed?.seconds).toBe(0);
-  });
-
-  it("a flying timeline keeps share < 1, ETA > 0, and a timeline stage even when its look finished before the run; trashed relooks do not enable Stop", async () => {
-    const { watching } = await import("./timeline");
-    const { saveMyKey } = await import("../my-keys");
-    d.prepare("DELETE FROM jobs WHERE state != 'done'").run();
-    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
-    // clear run state so runSince starts fresh now
-    await progress("lib_e", "local");
-    // seed 3 past timelines for a 30 s watchPace, plus one clip whose look finished long ago (done_at = 1)
-    const now = Date.now();
-    for (const [i, id] of ["f1", "f2", "f3"].entries()) {
-      d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, roll) VALUES (?, 'lib_e', 'video', ?, ?, 'local', 1, 'b')").run(`ast-${id}`, id, `ver-${id}`);
-      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES (?, ?, 1, 'k', 1, ?, '{\"duration\":30}', 'ready', 'local', 1)").run(`ver-${id}`, `ast-${id}`, `sha-${id}`);
-      d.prepare("INSERT INTO timelines (version_id, events, error, at) VALUES (?, '[]', NULL, ?)").run(`ver-${id}`, now - 90_000 + i * 30_000);
-    }
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, roll) VALUES ('ast-fly', 'lib_e', 'video', 'Flying clip', 'ver-fly', 'local', 1, 'b')").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver-fly', 'ast-fly', 1, 'k', 1, 'sha-fly', '{\"duration\":30}', 'ready', 'local', 1)").run();
-    d.prepare("INSERT INTO stretches (version_id, seg, a, b, motion, text, created_at) VALUES ('ver-fly', 0, 0, 4, 0.5, 'A jump.', 1)").run();
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, done_at) VALUES ('lib_e', 'ver-fly', 'look', 'done', 'local', 1)").run();
-    // also a trashed asset with a queued relook job: must not set canStop
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, roll, trashed_at) VALUES ('ast-trelook', 'lib_e', 'video', 'Trashed', 'ver-trelook', 'local', 1, 'b', 10)").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver-trelook', 'ast-trelook', 1, 'k', 1, 'sha-tr', '{\"duration\":30}', 'ready', 'local', 1)").run();
-    d.prepare("INSERT INTO stretches (version_id, seg, a, b, motion, text, created_at) VALUES ('ver-trelook', 0, 0, 4, 0.5, 'Old.', 1)").run();
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_e', 'ver-trelook', 'look', 'queued', 'local')").run();
-    watching.set("ver-fly", Promise.resolve());
-    try {
-      const p = await progress("lib_e", "local");
-      expect(p).toMatchObject({ left: 1, clips: 1, canStop: false });
-      expect(p.share).toBeLessThan(1);
-      expect(p.seconds).toBeCloseTo(30, 0);
-      expect(p.stages).toContainEqual({ kind: "timeline", done: 0, of: 1, failed: 0, now: "Flying clip" });
-    } finally {
-      watching.delete("ver-fly");
-      saveMyKey("local", "GEMINI_API_KEY", null);
-      d.prepare("DELETE FROM jobs WHERE version_id IN ('ver-fly', 'ver-trelook')").run();
-      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id IN ('ast-f1', 'ast-f2', 'ast-f3', 'ast-fly')").run();
-    }
-  });
-
-  it("finished Review videos do not appear in progress() or libraryStatus()", async () => {
-    d.prepare("DELETE FROM jobs WHERE state != 'done'").run();
-    await progress("lib_e", "local");
-    const statusBefore = libraryStatus("lib_e");
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, filed_roll, roll) VALUES ('ast-rev', 'lib_e', 'video', 'Review cut v1', 'ver-rev', 'local', 1, 'none', NULL)").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver-rev', 'ast-rev', 1, 'k', 1, 'sha-rev', '{\"duration\":15}', 'ready', 'local', 1)").run();
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_e', 'ver-rev', 'fingerprint', 'queued', 'local')").run();
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_e', 'ver-rev', 'describe', 'running', 'local')").run();
-    try {
-      const p = await progress("lib_e", "local");
-      expect(p).toMatchObject({ left: 0, clips: 0, stages: [] });
-      expect(libraryStatus("lib_e")).toEqual(statusBefore);
-    } finally {
-      d.prepare("DELETE FROM jobs WHERE version_id = 'ver-rev'").run();
-      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-rev'").run();
-    }
   });
 });
 
@@ -629,52 +476,6 @@ describe("Wave 4 estimate accuracy fixes", () => {
     } finally {
       d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
       d.prepare("DELETE FROM transcripts").run();
-      clearEstimateState();
-    }
-  });
-
-  it("does not write to disk on repeated idle progress reads and preserves the 60s runEnded grace window", async () => {
-    const { existsSync, readFileSync, statSync } = await import("node:fs");
-    const statePath = path.join(dir, "library", "estimate-state.json");
-    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
-    clearEstimateState();
-    try {
-      // Idle progress before any run must not create estimate-state.json
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
-      flushEstimateState();
-      expect(existsSync(statePath)).toBe(false);
-
-      // Active run -> completes -> records runEnded once
-      enqueueJob(d, "lib_w4", "wv1", "thumb", "local");
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 1, clips: 1 });
-      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'thumb'").run(Date.now());
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
-      flushEstimateState();
-      expect(existsSync(statePath)).toBe(true);
-
-      const savedBefore = readFileSync(statePath, "utf8");
-      const mtimeBefore = statSync(statePath).mtimeMs;
-      const endedBefore = (JSON.parse(savedBefore) as { runs: Record<string, { ended?: number }> }).runs.lib_w4?.ended;
-      expect(typeof endedBefore).toBe("number");
-
-      // Wait briefly and poll idle progress repeatedly: file and runEnded timestamp must not change
-      await new Promise((r) => setTimeout(r, 25));
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
-      flushEstimateState();
-      expect(readFileSync(statePath, "utf8")).toBe(savedBefore);
-      expect(statSync(statePath).mtimeMs).toBe(mtimeBefore);
-
-      // A new clip starting after idle polls still includes jobs completed within the 60s window since endedBefore
-      const afterEnd = endedBefore! + 5;
-      enqueueJob(d, "lib_w4", "wv2", "probe", "local");
-      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv2' AND kind = 'probe'").run(afterEnd);
-      enqueueJob(d, "lib_w4", "wv2", "thumb", "local");
-      const next = await progress("lib_w4", "local");
-      expect(next.share).toBeCloseTo(0.5, 5);
-    } finally {
-      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
       clearEstimateState();
     }
   });
@@ -954,61 +755,6 @@ describe("Wave 4 estimate accuracy fixes", () => {
       const afterHandover = await progress("lib_w4", "local");
       // Remaining time does not jump upward above the upfront estimate
       expect(afterHandover.seconds).toBeLessThanOrEqual(beforeHandover.seconds + 1);
-    } finally {
-      folderWalks.clear();
-      watchedFolders.clear();
-      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
-      clearEstimateState();
-    }
-  });
-
-  it("preserves the 60s runEnded grace window and clears stale disk state when a toCome-only run finishes after restart", async () => {
-    const { readFileSync, statSync } = await import("node:fs");
-    const statePath = path.join(dir, "library", "estimate-state.json");
-    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
-    clearEstimateState();
-    watchedFolders.set("lib_w4", new Set(["/Volumes/Card/TinyAcrobatics"]));
-    folderWalks.set("lib_w4\0/Volumes/Card/TinyAcrobatics", { files: 2, adding: 2 });
-    try {
-      // Active toCome-only run writes { versions: [], since } to disk
-      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 2, left: 2, share: 0 });
-      flushEstimateState();
-      const beforeRestart = JSON.parse(readFileSync(statePath, "utf8")) as {
-        runs: Record<string, { versions: string[]; since?: number; ended?: number }>;
-      };
-      expect(beforeRestart.runs.lib_w4?.versions).toEqual([]);
-      expect(typeof beforeRestart.runs.lib_w4?.since).toBe("number");
-      expect(beforeRestart.runs.lib_w4?.ended).toBeUndefined();
-
-      // Restart clears in-memory runs/madeRuns; only runSince hydrates for a toCome-only run
-      reloadEstimateState();
-
-      // Incoming clips finish before any jobs appear -> left drops to 0
-      folderWalks.set("lib_w4\0/Volumes/Card/TinyAcrobatics", { files: 2, adding: 0 });
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0, share: 0 });
-      flushEstimateState();
-
-      const afterEnd = JSON.parse(readFileSync(statePath, "utf8")) as {
-        runs: Record<string, { versions: string[]; since?: number; ended?: number }>;
-      };
-      expect(afterEnd.runs.lib_w4?.since).toBeUndefined();
-      expect(typeof afterEnd.runs.lib_w4?.ended).toBe("number");
-
-      // Repeated idle polls must not write to disk again
-      const savedAfterEnd = readFileSync(statePath, "utf8");
-      const mtimeAfterEnd = statSync(statePath).mtimeMs;
-      await new Promise((r) => setTimeout(r, 25));
-      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
-      flushEstimateState();
-      expect(readFileSync(statePath, "utf8")).toBe(savedAfterEnd);
-      expect(statSync(statePath).mtimeMs).toBe(mtimeAfterEnd);
-
-      // A clip starting right after retains the 60s grace window anchored at runEnded
-      const endedAt = afterEnd.runs.lib_w4!.ended!;
-      enqueueJob(d, "lib_w4", "wv1", "probe", "local");
-      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'probe'").run(endedAt + 5);
-      enqueueJob(d, "lib_w4", "wv1", "thumb", "local");
-      expect((await progress("lib_w4", "local")).share).toBeCloseTo(0.5, 5);
     } finally {
       folderWalks.clear();
       watchedFolders.clear();

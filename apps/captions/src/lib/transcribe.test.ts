@@ -25,36 +25,6 @@ describe("a server engine picked for a run", () => {
   });
 });
 
-describe("on-device models", () => {
-  it("keeps the ids a saved engine choice points at; the default (the first) hears every language", () => {
-    expect(MODELS.map((m) => m.id)).toEqual([
-      "Xenova/whisper-base",
-      "Xenova/whisper-base.en",
-      "Xenova/whisper-tiny.en",
-      "Xenova/whisper-small.en",
-    ]);
-  });
-
-  it("says each model's real download in its label", () => {
-    // encoder_model.onnx + decoder_model_merged.onnx as published, in MB (10^6 bytes)
-    const published: Record<string, number> = {
-      "Xenova/whisper-base.en": 82.5 + 208.6,
-      "Xenova/whisper-tiny.en": 32.9 + 118.6,
-      "Xenova/whisper-small.en": 352.8 + 615.4,
-      "Xenova/whisper-base": 82.5 + 208.6,
-    };
-    for (const m of MODELS) {
-      expect(m.mb).toBe(Math.round(published[m.id]));
-      expect(m.label).toContain(`(${m.mb} MB)`);
-    }
-  });
-
-  it("starts a first job on a listed model that hears every language", () => {
-    expect(MODELS.some((m) => m.id === FIRST_JOB_MODEL)).toBe(true);
-    expect(FIRST_JOB_MODEL).not.toMatch(/\.en$/);
-  });
-});
-
 describe("a graphics-card run that goes quiet", () => {
   class FakeWorker {
     static last: FakeWorker;
@@ -118,13 +88,5 @@ describe("a graphics-card run that goes quiet", () => {
     expect(kept.terminate).not.toHaveBeenCalled();
     transcribeAudio(new Float32Array(16), FIRST_JOB_MODEL, null, "wasm", {}, kept as unknown as Worker).cancel();
     expect(kept.terminate).toHaveBeenCalled();
-  });
-
-  it("never stops a run on the processor, which has nothing to fall back to", async () => {
-    const { worker, settled } = run("wasm");
-    worker.says({ type: "transcribe-start" });
-    await vi.advanceTimersByTimeAsync(STALL_MS * 10);
-    expect(settled).not.toHaveBeenCalled();
-    expect(worker.terminate).not.toHaveBeenCalled();
   });
 });

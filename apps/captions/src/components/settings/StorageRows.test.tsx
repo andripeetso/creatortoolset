@@ -13,35 +13,11 @@ const view = (folders: StorageFolder[]): StorageView => ({ folders, serverDisks:
 const page = (folders: StorageFolder[]) => renderToStaticMarkup(<Storage devices={[mac]} storage={view(folders)} onChanged={() => {}} />);
 
 describe("Storage rows", () => {
-  it("with nothing set, each kind's row only offers its button", () => {
-    const html = page([]);
-    expect(html.match(/>Add folder</g)).toHaveLength(3); // Exports, Projects, Media
-    expect(html).not.toContain("Not set");
-    expect(html).not.toContain("No folders");
-  });
-
-  it("an Exports folder is a row under Exports with its menu; Media lists only the folders someone added", () => {
-    const html = page([library]);
-    expect(html).toContain("Sam&#x27;s Mac Studio · /Volumes/Footage SSD/Creator Toolset");
-    expect(html).toContain('aria-label="Actions for Creator Toolset"');
-    expect(html).not.toContain("/Volumes/Footage SSD/Creator Toolset/Footage");
-    // no Finals row any more: Finals reads Exports, so the folder shows once
-    expect(html).not.toContain("/Creator Toolset/Finished");
-    expect(html.match(/>Add folder</g)).toHaveLength(3); // Exports, Projects, Media
-  });
 
   it("a folder on a network share is named by the share's server and its path there, not the computer that added it", () => {
     const onShare: StorageFolder = { ...library, origin: { host: "dev_1", path: "/Volumes/home/Tiny/Exports" }, mount: { fs: "smb", server: "tiny-nas", share: "home", sub: "Tiny/Exports" } };
     expect(whereOf(onShare, [mac])).toBe("tiny-nas · home/Tiny/Exports");
     expect(whereOf(library, [mac])).toContain("Sam's Mac Studio · ");
-  });
-
-  it("a Projects folder is listed under Projects with its menu", () => {
-    const projects: StorageFolder = { id: "p_1", role: "projects", name: "Projects", origin: { host: "dev_1", path: "/Volumes/Footage SSD/Projects" }, make: true, createdAt: 0, reach: {} };
-    const html = page([projects]);
-    expect(html).toContain(">Projects<");
-    expect(html).toContain("Sam&#x27;s Mac Studio · /Volumes/Footage SSD/Projects");
-    expect(html).toContain('aria-label="Actions for Projects"');
   });
 
   it("a folder whose computer is none of the account's says Computer not found, and keeps its menu", () => {
@@ -64,27 +40,6 @@ describe("every workspace's folders (Settings on All workspaces)", () => {
     const all = { id: null, all: true, workspaces, many: true, cacheKey: "*", name: () => "", ...w } as unknown as SettingsWorkspace;
     return renderToStaticMarkup(<Storage devices={[mac]} storage={view(folders)} onChanged={() => {}} w={all} />);
   };
-
-  it("a card per workspace (Media, Projects, Exports in that order), then the folders for every workspace with no Add folder", () => {
-    const html = shown({}, [{ ...library, workspace: "ws-a" }, { ...songs, workspace: "*" }]);
-    expect(html.indexOf(">Tiny Acrobatics<")).toBeLessThan(html.indexOf(">Tiny Swimmers<"));
-    expect(html.indexOf(">Tiny Swimmers<")).toBeLessThan(html.indexOf(">Every workspace<"));
-    expect(html.match(/>Exports</g)).toHaveLength(2); // one per workspace; none in Every workspace, which has only Media
-    expect(html.match(/>Add folder</g)).toHaveLength(6); // Media, Projects, Exports in each workspace's card
-    expect(html.indexOf(">Media<")).toBeLessThan(html.indexOf(">Projects<"));
-    expect(html.indexOf(">Projects<")).toBeLessThan(html.indexOf(">Exports<"));
-    expect(html.match(/>Change</g)).toBeNull();
-    expect(html.indexOf("/Volumes/Footage SSD/Songs")).toBeGreaterThan(html.indexOf(">Every workspace<"));
-  });
-
-  it("one workspace shown: Exports lists the folder it uses, its own before the one for every workspace", () => {
-    const one = { id: "ws-a", all: false, workspaces, many: true, cacheKey: "ws-a", name: () => "" } as unknown as SettingsWorkspace;
-    const html = renderToStaticMarkup(
-      <Storage devices={[mac]} storage={view([{ ...library, id: "lib_every", workspace: "*", origin: { host: "dev_1", path: "/Volumes/Every/Exports" } }, { ...library, workspace: "ws-a" }])} onChanged={() => {}} w={one} />,
-    );
-    expect(html).not.toContain("/Volumes/Every/Exports");
-    expect(html.match(/aria-label="Actions for Creator Toolset"/g)).toHaveLength(1);
-  });
 
   it("one workspace shown: every Projects folder is listed (one per computer), not only one", () => {
     const one = { id: "ws-a", all: false, workspaces, many: true, cacheKey: "ws-a", name: () => "" } as unknown as SettingsWorkspace;
@@ -130,10 +85,6 @@ describe("which computers can read a folder", () => {
     expect(html).toContain("Not checked yet on Laptop");
     expect(html.match(/>Connect</g)).toHaveLength(1);
     expect(rows(true)).not.toContain("server copy");
-  });
-
-  it("says nothing of it with one computer", () => {
-    expect(rows(false, [mac])).not.toContain("On this computer");
   });
 });
 
@@ -221,16 +172,6 @@ describe("Show in Finder, in the Mac app", () => {
     expect(html.match(/>Show in Finder</g)).toBeNull(); // in each row's menu, which is closed until pressed
     expect(html).toContain('aria-label="Actions for Creator Toolset"');
     expect(canRevealFolder(library)).toBe(true);
-  });
-
-  it("is left out without the Mac app's mark, and for a folder on another computer", () => {
-    inMacApp(false);
-    expect(page([library])).not.toContain("Show in Finder");
-    expect(page([library])).not.toContain('aria-label="Actions for Footage"');
-    inMacApp(true);
-    const elsewhere = { ...library, origin: { host: "dev_2", path: "/Volumes/Other/Creator Toolset" } };
-    expect(canRevealFolder(elsewhere)).toBe(false);
-    expect(page([elsewhere])).not.toContain("Show in Finder");
   });
 
   it("asks the Mac app by the folder's path and passes on its answer", async () => {

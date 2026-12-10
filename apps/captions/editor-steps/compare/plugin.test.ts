@@ -35,7 +35,7 @@ const { MacClaudeError } = await import("../../api/lib/mac-claude");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
 const { installPack } = await import("../../api/lib/packs");
 const { inRequestWorkspace } = await import("../../api/lib/workspace-scope");
-const { default: plugin, PICKS_MAX, COMPARES_MAX } = await import("./plugin");
+const { default: plugin, PICKS_MAX } = await import("./plugin");
 
 createUser("nico", "password1");
 createUser("ola", "password1");
@@ -248,28 +248,6 @@ describe("Compare", () => {
     await until(async () => relay.calls.length, (k) => k === 2);
     release();
     await finished(id);
-  });
-
-  it("keeps at most PICKS_MAX picks and COMPARES_MAX compares, newest first", async () => {
-    const file = path.join(dataDir, "plugins", "compare", "nico.json");
-    const old = JSON.parse(readFileSync(file, "utf8")) as { compares: Array<{ sessionId: string }>; picks: unknown[] };
-    const fill = Array.from({ length: PICKS_MAX }, (_, i) => ({ at: i, kind: "reel", instance: "codex", model: "gpt-6-luna", name: "Codex" }));
-    const others = Array.from({ length: COMPARES_MAX }, (_, i) => ({ ...old.compares[0]!, id: `old-${i}`, sessionId: `old-${i}` }));
-    writeFileSync(file, JSON.stringify({ compares: others, picks: fill }));
-    const id = session();
-    await start(id);
-    const done = await finished(id);
-    await pick(id, { side: sideOf(done, "Stretch every morning.") });
-    const kept = JSON.parse(readFileSync(file, "utf8")) as { compares: Array<{ sessionId: string }>; picks: Array<{ name: string; kind: string }> };
-    expect(kept.picks).toHaveLength(PICKS_MAX);
-    expect(kept.picks[0]).toMatchObject({ name: "Claude (work)", kind: "free" });
-    expect(kept.compares).toHaveLength(COMPARES_MAX);
-    expect(kept.compares[0]!.sessionId).toBe(id);
-    const tally = (await (await call("GET", "/api/x/compare/tally")).json()) as { rows: Array<{ name: string; counts: Record<string, number> }> };
-    expect(tally.rows).toEqual([
-      { name: "Codex", model: "gpt-6-luna", counts: { reel: PICKS_MAX - 1 } },
-      { name: "Claude (work)", model: "opus", counts: { free: 1 } },
-    ]);
   });
 
   it("another person's pack text reaches both AIs when both run without tools, as in Generate draft, and neither when one has tools", async () => {

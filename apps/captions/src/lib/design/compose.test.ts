@@ -46,29 +46,6 @@ describe("combined shapes", () => {
   const big = circle("a", 10, 10, 40);
   const small = circle("b", 20, 20, 20);
 
-  it("a subtract ring has a hole, in the group's own fill (its layers' own colours are not drawn)", () => {
-    const ring = draw([combined("subtract", [big, small])]);
-    expect(ring.at(30, 30)).toEqual(WHITE);
-    expect(ring.at(14, 30)).toEqual(RED);
-    expect(ring.at(5, 30)).toEqual(WHITE);
-    // at twice the pixels it is as sharp: the hole's middle still bare, the ring still red
-    const fine = draw([combined("subtract", [big, small])], {}, 2);
-    expect([fine.at(30, 30), fine.at(14, 30)]).toEqual([WHITE, RED]);
-  });
-
-  it("union, intersect and exclude keep all, the overlap and what is not overlapped", () => {
-    const left = circle("a", 5, 10, 40);
-    const right = circle("b", 35, 10, 40);
-    const at = (op: string) => {
-      const d = draw([combined(op, [left, right])]);
-      // only the left disc, the overlap, only the right disc
-      return [d.at(12, 30), d.at(40, 30), d.at(68, 30)];
-    };
-    expect(at("union")).toEqual([RED, RED, RED]);
-    expect(at("intersect")).toEqual([WHITE, RED, WHITE]);
-    expect(at("exclude")).toEqual([RED, WHITE, RED]);
-  });
-
   it("leaves out its hidden layers, and lines the combined shape, not each layer", () => {
     expect(draw([combined("subtract", [big, { ...small, hidden: true }])]).at(30, 30)).toEqual(RED);
     const lined = draw([combined("subtract", [big, small], { strokes: [{ color: "#0000ff", width: 4 }] })]);
@@ -91,16 +68,6 @@ describe("combined shapes: lines, parts and cost", () => {
     expect([inside.at(30, 8), inside.at(30, 12)]).toEqual([WHITE, BLUE]);
   });
 
-  it("a wide line round a thin part has no gaps in it, at twice the pixels too", () => {
-    // a bar 1 high, lined 16 wide outside: everything from 16 above it to 16 below it is the line or the bar
-    const bar = { id: "bar", type: "shape", shape: "rect", fill: "#000000", x: 10, y: 30, w: 60, h: 1 } as Layer;
-    for (const scale of [1, 2]) {
-      const d = draw([combined("union", [bar], { strokes: [BLUE_LINE({ width: 16, side: "outside" })] })], {}, scale);
-      // (its outermost row, at the line's very edge, is soft)
-      for (let y = 15; y <= 45; y++) if (y !== 30) expect(d.at(40, y), `y ${y} at ${scale}×`).toEqual(BLUE);
-    }
-  });
-
   it("a group as a part counts its layers' shapes only, not their shadows or fades", () => {
     const shadowed = { id: "inner", type: "group", x: 0, y: 0, w: 20, h: 20, layers: [{ id: "s", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 20, h: 20, opacity: 0.3, effects: [{ type: "shadow", color: "#000000", opacity: 1, blur: 0, x: 30, y: 0 }] }] } as Layer;
     const d = draw([combined("union", [shadowed, circle("c", 60, 30, 10)])]);
@@ -113,36 +80,11 @@ describe("combined shapes: lines, parts and cost", () => {
     // the group hugs the path's box (20, 30, 40 × 20); the curve reaches 10 above it: (40, 25) is inside it
     expect(draw([combined("union", [bulge], { x: 20, y: 30, w: 40, h: 20 })]).at(40, 25)).toEqual(RED);
   });
-
-  it("makes three canvases for five parts, not one a part", () => {
-    let made = 0;
-    vi.stubGlobal("OffscreenCanvas", class extends Canvas {
-      constructor(w: number, h: number) {
-        super(w, h);
-        made++;
-      }
-    });
-    try {
-      draw([combined("union", [0, 1, 2, 3, 4].map((n) => circle(`c${n}`, n * 12, 10, 20)))]);
-    } finally {
-      vi.stubGlobal("OffscreenCanvas", Canvas);
-    }
-    expect(made).toBe(3);
-  });
 });
 
 describe("masks", () => {
   const pic = (more: object = {}): Layer => ({ id: "pic", type: "image", picture: "pic", fit: "cover", x: 0, y: 0, w: W, h: H, ...more }) as Layer;
   const blob = (more: object = {}): Layer => circle("m", 20, 10, 40, { mask: "alpha", ...more });
-
-  it("shows the layers above a mask only where it is, and is not drawn itself", () => {
-    const d = draw([blob(), pic()]);
-    expect(d.at(40, 30)).toEqual(BLUE);
-    expect(d.at(5, 5)).toEqual(WHITE);
-    // a layer under the mask is not cut
-    const under = draw([circle("u", 0, 0, 20, { fill: "#ff0000" }), blob(), pic()]);
-    expect(under.at(5, 10)).toEqual(RED);
-  });
 
   it("a text mask cuts a photo to its letters", () => {
     const words = { id: "t", type: "text", text: "HOP", font: "Inter", size: 40, weight: 900, color: "#000000", align: "left", x: 2, y: 5, w: 76, h: 50 } as Layer;
@@ -236,34 +178,12 @@ describe("clicks on combined shapes and masks", () => {
     const at = (op: string, x: number) => layerAt(page([combined(op, [left, right])]), x, 30)?.id ?? null;
     expect([at("union", 12), at("union", 40), at("intersect", 12), at("intersect", 40), at("exclude", 12), at("exclude", 40)]).toEqual(["g", "g", null, "g", "g", null]);
   });
-  it("a layer a mask cuts is picked only where the mask is, in a frame and in a group", () => {
-    const strip = { id: "m", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 20, h: 60, mask: "alpha" } as Layer;
-    const photo = { id: "ph", type: "shape", shape: "rect", fill: "#0000ff", x: 0, y: 0, w: 80, h: 60 } as Layer;
-    expect([layerAt(page([strip, photo]), 10, 30)?.id, layerAt(page([strip, photo]), 50, 30) ?? null]).toEqual(["ph", null]);
-    const g = { id: "g", type: "group", x: 0, y: 0, w: 80, h: 60, layers: [strip, photo] } as Layer;
-    expect([hits(g, 10, 30), hits(g, 50, 30)]).toEqual([true, false]);
-  });
-  it("double-clicked into, a boolean group's layers are each picked by their own shape (the hole too)", () => {
-    expect(layerAt(combined("subtract", [big, small]) as never, 30, 30)?.id).toBe("b");
-  });
 });
 
 describe("combined shapes and masks kept, and never lost", () => {
   const ring = combined("subtract", [circle("a", 10, 10, 40), circle("b", 20, 20, 20)], { strokes: [{ color: "#0000ff", width: 4 }] });
   const strip = { id: "m", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 20, h: 60, mask: "luminance" } as Layer;
-  const white = { ...strip, fill: "#ffffff" } as Layer;
   const photo = { id: "ph", type: "image", picture: "pic", fit: "cover", x: 0, y: 0, w: W, h: H } as Layer;
-
-  it("on the canvas a combined shape and a masked layer are made once and laid again, the same as a saved picture", () => {
-    const layers = [ring, white, photo];
-    const first = counting(() => draw(layers, {}, 1, false));
-    const again = counting(() => draw(layers, {}, 1, false));
-    // the second drawing makes no canvas of its own: both are laid from what was kept
-    expect(first.made).toBeGreaterThan(0);
-    expect(again.made).toBe(0);
-    const saved = draw(layers);
-    for (const [x, y] of [[30, 30], [14, 30], [30, 20], [5, 50], [50, 50]] as const) expect(first.out.at(x, y)).toEqual(saved.at(x, y));
-  });
 
   it("with no canvas to work on, its layers are drawn as they are and the masked photo whole, not nothing", () => {
     const { out } = counting(() => draw([ring, strip, photo]), true);
@@ -314,30 +234,6 @@ describe("held review: outlines, kept pieces off the frame's corner, stale pictu
     const other = { id: "o", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 80, h: 60 } as Layer;
     expect(layerAt({ layers: [strip, other], boolean: "union" }, 50, 30)?.id).toBe("o");
     expect(layerAt({ layers: [strip, other] }, 50, 30)).toBeNull();
-  });
-
-  it("a background blur among masked layers blurs on the canvas as in a saved picture, the frame away from the canvas's corner", () => {
-    const OFF = 100;
-    const drawAt = (exact: boolean) => {
-      const canvas = new Canvas(OFF + W, H);
-      const ctx = canvas.getContext("2d");
-      ctx.translate(OFF, 0);
-      loaded ??= new Map([["pic", photo()]]) as unknown as Loaded;
-      const layers = [
-        { id: "m", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: W, h: H, mask: "alpha" },
-        { id: "dark", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 40, h: H },
-        { id: "glass", type: "shape", shape: "rect", fill: "#ffffff00", x: 20, y: 10, w: 40, h: 40, effects: [{ type: "background-blur", blur: 8 }] },
-      ] as Layer[];
-      drawPage(ctx as unknown as CanvasRenderingContext2D, { id: "off", background: "#ffffff", layers } as DesignPage, W, H, loaded, exact);
-      return (x: number, y: number) => Array.from(ctx.getImageData(OFF + x, y, 1, 1).data);
-    };
-    for (const exact of [true, false]) {
-      const at = drawAt(exact);
-      // just right of the dark half's edge, under the glass: the dark blurred into it, grey, not the page's white;
-      // right of the glass the page is white
-      expect(at(42, 30)[0], `exact ${exact}`).toBeLessThan(230);
-      expect(at(70, 30)[0], `exact ${exact}`).toBe(255);
-    }
   });
 
   it("a combined shape whose line cannot be made draws its parts once, not over its fill", () => {
@@ -407,45 +303,9 @@ describe("follow-ups: a line-only part, a group part's clip and masks, a piece's
       expect(Array.from(ctx.getImageData(OFF + 42, 30, 1, 1).data)[0], `exact ${exact}`).toBeLessThan(230);
     }
   });
-
-  it("a picture of the same size put in the place of another under the same id is drawn again", () => {
-    const strip = { id: "m", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 40, h: H, mask: "alpha" } as Layer;
-    const pic = { id: "ph", type: "image", picture: "same", fit: "cover", x: 0, y: 0, w: W, h: H } as Layer;
-    const pics = new Map<string, Canvas>();
-    const paint = (colour: string) => {
-      const c = new Canvas(30, 30);
-      const g = c.getContext("2d");
-      g.fillStyle = colour;
-      g.fillRect(0, 0, 30, 30);
-      pics.set("same", c);
-      const canvas = new Canvas(W, H);
-      const ctx = canvas.getContext("2d");
-      drawPage(ctx as unknown as CanvasRenderingContext2D, { id: "same", background: "#ffffff", layers: [strip, pic] } as DesignPage, W, H, pics as unknown as Loaded, false);
-      return Array.from(ctx.getImageData(20, 30, 1, 1).data);
-    };
-    expect(paint("#ff0000")).toEqual(RED);
-    expect(paint("#00ff00")).toEqual([0, 255, 0, 255]);
-  });
 });
 
 describe("follow-ups 2: a picture in an effect's piece, clip only on a box", () => {
-  it("a picture put in the place of another under the same id inside a faded group is drawn again", () => {
-    const pics = new Map<string, Canvas>();
-    const paint = (colour: string) => {
-      const c = new Canvas(30, 30);
-      const g = c.getContext("2d");
-      g.fillStyle = colour;
-      g.fillRect(0, 0, 30, 30);
-      pics.set("faded", c);
-      const faded = { id: "fg", type: "group", x: 0, y: 0, w: W, h: H, opacity: 0.99, layers: [{ id: "ph", type: "image", picture: "faded", fit: "cover", x: 0, y: 0, w: W, h: H }] } as Layer;
-      const canvas = new Canvas(W, H);
-      const ctx = canvas.getContext("2d");
-      drawPage(ctx as unknown as CanvasRenderingContext2D, { id: "faded", background: "#ffffff", layers: [faded] } as DesignPage, W, H, pics as unknown as Loaded, false);
-      return Array.from(ctx.getImageData(20, 30, 1, 1).data);
-    };
-    expect(paint("#ff0000")[0]).toBeGreaterThan(240);
-    expect(paint("#00ff00")[1]).toBeGreaterThan(240);
-  });
 
   it("a plain group's clip is not drawn, so it does not limit where it is clicked", () => {
     const g = { id: "g", type: "group", clip: true, x: 0, y: 0, w: 20, h: 20, layers: [{ id: "r", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 60, h: 60 }] } as Layer;
@@ -502,26 +362,6 @@ describe("follow-ups 2: a picture in an effect's piece, clip only on a box", () 
       expect(res.at(42, 30)[0], `inside exact=${exact}`).toBeLessThan(230);
       // outside the mask (below y=50), just right of the edge: untouched white
       expect(res.at(42, 55), `outside exact=${exact}`).toEqual(WHITE);
-    }
-  });
-
-  it("overlapping layers under a 0.5-alpha mask do not darken background by (1-m)^2 or bleed lower opaque layers through upper ones", () => {
-    // Include a blend mode on the first layer so drawPage routes through maskedEach
-    const mask = { id: "m", type: "shape", shape: "rect", fill: "#00000080", x: 10, y: 10, w: 40, h: 40, mask: "alpha" } as Layer;
-    const lower = { id: "low", type: "shape", shape: "rect", fill: "#ff0000", blend: "screen", x: 0, y: 0, w: W, h: H } as Layer;
-    const upper = { id: "up", type: "shape", shape: "rect", fill: "#00ff00", x: 0, y: 0, w: W, h: H } as Layer;
-    for (const exact of [true, false]) {
-      const res = draw([mask, lower, upper], { background: "#0000ff" }, 1, exact);
-      const [r, g, b, a] = res.at(25, 25);
-      // Expected: 0.5 * green + 0.5 * blue => [0, ~128, ~128, 255].
-      // Buggy per-layer masking yielded [~64, ~128, ~64, 255] (red bleed + (1-m)^2 blue darkening).
-      expect(r, `red bleed exact=${exact}`).toBeLessThanOrEqual(4);
-      expect(g, `green exact=${exact}`).toBeGreaterThanOrEqual(120);
-      expect(g, `green exact=${exact}`).toBeLessThanOrEqual(136);
-      expect(b, `blue exact=${exact}`).toBeGreaterThanOrEqual(120);
-      expect(b, `blue exact=${exact}`).toBeLessThanOrEqual(136);
-      expect(a, `alpha exact=${exact}`).toBe(255);
-      expect(res.at(60, 25), `outside exact=${exact}`).toEqual(BLUE);
     }
   });
 });

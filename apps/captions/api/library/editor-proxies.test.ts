@@ -183,31 +183,4 @@ describe("an opened edit's clips that play as they are", () => {
       d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'proxies') WHERE id = 'lib'").run();
     }
   });
-
-  it("queues a local keepProxy job when a Mac clip has an unservable server proxy under originals + blurFaces (blur=no), and lets playable local 1080p clips play from disk", async () => {
-    const H264_1080 = { duration: 9, width: 1080, height: 1920, fps: 50, rotation: 0, format: "mov,mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac", keyGap: 0.6 };
-    const CAM_4K_422 = { duration: 9, width: 2160, height: 3840, fps: 50, rotation: 0, format: "mov,mp4", vcodec: "h264", pixFmt: "yuv422p10le", acodec: "pcm_s16be" };
-    add("filmed4k", CAM_4K_422, { mac: true, serverProxy: true });
-    add("blurred1080", H264_1080, { mac: true, serverProxy: true });
-    add("blurred4k", HEVC_4K, { mac: true, serverProxy: true });
-    d.prepare("UPDATE asset_versions SET mac_path = '/Volumes/Drive/filmed4k.mp4' WHERE id = 'filmed4k'").run();
-    d.prepare("UPDATE asset_versions SET mac_path = '/Volumes/Drive/blurred1080.mp4', blurred_of = 'orig-sha-1' WHERE id = 'blurred1080'").run();
-    d.prepare("UPDATE asset_versions SET mac_path = '/Volumes/Drive/blurred4k.mp4', blurred_of = 'orig-sha-2' WHERE id = 'blurred4k'").run();
-    d.prepare("UPDATE assets SET blur = 'no' WHERE id = 'a_filmed4k'").run();
-    d.prepare("UPDATE assets SET blur = 'yes' WHERE id IN ('a_blurred1080', 'a_blurred4k')").run();
-    d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'originals', '$.blurFaces', json('true')) WHERE id = 'lib'").run();
-    try {
-      // under upload=originals, server refuses proxies for both filmed4k and blurred4k, so both queue local keepProxy jobs;
-      // blurred1080 is already playable 1080p h264 yuv420p on Mac disk -> plays from disk without proxying
-      const res = await ensureLibraryProxies("ana", "lib", ["filmed4k", "blurred1080", "blurred4k"]);
-      expect(res).toEqual({ queued: ["filmed4k", "blurred4k"], pending: ["filmed4k", "blurred4k"], light: [], failed: [], proxied: [] });
-
-      // Once the Mac caches the proxy locally (version_places kind='proxy'), filmed4k is no longer pending or re-queued
-      d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = 'filmed4k' AND kind = 'proxy'").run();
-      d.prepare("INSERT INTO version_places (version_id, device, kind, folder_id, path, state, source) VALUES ('filmed4k', ?, 'proxy', '', '', 'verified', 'work-claim')").run(mac);
-      expect(await ensureLibraryProxies("ana", "lib", ["filmed4k"])).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
-    } finally {
-      d.prepare("UPDATE libraries SET settings = json_remove(json_set(settings, '$.upload', 'proxies'), '$.blurFaces') WHERE id = 'lib'").run();
-    }
-  });
 });

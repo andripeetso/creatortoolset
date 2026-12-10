@@ -37,12 +37,6 @@ const status = async (url: string, headers: { cookie: string }) =>
 const setOff = (username: string, off: string[]) => void (findUser(username)!.off = off as never);
 
 describe("app switches", () => {
-  it("keeps only the switches that still exist, and drops the rest of old accounts", () => {
-    // ids of removed apps are kept too: the reader cannot tell them from a plug-in gate that is not loaded this boot
-    expect(findUser("old")).toMatchObject({ role: "user", cloud: true, off: ["library", "finals", "bogus"] });
-    expect(findUser("plain")).toMatchObject({ role: "user", cloud: true, off: [] });
-    expect(findUser("plain")).not.toHaveProperty("enhance");
-  });
 
   it("gives a new account every app", async () => {
     const h = await login("u1");

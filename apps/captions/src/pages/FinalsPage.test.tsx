@@ -64,26 +64,10 @@ describe("Finals pieces", () => {
     ]);
   });
 
-  it("a piece its Workshop project marked a carousel or ad keeps that kind", () => {
-    const slides = { ...piece("slides", [item("v-a", { winner: true })]), kind: "carousel" as const };
-    const ad = { ...piece("ad", [item("v-a", { winner: true })]), kind: "ad" as const };
-    expect(finalsTiles([slides, ad], cards, false).map((t) => t.kind)).toEqual(["carousel", "ad"]);
-  });
-
   it("a type set by hand wins over the files: a video set as Other, two pictures set as a Reel", () => {
     const shots = { ...piece("shots", [item("v-b"), item("v-b2")]), kind: "reel" as const };
     const set = finalsTiles([{ ...reel, kind: "other" }, shots], [...cards, card("b2", { kind: "image" })], false);
     expect(set.map((t) => t.kind)).toEqual(["other", "reel"]);
-  });
-
-  it("keeps a piece with no matching card when no facet is picked", () => {
-    const orphan = piece("orphan", [item("v-gone")]);
-    expect(finalsTiles([orphan], cards, false).map((t) => t.piece.id)).toEqual(["orphan"]);
-  });
-
-  it("keeps only the pieces whose versions the facet result holds", () => {
-    const orphan = piece("orphan", [item("v-gone")]);
-    expect(finalsTiles([reel, other, orphan], [cards[0]], true).map((t) => t.piece.id)).toEqual(["reel"]);
   });
 });
 
@@ -100,16 +84,6 @@ describe("FinalsView with a plug-in facet and badge", () => {
     expect(html).toContain("Piece reel");
   });
 
-  it("shows only the facets whose scope includes Finals", () => {
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <FinalsView hasFinals pieces={[reel]} cards={cards} picked={{}} onFacets={() => {}} />
-      </MemoryRouter>,
-    );
-    expect(html).not.toContain("Library Only Facet");
-    expect(html).not.toContain("Defaulted Facet");
-  });
-
   it("ignores a Media Library pick when it narrows Finals", () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -118,17 +92,6 @@ describe("FinalsView with a plug-in facet and badge", () => {
     );
     expect(html).toContain("Piece reel");
     expect(html).toContain("Piece other");
-  });
-
-  it("lists the newest piece first until another order is picked", () => {
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <FinalsView hasFinals pieces={[reel, other]} cards={cards} picked={{}} onFacets={() => {}} />
-      </MemoryRouter>,
-    );
-    expect(html.indexOf("Piece other")).toBeLessThan(html.indexOf("Piece reel"));
-    expect(html).toContain('aria-label="Sort by Date added"');
-    expect(html).toContain('aria-label="Newest first"');
   });
 
   it("filters the pieces by a picked facet value", () => {

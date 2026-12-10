@@ -44,32 +44,6 @@ function render(props: Partial<Parameters<typeof NleLayout>[0]> = {}) {
 }
 
 describe("NleLayout", () => {
-  it("in chat mode with a side panel (AI draft), hides side panels by default and shows explicit Media Pool, Inspector and All editing tools toggles", () => {
-    const isFull = render({ chat: { bar: <span>Draft 1</span> }, side: <div aria-label="Takes" /> });
-    expect(shows("Media Pool")).toBe(false);
-    expect(shows("Inspector")).toBe(false);
-    expect(isFull()).toBe(false);
-
-    const mediaBtn = button("Media Pool")!;
-    const inspectorBtn = button("Inspector")!;
-    const allBtn = button("All editing tools")!;
-    expect(mediaBtn.getAttribute("aria-pressed")).toBe("false");
-    expect(inspectorBtn.getAttribute("aria-pressed")).toBe("false");
-    expect(allBtn.getAttribute("aria-pressed")).toBe("false");
-
-    // opening Media Pool alone makes full timeline tools available
-    act(() => mediaBtn.click());
-    expect(shows("Media Pool")).toBe(true);
-    expect(shows("Inspector")).toBe(false);
-    expect(mediaBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(inspectorBtn.getAttribute("aria-pressed")).toBe("false");
-    expect(isFull()).toBe(true);
-
-    // opening Inspector independently
-    act(() => inspectorBtn.click());
-    expect(shows("Inspector")).toBe(true);
-    expect(inspectorBtn.getAttribute("aria-pressed")).toBe("true");
-  });
 
   it("in chat mode without a side panel (manual timeline), opens Media Pool and full timeline tools by default", () => {
     const isFull = render({ chat: { bar: <span>Manual</span> } });

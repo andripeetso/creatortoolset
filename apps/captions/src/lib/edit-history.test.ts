@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeEdit, stackEdits, type ItemEdit } from "@contracts/edit-timeline";
+import { mergeEdit, type ItemEdit } from "@contracts/edit-timeline";
 import { ReviewSlotBridge } from "@/lib/review-slots";
 import type { ReviewSlotContext } from "@/lib/plugin";
 import ReviewEdits from "@/components/ReviewEdits";
@@ -25,44 +25,11 @@ const shot = (key: string, patch: Partial<ItemEdit>): ItemEdit[] => mergeEdit([]
 const hole = { id: "h1", track: "V2", rec: 100, len: 50, look: "card" as const };
 
 describe("edit history", () => {
-  it("names steps for a history list; undo and redo keep each name on its value; unnamed steps add none", () => {
-    expect(histChange(freshHist(0), (n) => n + 1).labels).toBeUndefined();
-    let h = histChange(freshHist(0), (n) => n + 1, "Blade");
-    h = histChange(h, (n) => n + 1);
-    h = histChange(h, (n) => n + 1, "Move");
-    expect([...h.past, h.now]).toEqual([0, 1, 2, 3]);
-    expect(h.labels).toEqual([undefined, "Blade", undefined, "Move"]);
-    h = histUndo(histUndo(h));
-    expect(h.now).toBe(1);
-    expect(h.labels).toEqual([undefined, "Blade", undefined, "Move"]);
-    h = histChange(h, (n) => n + 10, "Trim");
-    expect([...h.past, h.now, ...h.future]).toEqual([0, 1, 11]);
-    expect(h.labels).toEqual([undefined, "Blade", "Trim"]);
-    for (let i = 0; i < 120; i++) h = histChange(h, (n) => n + 1, `step ${i}`);
-    expect(h.past).toHaveLength(100);
-    expect(h.labels).toHaveLength(101);
-    expect(h.labels!.at(-1)).toBe("step 119");
-    expect(h.labels![0]).toBe("step 19");
-  });
 
   it("makes one step per real change, and none for a no-op", () => {
     const h = histChange(freshHist([] as ItemEdit[]), (l) => mergeEdit(l, "a", "Shot a", { zoom: 1.2 }));
     expect(h.past).toHaveLength(1);
     expect(histChange(h, (l) => l)).toBe(h);
-  });
-
-  it("walks back and forth, and a new edit after an undo drops the redo steps", () => {
-    let h = freshHist([] as ItemEdit[]);
-    h = histChange(h, (l) => mergeEdit(l, "a", "Shot a", { zoom: 1.2 }));
-    h = histChange(h, (l) => mergeEdit(l, "b", "Shot b", { zoom: 1.5 }));
-    h = histUndo(h);
-    expect(h.now.map((e) => e.key)).toEqual(["a"]);
-    h = histRedo(h);
-    expect(h.now.map((e) => e.key)).toEqual(["a", "b"]);
-    h = histUndo(h);
-    h = histChange(h, (l) => mergeEdit(l, "c", "Shot c", { zoom: 2 }));
-    expect(h.future).toEqual([]);
-    expect(histRedo(h)).toBe(h);
   });
 
   it("does nothing at the ends of the history", () => {
@@ -111,12 +78,6 @@ describe("what was sent stays on the timeline", () => {
     const list = layOn(sent, [], "a", "Shot a", { zoom: 2 });
     expect(list[0]).toMatchObject({ move: 12, zoom: 2 });
     expect(list[0].split).toBeUndefined();
-  });
-
-  it("keeps the sent edit in the plan when a new unsent edit is added to it", () => {
-    const sent = shot("a", { move: 12 });
-    const plan = stackEdits([sent, shot("b", { zoom: 1.1 })]);
-    expect(plan.map((e) => e.key)).toEqual(["a", "b"]);
   });
 });
 

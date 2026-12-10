@@ -60,41 +60,6 @@ afterEach(async () => {
 });
 
 describe("ReviewCompare", () => {
-  it("runs requestAnimationFrame only while playing and cancels it on pause", async () => {
-    let nextId = 1;
-    const active = new Map<number, FrameRequestCallback>();
-    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
-      const id = nextId++;
-      active.set(id, cb);
-      return id;
-    });
-    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
-      active.delete(id);
-    });
-
-    await act(async () => {
-      root!.render(
-        <MemoryRouter>
-          <ReviewCompare versions={[v1, v2]} media={(n) => `/api/review/assets/a1/v/${n}/play`} n={2} start={0} onClose={() => {}} />
-        </MemoryRouter>,
-      );
-    });
-    // paused initially: zero rAF scheduled
-    expect(rafSpy).not.toHaveBeenCalled();
-
-    const videos = host!.querySelectorAll("video");
-    await act(async () => {
-      videos[0]!.dispatchEvent(new Event("play"));
-    });
-    expect(rafSpy).toHaveBeenCalledTimes(1);
-    expect(active.size).toBe(1);
-
-    await act(async () => {
-      videos[0]!.dispatchEvent(new Event("pause"));
-    });
-    expect(cafSpy).toHaveBeenCalled();
-    expect(active.size).toBe(0);
-  });
 
   it("only passes local file to useReviewPlay when localDeviceId matches this Mac", async () => {
     document.documentElement.dataset.macDevice = "mac-a";

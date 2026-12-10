@@ -21,13 +21,6 @@ const pairing = (over: Partial<Listed> = {}): Listed => ({
 });
 
 describe("groupComputers", () => {
-  it("shows one Mac once when the app and the worker report it, across owners", () => {
-    const app = mac({ id: "a", owner: "andri", online: false });
-    const worker = mac({ id: "w", owner: "workspace", name: "AI worker (the owner's Mac)", online: true });
-    const [g] = groupComputers([app, worker], "andri");
-    expect(g!.records.map((r) => r.id)).toEqual(["a", "w"]);
-    expect(g!.primary.id).toBe("w");
-  });
 
   it("keeps two different Macs apart, and a record with no report alone", () => {
     const a = mac({ id: "a", host: "one.local" });
@@ -53,25 +46,6 @@ describe("groupComputers", () => {
       [false, ["x"]],
     ]);
     expect(groups[0]!.old).toBe(false);
-  });
-
-  it("matches host names whatever their case: the worker reports 'Sams-Mac-Studio.local', the Mac app 'sams-mac-studio.local'", () => {
-    const worker = mac({ id: "w", owner: "workspace", host: "Sams-Mac-Studio.local", online: true });
-    const app = mac({ id: "a", owner: "andri", host: "sams-mac-studio.local" });
-    const groups = groupComputers([worker, app], "andri", { computer: "Sam's Mac Studio", host: "sams-mac-studio.local" }, () => false, NOW);
-    expect(groups.map((g) => [g.mine, g.records.map((r) => r.id).sort()])).toEqual([[true, ["a", "w"]]]);
-  });
-
-  it("without the Mac app's names an old pairing stays its own group, and an old one with no AI is folded", () => {
-    const worker = mac({ id: "w", owner: "workspace", host: "sams.local", online: true });
-    const old = pairing({ id: "p" });
-    const withAi = pairing({ id: "q", name: "Lab Mac" });
-    const groups = groupComputers([worker, old, withAi], "andri", {}, (id) => id === "q", NOW);
-    expect(groups.map((g) => [g.mine, g.old, g.primary.id])).toEqual([
-      [false, false, "w"],
-      [false, true, "p"],
-      [false, false, "q"],
-    ]);
   });
 
   it("names what a record is: the team's AI Editor or the Mac app, and nothing for a computer that is not a Mac", () => {

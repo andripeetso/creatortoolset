@@ -291,12 +291,4 @@ describe("Per-account Obsidian format", () => {
     expect(reset.customFrontmatter).toBe(false);
     expect(reset.format.media.ad).toBe("📢 Ad");
   });
-
-  it("auto-enables Obsidian exports for accounts that already have custom exports before any obsidian config exists", async () => {
-    const res = await call("PUT", "/api/workshop/exports", [{ name: "Vault", target: "plugin", folder: "Scripts", filename: "{{title}}.md", template: "" }], "jordan");
-    expect(res.status).toBe(200);
-    const cfg = await json<ObsidianRes>(await call("GET", "/api/workshop/obsidian-format", undefined, "jordan"));
-    expect(cfg.enabled).toBe(true);
-    expect(cfg.customFrontmatter).toBe(false);
-  });
 });

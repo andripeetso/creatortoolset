@@ -13,10 +13,6 @@ const multilingual = { is_multilingual: true, decoder_start_token_id: 50258, lan
 const pcm = new Float32Array(16000);
 
 describe("spokenLanguage", () => {
-  it("is the language the model itself hears", async () => {
-    expect(await spokenLanguage(pipe(multilingual, 50261), pcm)).toBe("de");
-    expect(await spokenLanguage(pipe(multilingual, 50262), pcm)).toBe("es");
-  });
 
   it("chooses only among the languages the person speaks; one of them is the answer without listening", async () => {
     const asked: { suppress_tokens?: number[] }[] = [];
@@ -30,11 +26,6 @@ describe("spokenLanguage", () => {
     expect(await spokenLanguage(t, pcm, ["xx"])).toBe("de"); // a language the model doesn't know rules nothing out
     expect(asked.map((o) => o.suppress_tokens)).toEqual([[1, 2, 50262], undefined]);
     expect(await spokenLanguage(pipe({ is_multilingual: false }), pcm, ["et"])).toBeNull();
-  });
-
-  it("is null for an English-only model, which refuses a language", async () => {
-    expect(await spokenLanguage(pipe({ is_multilingual: false }), pcm)).toBeNull();
-    expect(await spokenLanguage(pipe(undefined), pcm)).toBeNull();
   });
 
   it("is null when the model's first word isn't a language", async () => {

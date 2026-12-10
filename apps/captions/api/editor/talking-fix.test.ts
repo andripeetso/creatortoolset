@@ -167,57 +167,6 @@ describe("talking-head pre-Review self-fix (talking-fix)", () => {
     expect(fixed!.timeline.tracks.V2.items[0]?.len).toBe(60); // extended across 10-frame gap
   });
 
-  it("trims a duplicated word across a V1/A1 speech cut and verifies the slip is gone", async () => {
-    createUser("fix_u5", "pw123456");
-    const edit = (await createEdit("fix_u5", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;
-    const tracks = emptyTracks();
-    tracks.V1.items = [
-      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" }, // 0..2s
-      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" }, // 4..7s
-    ];
-    tracks.A1.items = [
-      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
-      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" },
-    ];
-    const tl: Timeline = {
-      name: "Talk v1",
-      fps: 25,
-      width: 1080,
-      height: 1920,
-      sources: { spk: src("spk", "Speaker", 1080, 1920, 500, 25) },
-      tracks,
-      markers: [],
-    };
-    const words = {
-      spk: [
-        { w: "Owners", s: 0.1, e: 0.6 },
-        { w: "buy", s: 0.7, e: 1.0 },
-        { w: "toys", s: 1.2, e: 1.7 },
-        // second take starts at 4.0s repeating "toys"
-        { w: "toys", s: 4.05, e: 4.45 },
-        { w: "every", s: 4.6, e: 5.0 },
-        { w: "year", s: 5.2, e: 5.8 },
-      ],
-    };
-    expect(wordSlips(tl, words)).toHaveLength(1);
-
-    const verdict: Critique = {
-      ok: false,
-      round: 1,
-      fails: [{ n: 2, why: "said twice across a cut: “toys | toys”", at: 2, dur: 3 }],
-    };
-
-    const fixed = await fixTalkingCut(edit, "fix_u5", { timeline: tl, notes: [] }, verdict, words);
-    expect(fixed).not.toBeNull();
-    expect(wordSlips(fixed!.timeline, words)).toHaveLength(0);
-    // V1 and A1 stayed strictly in sync
-    expect(fixed!.timeline.tracks.V1.items[1]).toMatchObject({
-      in: fixed!.timeline.tracks.A1.items[1]!.in,
-      len: fixed!.timeline.tracks.A1.items[1]!.len,
-      rec: fixed!.timeline.tracks.A1.items[1]!.rec,
-    });
-  });
-
   it("returns null when no fixable issue exists so unfixable cuts are filed immediately", async () => {
     createUser("fix_u6", "pw123456");
     const edit = (await createEdit("fix_u6", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;

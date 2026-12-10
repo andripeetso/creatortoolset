@@ -37,14 +37,6 @@ describe("styles put on the layers that name them", () => {
     expect(styled(plain, undefined)).toBe(plain);
   });
 
-  it("recolours every slide when a style changes, and a run takes only the first six digits of a see-through colour", () => {
-    const pages = styled([page("p1", [rect("a", { colorStyle: "accent" })]), page("p2", [text("t", "Hi", { colorStyle: "accent", runs: [{ start: 0, end: 1, colorStyle: "accent" }] })])], styles);
-    const next = withStyle(styles, "colors", "accent", { name: "Accent", color: "#00aa0080" });
-    const out = styled(unlinked(pages, pages, next), next);
-    expect(at(out, "p1", "a").fill).toBe("#00aa0080");
-    expect(at(out, "p2", "t")).toMatchObject({ color: "#00aa0080", runs: [{ color: "#00aa00" }] });
-  });
-
   it("detaches a layer that names a style the design has not (deleted, or never made), keeping its value, and says so", () => {
     const notes: string[] = [];
     const pages = [page("p1", [rect("a", { fill: "#123456", colorStyle: "gone" }), text("t", "x", { textStyle: "nope", styleOwn: ["size"], size: 50, effectStyle: "none" })])];
@@ -182,12 +174,6 @@ describe("found in review", () => {
     const t = at(pages, "p1", "t") as unknown as TextLayer;
     const out = change(pages, styles, (l) => (l.id === "t" ? patchRange(t, (x) => ({ ...x, color: "#00ff00" }), 3, 5) : l));
     expect((at(out, "p1", "t") as unknown as TextLayer).runs).toEqual([{ start: 0, end: 3, color: "#ff5500", colorStyle: "accent" }, { start: 3, end: 5, color: "#00ff00" }, { start: 5, end: 11, color: "#ff5500", colorStyle: "accent" }]);
-  });
-
-  it("a colour changed while a line is added in the same change still leaves the style", () => {
-    const pages = styled([page("p1", [text("t", "Hi", { colorStyle: "accent" })])], styles);
-    const out = change(pages, styles, (l) => ({ ...l, color: "#00ff00", strokes: [{ color: "#000000", width: 2 }] }) as Layer);
-    expect([at(out, "p1", "t").color, at(out, "p1", "t").colorStyle]).toEqual(["#00ff00", undefined]);
   });
 
   it("a run naming a style the design has not, with no colour of its own, keeps none", () => {

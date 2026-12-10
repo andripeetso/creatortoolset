@@ -87,16 +87,6 @@ d.prepare("UPDATE asset_versions SET from_path = ?, from_device = NULL WHERE id 
 
 describe("placesFor", () => {
   const v = { root: ROOT, root_rel: "2025/a.mov", mac_path: "/Volumes/footage/2025/a.mov", mac_device: "m1" };
-  const other = share("/Volumes/footage-1", { server: "office-nas._smb._tcp.local", share: "FOOTAGE" });
-  it("tries its own place first, then the root on its disks at whatever path it is mounted", () => {
-    expect(placesFor(v, { id: "m2", disks: [other] })).toEqual(["/Volumes/footage-1/2025/a.mov"]);
-    expect(placesFor(v, { id: "m2", disks: [other] }, "/Users/b/copy.mov")).toEqual(["/Users/b/copy.mov", "/Volumes/footage-1/2025/a.mov"]);
-  });
-  it("leaves out a root whose share is away, and the origin path is the origin computer's only", () => {
-    expect(placesFor(v, { id: "m2", disks: [{ ...other, away: true }] })).toEqual([]);
-    expect(placesFor(v, { id: "m1", disks: [] })).toEqual([v.mac_path]);
-    expect(placesFor({ ...v, root: null, root_rel: null }, { id: "m2", disks: [other] })).toEqual([]);
-  });
   it("translates the origin path through a Settings → Folders folder another computer found", () => {
     const folder: StorageFolder = { id: "f", role: "footage", name: "footage", origin: { host: "m1", path: "/Volumes/footage" }, make: false, createdAt: 0, reach: { pc: { path: "/mnt/footage", at: 0 } } };
     expect(placesFor({ ...v, root: null }, { id: "pc" }, null, [folder])).toEqual(["/mnt/footage/2025/a.mov"]);

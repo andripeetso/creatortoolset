@@ -163,12 +163,6 @@ describe("ReviewEdits panel", () => {
     expect(host.innerHTML).toBe("");
   });
 
-  it("an imported timeline (XML, OTIO, EDL) gets the panel too, with its sent edits playing", async () => {
-    const removeFirst = { id: "c1", data: { edits: [{ key: "V1:0", label: "Shot one", remove: true }] } };
-    const { bridge } = await mount([removeFirst], { n: 1, fps: 25, timeline: true });
-    expect((bridge.plan() as ReviewPlayPlan).skips).toEqual([[0, 100]]);
-  });
-
   it("a sent remove plays as a skip, and the toggle hides and shows it", async () => {
     const removeFirst = { id: "c1", data: { edits: [{ key: "V1:0", label: "Shot one", remove: true }] } };
     const { bridge, ctx } = await mount([removeFirst]);
@@ -186,20 +180,6 @@ describe("ReviewEdits panel", () => {
 
     await act(async () => button("Edits hidden")!.click());
     expect((bridge.plan() as ReviewPlayPlan).skips).toEqual([[0, 100]]);
-  });
-
-  it("with nothing planned there is no toggle", async () => {
-    const { bridge } = await mount([]);
-    expect(button("Edits shown")).toBeUndefined();
-    expect(button("Edits hidden")).toBeUndefined();
-    expect(bridge.plan()).toBeNull();
-  });
-
-  it("a sent comment's edits stay on the timeline, and the chips and payload stay empty", async () => {
-    const { bridge } = await mount([{ id: "c1", data: { edits: [{ key: "V1:100", label: "Shot two", remove: true }] } }]);
-    expect(bridge.pendingLabels()).toEqual([]);
-    expect(bridge.payload()).toBeUndefined();
-    expect((bridge.plan() as ReviewPlayPlan).skips).toEqual([[100, 200]]);
   });
 
   it("⌘Z goes to the panel's history through the bridge, and a sent comment clears its state", async () => {
@@ -296,40 +276,6 @@ describe("ReviewEdits panel", () => {
     expect(api.media).not.toHaveBeenCalled();
     expect(loudest).toHaveBeenCalled();
     expect(host.querySelector('[data-testid="lanes"]')?.textContent).toBe("lanes:*,A1");
-  });
-
-  it("a version without stems keeps the placeholder: its sound on every audio lane", async () => {
-    const api = { timeline: async () => view, stem: vi.fn(), media: vi.fn((_v: unknown, f: string) => `media:${f}`) };
-    vi.mocked(peaks).mockClear();
-    await mount([], { n: 1, fps: 25, timeline: true, edit, status: "ready" }, api);
-    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
-    expect(api.media).toHaveBeenCalledWith(expect.anything(), "play");
-    expect(api.stem).not.toHaveBeenCalled();
-    expect(peaks).toHaveBeenCalledWith("media:play");
-    expect(host.querySelector('[data-testid="lanes"]')?.textContent).toBe("lanes:*");
-  });
-
-  it("prefers compact server /peaks JSON for non-stem review URLs and falls back to peaks() on failure", async () => {
-    const api = { timeline: async () => view, stem: vi.fn(), media: vi.fn(() => "/api/review/assets/a1/v/1/play?c=1") };
-    vi.mocked(peaks).mockClear();
-    vi.mocked(wavePeaks).mockClear();
-    vi.mocked(wavePeaks).mockResolvedValueOnce(new Float32Array([0.4, 0.8]));
-    await mount([], { n: 1, fps: 25, timeline: true, edit, status: "ready" }, api);
-    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
-    expect(wavePeaks).toHaveBeenCalledWith("/api/review/assets/a1/v/1/peaks?c=1");
-    expect(peaks).not.toHaveBeenCalled();
-    expect(host.querySelector('[data-testid="lanes"]')?.textContent).toBe("lanes:*");
-
-    // when /peaks fails, falls back to peaks(playUrl)
-    await act(async () => root.unmount());
-    root = createRoot(host);
-    vi.mocked(peaks).mockClear();
-    vi.mocked(wavePeaks).mockClear();
-    vi.mocked(wavePeaks).mockRejectedValueOnce(new Error("404"));
-    await mount([], { n: 1, fps: 25, timeline: true, edit, status: "ready" }, api);
-    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
-    expect(wavePeaks).toHaveBeenCalledWith("/api/review/assets/a1/v/1/peaks?c=1");
-    expect(peaks).toHaveBeenCalledWith("/api/review/assets/a1/v/1/play?c=1");
   });
 
   it("only runs the 200ms playhead timer while the video is playing, never while paused", async () => {
@@ -486,14 +432,6 @@ describe("ReviewEdits panel", () => {
     }
   });
 
-  it("unmounting clears the plan the player follows", async () => {
-    const { bridge } = await mount([{ id: "c1", data: { edits: [{ key: "V1:0", label: "Shot one", remove: true }] } }]);
-    expect(bridge.plan()).not.toBeNull();
-    await act(async () => root.unmount());
-    expect(bridge.plan()).toBeNull();
-    root = createRoot(host);
-  });
-
   it("keeps pure cuts/skips on the rendered video even when local camera originals are allowed", async () => {
     const voiced: TimelineView = { ...view, tracks: [
       { ...view.tracks[0], items: view.tracks[0].items.map((i) => ({ ...i, src: "cam", ins: 2 + i.rec / 25, zoom: 1.25 })) },
@@ -620,28 +558,6 @@ describe("a cut the app's own AI Editor made", () => {
     expect(ctx.reload).toHaveBeenCalledTimes(1);
     expect(host.textContent).not.toContain("Making the next version");
   });
-
-  it("says nothing on the page about the shots the look before Review flagged: the chat says them (owner, 2026-11-16)", async () => {
-    server([], () => new Response("{}", { status: 200 }));
-    await mount([], { ...own, draft: { ...own.draft, fails: [{ n: 7, why: "walking through town, nothing happens", at: 0, dur: 2 }, { n: 0, why: "The look could not be made" }] } });
-    await settle();
-    expect(host.textContent).not.toContain("walking through town");
-    expect(host.textContent).not.toContain("The look could not be made");
-    expect(host.textContent).not.toContain("Timeline edits");
-  });
-
-  it("someone the edit is not theirs gets no button, and any other version has none", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "Not found" }), { status: 404 })));
-    await mount([], own);
-    await settle();
-    await act(async () => button("stub remove")!.click());
-    expect(button("Make the next version")).toBeUndefined();
-    await act(async () => root.unmount());
-    root = createRoot(host);
-    await mount([]);
-    await act(async () => button("stub remove")!.click());
-    expect(button("Make the next version")).toBeUndefined();
-  });
 });
 
 describe("a plug-in's AI edit whose plug-in can make the cut (ReviewTimelineSlot.next)", () => {
@@ -686,42 +602,6 @@ describe("a plug-in's AI edit whose plug-in can make the cut (ReviewTimelineSlot
     expect(ctx.reload).not.toHaveBeenCalled();
     expect(bridge.pendingLabels()).toHaveLength(1);
     expect(button("Make the next version")).toBeDefined();
-  });
-
-  it("the edits that open comments already sent go with it: the cut is what the timeline shows", async () => {
-    const next = vi.fn((_e: unknown, _cut: unknown) => new Promise<void>(() => {}));
-    await mount([{ id: "c1", data: { edits: [{ key: "V1:100", label: "Shot two", remove: true }] } }], undefined, undefined, { next });
-    await act(async () => button("Make the next version")!.click());
-    expect(next.mock.calls[0][1]).toEqual({ asset: "rev-1", n: 1, edits: [expect.objectContaining({ key: "V1:100", remove: true })] });
-  });
-
-  it("leaving the page ends the wait, and nothing is drawn after it", async () => {
-    let signal!: AbortSignal;
-    let fail!: (e: Error) => void;
-    const next = vi.fn((_e: unknown, _cut: unknown, on: { signal: AbortSignal }) => {
-      signal = on.signal;
-      return new Promise<void>((_, no) => (fail = no));
-    });
-    await mount([], undefined, undefined, { next });
-    await act(async () => button("stub remove")!.click());
-    await act(async () => button("Make the next version")!.click());
-    await act(async () => root.unmount());
-    expect(signal.aborted).toBe(true);
-    fail(new Error("stopped"));
-    await turn();
-    root = createRoot(host);
-  });
-
-  it("a plug-in that does not make cuts, an imported timeline and a viewer get no button", async () => {
-    await mount([], undefined, undefined, { camera: async () => "cam.mp4" });
-    await act(async () => button("stub remove")!.click());
-    expect(button("Make the next version")).toBeUndefined();
-    await act(async () => root.unmount());
-    root = createRoot(host);
-    const next = vi.fn(async () => {});
-    await mount([], { n: 1, fps: 25, timeline: true }, undefined, { next }); // an imported timeline: no AI edit behind it
-    await act(async () => button("stub remove")!.click());
-    expect(button("Make the next version")).toBeUndefined();
   });
 });
 

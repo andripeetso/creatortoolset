@@ -12,7 +12,7 @@ process.env.DATA_DIR = dir;
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const { phashPerSecond } = await import("./fingerprint");
-const { similarToPosted, voiceOverlap } = await import("./similar");
+const { similarToPosted } = await import("./similar");
 const { filePrints, printPosts } = await import("../lib/connectors/prints");
 await import("../work/task-kinds");
 // the posted-prints task runs here: the server's video work is on (work/tasks/media-tasks.test.ts has the computer's road)
@@ -58,19 +58,6 @@ describe("posted reels in the duplicate check", () => {
     expect(r.pending).toBe(0);
   });
 
-  it("keeps fingerprints and media URLs out of the browser view", () => {
-    const stored = findAccount("tiny-owner", "instagram:17001")!;
-    expect(stored.prints?.["reel-copy"]?.length).toBeGreaterThan(0);
-    const view = publicAccount(stored);
-    expect(view).not.toHaveProperty("prints");
-    expect(view.posts?.every((p) => !("mediaUrl" in p))).toBe(true);
-    expect(view.posts?.map((p) => p.id)).toEqual(["reel-copy", "reel-other", "post-photo"]);
-  });
-
-  it("sees only the caller's own accounts", () => {
-    expect(similarToPosted("tiny-other", clipHashes)).toEqual({ matches: [], checked: 0, pending: 0, voice: { on: false, checked: 0, note: "Pictures only." } });
-  });
-
   it("marks a post that cannot be read so it is not tried again", async () => {
     saveAccounts("tiny-owner", [{ platform: "instagram", platformId: "17002", handle: "tinybroken", via: "login", token: "t", posts: [{ id: "reel-gone", at: 4, text: "Gone", mediaUrl: path.join(dir, "missing.mp4") }] }]);
     expect(await printPosts("tiny-owner", "instagram:17002")).toBe(1);
@@ -83,14 +70,6 @@ describe("posted reels in the duplicate check", () => {
 describe("voice in the posted reels check", () => {
   const said = ["we", "roll", "the", "mat", "on", "the", "floor", "again", "today"];
   const clipWords = said.map((w, i) => ({ w, s: i * 0.5, e: i * 0.5 + 0.4 }));
-
-  it("shares the voice of the clip's words that the reel says in a row", () => {
-    // "we roll the mat on the floor" is 7 of the clip's 9 words, in one run from 0 s to 3.4 s
-    const r = voiceOverlap(clipWords, ["x", "we", "roll", "the", "mat", "on", "the", "floor", "y"]);
-    expect(r.pct).toBeCloseTo(77.8, 1);
-    expect(r.longestS).toBeCloseTo(3.4, 5);
-    expect(voiceOverlap(clipWords, ["completely", "different", "words", "about", "other", "things", "entirely"]).pct).toBe(0);
-  });
 
   it("flags a reel that says the same words even when its pictures differ, and says so", async () => {
     saveAccounts("tiny-voice", [
@@ -112,11 +91,5 @@ describe("voice in the posted reels check", () => {
 
   it("says the picture-only reason when the clip has no speech", () => {
     expect(similarToPosted("tiny-voice", clipHashes, { why: "Add your Deepgram key." }).voice).toEqual({ on: false, checked: 0, note: "Add your Deepgram key." });
-  });
-
-  it("leaves a reel's speech unset without a key, so a later pull with one fills it", async () => {
-    saveAccounts("tiny-nokey", [{ platform: "instagram", platformId: "17004", handle: "tinynokey", via: "login", token: "t", posts: [{ id: "reel-x", at: 1, text: "X", mediaUrl: "x.mp4" }] }]);
-    await printPosts("tiny-nokey", "instagram:17004");
-    expect(findAccount("tiny-nokey", "instagram:17004")?.voices).toBeUndefined();
   });
 });

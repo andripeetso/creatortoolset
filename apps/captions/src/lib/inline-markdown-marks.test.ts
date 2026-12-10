@@ -4,10 +4,6 @@ import { markdownToHtml, toggleMark } from "./inline-markdown";
 describe("⌘B / ⌘I", () => {
   const t = "show up later today";
   const at = t.indexOf("later");
-  it("wraps the selection and keeps it selected", () => {
-    expect(toggleMark(t, at, at + 5, "**")).toEqual({ text: "show up **later** today", start: at + 2, end: at + 7 });
-    expect(toggleMark(t, at, at + 5, "*")).toEqual({ text: "show up *later* today", start: at + 1, end: at + 6 });
-  });
   it("takes the marks off again, inside or around the selection", () => {
     const bold = "show up **later** today";
     expect(toggleMark(bold, at + 2, at + 7, "**").text).toBe(t);

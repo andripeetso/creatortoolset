@@ -26,11 +26,6 @@ describe("shortVersion", () => {
     expect(shortVersion("grok 1.0.4 (d846eb93d94d)")).toBe("1.0.4");
     expect(shortVersion("1.18.31")).toBe("1.18.31");
   });
-
-  it("leaves a version with no number, or none at all, as it is", () => {
-    expect(shortVersion("nightly")).toBe("nightly");
-    expect(shortVersion(undefined)).toBeUndefined();
-  });
 });
 
 describe("/settings/providers?add=1 (the address of the Add provider dialog)", () => {

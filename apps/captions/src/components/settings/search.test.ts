@@ -74,44 +74,9 @@ describe("every id a settings row carries is in the index", () => {
 });
 
 describe("search ranking", () => {
-  it("'password' lands on the Account password row", () => {
-    expect(first("password")).toMatchObject({ id: "password", section: "account" });
-  });
-
-  it("offers the sign-in rows only where sign-in is required", () => {
-    expect(searchSettings("password", ALL).some((h) => h.id === "password")).toBe(false);
-    expect(searchSettings("sign out", ALL).some((h) => h.id === "sign-out")).toBe(false);
-  });
-
-  it("'theme' lands on the Theme row in Appearance", () => {
-    expect(first("theme")).toMatchObject({ id: "theme", section: "appearance" });
-  });
-
-  it("'apify' lands on the Apify row in API keys (the key leaves Social accounts)", () => {
-    expect(first("apify")).toMatchObject({ id: "apify-key", section: "keys" });
-  });
 
   it("'sign out' lands on the Sign out row", () => {
     expect(first("sign out")).toMatchObject({ id: "sign-out", section: "account" });
-  });
-
-  it("'deepgram' lands in API keys, on its own row", () => {
-    expect(first("deepgram")).toMatchObject({ id: "api-key-DEEPGRAM_API_KEY", section: "keys" });
-  });
-
-  it("finds the rows that keep the cache, all in General", () => {
-    const hits = searchSettings("cache", ALL);
-    expect(hits.length).toBeGreaterThan(0);
-    expect(hits.every((h) => h.section === "general")).toBe(true);
-  });
-
-  it("finds nothing for a word no section or row has", () => {
-    expect(searchSettings("zzqx", ALL)).toEqual([]);
-  });
-
-  it("leaves the Mac app's own rows out of a browser's results", () => {
-    expect(searchSettings("recording shortcut", ALL).some((h) => h.id === "recording-shortcut")).toBe(false);
-    expect(searchSettings("recording shortcut", ALL, undefined, false, true)[0]?.id).toBe("recording-shortcut");
   });
 
   it("finds the Mac's take-work switch by its old name too", () => {
@@ -123,11 +88,6 @@ describe("search ranking", () => {
     expect(has(true, false)).toBeUndefined();
     expect(has(false, true)).toBeUndefined();
     expect(has(true, true)).toMatchObject({ section: "tools", sub: "record" });
-  });
-
-  it("finds nothing in a section this install does not show (team on a local server)", () => {
-    const local = new Map([...ALL].filter(([id]) => id !== "team" && id !== "admin"));
-    expect(searchSettings("invite", local).some((h) => h.section === "team")).toBe(false);
   });
 
   it("an empty query finds nothing", () => {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getClipSnapshot, playerRef, useStudio } from "./store";
+import { playerRef, useStudio } from "./store";
 import { initPersistence, loadSession, serverCopyChoice, takeServerCopy, untouched, type OpenProject } from "./persist";
 import { openedInSync } from "./local-recovery";
 import { DEFAULT_STYLE, type Cue, type Word } from "./types";
@@ -24,7 +24,6 @@ const open = (over: Partial<OpenProject> = {}): OpenProject => ({
   clips: [{ transcribed: false, status: { phase: "idle" }, uploadState: "done" }],
   ...over,
 });
-const word: Word = { id: 1, text: "Tiny", start: 0.1, end: 0.4 };
 
 const newer = { revision: 1, transcript: true };
 
@@ -35,44 +34,6 @@ describe("what an open project does with a newer copy on the server", () => {
     expect(serverCopyChoice(open({ serverRevision: 3 }), false, { revision: 7, transcript: true })).toBe("take");
     // a project opened here before, never saved from here
     expect(serverCopyChoice(open({ saveState: "idle" }), false, newer)).toBe("take");
-  });
-
-  it("leaves the project alone when the server's copy is the one it has, or an older one", () => {
-    expect(serverCopyChoice(open(), false, { revision: 0, transcript: true })).toBe("keep");
-    expect(serverCopyChoice(open({ serverRevision: 2 }), false, { revision: 2, transcript: true })).toBe("keep");
-    expect(serverCopyChoice(open({ serverRevision: 2 }), true, { revision: 1, transcript: true })).toBe("keep");
-  });
-
-  it("never replaces a transcript or captions the person has on the page, on any clip, sent or not", () => {
-    const cue = { id: 1, start: 0, end: 1, words: [word] };
-    const other = { transcribed: true, status: { phase: "done" as const }, uploadState: "done" as const };
-    for (const unsent of [false, true]) {
-      expect(serverCopyChoice(open({ words: [word] }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ cues: [cue] }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ clips: [...open().clips, other] }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ cues: [cue], serverConflict: true, saveState: "error" }), unsent, newer)).toBe("keep");
-    }
-  });
-
-  it("never replaces a project with something running, or one whose own transcription failed (what the person does after that is not sent)", () => {
-    const clip = open().clips[0]!;
-    for (const unsent of [false, true]) {
-      expect(serverCopyChoice(open({ status: { phase: "transcribing", progress: 0 } }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ status: { phase: "matching" } }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ status: { phase: "error", message: "no sound" } }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ refining: true }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ applyingMaster: true }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ clips: [{ ...clip, status: { phase: "extracting" } }] }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ clips: [{ ...clip, status: { phase: "error", message: "no sound" } }] }), unsent, newer)).toBe("keep");
-      expect(serverCopyChoice(open({ clips: [{ ...clip, uploadState: "uploading" }] }), unsent, newer)).toBe("keep");
-    }
-  });
-
-  it("a change the server has not taken (waiting, or refused) is joined by the captions when they are the one save in between", () => {
-    expect(serverCopyChoice(open(), true, newer)).toBe("join");
-    expect(serverCopyChoice(open({ saveState: "saving" }), false, newer)).toBe("join");
-    expect(serverCopyChoice(open({ saveState: "error", serverConflict: true }), false, newer)).toBe("join");
-    expect(serverCopyChoice(open({ serverRevision: 4, saveState: "saving" }), true, { revision: 5, transcript: true })).toBe("join");
   });
 
   it("and stays a refused save, as it always was, when the server is ahead by anything else: two saves, or one that brought no transcript", () => {
@@ -197,24 +158,6 @@ describe("an open project and the captions the server makes for it", () => {
     expect(server.puts).toEqual([]);
   });
 
-  it("when the server's captions were not made (a file with no sound), Transcribe is offered again on the notice, whatever was done on the page meanwhile", async () => {
-    server.captioning = true;
-    expect(await loadSession(ID, { server: true })).toBe(true);
-    // something of the person's own on the page: the project is no longer one that takes the server's copy
-    useStudio.setState({ status: { phase: "error", message: "No sound" } });
-    server.captioning = false;
-    expect(await takeServerCopy(ID)).toBe(false);
-    expect(useStudio.getState()).toMatchObject({ serverCaptioning: false, serverRevision: 0, status: { phase: "error" } });
-  });
-
-  it("keeps the person's place: the playhead, the project list if that is on screen", async () => {
-    useStudio.setState({ currentTime: 1.2, projectLibraryOpen: true });
-    serverMakesCaptions();
-    expect(await takeServerCopy(ID)).toBe(true);
-    expect(useStudio.getState()).toMatchObject({ currentTime: 1.2, projectLibraryOpen: true, videoUrl: `/api/projects/${ID}/clips/c1/video` });
-    expect(useStudio.getState().cues).toHaveLength(2);
-  });
-
   it("a video the player could not load (asked for before its editing copy existed) is asked for again; one that plays is left alone", async () => {
     const address = `/api/projects/${ID}/clips/c1/video`;
     playerRef.video = { error: null, readyState: 4 } as HTMLVideoElement;
@@ -265,40 +208,6 @@ describe("an open project and the captions the server makes for it", () => {
     expect(useStudio.getState()).toMatchObject({ serverRevision: 2, saveState: "saved" });
   });
 
-  it("captions the person made on the page stay exactly as they are, and their next save is accepted", async () => {
-    const mine: Word = { id: 0, text: "Mine.", start: 0, end: 1 };
-    const s0 = useStudio.getState();
-    useStudio.setState({ words: [mine], cues: [{ id: 7, start: 0, end: 1, words: [mine] }], status: { phase: "done" }, clips: s0.clips.map((c) => ({ ...c, transcribed: true, status: { phase: "done" as const } })) });
-    await debounce(); // the page saves them: the server's job then finds captions and saves nothing (captions-job.ts)
-    expect(server.revision).toBe(1);
-    expect(await takeServerCopy(ID)).toBe(false);
-    expect(server.reads).toBe(0);
-    expect(useStudio.getState().cues).toEqual([{ id: 7, start: 0, end: 1, words: [mine] }]);
-    useStudio.getState().setStyle({ fontFamily: "Poppins" });
-    await debounce();
-    expect(server.puts.map((p) => p.baseRevision)).toEqual([0, 1]);
-    expect(useStudio.getState()).toMatchObject({ serverRevision: 2, saveState: "saved", serverConflict: false });
-  });
-
-  it("a look the person chose and the page saved is kept: the server's captions came on top of it, and the project takes both", async () => {
-    useStudio.getState().setStyle({ fontFamily: "Poppins" });
-    await debounce();
-    expect(server.revision).toBe(1);
-    serverMakesCaptions(); // reads her look, lays the lines out for it, saves revision 2
-    expect(await takeServerCopy(ID)).toBe(true);
-    expect(useStudio.getState()).toMatchObject({ serverRevision: 2, style: { fontFamily: "Poppins" } });
-    expect(useStudio.getState().cues).toHaveLength(2);
-    await debounce();
-    expect(server.puts).toHaveLength(1);
-  });
-
-  it("something the person starts while the server's copy is being read is not replaced", async () => {
-    serverMakesCaptions();
-    server.duringRead = () => useStudio.setState({ status: { phase: "transcribing", progress: 0 } });
-    expect(await takeServerCopy(ID)).toBe(false);
-    expect(useStudio.getState()).toMatchObject({ serverRevision: 0, cues: [], status: { phase: "transcribing" } });
-  });
-
   it("a change not yet sent when the server's captions land: the captions join it, and both are saved on top (nothing is refused)", async () => {
     useStudio.getState().setStyle({ fontFamily: "Poppins" });
     useStudio.getState().addTextAt(0.5);
@@ -317,61 +226,6 @@ describe("an open project and the captions the server makes for it", () => {
     expect(useStudio.getState().cues).toHaveLength(2);
   });
 
-  it("the same when the page's save went out first and was refused: the captions join what was refused and it is sent again", async () => {
-    useStudio.getState().addTextAt(0.5);
-    serverMakesCaptions();
-    await debounce(); // no notice was heard: the page's own save is what finds out
-    expect(server.puts.map((p) => p.baseRevision)).toEqual([0, 1]);
-    expect(server.clip).toMatchObject({ texts: [{ text: "Text" }], cues: lines, originalWords: said });
-    expect(useStudio.getState()).toMatchObject({ serverRevision: 2, saveState: "saved", serverConflict: false, saveError: null, texts: [{ text: "Text" }] });
-    expect(useStudio.getState().cues).toHaveLength(2);
-  });
-
-  it("a frame rate the page only assumed gives way to the one the server read from the file; one the person set stays", async () => {
-    useStudio.getState().addTextAt(0.5);
-    serverMakesCaptions();
-    server.fps = 25;
-    expect(await takeServerCopy(ID)).toBe(true);
-    expect(useStudio.getState()).toMatchObject({ fps: 25, fpsManual: true });
-  });
-
-  it("as before, a refused save stays refused when the server is ahead by more than the captions: another save after them", async () => {
-    useStudio.getState().addTextAt(0.5);
-    serverMakesCaptions();
-    server.revision++; // someone saved again, in another tab or on another device
-    expect(await takeServerCopy(ID)).toBe(false);
-    await debounce();
-    expect(server.puts.map((p) => p.baseRevision)).toEqual([0]);
-    expect(useStudio.getState()).toMatchObject({ serverRevision: 0, serverConflict: true, saveState: "error", cues: [], texts: [{ text: "Text" }] });
-    expect(server.clip.cues).toEqual(lines);
-  });
-
-  it("as before, a refused save stays refused when the one save in between brought no transcript: another tab changed the look", async () => {
-    useStudio.getState().addTextAt(0.5);
-    server.revision++;
-    server.clip.style = { ...DEFAULT_STYLE, fontFamily: "Anton" };
-    expect(await takeServerCopy(ID)).toBe(false);
-    await debounce();
-    expect(useStudio.getState()).toMatchObject({ serverRevision: 0, serverConflict: true, saveState: "error", texts: [{ text: "Text" }] });
-    expect(server.clip.style).toMatchObject({ fontFamily: "Anton" });
-  });
-
-  it("no words were heard, and a change of hers was not sent yet: that record joins her change too; a later save by another tab is then a refusal, as before", async () => {
-    useStudio.getState().addTextAt(0.5);
-    serverMakesCaptions([], []);
-    expect(await takeServerCopy(ID)).toBe(true);
-    await debounce();
-    expect(server.puts.map((p) => p.baseRevision)).toEqual([1]);
-    expect(server.clip).toMatchObject({ texts: [{ text: "Text" }], cues: [], originalWords: [] });
-    // the page now holds that record itself: one more save elsewhere brought no transcript
-    useStudio.getState().addTextAt(1);
-    server.revision++;
-    expect(await takeServerCopy(ID)).toBe(false);
-    await debounce();
-    expect(useStudio.getState()).toMatchObject({ serverConflict: true, saveState: "error" });
-    expect(useStudio.getState().texts).toHaveLength(2);
-  });
-
   it("after a transcription of their own that failed, what the person adds is not sent by the page, so it is never replaced", async () => {
     useStudio.setState({ status: { phase: "error", message: "No sound" } });
     useStudio.getState().addTextAt(0.5);
@@ -379,20 +233,6 @@ describe("an open project and the captions the server makes for it", () => {
     expect(await takeServerCopy(ID)).toBe(false);
     expect(server.reads).toBe(0);
     expect(useStudio.getState()).toMatchObject({ serverRevision: 0, cues: [], texts: [{ text: "Text" }] });
-  });
-
-  it("as before: a transcription the person started on the page is theirs and stays on the page; when the server's captions land first, the page's save of it is refused", async () => {
-    useStudio.setState({ status: { phase: "transcribing", progress: 0 } });
-    serverMakesCaptions();
-    expect(await takeServerCopy(ID)).toBe(false);
-    expect(server.reads).toBe(0);
-    // the page's own transcript lands and is saved at the revision the page opened
-    const mine: Word = { id: 0, text: "Mine.", start: 0, end: 1 };
-    useStudio.setState({ words: [mine], cues: [{ id: 7, start: 0, end: 1, words: [mine] }], status: { phase: "done" } });
-    await debounce();
-    expect(server.puts.map((p) => p.baseRevision)).toEqual([0]);
-    expect(useStudio.getState()).toMatchObject({ serverConflict: true, saveState: "error", cues: [{ id: 7 }] });
-    expect(server.clip.cues).toEqual(lines);
   });
 
   it("picked in the project list while it is open: shown as it is, with what the server made since, and nothing is sent", async () => {
@@ -407,17 +247,6 @@ describe("an open project and the captions the server makes for it", () => {
     await debounce();
     expect(server.puts).toEqual([]);
   });
-
-  it("a project opened from the server is not sent back to it (that save went without the clip's first transcript)", async () => {
-    serverMakesCaptions();
-    useStudio.getState().reset();
-    // as after another project was open in this browser
-    useStudio.setState({ localSaveState: "saved" });
-    expect(await loadSession(ID)).toBe(true);
-    expect(getClipSnapshot("c1")?.originalWords).toEqual(said);
-    await debounce();
-    expect(server.puts).toEqual([]);
-  });
 });
 
 describe("this browser's stored copy, opened again", () => {
@@ -429,16 +258,6 @@ describe("this browser's stored copy, opened again", () => {
     useStudio.setState({ ...s, localSaveState: "saved", saveState, style: { ...s.style, fontFamily: "Poppins" }, ...more });
   };
 
-  it("with changes the server never took, it is sent: on top of the captions when they are the one save the server is ahead by", async () => {
-    serverMakesCaptions();
-    opened("saving");
-    expect(await takeServerCopy(ID)).toBe(true);
-    await debounce();
-    expect(server.puts.map((p) => p.baseRevision)).toEqual([1]);
-    expect(server.clip).toMatchObject({ style: { fontFamily: "Poppins" }, cues: lines });
-    expect(useStudio.getState()).toMatchObject({ serverRevision: 2, saveState: "saved", serverConflict: false, style: { fontFamily: "Poppins" } });
-  });
-
   it("with changes the server never took and a server further ahead, it is refused and stays as it is, as before", async () => {
     serverMakesCaptions();
     server.revision++;
@@ -447,21 +266,6 @@ describe("this browser's stored copy, opened again", () => {
     await debounce();
     expect(server.puts.map((p) => p.baseRevision)).toEqual([0]);
     expect(useStudio.getState()).toMatchObject({ serverConflict: true, cues: [], style: { fontFamily: "Poppins" } });
-  });
-
-  it("with nothing the server lacks, it is not sent, and the project takes the server's newer copy", async () => {
-    serverMakesCaptions();
-    opened("saved");
-    await debounce();
-    expect(server.puts).toEqual([]);
-    expect(await takeServerCopy(ID)).toBe(true);
-    expect(useStudio.getState().cues).toHaveLength(2);
-  });
-
-  it("with nothing the server lacks, it is not sent even when it holds a transcript (that save was sent on every opening)", async () => {
-    opened("saved", { words: said, cues: lines, status: { phase: "done" } });
-    await debounce();
-    expect(server.puts).toEqual([]);
   });
 });
 

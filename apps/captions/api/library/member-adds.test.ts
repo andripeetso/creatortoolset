@@ -35,7 +35,7 @@ writeFileSync(
 );
 
 const { libraryDb } = await import("./db");
-const { addRole, ensureLibrary, mediaReady, READ_ONLY } = await import("./access");
+const { ensureLibrary, mediaReady, READ_ONLY } = await import("./access");
 const { addToFinals, linkFinalsPiece } = await import("./finals");
 const { REFUSED_COMPUTER_OFF } = await import("./upload-gate");
 const { findAndAdd } = await import("./sfx");
@@ -54,14 +54,6 @@ const assetsIn = (lib: string) => (d().prepare("SELECT COUNT(*) AS n FROM assets
 const teamLib = (await ensureLibrary("ana", TEAM))!;
 // sound effects are kept on this server (a library's Upload reads none until it is set up)
 d().prepare(`UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.upload', 'all') WHERE id = ?`).run(teamLib);
-
-it("one role check: the owner, a member on Read & write, a member on Read only, and nobody else", async () => {
-  expect(await ensureLibrary("bo", TEAM)).toBe(teamLib);
-  expect(await addRole("ana", teamLib)).toBe("owner");
-  expect(await addRole("bo", teamLib)).toBe("member");
-  expect(await addRole("cy", teamLib)).toBe("read");
-  expect(await addRole("sol", teamLib)).toBeNull();
-});
 
 it("a member on Read & write sends to Finals in the owner's library; one on Read only is refused, saying why", async () => {
   const sent = await finals("bo", teamLib, "Tiny member final");

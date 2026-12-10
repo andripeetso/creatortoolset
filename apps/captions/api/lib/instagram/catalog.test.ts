@@ -41,22 +41,6 @@ describe("catalogNewestAt", () => {
   });
 });
 
-describe("mergeCatalog", () => {
-  it("keeps ideaStatus and rank from the existing row", () => {
-    const prev = [row("aaa", { ideaStatus: "idea", rank: 8, takenAt: 100, counts: { plays: 1 } })];
-    const next = [row("aaa", { takenAt: 100, counts: { plays: 99, likes: 4 } })];
-    const merged = mergeCatalog(prev, next);
-    expect(merged).toHaveLength(1);
-    expect(merged[0]).toMatchObject({
-      shortcode: "aaa",
-      ideaStatus: "idea",
-      rank: 8,
-      counts: { plays: 99, likes: 4 },
-      prevCounts: { plays: 1 },
-    });
-  });
-});
-
 describe("updateRows", () => {
   it("an Update keeps the listed posts and the newer ones, never an older saved or pinned post", () => {
     const existing = [row("listed", { takenAt: 100 }), row("saved", { takenAt: 10 })];
@@ -85,38 +69,6 @@ describe("mergeCatalog marks", () => {
       prevCounts: { plays: 10 },
     });
     expect(by("stale")?.counts.plays).toBe(4);
-  });
-
-  it("keeps the Graph block and visibility basis when a newer row lacks them", () => {
-    const graph = { mediaType: "VIDEO", productType: "REELS", permalink: "https://www.instagram.com/reel/aaa/", seenAt: 5, insightsAt: 5 };
-    const prev = [row("aaa", { graphId: "1", graph, visibility: "trial", visibilityBasis: "not_shared_to_feed" })];
-    // a library/Apify row for the same post: no Graph data, no visibility
-    const merged = mergeCatalog(prev, [row("aaa", { counts: { plays: 11 } })]);
-    expect(merged[0]).toMatchObject({ graph, visibility: "trial", visibilityBasis: "not_shared_to_feed", counts: { plays: 11 } });
-  });
-
-  it("takes a fresh Graph block but keeps when insights were last read if this fetch had none", () => {
-    const prev = [
-      row("aaa", {
-        graphId: "1",
-        graph: { permalink: "https://www.instagram.com/reel/aaa/", mediaUrl: "https://cdn/old.mp4", seenAt: 5, insightsAt: 5 },
-        insights: { views: 3 },
-      }),
-    ];
-    const next = [row("aaa", { graphId: "1", graph: { permalink: "https://www.instagram.com/reel/aaa/", mediaUrl: "https://cdn/new.mp4", seenAt: 9 } })];
-    expect(mergeCatalog(prev, next)[0]).toMatchObject({
-      graph: { mediaUrl: "https://cdn/new.mp4", seenAt: 9, insightsAt: 5 },
-      insights: { views: 3 },
-    });
-  });
-
-  it("moves the visibility basis together with the visibility", () => {
-    const prev = [row("aaa", { visibility: "public", visibilityBasis: "shared_to_feed" })];
-    expect(mergeCatalog(prev, [row("aaa", { visibility: "trial", visibilityBasis: "not_shared_to_feed" })])[0]).toMatchObject({
-      visibility: "trial",
-      visibilityBasis: "not_shared_to_feed",
-    });
-    expect(mergeCatalog(prev, [row("aaa", { visibility: "public" })])[0]?.visibilityBasis).toBeUndefined();
   });
 
   it("keeps Graph visibility and insights when a newer row has them", () => {

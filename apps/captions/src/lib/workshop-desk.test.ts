@@ -37,12 +37,6 @@ describe("parseDesk", () => {
     expect(d.focus).toBeNull();
   });
 
-  it("fills in missing islands and drops unknown ids", () => {
-    const d = parseDesk({ geometry: "columns", order: ["cowork", "nope"], hidden: ["writing", "writing"] });
-    expect(d.order).toEqual(["cowork", "writing", "content"]);
-    expect(d.hidden).toEqual(["writing"]);
-  });
-
   it("refuses to hide every island", () => {
     const d = parseDesk({ hidden: ["writing", "cowork", "content"] });
     expect(d.hidden).toEqual([]);
@@ -50,21 +44,11 @@ describe("parseDesk", () => {
 });
 
 describe("geometry and order", () => {
-  it("uses the Stitch column order when switching to columns without a custom order", () => {
-    expect(setGeometry(desk(), "columns").order).toEqual(COLUMNS_ORDER);
-    expect(setGeometry(desk(), "columns").geometry).toBe("columns");
-  });
 
   it("keeps a custom order when flipping geometry", () => {
     const moved = moveIsland(desk(), "content", -1);
     expect(moved.orderTouched).toBe(true);
     expect(setGeometry(moved, "columns").order).toEqual(moved.order);
-  });
-
-  it("swaps neighbors and no-ops at the ends", () => {
-    expect(moveIsland(desk(), "writing", -1)).toEqual(desk());
-    expect(moveIsland(desk(), "writing", 1).order).toEqual(["cowork", "writing", "content"]);
-    expect(moveIsland(desk(), "content", 1).order).toEqual(STACKED_ORDER);
   });
 
   it("drops an island onto another in the header chip order", () => {

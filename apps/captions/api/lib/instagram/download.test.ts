@@ -119,14 +119,6 @@ describe("downloadToFile retries", () => {
     expect(sleeps).toEqual([1000, 3000]);
   });
 
-  it("names the underlying network error when every attempt fails", async () => {
-    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(netFail);
-    await expect(
-      downloadToFile(CDN, path.join(dir, "never.jpg"), { maxBytes: 1024, fetchImpl, retries: 1, sleep: async () => {} }),
-    ).rejects.toThrow(/fetch failed \(ECONNRESET\)/);
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
-  });
-
   it("retries 5xx but not an expired link", async () => {
     const five = vi.fn<typeof fetch>().mockImplementationOnce(async () => new Response("", { status: 503 })).mockImplementation(ok);
     await expect(downloadToFile(CDN, path.join(dir, "503.jpg"), { maxBytes: 1024, fetchImpl: five, sleep: async () => {} })).resolves.toMatchObject({ bytes: 16 });

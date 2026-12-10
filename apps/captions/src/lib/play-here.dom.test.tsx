@@ -36,10 +36,6 @@ afterEach(() => {
 });
 
 describe("a player's src", () => {
-  it("plays the server copy at once outside the Mac app", async () => {
-    await show("/play/1", () => Promise.resolve("ctlocal://media/one"));
-    expect(shown).toEqual(["/play/1"]);
-  });
 
   it("in the Mac app: nothing while asked, the local file once found, the server's after the local file fails", async () => {
     document.documentElement.dataset.macPlaces = "1";

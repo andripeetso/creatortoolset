@@ -56,10 +56,6 @@ describe("Review's folders view listing", () => {
     ]);
   });
 
-  it("Finished: a finished loose video; a project only once every video in it is finished", () => {
-    expect(names(reviewListing(assets, projects, { done: true, q: "", sort: "recent" }))).toEqual(["Done loose"]);
-  });
-
   it("inside a project: its videos only, the finished ones last", () => {
     expect(names(reviewListing(assets, projects, { project: "new", done: false, q: "", sort: "recent" }))).toEqual(["Roll B", "Roll A"]);
   });

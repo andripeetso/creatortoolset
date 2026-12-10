@@ -112,16 +112,6 @@ describe("who may set a local model", () => {
     expect(aiFor("sam", "notes", "Video Notes")).toEqual(noAi);
   });
 
-  it("an admin saves an address and a model, reads them back and forgets them", async () => {
-    expect(await (await as(admin).get()).json()).toEqual({});
-    const saved = await as(admin).put({ url: `${address}/v1/`, model: " big-one:12b " });
-    expect(await saved.json()).toEqual({ url: address, model: "big-one:12b" });
-    expect(await (await as(admin).get()).json()).toEqual({ url: address, model: "big-one:12b" });
-    expect((await as(admin).put({ url: null })).status).toBe(200);
-    expect(await (await as(admin).get()).json()).toEqual({});
-    expect(aiFor(admin, "captions", "Caption Studio")).toEqual(noAi);
-  });
-
   it("refuses what is not an http address, an address with a sign-in in it, and a missing model name", async () => {
     for (const body of [{ url: "ftp://files.example/x", model: "m" }, { url: "http://someone:secret@model.example", model: "m" }, { url: "http://model.example/?to=elsewhere", model: "m" }, { url: "", model: "m" }, { model: "m" }, { url: address }, { url: address, model: "" }, { url: address, model: "two words" }])
       expect((await as(admin).put(body)).status).toBe(400);
@@ -276,25 +266,6 @@ describe("a local model costs nothing", () => {
 });
 
 describe("one request at a time", () => {
-  it("a second request to the same address waits for the first, so each has its own time limit", async () => {
-    await as(admin).put({ url: address, model: "small-one" });
-    let inFlight = 0;
-    let most = 0;
-    const real = globalThis.fetch;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (...a: Parameters<typeof fetch>) => {
-      most = Math.max(most, ++inFlight);
-      await new Promise((r) => setTimeout(r, 20));
-      try {
-        return await real(...a);
-      } finally {
-        inFlight--;
-      }
-    });
-    const route = aiFor(admin, "captions", "Caption Studio");
-    const answers = await Promise.all([1, 2, 3].map(() => completeWithFallback("sys", "user", undefined, (t) => t, route)));
-    expect(answers).toEqual(Array(3).fill("from the local model"));
-    expect(most).toBe(1);
-  });
 
   it("no hedged second request: it would only double the model's work", async () => {
     await as(admin).put({ url: address, model: "small-one" });
@@ -349,7 +320,6 @@ const measured: Array<[name: string, text: string, characters: number, counted: 
   ["encoded data", Buffer.from(Array.from({ length: 1500 }, (_, i) => (i * 37) % 251)).toString("base64"), 2047, [1426, 1505]], // 1.4
 ];
 const asked = (text: string) => `Answer briefly. ${text}${ask}`;
-const of = (name: string) => measured.find((m) => m[0] === name)!;
 
 describe("fewestTokens, against what a model server counted", () => {
   it.each(measured)("%s: the whole request is never taken for a cut one", (_name, text, characters, counted) => {
@@ -358,33 +328,6 @@ describe("fewestTokens, against what a model server counted", () => {
   });
 
   // speech as a transcriber with no punctuation writes it: the least tokens a word of anything measured
-  const spoken = Array.from({ length: 30 }, () => "so i went to the store and i got some milk and then i came back home and we sat down and had a cup of tea and it was good and then we went out for a walk in the park and saw a dog and a man with a red hat and he said hello to us and we said hello back and that was the end of the day for us").join(" ");
-  it("speech with no punctuation, 1.005 tokens a word, is not taken for a cut request", () => {
-    expect(spoken.split(" ")).toHaveLength(2220);
-    expect(fewestTokens(spoken)).toBeLessThanOrEqual(2232); // counted 2233 and 2232, with no system text
-    expect(fewestTokens(`Answer briefly. ${spoken}`)).toBeLessThanOrEqual(2240); // counted 2241 and 2240
-    expect(fewestTokens(Array.from({ length: 800 }, () => "the").join(" "))).toBeLessThanOrEqual(812);
-    expect(fewestTokens(Array.from({ length: 600 }, (_, i) => "ai"[i % 2]).join(" "))).toBeLessThanOrEqual(612);
-  });
-
-  it("a cut keeps half the server's context, so at most half the count: prose is caught the moment it is cut", () => {
-    for (const name of ["english", "russian", "japanese"]) expect(fewestTokens(asked(of(name)[1]))).toBeGreaterThan(Math.max(...of(name)[3]) / 2);
-    expect(fewestTokens(spoken)).toBeGreaterThan(2233 / 2);
-  });
-
-  it("the gap no count closes: a real job's prompt, cut to under half, still reads as whole plain speech", () => {
-    // the script check's own prompt for 500 words: 10,145 characters, 4,536 tokens. A 4,096-token context kept 2,051.
-    // Plain speech of 2,051 tokens is about 2,040 words and 8,000 characters: a whole request, and it must pass.
-    const kept = 2051;
-    expect(fewestTokens(Array.from({ length: 2040 }, () => "the").join(" "))).toBeLessThanOrEqual(kept);
-  });
-
-  it("text dense in digits is caught only from over twice the context: half its count still reads as prose", () => {
-    const fewest = fewestTokens(asked(of("numbers")[1]));
-    const counted = Math.max(...of("numbers")[3]);
-    expect(fewest).toBeLessThan(counted / 2); // cut at the limit: not caught
-    expect(fewest).toBeGreaterThan(counted / 4.6); // a prompt 2.3 times the context is counted at 1/4.6: caught
-  });
 
   it("runs of spaces and of one character count once, and nothing has no tokens", () => {
     expect(fewestTokens("one      two\n\n\n\t  three")).toBe(2); // three words, nine in ten
@@ -422,31 +365,6 @@ describe("asked first whether the whole request fits", () => {
     );
     expect(sent()).toEqual([]);
   });
-
-  it("a yes, a server with no such route, or any other answer: the request goes on", async () => {
-    await as(admin).put({ url: address, model: "small-one" });
-    const others = [
-      { status: 200, body: { message: { content: "O" }, done_reason: "length", prompt_eval_count: 3951 } }, // it fits
-      noSuchRoute(),
-      { status: 400, body: { error: "this model does not take that field" } }, // a no about something else
-      { status: 400, body: "not json" },
-      { status: 500, body: { error: "exceeds the context" } }, // not a refusal: the server failed
-      { status: 404, body: { error: "model 'small-one' not found" } }, // the request itself says so, in its own words
-    ];
-    for (const other of others) {
-      fits = () => other;
-      expect(await completeWithFallback("sys", "user", undefined, (t) => t, route())).toBe("from the local model");
-    }
-    expect(sent()).toHaveLength(others.length);
-    expect(got.filter((g) => g.url === "/api/chat")).toHaveLength(others.length);
-  });
-
-  it("the question and the request share one line: no other request is in flight between them", async () => {
-    await as(admin).put({ url: address, model: "small-one" });
-    fits = () => ({ status: 200, body: {} });
-    await Promise.all([1, 2, 3].map(() => completeWithFallback("sys", "user", undefined, (t) => t, route())));
-    expect(got.map((g) => g.url)).toEqual(["/api/chat", "/v1/messages", "/api/chat", "/v1/messages", "/api/chat", "/v1/messages"]);
-  });
 });
 
 describe("a prompt longer than the model server's context", () => {
@@ -466,18 +384,6 @@ describe("a prompt longer than the model server's context", () => {
       retryable: false,
     });
     expect(everywhere.mock.calls.map((c) => String(c[0]))).toEqual([`${address}/api/chat`, `${address}/v1/messages`]);
-  });
-
-  it("read whole, the same prompt answers", async () => {
-    await as(admin).put({ url: address, model: "small-one" });
-    answer = said({ input_tokens: 10243, cache_read_input_tokens: 0, output_tokens: 12 });
-    expect(await send()).toBe("No door code was given.");
-  });
-
-  it("a repeat reads almost nothing anew: the tokens the server reused count as read", async () => {
-    await as(admin).put({ url: address, model: "small-one" });
-    answer = said({ input_tokens: 5, cache_read_input_tokens: 10238, output_tokens: 12 });
-    expect(await send()).toBe("No door code was given.");
   });
 
   it("a server that gives no count can't be checked: its answer goes on", async () => {

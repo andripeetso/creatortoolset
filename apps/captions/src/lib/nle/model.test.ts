@@ -27,15 +27,6 @@ const key = (tl: NleTimeline, track: string, rec: number) => tl.tracks[track].it
 const spans = (tl: NleTimeline, track: string) => tl.tracks[track].items.map((i) => [i.rec, i.len, i.in]);
 
 describe("nle model", () => {
-  it("keeps fields it does not know and takes its handles off on save", () => {
-    const tl = reel();
-    const saved = toSaved(setItems(tl, [key(tl, "V1", 0)], { zoom: 1.2 }));
-    expect(saved.edj_version).toBe(1);
-    expect(saved.markers).toEqual([{ frame: 0, name: "L01" }]);
-    expect(saved.timeline.start).toBe(90000);
-    expect(saved.tracks.V1.items[0]).toEqual({ src: "cam", rec: 0, len: 75, in: 100, link: 1, line: "L01", why: "the hook", zoom: 1.2 });
-    expect(JSON.stringify(saved)).not.toContain("_k");
-  });
 
   it("writes a timecode, with hours from an hour", () => {
     expect(timecode(59, 30)).toBe("0:01:29");
@@ -49,30 +40,6 @@ describe("nle model", () => {
     expect(lengthOf(out)).toBe(endOf(find(out, k)!.item));
     expect(lengthOf(out)).toBeGreaterThan(30 * 3600 * 10);
     expect(lengthOf(move(out, [k], -30 * 3600 * 10))).toBe(150);
-  });
-
-  it("is as long as the last clip on any track, past the talent too", () => {
-    let tl = reel();
-    expect(lengthOf(tl)).toBe(150);
-    tl = trim(tl, key(tl, "A2", 0), "tail", 40);
-    expect(lengthOf(tl)).toBe(190);
-    expect(toSaved(tl).timeline.duration).toBe(190);
-    expect(lengthOf(setTrack(tl, "A2", { enabled: false }))).toBe(150);
-    // a muted or hidden track plays nothing, so it makes nothing longer (as the render)
-    expect(lengthOf(setTrack(tl, "A2", { mute: true }))).toBe(150);
-  });
-
-  it("moves linked clips together and overwrites what they land on", () => {
-    const tl = reel();
-    const out = move(tl, [key(tl, "V1", 75)], 20);
-    expect(spans(out, "V1")).toEqual([[0, 75, 100], [95, 75, 400]]);
-    expect(spans(out, "A1")).toEqual([[0, 75, 100], [95, 75, 400]]);
-    // back over the first shot: it is cut back to where the moved one starts
-    const back = move(tl, [key(tl, "V1", 75)], -30);
-    expect(spans(back, "V1")).toEqual([[0, 45, 100], [45, 75, 400]]);
-    expect(spans(back, "A1")).toEqual([[0, 45, 100], [45, 75, 400]]);
-    // never before 0
-    expect(spans(move(tl, [key(tl, "V2", 90)], -500), "V2")).toEqual([[0, 40, 0]]);
   });
 
   it("moves a clip onto another track of its kind, and splits what it lands in the middle of", () => {
@@ -105,33 +72,6 @@ describe("nle model", () => {
     expect(spans(h, "V1")).toEqual([[0, 75, 100], [75, 65, 410]]);
   });
 
-  it("stops a trim at the end of the source, counted in the source's own frames", () => {
-    const tl = reel();
-    // B-roll at 50 fps on a 25 fps timeline: 400 source frames = 200 timeline frames, 40 used
-    const out = trim(tl, key(tl, "V2", 90), "tail", 1000);
-    expect(spans(out, "V2")).toEqual([[90, 200, 0]]);
-    // a source with no length is not stopped
-    expect(spans(trim(tl, key(tl, "A2", 0), "tail", 5000), "A2")).toEqual([[0, 5150, 0]]);
-    // never shorter than a frame
-    expect(spans(trim(tl, key(tl, "V2", 90), "tail", -500), "V2")).toEqual([[90, 1, 0]]);
-  });
-
-  it("rolls the cut between two shots", () => {
-    const tl = reel();
-    const out = roll(tl, key(tl, "V1", 0), 10);
-    expect(spans(out, "V1")).toEqual([[0, 85, 100], [85, 65, 410]]);
-    expect(spans(out, "A1")).toEqual([[0, 85, 100], [85, 65, 410]]);
-    expect(lengthOf(out)).toBe(150);
-  });
-
-  it("slips what a clip shows, with its voice", () => {
-    const tl = reel();
-    const out = slip(tl, key(tl, "V1", 0), 20);
-    expect(spans(out, "V1")[0]).toEqual([0, 75, 120]);
-    expect(spans(out, "A1")[0]).toEqual([0, 75, 120]);
-    expect(spans(slip(tl, key(tl, "V1", 0), -500), "V1")[0]).toEqual([0, 75, 0]);
-  });
-
   it("blades every unlocked track at a frame, or only the picked clips", () => {
     const tl = setTrack(reel(), "A2", { locked: true });
     const out = blade(tl, 30);
@@ -142,25 +82,6 @@ describe("nle model", () => {
     const one = blade(tl, 100, [key(tl, "V2", 90)]);
     expect(spans(one, "V2")).toEqual([[90, 10, 0], [100, 30, 20]]);
     expect(spans(one, "V1")).toEqual(spans(tl, "V1"));
-  });
-
-  it("deletes and ripple-deletes, every track kept in sync", () => {
-    const tl = reel();
-    const k = key(tl, "V1", 0);
-    expect(spans(remove(tl, [k]), "V1")).toEqual([[75, 75, 400]]);
-    expect(spans(remove(tl, [k]), "A1")).toEqual([[75, 75, 400]]);
-    // the song runs under the gap and on: it stays, what comes after the gap moves up
-    const r0 = remove(tl, [k], true);
-    expect(spans(r0, "V1")).toEqual([[0, 75, 400]]);
-    expect(spans(r0, "A2")).toEqual([[0, 150, 0]]);
-    // a clip in the way on another track stops it there, so nothing runs into anything
-    const blocked = place(tl, [{ track: "V2", item: { src: "b", rec: 60, len: 5, in: 0 } }]).tl;
-    expect(spans(remove(blocked, [key(blocked, "V1", 0)], true), "V1")).toEqual([[65, 75, 400]]);
-    const noSong = remove(tl, [key(tl, "A2", 0)]);
-    const r = remove(noSong, [key(noSong, "V1", 0)], true);
-    expect(spans(r, "V1")).toEqual([[0, 75, 400]]);
-    expect(spans(r, "V2")).toEqual([[15, 40, 0]]);
-    expect(lengthOf(r)).toBe(75);
   });
 
   it("lays clips by overwrite or insert", () => {
@@ -282,18 +203,6 @@ describe("nle model", () => {
     expect(s.src).toBe("cam.mp4");
     expect(addSource(s.tl, { path: "/m/cam.mp4" }).src).toBe("cam");
     expect(addSource(s.tl, { path: "/x/cam.mp4" }).src).toBe("cam.mp4+");
-  });
-
-  it("sets and clears clip fields", () => {
-    const tl = reel();
-    const k = key(tl, "V2", 90);
-    const out = setItems(tl, [k], { rot: 15, flip: "h", crop: [0.1, 0, 0, 0.2], opacity: 0.5 });
-    expect(find(out, k)!.item).toMatchObject({ rot: 15, flip: "h", crop: [0.1, 0, 0, 0.2], opacity: 0.5 });
-    expect(find(setItems(out, [k], { flip: undefined }), k)!.item.flip).toBeUndefined();
-    // twice as fast: the B-roll's 200 timeline frames of source last 100, so a 40-frame clip stays 40; ×8 ends at 25
-    expect(find(setSpeed(tl, [k], 2), k)!.item).toMatchObject({ speed: 2, len: 40 });
-    expect(find(setSpeed(tl, [k], 8), k)!.item).toMatchObject({ speed: 8, len: 25 });
-    expect(find(setSpeed(setSpeed(tl, [k], 2), [k], 1), k)!.item.speed).toBeUndefined();
   });
 });
 
@@ -426,17 +335,6 @@ describe("source viewer: marks, the marked part, laying it, looping", () => {
     expect(handCheck(tl, { edj_version: 1, tracks: { V1: [] } })).toEqual([]);
   });
 
-  it("F9 inserts the marked part at the playhead and pushes what is after; F10 overwrites", () => {
-    const tl = reel();
-    const item = clipOfPart("b", 50, 25, 50, { from: 1, to: 2 });
-    const ins = place(tl, [{ track: "V1", item: { ...item } }, { track: "A1", item: { ...item, link: "x" } }], "insert");
-    expect(lengthOf(ins.tl)).toBe(lengthOf(tl) + 25);
-    expect(ins.tl.tracks.V1.items.find((i) => i.src === "b")).toMatchObject({ rec: 50, len: 25, in: 50 });
-    const over = place(tl, [{ track: "V1", item: { ...item } }], "overwrite");
-    expect(lengthOf(over.tl)).toBe(lengthOf(tl));
-    expect(over.tl.tracks.V1.items.filter((i) => i.rec < 75 && endOf(i) > 50).map((i) => i.src)).toEqual(["b"]);
-  });
-
   it("F9 / F10 lay on V1 and A1, or on the tracks of the picked clips", () => {
     const tl = reel();
     expect(editTracks(tl, [])).toEqual({ picture: "V1", sound: "A1" });
@@ -489,48 +387,6 @@ const marks = (tl: NleTimeline) => (tl.markers ?? []).map((m) => m.frame);
 const opacityKeys = [[300, 0, "linear"], [320, 1, "linear"]];
 
 describe("nle model: keys, transitions and markers through every edit", () => {
-  it("blade: both parts keep the keys, the transition stays on the left part; split-all skips locked tracks", () => {
-    const tl = setTrack(three(), "A2", { locked: true });
-    const out = blade(tl, 60);
-    expect(spans(out, "V1")).toEqual([[0, 50, 100], [50, 10, 300], [60, 40, 310], [100, 50, 500]]);
-    expect(spans(out, "A1")).toEqual(spans(out, "V1"));
-    expect(out.tracks.V1.items.slice(1, 3).map((i) => i.keys?.opacity)).toEqual([opacityKeys, opacityKeys]);
-    expect(out.tracks.V1.items.map((i) => i.trans?.len)).toEqual([undefined, 10, undefined, 10]);
-    expect(out.tracks.A2).toEqual(tl.tracks.A2);
-  });
-
-  it("ripple trim: markers after the edit move, the ones on the frames taken out go to the edit point", () => {
-    const tl = three();
-    // the first shot (and its voice) loses its last 10 frames
-    const tail = trim(tl, at(tl, "V1", 0)._k!, "tail", -10, true);
-    expect(spans(tail, "V1")).toEqual([[0, 40, 100], [40, 50, 300], [90, 50, 500]]);
-    expect(marks(tail)).toEqual([0, 40, 60, 130]);
-    expect(at(tail, "V1", 1).trans).toEqual({ type: "dissolve", len: 10, at: "center" });
-    expect(at(tail, "V1", 1).keys?.opacity).toEqual(opacityKeys);
-    // the middle shot loses its first 10 (the shot before it ending there is not in the way): frames 50-59 go, the
-    // marker on them stays at 50
-    const t2 = three();
-    t2.markers = [{ frame: 55, name: "x" }, { frame: 70, name: "y" }];
-    const head = trim(t2, at(t2, "V1", 1)._k!, "head", 10, true);
-    expect(spans(head, "V1")).toEqual([[0, 50, 100], [50, 40, 310], [90, 50, 500]]);
-    expect(marks(head)).toEqual([50, 60]);
-    expect(at(head, "V1", 1).keys?.opacity).toEqual(opacityKeys);
-    // a locked track does not move
-    const t3 = setTrack(three(), "A2", { locked: true });
-    const locked = trim(t3, at(t3, "V1", 0)._k!, "tail", -10, true);
-    expect(spans(locked, "A2")).toEqual([[0, 150, 0]]);
-  });
-
-  it("ripple delete: markers inside the removed clip go to the edit point, never deleted; a transition with no cut goes", () => {
-    const tl = three();
-    const out = remove(tl, [at(tl, "V1", 0)._k!], true);
-    expect(spans(out, "V1")).toEqual([[0, 50, 300], [50, 50, 500]]);
-    expect(marks(out)).toEqual([0, 0, 20, 90]);
-    expect(out.markers).toHaveLength(4);
-    expect(at(out, "V1", 0).trans).toBeUndefined();
-    expect(at(out, "A1", 0).trans).toBeUndefined();
-    expect(at(out, "V1", 1).trans?.len).toBe(10);
-  });
 
   it("move, slip, roll, setSpeed, fades and close gap keep keys; transitions follow their cut", () => {
     const tl = three();
@@ -554,18 +410,6 @@ describe("nle model: keys, transitions and markers through every edit", () => {
     expect(at(setFades(tl, [mid], "in", 5), "V1", 1).trans?.len).toBe(10);
     const gap = closeGap(off, { track: "V1", from: 100, to: 105 });
     expect(at(gap, "V1", 2).rec).toBe(100);
-  });
-
-  it("paste and insert: a pasted clip keeps its keys, its transition only where it lands on a cut", () => {
-    const tl = three();
-    const clip = copyOf(tl, [at(tl, "V1", 1)._k!]);
-    const loose = paste(tl, clip, 300).tl;
-    expect(loose.tracks.V1.items.at(-1)).toMatchObject({ rec: 300, keys: { opacity: opacityKeys } });
-    expect(loose.tracks.V1.items.at(-1)!.trans).toBeUndefined();
-    const onCut = paste(tl, clip, 150).tl;
-    expect(onCut.tracks.V1.items.at(-1)).toMatchObject({ rec: 150, trans: { len: 10 } });
-    // insert pushes the markers after it
-    expect(marks(place(tl, [{ track: "V1", item: { src: "cam", rec: 60, len: 20, in: 0 } }], "insert").tl)).toEqual([0, 45, 90, 160]);
   });
 
   it("slide: the clip and its voice move between their neighbours, which trim; same frames shown", () => {

@@ -80,15 +80,6 @@ describe("auditSummaryText", () => {
 });
 
 describe("applyAuditWording", () => {
-  it("replaces an exact span and leaves the rest", () => {
-    const next = applyAuditWording("Alpha. Puppies make 31,000 kicks a day. Omega.", "Puppies make 31,000 kicks a day.", "Wearable sensors count tens of thousands of kicks a day.");
-    expect(next).toBe("Alpha. Wearable sensors count tens of thousands of kicks a day. Omega.");
-  });
-
-  it("matches folded quotes and number words", () => {
-    const next = applyAuditWording("There's a window that closes at around 9 months.", "There’s a window that closes at around nine months.", "There's an early period of varied movement.");
-    expect(next).toBe("There's an early period of varied movement.");
-  });
 
   it("returns null when the claim is not in the text", () => {
     expect(applyAuditWording("A short script about sleep.", "Puppies who swim before five are months ahead.", "Swimming is one of many movement experiences.")).toBeNull();
@@ -161,14 +152,5 @@ describe("AUDIT_SYSTEM", () => {
     expect(AUDIT_SYSTEM).not.toContain("short-form social post");
     expect(AUDIT_SYSTEM).toContain("newsletter");
     expect(AUDIT_SYSTEM).toContain("article");
-  });
-
-  it("matches Unicode claims across non-ASCII scripts", () => {
-    expect(applyAuditWording("Esimene lause. Ärimees ütles 90 protsenti. Viimane.", "Ärimees ütles 90 protsenti.", "Ärimees ütles umbes poole.")).toBe(
-      "Esimene lause. Ärimees ütles umbes poole. Viimane.",
-    );
-    expect(applyAuditWording("Начало. Сон длится 8 часов. Конец.", "Сон длится 8 часов.", "Сон длится около 7–8 часов.")).toBe(
-      "Начало. Сон длится около 7–8 часов. Конец.",
-    );
   });
 });

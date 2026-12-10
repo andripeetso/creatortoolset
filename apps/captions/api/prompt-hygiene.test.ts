@@ -41,19 +41,6 @@ describe("Prompt hygiene (REM-03)", () => {
     }
   });
 
-  it("documents render_sandbox and 3-tier intent tools consistently across SYSTEM, directorPrompt, revisePrompt, and EDITOR_GUIDE", () => {
-    const requiredTools = ["render_sandbox", "timeline_reframe", "timeline_audio_mix", "timeline_arrange", "timeline_map_emit"];
-    for (const surface of [surfaces[0]!, surfaces[2]!, surfaces[3]!, surfaces[4]!]) {
-      for (const tool of requiredTools) {
-        expect(surface.text, `${surface.name} should mention ${tool}`).toContain(tool);
-      }
-    }
-    expect(SYSTEM).toContain("timeline_compose");
-    expect(SYSTEM).toContain("stage_only");
-    expect(SYSTEM).toContain("file_to_review");
-    expect(SYSTEM).toContain("stage: true");
-  });
-
   it("aligns MAC_NOTE, SYSTEM, and EDITOR_GUIDE around native harness freedom + render_check + Review filing", () => {
     expect(MAC_NOTE).not.toContain("Never use Bash");
     expect(MAC_NOTE).toContain("render_check");

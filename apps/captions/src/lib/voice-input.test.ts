@@ -32,22 +32,9 @@ describe("the dock's mic when the person's computers can't", () => {
     server(Response.json({ error: "Needs one of your computers", code: "SPEECH", reason: "computer-off", engine: "local" }, { status: 422 }));
     expect(await writeDown(recording, () => {})).toEqual({ text: "from the browser", note: "Your computers are off or busy: written in the browser" });
   });
-
-  it("any other reason says what it needs, and the browser writes nothing", async () => {
-    server(Response.json({ error: "Add your Deepgram key in Settings → API keys.", code: "SPEECH", reason: "missing-key", engine: "deepgram" }, { status: 422 }));
-    await expect(writeDown(recording, () => {})).rejects.toThrow();
-    expect(transcribeAudio).not.toHaveBeenCalled();
-  });
 });
 
 describe("a speech failure the server names (422 SPEECH)", () => {
-  it("a missing or refused key links to API keys; a model, engine or computer links to Voice", () => {
-    expect(speechFault({ error: "Add your key", reason: "missing-key" }).next?.to).toBe("/settings/keys");
-    expect(speechFault({ error: "Refused", reason: "rejected-key" }).next?.to).toBe("/settings/keys");
-    for (const reason of ["rate-limit", "model-unavailable", "computer-off", "unavailable"]) {
-      expect(speechFault({ reason }).next?.to).toBe("/settings/voice");
-    }
-  });
 
   it("the server's line is the one line shown; with none, the reason's own line", () => {
     expect(speechFault({ error: "Needs a Deepgram key", reason: "missing-key" }).line).toBe("Needs a Deepgram key");

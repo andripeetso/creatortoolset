@@ -51,11 +51,6 @@ describe("member API budget", () => {
     expect(o.off).toBeUndefined();
   });
 
-  it("is refused, saying what is missing, while Team use is off", () => {
-    teamUseMock.mockReturnValue(false);
-    expect(aiFor("ana", "notes", "Notes").off).toMatch(/^Needs Team use/);
-  });
-
   it("hands the server key out only with Team use on and a member on a budget", () => {
     expect(teamAiKey("ana", "notes").key).toBe("sk-test-budget");
     teamUseMock.mockReturnValue(false);

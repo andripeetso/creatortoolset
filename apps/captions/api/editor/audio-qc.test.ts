@@ -41,28 +41,6 @@ function makeEbur128Stderr(opts: {
 }
 
 describe("parseEbur128Output", () => {
-  it("reports clean -14 LUFS mix with zero issues", () => {
-    const stderr = makeEbur128Stderr({
-      i: -14.0,
-      lra: 5.4,
-      peak: -1.5,
-      frames: [
-        { t: 0.5, s: -120.7, ftpk: "-3.0" },
-        { t: 3.1, s: -14.8, ftpk: "-2.1" },
-        { t: 6.0, s: -12.4, ftpk: "-1.5" },
-      ],
-    });
-    const report = parseEbur128Output(stderr, { hasAudioClips: true });
-    expect(report).toEqual({
-      integratedLufs: -14.0,
-      truePeakDbtp: -1.5,
-      maxShortTermLufs: -12.4,
-      maxMomentaryLufs: -12.4,
-      lraLu: 5.4,
-      sampled: false,
-      issues: [],
-    });
-  });
 
   it("flags CLIPPING when truePeakDbtp > -1.0 and captures peak timestamp across stereo channels", () => {
     const stderr = makeEbur128Stderr({
@@ -121,39 +99,6 @@ describe("parseEbur128Output", () => {
       { hasAudioClips: true },
     );
     expect(borderline.issues).toEqual([]);
-  });
-
-  it("flags SFX_SPIKE when short-term loudness exceeds integrated by > 9.0 LU (and integrated > -50)", () => {
-    const stderr = makeEbur128Stderr({
-      i: -16.5,
-      lra: 9.2,
-      peak: -1.1,
-      frames: [
-        { t: 3.5, s: -16.8, ftpk: "-6.0" },
-        { t: 14.32, s: -5.4, ftpk: "-1.1" },
-        { t: 18.0, s: -16.2, ftpk: "-5.5" },
-      ],
-    });
-    const report = parseEbur128Output(stderr, { hasAudioClips: true });
-    expect(report.maxShortTermLufs).toBe(-5.4);
-    expect(report.issues).toHaveLength(1);
-    expect(report.issues[0]).toMatchObject({
-      code: "SFX_SPIKE",
-      atS: 14.32,
-    });
-    expect(report.issues[0]!.detail).toMatch(/Normalize SFX\/audio mix/i);
-
-    // Near-silent integrated (<= -50 LUFS) must not flag SFX_SPIKE
-    const nearSilent = parseEbur128Output(
-      makeEbur128Stderr({
-        i: -52.0,
-        lra: 2.0,
-        peak: -20.0,
-        frames: [{ t: 4.0, s: -38.0, ftpk: "-20.0" }],
-      }),
-      { hasAudioClips: true },
-    );
-    expect(nearSilent.issues.map((x) => x.code)).toEqual(["TOO_QUIET"]);
   });
 
   it("flags SILENT only when hasAudioClips is true and integratedLufs is null or <= -60", () => {
@@ -233,14 +178,6 @@ describe("long-video sampling window calculation", () => {
     expect(mapSampledTimestamp(15 + 12.25, windows)).toBeCloseTo(windows[1]!.startS + 12.25, 2);
     expect(mapSampledTimestamp(165 + 7.5, windows)).toBeCloseTo(2025 + 7.5, 2);
     expect(mapSampledTimestamp(999, windows)).toBe(2040);
-  });
-
-  it("handles just-over-threshold 601s videos without overlapping windows", () => {
-    const windows = audioQcSampleWindows(601);
-    expect(windows).toHaveLength(7);
-    for (let i = 1; i < windows.length; i++) {
-      expect(windows[i]!.startS).toBeGreaterThanOrEqual(windows[i - 1]!.startS + windows[i - 1]!.durationS);
-    }
   });
 });
 

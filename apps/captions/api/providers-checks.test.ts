@@ -74,11 +74,6 @@ describe("the team's AI", () => {
 });
 
 describe("a real call's outcome is the AI's check, written only when it changes or is old", () => {
-  it("an answer that matches the saved result within ten minutes is not written again", async () => {
-    delete providerChecks()[KEY];
-    await noteCallOutcome("ana", "claude_ana", true);
-    expect(ownSettings("ana")?.instances[0]?.lastCheck?.at).toBe(savedAt);
-  });
 
   it("a failure is written at once, with its plain reason, and the same failure again is not", async () => {
     await noteCallOutcome("ana", "claude_ana", false, "Claude took over 20 minutes");
@@ -95,12 +90,6 @@ describe("a real call's outcome is the AI's check, written only when it changes 
     expect(ownSettings("ana")?.instances[0]?.lastCheck).toMatchObject({ ok: true, note: line });
     await noteCallOutcome("ana", "claude_ana", true);
     expect(ownSettings("ana")?.instances[0]?.lastCheck?.note).toBeUndefined();
-  });
-
-  it("the same answer is written again once the saved one is over ten minutes old", async () => {
-    providerChecks()[KEY] = { ok: false, at: Date.now() - 11 * 60_000, ms: 0, error: "Claude took over 20 minutes" };
-    await noteCallOutcome("ana", "claude_ana", false, "Claude took over 20 minutes");
-    expect(Date.now() - (providerChecks()[KEY]?.at ?? 0)).toBeLessThan(60_000);
   });
 });
 

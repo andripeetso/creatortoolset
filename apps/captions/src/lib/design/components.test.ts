@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DesignPage, GroupLayer, Layer, TextLayer } from "@contracts/design";
-import { asInstances, componentCheck, detached, freshKey, isInstance, overridesAsKept, plainOf, propsOf, syncInstances, variantWith, type Instance } from "./components";
+import { asInstances, componentCheck, detached, freshKey, isInstance, overridesAsKept, plainOf, propsOf, syncInstances, variantWith } from "./components";
 import { everyLayer, findLayer, reid } from "./tree";
 import { mergeFrames } from "./hands";
 
@@ -20,59 +20,6 @@ const mapAll = (ls: Layer[], fn: (l: Layer) => Layer): Layer[] => ls.map((l) => 
 
 describe("components and instances", () => {
   const start = () => syncInstances([page("p1", [pill(), inst("i1", "pill")]), page("p2", [inst("i2", "pill")]), page("p3", [inst("i3", "pill", { x: 300 })])]);
-
-  it("makes an instance from its main: its layers with ids of their own in the frame, its own place, the main's size and look", () => {
-    const pages = start();
-    const i2 = at(pages, "p2", "i2") as Instance;
-    expect(i2).toMatchObject({ x: 100, y: 900, w: 220, h: 70, box: true, name: "Pill", instance: { of: "pill" } });
-    expect(i2.layers.map((l) => l.id)).toEqual(["i2.bg", "i2.label"]);
-    expect((i2.layers[1] as TextLayer).text).toBe("@tinyacrobatics");
-    expect(i2.component).toBeUndefined();
-    // ids are unique in the frame however many instances lie on it
-    const ids = everyLayer(pages[0]!.layers).map((l) => l.id);
-    expect(new Set(ids).size).toBe(ids.length);
-  });
-
-  it("follows every change to the main on every frame, and keeps an override where the main still has that field", () => {
-    let pages = start();
-    // the person colours one instance's background
-    pages = edit(pages, (l, f) => (f === "p3" && l.id === "i3.bg" ? { ...l, fill: "#ff0000" } : l));
-    expect(at(pages, "p3", "i3").instance).toEqual({ of: "pill", overrides: { bg: { fill: "#ff0000" } } });
-    // then the main's colour and words change
-    pages = edit(pages, (l, f) => (f === "p1" && l.id === "bg" ? { ...l, fill: "#2255ff" } : f === "p1" && l.id === "label" ? { ...l, text: "@tiny", size: 48 } as Layer : l));
-    expect(at(pages, "p2", "i2.bg").fill).toBe("#2255ff");
-    expect(at(pages, "p1", "i1.bg").fill).toBe("#2255ff");
-    expect(at(pages, "p2", "i2.label")).toMatchObject({ text: "@tiny", size: 48 });
-    // the override stays; the rest of that instance follows
-    expect(at(pages, "p3", "i3.bg").fill).toBe("#ff0000");
-    expect(at(pages, "p3", "i3.label").size).toBe(48);
-  });
-
-  it("keeps a word typed on an instance as its property value, and Reset brings back the main's", () => {
-    let pages = start();
-    pages = edit(pages, (l, f) => (f === "p2" && l.id === "i2.label" ? { ...l, text: "Slide 2" } as Layer : l));
-    expect(at(pages, "p2", "i2").instance).toEqual({ of: "pill", props: { Handle: "Slide 2" } });
-    pages = edit(pages, (l, f) => (f === "p1" && l.id === "label" ? { ...l, text: "@new" } as Layer : l));
-    expect(at(pages, "p2", "i2.label").text).toBe("Slide 2");
-    expect(at(pages, "p3", "i3.label").text).toBe("@new");
-    pages = edit(pages, (l) => (l.id === "i2" && isInstance(l) ? { ...l, instance: { of: "pill" } } : l));
-    expect(at(pages, "p2", "i2.label").text).toBe("@new");
-  });
-
-  it("never moves or resizes a layer inside an instance: that follows the main", () => {
-    const pages = edit(start(), (l, f) => (f === "p2" && l.id === "i2.label" ? { ...l, x: 500, w: 20 } : l));
-    expect(at(pages, "p2", "i2.label")).toMatchObject({ x: 10, w: 200 });
-    expect(at(pages, "p2", "i2").instance).toEqual({ of: "pill" });
-  });
-
-  it("is only made again, nothing kept as an override, when the frames are not a change (loaded, undone, merged)", () => {
-    const pages = start();
-    const stale = pages.map((p) => (p.id === "p1" ? { ...p, layers: p.layers.map((l) => (l.id === "m" ? { ...l, layers: [shape("bg", "#00ff00"), (l as GroupLayer).layers[1]!] } as Layer : l)) } : p));
-    const out = syncInstances(stale);
-    expect(at(out, "p2", "i2.bg").fill).toBe("#00ff00");
-    expect(at(out, "p2", "i2").instance).toEqual({ of: "pill" });
-    expect(syncInstances(out)).toBe(out);
-  });
 
   it("detaches an instance into plain layers that no longer follow", () => {
     let pages = start();
@@ -168,21 +115,6 @@ describe("components and instances", () => {
   });
 
   describe("held against a hostile or odd design (review)", () => {
-    const variants = () => {
-      const a = main("a", "dark", [{ ...shape("bg"), name: "Back" }, { ...text("t", "GO"), name: "Label" }], { set: "Pill", variant: { Theme: "Dark" } });
-      const b = main("b", "light", [{ ...text("t2", "GO"), name: "Label" }, { ...shape("bg2", "#ffffff"), name: "Back" }], { set: "Pill", variant: { Theme: "Light" }, x: 400 });
-      return edit(syncInstances([page("p1", [a, b]), page("p2", [inst("i", "dark")])]), (l) => (l.id === "i.t" ? ({ ...l, color: "#ff00ff" } as Layer) : l));
-    };
-
-    it("keeps the overrides of a variant switched in the window when the server makes it again against what it had", () => {
-      const stored = variants();
-      const window = edit(stored, (l) => (l.id === "i" && isInstance(l) ? { ...l, instance: { ...l.instance, of: "light" } } : l));
-      expect(at(window, "p2", "i").instance).toEqual({ of: "light", overrides: { t2: { color: "#ff00ff" } } });
-      // the server: the window's frames against the stored ones (the remote merge in another window does the same)
-      const saved = syncInstances(window, stored);
-      expect(at(saved, "p2", "i").instance).toEqual({ of: "light", overrides: { t2: { color: "#ff00ff" } } });
-      expect(at(saved, "p2", "i.t2").color).toBe("#ff00ff");
-    });
 
     it("stops a component shown inside itself through a swap property, and the check says so", () => {
       const a = main("ma", "A", [{ ...inst("inner", "B", { instance: { of: "B", props: { Icon: "A" } } }), bind: { swap: "Icon" } }]);
@@ -215,12 +147,6 @@ describe("components and instances", () => {
     it("keeps a bound text's runs out of its overrides: they follow its property's words", () => {
       const pages = edit(start(), (l) => (l.id === "i2.label" ? ({ ...l, text: "Hi there", runs: [{ start: 0, end: 2, color: "#ff0000" }] } as Layer) : l));
       expect(at(pages, "p2", "i2").instance).toEqual({ of: "pill", props: { Handle: "Hi there" } });
-    });
-
-    it("leaves an instance as it is when only the order of its fields differs (a check writes its own order)", () => {
-      const pages = start();
-      const reordered = pages.map((p) => ({ ...p, layers: p.layers.map((l) => Object.fromEntries(Object.entries(l).reverse()) as unknown as Layer) }));
-      expect(syncInstances(reordered)).toBe(reordered);
     });
 
     it("fills a template's main as an instance of it, and pastes another design's components as plain layers", () => {

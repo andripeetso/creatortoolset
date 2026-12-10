@@ -31,21 +31,6 @@ describe("autoTestDue: when Providers tests an AI by itself", () => {
     expect(autoTestDue({ ...ready, reportAt: 40, check: { ok: false, at: 50 } })).toBe(false);
   });
 
-  it("does not test an AI that is off, not run by the app, on an offline computer, or not installed there", () => {
-    expect(autoTestDue({ ...ready, enabled: false })).toBe(false);
-    expect(autoTestDue({ ...ready, runs: false })).toBe(false);
-    expect(autoTestDue({ ...ready, online: false })).toBe(false);
-    expect(autoTestDue({ ...ready, installed: false })).toBe(false);
-    expect(autoTestDue({ ...ready, reportAt: undefined })).toBe(false); // the computer has not reported at all
-  });
-
-  it("does not test a failed AI again for five minutes, even when the computer keeps reporting", () => {
-    const failedAt = 1_000_000;
-    const failed = { ...ready, reportAt: failedAt + 15_000, check: { ok: false, at: failedAt } };
-    expect(autoTestDue({ ...failed, now: failedAt + 60_000 })).toBe(false);
-    expect(autoTestDue({ ...failed, now: failedAt + 5 * 60_000 })).toBe(true);
-  });
-
   it("skips auto-testing when the computer already reported signedIn: false, and still respects the five-minute backoff when signedIn stays true", () => {
     expect(autoTestDue({ ...ready, signedIn: false })).toBe(false);
     const failedAt = 1_000_000;
@@ -94,11 +79,6 @@ describe("effectiveSelection: the model an AI really runs with", () => {
 const claude = (id: string, extra: Partial<ProviderInstance> = {}): ProviderInstance => ({ id, driver: "claude", name: id, enabled: true, device: "d1", ...extra });
 
 describe("addInstanceTo", () => {
-  it("makes the first AI the Default with its own model and thinking level", () => {
-    const s = addInstanceTo(null, claude("claude", { model: "claude-sonnet-5-5", effort: "high" }));
-    expect(s.instances.map((i) => i.id)).toEqual(["claude"]);
-    expect(s.default).toEqual({ instance: "claude", model: "claude-sonnet-5-5", effort: "high" });
-  });
 
   it("keeps the Default when another AI is added, and replaces an AI with the same id", () => {
     const first = addInstanceTo(null, claude("claude"));

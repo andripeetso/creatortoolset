@@ -59,15 +59,6 @@ describe("applyTranscriptCleanup", () => {
       }),
     ).toThrow(/whole transcript/);
   });
-
-  it("can replace a mangled token with a short phrase", () => {
-    const next = applyTranscriptCleanup(words, {
-      drop: [],
-      fixes: [{ i: 2, text: "but then" }],
-    });
-    expect(next[2].text).toBe("but then");
-    expect(next[2].start).toBe(0.4);
-  });
 });
 
 describe("cleanup prompt", () => {

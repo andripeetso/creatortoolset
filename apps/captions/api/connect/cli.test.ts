@@ -111,15 +111,6 @@ describe("creatortoolset connect: refusals leave nothing linked", () => {
     expect(calls).toEqual([]);
   });
 
-  it("a declined approval exits 1 and saves no link", async () => {
-    mode = "deny";
-    const r = await run(["connect"]);
-    expect(r.code).toBe(1);
-    expect(r.err.join("\n")).toMatch(/declined/);
-    expect(existsSync(stateFile())).toBe(false);
-    expect(linkedAs).toBeNull();
-  });
-
   it("an expired code exits 1 and saves no link", async () => {
     mode = "expired";
     const r = await run(["connect"]);

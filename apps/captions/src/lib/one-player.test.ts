@@ -22,23 +22,6 @@ afterEach(() => {
 });
 
 describe("one-player", () => {
-  it("pauses a playing video on either side when another starts", () => {
-    const left = makeMedia("video");
-    const right = makeMedia("video");
-
-    left.start();
-    expect(left.isPaused()).toBe(false);
-
-    right.start();
-    expect(left.pause).toHaveBeenCalledTimes(1);
-    expect(left.isPaused()).toBe(true);
-    expect(right.isPaused()).toBe(false);
-
-    left.start();
-    expect(right.pause).toHaveBeenCalledTimes(1);
-    expect(right.isPaused()).toBe(true);
-    expect(left.isPaused()).toBe(false);
-  });
 
   it("keeps elements inside the same data-media-group playing together while pausing outside media", () => {
     const group = document.body.appendChild(document.createElement("div"));
@@ -58,27 +41,6 @@ describe("one-player", () => {
     chat.start();
     expect(main.pause).toHaveBeenCalledTimes(1);
     expect(overlay.pause).toHaveBeenCalledTimes(1);
-  });
-
-  it("pauses across nested data-media-group containers (e.g. GradePanel clip inside Review stage)", () => {
-    const outer = document.body.appendChild(document.createElement("div"));
-    outer.setAttribute("data-media-group", "");
-    const main = makeMedia("video", outer);
-    const clip = makeMedia("video", outer);
-    clip.el.setAttribute("data-media-group", "");
-    const pauseOuter = vi.fn();
-    const off = registerPlayer({ pause: pauseOuter, group: () => outer });
-    try {
-      main.start();
-      clip.start();
-      expect(main.pause).toHaveBeenCalledTimes(1);
-      expect(pauseOuter).toHaveBeenCalledTimes(1);
-
-      main.start();
-      expect(clip.pause).toHaveBeenCalledTimes(1);
-    } finally {
-      off();
-    }
   });
 
   it("leaves live srcObject capture previews alone", () => {

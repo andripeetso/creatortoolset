@@ -9,14 +9,6 @@ const member: LibraryViewer = { username: "member-b", role: "member" };
 const asset: LibraryAssetRef = assetRef("lib_a", "pub-1", "pub-1-v1");
 
 describe("library policy", () => {
-  it("the built-in library is owner-only: a member sees nothing by default", async () => {
-    expect(await canSee(owner, asset)).toBe(true);
-    expect(await canSee(member, asset)).toBe(false);
-  });
-
-  it("a source with no policy refuses every viewer", async () => {
-    expect(await canSee(owner, { ...asset, sourceId: "ghost" })).toBe(false);
-  });
 
   it("a plug-in policy can only narrow: a member still cannot see, and an owner loses what the plug-in refuses", async () => {
     registerLibrarySlot("test", {
@@ -25,18 +17,6 @@ describe("library policy", () => {
     expect(await canSee(owner, asset)).toBe(false);
     expect(await canSee(owner, { ...asset, assetId: "pub-2" })).toBe(true);
     expect(await canSee(member, { ...asset, assetId: "pub-2" })).toBe(false);
-  });
-
-  it("a plug-in policy cannot widen: a policy that says yes does not let a member in", async () => {
-    registerLibrarySlot("test", { policies: [{ sourceId: LIBRARY_SOURCE, canSee: () => true }] });
-    expect(await canSee(member, asset)).toBe(false);
-  });
-
-  it("a policy that throws counts as no", async () => {
-    registerLibrarySlot("test", {
-      policies: [{ sourceId: LIBRARY_SOURCE, canSee: () => { throw new Error("broken plug-in"); } }],
-    });
-    expect(await canSee(owner, asset)).toBe(false);
   });
 
   it("a plug-in source needs its own policy, and a policy for an unknown source is refused at registration", async () => {

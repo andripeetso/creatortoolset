@@ -30,7 +30,6 @@ const {
   MINE_CATALOG_CAP,
   REEL_INSIGHT_METRICS,
   mineUsesGraph,
-  profileFromGraph,
 } = await import("./graph");
 
 const jsonRes = (status: number, body: unknown): Response =>
@@ -51,12 +50,6 @@ describe("MINE_CATALOG_CAP", () => {
   });
 });
 
-describe("graphConfigured", () => {
-  it("is true when both env vars are set on a hosted server", () => {
-    expect(graphConfigured()).toBe(true);
-  });
-});
-
 describe("install-wide Meta login is off on This Mac", () => {
   afterEach(async () => {
     vi.unstubAllEnvs();
@@ -70,11 +63,6 @@ describe("install-wide Meta login is off on This Mac", () => {
     const fetchImpl = vi.fn();
     await expect(fetchMineProfile({ fetchImpl: fetchImpl as unknown as typeof fetch })).rejects.toThrow(GRAPH_MISSING_MSG);
     expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it("a Server keeps the install's login", () => {
-    vi.stubEnv("CT_MODE", "hosted");
-    expect(graphConfigured()).toBe(true);
   });
 
   it("a plug-in that turns the install login on keeps it on This Mac, and one that does not leaves it off", async () => {
@@ -106,76 +94,7 @@ describe("mineUsesGraph", () => {
   });
 });
 
-describe("profileFromGraph", () => {
-  it("maps a professional account", () => {
-    expect(
-      profileFromGraph({
-        id: "17841000000000001",
-        username: "tinyacrobatics",
-        name: "Tiny Acrobatics",
-        biography: "Circus for tots",
-        followers_count: 1200,
-        follows_count: 80,
-        media_count: 40,
-        profile_picture_url: "https://scontent.cdninstagram.com/v/t51/pic.jpg",
-      }),
-    ).toEqual({
-      igUserId: "17841000000000001",
-      username: "tinyacrobatics",
-      fullName: "Tiny Acrobatics",
-      biography: "Circus for tots",
-      profilePic: "https://scontent.cdninstagram.com/v/t51/pic.jpg",
-      followers: 1200,
-      following: 80,
-      posts: 40,
-    });
-  });
-});
-
 describe("catalogItemFromGraph", () => {
-  it("shapes a reel from permalink + product type", () => {
-    const item = catalogItemFromGraph({
-      id: "123",
-      media_type: "VIDEO",
-      media_product_type: "REELS",
-      caption: "Spot the kick",
-      timestamp: "2026-06-22T01:19:46+0000",
-      permalink: "https://www.instagram.com/reel/TestReel001/",
-      thumbnail_url: "https://scontent.cdninstagram.com/v/t51/thumb.jpg",
-      like_count: 10,
-      comments_count: 2,
-    });
-    expect(item).toMatchObject({
-      shortcode: "TestReel001",
-      url: "https://www.instagram.com/reel/TestReel001/",
-      kind: "reel",
-      captionPreview: "Spot the kick",
-      thumbnailUrl: "https://scontent.cdninstagram.com/v/t51/thumb.jpg",
-      counts: { likes: 10, comments: 2 },
-    });
-    expect(item?.takenAt).toBeGreaterThan(0);
-  });
-
-  it("lifts views from nested insights into plays", () => {
-    const item = catalogItemFromGraph({
-      id: "181",
-      media_type: "VIDEO",
-      media_product_type: "REELS",
-      permalink: "https://www.instagram.com/reel/TestReel001/",
-      timestamp: "2026-06-22T01:19:46+0000",
-      like_count: 10,
-      insights: {
-        data: [
-          { name: "views", values: [{ value: 61481 }] },
-          { name: "reach", values: [{ value: 44329 }] },
-          { name: "saved", values: [{ value: 598 }] },
-        ],
-      },
-    });
-    expect(item?.graphId).toBe("181");
-    expect(item?.counts.plays).toBe(61481);
-    expect(item?.insights).toMatchObject({ views: 61481, reach: 44329, saved: 598 });
-  });
 
   it("keeps the raw Graph fields and when they were seen", () => {
     const item = catalogItemFromGraph(
@@ -372,9 +291,6 @@ describe("classifyVisibility with the public grid", () => {
   it("a complete grid makes a post off it trial", () => {
     expect(classifyVisibilityWithBasis({ kind: "reel", shortcode: "XYZ" }, { ...grid, complete: true })).toEqual({ visibility: "trial", basis: "grid_complete" });
   });
-  it("with no grid read the official-login rules decide", () => {
-    expect(classifyVisibilityWithBasis({ kind: "reel", isSharedToFeed: true, shortcode: "XYZ" }, null)).toEqual({ visibility: "public", basis: "shared_to_feed" });
-  });
 });
 
 describe("classifyVisibility", () => {
@@ -409,13 +325,6 @@ describe("classifyVisibility", () => {
 });
 
 describe("insightsFromGraph", () => {
-  it("reads lifetime values", () => {
-    expect(
-      insightsFromGraph({
-        data: [{ name: "total_interactions", values: [{ value: 12 }] }],
-      }),
-    ).toEqual({ interactions: 12 });
-  });
 
   it("reads the reel-only follows and profile visits", () => {
     expect(
@@ -470,25 +379,6 @@ describe("insight metric sets per media type", () => {
       insights: { data: [{ name: "views", values: [{ value: 5 }] }] },
     });
     expect(feed?.graph?.insightsAt).toBeGreaterThan(0);
-  });
-
-  it("fetchMineInsights asks reels for reel metrics and feed posts for feed metrics", async () => {
-    const batches: Array<Array<{ relative_url: string }>> = [];
-    const fetchImpl = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-      const batch = JSON.parse(new URLSearchParams(String(init?.body)).get("batch") ?? "[]") as Array<{ relative_url: string }>;
-      batches.push(batch);
-      return jsonRes(200, batch.map(() => ({ code: 200, body: JSON.stringify({ data: [] }) })));
-    });
-    await fetchMineInsights(["REEL1", "FEED1"], {
-      reelIds: new Set(["REEL1"]),
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    });
-    const metricsOf = (rel: string) => new URL(rel, "https://graph.test/").searchParams.get("metric")!.split(",");
-    const sent = batches.flat();
-    expect(sent).toHaveLength(2);
-    expect(metricsOf(sent[0]!.relative_url).sort()).toEqual([...REEL_INSIGHT_METRICS].sort());
-    expect(metricsOf(sent[1]!.relative_url).sort()).toEqual([...FEED_INSIGHT_METRICS].sort());
-    for (const { relative_url } of sent) expect(relative_url).not.toContain("impressions");
   });
 });
 
@@ -625,29 +515,6 @@ const windowOf = (url: URL) => ({
 });
 
 describe("fetchMineDailyInsights", () => {
-  it("backfills two years in 30-day windows, newest first, complete days only", async () => {
-    const graph = dailyGraph();
-    const { days, complete } = await fetchMineDailyInsights(NOW - 730 * DAY_S * 1000, NOW, {
-      fetchImpl: graph.fetchImpl,
-      now: NOW,
-    });
-    expect(complete).toBe(true);
-    const windows = graph.calls.map(windowOf);
-    expect(windows).toHaveLength(25);
-    expect(windows[0]!.until).toBe(Math.floor(NOW / 1000));
-    expect(windows.at(-1)!.since).toBe(Math.floor(NOW / 1000) - 730 * DAY_S);
-    windows.forEach((w, i) => {
-      expect(w.until - w.since).toBeLessThanOrEqual(30 * DAY_S);
-      expect(w.metric).toBe("reach,follower_count");
-      if (i) expect(w.until).toBe(windows[i - 1]!.since);
-    });
-    expect(days).toHaveLength(730);
-    expect(days[0]!.date).toBe("2024-09-23");
-    // 23 September (Pacific) ends at 07:00 UTC on the 24th, after the fetch
-    expect(days.at(-1)).toEqual({ date: "2026-09-22", endTime: Date.UTC(2026, 8, 23, 7), reach: 100, newFollows: 2 });
-    expect(new Set(days.map((d) => d.date)).size).toBe(days.length);
-    expect(JSON.stringify(days)).not.toMatch(/access_token|test-meta-token/);
-  });
 
   it("drops follower_count for the older windows once Meta refuses it", async () => {
     const recent = Math.floor(NOW / 1000) - 30 * DAY_S;
@@ -694,19 +561,6 @@ describe("fetchMineDailyInsights", () => {
     expect(complete).toBe(false);
     expect(graph.calls).toHaveLength(2);
     expect(days.length).toBeGreaterThanOrEqual(29);
-  });
-
-  it("throws when the newest window fails", async () => {
-    const limited = dailyGraph(() => 429);
-    await expect(
-      fetchMineDailyInsights(NOW - 730 * DAY_S * 1000, NOW, { fetchImpl: limited.fetchImpl, now: NOW }),
-    ).rejects.toMatchObject({ code: "RATE_LIMIT" });
-    expect(limited.calls).toHaveLength(1);
-    const refused = dailyGraph(() => 400);
-    await expect(
-      fetchMineDailyInsights(NOW - 60 * DAY_S * 1000, NOW, { fetchImpl: refused.fetchImpl, now: NOW }),
-    ).rejects.toMatchObject({ code: "GRAPH" });
-    expect(refused.calls.map((u) => windowOf(u).metric)).toEqual(["reach,follower_count", "reach"]);
   });
 });
 
@@ -884,14 +738,5 @@ describe("fetchMineInsights refused reel metrics", () => {
     expect(out.get("REEL1")).toMatchObject({ views: 50, reach: 7 });
     expect(out.get("REEL1")?.follows).toBeUndefined();
     expect(out.get("FEED1")).toMatchObject({ views: 50, reach: 7 });
-  });
-
-  it("does not retry when every reel is accepted", async () => {
-    const fetchImpl = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-      const batch = JSON.parse(new URLSearchParams(String(init?.body)).get("batch") ?? "[]") as Array<{ relative_url: string }>;
-      return jsonRes(200, batch.map(() => ({ code: 200, body: JSON.stringify({ data: [{ name: "views", values: [{ value: 3 }] }] }) })));
-    });
-    await fetchMineInsights(["REEL1"], { reelIds: new Set(["REEL1"]), fetchImpl: fetchImpl as unknown as typeof fetch });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 });

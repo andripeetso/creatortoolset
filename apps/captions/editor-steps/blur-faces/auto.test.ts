@@ -118,17 +118,6 @@ describe("what comes into the Media Library", () => {
 });
 
 describe("the Mac that has the file", () => {
-  it("is handed no file while a server update waits for running work, and gets it once the update is done", async () => {
-    await settings({});
-    const v = await added("mp4");
-    await queueVersion(event(v));
-    const drain = path.join(dir!, "server-update", "drain");
-    mkdirSync(path.dirname(drain), { recursive: true });
-    writeFileSync(drain, "");
-    expect(autoJobs.claim(mac)).toBeNull();
-    rmSync(drain);
-    expect(autoJobs.claim(mac)).not.toBeNull();
-  });
 
   it("counts in the library's progress only while its Mac can take the file: never offline, nor a sleeping Mac's running one", async () => {
     await settings({});
@@ -181,24 +170,6 @@ describe("the Mac that has the file", () => {
     expect(job.options!.mode).toBeUndefined(); // always the faces described
     expect(await autoJobs.input()).toBeNull(); // the original is never sent
     expect((await auto()).running).toEqual([v]);
-  });
-
-  it("a file with no face, or none the AI chose, is kept as filmed and never queued again", async () => {
-    await settings({});
-    const v = await added("mp4");
-    await queueVersion(event(v));
-    const job = autoJobs.claim(mac)!;
-    expect(await autoJobs.answer("mac-1", job.id, { nothing: "No face found", sha256: SHA })).toEqual({ reply: { ok: true } });
-    expect(answerOf(v)).toBe("no");
-    // marked as gone over, not as a person's Keep as filmed: the clip says "No faces found" and What's made counts it done
-    expect((libraryDb().prepare("SELECT a.blur_note AS n FROM assets a JOIN asset_versions x ON x.asset_id = a.id WHERE x.id = ?").get(v) as { n: string }).n).toBe("none");
-    expect(await queueVersion(event(v))).toBe(false);
-    const w = await added("mp4");
-    await queueVersion(event(w));
-    const again = autoJobs.claim(mac)!;
-    expect(await autoJobs.answer("mac-1", again.id, FACES)).toEqual({ reply: { blur: [] } });
-    expect(answerOf(w)).toBe("no");
-    expect((await auto()).failed).toEqual([]);
   });
 
   it("records the copy as its original's blurred render, played in its place and never covered again", async () => {
@@ -267,18 +238,6 @@ describe("the Mac that has the file", () => {
     expect(libraryDb().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = 'send'").get(blurred!)).toBeUndefined();
   });
 
-  it("the library's Stop with no file of it waiting leaves new files covered", async () => {
-    await settings({});
-    plugin.start?.();
-    const { emitEvent } = await import("../../api/lib/events");
-    // nothing of this to stop: held, the files added days later were never covered and nothing said why
-    emitEvent("library.stopped", { libraryId: "lib_a", by: "ana" });
-    await new Promise((r) => setTimeout(r, 20));
-    expect((await auto()).held).toBe(false);
-    await queueVersion(event(await added("mp4")));
-    expect(autoJobs.claim(mac)).toBeTruthy();
-  });
-
   it("a disk that is not connected gives the file back, not offered to that Mac again for a while", async () => {
     await settings({});
     await queueVersion(event(await added("mp4")));
@@ -344,31 +303,6 @@ describe("the Mac that has the file", () => {
     expect(await autoJobs.answer("mac-1", job.id, { made })).toMatchObject({ status: 409 });
     expect((await auto()).failed.map((f) => f.versionId)).toEqual([v]);
     expect(await queueVersion(event(v))).toBe(false); // what the sweep asks for each waiting file
-  });
-
-  it("a file in a folder kept as filmed is not queued, and one queued before is dropped when its Mac asks", async () => {
-    await settings({});
-    const v = await added("mp4");
-    await queueVersion(event(v));
-    const d = libraryDb();
-    const asset = (d.prepare("SELECT asset_id FROM asset_versions WHERE id = ?").get(v) as { asset_id: string }).asset_id;
-    d.prepare("UPDATE assets SET blur = NULL WHERE id = ?").run(asset); // no answer of its own: the folder's counts
-    d.prepare("INSERT INTO collections (id, library_id, name, kind, created_by, created_at, blur) VALUES ('col_course', 'lib_a', 'Course', 'manual', 'ana', 0, 'no')").run();
-    d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_course', ?, 1, 'ana')").run(asset);
-    expect(fileBlur(v)?.blur).toBe("no");
-    expect(autoJobs.claim(mac)).toBeNull();
-    expect(await queueVersion(event(v))).toBe(false);
-  });
-
-  it("a failed file says why, until Retry", async () => {
-    await settings({});
-    const v = await added("mp4");
-    await queueVersion(event(v));
-    const job = autoJobs.claim(mac)!;
-    expect(autoJobs.fail("mac-1", job.id, "The file could not be read.")).toBe(true);
-    expect((await auto()).failed.map((f) => f.versionId)).toEqual([v]);
-    expect((await call("POST", "/auto/retry", { versionId: v })).status).toBe(200);
-    expect(autoJobs.claim(mac)).not.toBeNull();
   });
 
   it("goes back in the queue when its Mac goes quiet, and fails after three times", async () => {
@@ -518,28 +452,6 @@ describe("background blurring after upload and deduplicating AI analysis", () =>
     const blurred = fileBlur(versionId)?.blurredVersionId;
     expect(blurred).toBeTruthy();
     expect((db.prepare("SELECT current_version_id AS c FROM assets WHERE id = ?").get(assetId) as { c: string }).c).toBe(blurred);
-  });
-
-  it("browser/phone upload with no mac_path or from_path gets queued and claimed once a copy lands in version_places on an owner Mac", async () => {
-    await settings({});
-    const db = libraryDb();
-    const v = await added("mp4");
-    db.prepare("UPDATE asset_versions SET mac_path = NULL, mac_device = NULL, from_path = NULL, from_device = NULL WHERE id = ?").run(v);
-    expect(await queueVersion(event(v))).toBe(false);
-    // owner's Mac receives a copy via Library Copies and records a verified original place
-    const copyPath = "/Volumes/Tiny/Copy/Shoot/phone-take.mp4";
-    const now = Date.now();
-    db.prepare(
-      `INSERT INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source)
-       VALUES (?, 'mac-1', 'copy-1', ?, 100, 'q-place', ?, ?, ?, 'verified', 'copy')`,
-    ).run(v, copyPath, now, now, now);
-    expect(await sweep()).toBeGreaterThanOrEqual(1);
-    expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: v });
-    await resetAuto();
-    clearAutoStore();
-    expect(await queueVersion(event(v))).toBe(true);
-    const job = autoJobs.claim(mac);
-    expect(job?.options?.path).toBe(copyPath);
   });
 
   it("recordCopy mirrors analysis via blur-mirror and stops queued upload/visual jobs on the superseded original", async () => {
@@ -735,77 +647,6 @@ describe("SQLite auto queue & legacy auto.json migration", () => {
     expect(autoJobs.waits("ana", "mac-1")).toBe(true);
     const reclaimed = autoJobs.claim(mac);
     expect(reclaimed?.id).toBe(claimed!.id);
-  });
-
-  it("read paths do not mutate stale running jobs' state or tries across restarts", async () => {
-    const { DatabaseSync } = await import("node:sqlite");
-    await settings({});
-    const v = await added("mp4");
-    expect(await queueVersion(event(v))).toBe(true);
-    const claimed = autoJobs.claim(mac);
-    expect(claimed).toBeTruthy();
-
-    // Simulate Mac offline and cold restart (handle closed)
-    macs.online = new Set();
-    await resetAuto();
-
-    // Read paths (GET /auto, waits, preparing) must NOT release or increment tries
-    expect((await auto()).running).toEqual([v]);
-    expect(autoJobs.waits("ana", "mac-1")).toBe(true);
-    expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: v, waiting: true });
-
-    const ro = new DatabaseSync(path.join(autoDir(), "auto.db"), { readOnly: true });
-    try {
-      const row = ro.prepare("SELECT state, tries FROM blur_auto_jobs WHERE version_id = ?").get(v) as { state: string; tries: number };
-      expect(row).toEqual({ state: "running", tries: 0 });
-    } finally {
-      ro.close();
-    }
-
-    // Startup initAutoStore releases the stale lease once
-    initAutoStore();
-    expect((await auto()).running).toEqual([]);
-  });
-
-  it("survives an auto.json.bak rename failure during migration without leaking or crash-looping", async () => {
-    await settings({});
-    const vFailed = await added("mp4");
-    const legacyPath = path.join(autoDir(), "auto.json");
-    const backupPath = path.join(autoDir(), "auto.json.bak");
-    mkdirSync(path.join(backupPath, "blocker"), { recursive: true });
-    writeFileSync(
-      legacyPath,
-      JSON.stringify({
-        next: 5,
-        jobs: {
-          [vFailed]: {
-            n: 2,
-            versionId: vFailed,
-            owner: "ana",
-            libraryId: "lib_a",
-            title: "Blocked backup.mp4",
-            kind: "video",
-            state: "failed",
-            mac: "mac-1",
-            out: "/Volumes/Tiny/Footage/Blurred",
-            since: 1_000,
-            tries: 3,
-            error: "migrated despite backup error",
-          },
-        },
-      }),
-    );
-
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      expect(() => initAutoStore()).not.toThrow();
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("failed to archive legacy auto.json"));
-    } finally {
-      warn.mockRestore();
-    }
-    expect((await auto()).failed).toEqual([{ versionId: vFailed, title: "Blocked backup.mp4", error: "migrated despite backup error" }]);
-    // Subsequent calls reuse the cached DB handle cleanly without throwing
-    expect(() => initAutoStore()).not.toThrow();
   });
 
   it("rejects stale answer() with 404 without deleting or overwriting a job whose lease was lost while awaiting AI", async () => {

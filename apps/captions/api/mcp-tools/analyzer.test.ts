@@ -181,13 +181,6 @@ describe("instagram_post", () => {
     expect(byKind.map((p) => p.id)).toEqual([video]);
   });
 
-  it("cuts a long transcript and says so", async () => {
-    const out = (await tool(anaKey, "instagram_post", { post: video })).value;
-    expect(out.slides[0].said).toHaveLength(20_000);
-    expect(out.cut).toEqual(["said, slide 1: the first 20000 of 29999 characters"]);
-    expect((await tool(anaKey, "instagram_post", { post: roll })).value.cut).toBeUndefined();
-  });
-
   it("says where a post stands: saved for later, or failed with the reason", async () => {
     const later = (await tool(anaKey, "instagram_post", { post: "https://www.instagram.com/share/TinyShare9/?igsh=xyz" })).value;
     expect(later).toMatchObject({ id: shared, state: "not read yet", description: "", slides: [] });

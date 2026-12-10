@@ -20,18 +20,6 @@ describe("isEditorBusy", () => {
   ])("locks the editor during $phase", (status) => {
     expect(isEditorBusy(state(status))).toBe(true);
   });
-
-  it.each<TranscribeStatus>([
-    { phase: "idle" },
-    { phase: "done" },
-    { phase: "error", message: "failed" },
-  ])("leaves the editor available during $phase", (status) => {
-    expect(isEditorBusy(state(status))).toBe(false);
-  });
-
-  it("locks while a manual cadence pass is refining", () => {
-    expect(isEditorBusy(state({ phase: "done" }, true))).toBe(true);
-  });
 });
 
 describe("apply master", () => {

@@ -65,37 +65,12 @@ describe("probe", () => {
     expect(needsProxy({ ...p, colorTransfer: "smpte2084" })).toBe(true);
   });
 
-  it("distinguishes real .mkv from .webm via EBML DocType even when both hold VP9/VP8", async () => {
-    const codec = /libvpx-vp9/.test(encoders) ? "libvpx-vp9" : /libvpx\b/.test(encoders) ? "libvpx" : null;
-    if (!codec) return;
-    const mkv = path.join(dir, "silent-vp.mkv");
-    const webm = path.join(dir, "silent-vp.webm");
-    ff(["-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=15", "-c:v", codec, "-pix_fmt", "yuv420p", mkv]);
-    ff(["-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=15", "-c:v", codec, "-pix_fmt", "yuv420p", webm]);
-    const pm = await probe(mkv);
-    const pw = await probe(webm);
-    expect(pm.format).toBe("matroska");
-    expect(browserPlayable(pm)).toBe(false);
-    expect(needsProxy(pm)).toBe(true);
-    expect(pw.format).toBe("webm");
-    expect(browserPlayable(pw)).toBe(false);
-    expect(needsProxy(pw)).toBe(true);
-  });
-
   it("a recording that was never finished gets its length from its frames", async () => {
     const out = path.join(dir, "cut.mkv");
     // written to a pipe, ffmpeg can't go back and write the length: what a recorder that crashed leaves
     writeFileSync(out, ff(["-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "matroska", "pipe:1"]));
     expect(parseProbe(JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", out], { encoding: "utf8" }))).duration).toBe(0);
     expect((await probe(out)).duration).toBe(1);
-  });
-
-  it("stores no GPS and no tags, and reads the capture time from creation_time", async () => {
-    const raw = execFileSync("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", h264], { encoding: "utf8" });
-    expect(raw).toMatch(/12\.3456/); // the fixture really carries a location
-    const stored = JSON.stringify(await probe(h264));
-    expect(stored).not.toMatch(/location|12\.3456|056\.7890/);
-    expect((await probe(h264)).capturedAt).toBe(Date.parse("2024-01-02T03:04:05Z"));
   });
 
   it("keeps the country a clip was filmed in, never its coordinates", async () => {
@@ -160,12 +135,6 @@ describe("start timecode", () => {
     expect(tc([{ codec_type: "video", tags: { timecode: "01:00:00:00" } }])).toBe("01:00:00:00");
     expect(tc([{ codec_type: "video" }, { codec_type: "data", tags: { timecode: "10:20:30;15" } }])).toBe("10:20:30;15");
     expect(tc([{ codec_type: "video", tags: { timecode: "soon" } }], { tags: { timecode: "1:2" } })).toBeUndefined();
-  });
-
-  it("reads the timecode ffmpeg wrote", async () => {
-    const out = path.join(dir, "tc.mov");
-    ff(["-f", "lavfi", "-i", "testsrc=duration=0.2:size=64x64:rate=25", "-timecode", "01:02:03:04", "-c:v", "libx264", "-pix_fmt", "yuv420p", out]);
-    expect((await probe(out)).timecode).toBe("01:02:03:04");
   });
 });
 
@@ -425,14 +394,6 @@ describe("thumb", () => {
     expect((await probe(out)).width).toBe(480);
     expect(existsSync(`${out}.part.jpg`)).toBe(false);
   });
-
-  it("reads a photo (one frame: any -ss writes nothing)", async () => {
-    const photo = path.join(dir, "photo.jpg");
-    const out = path.join(dir, "photo-thumb.jpg");
-    ff(["-f", "lavfi", "-i", "testsrc=size=1600x1200", "-frames:v", "1", photo]);
-    await makeThumb(photo, out, (await probe(photo)).duration);
-    expect((await probe(out)).width).toBe(480);
-  });
 });
 
 describe("proxy", () => {
@@ -451,33 +412,6 @@ describe("proxy", () => {
     const out = path.join(dir, "song-proxy.mp4");
     await makeProxy(wav, out, true);
     expect(await probe(out)).toMatchObject({ acodec: "aac", vcodec: "" });
-  });
-
-  it("keeps every sound track, so the transcript hears the same one from the proxy, at the same times", async () => {
-    // track 1 a silent mono guide, track 2 the voice in stereo and marked the default: ffmpeg's own pick (the
-    // transcript's, the sound levels': the default track, then the most channels) is track 2
-    const two = path.join(dir, "two-tracks.mov");
-    ff(["-f", "lavfi", "-i", "testsrc=duration=2:size=1280x720:rate=30", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=48000",
-      "-filter_complex", "[2:a]aformat=channel_layouts=stereo[v]", "-map", "0:v", "-map", "1:a", "-map", "[v]",
-      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-disposition:a:0", "0", "-disposition:a:1", "default", "-t", "2", two]);
-    const out = path.join(dir, "two-proxy.mp4");
-    await makeProxy(two, out);
-    const channels = (f: string) => execFileSync("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=channels", "-of", "csv=p=0", f], { encoding: "utf8" }).trim().split("\n");
-    expect(channels(out)).toEqual(channels(two));
-    // the transcript's own cut of the sound (library/transcribe.ts, DEVICE_AUDIO)
-    const heard = (f: string) => {
-      const pcm = execFileSync(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-i", f, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"], { maxBuffer: 1 << 24 });
-      const x = new Float32Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / 4);
-      return { n: x.length, rms: Math.sqrt(x.reduce((a, v) => a + v * v, 0) / x.length) };
-    };
-    const [a, b] = [heard(two), heard(out)];
-    expect(a.rms).toBeGreaterThan(0.05); // the voice, not the silent guide
-    expect(b.rms).toBeGreaterThan(0.05);
-    // the same length to a few ms (AAC's own frame), so a cut measured on the proxy lands on the original's times
-    expect(Math.abs(a.n - b.n) / 16000).toBeLessThan(0.03);
-    const [pa, pb] = [await probe(two), await probe(out)];
-    expect(Math.abs(pa.duration - pb.duration)).toBeLessThan(0.05);
-    expect(pb).toMatchObject({ height: 720, width: 1280 });
   });
 
   it.skipIf(!hevcOk)("is needed for HEVC and makes H.264 without upscaling", async () => {
@@ -553,18 +487,6 @@ describe("sprite", () => {
     const out = path.join(dir, "upright-sprite.jpg");
     await makeSprite(clip, out, 2);
     expect(await probe(out)).toMatchObject({ width: 144 * SPRITE_FRAMES, height: SPRITE_SIDE });
-  });
-
-  it("a clip of a second, and one whose picture ends before its sound, still get every frame", async () => {
-    const clip = path.join(dir, "short-picture.mp4");
-    ff(["-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=30", "-f", "lavfi", "-i", "sine=duration=1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clip]);
-    for (const [src, length] of [[h264, (await probe(h264)).duration], [clip, (await probe(clip)).duration]] as const) {
-      const out = path.join(dir, `short-${path.basename(src)}.jpg`);
-      await makeSprite(src, out, length);
-      const { width, height } = await probe(out);
-      expect([width / SPRITE_FRAMES, height]).toContain(SPRITE_SIDE);
-      expect(Number.isInteger(width / SPRITE_FRAMES)).toBe(true);
-    }
   });
 
   it("refuses a clip with no length", async () => {

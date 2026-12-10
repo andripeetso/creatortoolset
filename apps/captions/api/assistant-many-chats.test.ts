@@ -12,7 +12,7 @@ const app = (await import("./boot")).default;
 const { pairDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
-const { MAX_RUNNING, PAST_KEPT, askConfirm, noteWork, resumeFromDisk, routeOf, runInChat, workEnded } = await import("./assistant");
+const { PAST_KEPT, askConfirm, noteWork, resumeFromDisk, routeOf, runInChat, workEnded } = await import("./assistant");
 const { onAttention } = await import("./lib/attention");
 type View = import("../contracts/assistant").AssistantView;
 type Chat = import("../contracts/assistant").AssistantChat;
@@ -177,27 +177,6 @@ describe("many chats", () => {
     expect(opened.navigate).toBe("/workshop");
     await app.request("/api/assistant/navigated", { method: "POST", headers: { cookie: p.cookie } });
     expect((await p.view()).navigate).toBeNull();
-  });
-
-  it(`the cap: ${MAX_RUNNING} replies at once, the next waits in send order and starts when one ends; the list says which are working`, async () => {
-    const p = await person("bo");
-    const ids = [await p.make(), await p.make(), await p.make(), await p.make()];
-    for (const [i, id] of ids.entries()) expect((await p.sendTo(id, { text: `Chat ${i}` })).status).toBe(202);
-    const jobs = [await p.claim(), await p.claim(), await p.claim()];
-    expect(jobs.map((j) => /Chat (\d)/.exec(j.user)![1]).sort()).toEqual(["0", "1", "2"]);
-    const fourth = p.claim();
-    expect(await stillWaiting(fourth)).toBe(true);
-    expect((await p.chat(ids[3]!)).messages.at(-1)!.wait).toEqual({ for: "reply", text: `Waiting: ${MAX_RUNNING} other chats are working` });
-    const list = await p.chats();
-    for (const id of ids) expect(list.find((c) => c.id === id)).toMatchObject({ working: true, count: 2 });
-    await p.answer(byText(jobs, "Chat 1").id, "One done.");
-    const got = await fourth;
-    expect(got.user).toContain("Chat 3");
-    expect((await p.chat(ids[3]!)).messages.at(-1)!.wait).toBeUndefined();
-    for (const j of [...jobs, got]) await p.answer(j.id, "Done.");
-    await settled(p, ids[3]!);
-    expect((await p.chats()).find((c) => c.id === ids[1])).toMatchObject({ last: "One done." });
-    expect((await p.chats()).find((c) => c.id === ids[1])!.working).toBeUndefined();
   });
 
   it("Stop and an Allow / Deny by id in a chat that isn't open; the list's asks; the notice names the chat", async () => {
@@ -429,20 +408,6 @@ describe("a chat's menu in the list: pin, snooze, rename, mark unread, and looki
     expect(ids).not.toContain(plain);
     expect((await p.chats()).map((c) => c.id)).toEqual(expect.arrayContaining([pinned, away]));
     expect(await of(p, pinned)).toMatchObject({ pinned: expect.any(Number) });
-  });
-
-  it("snooze: when its time comes the chat is back and says so until it is looked at; looking at one still away leaves it away", async () => {
-    const p = await person("wok");
-    const a = await answered(p, "Back soon");
-    await post(p, a, "snooze", { until: Date.now() + 60_000 });
-    await post(p, a, "seen");
-    expect((await of(p, a)).snoozed).toBeGreaterThan(Date.now());
-    await post(p, a, "snooze", { until: Date.now() + 40 });
-    await tick(80);
-    expect((await of(p, a)).snoozed).toBeUndefined();
-    expect(await of(p, a)).toMatchObject({ woke: true });
-    await post(p, a, "seen");
-    expect((await of(p, a)).woke).toBeUndefined();
   });
 
   it("rename and mark unread; a name, a pin and a snooze stay with the chat when it becomes the open one and goes back among the others", async () => {

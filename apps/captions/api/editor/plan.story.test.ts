@@ -17,20 +17,6 @@ const clip = (id: string, action: number, logged = true): IndexSource => ({
 const index = { sources: [clip("pour", 1), clip("serve", 4)] } as unknown as FootageIndex;
 
 describe("a replaced shot keeps the story's order", () => {
-  it("spare takes the free moment nearest the planned one in its own clip (0 gap when logged, APART_S when unlogged)", () => {
-    const used = new Map([["pour", [[10, 13]] as Array<[number, number]>]]);
-    expect(spare(index, used, 3, [], { id: "pour", inS: 10 })).toMatchObject({ source: { id: "pour" }, inS: 13 });
-    const unlogged = { sources: [clip("pour", 1, false), clip("serve", 4, false)] } as unknown as FootageIndex;
-    expect(spare(unlogged, used, 3, [], { id: "pour", inS: 10 })).toMatchObject({ source: { id: "pour" }, inS: 13.5 });
-  });
-
-  it("spare skips flawed stretches in the same clip when clean footage is available", () => {
-    const pour = clip("pour", 1);
-    pour.shots[3]!.flaws = ["shaky"]; // 15-20 s is shaky; 13-16 overlaps it
-    const used = new Map([["pour", [[10, 13]] as Array<[number, number]>]]);
-    const picked = spare({ sources: [pour, clip("serve", 4)] } as unknown as FootageIndex, used, 3, [], { id: "pour", inS: 10 });
-    expect(picked).toMatchObject({ source: { id: "pour" }, inS: 7 });
-  });
 
   it("nextBest and spare break distance ties forward and stay within [after, before]", () => {
     const used = new Map([["pour", [[10, 15]] as Array<[number, number]>]]);

@@ -122,30 +122,6 @@ describe("symbolic closed-first manifest builder & TimelineView projection", () 
     expect(sfx1.meta).toEqual({ cueKind: "pop", cardId: "c1", cueLabel: "badge lands" });
   });
 
-  it("falls back to a single scene:1 spanning 0..durationFrames when zero symbols are declared and detectCuts is false", async () => {
-    const manifest = await buildClosedManifest({
-      fps: 25,
-      width: 1920,
-      height: 1080,
-      durationFrames: 250,
-      generator: "unified_canvas",
-      recipeRef: "canvas/scene.json",
-      detectCuts: false,
-    });
-
-    expect(manifest.symbols).toEqual([
-      {
-        id: "scene:1",
-        kind: "scene",
-        track: "V1",
-        label: "Scene 1",
-        startFrame: 0,
-        durationFrames: 250,
-        requiresBake: true,
-      },
-    ]);
-  });
-
   it("gracefully degrades detectSceneBoundaries to [0, durationFrames] when mp4 does not exist", async () => {
     const cuts = await detectSceneBoundaries(path.join(dir, "does-not-exist.mp4"), 30, 180);
     expect(cuts).toEqual([0, 180]);

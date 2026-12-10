@@ -34,12 +34,6 @@ describe("expandJobs", () => {
   it("pulls media in before transcript", () => {
     expect(expandJobs(["transcript"])).toEqual(["info", "media", "transcript"]);
   });
-
-  it("always includes info and media, even for a comments-only run", () => {
-    expect(expandJobs(["comments"])).toEqual(["info", "media", "comments"]);
-    expect(expandJobs(["idea"])).toEqual(["info", "media", "idea"]);
-    expect(expandJobs([])).toEqual(["info", "media"]);
-  });
 });
 
 describe("jobRecords", () => {

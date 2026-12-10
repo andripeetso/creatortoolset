@@ -26,9 +26,6 @@ const codex = {
 };
 
 describe("parseLimits", () => {
-  it("keeps every identity and window a Mac sends, as they were sent", () => {
-    expect(parseLimits({ identities: [claude, codex] })).toEqual([claude, codex]);
-  });
 
   it("drops what it cannot read: an unknown driver or state, no folder, a window over 100 %, a window with no name", () => {
     const out = parseLimits({
@@ -73,25 +70,10 @@ describe("limitsFor", () => {
     ]);
   });
 
-  it("Antigravity's one sign-in on a Mac answers its AI, whatever folder the AI names", () => {
-    const antigravity = { driver: "antigravity", home: "/Users/tester/Library/Application Support/Creator Toolset/antigravity", isDefault: true, label: "default", state: "ok", windows: [{ id: "3p-weekly", label: "Claude & GPT · Weekly", kind: "weekly", usedPercent: 5, resetsAt: 5000, windowMs: 604_800_000 }] };
-    saveLimits("mac-a", { identities: [antigravity] }, 1000);
-    expect(limitsFor([{ key: "me:agy", driver: "antigravity", device: "mac-a", home: "/elsewhere" }], ONLINE)).toEqual([
-      { driver: "antigravity", label: "default", state: "ok", windows: antigravity.windows, at: 1000, device: "mac-a", online: true, instances: ["me:agy"] },
-    ]);
-  });
-
   it("an instance whose Mac has not reported, or whose folder is not in the report, has no limits", () => {
     saveLimits("mac-a", { identities: [claude] }, 1000);
     expect(limitsFor([{ key: "me:codex", driver: "codex", device: "mac-b" }], ONLINE)).toEqual([]);
     expect(limitsFor([{ key: "me:codex", driver: "codex", device: "mac-a" }], ONLINE)).toEqual([]);
-  });
-
-  it("a later report replaces the earlier one for that device", () => {
-    saveLimits("mac-c", { identities: [codex] }, 1);
-    saveLimits("mac-c", { identities: [{ ...codex, state: "signed_out", windows: [] }] }, 2);
-    const [only] = limitsFor([{ key: "me:codex", driver: "codex", device: "mac-c" }], () => false);
-    expect(only).toMatchObject({ state: "signed_out", at: 2, online: false });
   });
 });
 

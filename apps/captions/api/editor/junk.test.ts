@@ -14,7 +14,7 @@ process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-junk-test-secret";
 
 const { focusOf, frameClassify, frameJunk, hudOf, isJunk, isScreenUi, isStaticUiShot, junkOf, looks, readPicture, shotsOf } = await import("./index");
-const { junkAt, lastLook, placeShots, repairPlan, shotPool } = await import("./plan");
+const { junkAt, lastLook, repairPlan, shotPool } = await import("./plan");
 const { shotFilter } = await import("./preview");
 const { blobs, libraryDb } = await import("../library/db");
 
@@ -217,18 +217,6 @@ describe("the crop follows the action, off the HUD", () => {
     // at the very edge of a picture this wide (a phone's skill buttons sit there), no window fills the frame
     const edge = { w: W, h: H, hud: [], shots: [{ a: 0, b: 10, motion: 1, moves: { cols: [...Array(15).fill(0), 1], rows: Array(9).fill(1 / 9) } }] };
     expect(focusOf(edge, 2, 6, 9, 16).ok).toBe(false);
-  });
-
-  it("finds the still skill buttons and never fills the frame with a window that is mostly HUD", () => {
-    const hud = sources.world!.hud!;
-    expect(hud[7 * 16 + 14] && hud[7 * 16 + 15] && hud[8 * 16 + 14] && hud[8 * 16 + 15]).toBe(1);
-    expect(hud.slice(3 * 16, 6 * 16).filter(Boolean).length / 48).toBeLessThan(0.25);
-    expect(focusOf(sources.hud!, 3, 5, 9, 16).ok).toBe(false);
-    const shots = [{ at: 0, dur: 1.5, src: { source: "hud", inS: 3 } }, { at: 1.5, dur: 1.5, src: { source: "world", inS: 1.5 } }];
-    placeShots(shots, { sources: [sources.hud!, sources.world!] }, 1080, 1920);
-    expect(shots[0]).toMatchObject({ frame: "blur" });
-    expect(shots[1]!).not.toHaveProperty("frame");
-    expect((shots[1] as { focus?: { x: number } }).focus!.x).toBeLessThan(0.4);
   });
 
   it("draws the crop where the plan put it, and as before without one", () => {

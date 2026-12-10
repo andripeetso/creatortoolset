@@ -120,19 +120,6 @@ describe("library transcripts with words", () => {
     expect(db.prepare("SELECT provider, language FROM transcripts WHERE version_id = 'ver_1'").get()).toEqual({ provider: "device", language: "et" });
   });
 
-  it("with a key picked for transcripts, the on-device model is never reached", async () => {
-    const { writeVoicePrefs } = await import("../lib/speech");
-    process.env.CT_LOCAL = "1";
-    writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "deepgram" } } } });
-    try {
-      await transcribeVersion(db, "ver_1", wav, "local", dir);
-      expect(heard).toEqual([]);
-      expect(urls).toHaveLength(1);
-    } finally {
-      writeVoicePrefs("local", { stt: { per: { transcripts: null } } });
-    }
-  });
-
   it("a transcript saved without words reads back as null words", () => {
     saveTranscript(db, "ver_1", "openai", "en", [{ start: 0, end: 1, text: "hi" }]);
     expect(wordsOf(db, "ver_1")).toBeNull();

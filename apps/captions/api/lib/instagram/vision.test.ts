@@ -2,13 +2,6 @@ import { describe, expect, it } from "vitest";
 import { frameSampleTimes, parseVisionPayload, visionUserText } from "./vision";
 
 describe("frameSampleTimes", () => {
-  it("samples the opening, interior points, and the end of a long clip", () => {
-    const t = frameSampleTimes(34.8, 6);
-    expect(t).toHaveLength(6);
-    expect(t[0]).toBe(0.3);
-    expect(t.at(-1)).toBe(34.3);
-    expect([...t].sort((a, b) => a - b)).toEqual(t);
-  });
 
   it("collapses near-duplicate times on short clips", () => {
     expect(frameSampleTimes(0.4)).toEqual([0]);

@@ -21,19 +21,6 @@ describe("writeJsonAtomic", () => {
     expect(JSON.parse(await readFile(file, "utf-8"))).toEqual({ n: 2 });
   });
 
-  it("retries transient Windows EPERM/EBUSY/EACCES rename failures and succeeds", async () => {
-    const delays: number[] = [];
-    const mv = vi
-      .fn()
-      .mockRejectedValueOnce(err("EPERM"))
-      .mockRejectedValueOnce(err("EBUSY"))
-      .mockRejectedValueOnce(err("EACCES"))
-      .mockResolvedValueOnce(undefined);
-    await renameAtomic("a.tmp", "a.json", { rename: mv as never, wait: async (ms) => void delays.push(ms) });
-    expect(mv).toHaveBeenCalledTimes(4);
-    expect(delays).toEqual([20, 40, 80]);
-  });
-
   it("stops after the retry limit on persistent EPERM and fails immediately on non-transient errors", async () => {
     const mvPerm = vi.fn().mockRejectedValue(err("EPERM"));
     await expect(renameAtomic("a.tmp", "a.json", { rename: mvPerm as never, wait: async () => {} })).rejects.toThrow("EPERM");

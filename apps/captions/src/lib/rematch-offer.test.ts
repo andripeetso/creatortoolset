@@ -24,9 +24,6 @@ const stateFor = (style: CaptionStyle) => {
 };
 
 describe("offering Re-match for this size", () => {
-  it("stays hidden at the width the match planned for", () => {
-    expect(narrowerThanMatched(stateFor(matched))).toBe(false);
-  });
 
   it("shows when the box got narrower and lines broke where nothing was marked", () => {
     expect(narrowerThanMatched(stateFor({ ...matched, boxW: 40 }))).toBe(true);

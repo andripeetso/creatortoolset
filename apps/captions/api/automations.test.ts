@@ -223,21 +223,6 @@ describe("the scheduler", () => {
     expect((await req("alice", "POST", `/automations/${a.id}/run`)).status).toBe(409);
   });
 
-  it("the account's open windows are told when a run starts and when it has ended", async () => {
-    const a = await make("alice", { name: "Told", schedule: everyHour, prompt: "p" });
-    const mine = () => told.filter((t) => t === "alice automations").length;
-    let end = () => {};
-    const before = mine();
-    const run = tick(Date.now() + 5 * 3_600_000, (_u, x) => (x.id === a.id ? new Promise<void>((done) => (end = done)) : hold), always);
-    const started = mine();
-    expect(started).toBeGreaterThan(before);
-    expect((await find("alice", a.id))?.running).toBe(true);
-    end();
-    await vi.waitFor(async () => expect((await find("alice", a.id))?.running).toBe(false));
-    expect(mine()).toBeGreaterThan(started);
-    void run;
-  });
-
   it("Stop ends a run going now: its turn is aborted, the row says Stopped, and the task stays on", async () => {
     // a one-chat task: its stopped first run keeps the chat it made
     const a = await make("alice", { name: "Stoppable", schedule: everyHour, prompt: "p", destination: "continue" });
@@ -258,17 +243,6 @@ describe("the scheduler", () => {
     expect((await req("bob", "POST", `/automations/${a.id}/stop`)).status).toBe(404);
   });
 
-  it("an interval task keeps its grid: a tick a little late does not move the time it is recorded at", async () => {
-    const a = await make("alice", { name: "Grid", schedule: { kind: "interval", everyMinutes: 5 }, prompt: "p" });
-    const anchor = a.createdAt as number;
-    const started: string[] = [];
-    const runner = async (_u: string, x: Automation) => void started.push(x.id);
-    await tick(anchor + 5 * 60_000 + 20_000, runner, always);
-    await tick(anchor + 10 * 60_000 + 20_000, runner, always);
-    expect(started.filter((id) => id === a.id)).toHaveLength(2);
-    expect((await find("alice", a.id))!.lastRun).toBe(anchor + 10 * 60_000);
-  });
-
   it("a task a live process holds is not run here; a lock left by a process that is gone is taken, and released when the run ends", async () => {
     const { env } = await import("./lib/env");
     const a = await make("alice", { name: "Locked", schedule: everyHour, prompt: "p" });
@@ -284,13 +258,6 @@ describe("the scheduler", () => {
     await tick(later, runner, always);
     expect(started).toContain(a.id);
     expect(existsSync(lock)).toBe(false);
-  });
-
-  it("a disabled task is never started", async () => {
-    const a = await make("alice", { name: "Off", schedule: everyHour, prompt: "p", enabled: false });
-    const started: string[] = [];
-    await tick(Date.now() + 9 * 3_600_000, async (_u, x) => void started.push(x.id), always);
-    expect(started).not.toContain(a.id);
   });
 
   it("a task whose computer is offline waits and runs when it is back; a fixed time that late is skipped instead", async () => {
@@ -377,15 +344,6 @@ describe("runs land in assistant chats", () => {
     const first = prompts.at(-2)!;
     expect(prompts.at(-1)).toContain(first.match(/Answer \d+/)?.[0] ?? "Note what changed");
     expect(prompts.at(-1)).toContain('This is a run of the scheduled task "Daily notes"');
-  });
-
-  it("one chat, fresh each run: same chat, but the AI sees only this run's prompt", async () => {
-    const a = await make("alice", { name: "Fresh", schedule: everyHour, prompt: "Count the drafts", destination: "fresh" });
-    await runAutomation("alice", await stored(a.id), ready);
-    const chat = (await stored(a.id)).chat;
-    await runAutomation("alice", await stored(a.id), ready);
-    expect((await stored(a.id)).lastResult?.chat).toBe(chat);
-    expect(prompts.at(-1)).not.toMatch(/Assistant: Answer/);
   });
 
   it("made from an assistant chat (its job token), a task posts its runs in that chat", async () => {

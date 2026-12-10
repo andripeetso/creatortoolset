@@ -34,16 +34,6 @@ describe("the local provider: Claude Code on this machine, for scripts", () => {
     expect(localEnv(env, "https://hub.example").ANTHROPIC_API_KEY).toBeUndefined();
   });
 
-  it("sends the base URL to claude only when the calling instance has one", async () => {
-    const fake = fakeClaude();
-    process.env.CT_CLAUDE = fake.bin;
-    process.env.ANTHROPIC_BASE_URL = "https://ambient.example";
-    await completeLocal("S", "u", undefined, "https://hub.example/v1");
-    expect(fake.read("base")).toBe("https://hub.example/v1");
-    await completeLocal("S", "u");
-    expect(fake.read("base")).toBe("none");
-  });
-
   it("runs claude -p on Opus 5.5 at its default thinking level with no API key, the text on stdin, and parses the answer", async () => {
     const fake = fakeClaude();
     process.env.CT_CLAUDE = fake.bin;

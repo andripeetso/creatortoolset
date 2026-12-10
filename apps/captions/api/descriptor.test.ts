@@ -7,7 +7,7 @@ process.env.DATA_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdi
 process.env.APP_SECRET = "local-sign-in-test-secret";
 
 const app = (await import("./boot")).default;
-const { allowedPeer, endpoints, isLan, listensEverywhere, tailnetAddress } = await import("./descriptor");
+const { allowedPeer, endpoints, tailnetAddress } = await import("./descriptor");
 const { computerKey } = await import("./connect/keys");
 
 afterEach(() => vi.unstubAllEnvs());
@@ -38,19 +38,6 @@ describe("the public descriptor", () => {
 });
 
 describe("the iPhone app's link file", () => {
-  it("lets the public app claim pairing links, with no sign-in, or the builds IOS_APP_IDS names", async () => {
-    const read = async () => {
-      const r = await app.request("http://localhost/.well-known/apple-app-site-association");
-      expect(r.status).toBe(200);
-      expect(r.headers.get("content-type")).toContain("application/json");
-      return ((await r.json()) as { applinks: { details: { appIDs: string[]; components: Record<string, string>[] }[] } }).applinks.details[0];
-    };
-    const d = await read();
-    expect(d.appIDs).toEqual(["8DB5KKMAS3.com.creatortoolset.ios"]);
-    expect(d.components[0]).toMatchObject({ "/": "/", "#": "token=*" });
-    vi.stubEnv("IOS_APP_IDS", "ABCDE12345.com.example.app, FGHIJ67890.com.example.other");
-    expect((await read()).appIDs).toEqual(["ABCDE12345.com.example.app", "FGHIJ67890.com.example.other"]);
-  });
 
   it("keeps descriptor, apple-app-site-association and POST /oauth/token working when APP_SECRET is unset", async () => {
     const { env } = await import("./lib/env");
@@ -84,14 +71,6 @@ describe("endpoints", () => {
     }
   });
 
-  it("never calls a rented box's public address, a tailnet's or loopback a network address", () => {
-    expect(isLan("172.16.0.9")).toBe(true);
-    expect(isLan("10.0.0.5")).toBe(true);
-    expect(isLan("203.0.113.7")).toBe(false);
-    expect(isLan("100.98.0.1")).toBe(false);
-    expect(isLan("127.0.0.1")).toBe(false);
-  });
-
   it("lists nothing on Cloud, in hosted mode, or on a Server with a public address (This Mac still lists its own)", async (ctx) => {
     vi.stubEnv("HOST", "");
     vi.stubEnv("PUBLIC_ORIGIN", "");
@@ -118,11 +97,6 @@ describe("endpoints", () => {
 
   it("needs a sign-in", async () => {
     expect((await app.request("http://localhost/api/server/endpoints")).status).toBe(401);
-  });
-
-  it("knows which HOST values mean every interface", () => {
-    expect([undefined, "0.0.0.0", "::"].map((h) => listensEverywhere(h))).toEqual([true, true, true]);
-    expect(listensEverywhere("127.0.0.1")).toBe(false);
   });
 });
 

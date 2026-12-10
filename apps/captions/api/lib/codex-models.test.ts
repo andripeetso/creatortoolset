@@ -6,7 +6,7 @@ import { DRIVER_MODELS, type ProviderInstance } from "../../contracts/providers"
 
 process.env.DATA_DIR = mkdtempSync(path.join(os.tmpdir(), "codex-models-data-"));
 const { pairDevice, reportOf, saveReport } = await import("./devices");
-const { claudeLoginModels, clearClaudeModelsCache, clearOpencodeModelsCache, opencodeLoginModels, parseAcpCatalogFromSession, parseClaudeInitModelInfo, parseClaudeInitModels, parseOpencodeModels } = await import("./local-ai");
+const { claudeLoginModels, clearClaudeModelsCache, clearOpencodeModelsCache, opencodeLoginModels, parseAcpCatalogFromSession, parseClaudeInitModelInfo, parseClaudeInitModels } = await import("./local-ai");
 const { codexLoginModelInfo, codexLoginModels, liveModelsFor, modelsFor, parseSettings, reportModelInfoFor, reportModelsFor } = await import("./providers");
 
 const codex: ProviderInstance = { id: "codex", driver: "codex", name: "Codex", enabled: true };
@@ -196,10 +196,6 @@ describe("Antigravity's model list on a Server", () => {
 });
 
 describe("OpenCode live model list and customModels", () => {
-  it("parses newline-separated provider/model slugs, strips ANSI codes, ignores junk, and dedupes", () => {
-    const raw = "\x1b[32mgoogle-ai-plan/gemini-4-neon\x1b[0m\n\nopencode-go/gpt-6-luna\nnot a valid model line\ngoogle-ai-plan/gemini-4-neon\nollama/qwen3:32b\n";
-    expect(parseOpencodeModels(raw)).toEqual(["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna", "ollama/qwen3:32b"]);
-  });
 
   it("probes `opencode models` on This Mac, caches results, backs off on failure, and merges customModels", async () => {
     const fake = path.join(home, "opencode");

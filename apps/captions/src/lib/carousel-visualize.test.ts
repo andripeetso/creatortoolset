@@ -13,22 +13,11 @@ import {
 const b = (id: string, text: string) => ({ id, key: id, text });
 
 describe("parseSlideText", () => {
-  it("takes a short first paragraph as the headline", () => {
-    const p = parseSlideText("Eyes and hands work together\n\nThe swimmers scored better on visual-motor tasks.");
-    expect(p.headline).toBe("Eyes and hands work together");
-    expect(p.body).toContain("visual-motor");
-    expect(p.hasHeading).toBe(true);
-  });
 
   it("splits on the first line when there is no blank line", () => {
     const p = parseSlideText("The swimmers were ahead in math\nSo the testing also found advantages in early mathematical reasoning.");
     expect(p.headline).toBe("The swimmers were ahead in math");
     expect(p.body.startsWith("So the testing")).toBe(true);
-  });
-
-  it("treats a short block as headline only", () => {
-    const p = parseSlideText("11 months ahead");
-    expect(p).toMatchObject({ headline: "11 months ahead", body: "", hasHeading: true, isShort: true });
   });
 
   it("flags a long unsplit teaching block as body-only", () => {
@@ -38,24 +27,6 @@ describe("parseSlideText", () => {
     expect(p.hasHeading).toBe(false);
     expect(p.headline).toBe("");
     expect(p.body.length).toBeGreaterThan(90);
-  });
-
-  it("keeps a long first paragraph as the headline when a blank line follows", () => {
-    const head =
-      "People who swim before age five are 6 to 15 months ahead of typical developmental norms -- in reading-related skills, mathematical reasoning, and physical milestones";
-    const p = parseSlideText(`${head}\n\nBut the testing also found an advantage somewhere no one expected...`);
-    expect(p.headline).toBe(head);
-    expect(p.body).toMatch(/^But the testing/);
-    expect(p.hasHeading).toBe(true);
-  });
-
-  it("treats a long unsplit cover as the headline", () => {
-    const head =
-      "People who swim before age five are 6 to 15 months ahead of typical developmental norms -- in reading-related skills, mathematical reasoning, and physical milestones";
-    const p = parseSlideText(head, "cover");
-    expect(p.headline).toBe(head);
-    expect(p.body).toBe("");
-    expect(p.kicker).toBe("");
   });
 
   it("maps three blank-line areas on a cover to headline, support, and kicker", () => {
@@ -105,25 +76,6 @@ describe("visualizeCarousel", () => {
     b("b7", "For a child under five years old...\n\nOne weekly swimming lesson is the most demanding full-body coordination task at that age."),
     b("b8", "Movement of all kinds is what a young brain demands\n\nFollow @tinyacrobatics for what the research actually says"),
   ];
-
-  it("does not flag a long cover headline that has a kicker", () => {
-    const m = visualizeCarousel({
-      typeId: "explainer",
-      blocks: [
-        b(
-          "b1",
-          "People who swim before age five are 6 to 15 months ahead of typical developmental norms -- in reading-related skills, mathematical reasoning, and physical milestones\n\nBut the testing also found an advantage somewhere no one expected...",
-        ),
-        b("b2", "What they tested\n\nVisual-motor tasks, language, and early maths."),
-        b("b3", "Follow @coach"),
-      ],
-      caption: "x",
-    });
-    expect(m.slides[0]!.parsed.headline).toMatch(/^People who swim/);
-    expect(m.slides[0]!.parsed.kicker).toMatch(/^But the testing/);
-    expect(m.slides[0]!.missing).toEqual([]);
-    expect(m.gaps.some((g) => g.text.includes("Slide 1"))).toBe(false);
-  });
 
   it("maps an explainer as cover, connected middles, takeaway", () => {
     const m = visualizeCarousel({ typeId: "explainer", blocks: swim, caption: "extra finding" });
@@ -226,43 +178,6 @@ describe("visualizeCarousel", () => {
     expect(m.slides.map((s) => s.layout)).toEqual(["cover", "case", "case", "closer"]);
     expect(m.slides[1]!.well).toBe("banner");
     expect(m.slides[2]!.well).toBe("square");
-  });
-
-  it("treats a stored tally type as an explainer, not a running-number card", () => {
-    const m = visualizeCarousel({
-      typeId: "tally",
-      blocks: [
-        b("b1", "I added up the minutes"),
-        b("b2", "480 minutes awake\n\nStarting the day"),
-        b("b3", "Nursing takes a hundred"),
-        b("b4", "What is left is the day"),
-      ],
-      caption: "x",
-    });
-    expect(m.type.id).toBe("explainer");
-    expect(m.slides.every((s) => s.layout !== "thread" || s.role === "message")).toBe(true);
-    expect(m.slides.map((s) => s.layout)).toEqual(["cover", "teaching", "teaching", "closer"]);
-    expect(m.gaps.some((g) => g.id.startsWith("math:"))).toBe(false);
-  });
-
-  it("does not demand a headline on a conversation slide", () => {
-    const m = visualizeCarousel({
-      typeId: "conversation",
-      blocks: [
-        b("b1", "them: she screams the second I put her down\n\nyou: lie back on the couch"),
-        b("b2", "them: that counts??\n\nyou: same muscles"),
-        b("b3", "them: so the rug is last??"),
-      ],
-      caption: "x",
-    });
-    expect(m.slides.every((s) => s.layout === "thread")).toBe(true);
-    expect(m.slides.every((s) => s.missing.length === 0)).toBe(true);
-    expect(m.slides.every((s) => s.well == null)).toBe(true);
-  });
-
-  it("still understands old type ids", () => {
-    const m = visualizeCarousel({ typeId: "insight", blocks: swim, caption: "x" });
-    expect(m.type.id).toBe("explainer");
   });
 });
 

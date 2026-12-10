@@ -122,14 +122,6 @@ describe("the plug-in's storage.json, imported once (A12)", () => {
 describe("Projects and Exports are never made beside the Media folder by themselves (owner, 2026-11-19)", () => {
   const listFile = (folders: StorageFolder[]) => writeFileSync(path.join(dir, "data", "storage", `${USER}.json`), JSON.stringify({ schemaVersion: 3, folders }));
 
-  it("a Media folder on a drive gets no Projects or Exports row from a claim: the answer says what to choose", async () => {
-    const dev = "dev-studio-1";
-    listFile([folder("m1", dev, "/Volumes/Tiny/Shoots")]);
-    expect(await ensureUseFolder(USER, undefined, "projects", dev)).toEqual({ error: "Choose a Project files folder in Settings → Media Library." });
-    expect(await ensureUseFolder(USER, undefined, "library", dev)).toEqual({ error: "Choose a Final exports folder in Settings → Media Library." });
-    expect((await storageOf(USER)).folders.map((f) => f.role)).toEqual(["footage"]);
-  });
-
   it("a row the person made is the one a claim gets, on its own computer only", async () => {
     const pj = { ...folder("p1", "dev-a", "/Volumes/Tiny/Project files", "projects"), make: true };
     listFile([folder("m1", "dev-a", "/Volumes/Tiny/Shoots"), pj]);

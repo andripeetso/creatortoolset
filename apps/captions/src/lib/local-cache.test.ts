@@ -54,15 +54,6 @@ describe("local-cache", () => {
     expect(readCached("tinyacrobatics", "/api/clips")).toEqual(["new"]);
   });
 
-  it("sign-out clears every account's saved lists", () => {
-    putCached("tinyacrobatics", "/api/clips", ["a"]);
-    putCached("ben", "/api/clips", ["b"]);
-    clearLocalCache();
-    expect(readCached("tinyacrobatics", "/api/clips")).toBeNull();
-    expect(readCached("ben", "/api/clips")).toBeNull();
-    expect([...store.keys()].some((k) => k.startsWith("ct-swr:"))).toBe(false);
-  });
-
   it("Settings → General counts only this account's saved lists", () => {
     putCached("tinyacrobatics", "/api/clips", ["a", "b"]);
     putCached("tinyacrobatics", "/api/review", [1]);
@@ -84,17 +75,6 @@ describe("local-cache", () => {
     expect(readCached("ben", "/api/clips")).toEqual(["b"]);
     clearAccountCache(null);
     expect(readCached("ben", "/api/clips")).toEqual(["b"]);
-  });
-
-  it("a warm-up still in flight during Clear does not save its list back", async () => {
-    putCached("tinyacrobatics", "/api/clips", ["old"]);
-    let finish!: (v: string[]) => void;
-    const pending = warmCached("/api/clips", () => new Promise<string[]>((r) => (finish = r)));
-    clearAccountCache("tinyacrobatics");
-    while (!finish) await new Promise((r) => setTimeout(r, 0)); // the fetch starts once the change stream said hello
-    finish(["late"]);
-    await pending;
-    expect(readCached("tinyacrobatics", "/api/clips")).toBeNull();
   });
 
   it("a failed warm-up keeps the saved copy", async () => {

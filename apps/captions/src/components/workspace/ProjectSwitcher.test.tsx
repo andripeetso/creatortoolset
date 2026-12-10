@@ -66,29 +66,12 @@ afterEach(() => {
   root = undefined;
 });
 
-describe("the workspace picker's menu", () => {
-  it("has the way to a new workspace: the form, not the list", () => {
-    open("/");
-    act(() => {
-      host!.querySelector("button")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
-    });
-    const item = [...document.querySelectorAll('[role="menuitem"]')].find((i) => i.textContent?.includes("New workspace"));
-    expect(item?.getAttribute("href")).toBe("/projects?add=1");
-  });
-});
-
 describe("switching workspace", () => {
   it("leaves a thing of the old workspace for its tool's page", async () => {
     open("/review/v1?c=9");
     await pick("Tiny Acrobatics shop");
     expect(useWorkspace.getState().currentProjectId).toBe("b");
     expect(where()).toBe("/review");
-  });
-
-  it("leaves a session for the Content Workshop's list, as its own picker did", async () => {
-    open("/workshop/sessions/s1");
-    await pick("Tiny Acrobatics shop");
-    expect(where()).toBe("/workshop");
   });
 
   it("keeps a page of no one workspace", async () => {

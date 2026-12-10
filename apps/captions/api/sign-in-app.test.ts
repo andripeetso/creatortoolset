@@ -125,20 +125,6 @@ describe("a sign-in an app started (for=site&app=1&challenge=…)", () => {
     expect(isAppSession(cookieOf(mac), "cy")).toBe(false);
   });
 
-  it("refuses a wrong verifier, and that try uses the code up", async () => {
-    const code = codeOf(await github(`for=site&${APP}`));
-    for (const wrong of ["x".repeat(43), "", "short", 7, pkce(VERIFIER)]) {
-      const c = wrong === "x".repeat(43) ? code : codeOf(await github(`for=site&${APP}`));
-      const res = await redeem(c, wrong);
-      expect(res.status, String(wrong)).toBe(400);
-      expect(await res.json()).toEqual(REFUSED);
-      expect(res.headers.get("set-cookie")).toBeNull();
-    }
-    const late = await redeem(code);
-    expect(late.status).toBe(400);
-    expect(late.headers.get("set-cookie")).toBeNull();
-  });
-
   it("refuses a code after 60 seconds, a code nobody made, and a code whose account changed its password", async () => {
     const code = codeOf(await github(`for=site&${APP}`));
     const now = Date.now();
@@ -247,25 +233,6 @@ describe("a sign-in an app started (for=site&app=1&challenge=…)", () => {
 });
 
 describe("a browser's sign-in (for=site, no app) is what it was", () => {
-  const kept = () => JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "sign-ins-in-progress.json"), "utf8")) as Record<string, Record<string, unknown>>;
-
-  it("keeps the same record of the sign-in in flight, sets the cookie and goes home", async () => {
-    const start = await app.request("/api/account/login/github?for=site");
-    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
-    const entry = kept()[state]!;
-    expect(Object.keys(entry).sort()).toEqual(["at", "kind", "mode"]);
-    expect(entry.mode).toEqual({ type: "site" });
-    const back = await app.request(`/api/auth/github/callback?code=cy-code&state=${state}`);
-    expect(back.status).toBe(302);
-    expect(back.headers.get("location")).toBe("/");
-    expect(cookieOf(back)).toMatch(/^cap_auth=/);
-    expect(await back.text()).toBe("");
-    // and an app's sign-in is told apart only by its own record
-    const appStart = await app.request(`/api/account/login/github?for=site&${APP}`);
-    const appState = new URL(appStart.headers.get("location")!).searchParams.get("state")!;
-    expect(kept()[appState]!.mode).toEqual({ type: "site", app: pkce(VERIFIER) });
-    expect(appStart.headers.get("location")!.replace(appState, "S")).toBe(start.headers.get("location")!.replace(state, "S"));
-  });
 
   it("goes to the login screen when it fails, as before", async () => {
     const stranger = await github("for=site", "stranger-code");

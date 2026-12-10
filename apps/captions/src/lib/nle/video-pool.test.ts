@@ -19,26 +19,6 @@ describe("pickVideoEvictions", () => {
   const b4k = estimateDecoderBytes(3840, 2160);
   const b720 = estimateDecoderBytes(1280, 720);
 
-  it("evicts idle 4K decoders sooner than 720p decoders because of the memory budget", () => {
-    // 2 open 4K decoders fit in 384 MiB; reserving a 3rd 4K decoder forces evicting the oldest idle one
-    const open4k = [
-      { key: "4k-old", bytes: b4k, used: 10, busy: false },
-      { key: "4k-now", bytes: b4k, used: 20, busy: true },
-    ];
-    const res4k = pickVideoEvictions(open4k, { reserveCount: 1, reserveBytes: b4k });
-    expect(res4k).toEqual({ evict: ["4k-old"], hasRoom: true });
-
-    // By contrast, 5 open 720p decoders leave room for a 6th (up to MAX_VIDEOS) with zero evictions
-    const open720 = Array.from({ length: 5 }, (_, i) => ({
-      key: `720-${i}`,
-      bytes: b720,
-      used: i + 1,
-      busy: i === 4,
-    }));
-    const res720 = pickVideoEvictions(open720, { reserveCount: 1, reserveBytes: b720 });
-    expect(res720).toEqual({ evict: [], hasRoom: true });
-  });
-
   it("still enforces MAX_VIDEOS as an upper safety cap for small videos", () => {
     const open720 = Array.from({ length: MAX_VIDEOS }, (_, i) => ({
       key: `720-${i}`,

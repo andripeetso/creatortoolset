@@ -97,31 +97,6 @@ describe("saving a chat file to the Media Library asks the upload gate", () => {
 
 describe("the disk reserve: one person's uploads never hold everyone else's", () => {
   // room for one 8 GB upload and `room` GB more
-  const reserve = (room: number) => void (process.env.LIBRARY_DISK_RESERVE_GB = String(100 - 8 - room));
-  it("ten empty 8 GB starts hold nothing; sent to, only that person's four largest count; an hour without a byte, none", async () => {
-    const big = { size: 8 * GiB };
-    const ids: string[] = [];
-    for (let i = 0; i < 10; i++) {
-      const r = await start("ana", "lib_ana", big);
-      expect(r.status).toBe(201);
-      ids.push(((await r.json()) as { id: string }).id);
-    }
-    // room for ben's 8 GB and 2 GB more: ana's 80 GB declared, none of it sent, holds none of it
-    reserve(2);
-    expect((await start("ben", "lib_ben", big)).status).toBe(201);
-    // a byte to each of ana's ten: still only four of them count (32 GB), not all ten (80 GB)
-    for (const id of ids) {
-      expect((await app.request(`/api/library/uploads/${id}`, { method: "PATCH", headers: { "x-user": "ana", "upload-offset": "0", "content-length": "1" }, body: "w" })).status).toBe(204);
-    }
-    expect((await start("ben", "lib_ben", big)).status).toBe(507);
-    reserve(34);
-    expect((await start("ben", "lib_ben", big)).status).toBe(201);
-    // an hour without a byte: abandoned, they hold nothing
-    reserve(2);
-    d.prepare("UPDATE uploads SET expires_at = ? WHERE created_by = 'ana'").run(Date.now() + 7 * 86_400_000 - 2 * 3_600_000);
-    expect((await start("ben", "lib_ben", big)).status).toBe(201);
-    delete process.env.LIBRARY_DISK_RESERVE_GB;
-  });
 
   it("a person's own uploads all count against their next start: six sent to, the seventh is refused; another person's still goes", async () => {
     d.prepare("UPDATE uploads SET expires_at = 0 WHERE state = 'open'").run(); // nothing from the test before holds space

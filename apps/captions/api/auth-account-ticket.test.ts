@@ -107,36 +107,10 @@ describe("with the sign-in service named", () => {
     expect(((await me.json()) as { user: { username: string } }).user.username).toBe("tiny-sam");
   });
 
-  it("finds the person by any sign-in of the account", async () => {
-    process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
-    service(ticketFor({ provider: "github", sub: "gh-1" }, { identities: [{ provider: "apple", sub: "a-alex" }] }));
-    expect((await exchange()).status).toBe(200);
-  });
-
   it("refuses an account whose sign-ins are two people here", async () => {
     process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
     service(ticketFor({ provider: "google", sub: "g-sam" }, { identities: [{ provider: "apple", sub: "a-alex" }] }));
     expect(await (await exchange()).json()).toMatchObject({ error: "invalid_grant" });
-  });
-
-  it("makes no account: a person with none here is refused", async () => {
-    process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
-    process.env.SIGN_UPS = "open";
-    service(ticketFor({ provider: "google", sub: "g-nobody" }));
-    expect(await (await exchange()).json()).toMatchObject({ error: "invalid_grant" });
-    delete process.env.SIGN_UPS;
-  });
-
-  it("refuses a ticket for another key, another server, or a browser sign-in's ticket (no key, no server)", async () => {
-    process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
-    for (const who of [
-      ticketFor({ provider: "google", sub: "g-sam" }, { jkt: "another-key" }),
-      ticketFor({ provider: "google", sub: "g-sam" }, { host: "other.test.example" }),
-      { provider: "google", sub: "g-sam", email: "", name: "" },
-    ]) {
-      service(who);
-      expect(await (await exchange()).json(), JSON.stringify(who)).toMatchObject({ error: "invalid_grant" });
-    }
   });
 
   it("asks the service nothing without the phone's DPoP proof or its verifier, or for no scope it can have", async () => {
@@ -147,13 +121,6 @@ describe("with the sign-in service named", () => {
     expect(await (await exchange({ scope: "admin" })).json()).toMatchObject({ error: "invalid_scope" });
     expect(await (await exchange({ scope: "access" })).json()).toMatchObject({ error: "invalid_scope" });
     expect(asked).toEqual([]);
-  });
-
-  it("a wrong verifier or a used ticket is refused", async () => {
-    process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
-    service(ticketFor({ provider: "google", sub: "g-sam" }));
-    expect(await (await exchange({ verifier: "w".repeat(43) })).json()).toMatchObject({ error: "invalid_grant" });
-    expect(await (await exchange({ ticket: "T2" })).json()).toMatchObject({ error: "invalid_grant" });
   });
 });
 

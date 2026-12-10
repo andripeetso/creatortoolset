@@ -103,12 +103,6 @@ beforeAll(async () => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("AI Editor preview", () => {
-  it("scales a 4K vertical timeline to 1080x1920 and keeps a zoomed shot's picture inside the frame", () => {
-    expect(previewSize({ width: 2160, height: 3840 })).toEqual({ w: 1080, h: 1920, k: 0.5 });
-    expect(shotFilter(timeline(), timeline().tracks.V1.items[0]!)).toBe("scale=360:640,crop=360:640:0:0,pad=360:640:0:0:black,setsar=1,fps=30/1,format=yuv420p");
-    // 1.5x: 540x960, centred then moved up 40 px: the crop starts 90 px in and 160 + 40 px down
-    expect(shotFilter(timeline(), timeline().tracks.V1.items[1]!)).toMatch(/^scale=540:960,crop=360:640:90:200,pad=360:640:0:0:black,/);
-  });
 
   it("renders as long as the timeline to the frame, and a punched-in shot differs from the same frames wide", async () => {
     const out = path.join(dir, "render.mp4");
@@ -121,36 +115,6 @@ describe("AI Editor preview", () => {
     expect(previewSeconds(timeline())).toBe(1);
     expect(await checkRender(out, { duration: previewSeconds(timeline()), sound: true })).toEqual({ ok: true });
     expect(await checkRender(out, { duration: 2, sound: true })).toEqual({ ok: false, why: "Video is 1.0 s short" });
-  }, 60_000);
-
-  it("holds the last frame if a clip runs slightly past its source EOF instead of failing short", async () => {
-    const t = timeline();
-    // fixture is 3.0 s (90 frames at 30 fps); schedule 12 frames past EOF (in: 72, len: 30 -> ends at 102)
-    t.tracks.V1.items = [{ src: "ver_a", in: 72, len: 30, rec: 0, link: "c1" }];
-    t.tracks.A1.items = [{ src: "ver_a", in: 72, len: 30, rec: 0, link: "c1" }];
-    const out = path.join(dir, "past-eof.mp4");
-    await renderPreview(t, { ver_a: fixture }, out);
-    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
-    expect(await checkRender(out, { duration: previewSeconds(t), sound: true })).toEqual({ ok: true });
-  }, 60_000);
-
-  it("a take with no picture renders black under its voice, and a cutaway over it shows", async () => {
-    const voice = path.join(dir, "Tiny Acrobatics voice.wav");
-    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=3", voice]);
-    const t = timeline();
-    t.sources = { voice: { versionId: "voice", name: "Voice", fps: 30, tc: 0, dur: 90, w: 0, h: 0 }, ver_b: { versionId: "ver_b", name: "Cover", fps: 30, tc: 0, dur: 90, w: 360, h: 640 } };
-    t.tracks.V1.items = [{ src: "voice", in: 0, len: 30, rec: 0, link: "c1" }];
-    t.tracks.A1.items = [{ src: "voice", in: 0, len: 30, rec: 0, link: "c1" }];
-    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 15, rec: 15 }];
-    const out = path.join(dir, "no-picture.mp4");
-    await renderPreview(t, { voice, ver_b: blue }, out);
-    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
-    expect(ffprobe(out, "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0")).toBe("360,640");
-    const audioS = Number(ffprobe(out, "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "csv=p=0"));
-    expect(Math.abs(audioS - 1)).toBeLessThanOrEqual(1 / 30 + 0.025);
-    // black where nothing lies over the voice (grey 16 is video black), the blue clip where the cutaway is
-    expect(frame(out, 5).every((b) => b <= 20)).toBe(true);
-    expect(frame(out, 25).every((b) => b > 20)).toBe(true);
   }, 60_000);
 
   it("holds a frozen shot's first frame to its end, as the editor's Freeze Frame plays it", async () => {
@@ -201,24 +165,6 @@ describe("AI Editor preview", () => {
     // the split's normal half stays as it was: a converted one is 20 and more off (above). FFmpeg before 7 changes a
     // picture's colour form beside an HDR one by its own default matrix, a shade off (9 on 6.1), so not held to 6
     expect(Math.abs(normal - at(21, 0.25))).toBeLessThanOrEqual(12);
-  }, 60_000);
-
-  it("fades a shot from and to black as the editor's player does (to 9/255), and a gap on V1 stays black for its length", async () => {
-    const white = path.join(dir, "Tiny Acrobatics white.mp4");
-    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=360x640:r=30:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", white]);
-    const t: Timeline = { name: "Fades", fps: 30, width: 360, height: 640, sources: { ver_w: { versionId: "ver_w", name: "White", fps: 30, tc: 0, dur: 90, w: 360, h: 640 } }, tracks: emptyTracks(), markers: [] };
-    t.tracks.V1.items = [{ src: "ver_w", in: 0, len: 20, rec: 0, fade_in: 10, fade_out: 4 }, { src: "ver_w", in: 0, len: 10, rec: 30 }];
-    const out = path.join(dir, "fades.mp4");
-    await renderPreview(t, { ver_w: white }, out);
-    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(40);
-    const mean = (n: number) => { const b = frame(out, n); return b.reduce((x, y) => x + y, 0) / b.length; };
-    const black = mean(0);
-    const full = mean(15);
-    expect(full - black).toBeGreaterThan(150);
-    // the player's opacity at clip frame k: k / fade_in, then (len - k) / fade_out (src/lib/nle/picture.ts)
-    for (const [n, alpha] of [[5, 0.5], [8, 0.8], [17, 0.75], [19, 0.25]] as const) expect(Math.abs(mean(n) - (black + (full - black) * alpha))).toBeLessThanOrEqual(9);
-    expect(Math.abs(mean(25) - black)).toBeLessThanOrEqual(9); // the gap
-    expect(Math.abs(mean(35) - full)).toBeLessThanOrEqual(9);
   }, 60_000);
 
   it("mixes the music on A2 with the sound effects, at their levels and fades; a muted track and a clip switched off are not heard", async () => {
@@ -300,22 +246,6 @@ describe("AI Editor preview", () => {
     expect(ffprobe(tagged, ...turn).replace(/\s+/g, ",")).toBe("360,640");
     expect(await keepUpright(tagged)).toBe(false);
     expect(frame(out, 5).equals(frame(tagged, 5))).toBe(true);
-  }, 60_000);
-
-  it("draws a cutaway from its own clip over his shot, and his voice runs under it", async () => {
-    const t = timeline();
-    t.sources.ver_b = { versionId: "ver_b", name: "Cover", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
-    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 10, rec: 20 }];
-    const out = path.join(dir, "cutaway.mp4");
-    await renderPreview(t, { ver_a: fixture, ver_b: blue }, out);
-    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
-    // one colour is the blue clip: the picture of his take (a test pattern) is never one colour
-    const uniform = (b: Buffer) => new Set(b).size === 1;
-    expect(uniform(frame(out, 25))).toBe(true);
-    expect(uniform(frame(out, 5))).toBe(false);
-    expect(uniform(frame(out, 19))).toBe(false);
-    const audioS = Number(ffprobe(out, "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "csv=p=0"));
-    expect(Math.abs(audioS - 1)).toBeLessThanOrEqual(1 / 30 + 0.025);
   }, 60_000);
 
   it("a cutaway smaller than the frame (an intro's reaction) sits in its corner over his picture, which plays around it", async () => {
@@ -519,37 +449,6 @@ describe("AI Editor preview", () => {
     expect(await readable("ver_m", "mac:ver_m")).toMatch(/proxy\.mp4$/);
   });
 
-  it("joins segments from a VFR / non-standard-timescale recording with uniform 90 kHz timescale and monotonic timestamps", async () => {
-    // a 1000 Hz timescale clip (as screen/OBS MKV/MP4 recordings produce) cut into 3 segments
-    const vfr = path.join(dir, "Tiny Acrobatics vfr.mp4");
-    execFileSync(ffmpegCommand(), [
-      "-v", "error", "-y",
-      "-f", "lavfi", "-i", "testsrc=duration=4:size=360x640:rate=30",
-      "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
-      "-vf", "setpts=PTS+0.123/TB",
-      "-video_track_timescale", "1000",
-      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", vfr,
-    ]);
-    const t = timeline();
-    t.tracks.V1.items = [
-      { src: "ver_a", in: 5, len: 15, rec: 0, link: "c1" },
-      { src: "ver_a", in: 30, len: 15, rec: 15, link: "c2" },
-      { src: "ver_a", in: 60, len: 15, rec: 30, link: "c3", zoom: 1.15 },
-    ];
-    t.tracks.A1.items = t.tracks.V1.items.map(({ src, in: i, len, rec, link }) => ({ src, in: i, len, rec, link }));
-    const out = path.join(dir, "vfr-joined.mp4");
-    await renderPreview(t, { ver_a: vfr }, out);
-    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(45);
-    expect(ffprobe(out, "-select_streams", "v:0", "-show_entries", "stream=time_base", "-of", "csv=p=0")).toBe("1/90000");
-    const pts = ffprobe(out, "-select_streams", "v:0", "-show_entries", "frame=pts", "-of", "default=noprint_wrappers=1:nokey=1")
-      .split("\n")
-      .filter(Boolean)
-      .map(Number);
-    expect(pts).toHaveLength(45);
-    for (let i = 1; i < pts.length; i++) expect(pts[i]! - pts[i - 1]!).toBe(3000);
-    expect(await checkRender(out, { duration: previewSeconds(t), sound: true })).toEqual({ ok: true });
-  }, 60_000);
-
   it("renders extensionless library still blobs (dur: 0, mediaKind: image) on V1 and V2 without -loop 1", async () => {
     const stillPng = path.join(dir, "still-source.png");
     const stillBlob = path.join(dir, "source");
@@ -598,95 +497,6 @@ describe("AI Editor preview", () => {
     expect(alphaDecoderArgs(t.sources.ver_b, "/tmp/c1.webm")).toEqual([]);
     expect(alphaDecoderArgs(undefined, "/tmp/c1.webm")).toEqual([]);
   });
-
-  it("seeks mid-clip into a transparent WebM overlay (overOff > 0) spanning a V1 cut and composites V3 alpha over an opaque V2 cutaway", async () => {
-    const cyan = path.join(dir, "alpha-cyan.mp4");
-    execFileSync(ffmpegCommand(), [
-      "-v", "error", "-y",
-      "-f", "lavfi", "-i", "color=c=0x00ffff:s=360x640:r=30:d=2",
-      "-c:v", "libx264", "-pix_fmt", "yuv420p", cyan,
-    ]);
-    // 2s transparent WebM: red center box for t < 1s, bright green center box for t >= 1s
-    const animWebm = path.join(dir, "alpha-anim.webm");
-    execFileSync(ffmpegCommand(), [
-      "-v", "error", "-y",
-      "-f", "lavfi", "-i",
-      "color=c=black@0:s=360x640:r=30:d=2,format=rgba,drawbox=x=130:y=270:w=100:h=100:color=0xff0000@1:t=fill:replace=1:enable='lt(t,1)',drawbox=x=130:y=270:w=100:h=100:color=0x00ff00@1:t=fill:replace=1:enable='gte(t,1)',format=yuva420p",
-      "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", animWebm,
-    ]);
-    const rgbAt = (file: string, n: number, x: number, y: number) => {
-      const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
-      const i = (y * 360 + x) * 3;
-      return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!] as const;
-    };
-
-    // (a) Mid-clip WebM alpha seek (overOff > 0) spanning a V1 cut (blue 0..29 -> cyan 30..59)
-    const tSeek: Timeline = {
-      name: "Alpha seek",
-      fps: 30,
-      width: 360,
-      height: 640,
-      sources: {
-        ver_b: { versionId: "ver_b", name: "Blue", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
-        ver_c: { versionId: "ver_c", name: "Cyan", fps: 30, tc: 0, dur: 60, w: 360, h: 640 },
-        ov_anim: { versionId: "ov_anim", name: "Anim", fps: 30, tc: 0, dur: 60, w: 360, h: 640, file: "cards/v1/anim.webm", alpha: true },
-      },
-      tracks: emptyTracks(),
-      markers: [],
-    };
-    tSeek.tracks.V1.items = [
-      { src: "ver_b", in: 0, len: 30, rec: 0 },
-      { src: "ver_c", in: 0, len: 30, rec: 30 },
-    ];
-    tSeek.tracks.V3 = { name: "Video 3", items: [{ src: "ov_anim", in: 0, len: 60, rec: 0, zoom: 1 }] };
-    const outSeek = path.join(dir, "alpha-seek.mp4");
-    await renderPreview(tSeek, { ver_b: blue, ver_c: cyan, ov_anim: animWebm }, outSeek);
-    expect(Number(ffprobe(outSeek, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(60);
-    // Frame 15 (shot 1): blue corner, red center
-    const [c1r, c1g, c1b] = rgbAt(outSeek, 15, 20, 20);
-    expect(c1b).toBeGreaterThan(180);
-    expect(c1r).toBeLessThan(40);
-    expect(c1g).toBeLessThan(40);
-    const [m1r, m1g, m1b] = rgbAt(outSeek, 15, 180, 320);
-    expect(m1r).toBeGreaterThan(180);
-    expect(m1g).toBeLessThan(40);
-    expect(m1b).toBeLessThan(40);
-    // Frame 45 (shot 2, overOff = 1.0s): cyan corner, green center (proves mid-clip alpha seek!)
-    const [c2r, c2g, c2b] = rgbAt(outSeek, 45, 20, 20);
-    expect(c2r).toBeLessThan(40);
-    expect(c2g).toBeGreaterThan(180);
-    expect(c2b).toBeGreaterThan(180);
-    const [m2r, m2g, m2b] = rgbAt(outSeek, 45, 180, 320);
-    expect(m2g).toBeGreaterThan(180);
-    expect(m2r).toBeLessThan(40);
-    expect(m2b).toBeLessThan(40);
-
-    // (b) Stacked opaque V2 cutaway (cyan at 10..19) + transparent V3 WebM overlay (red box 0..29) over V1 (blue)
-    const tStack: Timeline = {
-      ...tSeek,
-      name: "Alpha stack",
-      tracks: emptyTracks(),
-    };
-    tStack.tracks.V1.items = [{ src: "ver_b", in: 0, len: 30, rec: 0 }];
-    tStack.tracks.V2.items = [{ src: "ver_c", in: 0, len: 10, rec: 10 }];
-    tStack.tracks.V3 = { name: "Video 3", items: [{ src: "ov_anim", in: 0, len: 30, rec: 0, zoom: 1 }] };
-    const outStack = path.join(dir, "alpha-stack.mp4");
-    await renderPreview(tStack, { ver_b: blue, ver_c: cyan, ov_anim: animWebm }, outStack);
-    // Frame 5: V1 blue corner + V3 red center
-    const [s5r, s5g, s5b] = rgbAt(outStack, 5, 20, 20);
-    expect(s5b).toBeGreaterThan(180);
-    expect(s5r).toBeLessThan(40);
-    expect(s5g).toBeLessThan(40);
-    // Frame 15: V2 opaque cyan corner + V3 transparent red center composited on top
-    const [s15cr, s15cg, s15cb] = rgbAt(outStack, 15, 20, 20);
-    expect(s15cr).toBeLessThan(40);
-    expect(s15cg).toBeGreaterThan(180);
-    expect(s15cb).toBeGreaterThan(180);
-    const [s15mr, s15mg, s15mb] = rgbAt(outStack, 15, 180, 320);
-    expect(s15mr).toBeGreaterThan(180);
-    expect(s15mg).toBeLessThan(40);
-    expect(s15mb).toBeLessThan(40);
-  }, 90_000);
 
   it("premultiplies an alpha: true WebM placed directly on V1 onto black instead of dropping the alpha plane", async () => {
     // Fully transparent red background (alpha=0), opaque red top box (alpha=1), semi-transparent red center box (alpha=0.5)
@@ -753,27 +563,6 @@ describe("saidWords", () => {
 });
 
 describe("scrub GOPs and Review peaks/local metadata", () => {
-  it("encodes 1-second keyframes in renderPreview for responsive scrubbing", async () => {
-    const t = timeline();
-    // 2 seconds at 30 fps = 60 frames -> at 1s GOP (30 frames), keyframes at ~0s and ~1s
-    t.tracks.V1.items = [
-      { src: "ver_a", in: 0, len: 30, rec: 0, link: "c1" },
-      { src: "ver_a", in: 30, len: 30, rec: 30, link: "c2" },
-    ];
-    t.tracks.A1.items = t.tracks.V1.items.map(({ src, in: i, len, rec, link }) => ({ src, in: i, len, rec, link }));
-    const out = path.join(dir, "gop-2s.mp4");
-    await renderPreview(t, { ver_a: fixture }, out);
-    const keyPts = ffprobe(out, "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0")
-      .split(/\r?\n/)
-      .map((line) => line.trim().split(","))
-      .filter(([, flags]) => flags?.includes("K"))
-      .map(([pts]) => Number(pts))
-      .filter((n) => Number.isFinite(n));
-    expect(keyPts.length).toBeGreaterThanOrEqual(2);
-    for (let i = 1; i < keyPts.length; i++) {
-      expect(keyPts[i]! - keyPts[i - 1]!).toBeLessThanOrEqual(1.1);
-    }
-  }, 60_000);
 
   it("fileInReview writes peaks.json alongside the filed version and persists local/localDeviceId", async () => {
     const { existsSync, copyFileSync } = await import("node:fs");

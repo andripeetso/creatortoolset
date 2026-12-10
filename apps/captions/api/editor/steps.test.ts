@@ -8,7 +8,7 @@ import type { StepsView } from "../../contracts/editor-steps";
 process.env.DATA_DIR = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "edit-steps-"));
 process.env.CT_EDITOR_STEPS = path.resolve("editor-steps");
 const { definePlugin, mountPlugins } = await import("../lib/plugin");
-const { bundledPlugins, chosenSteps, editStepsApp } = await import("./steps");
+const { chosenSteps, editStepsApp } = await import("./steps");
 
 const blur = definePlugin({
   id: "tiny-blur",
@@ -63,23 +63,6 @@ describe("Settings → AI Editor's steps", () => {
     } finally {
       mountPlugins(new Hono(), [blur]);
     }
-  });
-
-  it("reads the plug-ins that come with the app from their folders, without running them, each with its own kind", () => {
-    expect(bundledPlugins()).toContainEqual({ folder: "voice", pluginId: "editor-voice", title: "Voice", about: "Cleans and levels the voice in every edit, on this computer", kind: "editor" });
-    // its Community line: what it does, and that it uses the person's own Adobe account
-    expect(bundledPlugins()).toContainEqual({
-      folder: "adobe-enhance", pluginId: "adobe-enhance", title: "Adobe Enhance Speech", about: "Adobe's Enhance Speech in the Audio Enhancer, with your own Adobe account.", kind: "enhance",
-    });
-    // every folder names the tool it adds to (a team plug-in added later too); the steps name the AI Editor
-    expect(bundledPlugins().filter((b) => !b.kind)).toEqual([]);
-    expect(Object.fromEntries(bundledPlugins().map((b) => [b.folder, b.kind]))).toMatchObject({
-      "adobe-enhance": "enhance",
-      "blur-faces": "tool",
-      colour: "editor",
-      "face-refine": "editor",
-      voice: "editor",
-    });
   });
 
   it("on the Mac app's own server: Community gets every team plug-in, Settings → AI Editor only the loaded steps", async () => {

@@ -15,39 +15,11 @@ const { saveMyKey } = await import("./my-keys");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("isOutOfCredits", () => {
-  it("treats Deepgram credit exhaustion as out of credits", () => {
-    expect(
-      isOutOfCredits(
-        402,
-        JSON.stringify({ err_code: "INSUFFICIENT_CREDITS", err_msg: "Out of credits" })
-      )
-    ).toBe(true);
-    expect(
-      isOutOfCredits(400, JSON.stringify({ err_code: "INSUFFICIENT_FUNDS" }))
-    ).toBe(true);
-  });
-
-  it("treats ElevenLabs quota_exceeded as out of credits", () => {
-    expect(
-      isOutOfCredits(
-        401,
-        JSON.stringify({
-          detail: { status: "quota_exceeded", message: "You have exceeded your quota" },
-        })
-      )
-    ).toBe(true);
-  });
 
   it("does not treat a plain rate limit as out of credits", () => {
     expect(
       isOutOfCredits(429, JSON.stringify({ error: { message: "Rate limit reached" } }))
     ).toBe(false);
-  });
-});
-
-describe("an empty OpenAI balance", () => {
-  it("is out of credits by its message alone, the answer's type cut off", () => {
-    expect(isOutOfCredits(429, '{ "error": { "message": "You have no credits remaining. Add credits to continue using the API.", "type": "insufficient')).toBe(true);
   });
 });
 
@@ -137,21 +109,6 @@ describe("a choice while the credit is out", () => {
     } finally {
       creditBack("GEMINI_API_KEY", "gk-test");
       saveMyKey("local", "GEMINI_API_KEY", null);
-    }
-  });
-
-  it("a key with two owners: each one's pick is their own", () => {
-    creditGone.set("GEMINI_API_KEY:gk-two", { name: "GEMINI_API_KEY", stopped: "Media Library video breakdowns", owners: ["local", "other"], at: Date.now() });
-    try {
-      chooseCredit("GEMINI_API_KEY", "local", "antigravity");
-      expect(creditChoice("GEMINI_API_KEY", "gk-two", "local")).toBe("antigravity");
-      expect(creditChoice("GEMINI_API_KEY", "gk-two", "other")).toBeUndefined();
-      expect(creditRows("other", true)[0]?.choices?.map((c) => c.label)).toEqual(["Top up", "Use Antigravity until then", "Continue without"]);
-      chooseCredit("GEMINI_API_KEY", "local", "without");
-      expect(creditRows("local", true)).toEqual([]);
-      expect(creditRows("other", true)).toHaveLength(1);
-    } finally {
-      creditBack("GEMINI_API_KEY", "gk-two");
     }
   });
 

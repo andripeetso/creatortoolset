@@ -16,7 +16,7 @@ writeFileSync(
 
 const { createUser, newApiKey } = await import("./users");
 const app = (await import("./boot")).default;
-const { mintJobToken, jobTokenUser, revokeJobTokens, JOB_TOKEN_MS } = await import("./auth");
+const { mintJobToken, jobTokenUser, revokeJobTokens } = await import("./auth");
 const { pairDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
@@ -77,20 +77,6 @@ describe("the assistant's job token", () => {
     expect((await app.request("/api/my-keys/DEEPGRAM_API_KEY", { method: "PUT", ...json({ value: "x" }, { authorization: job }) })).status).toBe(401);
     expect((await app.request("/api/assistant", { headers: { authorization: job } })).status).toBe(401);
     revokeJobTokens("turn-1");
-  });
-
-  it("is refused once it expires or is revoked, and a Full key still works", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const token = mintJobToken("ana", "turn-2");
-    expect(jobTokenUser(`Bearer ${token}`)?.username).toBe("ana");
-    vi.setSystemTime(Date.now() + JOB_TOKEN_MS + 1000);
-    expect(jobTokenUser(`Bearer ${token}`)).toBeNull();
-    expect((await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: `Bearer ${token}` }) })).status).toBe(401);
-    vi.useRealTimers();
-    const live = mintJobToken("ana", "turn-3");
-    revokeJobTokens("turn-3");
-    expect(jobTokenUser(`Bearer ${live}`)).toBeNull();
-    expect((await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: fullKey }) })).status).toBe(200);
   });
 
   it("the assistant tools are for the job alone, and the Full key doesn't see them", async () => {

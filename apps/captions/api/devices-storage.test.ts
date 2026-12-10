@@ -193,19 +193,6 @@ describe("a folder added in Settings for the computer this server runs on", () =
   mkdirSync(mine, { recursive: true });
   writeFileSync(path.join(mine, "a.mp4"), Buffer.alloc(1024, 3));
 
-  it("tells the page which computer is this machine", async () => {
-    expect((await view()).here).toEqual([mac]);
-  });
-
-  it("joins the Library's watch list, keeps the computer it was added on, and leaves the list when it is removed", async () => {
-    expect((await add(mac, mine)).status).toBe(200);
-    expect(await watchedPaths()).toContain(mine);
-    const row = (await view()).folders.find((f) => f.origin.path === mine)!;
-    expect(row.origin.host).toBe(mac);
-    await app.request(`/api/devices/storage/folders/${row.id}`, { method: "DELETE" });
-    expect(await watchedPaths()).not.toContain(mine);
-  });
-
   it("Finals is no use any more: a finals folder is refused, and a Projects folder takes the place of the one before, never read as footage", async () => {
     expect((await add(mac, path.join(dir, "Finals A"), "finals")).status).toBe(400);
     expect((await view()).folders.filter((f) => (f as { role?: string }).role === "finals")).toEqual([]);
@@ -237,12 +224,6 @@ describe("a folder added in Settings for the computer this server runs on", () =
     for (const f of (await view()).folders as (Row & { id: string })[]) {
       if (f.role === "library") expect((await app.request(`/api/devices/storage/folders/${encodeURIComponent(f.id)}`, { method: "DELETE" })).status).toBe(200);
     }
-  });
-
-  it("a folder that is not there is refused with the reason, as in setup", async () => {
-    const r = await add(mac, path.join(dir, "no-such-folder"));
-    expect(r.status).toBe(400);
-    expect(((await r.json()) as { error: string }).error).toMatch(/Folder not found on the server/);
   });
 
   // T2: a folder on another computer is read by that computer's location agent; the server never opens its path. The

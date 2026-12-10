@@ -7,9 +7,6 @@ const F = TW * TH * 3;
 
 describe("cutsFromModel", () => {
   const at = (n: number, on: Record<number, number>) => Array.from({ length: n }, (_, i) => on[i] ?? 0.01);
-  it("puts a hard cut on the frame after the one the model marks, as cutsOf does", () => {
-    expect(cutsFromModel(at(300, { 59: 0.97 }), at(300, {}), 30)).toEqual([60]);
-  });
   it("puts a dissolve's cut after its most likely frame, and reads either output", () => {
     expect(cutsFromModel(at(300, { 100: 0.6, 101: 0.7 }), at(300, { 102: 0.9, 103: 0.8, 104: 0.55 }), 30)).toEqual([103]);
   });

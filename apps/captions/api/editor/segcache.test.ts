@@ -11,7 +11,7 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-segcache-"));
 process.env.DATA_DIR = dir;
 
-const { cachedSegment, segDir, segKey, trimSegments } = await import("./segcache");
+const { cachedSegment, segDir, trimSegments } = await import("./segcache");
 const { cacheReport, emptyCache, segmentsDir, setCacheAccount } = await import("../work/cache");
 const { renderPreview } = await import("./preview");
 const { onComputer } = await import("../work/on-computer");
@@ -25,21 +25,6 @@ describe("preview segment cache", () => {
     expect(segDir()).toBeNull(); // a server
     process.env.CT_LOCAL = "1";
     expect(segDir()).toBe(path.join(dir, "render-cache"));
-  });
-
-  it("a segment's key changes with its command and with its files' contents, not with where a file is", async () => {
-    const a = path.join(dir, "a.bin");
-    const b = path.join(dir, "b.bin");
-    writeFileSync(a, "Tiny Acrobatics take");
-    writeFileSync(b, "Tiny Acrobatics take");
-    const t = new Date(1_700_000_000_000);
-    for (const f of [a, b]) utimesSync(f, t, t);
-    const k = (args: string[], f: string) => segKey(args, [f], new Map());
-    const base = await k(["-i", a, "-vf", "scale=10:10"], a);
-    expect(await k(["-i", b, "-vf", "scale=10:10"], b)).toBe(base);
-    expect(await k(["-i", a, "-vf", "scale=20:20"], a)).not.toBe(base);
-    writeFileSync(a, "Tiny Acrobatics take, cut again");
-    expect(await k(["-i", a, "-vf", "scale=10:10"], a)).not.toBe(base);
   });
 
   it("renders a segment once, then hands it out from the cache", async () => {

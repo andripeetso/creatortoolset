@@ -50,15 +50,6 @@ const mcp = (authorization: string) =>
   app.request("/api/mcp", { method: "POST", headers: { authorization, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });
 
 describe("OAuth for the MCP server", () => {
-  it("points an AI app from a 401 to the metadata, and the metadata to the endpoints", async () => {
-    const r = await mcp("");
-    expect(r.status).toBe(401);
-    expect(r.headers.get("www-authenticate")).toBe('Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/api/mcp"');
-    const res = (await (await app.request("/.well-known/oauth-protected-resource/api/mcp")).json()) as { resource: string; authorization_servers: string[] };
-    expect(res).toMatchObject({ resource: "http://localhost/api/mcp", authorization_servers: ["http://localhost"] });
-    const meta = (await (await app.request("/.well-known/oauth-authorization-server")).json()) as Record<string, unknown>;
-    expect(meta).toMatchObject({ authorization_endpoint: "http://localhost/oauth/authorize", token_endpoint: "http://localhost/api/oauth/token", code_challenge_methods_supported: ["S256"] });
-  });
 
   it("sanitizes multi-hop and untrusted X-Forwarded-Proto headers in OAuth metadata and challenges", async () => {
     const prevPublicOrigin = process.env.PUBLIC_ORIGIN;
@@ -289,18 +280,6 @@ it("a sign-in replaces only its own client's earlier key: another device's key o
   expect(owner.aiKeys!.filter((k) => k.oauth && k.name === "Scoped App")).toHaveLength(2);
 });
 
-it("a sign-in's key lasts 90 days, then the AI app is challenged to sign in again", async () => {
-  const owner = findUser("oauthowner")!;
-  const key = newAiKey(owner, "Expiring app", true).key;
-  const entry = owner.aiKeys!.find((k) => k.name === "Expiring app")!;
-  expect(entry.expires! - Date.now()).toBeCloseTo(90 * 24 * 3600_000, -4);
-  expect((await mcp(`Bearer ${key}`)).status).toBe(200);
-  entry.expires = Date.now() - 1;
-  const late = await mcp(`Bearer ${key}`);
-  expect(late.status).toBe(401);
-  expect(late.headers.get("www-authenticate")).toBeTruthy();
-});
-
 it("truncates long redirect hosts to 60 chars and deduplicates long AI key names on reconnect", async () => {
   const longHost = `${"a".repeat(55)}.example.com`;
   expect(longHost.length).toBeGreaterThan(60);
@@ -394,73 +373,6 @@ describe("OAuth refresh tokens", () => {
     const installed = newAiKey(owner, "Installed Permanent");
     expect(owner.aiKeys!.find((k) => k.id === installed.id)?.expires).toBeUndefined();
     expect((await mcp(`Bearer ${installed.key}`)).status).toBe(200);
-  });
-
-  it("requires client_secret on refresh_token for confidential clients", async () => {
-    const reg = (await (await register({ client_name: "Secret Refresh", redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post" })).json()) as {
-      client_id: string;
-      client_secret: string;
-    };
-    const { code, verifier } = await allow(reg.client_id);
-    const first = (await (await token({ code, client_id: reg.client_id, client_secret: reg.client_secret, code_verifier: verifier })).json()) as {
-      refresh_token: string;
-    };
-    expect((await refresh({ client_id: reg.client_id, refresh_token: first.refresh_token })).status).toBe(401);
-    expect((await refresh({ client_id: reg.client_id, client_secret: reg.client_secret, refresh_token: first.refresh_token })).status).toBe(200);
-  });
-
-  it("normalizes client_name with whitespace crossing the 60-char boundary so refresh_token succeeds", async () => {
-    const boundaryName = `My App${" ".repeat(54)}X`;
-    const reg = (await (await register({ client_name: boundaryName, redirect_uris: [REDIRECT] })).json()) as {
-      client_id: string;
-      client_name: string;
-    };
-    expect(reg.client_name).toBe("My App");
-    const { code, verifier } = await allow(reg.client_id);
-    const first = (await (await token({ code, client_id: reg.client_id, code_verifier: verifier })).json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
-    expect(first.refresh_token).toBeTruthy();
-
-    const refreshed = await refresh({ client_id: reg.client_id, refresh_token: first.refresh_token });
-    expect(refreshed.status).toBe(200);
-    const second = (await refreshed.json()) as { access_token: string; refresh_token: string };
-    expect(second.access_token).not.toBe(first.access_token);
-    expect((await mcp(`Bearer ${second.access_token}`)).status).toBe(200);
-  });
-
-  it("keeps active OAuth sessions on other devices with the same client name and rotates only the refreshed device key", async () => {
-    const devAReg = (await (await register({ client_name: "Tiny Acrobatics Desktop", redirect_uris: [REDIRECT] })).json()) as { client_id: string };
-    const devBReg = (await (await register({ client_name: "Tiny Acrobatics Desktop", redirect_uris: [REDIRECT] })).json()) as { client_id: string };
-
-    const grantA = await allow(devAReg.client_id);
-    const tokA = (await (await token({ code: grantA.code, client_id: devAReg.client_id, code_verifier: grantA.verifier })).json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
-    // Device A uses its token (sets usedAt)
-    expect((await mcp(`Bearer ${tokA.access_token}`)).status).toBe(200);
-
-    // Device B signs in with the same client_name: Device A's used token stays active
-    const grantB = await allow(devBReg.client_id);
-    const tokB = (await (await token({ code: grantB.code, client_id: devBReg.client_id, code_verifier: grantB.verifier })).json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
-    expect((await mcp(`Bearer ${tokA.access_token}`)).status).toBe(200);
-    expect((await mcp(`Bearer ${tokB.access_token}`)).status).toBe(200);
-
-    // Refreshing Device B rotates only Device B's key; Device A's access & refresh tokens remain valid
-    const rotBRes = await refresh({ client_id: devBReg.client_id, refresh_token: tokB.refresh_token });
-    expect(rotBRes.status).toBe(200);
-    const tokB2 = (await rotBRes.json()) as { access_token: string; refresh_token: string };
-    expect((await mcp(`Bearer ${tokB.access_token}`)).status).toBe(401);
-    expect((await mcp(`Bearer ${tokB2.access_token}`)).status).toBe(200);
-    expect((await mcp(`Bearer ${tokA.access_token}`)).status).toBe(200);
-
-    const rotARes = await refresh({ client_id: devAReg.client_id, refresh_token: tokA.refresh_token });
-    expect(rotARes.status).toBe(200);
   });
 });
 

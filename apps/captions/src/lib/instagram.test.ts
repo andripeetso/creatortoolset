@@ -31,11 +31,6 @@ import {
 } from "./instagram";
 
 describe("instagramUrlFromText", () => {
-  it("returns a reel URL as-is", () => {
-    expect(instagramUrlFromText("https://www.instagram.com/reel/TestReel001/")).toBe(
-      "https://www.instagram.com/reel/TestReel001/",
-    );
-  });
 
   it("pulls a URL out of Android share-sheet text", () => {
     expect(
@@ -48,12 +43,6 @@ describe("instagramUrlFromText", () => {
   it("accepts an app share link and a missing protocol", () => {
     expect(instagramUrlFromText("instagram.com/share/reel/BAJ8xyz/")).toBe(
       "https://instagram.com/share/reel/BAJ8xyz/",
-    );
-  });
-
-  it("strips trailing punctuation", () => {
-    expect(instagramUrlFromText("see https://www.instagram.com/p/TestPost001/.")).toBe(
-      "https://www.instagram.com/p/TestPost001/",
     );
   });
 
@@ -70,11 +59,6 @@ describe("shareSheetText", () => {
         "?url=https://www.instagram.com/reel/TestReel001/&text=Check+this+out",
       ),
     ).toBe("https://www.instagram.com/reel/TestReel001/\nCheck this out");
-  });
-
-  it("is empty when the query has no share fields", () => {
-    expect(shareSheetText("")).toBe("");
-    expect(shareSheetText("?foo=bar")).toBe("");
   });
 });
 

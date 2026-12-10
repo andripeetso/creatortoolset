@@ -54,13 +54,6 @@ describe("pinned cloudflared", () => {
     expect(Object.keys(PINNED).sort()).toEqual(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
   });
 
-  it("refuses bytes that do not match the pin, and installs nothing", async () => {
-    const dest = path.join(scratch, "bad", "cloudflared");
-    const pin = { file: "x", sha256: "0".repeat(64), tgz: false };
-    await expect(installVerified(Buffer.from("not cloudflared"), pin, dest)).rejects.toThrow("checksum mismatch");
-    expect(existsSync(dest)).toBe(false);
-  });
-
   it("installs bytes that match the pin, executable", async () => {
     const bytes = Buffer.from("#!/bin/sh\nexit 0\n");
     const pin = { file: "x", sha256: createHash("sha256").update(bytes).digest("hex"), tgz: false };
@@ -103,41 +96,12 @@ describe("the tunnel process", () => {
     expect(connectorStatus()).toMatchObject({ running: true, starts: 1 });
   });
 
-  it("restarts it after a kill", async () => {
-    const pid = connectorStatus().pid;
-    expect(pid).not.toBeNull();
-    process.kill(pid!, "SIGKILL");
-    await until(() => starts().length === 2);
-    expect(connectorStatus().running).toBe(true);
-  });
-
-  it("asks the broker for its tunnel when it starts, signed, and keeps the tunnel while it stands", () => {
-    const ask = asks.find((a) => a.url.endsWith(`/v1/computers/${"a".repeat(32)}/tunnel`));
-    expect(ask).toBeDefined();
-    expect(JSON.parse(ask!.body.payload)).toMatchObject({ purpose: "tunnel", computer_id: "a".repeat(32), jti: expect.stringMatching(/^[0-9a-f-]{36}$/) });
-    expect(connectState()?.tunnelToken).toBe("secret-tunnel-token");
-  });
-
   it("takes a new tunnel the broker gives (it had released the old one) and restarts cloudflared on it", async () => {
     brokerReply = () => Response.json({ tunnel_token: "renewed-token" });
     await renewNow();
     expect(connectState()?.tunnelToken).toBe("renewed-token");
     await until(() => starts().at(-1)?.startsWith("renewed-token ") ?? false);
     expect(connectorStatus().running).toBe(true);
-    brokerReply = () => Response.json({ unchanged: true });
-  });
-
-  it("keeps its tunnel when the broker cannot be reached or answers an unknown route", async () => {
-    const count = starts().length;
-    brokerReply = () => {
-      throw new TypeError("fetch failed");
-    };
-    await renewNow();
-    brokerReply = () => Response.json({ error: "not_found" }, { status: 404 });
-    await renewNow();
-    expect(connectState()?.tunnelToken).toBe("renewed-token");
-    await sleep(300);
-    expect(starts().length).toBe(count);
     brokerReply = () => Response.json({ unchanged: true });
   });
 

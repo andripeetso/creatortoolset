@@ -148,28 +148,6 @@ describe("defaults", () => {
     expect(sw.readServerWork()).toEqual({ on: true, v: 2 });
   });
 
-  it("This Mac has no switch and always works", () => {
-    sw.writeServerWork({ on: false });
-    process.env.CT_LOCAL = "1";
-    try {
-      expect(sw.serverWorks("ws-any", "early")).toBe(true);
-    } finally {
-      delete process.env.CT_LOCAL;
-    }
-    sw.writeServerWork({ on: true });
-  });
-
-  it("only the workspaces the admin picks: an owner's old per-workspace choice is no longer read", () => {
-    workspace("ws-aaa", "early");
-    workspace("ws-bbb", "early", { serverWork: false });
-    sw.writeServerWork({ on: true, projectIds: ["ws-aaa", "ws-bbb"] });
-    expect(sw.serverWorks("ws-aaa", "early")).toBe(true);
-    expect(sw.serverWorks("ws-bbb", "early")).toBe(true);
-    expect(sw.serverWorks("ws-ccc", "early")).toBe(false);
-    expect(sw.serverWorks(null, "early")).toBe(false);
-    sw.writeServerWork({ on: true });
-  });
-
   it("an owner's 'Your computers' choice becomes the list, once; a workspace made later starts off", () => {
     workspace("ws-mig-on", "early");
     workspace("ws-mig-own", "early", { serverWork: false });

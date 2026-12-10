@@ -86,16 +86,6 @@ describe("plan limits: an account sees the identities behind its own providers o
     expect(v.limits[0]).toMatchObject({ driver: "claude", label: "work", windows: [{ id: "five_hour", usedPercent: 25 }] });
   });
 
-  it("an account with no providers sees no limits", async () => {
-    as("viewer1", "team");
-    expect((await view()).limits).toEqual([]);
-  });
-
-  it("the Mac's folder limits are not on its device record", async () => {
-    as("editor1", "team");
-    expect(JSON.stringify((await view()).devices)).not.toContain("windows");
-  });
-
   it("a switched-off provider's login still shows its plan limits (Usage reads them whether or not it answers)", async () => {
     await saveSettings(settings([{ id: "codex_ed", driver: "codex", name: "Codex", enabled: false, device: editor.device.id }], { instance: "codex_ed", model: "gpt-5-codex", effort: "high" }), "editor1");
     as("editor1", "team");

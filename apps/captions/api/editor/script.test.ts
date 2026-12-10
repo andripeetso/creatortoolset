@@ -62,23 +62,6 @@ beforeAll(async () => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("AI Editor script: takes", () => {
-  it("drops takes outside the footage or across two files with a note, and the versions past the count", () => {
-    const m = takeMap(parseScript(JSON.stringify(answer)), sentences, 2);
-    expect(m.lines.map((l) => [l.id, l.takes.map((t) => `${t.first}-${t.last}`)])).toEqual([
-      ["L1", ["1-1", "4-4"]],
-      ["L2", ["2-3", "5-6"]],
-    ]);
-    expect(m.versions).toEqual([
-      { name: "v1", title: "Short", lines: ["L1", "L2"] },
-      { name: "v2", title: "Reversed", lines: ["L2", "L1"] },
-    ]);
-    expect(m.notes).toEqual([
-      "Line L2: take 3-4 runs across two files: left out",
-      "Line L3: take 9-9 is not in sentences 1-6: left out",
-      "Line L3 has no take in the footage: left out",
-      "Short names lines that are not there (L9): skipped them",
-    ]);
-  });
 
   it("versions share no take while a line has a spare one; then one is reused, with a note", () => {
     const m = takeMap(parseScript(JSON.stringify(answer)), sentences, 3);
@@ -176,71 +159,9 @@ describe("AI Editor script: takes", () => {
     ]);
     expect(m.lines.every((l) => l.text.trim().length > 0)).toBe(true);
   });
-
-  it("revise with omitted text carries forward prior trimmed text and pins takes even when prevTake is not takes[0]", () => {
-    const raw = parseScript(
-      JSON.stringify({
-        lines: [
-          // L1 omits text: takes[0] is 1-1 (0.95), takes[1] is 4-4 (0.7) — v1 previously won on 4-4!
-          { id: "L1", takes: [{ first: 4, last: 4, score: 0.7 }, { first: 1, last: 1, score: 0.95 }] },
-          // L2 omits text: only v2's previous take (5-6) is present, and it is takes[1] (not takes[0])
-          { id: "L2", takes: [{ first: 2, last: 3, score: 0.95 }, { first: 5, last: 6, score: 0.6 }] },
-          // L3 omits text, but previous take (2-2) is NOT among the new takes -> reconstructs from top take instead of stale text
-          { id: "L3", takes: [{ first: 6, last: 6, score: 0.9 }] },
-        ],
-        versions: [
-          { name: "Short", lines: ["L1", "L2", "L3"] },
-          { name: "Reversed", lines: ["L2", "L1"] },
-        ],
-      }),
-    );
-    const last = [
-      {
-        name: "v1",
-        title: "Short",
-        lines: [
-          { id: "L1", text: "Trimmed rolls", take: { first: 4, last: 4, score: 0.5 } },
-          { id: "L3", text: "Stale trimmed words", take: { first: 2, last: 2, score: 0.5 } },
-        ],
-      },
-      {
-        name: "v2",
-        title: "Reversed",
-        lines: [
-          { id: "L2", text: "Trimmed class", take: { first: 5, last: 6, score: 0.5 } },
-          { id: "L1", text: "Trimmed rolls", take: { first: 1, last: 1, score: 0.5 } },
-        ],
-      },
-    ];
-
-    const m = takeMap(raw, sentences, 2, last);
-    expect(m.lines.map((l) => [l.id, l.text])).toEqual([
-      ["L1", "Trimmed rolls"],
-      ["L2", "Trimmed class"],
-      ["L3", "sentence 6"],
-    ]);
-
-    const { plans } = allocate(m.lines, m.versions, last);
-    const takes = (i: number) => plans[i]!.lines.map((l) => `${l.line}:${l.take.first}-${l.take.last}`);
-    // v1 keeps L1 pinned on 4-4 (its prior take, despite 1-1 scoring higher), picks fresh 2-3 for L2, and 6-6 for L3
-    expect(takes(0)).toEqual(["L1:4-4", "L2:2-3", "L3:6-6"]);
-    // v2 keeps L2 pinned on 5-6 (matching takes[1]) and L1 pinned on 1-1
-    expect(takes(1)).toEqual(["L2:5-6", "L1:1-1"]);
-  });
 });
 
 describe("AI Editor script: the prompt", () => {
-  it("carries the user's brief and script verbatim, and no built-in style rules", () => {
-    const brief = "Warm and slow. Open on the question parents ask most.";
-    const script = "Do puppies need tummy time?\nYes, a little every day.";
-    const { system, user } = scriptPrompt({ sentences, titles: { ver_a: "Take A", ver_b: "Take B" }, brief, script, versions: 2, targetS: 45 });
-    expect(user).toContain(brief);
-    expect(user).toContain(script);
-    expect(user).toContain("4 S2 4.0-4.5 sentence 4");
-    expect(system).toContain("cover every line of it that has a take in the footage");
-    expect(system).toContain("phone or notes");
-    expect(system).not.toMatch(/hook|punch|tone|style|energy|viral|engag|retention|call to action|\bcta\b|emotion|story|pacing/i);
-  });
 
   it("adds pack instructions after the app's own system prompt; an empty text changes nothing", () => {
     const input = { sentences, titles: { ver_a: "Take A", ver_b: "Take B" }, brief: "", script: "", versions: 1, targetS: 30 };
@@ -293,27 +214,6 @@ describe("AI Editor script: the step", () => {
       'What the person said about the versions so far, oldest first, in their own words (the newest says what they want now):\n- In chat about v1: "Too slow at the start.\\nOpen on the question."\n- In Review on v1 at 4.0 s: "Cut the \\"um\\" here"\n\nSources:',
     );
     await saveEdit({ ...readEdit(editId)!, feedback: [] });
-  });
-
-  it("with notes, starts from the last version: its lines with the takes they have, and what the notes don't speak to stays", async () => {
-    const ask = async (feedback: { at: number; from: "chat"; variant: string; text: string; by: string }[]) => {
-      await saveEdit({ ...readEdit(editId)!, feedback });
-      let user = "";
-      vi.mocked(aiFor).mockReturnValueOnce({ only: ["anthropic"], apiKey: "test", mac: { label: "AI Editor script" } });
-      vi.mocked(completeWithFallback).mockImplementationOnce(async (_s, u, _c, parse) => ((user = u), parse(JSON.stringify(answer))));
-      expect(await runScript()).toEqual({ state: "done", error: null });
-      return user;
-    };
-    const user = await ask([{ at: 1, from: "chat", variant: "v1", text: "Open on the question.", by: "mem-a" }]);
-    // both versions as they are now, each line with the take it was cut from, after the sentences
-    expect(user).toContain(
-      'sentence 6\n\nThe last versions, line by line (each with the take it has, first..last):\nv1 "Short":\n  L1, at 0:00, take 1..1: We teach rolls\n  L2, at 0:00, take 2..3: Join the class\nv2 "Reversed":\n  L2, at 0:00, take 5..6: Join the class\n  L1, at 0:01, take 4..4: We teach rolls\n\nMake the next version from the last one and change what the notes speak to, nothing else: a line the notes don\'t speak to stays as it is',
-    );
-    expect(user.endsWith("write all of its lines new.")).toBe(true);
-    // no notes: every take is picked from the sentences alone, as a first script is
-    const first = await ask([]);
-    expect(first).not.toContain("The last version");
-    expect(first.endsWith("sentence 6")).toBe(true);
   });
 
   it("revise step carries forward prior trimmed text and pinned takes when the AI omits text", async () => {

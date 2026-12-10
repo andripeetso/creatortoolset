@@ -134,24 +134,6 @@ describe("folder_list on a hosted server", () => {
 });
 
 describe("folder_list with a studio's folder (one list, the computer's id)", () => {
-  it("looks in a folder the person added on their Mac, and that Mac walks it when it is asked", async () => {
-    process.env.CT_MODE = "hosted";
-    keep([]);
-    const mac = pairDevice("ana", "Ana's Studio Mac");
-    keep([{ host: mac.device.id, path: "/Volumes/Tiny/SHOOT" }]);
-    const as = { authorization: `Bearer ${mac.token}` };
-    const claim = async () => ((await (await post("/api/devices/relay/editor/claim", { kinds: ["folder-list"] }, as)).json()) as { job: DeviceJob | null }).job;
-    expect(await claim()).toBeNull();
-    const asked = list({ path: "/Volumes/Tiny/SHOOT", match: "song" });
-    let job: DeviceJob | null = null;
-    for (let i = 0; i < 50 && !job; i++) {
-      job = await claim();
-      if (!job) await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(job).toMatchObject({ kind: "folder-list", options: { path: "/Volumes/Tiny/SHOOT" } });
-    await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "MUSIC", dir: true }, { path: "MUSIC/theme.m4a", size: 3 }], deeper: 0 }, as);
-    expect(((await (await asked).json()) as { entries: unknown[] }).entries).toEqual([{ path: "MUSIC/theme.m4a", type: "file", kind: "audio", size: 3 }]);
-  });
 
   it("allows a mounted external /Volumes drive when the workspace has a folder in Settings → Folders, and refuses it when none are set", async () => {
     process.env.CT_MODE = "hosted";

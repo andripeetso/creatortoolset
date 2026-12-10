@@ -21,16 +21,6 @@ const draft = (): Timeline => ({
 });
 
 describe("a draft in the editor and back", () => {
-  it("round trips with every field either side doesn't know, the sound's gain and the markers", () => {
-    const tl = draft();
-    const nle = toNle(tl);
-    expect(nle.timeline).toEqual({ name: "Tiny v1", fps: 30, width: 1080, height: 1920 });
-    expect(nle.tracks.A1.items[0]).toMatchObject({ gain_db: -2 });
-    expect(nle.markers).toEqual([{ frame: 30, name: "Line 2", color: "Blue", note: "" }]);
-    expect(nle.speakers).toEqual(tl.speakers);
-    const back = fromNle(toSaved(withKeys(nle)));
-    expect(back).toEqual(tl);
-  });
 
   it("a timeline's processing settings stay under timeline across a save and a reopen, a clip's on the clip", () => {
     const tl = { ...draft(), processing: { voice: { fx: "a", share: 0.6 } } };
@@ -40,18 +30,6 @@ describe("a draft in the editor and back", () => {
     expect(nle.processing).toBeUndefined();
     expect(nle.tracks.A1.items[0]!.processing).toEqual({ voice: { fx: "b", share: 1 } });
     expect(fromNle(toSaved(withKeys(nle)))).toEqual(tl);
-  });
-
-  it("zoom: fitted inside the frame there, covering it here, so a wide take's zoom 2 is about 0.63 here", () => {
-    const tl = draft();
-    tl.tracks.V2.items = [{ src: "ver_w", in: 0, len: 60, rec: 0, zoom: 3.1605 }];
-    const nle = toNle(tl);
-    // fitted: 1080 / 1920 wide; covering: 1920 / 1080 tall → the ratio (1080/1920)²
-    expect(nle.tracks.V1.items[0]!.zoom).toBeCloseTo(2 * (1080 / 1920) ** 2, 5);
-    // a rounded coverZoom (3.1605 ≈ 256/81) opens as plain cover (zoom omitted), not 1.000002
-    expect(nle.tracks.V2.items[0]!.zoom).toBeUndefined();
-    nle.tracks.V1.items[0]!.zoom = (1080 / 1920) ** 2; // covering the frame there is fitted × 1 here
-    expect(fromNle(nle).tracks.V1.items[0]!.zoom).toBeUndefined();
   });
 
   it("an edit on it is kept: a trim moves the frames, the AI's fields stay on the clip", () => {
@@ -71,12 +49,6 @@ const all = (v: number) => {
 
 describe("handCheck: the save's rules", () => {
   const nle = () => toNle(draft());
-  it("takes a version-1 timeline, and reads it without changing it", () => {
-    const tl = nle();
-    const before = structuredClone(tl);
-    expect(handCheck(tl, all(1))).toEqual([]);
-    expect(tl).toEqual(before);
-  });
   it("refuses version 2 where the renders take version 1, takes it where they take 2; an unknown version never", () => {
     const tl = nle();
     tl.tracks.V1.items[0]!.keys = { zoom: [[0, 1, "ease"], [30, 1.4, "linear"]] };

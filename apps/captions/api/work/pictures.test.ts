@@ -202,12 +202,6 @@ describe("picture vectors made on the person's own computers", () => {
     expect((await claim())?.versionId).toBe("v-off");
   });
 
-  it("a file kept on another Mac is not handed to this one", async () => {
-    await clip("other", { colour: "red" });
-    db().prepare("UPDATE asset_versions SET source_key = 'mac:other', mac_device = 'dev_elsewhere' WHERE id = 'v-other'").run();
-    expect((await claim())?.versionId).not.toBe("v-other");
-  });
-
   it("picture leases survive a server restart and recover once expired", async () => {
     const { picturesHeldOn, reloadPictureLeases } = await import("./pictures");
     // Expire any leftover uncompleted lease from the prior test

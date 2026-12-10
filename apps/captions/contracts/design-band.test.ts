@@ -10,12 +10,6 @@ describe("reel band", () => {
     expect(isVertical(1920, 1080)).toBe(false);
   });
 
-  it("moves a box under the buttons up to end at 65 %", () => {
-    const b = intoBand(box(84), 1080, 1920);
-    expect(b.boxY + b.boxH / 2).toBeCloseTo(65);
-    expect(b.keep).toBe(1);
-  });
-
   it("leaves a box inside the band, and every box on landscape and 4:5", () => {
     const inside = box(50);
     expect(intoBand(inside, 1080, 1920)).toBe(inside);

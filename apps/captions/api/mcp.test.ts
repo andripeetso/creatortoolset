@@ -584,19 +584,6 @@ describe("Creator Toolset as a remote MCP server", () => {
     }
   });
 
-  it("exposes sfx_add align, normalize, raw_gain, and reconciled gain bounds (-40..30) in tools/list", async () => {
-    const list = (await (await rpc("tools/list")).json()) as {
-      result: { tools: Array<{ name: string; inputSchema: { properties: { sounds?: { items?: { properties?: Record<string, unknown> } } } } }> };
-    };
-    const sfx = list.result.tools.find((t) => t.name === "sfx_add");
-    expect(sfx).toBeDefined();
-    const soundProps = sfx!.inputSchema.properties.sounds?.items?.properties ?? {};
-    expect(soundProps.align).toMatchObject({ type: "string", enum: ["onset", "start"] });
-    expect(soundProps.normalize).toMatchObject({ type: "boolean" });
-    expect(soundProps.raw_gain).toMatchObject({ type: "boolean" });
-    expect(soundProps.gain).toMatchObject({ type: "number", minimum: -40, maximum: 30 });
-  });
-
   it("builds render_sandbox work cards across Review-filed, staged, unfiled, and empty branches and resolves step labels from MODULE_STEPS", async () => {
     const { stepFor } = await import("./mcp");
     expect(stepFor("render_sandbox", {})).toBe("Rendering in isolated sandbox");

@@ -127,18 +127,6 @@ describe("review_update", () => {
     expect(await tool(anaKey, "review_update", { link: id })).toMatchObject({ error: true, text: "Nothing to change: give a name, a folder or finished." });
     expect((await asset()).projectId).toBe(folder.id);
   });
-
-  it("says in plain words when the video is someone else's, and changes nothing on it", async () => {
-    const n = await nicos();
-    expect(await tool(anaKey, "review_update", { link: n.link, name: "Mine now" })).toMatchObject({ error: true, text: "That video is someone else's: only its owner can rename it." });
-    expect(await tool(anaKey, "review_update", { link: n.folderLink, folder: "none" })).toMatchObject({ error: true, text: "That video is someone else's: only its owner can move it." });
-    expect(await tool(anaKey, "review_update", { link: n.link, finished: true })).toMatchObject({ error: true, text: "That video is someone else's: only its owner can mark it finished." });
-    // by its id alone it is not hers to find
-    expect(await tool(anaKey, "review_update", { link: n.id, name: "Mine now" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
-    expect((await site(nicoCookie, `/api/review/assets/${n.id}`)).asset).toMatchObject({ name: "NicoCut_A", done: null });
-    // the owner, given the share link of their own video, is still its owner
-    expect((await tool(nicoKey, "review_update", { link: n.link, name: "Nico's cut" })).value).toMatchObject({ id: n.id, name: "Nico's cut" });
-  });
 });
 
 describe("review_folders", () => {

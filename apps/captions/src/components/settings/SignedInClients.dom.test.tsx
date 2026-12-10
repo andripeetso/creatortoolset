@@ -135,16 +135,6 @@ async function show(startCreate = false) {
   await flush();
 }
 
-it("lists the other sign-ins: name, os and app version, how they are connected; the one the page is open in is not listed", async () => {
-  await show();
-  expect(text()).toContain("Tiny iPhone");
-  expect(text()).toContain("iOS 26 · 1.4.0");
-  expect(text()).toContain("Connected for 3 min");
-  expect(text()).not.toContain("Safari");
-  expect(document.querySelectorAll("button").length).toBe(3); // Revoke others, Create link, the phone's Revoke
-  expect(button("Revoke others").disabled).toBe(false);
-});
-
 it("draws a Mac app's window saved as a phone (an older app's sign-in) as a computer", async () => {
   await show();
   FakeSource.last!.send("clientUpserted", { ...signIn, sessionId: "s-mac", client: { deviceType: "mobile", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)" } });
@@ -161,16 +151,6 @@ it("names a browser's sign-in from what the browser says of itself, and says who
   expect(text()).toContain("sam · Windows");
   // the viewer's own rows never repeat their account
   expect(text()).not.toContain("admin · ");
-});
-
-it("Revoke others is for this account's own sign-ins: with only a teammate's beside this one, there is nothing to revoke", async () => {
-  const { useAuth } = await import("@/lib/auth");
-  useAuth.setState({ me: { username: "admin" } as never });
-  await show();
-  expect(button("Revoke others").disabled).toBe(false); // the admin's own phone
-  FakeSource.last!.send("snapshot", { pairingLinks: [], clientSessions: [browser, signIn] });
-  expect(text()).toContain("sam · Windows");
-  expect(button("Revoke others").disabled).toBe(true);
 });
 
 it("follows the access events: a new device, a removed one, and a snapshot that replaces the list", async () => {

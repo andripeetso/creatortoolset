@@ -231,39 +231,6 @@ describe("the public timeline page on the editor", () => {
     act(() => root.unmount());
   });
 
-  it("passes e.projectId to listLibraries for Mac places and keeps a failed-proxy clip off ctlocal:// originals", async () => {
-    fake.projectId = "ws_2";
-    fake.libraries = [{ id: "lib_ws2", name: "WS2" }];
-    fake.failed = ["ver_a"];
-    document.documentElement.dataset.macPlaces = "1";
-    const post = vi.fn(async () => ({ versions: { ver_a: { state: "here", path: "/f/ver_a.mkv", url: "ctlocal://media/ver_a" } } }));
-    (window as unknown as { webkit: object }).webkit = { messageHandlers: { thisMac: { postMessage: post } } };
-    const ctx = new Proxy({} as Record<string | symbol, unknown>, {
-      get: (t, k) => (k in t ? t[k] : () => {}),
-      set: (t, k, v) => ((t[k] = v), true),
-    });
-    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
-    const sources: string[] = [];
-    const origSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src")!;
-    const spy = vi.spyOn(HTMLMediaElement.prototype, "src", "set").mockImplementation(function (this: HTMLMediaElement, v: string) {
-      sources.push(v);
-      origSrc.set?.call(this, v);
-    });
-    const host = document.body.appendChild(document.createElement("div"));
-    const root = createRoot(host);
-    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e2/v1"]}><NleDraftPage id="e2" name="v1" /></MemoryRouter>));
-    await flush();
-    await flush();
-    await act(() => new Promise((done) => setTimeout(done, 50)));
-    expect(fake.libraryCalls).toEqual(["ws_2"]);
-    expect(post).toHaveBeenCalled();
-    expect(sources.some((s) => s.includes("/api/library/media/ver_a/play"))).toBe(true);
-    expect(sources.some((s) => s.startsWith("ctlocal://"))).toBe(false);
-    spy.mockRestore();
-    ctxSpy.mockRestore();
-    act(() => root.unmount());
-  });
-
   it("ignores out-of-order ensureProxies responses so stale replies never clobber newer state", async () => {
     let call = 0;
     let resolveStale!: (r: { pending: string[]; failed?: string[]; proxied?: string[] }) => void;

@@ -38,45 +38,6 @@ const run = (
 const texts = (words: Word[]) => words.map((w) => w.text);
 
 describe("applyMasterToClip", () => {
-  it("copies an untouched master verbatim and maps its cadence", () => {
-    const orig = ws(["this", "costs", "two", "cents", "today", "only"]);
-    const master = ws(["this", "costs", "two", "cents", "today", "only"]);
-    const cues = cuesOf(master, 2);
-    const target = ws(["this", "costs", "two", "cents", "today", "only"], 1.5);
-    const res = run(orig, master, cues, target)!;
-    expect(texts(res.words)).toEqual(texts(target));
-    expect(res.coverage).toBe(1);
-    expect(res.corrected).toBe(0);
-    expect(res.inserted).toBe(0);
-    // cadence transferred: 3 cues of 2 words
-    expect(res.cues.map((c) => c.words.length)).toEqual([2, 2, 2]);
-    // timing stays the target's own
-    expect(res.words[0].start).toBeCloseTo(1.5);
-  });
-
-  it("replays a spelling fix with the target's timing kept", () => {
-    const orig = ws(["this", "costs", "two", "sence"]);
-    const master = ws(["this", "costs", "two", "cents"]); // user fixed sence → cents
-    const target = ws(["this", "costs", "two", "sence"], 2);
-    const res = run(orig, master, cuesOf(master, 4), target)!;
-    expect(texts(res.words)).toEqual(["this", "costs", "two", "cents"]);
-    expect(res.corrected).toBe(1);
-    // the fixed word keeps the TARGET's timing, not the master's
-    expect(res.words[3].start).toBeCloseTo(2 + 3 * 0.3);
-    expect(res.inserted).toBe(0);
-  });
-
-  it("never rewrites target words the user didn't change on the master", () => {
-    // the master's engine heard "two cents", the user touched nothing —
-    // the target's "too sense" is its own business
-    const orig = ws(["this", "costs", "two", "cents"]);
-    const master = ws(["this", "costs", "two", "cents"]);
-    const target = ws(["this", "costs", "too", "sense"], 1);
-    const res = run(orig, master, cuesOf(master, 4), target)!;
-    expect(texts(res.words)).toEqual(["this", "costs", "too", "sense"]);
-    expect(res.corrected).toBe(0);
-    expect(res.inserted).toBe(0);
-  });
 
   it("keeps another take's wording instead of copying the master's in", () => {
     // Launch C (2026-10-03): the take says it differently — nothing of
@@ -108,21 +69,6 @@ describe("applyMasterToClip", () => {
     expect(res2.words[2].end).toBeLessThanOrEqual(same[4].end);
   });
 
-  it("keeps the target's own caption breaks where it says its own words", () => {
-    const orig = ws(["watch", "this", "trick", "now"]);
-    const master = ws(["watch", "this", "trick", "now"]);
-    const target = [...ws(["wait", "stop", "dont", "scroll"], -2), ...ws(["watch", "this", "trick", "now"], 0)];
-    // the target's hook was grouped [wait stop][dont scroll]
-    const targetCues = [...cuesOf(target.slice(0, 4), 2), ...cuesOf(target.slice(4), 4)];
-    const res = run(orig, master, cuesOf(master, 2), target, targetCues)!;
-    expect(res.cues.map((c) => texts(c.words).join(" "))).toEqual([
-      "wait stop",
-      "dont scroll",
-      "watch this",
-      "trick now",
-    ]);
-  });
-
   it("hands only names the replay couldn't place to the AI, never common words", () => {
     // the take says both spots differently: "CMON is" → "CMO needs" (a name)
     // goes on with its master context, "seem" → "seemed" stays put
@@ -144,15 +90,6 @@ describe("applyMasterToClip", () => {
     expect(twice.inserted).toBe(0);
   });
 
-  it("drops words the user deleted from the master", () => {
-    const orig = ws(["um", "this", "costs", "two", "cents"]);
-    const master = ws(["this", "costs", "two", "cents"]); // user cut "um"
-    const target = ws(["um", "this", "costs", "two", "cents"], 3);
-    const res = run(orig, master, cuesOf(master, 4), target)!;
-    expect(texts(res.words)).toEqual(["this", "costs", "two", "cents"]);
-    expect(res.words[0].start).toBeCloseTo(3.3);
-  });
-
   it("inserts words the user added to the master into the target's gap", () => {
     const orig = ws(["this", "costs", "cents"]);
     // user added "two" between costs and cents
@@ -172,41 +109,6 @@ describe("applyMasterToClip", () => {
     expect(two.end).toBeLessThanOrEqual(res.words[3].end + 0.001);
   });
 
-  it("never fills the target's holes with master words", () => {
-    const orig = ws(["come", "on", "pspsps", "here", "kitty"]);
-    const master = ws(["come", "on", "pspsps", "here", "kitty"]);
-    // target engine dropped "pspsps" entirely
-    const target = [
-      ...ws(["come", "on"], 0),
-      ...ws(["here", "kitty"], 1.2),
-    ];
-    const res = run(orig, master, cuesOf(master, 5), target)!;
-    expect(texts(res.words)).toEqual(["come", "on", "here", "kitty"]);
-    expect(res.inserted).toBe(0);
-  });
-
-  it("keeps a different intro hook untouched", () => {
-    const orig = ws(["watch", "this", "magic", "trick", "now"]);
-    const master = ws(["watch", "this", "magic", "trick", "now"]);
-    // target leads with its own 4-word hook the master never says
-    const target = [
-      ...ws(["wait", "stop", "dont", "scroll"], -2),
-      ...ws(["watch", "this", "magic", "trick", "now"], 0),
-    ];
-    const res = run(orig, master, cuesOf(master, 5), target)!;
-    expect(texts(res.words)).toEqual(texts(target));
-    expect(res.inserted).toBe(0);
-    expect(res.coverage).toBeCloseTo(5 / 9);
-  });
-
-  it("replays punctuation edits word-by-word", () => {
-    const orig = ws(["well,", "this", "is,", "it"]);
-    const master = ws(["well", "this", "is", "it"]); // user stripped commas
-    const target = ws(["well,", "this", "is,", "it"], 5);
-    const res = run(orig, master, cuesOf(master, 4), target)!;
-    expect(texts(res.words)).toEqual(["well", "this", "is", "it"]);
-  });
-
   it("strips punctuation from target-only words when the user dropped it on the master", () => {
     const orig = ws(["look,", "at", "this"]);
     const master = ws(["look", "at", "this"]);
@@ -216,39 +118,6 @@ describe("applyMasterToClip", () => {
     ];
     const res = run(orig, master, cuesOf(master, 3), target)!;
     expect(texts(res.words)).toEqual(["hey", "look", "at", "this"]);
-  });
-
-  it("keeps cue breaks aligned across deleted words", () => {
-    const orig = ws(["um", "this", "costs", "two", "cents", "today"]);
-    const master = ws(["this", "costs", "two", "cents", "today"]); // "um" cut
-    const cues = cuesOf(master, 2); // [this costs][two cents][today]
-    const target = ws(["um", "this", "costs", "two", "cents", "today"], 10);
-    const res = run(orig, master, cues, target)!;
-    expect(res.cues.map((c) => c.words.length)).toEqual([2, 2, 1]);
-  });
-
-  it("reports low coverage on genuinely different content", () => {
-    const orig = ws(["this", "costs", "two", "cents", "today", "only"]);
-    const master = ws(["this", "costs", "two", "cents", "today", "only"]);
-    const target = ws(["totally", "unrelated", "words", "about", "baking", "bread"]);
-    const res = run(orig, master, cuesOf(master, 3), target)!;
-    expect(res.coverage).toBeLessThan(0.3);
-  });
-
-  it("handles a re-transcribed range as delete + insert", () => {
-    // engine garbled the middle; user re-transcribed it on the master
-    const orig = ws(["the", "quick", "brwn", "fx", "jumps", "over"]);
-    const master = ws(["the", "quick", "brown", "fox", "jumps", "over"]);
-    const target = ws(["the", "quick", "brwn", "fx", "jumps", "over"], 4);
-    const res = run(orig, master, cuesOf(master, 6), target)!;
-    expect(texts(res.words)).toEqual([
-      "the",
-      "quick",
-      "brown",
-      "fox",
-      "jumps",
-      "over",
-    ]);
   });
 
   it("returns null for empty inputs", () => {

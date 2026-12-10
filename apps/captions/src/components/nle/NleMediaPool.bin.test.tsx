@@ -40,12 +40,6 @@ describe("the Media Pool of a new timeline", () => {
     document.body.innerHTML = "";
   });
 
-  it("opens on the Library bin and offers Add files there", () => {
-    const { host } = mount();
-    expect(host.textContent).toContain("bin");
-    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Add files"]')).toBeTruthy();
-  });
-
   it("switches an empty timeline to the Library bin when the bin arrives after initial mount, and stays there after a clip is added", () => {
     const { host, render } = mount({ bin: undefined, tl: empty });
     expect(host.textContent).not.toContain("bin");

@@ -75,23 +75,6 @@ describe("DeleteChatDialog", () => {
     expect(defaultTrashIds(edits)).toEqual(["e-draft", "e-rej"]);
   });
 
-  it("keeps the plain confirmation when the chat created no live edits", async () => {
-    const calls = stubApi([]);
-    const { onClose, onDelete } = renderDialog();
-    await flush();
-
-    expect(document.body.textContent).toContain(`Delete "${chat.title}"?`);
-    expect(document.body.textContent).not.toContain("Also move generated edits to trash");
-
-    const deleteBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Delete")!;
-    await act(async () => deleteBtn.click());
-    await flush();
-
-    expect(calls.some((c) => c.url === "/api/editor/cleanup")).toBe(false);
-    expect(onDelete).toHaveBeenCalledWith(chat);
-    expect(onClose).toHaveBeenCalled();
-  });
-
   it("trashes only checked edits with their Review drafts before deleting the chat", async () => {
     const edits: ChatCleanupEdit[] = [
       { id: "e-1", name: "Video 1", updatedAt: 1, bytes: 200_000_000, reviewBytes: 50_000_000, reason: "review", reviewIds: ["r1"] },

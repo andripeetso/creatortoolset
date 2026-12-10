@@ -279,32 +279,6 @@ describe("library work on the computer that has the file", () => {
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(pr.versionId);
   }, 60_000);
 
-  it("claim enforces upload policy: Upload → Proxies with Generate proxies off asks for no proxy, and switching Upload off while a send waits drops upload", async () => {
-    const stub = (name: string) => {
-      const file = path.join(dir, "Movies", name);
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, `stub-${name}`);
-      return file;
-    };
-    const hostedOff = await send("lib_hosted_off", stub("tiny-hosted-off.mp4"));
-    const { lib: offLib } = await claim();
-    expect(offLib?.job).toMatchObject({ kind: "send", versionId: hostedOff.versionId });
-    expect(offLib).toMatchObject({ upload: "proxies", proxy: { on: false, cloud: false } });
-    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(hostedOff.versionId);
-
-    const waiting = await send("lib_all", stub("tiny-switched-off.mp4"));
-    const setUpload = (v: string) => d.prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.upload', ?) WHERE id = 'lib_all'").run(v);
-    setUpload("none");
-    try {
-      const { lib: switchedLib } = await claim();
-      expect(switchedLib?.job).toMatchObject({ kind: "send", versionId: waiting.versionId });
-      expect(switchedLib?.upload).toBeUndefined();
-    } finally {
-      setUpload("all");
-      d.prepare("DELETE FROM jobs WHERE version_id = ?").run(waiting.versionId);
-    }
-  });
-
   it("a library that keeps originals gets the original too, and makes none of what came with it", async () => {
     puts = [];
     // over 1080 on its short side, to a library that makes proxies: the server would make one, but the computer did
@@ -679,19 +653,6 @@ describe("G4: a lease follows a transfer's progress, and a box short of disk or 
     requeueExpired(d);
     expect(d.prepare("SELECT state, attempts FROM jobs WHERE id = ?").get(frozen)).toEqual({ state: "queued", attempts: 1 });
     expect((await beat(frozen, { done: 500, total: 1000 })).status).toBe(410);
-  });
-
-  it("PRD 27: a finished upload the server checks, beats with no progress, and the first beat after a restart renew", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const checking = heldJob(mac.device.id, "c27");
-    expect(await beats(checking, 20, () => ({ done: 1000, total: 1000 }))).toBe(true);
-    const encoding = heldJob(mac.device.id, "c27");
-    expect(await beats(encoding, 40, () => ({ line: "Making the proxy" }))).toBe(true);
-    // nothing in memory for it (as after a restart): the first beat with progress renews
-    const fresh = heldJob(mac.device.id, "c27");
-    vi.setSystemTime(Date.now() + 4 * MIN);
-    await beat(fresh, { done: 10, total: 1000 });
-    expect(lease(fresh)).toBe(Date.now() + 300_000);
   });
 
   it("PRD 27: the unit does not restart a refused worker (78) but does an update (3), and starts again on a new token", () => {

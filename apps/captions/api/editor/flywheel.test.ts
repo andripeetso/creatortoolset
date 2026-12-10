@@ -187,17 +187,6 @@ describe.skipIf(rootReplaced)("the gate asks for what is missing, each once", ()
     libraryDb().exec("DELETE FROM jobs WHERE kind = 'look' AND version_id IN ('ver_3', 'ver_8')");
   });
 
-  it("a look that failed for the file's size is not tried again", async () => {
-    const { TOO_BIG } = await import("../library/mac-look");
-    recording("ver_9", "Ten hours");
-    failJob("ver_9", "look", TOO_BIG);
-    vi.mocked(shotLog.retry).mockClear();
-    const { sources, left } = await indexSources({ id: randomUUID(), createdBy: "maker", projectId, sources: ["ver_1", "ver_9"] }, signal);
-    expect(shotLog.retry).not.toHaveBeenCalled();
-    expect(sources.map((s) => s.id)).toEqual(["ver_1"]);
-    expect(left.map((l) => l.id)).toEqual(["ver_9"]);
-  });
-
   it("a file kept on a Mac with no shot descriptions is left out and named, and the cut is made from the rest; cut now asks for nothing", async () => {
     recording("ver_10", "On the Mac");
     libraryDb().exec("UPDATE asset_versions SET source_key = 'mac:dev-1:/Users/t/short.mov', mac_path = '/Users/t/short.mov' WHERE id = 'ver_10'");

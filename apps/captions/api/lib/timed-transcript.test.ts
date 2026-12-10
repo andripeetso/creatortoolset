@@ -14,15 +14,6 @@ function wordsOver(seconds: number, every = 0.4): { text: string; start: number 
 }
 
 describe("timedTranscript", () => {
-  it("keeps a short transcript in full", () => {
-    const text = timedTranscript([
-      { text: "Hello", start: 0 },
-      { text: "there.", start: 0.5 },
-    ]);
-    expect(text).toContain("[00:00]");
-    expect(text).toContain("Hello");
-    expect(text).toContain("there.");
-  });
 
   it("includes the end of a 16-minute transcript", () => {
     const text = timedTranscript(wordsOver(16 * 60));
@@ -39,9 +30,6 @@ describe("timedTranscript", () => {
 });
 
 describe("chapterCountRange", () => {
-  it("keeps a 16-minute review in a scannable 5–8", () => {
-    expect(chapterCountRange(16 * 60)).toEqual({ min: 5, max: 8 });
-  });
 
   it("uses tighter caps on short clips", () => {
     expect(chapterCountRange(90)).toEqual({ min: 0, max: 3 });

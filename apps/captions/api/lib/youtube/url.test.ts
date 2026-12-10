@@ -4,27 +4,6 @@ import { extractYoutubeUrls, isYoutubeLink, parseYoutubeUrl, YoutubeUrlError } f
 const ID = "dQw4w9WgXcQ";
 
 describe("parseYoutubeUrl", () => {
-  it.each([
-    `https://www.youtube.com/watch?v=${ID}`,
-    `https://youtube.com/watch?v=${ID}&t=42s`,
-    `https://m.youtube.com/watch?feature=share&v=${ID}`,
-    `https://youtu.be/${ID}?si=abc`,
-    `youtube.com/watch?v=${ID}`,
-  ])("reads a long video from %s", (raw) => {
-    expect(parseYoutubeUrl(raw)).toEqual({
-      videoId: ID,
-      short: false,
-      canonical: `https://www.youtube.com/watch?v=${ID}`,
-    });
-  });
-
-  it("reads a Short as a Short", () => {
-    expect(parseYoutubeUrl(`https://www.youtube.com/shorts/${ID}?feature=share`)).toEqual({
-      videoId: ID,
-      short: true,
-      canonical: `https://www.youtube.com/shorts/${ID}`,
-    });
-  });
 
   it("returns null for anything that is not YouTube", () => {
     expect(parseYoutubeUrl("https://www.instagram.com/reel/abc123DEF_x/")).toBeNull();

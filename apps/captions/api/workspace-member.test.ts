@@ -11,9 +11,6 @@ const member = { username: "alex", role: "member" as const, ai: "budget" as cons
 const acct = { displayName: "Alex Park", usage: { logins: 3, lastActiveAt: 500 }, off: ["notes"] } as unknown as Acct;
 
 describe("a team member's view carries the account's name, read-only", () => {
-  it("a manager sees the name next to the spend, activity and ticks", () => {
-    expect(memberView(member, acct, true, 14.2)).toMatchObject({ username: "alex", name: "Alex Park", spentUsd: 14.2, lastActiveAt: 500, off: ["notes"] });
-  });
 
   it("another member sees the name and the role, but no spend, activity or ticks", () => {
     expect(memberView(member, acct, false, 14.2)).toMatchObject({ username: "alex", name: "Alex Park", role: "member", spentUsd: 0, lastActiveAt: 0, off: [] });

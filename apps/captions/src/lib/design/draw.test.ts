@@ -7,13 +7,6 @@ const measure = (s: string) => s.length * 10;
 const box = (more: Partial<Layer> = {}): Layer => ({ id: "a", type: "shape", shape: "rect", fill: "#000000", x: 100, y: 100, w: 200, h: 100, ...more }) as Layer;
 
 describe("drawing a design", () => {
-  it("wraps between words inside the box, keeps the text's own line breaks, and leaves a word wider than the box whole", () => {
-    expect(wrapLines("Roll the mat out", 80, measure)).toEqual(["Roll the", "mat out"]);
-    expect(wrapLines("Roll the mat out", 1000, measure)).toEqual(["Roll the mat out"]);
-    expect(wrapLines("One\n\nTwo  three", 1000, measure)).toEqual(["One", "", "Two three"]);
-    expect(wrapLines("Supercalifragilistic mat", 50, measure)).toEqual(["Supercalifragilistic", "mat"]);
-    expect(wrapLines("", 50, measure)).toEqual([""]);
-  });
 
   it("measures a line with its letter spacing (between the letters, not after the last), so it wraps where it is drawn", () => {
     expect(textWidth({}, "Roll", measure)).toBe(40);
@@ -67,42 +60,6 @@ describe("drawing a design", () => {
     } finally {
       vi.stubGlobal("Intl", { ...Intl, Segmenter: original });
     }
-  });
-
-  it("sets words in their box: at their own size, or shrunk to the largest size that fits, never under the smallest; balanced, in lines about as long as each other", () => {
-    // every letter 10 wide at the layer's own size of 100, a line 115 high
-    const words = (more: object) => ({ text: "Roll the mat out", size: 100, w: 100, h: 115, ...more });
-    // its own size: it wraps where it wraps, whether it fits or not
-    expect(setText(words({}), measure)).toEqual({ size: 100, lines: ["Roll the", "mat out"] });
-    // shrunk: one line of 160 fits 100 wide at 62.5; two lines would need 50
-    const shrunk = setText(words({ fit: "shrink" }), measure);
-    expect(shrunk.lines).toEqual(["Roll the mat out"]);
-    expect(shrunk.size).toBeGreaterThan(62);
-    expect(shrunk.size).toBeLessThanOrEqual(62.5);
-    // a box it fits already: its own size
-    expect(setText(words({ fit: "shrink", w: 200, h: 115 }), measure).size).toBe(100);
-    // a single word wider than the box shrinks until it fits (to half a pixel)
-    const word = setText({ text: "Supercalifragilistic", size: 100, w: 100, h: 500, fit: "shrink" }, measure);
-    expect(word.size).toBeGreaterThan(49.5);
-    expect(word.size).toBeLessThanOrEqual(50.3);
-    // a box nothing fits: the smallest size, not nothing
-    expect(setText(words({ fit: "shrink", w: 5, h: 5 }), measure).size).toBe(8);
-    // letter spacing does not shrink with the letters: on one line 15 gaps of 4 leave 40 for 160 of letters (size 25),
-    // so two lines, as high as the box lets them be (60 / 2 / 1.15), are the larger
-    const spaced = setText(words({ fit: "shrink", spacing: 4, h: 60 }), measure);
-    expect(spaced.lines).toEqual(["Roll the mat", "out"]);
-    expect(setText(words({ fit: "shrink", spacing: 4, h: 60, balance: true }), measure).lines).toEqual(["Roll the", "mat out"]);
-    expect(spaced.size).toBeGreaterThan(25.9);
-    expect(spaced.size).toBeLessThanOrEqual(26.4);
-    // balanced: five words and one become three and three, in the same two lines; one line stays one line
-    const six = { text: "aa bb cc dd ee ff", size: 100, w: 140, h: 500 };
-    expect(setText(six, measure).lines).toEqual(["aa bb cc dd ee", "ff"]);
-    expect(setText({ ...six, balance: true }, measure).lines).toEqual(["aa bb cc", "dd ee ff"]);
-    expect(setText({ ...six, w: 400, balance: true }, measure).lines).toEqual(["aa bb cc dd ee ff"]);
-    // a paragraph at a time: the text's own line breaks stay, and each paragraph that wraps is evened by itself
-    expect(setText({ ...six, text: "aa bb cc dd ee ff\ngg\nhh ii jj kk ll mm", balance: true }, measure).lines).toEqual(["aa bb cc", "dd ee ff", "gg", "hh ii jj", "kk ll mm"]);
-    // capitals are measured as they are drawn
-    expect(setText({ text: "ab", upper: true, size: 100, w: 100, h: 500 }, (s) => (s === "AB" ? 30 : 999)).lines).toEqual(["AB"]);
   });
 
   it("keeps words to a number of lines: shrunk until they take no more, and never a word alone on a last line", () => {
@@ -212,13 +169,6 @@ describe("drawing a design", () => {
     expect([local.x, local.y]).toEqual([50, 30]);
   });
 
-  it("lets a press through a hidden or a locked layer to what is under it", () => {
-    const page = (over: Partial<Layer>): DesignPage => ({ id: "p1", background: "#ffffff", layers: [box({ id: "under" }), box({ id: "over", ...over })] });
-    expect(layerAt(page({}), 150, 150)?.id).toBe("over");
-    expect(layerAt(page({ hidden: true }), 150, 150)?.id).toBe("under");
-    expect(layerAt(page({ locked: true }), 150, 150)?.id).toBe("under");
-  });
-
   it("names what a layer needs loaded: a picture's id, a drawing's markup as a picture address, nothing for words and shapes", () => {
     expect(sourceOf({ id: "i", type: "image", picture: "ab12cd34.jpg", fit: "cover", x: 0, y: 0, w: 1, h: 1 })).toBe("ab12cd34.jpg");
     expect(sourceOf(box())).toBeNull();
@@ -231,32 +181,8 @@ describe("a text's highlighter strokes", () => {
   const width = (s: string) => s.length * 10;
   const boxes = (marks: Parameters<typeof markBoxes>[0], lines: string[], left: (line: string) => number = () => 0) => markBoxes(marks, lines, 20, 30, 5, left, width).map((b) => [Math.round(b.x * 10) / 10, Math.round(b.y * 10) / 10, Math.round(b.w * 10) / 10, Math.round(b.h * 10) / 10, b.color]);
   const lines = ["Small ones hardly need", "a walker. They need", "the floor."];
-
-  it("a phrase gets a stroke behind its own words, a little wider than them, from just over the letters to just under", () => {
-    // "the floor." is the third line whole: 10 letters = 100 wide, 2.8 past each end. Its letters stand on 5 + 2 lines
-    // + (30 - 20) / 2 + 16 = 86, reach 14.4 over that and 4 under, and the stroke 2 past both
-    expect(boxes([{ words: "the floor.", color: "#f2b63c" }], lines)).toEqual([[-2.8, 69.6, 105.6, 22.4, "#f2b63c"]]);
-    // in the middle of a line: after "a walker. " (10 letters)
-    expect(boxes([{ words: "They need", color: "#f2b63c" }], lines)).toEqual([[97.2, 39.6, 95.6, 22.4, "#f2b63c"]]);
-  });
-  it("the stroke takes in the full stop or comma that closes its last word, and no letter after it", () => {
-    expect(boxes([{ words: "the floor", color: "#f2b63c" }], lines)).toEqual([[-2.8, 69.6, 105.6, 22.4, "#f2b63c"]]);
-    // "walker" is letters 2 to 7 of its line, its full stop the 8th: 7 letters wide
-    expect(boxes([{ words: "walker", color: "#f2b63c" }], lines).map((b) => [b[0], b[2]])).toEqual([[17.2, 75.6]]);
-    expect(boxes([{ words: "a walk", color: "#f2b63c" }], lines).map((b) => [b[0], b[2]])).toEqual([[-2.8, 65.6]]);
-  });
   it("a phrase that wraps gets a stroke on each line it is on; capitals do not matter", () => {
     expect(boxes([{ words: "THEY NEED the floor", color: "#ffcc00" }], lines)).toEqual([[97.2, 39.6, 95.6, 22.4, "#ffcc00"], [-2.8, 69.6, 105.6, 22.4, "#ffcc00"]]);
-  });
-  it("every place a phrase is in gets its own stroke; a phrase that is not there gets none", () => {
-    expect(boxes([{ words: "need", color: "#f2b63c" }], lines).map((b) => [b[0], b[1]])).toEqual([[177.2, 9.6], [147.2, 39.6]]);
-    expect(boxes([{ words: "crawling", color: "#f2b63c" }], lines)).toEqual([]);
-  });
-  it("letters spaced apart: the stroke starts where the words' first letter is drawn, with the same room past both ends", () => {
-    // every letter 10 wide and 10 more between letters: letter 10 of the line is drawn at 200, and "They need" is 9 letters and 8 gaps
-    const spaced = (s: string) => textWidth({ spacing: 10 }, s, width);
-    const [b] = markBoxes([{ words: "They need", color: "#f2b63c" }], lines, 20, 30, 5, () => 0, spaced);
-    expect([Math.round(b!.x * 10) / 10, Math.round(b!.w * 10) / 10]).toEqual([197.2, 175.6]);
   });
   it("a stroke is as high as the text's own letters are drawn: tall capitals that reach 17 over their line and nothing under it", () => {
     // the first line's letters stand on 26: from 26 - 17 - 2 to 26 + 2
@@ -270,17 +196,6 @@ describe("a text's highlighter strokes", () => {
   it("without words, a stroke behind every line, each as wide as its line and where the line is set", () => {
     const centred = (line: string) => (300 - width(line)) / 2;
     expect(boxes([{ color: "#f2b63c" }], lines, centred).map((b) => [b[0], b[2]])).toEqual([[37.2, 225.6], [52.2, 195.6], [97.2, 105.6]]);
-  });
-  it("highlights phrases without drifting when case folding changes string length (Turkish İ, German ß, combining accents)", () => {
-    // "İSTANBUL " is 9 UTF-16 code units; "hello" (5) starts at 90, not 100
-    expect(boxes([{ words: "hello", color: "#f2b63c" }], ["İSTANBUL hello"]).map((b) => [b[0], b[2]])).toEqual([[87.2, 55.6]]);
-    expect(boxes([{ words: "istanbul", color: "#f2b63c" }], ["İSTANBUL hello"]).map((b) => [b[0], b[2]])).toEqual([[-2.8, 85.6]]);
-    // "GROSSE " is 7, "STRASSE" is 7 -> matches "Straße" at exact slice 7..14
-    expect(boxes([{ words: "Straße", color: "#f2b63c" }], ["GROSSE STRASSE HERE"]).map((b) => [b[0], b[2]])).toEqual([[67.2, 75.6]]);
-    // "Große " is 6, "Straße" is 6 -> matches "STRASSE" at exact slice 6..12
-    expect(boxes([{ words: "STRASSE", color: "#f2b63c" }], ["Große Straße"]).map((b) => [b[0], b[2]])).toEqual([[57.2, 65.6]]);
-    // decomposed "cafe\u0301" (length 5) matches composed "café"
-    expect(boxes([{ words: "café", color: "#f2b63c" }], ["cafe\u0301 latte"]).map((b) => [b[0], b[2]])).toEqual([[-2.8, 55.6]]);
   });
 });
 

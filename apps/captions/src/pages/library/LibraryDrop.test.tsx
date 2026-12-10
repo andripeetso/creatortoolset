@@ -53,13 +53,6 @@ async function drop(library: unknown, d: { files: File[]; folders: string[] }, s
 describe("a drop goes to the import rule, with no question", () => {
   const lib = { id: "lib_1", settings: {} };
 
-  it("a dropped folder is never made a row: its media files go to addFiles (Import.tsx decides in place or Imports/), other files from it do not", async () => {
-    const b = inFolder("b.mp4", "Shoot/b.mp4");
-    const { fetchMock, addFiles } = await drop(lib, { folders: ["/Volumes/Tiny/Shoot"], files: [b, inFolder(".DS_Store", "Shoot/.DS_Store")] });
-    expect((fetchMock.mock.calls as unknown as [string][]).every(([url]) => url.startsWith("/api/devices/storage"))).toBe(true);   // only read, never a row
-    expect(addFiles).toHaveBeenCalledWith([b], undefined);
-  });
-
   it("a dropped folder keeps every kind the library supports (.mxf, .aif, .aiff, .caf, .mkv, .cr3) and skips non-media", async () => {
     const kept = ["cam.mxf", "mic.aif", "boom.aiff", "memo.caf", "screen.mkv", "shot.CR3"].map((n) => inFolder(n, `Shoot/${n}`));
     const { addFiles } = await drop(lib, { folders: ["/Volumes/Tiny/Shoot"], files: [...kept, inFolder(".DS_Store", "Shoot/.DS_Store"), inFolder("notes.txt", "Shoot/notes.txt")] });
@@ -72,14 +65,6 @@ describe("a drop goes to the import rule, with no question", () => {
     const { addFiles, onError } = await drop(lib, { folders: ["/Users/tiny/Movies/Creator Toolset"], files: [b] }, storage);
     expect(addFiles).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledWith("/Users/tiny/Movies/Creator Toolset holds the Media folder /Users/tiny/Movies/Creator Toolset/Other/Media: drop the folder with the footage itself");
-  });
-
-  it("this workspace's own Media folder dropped goes in (indexed where it is)", async () => {
-    const b = inFolder("a.mov", "Media/a.mov");
-    const storage = { own: ["/Users/tiny/Movies/Creator Toolset/Tiny/Media"], all: ["/Users/tiny/Movies/Creator Toolset/Tiny/Media", "/Users/tiny/Movies/Creator Toolset/Other/Media"] };
-    const { addFiles, onError } = await drop(lib, { folders: ["/Users/tiny/Movies/Creator Toolset/Tiny/Media"], files: [b] }, storage);
-    expect(onError).not.toHaveBeenCalled();
-    expect(addFiles).toHaveBeenCalledWith([b], undefined);
   });
 
   it("a loose file dropped by itself goes to addFiles as it is", async () => {

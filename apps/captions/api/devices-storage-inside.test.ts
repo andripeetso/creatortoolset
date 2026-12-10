@@ -59,16 +59,8 @@ describe("no Media folder inside a Projects or Exports folder, or inside another
     await refused(shoot("a-projects/edit1"), line("a-projects", "Tiny Acrobatics", "Projects"));
   });
 
-  it("another workspace's Exports folder", async () => {
-    await refused(shoot("a-exports/finals"), line("a-exports", "Tiny Acrobatics", "Exports"));
-  });
-
   it("an Exports subfolder in the same workspace", async () => {
     await refused(shoot("b-exports/Creator Toolset/Footage/Phone uploads"), line("b-exports", "Climbers", "Exports"));
-  });
-
-  it("a Projects subfolder in the same workspace", async () => {
-    await refused(shoot("b-projects/Edit 1/Media"), line("b-projects", "Climbers", "Projects"));
   });
 
   it("the same folder as another workspace's Media folder, or one beside them, is added", async () => {

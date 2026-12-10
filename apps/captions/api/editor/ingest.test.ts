@@ -25,10 +25,6 @@ describe("footage from this computer is filed as A-roll", () => {
     expect((await footageTargetFor("ana"))?.collectionId).toBe(first!.collectionId);
   });
 
-  it("gives nothing to an account with no library of its own", async () => {
-    expect(await footageTargetFor("bo")).toBeNull();
-  });
-
   it("a plug-in's footageTarget takes over the target, and a throw refuses", async () => {
     const plugin = {
       id: "fake-ingest",

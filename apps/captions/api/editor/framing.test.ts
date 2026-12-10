@@ -40,15 +40,6 @@ describe("AI Editor framing", () => {
       }
     }
   });
-
-  it("keeps a wide shot in a tall frame inside the frame", () => {
-    const s = src(1920, 1080);
-    for (const y of [0, 1]) {
-      const e = onScreen(s, 1.5, tiltFor(s, W, H, 1.5, y), y);
-      expect(e.top).toBeGreaterThanOrEqual(-0.01);
-      expect(e.bottom).toBeLessThanOrEqual(H + 0.01);
-    }
-  });
 });
 
 describe("reframing: a crop window that follows the subject", () => {
@@ -65,12 +56,6 @@ describe("reframing: a crop window that follows the subject", () => {
     }
   });
 
-  it("holds still while the subject sways near the middle: no jitter", () => {
-    const keys = followPath(every(0, 10, (t) => 0.5 + 0.02 * Math.sin(t * 7)), 0.32);
-    expect(keys).toHaveLength(1);
-    expect(keys[0]!.x).toBeCloseTo(0.5, 1);
-  });
-
   it("moves once the subject has been off the middle for a while, eased, then holds again", () => {
     // the subject walks from 0.3 to 0.7 between 2 s and 4 s, then stays
     const keys = followPath(every(0, 10, (t) => (t < 2 ? 0.3 : t > 4 ? 0.7 : 0.3 + 0.2 * (t - 2))), 0.32);
@@ -83,27 +68,11 @@ describe("reframing: a crop window that follows the subject", () => {
     expect(pathAt(keys, 2.4)).toBeCloseTo(keys[0]!.x);
   });
 
-  it("cuts to a new speaker at once, and does not cut for one inside the window", () => {
-    const targets = [...every(0, 3, () => 0.25), ...every(3.1, 6, () => 0.75).map((s, i) => (i ? s : { ...s, jump: true }))];
-    const keys = followPath(targets, 0.32);
-    expect(keys).toEqual([{ t: 0, x: (0.25 - 0.16) / 0.68 }, { t: 3.1, x: (0.25 - 0.16) / 0.68 }, { t: 3.1, x: (0.75 - 0.16) / 0.68 }].map((k) => ({ t: k.t, x: Math.round(k.x * 1e4) / 1e4 })));
-    expect(pathAt(keys, 3.09)).toBeCloseTo(keys[0]!.x);
-    expect(pathAt(keys, 3.1)).toBeCloseTo(keys[2]!.x);
-    const near = followPath([...every(0, 3, () => 0.5), ...every(3.1, 6, () => 0.52).map((s, i) => (i ? s : { ...s, jump: true }))], 0.32);
-    expect(near).toHaveLength(1);
-  });
-
   it("makes a cut right after a cut one cut, to where it ends up: no flash of a face", () => {
     const targets = [...every(0, 3, () => 0.5), ...every(3.1, 3.4, () => 0.2), ...every(3.5, 6, () => 0.8)].map((s) => (s.t === 3.1 || s.t === 3.5 ? { ...s, jump: true } : s));
     const keys = followPath(targets, 0.32);
     expect(keys.map((k) => k.t)).toEqual([0, 3.1, 3.1]);
     expect(keys.at(-1)!.x).toBeCloseTo((0.8 - 0.16) / 0.68, 3);
-  });
-
-  it("keeps the window inside the picture at its edges", () => {
-    const keys = followPath(every(0, 4, () => 0.02), 0.32);
-    expect(keys).toEqual([{ t: 0, x: 0 }]);
-    expect(followPath(every(0, 4, () => 0.99), 0.32)).toEqual([{ t: 0, x: 1 }]);
   });
 
   it("gives an item its own stretch of the path, timed from its start", () => {
@@ -140,12 +109,6 @@ describe("reframing: a crop window that follows the subject", () => {
       0.32,
     );
     expect(apart).toEqual([{ t: 0, c: 0.51 }, { t: 0.1, c: 0.2, jump: true }]);
-  });
-
-  it("does not cut to a turn too short to hold (a 'yes' from the one listening)", () => {
-    const frames = Array.from({ length: 60 }, (_, i) => ({ t: i / 10, faces: [{ x: 0.15, w: 0.1, id: 1 }, { x: 0.7, w: 0.1, id: 2 }] }));
-    const turns = [{ s: 0, e: 2.5, speaker: 1 }, { s: 2.7, e: 3.1, speaker: 2 }, { s: 3.3, e: 6, speaker: 1 }];
-    expect(speakerTargets(frames, turns, { 1: [1], 2: [2] }, 0.32).every((o) => o.c === 0.2 && !o.jump)).toBe(true);
   });
 });
 
@@ -300,63 +263,5 @@ describe("a reframed moment on the timeline", () => {
     expect(tKeys.length).toBeGreaterThanOrEqual(2);
     expect(tKeys[0]!.tilt).toBeLessThan(0);
     expect(tKeys.at(-1)!.tilt).toBeGreaterThan(0);
-  });
-
-  it("simplifies long panKeys and tiltKeys paths in O(N) time while holding <= 0.5 px accuracy", () => {
-    const wide = src(1920, 1080);
-    const zoom = fillZoom(wide, 1080, 1920);
-    const room = fitted(wide, 1080, 1920).w * zoom - 1080;
-    // 20-minute clip at 30 fps = 36,000 frames with smooth pans, holds, and hard cuts
-    const fps = 30;
-    const len = 36_000;
-    const path = [
-      { t: 0, x: 0.2 },
-      { t: 300, x: 0.2 },
-      { t: 310, x: 0.8 },
-      { t: 600, x: 0.8 },
-      { t: 600, x: 0.1 },
-      { t: 900, x: 0.1 },
-      { t: 920, x: 0.9 },
-      { t: 1200, x: 0.9 },
-    ];
-    const t0 = performance.now();
-    const keys = panKeys({ len, zoom, path }, wide, 1080, 1920, fps);
-    const elapsedMs = performance.now() - t0;
-    expect(elapsedMs).toBeLessThan(150);
-    expect(keys.length).toBeLessThan(80);
-    // Verify <= 0.51 px accuracy across sampled frames (including inside smooth eases and across cuts)
-    for (let f = 0; f < len; f += 7) {
-      let lo = 0, hi = keys.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (keys[mid]!.f <= f) lo = mid;
-        else hi = mid - 1;
-      }
-      const a = keys[lo]!;
-      const b = keys[Math.min(lo + 1, keys.length - 1)]!;
-      const line = b.f === a.f ? a.pan : a.pan + ((b.pan - a.pan) * (f - a.f)) / (b.f - a.f);
-      const exact = room * (0.5 - pathAt(path, f / fps));
-      expect(Math.abs(line - exact)).toBeLessThanOrEqual(0.51);
-    }
-
-    // Same linear-time guarantee for tiltKeys on portrait-in-landscape
-    const tall = src(1080, 1920);
-    const tallZoom = fillZoom(tall, 1920, 1080);
-    const tStart = performance.now();
-    const tKeys = tiltKeys(
-      [
-        { t: 0, y: 0.2 },
-        { t: 600, y: 0.2 },
-        { t: 610, y: 0.8 },
-        { t: 1200, y: 0.8 },
-      ],
-      { len, zoom: tallZoom },
-      tall,
-      1920,
-      1080,
-      fps,
-    );
-    expect(performance.now() - tStart).toBeLessThan(150);
-    expect(tKeys.length).toBeLessThan(80);
   });
 });

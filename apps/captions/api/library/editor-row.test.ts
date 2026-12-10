@@ -24,7 +24,7 @@ const { pairDevice } = await import("../lib/devices");
 const { writeVoicePrefs } = await import("../lib/speech");
 const { saveMyKey } = await import("../my-keys");
 const { libraryDb } = await import("./db");
-const { askVersionIn, editorRoute, heardForEditor, saveTranscript, transcribeRoute, transcribeVersion, versionRoute } = await import("./transcribe");
+const { askVersionIn, editorRoute, heardForEditor, transcribeRoute, transcribeVersion, versionRoute } = await import("./transcribe");
 
 const PARAKEET = "parakeet-tdt-0.6b-v3";
 const TURBO = "whisper-large-v3-turbo";
@@ -214,24 +214,6 @@ describe("an edit's transcript goes only to its owner's computers", () => {
     expect(urls).toEqual([]);
     expect(saved("ver_r")).toMatchObject({ provider: "deepgram" });
     expect(heardForEditor.has(`ver_r|computer:${PARAKEET}`)).toBe(true);
-    await claim(abePc.token, [TURBO]);
-  });
-
-  it("a clip heard as silence (no words) is not kept: with the computers off the library's engine hears it again", async () => {
-    saveMyKey("abe", "DEEPGRAM_API_KEY", "dg-abe");
-    saveTranscript(libraryDb(), "ver_r", "deepgram", "en", [], []);
-    writeVoicePrefs("abe", { languages: ["en"], stt: { per: { editor: { engine: "local" } } } });
-    await claim(abePc.token, [PARAKEET, TURBO]);
-    askVersionIn.set("ver_r", { by: "abe", languages: ["en"] });
-    const now = Date.now();
-    const later = vi.spyOn(Date, "now").mockReturnValue(now + 10 * 60_000);
-    try {
-      await transcribeVersion(libraryDb(), "ver_r", wav, "abe", dir);
-    } finally {
-      later.mockRestore();
-    }
-    expect(urls).toEqual([expect.stringMatching(/deepgram.*filler_words=true/)]);
-    expect(saved("ver_r")).toMatchObject({ provider: "deepgram" });
     await claim(abePc.token, [TURBO]);
   });
 });

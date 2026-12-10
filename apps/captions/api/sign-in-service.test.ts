@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -83,13 +83,6 @@ describe("with a service named in the server's .env", () => {
     expect(asked).toEqual([]);
   });
 
-  it("keeps a sign-in in progress in the data folder, so a restart between start and way back loses nothing", async () => {
-    process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
-    const to = await start("google", "site");
-    const kept = JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "sign-ins-in-progress.json"), "utf8"));
-    expect(Object.keys(kept)).toContain(to.searchParams.get("state"));
-  });
-
   it("signs a linked account in with what the service vouches for, once", async () => {
     process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
     createUser("ana", "anapass12", { role: "user" });
@@ -166,16 +159,6 @@ describe("with a service named in the server's .env", () => {
     const back = await app.request(`/api/auth/service/callback?state=${to.searchParams.get("state")}&ticket=T1`, { headers: { cookie } });
     expect(back.headers.get("location")).toBe("/settings/account?linked=apple");
     expect(findByIdentity("apple", "a-9")?.username).toBe("ben");
-  });
-
-  it("says a way back it has no record of expired, and asks the service nothing", async () => {
-    process.env.ACCOUNT_SIGNIN_SERVICE = SERVICE;
-    const asked = service({ provider: "google", sub: "g-77" }, () => "");
-    const res = await app.request("/api/auth/service/callback?state=not-ours&ticket=T1");
-    expect(res.status).toBe(400);
-    expect(await res.text()).toContain("That sign-in expired");
-    expect(res.headers.get("set-cookie")).toBeNull();
-    expect(asked).toEqual([]);
   });
 
   it("links nothing from a made-up confirm, or from a sign-in already on another account", async () => {

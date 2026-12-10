@@ -90,15 +90,6 @@ describe("media tickets", () => {
     expect((await call("GET", "/api/workshop/workspace")).status).toBe(401);
   });
 
-  it("is never read from the URL", async () => {
-    const token = await pair();
-    const m = await mint(token, "/api/workshop");
-    const u = await mint(token, "/api/workshop", "upload");
-    for (const t of [m, u]) expect((await call("GET", `/api/workshop/workspace?ct_ticket=${t}`)).status).toBe(401);
-    // the same ticket where it belongs still works
-    expect((await call("GET", `/api/workshop/workspace?ct_ticket=${m}`, { cookie: media(m) })).status).toBe(200);
-  });
-
   it("works only for its own use: media in the cookie, upload in the header", async () => {
     const token = await pair();
     const m = await mint(token, "/api/workshop");

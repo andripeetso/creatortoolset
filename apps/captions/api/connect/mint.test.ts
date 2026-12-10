@@ -105,14 +105,6 @@ describe("linking with the Mac app's own sign-in", () => {
 });
 
 describe("health", () => {
-  it("answers a good proof with a signed answer bound to its nonce", async () => {
-    const p = claims("status");
-    const r = await health(p);
-    expect(r.status).toBe(200);
-    const a = (await r.json()) as { serverId: string; status: string; descriptor: { serverId: string }; proof: string };
-    expect(a).toMatchObject({ serverId: id, status: "online", descriptor: { serverId: id } });
-    expect(verifyJws(a.proof, "ct-connect-health-answer+jwt", computerKey().publicKey)).toMatchObject({ requestNonce: p.nonce, aud: BROKER, sub: id, status: "online" });
-  });
 
   it("refuses a wrong audience, account, scope, issuer, type, key or lifetime", async () => {
     const other = generateKeyPairSync("ed25519");

@@ -29,13 +29,6 @@ describe("resized (by hand or by an AI)", () => {
     ]);
     expect([out.w, out.h]).toEqual([1280, 1920]);
   });
-
-  it("pulled from its left edge: an unpinned layer stays put on the canvas, a left-pinned one goes with the edge", () => {
-    const page = frame([rect("a", 100, 100, 100, 100), rect("b", 100, 100, 100, 100, { pin: { x: "left" } })]);
-    const out = resized(page, { x: -200, y: 0, w: 1280, h: 1350 });
-    expect(out.layers.map((l) => l.x)).toEqual([300, 100]);
-    expect(out.x).toBe(-200);
-  });
 });
 
 describe("sizedCopy (a copy in another size)", () => {

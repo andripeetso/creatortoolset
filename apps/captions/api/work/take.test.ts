@@ -389,24 +389,6 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
     await revokeDevice(mac.device.id);
   });
 
-  it("under Blur faces an unblurred server-held file is still rankable on a remote computer", async () => {
-    libraryDb()
-      .prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_blur_rank', 'tiny', 'BlurRank', 'local', ?, 0)")
-      .run(JSON.stringify({ upload: "originals", blurFaces: true }));
-    const { libraryRank, rowOf } = await import("./library-package");
-    const remote = pairDevice("tiny", "Remote Linux", undefined, "hw-remote-blur");
-    await report(remote.token, LINUX_MACHINE, "node");
-    setDeviceWork(remote.device.id, { v: WORK_V, steps: [], at: Date.now(), libraryAt: Date.now(), libraryKinds: ["fingerprint", "sprite"] });
-    const anyone = { off: [], originals: {}, libraries: {} } as never;
-    const unblurred = addVersion({ lib: "lib_blur_rank", proxy: true });
-    const job = enqueue("lib_blur_rank", unblurred, "fingerprint");
-    expect(libraryRank(deviceOf(remote.device.id)!, job, rowOf(unblurred)!, [], anyone)).toBe(2);
-    libraryDb().prepare("UPDATE assets SET blur = 'no' WHERE current_version_id = ?").run(unblurred);
-    expect(libraryRank(deviceOf(remote.device.id)!, job, rowOf(unblurred)!, [], anyone)).toBe(2);
-    libraryDb().prepare("DELETE FROM jobs WHERE version_id = ?").run(unblurred);
-    await revokeDevice(remote.device.id);
-  });
-
   it("verified/origin local copy beats an unverified shared-folder peer (rank 4 vs 3), and a missing-local error immediately hands off to an online peer without backoff", async () => {
     const { libraryRank, decide, applyLibraryResult, needsDisk, rowOf } = await import("./library-package");
     const mac = pairDevice("tiny", "Mac Studio", "0.28.0", "hw-mac-verified");

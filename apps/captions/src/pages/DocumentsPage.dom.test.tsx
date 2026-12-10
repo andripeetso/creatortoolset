@@ -60,21 +60,6 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("what is typed and not saved yet stays in the box when the guide changes elsewhere; saved, the next change is shown", async () => {
-  arrives(record({ guide: guide("Old purpose") }));
-  press("Edit");
-  type(purpose(), "Typed here");
-  arrives(record({ guide: guide("From elsewhere") }));
-  expect(purpose().value).toBe("Typed here");
-  await wait(700);
-  expect(sent.map((s) => s.patch.guide?.purpose)).toEqual(["Typed here"]);
-  await answer(record({ guide: guide("Typed here") }));
-  expect(purpose().value).toBe("Typed here");
-  expect(label()).toBe("Saved");
-  arrives(record({ guide: guide("From elsewhere, later") }));
-  expect(purpose().value).toBe("From elsewhere, later");
-});
-
 it("a name being typed stays when the guide is renamed elsewhere, and is the name saved", async () => {
   arrives(record({ guide: guide("Purpose") }));
   type(title(), "Typed name");

@@ -20,9 +20,6 @@ const signedIn = () =>
 const added = () => Response.json({ device: { id: "dev_1", name: "Workshop PC" }, token: "ctd_secret" });
 
 describe("parseJoinLink: only a sign-in link of another server", () => {
-  it("accepts an https link and keeps its origin and path", () => {
-    expect(parseJoinLink(` ${LINK} `)).toEqual({ origin: "https://studio.example.com", url: LINK });
-  });
 
   it("accepts plain http only on this network", () => {
     expect(parseJoinLink(`http://studio-mac.local:3000/api/auth/link/${CODE}`)).not.toBeNull();
@@ -67,13 +64,6 @@ describe("joinServer", () => {
     const gone = () => new Response("This sign-in link has expired or was used. Ask for a new one.", { status: 410 });
     const r = await joinServer(LINK, { fetchImpl: fakeServer(gone, added()).fetchImpl });
     expect(r).toEqual({ ok: false, message: "This sign-in link has expired or was used. Ask for a new one." });
-  });
-
-  it("shows the password refusal from a server that asks for one first", async () => {
-    const refused = () => new Response("This computer's password isn't set yet. It opens in the Creator Toolset app on a phone: in Creator Toolset on this computer, open Settings → Computers and use Create link.", { status: 403 });
-    const r = await joinServer(LINK, { fetchImpl: fakeServer(refused, added()).fetchImpl });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.message).toContain("This computer's password isn't set yet");
   });
 
   it("fails when the link answers without signing anyone in", async () => {

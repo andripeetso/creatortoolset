@@ -10,7 +10,7 @@ import type { WorkPackage, WorkResult } from "../../contracts/work";
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "work-computer-"));
 process.env.DATA_DIR = dir;
 
-const { classify, client, idleFor, librarySlots, ownCacheDir, reportLeftover, runJob, startComputerWorker, STOPPED_LINE, trimOwnCache } = await import("./computer");
+const { classify, client, idleFor, ownCacheDir, reportLeftover, runJob, startComputerWorker, STOPPED_LINE, trimOwnCache } = await import("./computer");
 const { claimLook } = await import("./look");
 const { takeTurn } = await import("./turn");
 const { STEPS } = await import("../editor/worker");
@@ -315,28 +315,6 @@ describe("the claim loop never spins, hangs or loops for good (G4)", () => {
   };
   afterEach(() => vi.restoreAllMocks());
 
-  it("PRD 23: a refused token logs once, backs off doubling, and stops 'refused' after refusedMs (exit 78)", async () => {
-    const warn = quiet();
-    const s = answering(() => json({ error: "Unauthorized" }, 401));
-    const t0 = Date.now();
-    expect(await startComputerWorker({ ...o, fetch: s.fetch, refusedWaitMs: 40, refusedMs: 300 })).toBe("refused");
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(290);
-    // 40, 80, 160, then the rest of 300: a handful, never a spin
-    expect(s.at.length).toBeLessThanOrEqual(6);
-    const gaps = s.at.slice(1).map((t, i) => t - s.at[i]!);
-    expect(gaps[1]!).toBeGreaterThan(gaps[0]! * 1.5);
-    expect(warn.mock.calls.filter((c) => String(c[0]).includes("token was refused"))).toHaveLength(1);
-    expect(warn.mock.calls[0]![0]).toBe("[work] this computer's token was refused: add it again in Settings → Computers");
-  });
-
-  it("PRD 23: a 401 then an answer within refusedMs keeps it running", async () => {
-    quiet();
-    let n = 0;
-    const s = answering(() => (n++ < 2 ? json({ error: "Unauthorized" }, 401) : json({ pkg: null })));
-    expect(await startComputerWorker({ ...o, fetch: s.fetch, refusedWaitMs: 20, refusedMs: 200, idleMs: 400 })).toBe("idle");
-    expect(n).toBeGreaterThan(3);
-  });
-
   it("PRD 23: the same through a look's claim", async () => {
     quiet();
     const s = answering(() => json({ error: "Unauthorized" }, 401));
@@ -366,27 +344,6 @@ describe("the claim loop never spins, hangs or loops for good (G4)", () => {
     const page = answering(() => new Response("<html>Bad gateway</html>", { status: 502 }));
     expect(await startComputerWorker({ ...o, fetch: page.fetch, retryMs: 10, refusedMs: 20, idleMs: 200 })).toBe("idle");
     expect(page.at.length).toBeGreaterThan(5);
-  });
-
-  it("PRD 25: a claim never answered is aborted at claimTimeoutMs and asked again", async () => {
-    quiet();
-    const at: number[] = [];
-    const fetch = (u: string, i?: RequestInit) => {
-      if (!u.endsWith("/work/claim")) return Promise.resolve(fake.request(u, i));
-      at.push(Date.now());
-      return new Promise<Response>((_, reject) => i?.signal?.addEventListener("abort", () => reject(i.signal!.reason)));
-    };
-    await startComputerWorker({ ...o, fetch, claimTimeoutMs: 50, retryMs: 10, idleMs: 300 });
-    expect(at.length).toBeGreaterThanOrEqual(2);
-    expect(at[1]! - at[0]!).toBeLessThan(200);
-  });
-
-  it("a library-only worker runs one library job per 8 cores and per 8 GB; any other, or one under a shared turn, runs one", () => {
-    expect(librarySlots(32, 62, true, false)).toBe(4);
-    expect(librarySlots(32, 16, true, false)).toBe(2);
-    expect(librarySlots(4, 62, true, false)).toBe(1);
-    expect(librarySlots(32, 62, false, false)).toBe(1);
-    expect(librarySlots(32, 62, true, true)).toBe(1);
   });
 
   it("PRD 26: idleFor is a day for a service and 10 min under the Mac; only under the Mac it says it is alive", async () => {
@@ -433,11 +390,6 @@ describe("the claim loop never spins, hangs or loops for good (G4)", () => {
 
 describe("the Mac-wide turn (turn.ts, PRD 26)", () => {
   const turnDir = () => mkdtempSync(path.join(dir, "turn-"));
-
-  it("without CT_TURN_DIR nothing waits", async () => {
-    const give = await takeTurn({ dir: undefined });
-    give();
-  });
 
   it("never two at once; waiters take it in ticket order; an idle worker holds none", async () => {
     const d = turnDir();

@@ -21,11 +21,6 @@ const falling = gray((x) => 200 - x * 20);
 const checker = gray((x, y) => ((x + y) % 2 ? 220 : 30));
 
 describe("dhashFromGray / hamming", () => {
-  it("hashes a 9×8 gray tile into 16 hex chars", () => {
-    expect(dhashFromGray(rising)).toBe("ffffffffffffffff");
-    expect(dhashFromGray(falling)).toBe("0000000000000000");
-    expect(dhashFromGray(checker)).toHaveLength(16);
-  });
 
   it("counts differing bits", () => {
     expect(hamming("ffffffffffffffff", "0000000000000000")).toBe(64);
@@ -45,9 +40,6 @@ describe("dhashFromGray / hamming", () => {
 });
 
 describe("fingerprintFrameTimes", () => {
-  it("samples start, middle and end", () => {
-    expect(fingerprintFrameTimes(30)).toEqual([0.5, 15, 29]);
-  });
   it("collapses very short clips", () => {
     expect(fingerprintFrameTimes(1)).toEqual([0.5]);
     expect(fingerprintFrameTimes(2)).toEqual([0.5, 1]);

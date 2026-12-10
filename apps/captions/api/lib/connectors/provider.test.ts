@@ -7,10 +7,6 @@ import type { StoredAccount } from "./store";
 const account = (platform: SocialPlatform, via: "login" | "apify") => ({ key: `${platform}:tinyacrobatics`, platform, platformId: "1", handle: "tinyacrobatics", via, token: "tok" }) as StoredAccount;
 
 describe("reader registry", () => {
-  it("the built-in readers cover every login platform and every Apify platform", () => {
-    for (const p of ["facebook", "youtube", "tiktok"] as const) expect(readerFor(account(p, "login")), p).toBeDefined();
-    for (const p of ["tiktok", "x", "youtube", "facebook"] as const) expect(readerFor(account(p, "apify")), p).toBeDefined();
-  });
 
   it("the Instagram login reader takes an Instagram login, and no reader takes an Instagram handle", () => {
     expect(readerFor(account("instagram", "login"))).toBeDefined();

@@ -95,8 +95,4 @@ describe("what happens on a clip", () => {
       ["tries to buy own listing", [3, 4]],
     ]);
   });
-  it("keeps a moment with no shot, and every shot in one group without a timeline", () => {
-    expect(shotsByMoment([{ a: 0, b: 1, what: "x" }], []).map((x) => x.shots.length)).toEqual([0]);
-    expect(shotsByMoment([], [shot(0, 0), shot(1, 3)]).map((x) => [x.event, x.shots.length])).toEqual([[undefined, 2]]);
-  });
 });

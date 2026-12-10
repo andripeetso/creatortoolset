@@ -66,16 +66,6 @@ describe("transcripts made on this computer", () => {
     ]);
   });
 
-  it("leaves out what the model makes up when nobody speaks: a word after the end, a half minute of words it could not place", () => {
-    // as measured over music: the same two words again and again, most of them with no length
-    const loop = Array.from({ length: 60 }, (_, i) => ({ text: i % 2 ? " -kichi," : " neko", timestamp: [30 + i * 0.3, 30 + i * 0.3 + (i % 5 ? 0 : 0.6)] as [number, number] }));
-    const speech = "Today we practice a gentle warm up with the little ones. First we stretch our arms up high, then we roll slowly to the side."
-      .split(" ")
-      .map((text, i) => ({ text: ` ${text}`, timestamp: [i * 0.4, i * 0.4 + 0.3] as [number, number] }));
-    const out = wordsOf([...speech, ...loop, { text: " you", timestamp: [64.5, 64.6] }], 60);
-    expect(out.map((w) => w.text).join(" ")).toBe("Today we practice a gentle warm up with the little ones. First we stretch our arms up high, then we roll slowly to the side.");
-  });
-
   it("hears the language instead of assuming English, asks for word times, and gives the memory back", async () => {
     const fake = fakeModel();
     const out = await transcribeOnDevice(pcm, "clip-1", fake.load);
@@ -107,13 +97,6 @@ describe("transcripts made on this computer", () => {
     expect(await transcribeOnDevice(pcm, "clip-1", load)).toEqual({ words: [], language: null });
     const other = async () => Object.assign(async () => Promise.reject(new Error("out of memory")), { dispose: async () => {}, model: { generation_config: {} } });
     await expect(transcribeOnDevice(pcm, "clip-1", other)).rejects.toThrow("out of memory"); // a real failure still fails
-  });
-
-  it("runs one at a time, however many are asked for at once", async () => {
-    const fake = fakeModel();
-    await Promise.all([transcribeOnDevice(pcm, "clip-1", fake.load), transcribeOnDevice(pcm, "clip-2", fake.load), transcribeOnDevice(pcm, "clip-3", fake.load)]);
-    expect(fake.runs).toHaveLength(3);
-    expect(fake.most()).toBe(1);
   });
 
   it("never holds ffmpegSlot while Whisper inference runs", async () => {

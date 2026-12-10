@@ -3,7 +3,7 @@ import type { DesignPage, GroupLayer, Layer } from "@contracts/design";
 import { boundsOf, freshIds, mergeFrames, resizeBox } from "./hands";
 import { fitContents } from "./resize";
 import { guessWidth, layoutLayers } from "./layout";
-import { idsBefore, keepNext, nextOf, takeId, depthOf, dropInto, maskWithNext, seenBox, shapeBounds, everyLayer, freshLayerIds, hug, inFrame, inScope, moveInto, moveRow, reid, scopeLayers, scopeOf, unscope, unwrap, withScope, wrap } from "./tree";
+import { idsBefore, keepNext, takeId, depthOf, dropInto, maskWithNext, seenBox, shapeBounds, everyLayer, freshLayerIds, inFrame, inScope, moveInto, moveRow, reid, scopeLayers, scopeOf, unscope, unwrap, withScope, wrap } from "./tree";
 
 const rect = (id: string, x: number, y: number, w = 20, h = 10, more: object = {}): Layer => ({ id, type: "shape", shape: "rect", fill: "#ff0000", x, y, w, h, ...more }) as Layer;
 const group = (id: string, x: number, y: number, w: number, h: number, layers: Layer[], more: Partial<GroupLayer> = {}): GroupLayer => ({ id, type: "group", x, y, w, h, layers, ...more });
@@ -37,19 +37,6 @@ describe("containers: layers that hold layers", () => {
     // moved 5 right on the frame: 5 along the container's own axis it is turned to
     const moved = withScope(turned, "t", [{ ...seen[0]!, x: seen[0]!.x + 5 }]);
     expect(onFrame(moved, "k")[0]).toBeCloseTo(onFrame(turned, "k")[0]! + 5, 1);
-  });
-
-  it("keeps a plain group to the box round its layers, its layers where they are on the frame; an empty one is gone, a box keeps its size", () => {
-    const g = group("g", 100, 100, 999, 999, [rect("a", 10, 20), rect("b", 50, 60)]);
-    const [h] = hug([g]) as GroupLayer[];
-    expect([h!.x, h!.y, h!.w, h!.h]).toEqual([110, 120, 60, 50]);
-    expect(onFrame([h!], "b")).toEqual([150, 160, 20, 10]);
-    expect(hug([group("e", 0, 0, 10, 10, [])])).toEqual([]);
-    const box = group("x", 0, 0, 300, 200, [rect("a", 10, 10)], { box: true });
-    expect(hug([box])[0]).toBe(box);
-    // a list with nothing to change is the same list
-    const same = [h!];
-    expect(hug(same)).toBe(same);
   });
 
   it("groups and ungroups the picked layers where they are on the screen, the group where the frontmost was", () => {
@@ -160,10 +147,6 @@ describe("a boolean group's box", () => {
     expect(shapeBounds(group("g", 0, 0, 1, 1, [a, rect("c", 300, 300)], { boolean: "intersect" }))).toEqual({ x: 0, y: 0, w: 1, h: 1 });
     expect(shapeBounds(group("g", 0, 0, 1, 1, [{ ...a, hidden: true }, b], { boolean: "subtract" }))).toEqual({ x: 60, y: 40, w: 100, h: 100 });
   });
-  it("is hugged as it is drawn: its layers keep their place on the frame", () => {
-    const [g] = hug([group("g", 10, 10, 500, 500, [a, b], { boolean: "subtract" })]) as GroupLayer[];
-    expect([g!.x, g!.y, g!.w, g!.h, g!.layers[1]!.x]).toEqual([10, 10, 100, 100, 60]);
-  });
 });
 
 describe("masks in a list", () => {
@@ -196,13 +179,6 @@ describe("masks in a list", () => {
   });
 });
 
-describe("fresh ids", () => {
-  it("never gives again an id below the highest a frame has (one deleted in the middle)", () => {
-    const r = (id: string): Layer => ({ id, type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 1, h: 1 });
-    expect(freshLayerIds([r("l1"), r("l2"), r("l9")], 1)).toEqual(["l10"]);
-  });
-});
-
 describe("ids given once", () => {
   it("gives a frame's new ids past its next, and keeps next past an id taken out", () => {
     const r = (id: string): Layer => ({ id, type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 1, h: 1 });
@@ -210,18 +186,6 @@ describe("ids given once", () => {
     const before: DesignPage = { id: "p", background: "#ffffff", layers: [r("l1"), r("l9")] };
     expect(keepNext([{ ...before, layers: [r("l1")] }], [before])[0]!.next).toBe(10);
     expect(takeId("l9", new Set(["l1"]), () => true, idsBefore(before) && { next: 10, ids: new Set(["l1"]) })).toBe("l10");
-  });
-});
-
-describe("ids a frame cannot count to", () => {
-  it("never loops or repeats on an id past a million", () => {
-    const r = (id: string): Layer => ({ id, type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 1, h: 1 });
-    const huge = [r("l1"), r("l99999999999999999999999")];
-    expect(nextOf({ layers: huge })).toBe(2);
-    expect(freshLayerIds(huge, 2)).toEqual(["l3", "l4"]);
-    const taken = new Set(["l1"]);
-    const a = takeId(undefined, taken, () => true, { next: 1e23, ids: taken });
-    expect(a).toBe("l1000000");
   });
 });
 

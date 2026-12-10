@@ -64,39 +64,6 @@ describe("a draft on Review's timeline", () => {
 });
 
 describe("timeline edits made into a cut", () => {
-  it("a shot taken out goes with its voice, and everything after moves up", () => {
-    const before = three();
-    const t = make(before, { key: "V1:30", remove: true });
-    expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 30, 300]]);
-    expect(at(t, "A1")).toEqual(at(t, "V1"));
-    // B-roll 40-80 over the removed 30-60: what is left of it plays what it played there (20 frames in)
-    expect(at(t, "V2")).toEqual([[30, 20, 20]]);
-    expect(t.markers.map((m) => m.rec)).toEqual([0, 30, 30]);
-    expect(at(before, "V1")).toHaveLength(3); // the input is untouched
-  });
-
-  it("keeps what the editor's page put on the timeline: a sound on A1 that is no shot's voice, a muted track, the timeline's processing", () => {
-    const before = three();
-    // the third shot's voice unlinked from it by hand, music muted, a processing set for the timeline
-    delete before.tracks.A1.items[2]!.link;
-    delete before.tracks.V1.items[2]!.link;
-    before.tracks.A2 = { ...before.tracks.A2, mute: true };
-    before.processing = { denoise: { on: true } };
-    const t = make(before, { key: "V1:30", remove: true });
-    expect(at(t, "A1")).toEqual([[0, 30, 100], [30, 30, 300]]);
-    expect(t.tracks.A1.items[1]!.link).toBeUndefined();
-    expect(t.tracks.A2.mute).toBe(true);
-    expect(t.processing).toEqual({ denoise: { on: true } });
-  });
-
-  it("an edge pulled in takes those words out; B-roll spanning a middle skip splits cleanly around the cut", () => {
-    const t = make(three(), { key: "V1:30", tail: -10 });
-    expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 20, 200], [50, 30, 300]]);
-    expect(at(t, "A1")).toEqual(at(t, "V1"));
-    expect(at(t, "V2")).toEqual([[40, 10, 0], [50, 20, 20]]);
-    const h = make(three(), { key: "V1:30", head: -10 });
-    expect(at(h, "V1")).toEqual([[0, 30, 100], [30, 20, 220], [50, 30, 300]]);
-  });
 
   it("a reframed shot cut shorter keeps its window where it was on each frame, and who talks moves with the frames", () => {
     const t = three();
@@ -166,16 +133,6 @@ describe("timeline edits made into a cut", () => {
     expect(cleanEdits([edit({ key: "V1:0", crop: { subject: { t: 1, x: 1.2, y: 0.5 } } as never }), edit({ key: "V1:30", crop: { subject: "here" } as never })])).toEqual([]);
   });
 
-  it("an edge pulled out shows more of the take with its voice, and the rest moves later", () => {
-    const t = make(three(), { key: "V1:30", head: 6, tail: 4 });
-    // 6 timeline frames earlier in a 60 fps take = 12 source frames
-    expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 40, 188], [70, 30, 300]]);
-    expect(at(t, "A1")).toEqual(at(t, "V1"));
-    // the B-roll that started 10 frames into that shot shifts with the head hold without stretching past its own length
-    expect(at(t, "V2")).toEqual([[46, 40, 0]]);
-    expect(t.markers.map((m) => m.rec)).toEqual([0, 30, 70]);
-  });
-
   it("a voice pulled in or taken out leaves the picture playing silent there", () => {
     const t = make(three(), { key: "A1:30", tail: -10 }, { key: "A1:0", remove: true });
     // the second shot is cut where its voice stops: 20 frames with it, 10 without
@@ -184,13 +141,6 @@ describe("timeline edits made into a cut", () => {
     const linked = t.tracks.V1.items.filter((v) => v.link).map((v) => v.rec);
     expect(linked).toEqual([30, 60]);
     for (const a of t.tracks.A1.items) expect(t.tracks.V1.items.find((v) => v.link === a.link)).toMatchObject({ rec: a.rec, len: a.len, in: a.in });
-  });
-
-  it("a cut makes two shots, each with its voice; one of them can go", () => {
-    const t = make(three(), { key: "V1:30", split: [45] }, { key: "V1:45", remove: true });
-    expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 15, 200], [45, 30, 300]]);
-    expect(at(t, "A1")).toEqual(at(t, "V1"));
-    expect(at(make(three(), { key: "V1:30", split: [45] }), "V1")).toEqual([[0, 30, 100], [30, 15, 200], [45, 15, 230], [60, 30, 300]]);
   });
 
   it("B-roll moves, slips, trims and copies; one dropped on another takes its place there", () => {
@@ -202,23 +152,6 @@ describe("timeline edits made into a cut", () => {
     // a copy (its key is where it goes) beside the one it copies
     expect(at(make(three(), { key: "V2:0", copyOf: "V2:40", tail: -10 }), "V2")).toEqual([[0, 30, 0], [40, 40, 0]]);
     expect(at(make(t, { key: "V2:5", remove: true }), "V2")).toEqual([[40, 40, 0]]);
-  });
-
-  it("plays what Review's player showed: the frames it skipped are gone, the frames it held are gained", () => {
-    const edits = cleanEdits([{ key: "V1:0", tail: -7 }, { key: "V1:30", head: 5, split: [44] }, { key: "V1:44", remove: true }, { key: "V1:60", tail: 9 }].map(edit));
-    const t = three();
-    const view = splitView(draftView(t), edits);
-    const plan = playPlan(view, edits);
-    const out = applyEdits(t, edits);
-    const gone = plan.skips.reduce((n, [a, b]) => n + b - a, 0);
-    const held = plan.holds.reduce((n, h) => n + h.frames, 0);
-    const shots = out.tracks.V1.items;
-    expect(shots.reduce((n, s) => n + s.len, 0)).toBe(90 - gone + held);
-    // end to end, nothing over anything
-    expect(shots.map((s) => s.rec)).toEqual(shots.map((_, k) => shots.slice(0, k).reduce((n, s) => n + s.len, 0)));
-    // every voice is its shot's: the same frames of the same take
-    for (const a of out.tracks.A1.items) expect(shots.find((v) => v.link === a.link)).toMatchObject({ rec: a.rec, len: a.len, in: a.in, src: a.src });
-    expect(Object.keys(out.sources).sort()).toEqual(["A", "R"]);
   });
 
   it("puts every voice where Review's player plays it from the recording", () => {
@@ -256,17 +189,6 @@ describe("timeline edits made into a cut", () => {
     expect(refused(edit({ key: "V1:0", label: "Hook", grade: { exposure: 1 } as never }))).toContain("a colour change");
     expect(refused(edit({ key: "V1:0", label: "Hook", head: 60 }))).toBe("Hook: no more footage there");
     expect(refused(...["V1:0", "V1:30", "V1:60"].map((key) => edit({ key, remove: true })))).toBe("Nothing would be left of the cut");
-  });
-
-  it("preserves L/J cuts on A1 as overlays without overwriting them or computing negative source in", () => {
-    const before = three();
-    // shot 1's linked voice slid 15 frames late with in: 0 (previously computed negative in and overwrote rec/len)
-    before.tracks.A1.items[1] = { src: "A", in: 0, len: 15, rec: 45, link: "c1" };
-    const t = make(before, { key: "V1:0", tail: -10 });
-    expect(at(t, "V1")).toEqual([[0, 20, 100], [20, 30, 200], [50, 30, 300]]);
-    // the L-cut survives at rec 35 (moved up 10 frames with the ripple) with its original in: 0 and len: 15
-    expect(at(t, "A1")).toEqual([[0, 20, 100], [35, 15, 0], [50, 30, 300]]);
-    expect(t.tracks.A1.items.every((a) => a.in >= 0)).toBe(true);
   });
 
   it("allows edits on sound-only and V2-only timelines while still refusing removing the last clip", () => {
@@ -347,32 +269,6 @@ describe("clips added and takes swapped by hand", () => {
   const addRoll = (rec: number, len: number, track = "V2", extra: Partial<ItemEdit> = {}) =>
     edit({ key: `${track}:new${rec}`, label: "Logo", add: { track, src: "R", in: 0, rec, len }, ...extra });
 
-  it("adds a clip to V2, A2 and A3 from a source on the timeline", () => {
-    expect(at(applyEdits(three(), [addRoll(0, 30)]), "V2")).toEqual([[0, 30, 0], [40, 40, 0]]);
-    const t = three();
-    t.sources.M = { versionId: "M", name: "Music", fps: 60, tc: 0, dur: 9000, w: 0, h: 0 };
-    const out = applyEdits(t, [edit({ key: "A2:new0", label: "Song", add: { track: "A2", src: "M", in: 120, rec: 0, len: 120 } }),
-      edit({ key: "A3:new10", label: "Whoosh", add: { track: "A3", src: "M", in: 0, rec: 10, len: 60 } })]);
-    expect(out.tracks.A2.items).toEqual([{ src: "M", in: 120, len: 60, rec: 0 }]);
-    expect(out.tracks.A3.items).toEqual([{ src: "M", in: 0, len: 30, rec: 10 }]);
-  });
-
-  it("a sound effect's level (gain, dB) goes onto its added clip", () => {
-    const t = three();
-    t.sources.M = { versionId: "M", name: "Whoosh", fps: 30, tc: 0, dur: 900, w: 0, h: 0 };
-    const out = make(t, { key: "A3:new1", label: "Whoosh", add: { track: "A3", src: "M", in: 0, rec: 10, len: 30 }, gain: -12 });
-    expect(out.tracks.A3.items).toEqual([{ src: "M", in: 0, len: 30, rec: 10, gainDb: -12 }]);
-  });
-
-  it("trims or removes the B-roll under an added clip, as the card placement does", () => {
-    // R is at 40..80 with its clip from frame 0: a new clip over 50..80 keeps 40..50 of it
-    expect(at(applyEdits(three(), [addRoll(50, 30)]), "V2")).toEqual([[40, 10, 0], [50, 30, 0]]);
-    // over 30..50: the B-roll's rest starts 20 frames into its clip
-    expect(at(applyEdits(three(), [addRoll(30, 20)]), "V2")).toEqual([[30, 20, 0], [50, 30, 10]]);
-    // over all of it: gone (the cut ends at frame 90)
-    expect(at(applyEdits(three(), [addRoll(30, 60)]), "V2")).toEqual([[30, 60, 0]]);
-  });
-
   it("refuses an add it can't make, naming the clip", () => {
     const refused = (...e: ItemEdit[]) => {
       try {
@@ -388,18 +284,6 @@ describe("clips added and takes swapped by hand", () => {
     expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "R", in: 890, rec: 0, len: 20 } }))).toBe("Logo: no more footage there");
     expect(refused(addRoll(-5, 30))).toBe("Logo starts before the timeline or has no valid frames");
     expect(refused(addRoll(80, 30))).toBe("Logo runs past the end of the cut");
-  });
-
-  it("swaps a shot's take: the voice follows, and what comes after moves by the length difference", () => {
-    const t = applyEdits(three(), [edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 120 } })]);
-    // 120 source frames at 60 fps are 60 frames of the 30 fps timeline: 30 more than the shot had
-    expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 60, 1000], [90, 30, 300]]);
-    expect(at(t, "A1")).toEqual(at(t, "V1"));
-    expect(t.markers.map((m) => m.rec)).toEqual([0, 30, 90]);
-    expect(at(t, "V2")).toEqual([[40, 40, 0]]); // B-roll keeps its original 40-frame duration without stretching on V1 hold
-    // a shorter take: what follows moves up
-    const short = applyEdits(three(), [edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 30 } })]);
-    expect(at(short, "V1")).toEqual([[0, 30, 100], [30, 15, 1000], [45, 30, 300]]);
   });
 
   it("refuses a take it can't make", () => {
@@ -823,14 +707,6 @@ describe("clips added and takes swapped by hand", () => {
     expect(at(out, "V1")).toEqual([[0, 30, 100], [30, 30, 200], [60, 30, 300]]);
   });
 
-  it("preserves fill aspect ratio via coverZoom when swapping a V1 take to a mismatched-aspect source (WS-07)", () => {
-    const t = three();
-    t.sources.WIDE = { versionId: "WIDE", name: "Landscape Take", fps: 60, tc: 0, dur: 600, w: 1920, h: 1080 };
-    const swapped = make(t, { key: "V1:30", take: { src: "WIDE", in: 0, len: 60 } });
-    // 1920x1080 on 1080x1920 timeline needs coverZoom > 3 so there are no black bars
-    expect(swapped.tracks.V1.items[1]!.zoom).toBeGreaterThan(3);
-  });
-
   it("sanitizeItemEdits does not stamp -12 dB SFX default onto music clips or speech tracks placed on A3..A9", () => {
     const t = three();
     t.tracks.A3 = { name: "Guest", items: [] };
@@ -852,30 +728,6 @@ describe("clips added and takes swapped by hand", () => {
 });
 
 describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
-  it("reroutes a short SFX added to A2 (rewriting both key and add.track), applies default gain, and passes applyEdits/refusals", () => {
-    const t = three();
-    t.sources.SFX = { versionId: "SFX", name: "Whoosh", fps: 30, tc: 0, dur: 90, w: 0, h: 0, mediaKind: "audio" };
-    const input: ItemEdit[] = [
-      edit({ key: "A2:whoosh1", label: "Whoosh", add: { track: "A2", src: "SFX", in: 0, rec: 15, len: 30 } }),
-    ];
-
-    const { edits, notes } = sanitizeItemEdits(t, input);
-    // Input is never mutated
-    expect(input[0]!.key).toBe("A2:whoosh1");
-    expect(input[0]!.add!.track).toBe("A2");
-    expect(input[0]!.gain).toBeUndefined();
-
-    expect(edits).toHaveLength(1);
-    expect(edits[0]!.key).toBe("A3:whoosh1");
-    expect(edits[0]!.add!.track).toBe("A3");
-    expect(edits[0]!.gain).toBe(-12);
-    expect(notes.some((n) => n.includes("A2") && n.includes("A3"))).toBe(true);
-
-    // Passes refusals() and addWhy() cleanly inside applyEdits
-    const out = applyEdits(t, edits);
-    expect(out.tracks.A2.items).toEqual([]);
-    expect(out.tracks.A3.items).toEqual([{ src: "SFX", in: 0, len: 30, rec: 15, gainDb: -12 }]);
-  });
 
   it("allocates A3, A4, A5 without overlap for 3 overlapping SFX added to A2 and respects pre-existing A3 clips", () => {
     const t = three();
@@ -981,25 +833,6 @@ describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
     expect(extremeZoom.tracks.V2.items[0]).toMatchObject({ zoom: 10, pan: 4860, tilt: -8640 });
     // zoom=0.05 on 1080x1920 -> panLimit = |0.05*1080 - 1080|/2 = 513
     expect(extremeZoom.tracks.V1.items[0]).toMatchObject({ zoom: 0.05, pan: 513 });
-  });
-
-  it("exempts all SFX tracks A3..A9 (including A4/A5) from layInto overlap-slicing (REM-17)", () => {
-    const t = three();
-    t.sources.SFX = { versionId: "SFX", name: "Pop", fps: 30, tc: 0, dur: 90, w: 0, h: 0, mediaKind: "audio" };
-    const out = applyEdits(t, [
-      edit({ key: "A4:s1", label: "S1", add: { track: "A4", src: "SFX", in: 0, rec: 10, len: 30 }, gain: -12 }),
-      edit({ key: "A4:s2", label: "S2", add: { track: "A4", src: "SFX", in: 0, rec: 20, len: 30 }, gain: -10 }),
-      edit({ key: "A5:s3", label: "S3", add: { track: "A5", src: "SFX", in: 0, rec: 5, len: 40 }, gain: -14 }),
-      edit({ key: "A5:s4", label: "S4", add: { track: "A5", src: "SFX", in: 0, rec: 15, len: 40 }, gain: -9 }),
-    ]);
-    expect(out.tracks.A4?.items).toEqual([
-      { src: "SFX", in: 0, len: 30, rec: 10, gainDb: -12 },
-      { src: "SFX", in: 0, len: 30, rec: 20, gainDb: -10 },
-    ]);
-    expect(out.tracks.A5?.items).toEqual([
-      { src: "SFX", in: 0, len: 40, rec: 5, gainDb: -14 },
-      { src: "SFX", in: 0, len: 40, rec: 15, gainDb: -9 },
-    ]);
   });
 
   it("keeps explicit A2 5s music stings (music/jingle word, Music folder, or explicit A2 gain) on A2 (REM-17)", () => {

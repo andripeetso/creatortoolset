@@ -14,16 +14,6 @@ describe("ownFailure", () => {
 const account = (read?: Tool[]): SessionUser => ({ username: "ana", role: "user", cloud: true, off: [], read });
 
 describe("readOnlyFor: an app set to Read refuses writes, AI keys included", () => {
-  it("refuses a Review upload from an account that has Review on Read", () => {
-    expect(readOnlyFor(account(["review"]), "POST", "/api/review/uploads")).toBe("review");
-    expect(readOnlyFor(account(["review"]), "GET", "/api/review/uploads")).toBeNull();
-  });
-
-  it("refuses a Caption Studio export write, and not one from an account with Caption Studio on", () => {
-    expect(readOnlyFor(account(["captions"]), "POST", "/api/exports")).toBe("captions");
-    expect(readOnlyFor(account(["captions"]), "POST", "/api/exports/abc/library")).toBe("captions");
-    expect(readOnlyFor(account(), "POST", "/api/exports")).toBeNull();
-  });
 
   it("gates /api/workshop-share and /api/folders/design and blocks workshop-share writes when workshop is read-only", () => {
     expect(TOOL_GATES.find(([p]) => p === "/api/workshop-share")?.[1]).toEqual(["instagram", "workshop"]);

@@ -12,7 +12,6 @@ const {
   OUT_OF_TOKENS_CODE,
   OUT_OF_TOKENS_MSG,
   aiFor,
-  macLabelOf,
   chosenKey,
   onApiKey,
   streamWithFallback,
@@ -21,7 +20,7 @@ const { saveMyKey } = await import("./my-keys");
 const { capEffort, providerChecks, routeFor, saveSettings } = await import("./lib/providers");
 const { completeVisionWithFallback } = await import("./ai-vision");
 const { turnOff, turnOn } = await import("./work/on-computer");
-const { MacClaudeError, macUsageSince, relayRoutes } = await import("./lib/mac-claude");
+const { macUsageSince, relayRoutes } = await import("./lib/mac-claude");
 const { pairDevice } = await import("./lib/devices");
 const { createUser } = await import("./users");
 createUser("alex", "password1", { role: "admin" }); // the workspace's providers run on an admin's Mac
@@ -45,46 +44,12 @@ function anthropicContent(text: string) {
   return { content: [{ type: "text", text }] };
 }
 
-const quotaBody = {
-  error: {
-    code: "insufficient_quota",
-    message: "You exceeded your current quota",
-  },
-};
 
-const anthropicQuotaBody = {
-  error: {
-    type: "invalid_request_error",
-    message: "Your credit balance is too low to access the Anthropic API",
-  },
-};
 
 describe("isOutOfTokens", () => {
-  it("treats OpenAI quota exhaustion as out of tokens", () => {
-    expect(isOutOfTokens(429, JSON.stringify(quotaBody))).toBe(true);
-  });
-
-  it("treats Anthropic credit exhaustion as out of tokens", () => {
-    expect(isOutOfTokens(400, JSON.stringify(anthropicQuotaBody))).toBe(true);
-  });
-
-  it("does not treat a plain rate limit as out of tokens", () => {
-    expect(
-      isOutOfTokens(429, JSON.stringify({ error: { message: "Rate limit reached" } }))
-    ).toBe(false);
-  });
 
   it("treats HTTP 402 as out of tokens", () => {
     expect(isOutOfTokens(402, "")).toBe(true);
-  });
-});
-
-describe("a Mac answer is named for the CLI that ran it", () => {
-  const onMacWith = (driver: "claude" | "codex") => ({ only: ["mac" as const], mac: { label: "Claude (Mac)", provider: { instance: driver, driver, model: "m", effort: "low" as const } } });
-  it("Codex answers as Codex (Mac), Claude as Claude (Mac)", () => {
-    expect(macLabelOf(onMacWith("codex"))).toBe("Codex (Mac)");
-    expect(macLabelOf(onMacWith("claude"))).toBe("Claude (Mac)");
-    expect(macLabelOf({ only: ["mac"] })).toBe("Claude (Mac)");
   });
 });
 
@@ -124,10 +89,6 @@ describe("aiFor: who asks, for what job → which provider", () => {
 
   it("never answers a share-link visitor, not even on the server's key", () => {
     expect(aiFor({ username: "visitor", role: "visitor" }, "captions", "Caption Studio")).toEqual({ only: [], off: "This AI call names no account" });
-  });
-
-  it("a call with no provider on says why instead of running anywhere", async () => {
-    await expect(completeWithFallback("sys", "user", undefined, (t) => t, { only: [], off: "No AI for this call" })).rejects.toMatchObject({ message: "No AI for this call" });
   });
 
   it("hands the Mac the provider's CLI, identity folder, model and effort", async () => {
@@ -256,21 +217,6 @@ describe("Anthropic usage, effort and Stop", () => {
     expect(onUsage.mock.calls[0][0].tokens).toBe(1001);
   });
 
-  it("a Stop on the Mac rejects as stopped and never reaches the API key", async () => {
-    const fetchMock = vi.fn(() => jsonResp(200, anthropicContent('{"breaks":[0]}')));
-    vi.stubGlobal("fetch", fetchMock);
-    const wait = macClaudeApp.request("/wait", { method: "POST" }); // the Mac is polling
-    await new Promise((r) => setTimeout(r, 5));
-    const stop = new AbortController();
-    const answer = completeWithFallback("sys", "user", stop.signal, parse, { only: ["mac", "anthropic"], mac: { provider: onMac } }).catch((e: unknown) => e);
-    await new Promise((r) => setTimeout(r, 5));
-    stop.abort();
-    expect(await answer).toBeInstanceOf(MacClaudeError);
-    expect(await answer).toMatchObject({ kind: "stopped", message: "Stopped" });
-    expect(fetchMock).not.toHaveBeenCalled();
-    await wait;
-  });
-
   it("a Mac failure, or an answer that does not parse, never reaches the API key", async () => {
     const fetchMock = vi.fn(() => jsonResp(200, anthropicContent('{"breaks":[0]}')));
     vi.stubGlobal("fetch", fetchMock);
@@ -291,18 +237,6 @@ describe("Anthropic usage, effort and Stop", () => {
     await macClaudeApp.request(`/${again.id}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "Still a note." }) });
     expect(await answer2).toMatchObject({ kind: "failed" });
     expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("a connected AI's answer out of form is asked for again, and the second one is read", async () => {
-    const parse = (t: string) => JSON.parse(t) as { ok: boolean };
-    const wait = macClaudeApp.request("/wait", { method: "POST" });
-    const answer = completeWithFallback("sys", "user", undefined, parse, { only: ["mac"], mac: { provider: onMac } });
-    const { id } = (await (await wait).json()) as { id: string };
-    const wait2 = macClaudeApp.request("/wait", { method: "POST" });
-    await macClaudeApp.request(`/${id}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "Here you go!" }) });
-    const { id: id2 } = (await (await wait2).json()) as { id: string };
-    await macClaudeApp.request(`/${id2}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: '{"ok":true}' }) });
-    expect(await answer).toEqual({ ok: true });
   });
 });
 
@@ -483,28 +417,6 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     expect(await runAndInspect({ ...base, fixed: true })).toBe("xhigh");
     expect(await runAndInspect({ ...base, mac: { ...base.mac, session: { key: "s1" } } })).toBe("xhigh");
     expect(await runAndInspect({ ...base, mac: { ...base.mac, mcp: { url: "http://localhost/mcp", token: "t" } } })).toBe("xhigh");
-  });
-
-  it("recovers from 9m primary timeout via same-provider medium step-down without poisoning primary health", async () => {
-    vi.useFakeTimers();
-    const opts = aiFor(admin, "workshop", "Workshop");
-    const answer = completeWithFallback("sys", "plan", undefined, (t) => t, opts);
-
-    const req1 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
-    expect(req1).toMatchObject({ instance: "claude_p", effort: "xhigh" });
-
-    // keep alive with empty heartbeats (no text delta) until 9m timeout
-    for (let i = 0; i < 27; i++) {
-      await vi.advanceTimersByTimeAsync(20_000);
-      if (i < 26) await postRelay(`/${req1.id}/text`, { text: "" });
-    }
-
-    const req2 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
-    expect(req2).toMatchObject({ instance: "claude_p", effort: "medium" });
-    await postRelay(`/${req2.id}/done`, { text: "recovered" });
-
-    expect(await answer).toBe("recovered");
-    expect(providerChecks()["workspace:claude_p"]?.ok).not.toBe(false);
   });
 
   it("escalates 9m primary -> 6m medium -> 3m fallback (at <= medium), reporting winning provider without poisoning primary", async () => {

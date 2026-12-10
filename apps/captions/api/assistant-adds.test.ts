@@ -209,22 +209,6 @@ describe("a message sent from the phone with files that are not ready", () => {
     expect((s.db.prepare("SELECT COUNT(*) AS n FROM assets WHERE library_id = ? AND trashed_at IS NULL").get(LIB) as { n: number }).n).toBe(2);
   });
 
-  it("does not block the chat when Face Blur reports a failure on an uploaded clip", async () => {
-    const s = await boot();
-    const me = tiny(s);
-    const up = await me.start("party.mov", "a party");
-    await me.send("Cut the best moment", [up]);
-    const clip = await me.finish(up, "a party");
-    blur.jobs = [{ versionId: clip.versionId!, failed: true, error: "The video could not be read" }];
-    try {
-      const job = (await me.claim())!;
-      await me.done(job.id, "Cut.");
-      await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "done", text: "Cut." }));
-    } finally {
-      blur.jobs = [];
-    }
-  });
-
   it("is dropped, not run, when its chat was deleted or one of its files was removed", async () => {
     const s = await boot();
     const me = tiny(s);

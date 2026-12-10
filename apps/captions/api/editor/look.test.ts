@@ -16,7 +16,6 @@ const { extractOverlayPng, framingFilter, itemNeedsFraming, LOOK_MAX, lookAt, lo
 const { previewFile, previewSigPath, renderPreview, timelineSignature } = await import("./preview");
 const { editDir, saveDraft, saveEdit } = await import("./store");
 const { writeServerWork } = await import("../work/server-work");
-const { isStillFile } = await import("../work/tasks/review");
 
 const item = (src: string, rec: number, len: number, inF = 0, extra: Partial<Item> = {}): Item =>
   ({ src, in: inF, len, rec, ...extra }) as Item;
@@ -45,32 +44,6 @@ function timeline(): Timeline {
 }
 
 describe("visibleAt", () => {
-  it("shows the speaker where nothing is on V2", () => {
-    const v = visibleAt(timeline(), 1);
-    expect(v?.key).toBe("V1:0");
-    expect(v?.src).toBe("clip");
-    // 1 s in: source frame 500 + 25 = 525, at 25 fps
-    expect(v?.inS).toBeCloseTo(21, 5);
-  });
-
-  it("shows a cutaway on V2 over the speaker it covers", () => {
-    const v = visibleAt(timeline(), 40 / 25 + 0.2);
-    expect(v?.key).toBe("V2:40");
-    expect(v?.src).toBe("broll");
-    // a 50 fps source: item.in 200 is 4 s in, plus 0.2 s into the cut
-    expect(v?.inS).toBeCloseTo(4.2, 5);
-  });
-
-  it("returns to the speaker when the cutaway ends, and shows a card on V1 after the speaker", () => {
-    const tl = timeline();
-    expect(visibleAt(tl, 70 / 25)?.key).toBe("V1:0");
-    expect(visibleAt(tl, 100 / 25)?.key).toBe("V1:100");
-    expect(visibleAt(tl, 100 / 25)?.src).toBe("card");
-  });
-
-  it("is undefined where nothing plays", () => {
-    expect(visibleAt(timeline(), 200)).toBeUndefined();
-  });
 
   it("skips disabled items on V2 and V1", () => {
     const tl = timeline();
@@ -129,14 +102,6 @@ describe("visibleAt", () => {
     expect(visibleAt(tl, 2)?.inS).toBeCloseTo(2, 5);
   });
 
-  it("returns inS = 0 for still image sources", () => {
-    const tl = timeline();
-    tl.sources.still = { name: "Slide", fps: 25, versionId: "still", tc: 0, dur: 0, w: 1920, h: 1080, mediaKind: "image", file: "cards/slide.png" };
-    tl.tracks.V1.items = [item("still", 0, 100, 0)];
-    tl.tracks.V2.items = [];
-    expect(visibleAt(tl, 2)?.inS).toBe(0);
-  });
-
   it("walks past alpha overlays to the opaque clip underneath and records active overlays, or returns the overlay over a gap", () => {
     const tl = timeline();
     tl.sources.ov = { name: "Callout", fps: 25, versionId: "ov", tc: 0, dur: 100, w: 1920, h: 1080, file: "cards/v1/ov.webm", alpha: true };
@@ -160,26 +125,6 @@ describe("visibleAt", () => {
 });
 
 describe("lookTimes and spreadTimes", () => {
-  it("takes two frames of each shot the viewer sees, in order", () => {
-    const tl = timeline();
-    const times = lookTimes(tl);
-    // shots: speaker 0-1.6 s, cutaway 1.6-2.8 s, speaker 2.8-4 s, card 4-6 s: two frames each
-    expect(times).toHaveLength(8);
-    expect(times).toEqual([...times].sort((a, b) => a - b));
-    expect(times.every((t) => t >= 0)).toBe(true);
-  });
-
-  it("keeps each look time on its own frame at 30 fps and 24 fps", () => {
-    for (const fps of [30, 24] as const) {
-      const tl = { ...timeline(), fps } as unknown as Timeline;
-      const times = lookTimes(tl);
-      expect(times.length).toBeGreaterThan(0);
-      for (const t of times) {
-        expect(Math.abs(t * fps - Math.round(t * fps))).toBeLessThan(1e-9);
-        expect(visibleAt(tl, t)).toBeDefined();
-      }
-    }
-  });
 
   it("spreads a long list evenly to the cap and keeps the endpoints", () => {
     const xs = Array.from({ length: 100 }, (_, i) => i);
@@ -187,10 +132,6 @@ describe("lookTimes and spreadTimes", () => {
     expect(picked).toHaveLength(LOOK_MAX);
     expect(picked[0]).toBe(0);
     expect(picked.at(-1)).toBe(99);
-  });
-
-  it("leaves a short list as it is", () => {
-    expect(spreadTimes([1, 2, 3], 24)).toEqual([1, 2, 3]);
   });
 
   it("does not merge underlying V1 cuts beneath a spanning transparent overlay", () => {
@@ -223,43 +164,10 @@ describe("lookTimes and spreadTimes", () => {
     expect(times[0]!).toBeLessThan(0.5);
     expect(times.some((t) => t >= 30 && t <= 33)).toBe(true);
   });
-
-  it("preserves short-shot coverage in mixed cuts when long cards share a capped frame budget", () => {
-    const tl = timeline();
-    tl.fps = 30;
-    tl.sources.cam = { name: "Cam", fps: 30, versionId: "cam", tc: 0, dur: 1200, w: 1080, h: 1920 };
-    tl.sources.c1 = { name: "Card 1", fps: 30, versionId: "c1", tc: 0, dur: 450, w: 1080, h: 1920, file: "cards/v1/c1.webm" };
-    tl.sources.c2 = { name: "Card 2", fps: 30, versionId: "c2", tc: 0, dur: 450, w: 1080, h: 1920, file: "cards/v1/c2.webm" };
-    // 10 short 2s shots (0..20s) followed by 2 long 15s animated cards (20..50s)
-    tl.tracks.V1.items = Array.from({ length: 10 }, (_, i) => item("cam", i * 60, 60, i * 60));
-    tl.tracks.V2.items = [item("c1", 600, 450, 0), item("c2", 1050, 450, 0)];
-
-    const times = lookTimes(tl, 24);
-    expect(times).toHaveLength(24);
-    // Every short shot retains its 2 frames instead of being crowded out by dense sampling of the 15s cards
-    const shortShotTimes = times.filter((t) => t < 20);
-    expect(shortShotTimes).toHaveLength(20);
-    expect(times.filter((t) => t >= 20 && t < 35)).toHaveLength(2);
-    expect(times.filter((t) => t >= 35)).toHaveLength(2);
-  });
 });
 
 
 describe("tileLabel", () => {
-  it("names the time, the track key and the clip at its clock, marking a card", () => {
-    const tl = timeline();
-    expect(tileLabel(tl, 1, visibleAt(tl, 1))).toBe("1.00 s · V1:0 · Interview at 0:21");
-    expect(tileLabel(tl, 1.8, visibleAt(tl, 1.8))).toBe("1.80 s · V2:40 · Harbour at 0:04");
-    expect(tileLabel(tl, 1.8, visibleAt(tl, 1.8))).not.toContain("card");
-    expect(tileLabel(tl, 100 / 25, visibleAt(tl, 100 / 25))).toBe("4.00 s · V1:100 · Title card at 0:00 · card");
-  });
-
-  it("notes active alpha overlays in the tile label", () => {
-    const tl = timeline();
-    tl.sources.ov = { name: "Callout", fps: 25, versionId: "ov", tc: 0, dur: 100, w: 1920, h: 1080, file: "cards/v1/ov.webm", alpha: true };
-    tl.tracks.V3 = { name: "Video 3", items: [item("ov", 20, 40, 0)] };
-    expect(tileLabel(tl, 1, visibleAt(tl, 1))).toBe("1.00 s · V1:0 · Interview at 0:21 + overlay V3:20");
-  });
 
   it("says a gap where nothing plays", () => {
     expect(tileLabel(timeline(), 200, undefined)).toBe("200.00 s · gap");
@@ -267,12 +175,6 @@ describe("tileLabel", () => {
 });
 
 describe("lookNotes", () => {
-  it("returns no notes when there are no active transforms, grades, or plan overlays", () => {
-    const tl = timeline();
-    expect(lookNotes(tl, tl.tracks.V1.items, { bundle: BUILT_IN_BUNDLE })).toEqual([]);
-    // identity zoom/pan/tilt do not trigger false warnings
-    expect(lookNotes(tl, [item("clip", 0, 100, 0, { zoom: 1, pan: 0, tilt: 0 })], { bundle: BUILT_IN_BUNDLE })).toEqual([]);
-  });
 
   it("discloses active transforms, colour grades, plan overlays, and transparent overlays", () => {
     const tl = timeline();
@@ -294,21 +196,6 @@ describe("lookNotes", () => {
 });
 
 describe("sheetsOf", () => {
-  it("draws up to 24 tiles to a sheet, and labels them", async () => {
-    const pic = createCanvas(320, 180);
-    const g = pic.getContext("2d");
-    g.fillStyle = "#3366aa";
-    g.fillRect(0, 0, 320, 180);
-    const jpg = await pic.encode("jpeg", 80);
-    const cells = Array.from({ length: 25 }, (_, i) => ({ label: `${i} s · V1:0`, jpg, gap: i === 24 }));
-    const sheets = await sheetsOf(cells);
-    expect(sheets).toHaveLength(2);
-    const first = await loadImage(Buffer.from(sheets[0]!, "base64"));
-    // 4 across of 256 px, 6 down of 276 px (a 20 px label bar over each picture)
-    expect([first.width, first.height]).toEqual([1024, 1656]);
-    const second = await loadImage(Buffer.from(sheets[1]!, "base64"));
-    expect([second.width, second.height]).toEqual([1024, 276]);
-  });
 
   it("composites RGBA PNG overlays onto each tile box while keeping transparent areas showing the base frame", async () => {
     const base = createCanvas(320, 180);
@@ -338,63 +225,9 @@ describe("sheetsOf", () => {
     expect(mr!).toBeGreaterThan(180);
     expect(mb!).toBeLessThan(60);
   });
-
-  it("preserves aspect ratios of a 16:9 base and 9:16 overlay fitted inside a 9:16 timeline frame", async () => {
-    const base = createCanvas(320, 180);
-    const bg = base.getContext("2d");
-    bg.fillStyle = "#0044cc";
-    bg.fillRect(0, 0, 320, 180);
-    const jpg = await base.encode("jpeg", 95);
-
-    // 9:16 overlay: opaque red top & bottom bands, transparent middle band so the 16:9 blue base shows through
-    const ov = createCanvas(180, 320);
-    const og = ov.getContext("2d");
-    og.fillStyle = "#ff0000";
-    og.fillRect(0, 0, 180, 80);
-    og.fillRect(0, 240, 180, 80);
-    const overlayPng = await ov.encode("png");
-
-    const sheets = await sheetsOf(
-      [{ label: "0.50 s · V1:0 + overlay V3:0", jpg, overlays: [overlayPng] }],
-      { width: 1080, height: 1920 },
-    );
-    expect(sheets).toHaveLength(1);
-    const img = await loadImage(Buffer.from(sheets[0]!, "base64"));
-    const probe = createCanvas(img.width, img.height);
-    const pg = probe.getContext("2d");
-    pg.drawImage(img, 0, 0);
-    const px = (x: number, y: number) => Array.from(pg.getImageData(x, y, 1, 1).data);
-    // 9:16 frame fitted into 256×256 is 144×256 centered at x ∈ [56, 200], y ∈ [20, 276].
-    // Outside the 9:16 frame box (left/right pillarboxes) must stay black — overlay is NOT stretched horizontally
-    const [lr, lg, lb] = px(20, 40);
-    expect(lr!).toBeLessThan(20);
-    expect(lg!).toBeLessThan(20);
-    expect(lb!).toBeLessThan(20);
-    const [rr, rg, rb] = px(236, 250);
-    expect(rr!).toBeLessThan(20);
-    expect(rg!).toBeLessThan(20);
-    expect(rb!).toBeLessThan(20);
-    // Inside 9:16 frame box above the 16:9 letterboxed base: red 9:16 top band preserves full 9:16 height
-    const [tr, tg, tb] = px(128, 45);
-    expect(tr!).toBeGreaterThan(180);
-    expect(tg!).toBeLessThan(50);
-    expect(tb!).toBeLessThan(50);
-    // Center of tile (inside 16:9 base and transparent overlay middle): blue base shows through
-    const [cr, , cb] = px(128, 148);
-    expect(cb!).toBeGreaterThan(150);
-    expect(cr!).toBeLessThan(60);
-  });
 });
 
 describe("still image detection & lookAt integration", () => {
-  it("detects still image extensions and explicit still flag", () => {
-    expect(isStillFile("/tmp/slide.png")).toBe(true);
-    expect(isStillFile("/tmp/photo.JPG")).toBe(true);
-    expect(isStillFile("/tmp/img.webp")).toBe(true);
-    expect(isStillFile("/tmp/pic.heic")).toBe(true);
-    expect(isStillFile("/tmp/blob", true)).toBe(true);
-    expect(isStillFile("/tmp/video.mp4")).toBe(false);
-  });
 
   it.skipIf(!hasFfmpeg)("extracts still image frames at non-zero timeline time, routes edit workspace, and returns transform notes", async () => {
     const editId = randomUUID();

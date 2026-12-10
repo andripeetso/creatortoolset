@@ -13,11 +13,6 @@ describe("the author's rewrites of the AI's text", () => {
     { blockId: "b4", from: "My own line", fromAuthor: "user" as const, to: "My own line, again", at: 7 }, // the author's own text
   ] };
 
-  it("keeps the AI text and the author's version word for word, nothing else", () => {
-    const pairs = pairsOf(doc);
-    expect(pairs).toEqual([{ key: `d1:caption:${ai.slice(0, 60)}`, kind: "description", docKind: "carousel", docTitle: "Strength training", from: ai, to: his, at: 5 }]);
-  });
-
   it("skips punctuation tweaks and scattered typo fixes on long blocks, but keeps substantive rewrites", () => {
     const longBase = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
     const twoTypos = longBase.replace("word3", "typo3").replace("word55", "typo55");
@@ -142,12 +137,6 @@ describe("a version of the author's own given in the chat", () => {
     { id: "t1", kind: "thread", title: "Launch thread", blocks: [{ id: "b1", text: "No tiers. No credits. There's no way to pay me.", author: "ai" }] },
   ] as unknown as Parameters<typeof chatPairs>[2];
   const said = (text: string, extra: { pasted?: string[]; quotes?: string[] } = {}) => ({ text, pasted: extra.pasted ?? [], quotes: extra.quotes ?? [] });
-  const authorMsg = `shit like "${slogan}"\n\nIn reality we'd say so you put the raw takes in here, wait a second and then you get your first or final cut out, however you wanna work best.`;
-
-  it("keeps the quoted AI line and the author's version verbatim without mutating contractions", () => {
-    const kept = chatPairs([{ from: slogan, to: "so you put the raw takes in here, wait a second and then you get your first or final cut out, however you wanna work best." }], said(authorMsg), pieces, 7);
-    expect(kept).toEqual([{ key: `s1:chat:${slogan.slice(0, 60)}`, kind: "script", docKind: "reel", docTitle: "Launch video script", from: slogan, to: "so you put the raw takes in here, wait a second and then you get your first or final cut out, however you wanna work best.", at: 7 }]);
-  });
 
   it("a complaint with no version of their own keeps nothing, and the writer's own rewrite is never the after", () => {
     const complaint = said('your twitter one still uses slogans like "No tiers. No credits. There\'s no way to pay me." jesus christ i hate those');

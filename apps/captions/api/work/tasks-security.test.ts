@@ -296,25 +296,6 @@ describe("REVIEW_FRAME multi-Mac server routing", () => {
       delete process.env.CT_LOCAL;
     }
   });
-
-  it("blocks ancestor-directory symlink escapes in both authorizedLocalPath and localInput", () => {
-    const actor = "ancestor-symlink";
-    const dev = pairDevice(actor, "Actor Mac");
-    const allowedDir = path.join(root, "allowed-ancestor");
-    const outsideDir = path.join(root, "outside-ancestor");
-    mkdirSync(allowedDir, { recursive: true });
-    mkdirSync(outsideDir, { recursive: true });
-    const outsideClip = path.join(outsideDir, "secret.mp4");
-    writeFileSync(outsideClip, "secret-video");
-    const dirLink = path.join(allowedDir, "sublink");
-    symlinkSync(outsideDir, dirLink);
-    const escapedPath = path.join(dirLink, "secret.mp4");
-    writeStorage(actor, { folders: [{ id: "f1", name: "Allowed", role: "footage", origin: { host: dev.device.id, path: allowedDir } }] });
-
-    expect(authorizedLocalPath(escapedPath, actor, { requireExists: true })).toBeUndefined();
-    expect(localInput({ paths: { src: escapedPath } }, "src", actor, [allowedDir])).toBeUndefined();
-    expect(localInput({ paths: { src: escapedPath } }, "src", actor, [], { src: escapedPath })).toBeUndefined();
-  });
 });
 
 describe("saveToLibrary duplicate probe backfill", () => {

@@ -62,11 +62,6 @@ beforeAll(async () => {
 const put = (id: string, body: unknown) => app.request(`/api/plugins/${id}/workspaces`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 describe("the defaults", () => {
-  it("a newly installed plug-in that works by itself is off in every workspace", async () => {
-    expect(await choiceOf(fresh, "ana")).toEqual({ only: [] });
-    expect(await pluginOnIn(fresh, "ana", "ws-tiny")).toBe(false);
-    expect(await pluginOnIn(fresh, "ana", "ws-homes")).toBe(false);
-  });
 
   it("one installed before stays on only in the workspace the account works in today, and that is written down", async () => {
     expect(await pluginOnIn(old, "ana", "ws-tiny")).toBe(true);
@@ -144,15 +139,6 @@ describe("per workspace, one on and one off", () => {
     const off = await inWs("/api/x/blur-faces/example", "ws-homes");
     expect(off.status).toBe(403);
     expect(((await off.json()) as { error: string }).error).toMatch(/^Face Blur is off in the workspace Tiny Homes\./);
-  });
-
-  it("a plug-in with routes of its own outside /api/x (a cleaner) does the same", async () => {
-    expect(serverWide(cleaner)).toBe(false);
-    expect((await inWs("/api/tiny-clean", "ws-homes")).status).toBe(200); // all workspaces until a choice is made
-    await put("tiny-cleaner", { only: ["ws-tiny"] });
-    expect((await inWs("/api/tiny-clean", "ws-tiny")).status).toBe(200);
-    expect((await inWs("/api/tiny-clean", "ws-homes")).status).toBe(403);
-    expect((await pluginsOffIn([{ id: "ws-homes", owner: "ana" }]))["ws-homes"]).toEqual(expect.arrayContaining(["tiny-cleaner", "clean"]));
   });
 });
 

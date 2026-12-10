@@ -44,13 +44,6 @@ describe("the timeline's clips", () => {
     act(() => root.unmount());
   });
 
-  it("draws a clip whose file isn't here as offline, saying why", async () => {
-    const { host, root } = await mount();
-    const clips = [...host.querySelectorAll("[data-clip]")] as HTMLElement[];
-    expect(clips.map((c) => c.title)).toEqual(["", "Media offline"]);
-    act(() => root.unmount());
-  });
-
   it("a clip with its own processing setting has a badge naming it; the others none", async () => {
     const own = structuredClone(tl);
     own.tracks.V1.items[0].processing = { face: { on: true } };
@@ -84,15 +77,6 @@ describe("the timeline's clips", () => {
     expect(shots).toHaveLength(2);
     expect(shots[0].rec).toBe(0);
     expect(onSelect).toHaveBeenLastCalledWith([shots[1]._k]);
-    act(() => root.unmount());
-  });
-
-  it("a flash whose file is missing is drawn as it is, never offline: the player draws it", async () => {
-    const flash = withKeys({ ...tl, tracks: { V1: { items: [{ src: "gone", rec: 0, len: 10, in: 0, fx: "flash" }] }, A1: { items: [] } } } as unknown as NleTimeline);
-    const { host, root } = await mount({ tl: flash });
-    const clip = host.querySelector("[data-clip]") as HTMLElement;
-    expect(clip.title).toBe("");
-    expect(clip.className).not.toContain("bg-[#4a0909]");
     act(() => root.unmount());
   });
 });

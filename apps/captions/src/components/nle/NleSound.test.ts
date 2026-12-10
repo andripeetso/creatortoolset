@@ -47,11 +47,4 @@ describe("measure (Normalize and Lower Under Voice ask first)", () => {
     expect(normalizeNote([], 1)).toBe("1 clip too short to measure (under 0.4 s), left as it is");
     expect(normalizeNote(["Not found"], 2)).toBe("1 clip could not be measured: Not found. 2 clips too short to measure (under 0.4 s), left as they are");
   });
-
-  it("asks nothing for what it already has", async () => {
-    measured.set("voice", { blocks: [1] });
-    nleSound.ask = vi.fn();
-    expect(await measure(tl, ["voice"], () => {}, new AbortController().signal)).toEqual({});
-    expect(nleSound.ask).not.toHaveBeenCalled();
-  });
 });

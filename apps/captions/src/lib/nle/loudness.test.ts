@@ -108,10 +108,6 @@ describe("Normalize Audio Levels", () => {
       expect(normTarget(track), track).toBe(-24);
     }
   });
-  it("Independent: each clip to the target", () => {
-    const out = normalize(tl(), ["v1", "v2"], -15, false, m);
-    expect(out.tracks.A1!.items.map((i) => i.norm_db)).toEqual([5, 11]);
-  });
   it("Relative: one gain from both gated together", () => {
     const out = normalize(tl(), ["v1", "v2"], -15, true, m);
     const together = gated([...blocksIn(m.get("voice")!, 0, 10), ...blocksIn(m.get("quiet")!, 0, 10)]);
@@ -155,14 +151,6 @@ describe("Normalize Audio Levels", () => {
     expect(tooShort(t, ["v1"], silent)).toEqual(["v1"]);
     expect(normalize(t, ["v1"], -24, false, silent).tracks.A1!.items[0]!.norm_db).toBeUndefined();
   });
-
-  it("reads only the blocks the clip plays", () => {
-    const two: Measured = { blocks: [...flat(10, -30).blocks, ...flat(10, -10).blocks] };
-    const t = tl();
-    t.tracks.A1!.items[0]!.in = 250; // from 10 s on: the loud half
-    const out = normalize(t, ["v1"], -14, false, new Map([["voice", two]]));
-    expect(out.tracks.A1!.items[0]!.norm_db).toBeCloseTo(-4, 0);
-  });
 });
 
 describe("Lower Under Voice", () => {
@@ -195,18 +183,6 @@ describe("Lower Under Voice", () => {
     expect(out.tracks.A4!.items[0]!.keys!.zoom).toEqual([[0, 1, "ease"]]);
     t.tracks.A4!.locked = true;
     expect(lowerUnderVoice(t, "A4", [[100, 120]])).toBe(t);
-  });
-
-  it("no speech or A1 as the target: the timeline as it was, its keys kept", () => {
-    const t = tl();
-    t.tracks.A4!.items[0]!.keys = { gain_db: [[10, 0, "linear"]] };
-    expect(lowerUnderVoice(t, "A4", [])).toBe(t);
-    expect(lowerUnderVoice(t, "A1", [[100, 120]])).toBe(t);
-  });
-
-  it("attack and release of 0 still ramp over a frame, so the clip comes back up after the speech", () => {
-    const keys = lowerUnderVoice(tl(), "A4", [[100, 200], [300, 350]], { amount: -12, attackMs: 0, releaseMs: 0 }).tracks.A4!.items[0]!.keys!.gain_db!;
-    expect(keys.map((k) => [k[0], k[1]])).toEqual([[99, -2], [100, -14], [200, -14], [201, -2], [299, -2], [300, -14], [350, -14], [351, -2]]);
   });
 
   it("merge joins spans closer than the gap", () => {

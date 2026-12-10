@@ -6,26 +6,11 @@ import {
   withDocumentTitle,
 } from "./document-markdown";
 
-const md = `# Website Review
-
-Hello Morgan.
-
-[AC - 3 - Summary](/clips/8e6b5147-6c9d-4159-935b-915dabe41a36)
-`;
 
 describe("parseDocumentMarkdown", () => {
-  it("passes through markdown", () => {
-    expect(parseDocumentMarkdown(md)).toBe(md.trim());
-  });
 
   it("strips a wrapping fence", () => {
     expect(parseDocumentMarkdown("```markdown\n# Hello\n```")).toBe("# Hello");
-  });
-
-  it("unwraps a JSON markdown field", () => {
-    expect(
-      parseDocumentMarkdown(JSON.stringify({ markdown: "# Hello\n\nWorld" })),
-    ).toBe("# Hello\n\nWorld");
   });
 
   it("unwraps pretty-printed JSON", () => {

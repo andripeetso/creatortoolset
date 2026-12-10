@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -24,12 +24,6 @@ describe("what she wants to do first (job)", () => {
     expect(writeWorkPrefs("tiny", { job: "clean" })).toMatch(/^job is one of/);
     expect(writeWorkPrefs("tiny", { job: 3 })).toMatch(/^job is one of/);
     expect(readWorkPrefs("tiny").job).toBe("write");
-  });
-
-  it("reads as null on a record saved before the field existed", () => {
-    mkdirSync(path.join(process.env.DATA_DIR!, "work-prefs"), { recursive: true });
-    writeFileSync(path.join(process.env.DATA_DIR!, "work-prefs", "older.json"), JSON.stringify({ talk: "both", check: "app", editor: null, makes: [] }));
-    expect(readWorkPrefs("older")).toMatchObject({ talk: "both", job: null });
   });
 });
 

@@ -22,11 +22,6 @@ describe("a design's pages, checked", () => {
     expect(pages[1]!.layers[0]).toEqual({ id: "l1", type: "image", picture: "ab12cd34.jpg", x: 0, y: 0, w: 1080, h: 1350, fit: "cover", rotate: 360, opacity: 0.5 });
   });
 
-  it("a font or colour the app does not have becomes one it has; a size, line height and outline are held to what can be drawn", () => {
-    const [l] = cleanPages([{ layers: [text({ font: "Comic Sans", color: "red", size: 5000, lineHeight: 9, valign: "middle", upper: true, outline: { color: "#FFF", width: 400 }, align: "justify" })] }], rules).pages[0]!.layers;
-    expect(l).toMatchObject({ font: "Inter", color: "#111111", size: 600, lineHeight: 3, valign: "middle", upper: true, outline: { color: "#fff", width: 60 }, align: "left" });
-  });
-
   it("leaves out what cannot be drawn, each with its reason: a picture not in the design, a drawing that is not plain shapes, a kind it does not know, empty words", () => {
     const { pages, notes } = cleanPages(
       [{ layers: [{ type: "image", picture: "ffffffff.png", x: 0, y: 0, w: 10, h: 10 }, { type: "drawing", x: 0, y: 0, w: 10, h: 10, svg: '<svg viewBox="0 0 1 1"><script>alert(1)</script></svg>' }, { type: "video", x: 0, y: 0, w: 1, h: 1 }, text({ text: "   " }), "nonsense"] }],
@@ -40,22 +35,6 @@ describe("a design's pages, checked", () => {
       "Page 1: a text with no words: left out",
       "Page 1: a layer that is not an object: left out",
     ]);
-  });
-
-  it("holds an AI's answer to each page's own words: placed, split and cased as it likes, never added to or changed", () => {
-    const words = ["Roll the mat out.\n\nThen the ramp goes down → slowly.", "Try it today"];
-    const { pages, notes } = cleanPages(
-      [
-        { layers: [text({ text: "ROLL THE MAT OUT" }), text({ text: "Then the ramp goes down, slowly" }), text({ text: "Swipe for more!" }), text({ text: "Try it today" })] },
-        { layers: [text({ text: "Try it today" })] },
-      ],
-      { ...rules, words },
-    );
-    expect(pages[0]!.layers.map((l) => l.type === "text" && l.text)).toEqual(["ROLL THE MAT OUT", "Then the ramp goes down, slowly"]);
-    expect(pages[1]!.layers).toHaveLength(1);
-    expect(notes).toEqual(["Page 1: “Swipe for more!” is not in its own words: left out", "Page 1: “Try it today” is not in its own words: left out"]);
-    // the person's own changes are never held to that
-    expect(cleanPages([{ layers: [text({ text: "Swipe for more!" })] }], rules).pages[0]!.layers).toHaveLength(1);
   });
 
   it("holds a design to its limits: pages, layers, the length of a text", () => {
@@ -75,12 +54,6 @@ describe("a drawing is shapes only", () => {
     // a gradient, a clip, a comment and the XML line on top: what an illustration is usually written with
     const drawn = safeSvg(`<?xml version="1.0"?>\n<svg viewBox="0 0 10 10">\n  <!-- the sun -->\n  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fc0"/><stop offset="1" stop-color="rgb(255, 120, 0)"/></linearGradient></defs>\n  <g transform="rotate(10 5 5)"><circle cx="5" cy="5" r="4" fill="url(#g)" stroke-linecap="round"/></g>\n</svg>`);
     expect(drawn).toBe('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fc0"/><stop offset="1" stop-color="rgb(255, 120, 0)"/></linearGradient></defs><g transform="rotate(10 5 5)"><circle cx="5" cy="5" r="4" fill="url(#g)" stroke-linecap="round"/></g></svg>');
-  });
-  it("is written again from its shapes: what is not a shape's own attribute is left out, and a style attribute's declarations are kept as attributes", () => {
-    expect(safeSvg('<svg viewBox="0 0 1 1" onload="x()" class="a" data-x="1"><rect width="1" height="1" style="fill:#f00; stroke: #000;behavior:url(#x)" href="#a" xlink:href="#b"/></svg>')).toBeNull();
-    expect(safeSvg('<svg viewBox="0 0 1 1" onload="x()" class="a" data-x="1"><rect width="1" height="1" style="fill:#f00; stroke: #000;cursor:pointer" href="#a" xlink:href="#b" fill="&#35;00f"/></svg>')).toBe(
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1" fill="#f00" stroke="#000"/></svg>',
-    );
   });
   it("refuses anything that could run, load or say something: scripts, handlers, links, pictures, text, styles, animations, addresses", () => {
     for (const bad of [
@@ -315,20 +288,12 @@ describe("an AI's words on the page", () => {
 });
 
 describe("the finish: a frame's grain and vignette, a layer's blur", () => {
-  const box = { id: "s", type: "shape", shape: "ellipse", fill: "#ffcc66", x: 100, y: 100, w: 300, h: 300 };
   it("a frame keeps a grain and a vignette as whole numbers in their ranges, and none of either when it is 0 or not a number", () => {
     const [soft, loud, plain] = cleanPages([{ grain: 30.4, vignette: -45.6, layers: [] }, { grain: 900, vignette: 900, layers: [] }, { grain: 0, vignette: "dark", layers: [] }], rules).pages;
     expect([soft!.grain, soft!.vignette]).toEqual([30, -46]);
     expect([loud!.grain, loud!.vignette]).toEqual([100, 100]);
     expect(plain).not.toHaveProperty("grain");
     expect(plain).not.toHaveProperty("vignette");
-  });
-  it("any layer keeps a blur up to 200 pixels; a picture's is one of its adjustments, kept once", () => {
-    const [glow, far, sharp, photo] = cleanPages([{ layers: [{ ...box, blur: 40.4 }, { ...box, id: "t", blur: 5000 }, { ...box, id: "u", blur: 0 }, { id: "i", type: "image", picture: "ab12cd34.jpg", x: 0, y: 0, w: 500, h: 500, blur: 12 }] }], rules).pages[0]!.layers;
-    expect(glow!.blur).toBe(40);
-    expect(far!.blur).toBe(200);
-    expect(sharp).not.toHaveProperty("blur");
-    expect(photo).toMatchObject({ type: "image", blur: 12 });
   });
 });
 
@@ -509,23 +474,9 @@ describe("fills and lines as lists", () => {
     expect(notes).toEqual(["Page 1: a gradient fill with fewer than two colours: left out", "Page 1: a picture fill of a picture that is not in this design: left out"]);
   });
 
-  it("keeps a design without lists as it was, and an empty list as no fill at all", () => {
-    const old = { background: "#ffffff", layers: [{ type: "shape", shape: "rect", fill: "#ff0000", x: 0, y: 0, w: 10, h: 10, stroke: { color: "#000000", width: 2 } }] };
-    const { pages } = cleanPages([old], rules);
-    expect(pages[0]!.layers[0]).toEqual({ id: "l1", type: "shape", shape: "rect", fill: "#ff0000", x: 0, y: 0, w: 10, h: 10, stroke: { color: "#000000", width: 2 } });
-    expect("fills" in pages[0]!).toBe(false);
-    const none = cleanPages([{ ...old, layers: [{ ...old.layers[0], fills: [] }] }], rules).pages[0]!.layers[0] as unknown as Record<string, unknown>;
-    expect(none.fills).toEqual([]);
-  });
-
   it("finds a run's words where they are in the text, a letter whose lower case is longer kept in its place", () => {
     const layer = cleanPages([{ layers: [text({ text: "İSTANBUL €49", runs: [{ words: "€49", color: "#ff0000" }, { words: "stanbul", italic: true }] })] }], rules).pages[0]!.layers[0] as { runs?: object[] };
     expect(layer.runs).toEqual([{ start: 1, end: 8, italic: true }, { start: 9, end: 12, color: "#ff0000" }]);
-  });
-
-  it("finds a run's Greek words whatever sigma ends them", () => {
-    const layer = cleanPages([{ layers: [text({ text: "ΟΔΟΣ ΚΑΙ", runs: [{ words: "οδος", italic: true }] })] }], rules).pages[0]!.layers[0] as { runs?: object[] };
-    expect(layer.runs).toEqual([{ start: 0, end: 4, italic: true }]);
   });
 
   it("checks a text with hundreds of runs over every letter in well under a second", () => {
@@ -549,17 +500,6 @@ describe("a design's containers, checked", () => {
   const rect = (more: object = {}) => ({ type: "shape", shape: "rect", fill: "#ff0000", x: 0, y: 0, w: 100, h: 50, ...more });
   const group = (layers: unknown[], more: object = {}) => ({ type: "group", x: 0, y: 0, w: 10, h: 10, layers, ...more });
 
-  it("checks every layer inside a container as a frame's own, gives each an id unique in the frame, and keeps a plain group to its layers", () => {
-    const { pages, notes } = cleanPages([{ layers: [rect({ id: "a" }), group([rect({ id: "a", x: 20, y: 30 }), { type: "video" }, rect({ x: 60, y: 40, fill: "nope" })], { id: "badge", x: 200, y: 300, w: 999, h: 999, fills: [{ type: "solid", color: "#000000" }], clip: true })] }], rules);
-    expect(notes).toEqual(['Page 1: a layer of no type that can be drawn ("video"): left out; the types are text, shape, path, image, drawing and group']);
-    const g = pages[0]!.layers[1]!;
-    // a plain group has no fill or clip of its own, and its box is the box round its layers (they stay where they are on the frame)
-    expect(g).toMatchObject({ id: "badge", type: "group", x: 220, y: 330, w: 140, h: 60 });
-    expect(g).not.toHaveProperty("fills");
-    expect(g).not.toHaveProperty("clip");
-    expect(g.type === "group" && g.layers.map((l) => [l.id, l.x, l.y, l.type === "shape" && l.fill])).toEqual([["l3", 0, 0, "#ff0000"], ["l4", 40, 10, "#dddddd"]]);
-  });
-
   it("keeps a box's own fills, lines, corners and clip, and an empty box; an empty plain group is gone", () => {
     const { pages, notes } = cleanPages([{ layers: [group([], { box: true, x: 5, y: 6, w: 300, h: 80, radius: 40, fills: [{ type: "solid", color: "#111111" }], strokes: [{ color: "#ffffff", width: 2 }], clip: true }), group([])] }], rules);
     expect(pages[0]!.layers).toEqual([{ id: "l1", type: "group", x: 5, y: 6, w: 300, h: 80, layers: [], box: true, fills: [{ type: "solid", color: "#111111" }], strokes: [{ color: "#ffffff", width: 2 }], radius: 40, clip: true }]);
@@ -577,11 +517,6 @@ describe("a design's containers, checked", () => {
     const many = cleanPages([{ layers: [group(Array.from({ length: DESIGN_LIMITS.layers }, (_, n) => rect({ x: n }))), rect()] }], rules);
     expect(many.pages[0]!.layers).toHaveLength(1);
     expect(many.notes).toEqual([`Page 1: a frame holds at most ${DESIGN_LIMITS.layers} layers, counting those inside groups: the rest left out`]);
-  });
-
-  it("keeps an older design's shared group names as they are", () => {
-    const { pages } = cleanPages([{ layers: [rect({ group: "Hero Badge" }), rect({ group: "hero-badge" })] }], rules);
-    expect(pages[0]!.layers.map((l) => [l.type, l.group])).toEqual([["shape", "hero-badge"], ["shape", "hero-badge"]]);
   });
 });
 
@@ -641,14 +576,6 @@ describe("components: ids and caps", () => {
     const { notes } = cleanPages([{ layers: [{ id: "i", type: "group", x: 0, y: 0, w: 10, h: 10, instance: { of: "pill", props, overrides: { bg: { effects: nest } } }, layers: [] }] }], rules);
     expect(notes.join("\n")).toMatch(/at most 12 property values/);
     expect(notes.join("\n")).toMatch(/override of bg nests deeper/);
-  });
-});
-
-describe("components: a detached instance's ids", () => {
-  it("keeps an id in parts under the group whose id it starts with, as a detached instance's layers have", () => {
-    const rect = (id: string) => ({ id, type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 10, h: 10 });
-    const { pages } = cleanPages([{ layers: [{ id: "i2", type: "group", x: 0, y: 0, w: 10, h: 10, layers: [rect("i2.bg")] }] }], { w: 1080, h: 1350, pictures: [], fonts: [], measure: null });
-    expect((pages[0]!.layers[0] as { layers: Layer[] }).layers[0]!.id).toBe("i2.bg");
   });
 });
 

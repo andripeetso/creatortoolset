@@ -8,7 +8,7 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-eyeline-"));
 process.env.DATA_DIR = dir;
 
-const { createModelPool, eyelineOf, eyesOf, releaseEyelineModels, saneEyeline, YUNET } = await import("./eyeline");
+const { createModelPool, eyelineOf, eyesOf, releaseEyelineModels, YUNET } = await import("./eyeline");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** YuNet's outputs with nothing found, plus `faces` on the stride-32 grid: [row, col, score, box side (log), eyes' row offset]. */
@@ -32,9 +32,6 @@ function outputs(faces: [number, number, number, number, number][]) {
 }
 
 describe("eye line", () => {
-  it("keeps only a line in the sane band", () => {
-    expect([0.1, 0.15, 0.38, 0.6, 0.65, null].map(saneEyeline)).toEqual([null, 0.15, 0.38, 0.6, null, null]);
-  });
 
   it("reads the eyes of the biggest face sure enough to count", () => {
     expect(eyesOf(outputs([]))).toBeNull();

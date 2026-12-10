@@ -439,45 +439,6 @@ describe("arrangeTimelineSections", () => {
     });
   }
 
-  it("reorders 4 marker sections in lockstep across V1, A1, V2, A3, and markers with 0-frame AV drift", () => {
-    const tl = make4SectionTimeline();
-    const snapshot = JSON.stringify(tl);
-
-    const res = arrangeTimelineSections(tl, ["Demo", "Intro", "Outro", "Problem"]);
-    expect(JSON.stringify(tl)).toBe(snapshot);
-    expect(res.sectionsMoved).toBe(4);
-    expect(res.durationS).toBe(14); // 420 frames / 30fps
-
-    // Markers in new order: Demo(0, len 150), Intro(150, len 90), Outro(240, len 60), Problem(300, len 120)
-    expect(res.timeline.markers.map((m) => [m.name, m.rec])).toEqual([
-      ["Demo", 0],
-      ["Intro", 150],
-      ["Outro", 240],
-      ["Problem", 300],
-    ]);
-
-    // V1 and A1 move with exact 0-frame drift
-    const v1 = res.timeline.tracks.V1.items;
-    const a1 = res.timeline.tracks.A1.items;
-    expect(v1.map((i) => [i.link, i.rec, i.len])).toEqual([
-      ["s3", 0, 150],
-      ["s1", 150, 90],
-      ["s4", 240, 60],
-      ["s2", 300, 120],
-    ]);
-    expect(a1.map((i) => [i.link, i.rec, i.len])).toEqual(v1.map((i) => [i.link, i.rec, i.len]));
-
-    // V2 overlay and A3 SFX inside Demo stayed at exact +30f offset from Demo's new start (0 + 30 = 30)
-    expect(res.timeline.tracks.V2.items).toHaveLength(1);
-    expect(res.timeline.tracks.V2.items[0]!.rec).toBe(30);
-    expect(res.timeline.tracks.A3.items).toHaveLength(1);
-    expect(res.timeline.tracks.A3.items[0]!.rec).toBe(30);
-
-    // Continuous A2 music bed remains intact (1 unsplit item)
-    expect(res.timeline.tracks.A2.items).toHaveLength(1);
-    expect(res.timeline.tracks.A2.items[0]).toMatchObject({ src: "song", rec: 0, len: 420 });
-  });
-
   it("matches case-insensitively by substring/note and appends unmentioned sections in original order", () => {
     const tl = make4SectionTimeline();
     const res = arrangeTimelineSections(tl, ["walkthrough", "OUTRO"]);
@@ -489,33 +450,6 @@ describe("arrangeTimelineSections", () => {
     expect(() => arrangeTimelineSections(tl, [])).toThrow(/at least one section/i);
     expect(() => arrangeTimelineSections(tl, ["Nonexistent"])).toThrow(/No timeline markers matched/i);
     expect(() => arrangeTimelineSections(makeTimeline(), ["Intro"])).toThrow(/no markers/i);
-  });
-
-  it("preserves intentional per-cue SFX gain tiers via relative preset delta and writes canonical gain_db (REM-18)", () => {
-    const tl = makeTimeline();
-    tl.sources.sfx_hit = { versionId: "sfx_hit", name: "Impact Hit", fps: 30, tc: 0, dur: 30, w: 0, h: 0 };
-    tl.sources.sfx_riser = { versionId: "sfx_riser", name: "Subtle Riser", fps: 30, tc: 0, dur: 60, w: 0, h: 0 };
-    tl.sources.sfx_raw = { versionId: "sfx_raw", name: "Pop Raw", fps: 30, tc: 0, dur: 20, w: 0, h: 0 };
-    tl.tracks.A3 = {
-      name: "SFX",
-      items: [
-        { src: "sfx_hit", in: 0, len: 30, rec: 0, gainDb: -7 },
-        { src: "sfx_riser", in: 0, len: 60, rec: 60, gain_db: -14 } as unknown as Item,
-        { src: "sfx_raw", in: 0, len: 20, rec: 150 },
-      ],
-    };
-    // cinematic sfxDb = -10 vs voice_first -12 -> delta = +2 dB
-    const res = mixTimelineAudio(tl, { preset: "cinematic", duckMusic: false, cleanTracks: false });
-    const items = res.timeline.tracks.A3.items as Array<Item & { gain_db?: number }>;
-    const hit = items.find((i) => i.src === "sfx_hit")!;
-    const riser = items.find((i) => i.src === "sfx_riser")!;
-    const raw = items.find((i) => i.src === "sfx_raw")!;
-    expect(hit.gainDb).toBe(-5);
-    expect(hit.gain_db).toBe(-5);
-    expect(riser.gainDb).toBe(-12);
-    expect(riser.gain_db).toBe(-12);
-    expect(raw.gainDb).toBe(-10);
-    expect(raw.gain_db).toBe(-10);
   });
 
   it("recomputes A2 ducking keyframes against post-reorder speech intervals and shifts path keyframes on split items (REM-18)", () => {

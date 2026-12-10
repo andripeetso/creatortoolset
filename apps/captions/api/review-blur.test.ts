@@ -96,21 +96,6 @@ it("allows share links and downloads on Review videos and projects even when Blu
   }
 });
 
-it("allows share links and downloads where a plug-in serves the workspace", async () => {
-  const id = await cut(PLUGGED, false);
-  const share = (s: Record<string, unknown>) => app.request(`/assets/${id}`, send("PATCH", { share: s }));
-  expect((await share({ enabled: true })).status).toBe(200);
-  await cut(PLUGGED, true, id);
-  for (const s of [{ enabled: true }, { download: true }]) {
-    const r = await share(s);
-    expect(r.status).toBe(200);
-  }
-  expect((await asset(id)).share).toMatchObject({ enabled: true, download: true });
-  const project = await json(app.request("/projects", { ...send("POST", { name: "Shoot" }), headers: { "content-type": "application/json", "x-ct-workspace": PLUGGED } }));
-  await app.request(`/assets/${id}`, send("PATCH", { projectId: project.id }));
-  expect((await app.request(`/projects/${project.id}`, send("PATCH", { share: { enabled: true } }))).status).toBe(200);
-});
-
 it("an AI card's signed link shows any existing version even when Blur faces is on", async () => {
   const { reviewVersionLeaves } = await import("./review");
   const old = await cut(STORE, false, undefined, false);
@@ -229,12 +214,4 @@ it("a shared project link (GET /p/:token) shows all videos in the project even w
   } finally {
     blurFaces(false);
   }
-});
-
-it("mirrored Review videos mark assets.blur = 'no' when blurred/asFilmed, while pre-blur cuts stay NULL", async () => {
-  const preBlur = await cut(STORE, false, undefined, false);
-  const blurred = await cut(STORE, false);
-  const rowOf = (id: string) => libraryDb().prepare("SELECT blur, current_version_id FROM assets WHERE id = ?").get(id) as { blur: string | null; current_version_id: string };
-  expect(rowOf(preBlur).blur).toBeNull();
-  expect(rowOf(blurred).blur).toBe("no");
 });

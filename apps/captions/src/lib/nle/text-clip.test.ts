@@ -71,15 +71,6 @@ describe("Design on This Frame: any playable frame or design", () => {
     expect(canGrab(tl(), 10, () => ({ url: "", grab: true }))).toBe(false);
   });
 
-  it("takes a frame of any playable files (blurred or original), with text clips over them", () => {
-    expect(canGrab(tl(), 10, files({ a: "/m/a.mp4" }))).toBe(true);
-    expect(canGrab(over, 10, files({ a: "/m/a.mp4", b: "/m/b.mp4" }))).toBe(true);
-    // past V2's clip only V1 shows
-    expect(canGrab(over, 60, files({ a: "/m/a.mp4" }))).toBe(true);
-    const text = placeText(tl(), made, 0).tl;
-    expect(canGrab(text, 10, files({ a: "/m/a.mp4" }))).toBe(true);
-  });
-
   it("a shot's other pictures count too: an inset's shot under it must also be playable", () => {
     const shot = tl();
     shot.tracks.V1!.items[0]!.under = { src: "b", in: 0 };

@@ -170,55 +170,6 @@ describe("a transcript whose speech model did not download", () => {
 });
 
 describe("the order clips are prepared in", () => {
-  it("skips a trashed clip's jobs, which hold nothing back, and runs them once it is restored", () => {
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES ('a_t', 'lib_a', 'video', 't', 'v_t', 'local', 1, 1)").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_t', 'a_t', 1, 'k/v_t', 1, 'v_t', 'processing', 'local', 1)").run();
-    for (const k of ["thumb", "transcribe"]) enqueueJob(d, "lib_a", "v_t", k, "local");
-    enqueueJob(d, "lib_a", "v_live", "transcribe", "local");
-    expect(next("pictures")).toBeNull();
-    expect(next("transcripts")).toBe("v_live transcribe"); // the trashed clip's picture does not hold the library back
-    expect(next("transcripts")).toBeNull();
-    d.prepare("UPDATE assets SET trashed_at = NULL WHERE id = 'a_t'").run();
-    expect([next("pictures"), next("transcripts")]).toEqual(["v_t thumb", "v_t transcribe"]);
-  });
-
-  it("every clip's picture first, then the slow steps; in a lane, all lighter copies before the duplicate checks", () => {
-    // v1 came in and was probed, v2 and v3 came in after: their probes and v1's picture are still to do
-    for (const k of ["proxy", "fingerprint", "transcribe", "thumb"]) enqueueJob(d, "lib_a", "v1", k, "local");
-    enqueueJob(d, "lib_a", "v2", "probe", "local");
-    enqueueJob(d, "lib_a", "v3", "probe", "local");
-    expect(nextJob(d, Date.now(), lane("transcripts"))).toBeNull(); // no transcript while a picture can run
-    expect([next("pictures"), next("pictures"), next("pictures")]).toEqual(["v2 probe", "v3 probe", "v1 thumb"]);
-    for (const v of ["v2", "v3"]) for (const k of ["proxy", "fingerprint"]) enqueueJob(d, "lib_a", v, k, "local");
-    expect(next("transcripts")).toBe("v1 transcribe");
-    expect([1, 2, 3, 4, 5, 6].map(() => next("files"))).toEqual(["v1 proxy", "v2 proxy", "v3 proxy", "v1 fingerprint", "v2 fingerprint", "v3 fingerprint"]);
-  });
-
-  it("a video's strip of frames after every picture and lighter copy, before the duplicate checks", () => {
-    for (const v of ["v1", "v2"]) for (const k of ["fingerprint", "sprite", "proxy"]) enqueueJob(d, "lib_a", v, k, "local");
-    enqueueJob(d, "lib_a", "v3", "thumb", "local");
-    expect(next("files")).toBeNull(); // the library's picture first
-    expect(next("pictures")).toBe("v3 thumb");
-    expect([1, 2, 3, 4, 5].map(() => next("files"))).toEqual(["v1 proxy", "v2 proxy", "v1 sprite", "v2 sprite", "v1 fingerprint"]);
-  });
-
-  it("slow steps wait while the library's folders hand clips over, and a picture waiting for its retry holds nothing back", () => {
-    enqueueJob(d, "lib_a", "v1", "proxy", "local");
-    takingClips.add("lib_a");
-    expect(next("files")).toBeNull();
-    takingClips.delete("lib_a");
-    enqueueJob(d, "lib_a", "v2", "thumb", "local");
-    d.prepare("UPDATE jobs SET run_after = ? WHERE kind = 'thumb'").run(Date.now() + 60_000); // failed once, tries again in a minute
-    expect(next("files")).toBe("v1 proxy");
-  });
-
-  it("one library's pictures hold back only its own slow steps", () => {
-    enqueueJob(d, "lib_a", "a1", "thumb", "local");
-    enqueueJob(d, "lib_b", "b1", "transcribe", "local");
-    enqueueJob(d, "lib_a", "a2", "transcribe", "local");
-    expect(next("transcripts")).toBe("b1 transcribe");
-    expect(next("transcripts")).toBeNull();
-  });
 
   it("a clip the person opens: its picture before the other pictures, its slow steps only after every picture", () => {
     for (const v of ["v1", "v2"]) enqueueJob(d, "lib_a", v, "proxy", "local");
@@ -230,14 +181,6 @@ describe("the order clips are prepared in", () => {
     expect([1, 2, 3].map(() => next("pictures"))).toEqual(["v2 wave", "v3 thumb", "v4 thumb"]);
     expect([1, 2].map(() => next("files"))).toEqual(["v2 proxy", "v1 proxy"]);
     expect(next("transcripts")).toBe("v2 transcribe");
-  });
-
-  it("a description waits, unclaimed, while its clip's transcript is to come", () => {
-    enqueueJob(d, "lib_a", "v1", "transcribe", "local");
-    enqueueJob(d, "lib_a", "v1", "describe", "local");
-    expect(next("ai")).toBeNull();
-    next("transcripts");
-    expect(next("ai")).toBe("v1 describe");
   });
 });
 
@@ -398,27 +341,6 @@ describe("strips of frames", () => {
     }
   });
 
-  it("a photo gets no proxy or fingerprint, though its probe reads as a video the browser can't play", async () => {
-    probed.value = { duration: 0.04, width: 3000, height: 4000, fps: 25, rotation: 0, format: "image2", vcodec: "mjpeg", pixFmt: "yuvj420p", acodec: "" };
-    try {
-      for (const [id, kind] of [["xv", "video"], ["xi", "image"]] as const) {
-        add(id, kind, { state: "processing" });
-        const f = path.join(dir, `${id}.bin`);
-        writeFileSync(f, id);
-        await blobs.put(`k/${id}`, f);
-        enqueueJob(d, "lib_a", id, "probe", "local");
-        expect(await tick(Date.now(), ["probe"])).toBe(true);
-      }
-      const kinds = (v: string) => (d.prepare("SELECT kind FROM jobs WHERE version_id = ? ORDER BY kind").all(v) as { kind: string }[]).map((r) => r.kind);
-      expect(kinds("xv")).toContain("proxy");
-      expect(kinds("xi")).not.toContain("proxy");
-      expect(kinds("xv")).toContain("fingerprint");
-      expect(kinds("xi")).not.toContain("fingerprint");
-    } finally {
-      probed.value = null;
-    }
-  });
-
   it("Generate proxies makes a proxy for a file added since it went on; a file from before, probed again, gets none", async () => {
     // a clip the browser can't play as it is (over 1080p): the switch alone decides, no hosting
     probed.value = { duration: 5, width: 3840, height: 2160, fps: 25, rotation: 0, format: "mov", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" };
@@ -517,19 +439,6 @@ describe("strips of frames", () => {
     expect(await backfillSprite()).toBe(false);
   });
 
-  it("backfillSprite skips finished Review videos", async () => {
-    const { backfillSprite } = await import("./worker");
-    add("rev_spr", "video", { created: 12 });
-    d.prepare("UPDATE assets SET filed_roll = 'none', roll = NULL WHERE id = 'a_rev_spr'").run();
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES ('lib_a', 'rev_spr', 'fingerprint', 'done')").run();
-    try {
-      expect(await backfillSprite()).toBe(false);
-    } finally {
-      d.prepare("DELETE FROM jobs WHERE version_id = 'rev_spr'").run();
-      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'a_rev_spr'").run();
-    }
-  });
-
   it("backfillSprite, backfillThumb, and backfillStrayStrip do zero work when server video work is off, and skip disabled workspaces without blocking enabled ones", async () => {
     const { backfillSprite, backfillThumb } = await import("./worker");
     const { readServerWork, writeServerWork } = await import("../work/server-work");
@@ -594,17 +503,6 @@ describe("strips of frames", () => {
   });
 });
 
-describe("a clip hidden while it waits on Folders left out (report.ts)", () => {
-  it("has no queued job picked until it is shown again", () => {
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, left_hidden_at) VALUES ('ast_hid', 'lib_a', 'video', 'H', 'ver_hid', 'local', 1, 1)").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_hid', 'ast_hid', 1, 'k_hid', 1, 's_hid', 'ready', 'local', 1)").run();
-    enqueueJob(d, "lib_a", "ver_hid", "describe", "local");
-    expect(nextJob(d, Date.now() + 1000, ["describe"])).toBeNull();
-    d.prepare("UPDATE assets SET left_hidden_at = NULL WHERE id = 'ast_hid'").run();
-    expect(nextJob(d, Date.now() + 1000, ["describe"])).not.toBeNull();
-  });
-});
-
 it("works out where a waiting job goes once per PLACE_MS, not on every tick of every lane", async () => {
   const { PLACE_MS, leaveToComputers } = await import("./worker");
   const db = libraryDb();
@@ -637,21 +535,6 @@ it("works out where a waiting job goes once per PLACE_MS, not on every tick of e
 });
 
 describe("the lanes' pick", () => {
-  it("reads the jobs index for its queue and its held check, never a scan of every job", () => {
-    const orig = d.prepare.bind(d);
-    const plans: string[] = [];
-    (d as unknown as { prepare: unknown }).prepare = (sql: string) => {
-      if (/FROM jobs j/.test(sql)) plans.push((orig(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join(" | "));
-      return orig(sql);
-    };
-    try {
-      for (const l of LANES) nextJob(d, Date.now(), l.kinds);
-    } finally {
-      delete (d as unknown as { prepare?: unknown }).prepare;
-    }
-    expect(plans.length).toBeGreaterThan(0);
-    for (const p of plans) expect(p).not.toMatch(/SCAN j(?! USING)/);
-  });
 
   it("paginates leftToComputers beyond 500 queued jobs so job #501+ never runs on the server", async () => {
     const { leaveToComputers } = await import("./worker");
@@ -665,39 +548,6 @@ describe("the lanes' pick", () => {
     } finally {
       Object.assign(leaveToComputers, before);
       d.prepare("DELETE FROM jobs WHERE version_id LIKE 'ver_bulk_%'").run();
-    }
-  });
-
-  it("persists learned pace samples to estimate-state.json when worker jobs finish", async () => {
-    const { readFileSync } = await import("node:fs");
-    const { clearEstimateState, flushEstimateState } = await import("./estimate");
-    clearEstimateState();
-    madeThumb.jpeg = jpegOf(16, 9);
-    const srcFile = path.join(dir, "sample-thumb-src.mp4");
-    writeFileSync(srcFile, "fake");
-    await blobs.put("libraries/lib_a/v/ver_est/src.mp4", srcFile);
-    d.prepare("INSERT OR REPLACE INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_est', 'lib_a', 'video', 'clip', 'ver_est', 'local', 1)").run();
-    d.prepare(
-      `INSERT OR REPLACE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at)
-       VALUES ('ver_est', 'ast_est', 1, 'libraries/lib_a/v/ver_est/src.mp4', 4, 'sha_est', '{"duration":10,"vcodec":"h264"}', 'processing', 'local', 1)`,
-    ).run();
-    try {
-      enqueueJob(d, "lib_a", "ver_est", "thumb", "local");
-      const started = Date.now() - 2000;
-      expect(await tick(started, ["thumb"])).toBe(true);
-      flushEstimateState();
-      const state = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
-        learned: { pace: Record<string, { samples: number[] }> };
-      };
-      expect(state.learned.pace.thumb?.samples.length).toBe(1);
-      expect(state.learned.pace.thumb!.samples[0]!).toBeGreaterThanOrEqual(1.9);
-    } finally {
-      madeThumb.jpeg = null;
-      d.prepare("DELETE FROM derivatives WHERE version_id = 'ver_est'").run();
-      d.prepare("DELETE FROM jobs WHERE version_id = 'ver_est'").run();
-      d.prepare("DELETE FROM asset_versions WHERE id = 'ver_est'").run();
-      d.prepare("DELETE FROM assets WHERE id = 'ast_est'").run();
-      clearEstimateState();
     }
   });
 

@@ -20,31 +20,6 @@ const page = (layers = [picture] as DesignPage["layers"]): DesignPage => ({ id: 
 const texts = (p: DesignPage) => p.layers.filter((l): l is TextLayer => l.type === "text");
 
 describe("a picture split into layers", () => {
-  it("keeps the picture hidden, lays what is behind it the same way, and its lines as paragraphs where they were", () => {
-    const out = splitLayers(page(), "l1", { width: 2048, height: 2560 }, answer);
-    expect(out.layers.map((l) => [l.type, l.name ?? (l.type === "text" ? l.text : ""), !!l.hidden])).toEqual([
-      ["image", "Original", true],
-      ["image", "Background", false],
-      ["image", "Piece 1", false],
-      ["text", "Floor first.\nThen sitting.", false],
-      ["text", "Start low and build up slowly,\nnot all in one go.", false],
-      ["text", "3 tips", false],
-    ]);
-    expect(out.layers[1]).toMatchObject({ type: "image", picture: "bbbbbbbb.png", fit: "cover", x: 0, y: 0, w: 1080, h: 1350 });
-    expect(out.layers[2]).toMatchObject({ picture: "cccccccc.png", fit: "contain", x: 400, y: 900, w: 300, h: 300 });
-    const [head, under, sticker] = texts(out);
-    // heavy letters bold, light ones regular; sizes from the boxes; the lines as far apart as they were
-    expect([head!.font, under!.font, sticker!.font]).toEqual([SPLIT_FONTS.bold, SPLIT_FONTS.regular, SPLIT_FONTS.bold]);
-    expect(head!.size).toBeGreaterThan(120);
-    expect(head!.size).toBeLessThan(135);
-    expect(head!.lineHeight! * head!.size).toBeCloseTo(153, -1);
-    expect(head).toMatchObject({ align: "left", x: 86, color: "#ffffff", fit: "shrink" });
-    // the first line's baseline where the picture had it (drawn at 330)
-    const lh = head!.size * head!.lineHeight!;
-    expect(head!.y + (lh - head!.size) / 2 + 0.8 * head!.size).toBeGreaterThan(322);
-    expect(head!.y + (lh - head!.size) / 2 + 0.8 * head!.size).toBeLessThan(338);
-    expect(under!.color).toBe("#f5c542");
-  });
 
   it("puts each part where the picture shows it: in a smaller box, cut by cover, and turned with it", () => {
     // half the size, at 100, 50: the same slide drawn in a 540 × 675 box

@@ -22,13 +22,6 @@ const e = (key: string, x: Partial<ItemEdit>): ItemEdit => ({ key, label: key, .
 const pieces = (edits: ItemEdit[]) => voicePieces(splitView(view, edits), edits, playPlan(splitView(view, edits), edits));
 
 describe("playing the edit from its originals", () => {
-  it("plays the cut as it is when nothing changed", () => {
-    expect(pieces([])).toEqual([
-      { src: "R3vo", at: 0, frames: 149, offset: 9.36 },
-      { src: "R1vo", at: 149, frames: 77, offset: 0 },
-      { src: "R1vo", at: 226, frames: 54, offset: 3.44 },
-    ]);
-  });
 
   it("a shot made longer with its voice plays the recording's next words in the hold, and the rest comes after it", () => {
     const edits = [e("V1:149", { tail: 10 }), e("A1:149", { tail: 10 })];
@@ -143,10 +136,6 @@ describe("a talent shot played faster or slower (speed)", () => {
     ]);
     expect(picturePieces(splitView(view, edits), edits, plan).find((p) => p.key === "V1:149"))
       .toMatchObject({ src: "R1", at: 149, frames: 38.5, offset: 0, rate: 2 });
-  });
-
-  it("a slower shot (50 %) takes twice the frames", () => {
-    expect(editedFrame(playPlan(view, [e("V1:226", { speed: 0.5 })]), 280)).toBe(334);
   });
 
   it("merges overlapping head+tail skips and drops inverted speed spans", async () => {

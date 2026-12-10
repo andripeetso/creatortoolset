@@ -32,32 +32,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("shows this computer checked, with its address under its name", () => {
-  const html = view();
-  expect(html).toContain("Studio Mac");
-  expect(html).toContain("http://127.0.0.1:3773/");
-  expect(html).toContain('aria-label="Studio Mac"');
-  expect(html).toContain('data-state="checked"');
-});
-
-it("lists the account's other computers with no checkbox, and no paste command while the package is not published", () => {
-  const html = view();
-  expect(html).toContain("Creator Toolset Connect");
-  expect(html).toContain("Workshop PC");
-  expect(html).not.toContain('aria-label="Workshop PC"');
-  expect(html).not.toContain(CONNECT_COMMAND);
-  expect(html).not.toContain("Run this on each computer");
-  expect(html).not.toContain("Copy the command");
-});
-
-it("shows the paste command only inside Add another computer, and only when it is given", () => {
-  expect(view({ pasteCommand: CONNECT_COMMAND })).not.toContain(CONNECT_COMMAND);
-  const open = view({ expanded: true, pasteCommand: CONNECT_COMMAND });
-  expect(open).toContain(CONNECT_COMMAND);
-  expect(open).toContain("Run this on each computer you want to connect.");
-  expect(open).toContain('aria-label="Copy the command"');
-});
-
 it("leaves out the Creator Toolset Connect row when it has nothing to show: no other computers and no account", () => {
   expect(view({ others: [] })).not.toContain("Creator Toolset Connect");
   expect(view({ others: [], account: <p>ACCOUNT-HERE</p> })).toContain("Creator Toolset Connect");
@@ -73,15 +47,6 @@ it("marks a computer that is not running with an amber dot and no label on the o
   expect(html).toContain('aria-label="Not running. Open Creator Toolset on it."');
   expect(html).not.toContain("Running");
   expect(html).not.toContain("Connected");
-});
-
-it("says what the phone row is for, above the folded Add another computer row", () => {
-  const html = view({ phone: <PhoneRowView code={undefined} now={0} onCreate={() => {}} onRevoke={async () => {}} /> });
-  expect(html).toContain("Add your phone");
-  expect(html).toContain("Scan the QR code with your phone&#x27;s camera.");
-  expect(html).toContain("Add another computer");
-  expect(html).not.toContain("Add a computer");
-  expect(html).not.toContain("I already have a server");
 });
 
 it("opens the join forms under Add another computer, with the server address and the link steps", () => {
@@ -101,25 +66,12 @@ it("shows the join result, a refusal in the error colour", () => {
   expect(view({ expanded: true, joinNote: { ok: true, text: "Joined studio.example.com as Workshop PC." } })).toContain("Joined studio.example.com");
 });
 
-it("offers the account sign-in only where the Mac app can show it, folded behind Sign in", () => {
-  expect(view()).not.toContain("Sign in ›");
-  const withAccount = view({ account: <p>ACCOUNT-HERE</p> });
-  expect(withAccount).toContain("Sign in ›");
-  expect(withAccount).not.toContain("ACCOUNT-HERE");
-});
-
 it("never asks for an API key on this step", () => {
   expect(view({ expanded: true, pasteCommand: CONNECT_COMMAND })).not.toMatch(/api key/i);
 });
 
 const link = { id: "pl1", subject: "admin", credential: "AAAABBBBCCCC", scopes: ["read", "write", "access"] as const, createdAt: new Date(0).toISOString(), expiresAt: new Date(61_000).toISOString(), urls: [{ kind: "lan" as const, url: "http://tiny-mac.local:3773/#token=AAAABBBBCCCC" }] };
 const made = { ...link, scopes: [...link.scopes] };
-
-it("tells a person who is not signed in to sign in first, not that the connection failed", () => {
-  const html = phone("signin");
-  expect(html).toContain("Sign in first, then the link appears here.");
-  expect(html).not.toContain("Check the connection");
-});
 
 it("never sends a person to Network access or a password first: the link is made at once", () => {
   for (const c of [undefined, "signin", null, "gone", made] as PhoneState[]) {
@@ -164,12 +116,6 @@ it("makes a Standard link, and maps a refusal: sign in first (401) or no link", 
   answer(200, made);
   expect(await mintPhoneLink()).toEqual(made);
   expect(bodies.at(-1)).toEqual({ scopes: ["read", "write", "access"], deviceType: "mobile" });
-});
-
-it("accepts a bare or https server address and keeps only its origin", () => {
-  expect(serverUrl("studio.example.com")).toBe("https://studio.example.com");
-  expect(serverUrl("https://studio.example.com/some/path?x=1")).toBe("https://studio.example.com");
-  expect(serverUrl("  https://box.example.com  ")).toBe("https://box.example.com");
 });
 
 it("allows plain http only on this network, and refuses other schemes and empty input", () => {

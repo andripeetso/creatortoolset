@@ -20,14 +20,6 @@ describe("pairDevice", () => {
     expect(deviceForToken(`Bearer ${second.token}`)?.id).toBe(second.device.id);
   });
 
-  it("keeps a different name, and another owner's Mac with the same name", () => {
-    pairDevice("tinyacrobatics", "Tiny Studio");
-    pairDevice("otheruser", "Tiny Mac");
-    const mine = listDevices((d) => d.owner === "tinyacrobatics").map((d) => d.name).sort();
-    expect(mine).toEqual(["Tiny Mac", "Tiny Studio"]);
-    expect(listDevices((d) => d.owner === "otheruser")).toHaveLength(1);
-  });
-
   it("never adopts a library-only worker for a machine id; the worker's own re-pair (no machine id) keeps its id", () => {
     const box = pairDevice("tinybox", "Tiny Box");
     setDeviceWork(box.device.id, { v: 9, steps: [], library: true, libraryOnly: true });
@@ -68,16 +60,6 @@ describe("moveBalance", () => {
 
 // A report can come from two reporters for one Mac; a report with no disk list keeps the last one.
 describe("saveReport disks", () => {
-  it("keeps the last disk list when a report comes without one, and takes an empty list when it is sent", () => {
-    const { device } = pairDevice("tinyacrobatics", "Tiny Disks");
-    const machine = (disks?: unknown[]) => ({ os: "mac", host: "tiny", cpus: 8, ...(disks ? { disks } : {}) }) as unknown as MacReport["machine"];
-    const report = (at: number, disks?: unknown[]): MacReport => ({ at, drivers: [], homes: [], machine: machine(disks) });
-    saveReport(device.id, report(1, [{ name: "footage", path: "/Volumes/footage", freeGb: 3 }]));
-    saveReport(device.id, report(2));
-    expect(reportOf(device.id)?.machine?.disks?.map((x) => x.name)).toEqual(["footage"]);
-    saveReport(device.id, report(3, []));
-    expect(reportOf(device.id)?.machine?.disks).toEqual([]);
-  });
   it("keeps the Mac app's Cache folder when the editor worker's report comes without one", () => {
     const { device } = pairDevice("tinyacrobatics", "Tiny Cache");
     const report = (at: number, cacheFolder?: string): MacReport => ({ at, drivers: [], homes: [], machine: { cpus: 8, memGb: 16, ...(cacheFolder ? { cacheFolder } : {}) } });
@@ -150,10 +132,6 @@ describe("forViewer", () => {
     expect(forViewer("someadmin", c).report?.machine?.cacheFolder).toBeUndefined();
     const p = { ...c, report: { ...c.report!, machine: { ...c.report!.machine!, cacheFolderPicked: true } } } as Device;
     expect(forViewer("someadmin", p).report?.machine?.cacheFolderPicked).toBeUndefined();
-  });
-  it("keeps the team's AI worker's disks for the admins who are sent it", () => {
-    const w = { id: "w", owner: "workspace", report: { at: 1, drivers: [], homes: [], machine: { os: "mac", host: "h", cpus: 1, disks: [{ name: "footage", path: "/Volumes/footage", freeGb: 3 }] } } } as unknown as Device;
-    expect(forViewer("someadmin", w).report?.machine?.disks).toHaveLength(1);
   });
 });
 

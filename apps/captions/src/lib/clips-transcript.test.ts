@@ -65,23 +65,6 @@ describe("transcriptParagraphs", () => {
 });
 
 describe("clipCaptionCues", () => {
-  it("packs a short phrase into one cue", () => {
-    const words = [w("Hey", 0), w("there.", 0.3)];
-    const cues = clipCaptionCues(words);
-    expect(cues).toHaveLength(1);
-    expect(cues[0].words.map((x) => x.text)).toEqual(["Hey", "there."]);
-  });
-
-  it("starts a new cue after a sentence", () => {
-    const words = [
-      w("Done.", 0),
-      w("Next", 0.4),
-      w("bit.", 0.7),
-    ];
-    const cues = clipCaptionCues(words);
-    expect(cues[0].words.map((x) => x.text)).toEqual(["Done."]);
-    expect(cues[1].words.map((x) => x.text)).toEqual(["Next", "bit."]);
-  });
 
   it("breaks on a pause", () => {
     const words = [

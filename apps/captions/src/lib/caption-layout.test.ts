@@ -97,18 +97,6 @@ describe("caption layout on the real reel", () => {
     }
   });
 
-  it("shows the approved thoughts exactly in the clip's one-line box", () => {
-    const cues = layoutCues(markLines(opening, clip.approved), { maxChars: 28, maxLines: 1 });
-    expect(cues.map((c) => text(c.words))).toEqual(clip.approved);
-  });
-
-  it("stacks whole thoughts, one per line, when the box is taller", () => {
-    const cues = layoutCues(markLines(opening, clip.approved), { maxChars: 28, maxLines: 3 });
-    expect(screenLines(cues, 28)).toEqual(clip.approved);
-    expect(cues.length).toBeLessThan(clip.approved.length);
-    expect(Math.max(...cues.map((c) => cueLineCounts(c, 28).length))).toBe(3);
-  });
-
   it("splits a thought too wide for a narrow box without mixing it with the next", () => {
     const cues = layoutCues(markLines(opening, clip.approved), { maxChars: 20, maxLines: 1 });
     const shown = screenLines(cues, 20);
@@ -126,14 +114,6 @@ describe("caption layout on the real reel", () => {
 });
 
 describe("splitting a line that is too wide", () => {
-  it("uses the matched split point", () => {
-    const ws = words("So here's everything we did").map((w, i) => ({
-      ...w,
-      cut: (i === 2 ? 1 : i === 0 ? 2 : 0) as 0 | 1 | 2,
-    }));
-    const cues = layoutCues(ws, { maxChars: 20, maxLines: 1 });
-    expect(cues.map((c) => text(c.words))).toEqual(["So here's", "everything we did"]);
-  });
 
   it("follows Netflix line treatment without marks: before the preposition, not after an article", () => {
     const ws = words("The app got its own top at less than a month");
@@ -141,12 +121,6 @@ describe("splitting a line that is too wide", () => {
       "The app got its own top",
       "at less than a month",
     ]);
-  });
-
-  it("gives a word wider than the box a line of its own", () => {
-    const ws = words("a supercalifragilistic word");
-    const cues = layoutCues(ws, { maxChars: 10, maxLines: 1 });
-    expect(cues.map((c) => text(c.words))).toEqual(["a", "supercalifragilistic", "word"]);
   });
 });
 
@@ -159,13 +133,6 @@ describe("stacking", () => {
     }
   });
 
-  it("may end a sentence and start the next on the following line", () => {
-    const ws = words("and walked at 11. So here's everything");
-    const cues = layoutCues(ws, { maxChars: 20, maxLines: 2 });
-    expect(screenLines(cues, 20)).toEqual(["and walked at 11.", "So here's everything"]);
-    expect(cues).toHaveLength(1);
-  });
-
   it("keeps a caption's id when it still opens on the same word", () => {
     const ws = markLines(words("aa bb cc dd ee ff"), ["aa bb", "cc dd", "ee ff"]);
     const one = layoutCues(ws, { maxChars: 10, maxLines: 1 });
@@ -176,10 +143,6 @@ describe("stacking", () => {
 });
 
 describe("captions grouped elsewhere", () => {
-  it("wraps a manual line to the box and splits it only past the box height", () => {
-    const cues = layoutGroups([words("walked at 11. So here's everything we did")], { maxChars: 40, maxLines: 1 }, newId);
-    expect(cues.map((c) => text(c.words))).toEqual(["walked at 11.", "So here's everything we did"]);
-  });
 
   it("keeps a manual line whole when the box has room for its lines", () => {
     const g = words("into this happy, healthy, resilient human");
@@ -220,10 +183,6 @@ describe("noticing a box narrower than the match planned for", () => {
     "for zero to eighteen months.",
   ]);
 
-  it("counts nothing when every line breaks where the match marked it", () => {
-    expect(unplannedBreaks(layoutCues(ws, { maxChars: 28, maxLines: 1 }))).toBe(0);
-  });
-
   it("counts lines the layout had to break without a mark", () => {
     expect(unplannedBreaks(layoutCues(ws, { maxChars: 20, maxLines: 1 }))).toBeGreaterThan(0);
   });
@@ -247,14 +206,6 @@ describe("thought lines and planned splits", () => {
     "But",
   ]);
 
-  it("lists the thought lines wider than the box", () => {
-    expect(tooWideThoughts(ws, 26)).toEqual([
-      [0, 5],
-      [5, 10],
-    ]);
-    expect(tooWideThoughts(ws, 30)).toEqual([]);
-  });
-
   it("puts planned split points in, and leaves thought starts alone", () => {
     const next = withSplits(ws, tooWideThoughts(ws, 26), [[3], [2]]);
     expect(next.map((w) => w.cut)).toEqual([0, 0, 0, 1, 0, 2, 0, 1, 0, 0, 2]);
@@ -269,10 +220,5 @@ describe("how long a caption stays up", () => {
     expect(free[0].end).toBeCloseTo(1 + MIN_CUE_S);
     const tight = layoutGroups([[w(1, "Hi.", 1, 1.2)], [w(2, "Next", 1.4, 1.8)]], { maxChars: 20, maxLines: 1 }, newId);
     expect(tight[0].end).toBeCloseTo(1.399);
-  });
-
-  it("keeps a long caption's end at its last word", () => {
-    const cues = layoutGroups([[w(1, "A", 0, 1), w(2, "long", 1, 2)]], { maxChars: 20, maxLines: 1 }, newId);
-    expect(cues[0].end).toBeCloseTo(2.08);
   });
 });

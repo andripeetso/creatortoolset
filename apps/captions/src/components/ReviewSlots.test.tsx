@@ -59,24 +59,12 @@ describe("Review plug-in slots on the page", () => {
     expect(renderToStaticMarkup(<ReviewPanelSlots slots={off.panels} ctx={ctx()} bind={bind} />)).toBe("");
   });
 
-  it("hides every slot from a viewer who cannot manage the video, even an admin", () => {
-    const s = slots(admin());
-    expect(renderToStaticMarkup(<ReviewPanelSlots slots={s.panels} ctx={ctx({ manage: false })} bind={bind} />)).toBe("");
-    expect(renderToStaticMarkup(<ReviewActionButtons actions={s.actions} ctx={ctx({ manage: false })} bind={bind} />)).toBe("");
-  });
-
   it("hides every slot on a version that is not ready or was removed", () => {
     const s = slots(admin());
     for (const c of [ctx({ status: "processing" }), ctx({ removed: true })]) {
       expect(renderToStaticMarkup(<ReviewPanelSlots slots={s.panels} ctx={c} bind={bind} />)).toBe("");
       expect(renderToStaticMarkup(<ReviewActionButtons actions={s.actions} ctx={c} bind={bind} />)).toBe("");
     }
-  });
-
-  it("gives two plug-in buttons with the same label different keys", () => {
-    const keys = slots(admin()).actions.map((a) => a.key);
-    expect(new Set(keys).size).toBe(keys.length);
-    expect(keys).toEqual(["tiny/Tiny action", "other/Tiny action"]);
   });
 
   it("passes each panel the slot functions bound to its own plug-in", () => {

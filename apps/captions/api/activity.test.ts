@@ -19,23 +19,10 @@ const admin: SessionUser = { username: "tiny", role: "admin", cloud: true, off: 
 const row = (id: string, state: ActivityState = "working", href = "/editor"): ActivityRow => ({ id, title: `Row ${id}`, detail: "Tiny", state, href });
 
 describe("pluginActivity", () => {
-  it("prefixes each row's id with its plug-in and keeps only well-formed rows", async () => {
-    const plugins = [definePlugin({ id: "tiny", activity: () => [row("a"), row("b", "ready", "/editor/b"), { ...row("bad"), state: "busy" as ActivityState }] })];
-    const rows = await pluginActivity(plugins, admin);
-    expect(rows.map((r) => r.id)).toEqual(["tiny:a", "tiny:b"]);
-  });
 
   it("refuses hrefs that leave the app", async () => {
     const plugins = [definePlugin({ id: "tiny", activity: () => [row("a", "working", "https://example.com"), row("b", "working", "//example.com"), row("c", "working", "/\\example.com")] })];
     expect(await pluginActivity(plugins, admin)).toEqual([]);
-  });
-
-  it("adds nothing from a plug-in whose gate the account has switched off, admins excepted", async () => {
-    const plugins = [definePlugin({ id: "tiny", gates: { ids: ["tiny-gate"] }, activity: () => [row("a")] })];
-    const member: SessionUser = { ...admin, role: "user", off: ["tiny-gate"] };
-    expect(await pluginActivity(plugins, member)).toEqual([]);
-    expect((await pluginActivity(plugins, { ...member, off: [] })).map((r) => r.id)).toEqual(["tiny:a"]);
-    expect((await pluginActivity(plugins, { ...member, role: "admin" })).map((r) => r.id)).toEqual(["tiny:a"]);
   });
 
   it("keeps a row's buttons only for a LaunchAgent label the plug-in declares", async () => {

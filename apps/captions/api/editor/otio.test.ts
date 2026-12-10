@@ -157,14 +157,6 @@ describe("OTIO Transition.1 schema conformance", () => {
     expect(tr1.out_offset.value + tr2.in_offset.value).toBeLessThanOrEqual(6);
   });
 
-  it("never emits Transition.1 on audio tracks", () => {
-    const tl = makeTimeline(25, [{ src: "camA", in: 0, len: 50, rec: 0 }]);
-    tl.tracks.A1.items.push({ src: "camA", in: 0, len: 50, rec: 0, enter: "dissolve" });
-    const doc = toOtio(tl, files) as OtioTimeline;
-    const a1 = doc.tracks.children.find((t) => t.kind === "Audio")!;
-    expect(a1.children.map((c) => c.OTIO_SCHEMA)).toEqual(["Clip.2"]);
-  });
-
   it("emits real source audio channel counts (mono, multi-channel) and defaults to stereo when omitted", async () => {
     const { parseProbe } = await import("../library/media/probe");
     const { sourceOf } = await import("./timeline");

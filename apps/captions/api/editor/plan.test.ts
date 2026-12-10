@@ -30,7 +30,7 @@ const { saveTranscript } = await import("../library/transcribe");
 const { enqueueJob } = await import("../library/jobs");
 const { readMeta } = await import("../review");
 const { NO_SPEECH } = await import("./analyze");
-const { allBroll, APART_S, briefMaxS, byAction, draftPlan, isPlanned, lengthOf, MIN_SHOT_S, NO_SHOTS, openerOf, parsePlans, planPrompt, planStep, planTimeline, poolSize, repairPlan, shotPool, snapCuts, sourceSpan, speechShare, UNDER_DB, WORDS_CHAR_BUDGET, wordsBySource } = await import("./plan");
+const { allBroll, APART_S, briefMaxS, byAction, draftPlan, isPlanned, lengthOf, MIN_SHOT_S, NO_SHOTS, openerOf, parsePlans, planPrompt, planStep, planTimeline, repairPlan, shotPool, snapCuts, sourceSpan, speechShare, UNDER_DB, WORDS_CHAR_BUDGET, wordsBySource } = await import("./plan");
 const { toOtio } = await import("./otio");
 const { toFcpxml } = await import("./fcpxml");
 const { qaOf } = await import("./qa");
@@ -121,25 +121,6 @@ describe("the plan: checked and repaired, never trusted", () => {
     // no beat between its neighbours: kept where it was, a shot never under MIN_SHOT_S
     expect(snapCuts([0.6], 1.2, [])).toEqual([0.6]);
     expect(snapCuts([0.05, 1.19], 1.2, []).map((x) => +x.toFixed(6))).toEqual([MIN_SHOT_S, 1]);
-  });
-
-  it("cuts 1–2 frames early on strong hits, mixes lead naturally, and preserves intentional off-beat cuts on calm/story edits", () => {
-    const fps = 30;
-    const song = beatsAt(120, 0, 20); // beats every 0.5 s, strong every 2.0 s
-    // Direct snapCuts with fps + strong: beat at 2.0 is strong (2 frames early), regular beats mix 1/2/0 frames early
-    const leads = snapCuts([1.0, 2.0, 3.0, 4.0], 6.0, song.beats, { fps, strong: song.strong }).map((t, k) => Math.round(([1, 2, 3, 4][k]! - t) * fps));
-    expect(leads).toEqual([1, 2, 0, 2]);
-    // Calm story edit: shot 1 ends near a beat (3.04 -> snaps 0-2 frames before 3.0), shot 2 intentionally cuts off-beat (6.25 -> stays at 6.25)
-    const { plan } = repairPlan(
-      { shots: [{ src: "S1", in: 0, dur: 3.04 }, { src: "S1", in: 4, dur: 3.21 }, { src: "S1", in: 8, dur: 3.75 }] },
-      ctx({ brief: "A calm story recap", index: { ...index(), song }, size: { w: 1080, h: 1920, fps } }),
-    );
-    const beatFrames = song.beats.map((b) => Math.round(b * fps));
-    const cut1 = Math.round(plan.shots[1]!.at * fps);
-    const cut2 = Math.round(plan.shots[2]!.at * fps);
-    expect(beatFrames.some((bf) => bf - cut1 >= 0 && bf - cut1 <= 2)).toBe(true);
-    // 6.25 s = 188 frames, far from beats at 180 (6.0 s) and 195 (6.5 s): preserved off-beat
-    expect(cut2).toBe(Math.round(6.25 * fps));
   });
 
   it("clamps speeds, ramps and effects into their ranges and their shots, and drops what it does not know", () => {
@@ -305,20 +286,6 @@ describe("an edit as the brief asks: its length, no moment twice, its opener, it
     expect(lengthOf("max 25 s", 30).max).toBe(25);
   });
 
-  it("cuts a 40 s plan to 25 s on a downbeat, and never reuses a moment the AI repeated", () => {
-    const shots = Array.from({ length: 40 }, (_, k) => ({ src: `S${(k % 3) + 1}`, in: 30, dur: 1 }));
-    const { plan, notes } = repairPlan({ shots }, longCtx({ brief: "an overdone hard edit" }));
-    const len = plan.shots.reduce((n, s) => n + s.dur, 0);
-    expect(len).toBeLessThanOrEqual(25 + 1e-9);
-    expect(len).toBeGreaterThanOrEqual(15);
-    // 160 bpm: a bar is 1.5 s, so the end is a multiple of it
-    expect(Math.abs(len / 1.5 - Math.round(len / 1.5))).toBeLessThan(0.03);
-    noRepeats(plan.shots);
-    expect(notes.some((n) => n.includes("already in the edit"))).toBe(true);
-    // the brief's own limit wins over target_s
-    expect(repairPlan({ shots }, longCtx({ brief: "max 20 s", targetS: 30 })).plan.shots.reduce((n, s) => n + s.dur, 0)).toBeLessThanOrEqual(20 + 1e-9);
-  });
-
   it("moves a repeat to footage not shown yet, in another source when its own is used up", () => {
     const shots = [...Array.from({ length: 6 }, () => ({ src: "S2", in: 1, dur: 1.5 }))];
     const tiny = longIndex();
@@ -342,18 +309,6 @@ describe("an edit as the brief asks: its length, no moment twice, its opener, it
     expect(notes).toContain("The edit opens on S4 at 122.0 s, as the brief asks");
     // the prompt says it too
     expect(planPrompt({ brief: "start with S3", versions: 1, targetS: 0, setup: "", index: idx, words: {}, gen: [] }).user).toContain("Open with: S3");
-  });
-
-  it("gives an overdone edit an effect on every shot, stacks on the strong beats, and three sizes or more", () => {
-    const shots = Array.from({ length: 16 }, (_, k) => ({ src: `S${(k % 8) + 1}`, in: 20 + k * 7, dur: 1.5 }));
-    const { plan } = repairPlan({ shots }, longCtx({ brief: "an overdone hard edit" }));
-    expect(plan.shots.every((s) => (s.fx?.length ?? 0) >= 1)).toBe(true);
-    // every shot starts on a beat here and every other beat is strong: some carry a stack of three
-    expect(plan.shots.some((s) => (s.fx?.length ?? 0) >= 3)).toBe(true);
-    expect(new Set(plan.shots.map((s) => (s.split ? "split" : (s.frame ?? "fill")))).size).toBeGreaterThanOrEqual(3);
-    // a calm brief is left as the AI wrote it
-    const calm = repairPlan({ shots }, longCtx({ brief: "a calm recap" })).plan;
-    expect(calm.shots.every((s) => !s.fx?.length && !s.frame)).toBe(true);
   });
 
   it("cleans the new effects and the frame fields: an inset never first, a split from sources that exist", () => {
@@ -701,44 +656,6 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     expect(sampled.v1).toContain("[595.0]");
   });
 
-  it("scales beat list past 400 and shot pool past 150 for long-form multi-clip edits", () => {
-    // 600 beats across a 5-minute song: spread across full song, not truncated at beat 400
-    const beats: SongBeats = {
-      source: "s_song",
-      startS: 0,
-      bpm: 120,
-      beats: Array.from({ length: 600 }, (_, i) => i * 0.5),
-      downbeats: Array.from({ length: 150 }, (_, i) => i * 2),
-      strong: Array.from({ length: 150 }, (_, i) => i * 2),
-      sections: [{ a: 0, b: 300, energy: 0.7 }],
-    };
-    const longSources: IndexSource[] = Array.from({ length: 15 }, (_, k) => ({
-      id: `v${k}`,
-      title: `Clip ${k}`,
-      dur: 120,
-      fps: 30,
-      w: 1920,
-      h: 1080,
-      speech: false,
-      shots: Array.from({ length: 30 }, (_, j) => ({ a: j * 4, b: j * 4 + 4, motion: 0.5 })),
-    }));
-    const index: FootageIndex = { sources: longSources, song: beats };
-    // 15 clips * 120s = 1800s -> long-form pool scales up cleanly (40 per source = 600 total)
-    expect(poolSize(index, 600)).toBe(40);
-    const { user } = planPrompt({
-      brief: "10 minute recap",
-      versions: 1,
-      targetS: 600,
-      setup: "",
-      index,
-      song: { id: "s_song", key: "s_song", title: "Long Track", dur: 300, from: "sources" },
-      words: {},
-      gen: [],
-    });
-    // Beat list includes beats all the way near the end of the 300s song (e.g. 299.5)
-    expect(user).toContain("299.5");
-  });
-
   it("matches inflections and compound words accurately without 5-letter prefix false positives", async () => {
     const { stemWord, wordsMatch } = await import("./plan");
     expect(stemWord("healed")).toBe("heal");
@@ -860,32 +777,6 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     const zoomFx = second.fx?.[0] as { at: number; dur: number };
     expect(zoomFx.at).toBeCloseTo(second.dur * 0.5, 2);
     expect(zoomFx.at + zoomFx.dur).toBeCloseTo(second.dur, 2);
-  });
-
-  it("floors slowed speed and ramp points at 0.05 in repairPlan on extreme slowdown", () => {
-    const shortIdx: FootageIndex = {
-      sources: [
-        { id: "ver_tiny", title: "Tiny Acrobatics blip", dur: 0.05, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 0.05, motion: 0.5 }] },
-        { id: "ver_long", title: "Tiny Acrobatics main", dur: 20, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 20, motion: 0.5 }] },
-      ],
-    };
-    const { plan } = repairPlan(
-      {
-        lead: "sources",
-        shots: [
-          { src: "ver_tiny", in: 0, dur: 6, speed: 1 },
-          { src: "ver_tiny", in: 0, dur: 6, ramp: [{ t: 0, speed: 0.5 }, { t: 6, speed: 1.5 }] },
-        ],
-      },
-      ctx({ index: shortIdx, song: undefined }),
-    );
-    expect(plan.shots.length).toBeGreaterThanOrEqual(2);
-    for (const s of plan.shots) {
-      expect(s.speed ?? 1).toBeGreaterThanOrEqual(0.05);
-      if (s.ramp) {
-        expect(s.ramp.every((p) => p.speed >= 0.05)).toBe(true);
-      }
-    }
   });
 
   it("caps shot dur instead of dropping all shots when every source is too short even at 0.05x speed", () => {

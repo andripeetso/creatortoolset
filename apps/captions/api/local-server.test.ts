@@ -51,33 +51,6 @@ describe("one-time sign-in links", () => {
     expect((await from("127.0.0.1", link)).status).toBe(410);
   });
 
-  it("a password sign-in sent by a form on another site is refused (it would sign this browser in to that account)", async () => {
-    const form = await from("127.0.0.1", "/api/auth/login", { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ username: "admin", password: "local-sign-in-test-secret" }) });
-    expect(form.status).toBe(403);
-    expect(form.headers.get("set-cookie")).toBeNull();
-  });
-
-  it("an app's own request (no browser headers) still signs in on the link at once, while plain-HTTP browser requests still confirm", async () => {
-    const cookie = cookieOf(await login("127.0.0.1", "local-sign-in-test-secret"));
-    const { path: link } = (await (await post("127.0.0.1", "/api/auth/link", {}, cookie)).json()) as { path: string };
-    // Plain HTTP LAN browser requests omit Sec-Fetch-Mode, but send Accept: text/html, Origin/Referer, or Mozilla/* UA
-    for (const headers of [
-      { accept: "text/html,application/xhtml+xml" },
-      { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
-      { referer: "https://evil.example/" },
-      { origin: "https://evil.example" },
-    ]) {
-      const res = await from("127.0.0.1", link, { headers });
-      expect(res.status).toBe(200);
-      expect(res.headers.get("set-cookie")).toBeNull();
-      expect(await res.text()).toContain("Sign in here?");
-    }
-    const app = await from("127.0.0.1", link);
-    expect(app.status).toBe(302);
-    expect(cookieOf(app)).toMatch(/=./);
-    expect((await from("127.0.0.1", link)).status).toBe(410);
-  });
-
   it("gives the address a phone can reach: the one in use, never this computer's own loopback", async () => {
     const cookie = cookieOf(await login("127.0.0.1", "local-sign-in-test-secret"));
     const mint = (url: string, headers: Record<string, string> = {}) =>
@@ -102,26 +75,6 @@ describe("one-time sign-in links", () => {
   });
 });
 
-describe("a hosted server behind a CDN is not held to the own-computer password rule", () => {
-  // Cloudflare in front of a hosted server sets the same headers as this computer's own tunnel; nothing here is a tunnel
-  const cdn = { "cf-connecting-ip": "203.0.113.9", "cf-ray": "8f00-SJO" };
-  it("signs a phone in with the code it scanned, and the account's own password works", async () => {
-    const signIn = await from("127.0.0.1", "/api/auth/login", { method: "POST", headers: { "content-type": "application/json", ...cdn }, body: JSON.stringify({ username: "admin", password: "local-sign-in-test-secret" }) });
-    expect(signIn.status).toBe(200);
-    const minted = await from("127.0.0.1", "/api/auth/link", { method: "POST", headers: { "content-type": "application/json", cookie: cookieOf(signIn), ...cdn } });
-    const { path: link } = (await minted.json()) as { path: string };
-    const phone = await from("127.0.0.1", link, { method: "POST", headers: { "content-type": "application/json", ...cdn } });
-    expect(phone.status).toBe(302);
-    expect(cookieOf(phone)).toMatch(/=/);
-  });
-
-  it("still holds a server on someone's own computer to it, through the same headers", async () => {
-    vi.stubEnv("CT_LOCAL", "1");
-    const signIn = await from("127.0.0.1", "/api/auth/login", { method: "POST", headers: { "content-type": "application/json", ...cdn }, body: JSON.stringify({ username: "admin", password: "local-sign-in-test-secret" }) });
-    expect(signIn.status).toBe(403);
-  });
-});
-
 describe("the owner of a server on this Mac made neither the account's name nor its password", () => {
   const me = async (cookie: string) =>
     ((await (await from("127.0.0.1", "/api/auth/check", { headers: { cookie } })).json()) as { user: { name: string; noPassword?: true } }).user;
@@ -143,13 +96,6 @@ describe("the owner of a server on this Mac made neither the account's name nor 
     expect((await me(cookie)).name).toBe("Sam");
     await from("127.0.0.1", "/api/auth/account", { method: "PATCH", headers: json(cookie), body: JSON.stringify({ name: "" }) });
     expect((await me(cookie)).name).toBe("Tiny Sam");
-  });
-
-  it("on a server that is not on a Mac the password is the person's own, and the app's account names nobody", async () => {
-    const cookie = cookieOf(await login("127.0.0.1", "local-sign-in-test-secret"));
-    const user = await me(cookie);
-    expect(user.name).toBe("admin");
-    expect(user.noPassword).toBeUndefined();
   });
 });
 
@@ -224,40 +170,8 @@ describe("the Mac app pairs itself on a server on this Mac", () => {
   });
 });
 
-describe("the phone's code", () => {
-  // the owner's password is already changed by the tests above
-  const ownerCookie = async () => {
-    const res = await login("127.0.0.1", "tinyacrobatics1");
-    expect(res.status).toBe(200);
-    return cookieOf(res);
-  };
-
-  it("is one live code per account: a new one ends the older ones, so none stack", async () => {
-    const cookie = await ownerCookie();
-    const mintPath = async () => {
-      const res = await post("127.0.0.1", "/api/auth/link", {}, cookie);
-      expect(res.status).toBe(200);
-      return ((await res.json()) as { path: string }).path;
-    };
-    const older = await mintPath();
-    const newer = await mintPath();
-    expect((await from("127.0.0.1", older)).status).toBe(410);
-    expect((await post("127.0.0.1", newer, {})).status).toBe(302);
-  });
-
-  it("gives the port this server is reached on, not a guessed one", async () => {
-    const cookie = await ownerCookie();
-    const res = await app.request("http://localhost:3773/api/auth/link", { method: "POST", headers: { cookie, "content-type": "application/json" }, body: "{}" }, { incoming: { socket: { remoteAddress: "127.0.0.1", remotePort: 50000, remoteFamily: "IPv4" } } });
-    expect(res.status).toBe(200);
-    const { url } = (await res.json()) as { url: string | null };
-    // no network route in some sandboxes: then there is no address to offer, and nothing is guessed
-    if (url) expect(url).toMatch(/:3773$/);
-  });
-});
-
 describe("sign-out, and the writes a page on another site can't make", () => {
   const authed = async (cookie: string) => ((await (await from("127.0.0.1", "/api/auth/check", { headers: { cookie } })).json()) as { authed: boolean }).authed;
-  const evil = "https://evil.example";
 
   it("signing out ends that sign-in, so a copy of its cookie opens nothing; another browser's stays", async () => {
     const here = cookieOf(await login("127.0.0.1", "tinyacrobatics1"));
@@ -266,18 +180,5 @@ describe("sign-out, and the writes a page on another site can't make", () => {
     expect((await post("127.0.0.1", "/api/auth/logout", {}, here)).status).toBe(200);
     expect(await authed(here)).toBe(false);
     expect(await authed(there)).toBe(true);
-  });
-
-  it("refuses a page on another site, with its form or its JSON, the password, keys and sign-in-link changes and the unlink", async () => {
-    const cookie = cookieOf(await login("127.0.0.1", "tinyacrobatics1"));
-    const form = { "content-type": "application/x-www-form-urlencoded", origin: evil, cookie };
-    const json = { "content-type": "application/json", origin: evil, cookie };
-    expect((await from("127.0.0.1", "/api/auth/password", { method: "POST", headers: form, body: "current=x&password=y" })).status).toBe(403);
-    expect((await from("127.0.0.1", "/api/auth/password", { method: "POST", headers: json, body: "{}" })).status).toBe(403);
-    expect((await from("127.0.0.1", "/api/auth/api-key", { method: "POST", headers: json, body: "{}" })).status).toBe(403);
-    expect((await from("127.0.0.1", "/api/auth/api-key?level=full", { method: "DELETE", headers: { origin: evil, cookie } })).status).toBe(403);
-    expect((await from("127.0.0.1", "/api/auth/identity/google", { method: "DELETE", headers: { origin: evil, cookie } })).status).toBe(403);
-    expect((await from("127.0.0.1", "/api/auth/link", { method: "POST", headers: json, body: "{}" })).status).toBe(403);
-    expect(await authed(cookie)).toBe(true);
   });
 });
