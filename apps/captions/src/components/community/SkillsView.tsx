@@ -30,6 +30,14 @@ import { msg } from "@/components/settings/helpers";
 import { ProjectsPicker } from "./ProjectsPicker";
 import { PublishDialog } from "./PublishDialog";
 
+/** A dropped or chosen file as a draft. Only its text is read: its name, the line that says when to use it, and its body (parseSkillFile). */
+async function draftOf(file: File | null): Promise<SkillDraft | { error: string }> {
+  if (!file) return { error: "No skill file found: drop a text file, or a folder with a SKILL.md in it." };
+  if (file.size > SKILL_LIMITS.file * 4) return { error: "That file is too long to be a skill." };
+  return parseSkillFile(await file.text(), file.name);
+}
+const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
+
 /**
  * Community → Skills: every skill, one section per place it acts, headed with the tool's own words. Each place lists
  * the person's own (switch, projects, edit, publish, remove), then the ones their packs and the server's plug-ins bring
@@ -39,9 +47,22 @@ import { PublishDialog } from "./PublishDialog";
 export function SkillsView({ places = SKILL_PLACES, title = placeLabel }: { places?: readonly SkillPlace[]; title?: (p: SkillPlace) => string } = {}) {
   // own: this window's saves read the list again too, and a pack installed here brings its skills
   const data = useCachedLoad<{ skills: Skill[]; shared?: SharedSkill[] }>("/api/skills", listSkills, { topic: ["skills", "packs"], own: true });
-  const [editing, setEditing] = useState<{ place: SkillPlace; skill?: Skill } | null>(null);
+  const [editing, setEditing] = useState<{ place: SkillPlace; skill?: Skill; draft?: SkillDraft } | null>(null);
+  const [over, setOver] = useState<SkillPlace | null>(null);
   const [publishing, setPublishing] = useState<Skill | null>(null);
   const reload = () => data.refresh().catch(() => {});
+  /** A file dropped on a place opens its Add dialog with the file's text in the fields; nothing is saved until Add skill. */
+  const drop = (place: SkillPlace) => (e: DragEvent) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    setOver(null);
+    void droppedSkillFile(e.dataTransfer, pickSkillFile)
+      .then(draftOf)
+      .then(
+        (read) => ("error" in read ? void toast.error(read.error) : setEditing({ place, draft: read })),
+        () => void toast.error("Could not read the file"),
+      );
+  };
   if (!data.data)
     return <Card>{data.error ? <ErrorRow title="Could not load skills" detail={data.error} retry={() => void reload()} /> : <LoadingRow />}</Card>;
   const own = data.data.skills;
@@ -52,26 +73,37 @@ export function SkillsView({ places = SKILL_PLACES, title = placeLabel }: { plac
         const mine = own.filter((s) => placeOf(s) === place);
         const theirs = shared.filter((s) => s.place === place);
         return (
-          <Section
+          <div
             key={place}
-            title={title(place)}
-            action={
-              <Button size="xs" variant="ghost" onClick={() => setEditing({ place })} aria-label={`Add a skill for ${placeLabel(place)}`}>
-                <Plus className="size-3" /> Add
-              </Button>
-            }
+            onDragOver={(e) => {
+              if (!hasFiles(e)) return;
+              e.preventDefault();
+              setOver(place);
+            }}
+            onDragLeave={() => setOver(null)}
+            onDrop={drop(place)}
+            className={cn("rounded-lg", over === place && "outline-dashed outline-2 outline-offset-4 outline-ring")}
           >
-            {/* an empty place is a row too: a title with nothing under it reads as a page that did not load */}
-            <Card>
-              {mine.length === 0 && theirs.length === 0 && <EmptyRow title="No skills" />}
-              {mine.map((s) => (
-                <OwnRow key={s.id} skill={s} onEdit={() => setEditing({ place, skill: s })} onPublish={() => setPublishing(s)} onChanged={reload} />
-              ))}
-              {theirs.map((s) => (
-                <SharedRow key={s.id} skill={s} onChanged={reload} />
-              ))}
-            </Card>
-          </Section>
+            <Section
+              title={title(place)}
+              action={
+                <Button size="xs" variant="ghost" onClick={() => setEditing({ place })} aria-label={`Add a skill for ${placeLabel(place)}`}>
+                  <Plus className="size-3" /> Add
+                </Button>
+              }
+            >
+              {/* an empty place is a row too: a title with nothing under it reads as a page that did not load */}
+              <Card>
+                {mine.length === 0 && theirs.length === 0 && <EmptyRow title="No skills" />}
+                {mine.map((s) => (
+                  <OwnRow key={s.id} skill={s} onEdit={() => setEditing({ place, skill: s })} onPublish={() => setPublishing(s)} onChanged={reload} />
+                ))}
+                {theirs.map((s) => (
+                  <SharedRow key={s.id} skill={s} onChanged={reload} />
+                ))}
+              </Card>
+            </Section>
+          </div>
         );
       })}
       {editing && (
@@ -79,6 +111,7 @@ export function SkillsView({ places = SKILL_PLACES, title = placeLabel }: { plac
           key={editing.skill?.id ?? editing.place}
           place={editing.place}
           initial={editing.skill ?? null}
+          draft={editing.draft}
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null);
@@ -147,8 +180,8 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 /** Add or edit one skill of a place. A dropped or chosen file fills the fields; what is saved is what the fields show. */
-function SkillDialog({ place, initial, onClose, onSaved }: { place: SkillPlace; initial: Skill | null; onClose: () => void; onSaved: () => void }) {
-  const [d, setD] = useState<SkillDraft>(() => ({ name: initial?.name ?? "", when: initial?.when ?? "", body: initial?.body ?? "" }));
+function SkillDialog({ place, initial, draft, onClose, onSaved }: { place: SkillPlace; initial: Skill | null; draft?: SkillDraft; onClose: () => void; onSaved: () => void }) {
+  const [d, setD] = useState<SkillDraft>(() => draft ?? { name: initial?.name ?? "", when: initial?.when ?? "", body: initial?.body ?? "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [over, setOver] = useState(false);
@@ -159,11 +192,8 @@ function SkillDialog({ place, initial, onClose, onSaved }: { place: SkillPlace; 
     setD((cur) => ({ ...cur, ...patch }));
   };
 
-  /** Only the file's text is read: its name, the line that says when to use it, and its body (parseSkillFile). */
   const take = async (file: File | null) => {
-    if (!file) return setError("No skill file found: drop a text file, or a folder with a SKILL.md in it.");
-    if (file.size > SKILL_LIMITS.file * 4) return setError("That file is too long to be a skill.");
-    const read = parseSkillFile(await file.text(), file.name);
+    const read = await draftOf(file);
     if ("error" in read) return setError(read.error);
     setError(null);
     setD((cur) => ({ name: read.name || cur.name, when: read.when || cur.when, body: read.body }));

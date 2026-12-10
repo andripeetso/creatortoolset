@@ -1,5 +1,5 @@
 // the ending is written out: scripts/pack-check.ts runs this file with plain Node, which resolves no bare "./tools"
-import { HOME_TILES, type HomeTile } from "./tools.ts";
+import { HOME_TILES, HOME_TILE_NAMES, type HomeTile } from "./tools.ts";
 
 /**
  * Packs: one JSON file anyone can make in the app ("Share as pack") or by hand, and install into their account.
@@ -11,14 +11,14 @@ import { HOME_TILES, type HomeTile } from "./tools.ts";
  * instructions, and leaves design systems alone (an animation style is its own, smaller thing: contracts/editor-styles.ts).
  */
 
-/** Where a pack's instructions are added. Each is one prompt that exists today. */
+/** Where a pack's instructions are added, in the words its prompt says it with. Each is one prompt that exists today. */
 export const PACK_SLOTS = {
-  "workshop.write": "Content Workshop: writing and editing pieces",
-  "workshop.review": "Content Workshop: the follower read and the fact check",
-  "analyzer.ideas": "Content Analyzer: ideas and tags from posts",
-  "captions.lines": "Caption Studio: where captions break into lines",
-  "editor.script": "Editor: the script",
-  "editor.cards": "Editor: the animated cards",
+  "workshop.write": "writing and editing pieces",
+  "workshop.review": "the follower read and the fact check",
+  "analyzer.ideas": "ideas and tags from posts",
+  "captions.lines": "where captions break into lines",
+  "editor.script": "the script",
+  "editor.cards": "the animated cards",
 } as const;
 export type PackSlot = keyof typeof PACK_SLOTS;
 export const isPackSlot = (s: string): s is PackSlot => Object.hasOwn(PACK_SLOTS, s);
@@ -31,8 +31,19 @@ export const SLOT_TOOL: Record<PackSlot, HomeTile> = {
   "editor.script": "editor",
   "editor.cards": "editor",
 };
-/** The part of a slot's words after the tool's name: "the script". */
-export const slotSpot = (s: PackSlot): string => PACK_SLOTS[s].replace(/^[^:]*:\s*/, "");
+/** A slot's name on screen: one noun, so a title with its tool's name stays within three words. */
+const SLOT_SPOT: Record<PackSlot, string> = {
+  "workshop.write": "writing",
+  "workshop.review": "checks",
+  "analyzer.ideas": "ideas",
+  "captions.lines": "lines",
+  "editor.script": "scripts",
+  "editor.cards": "cards",
+};
+/** The slot's name on its own tool's page: "scripts". */
+export const slotSpot = (s: PackSlot): string => SLOT_SPOT[s];
+/** The slot's name everywhere else on screen: "Editor scripts". */
+export const slotTitle = (s: PackSlot): string => `${HOME_TILE_NAMES[SLOT_TOOL[s]]} ${SLOT_SPOT[s]}`;
 
 /**
  * Where a skill from a pack or a plug-in may go: a job that reads text and has no tools on anyone's computer. Never the

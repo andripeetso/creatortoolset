@@ -1,4 +1,4 @@
-import { PACK_SLOTS, type InstalledPack, type Pack, type PackSlot } from "@contracts/packs";
+import { PACK_SLOTS, isPackSlot, slotTitle, type InstalledPack, type Pack, type PackSlot } from "@contracts/packs";
 import type { CatalogEntry } from "@contracts/pack-catalog";
 import { HOME_TILES, HOME_TILE_NAMES, type HomeTile } from "@contracts/tools";
 
@@ -21,10 +21,10 @@ export interface PackContents {
 export function packContents(pack: Partial<Pick<Pack, "instructions" | "skills" | "frameworks" | "captionStyles" | "home">>): PackContents {
   const instructions = pack.instructions ?? {};
   return {
-    slots: USED_SLOTS.filter((s) => instructions[s]).map((slot) => ({ slot, label: PACK_SLOTS[slot], text: instructions[slot] ?? "" })),
+    slots: USED_SLOTS.filter((s) => instructions[s]).map((slot) => ({ slot, label: slotTitle(slot), text: instructions[slot] ?? "" })),
     frameworks: (pack.frameworks ?? []).map((f) => ({ name: f.name, role: f.role })),
     captionStyles: (pack.captionStyles ?? []).map((s) => s.name),
-    skills: (pack.skills ?? []).map((s) => ({ label: PACK_SLOTS[s.slot] ?? s.slot, name: s.name, text: s.text })),
+    skills: (pack.skills ?? []).map((s) => ({ label: isPackSlot(s.slot) ? slotTitle(s.slot) : s.slot, name: s.name, text: s.text })),
     home: pack.home ? HOME_TILES.filter((t) => !pack.home!.hidden.includes(t)).map((t) => HOME_TILE_NAMES[t]) : null,
   };
 }

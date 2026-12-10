@@ -1,7 +1,7 @@
 // The checks a pack goes through on install and publish (contracts/packs.ts), for people making one by hand.
 //   pnpm --filter @creator-toolset/captions pack:check my-pack.ctpack.json [more.ctpack.json …]
 import { readFileSync } from "node:fs";
-import { checkPack, PACK_SLOTS } from "../contracts/packs.ts";
+import { checkPack, isPackSlot, slotTitle } from "../contracts/packs.ts";
 
 let failed = false;
 for (const file of process.argv.slice(2)) {
@@ -21,7 +21,7 @@ for (const file of process.argv.slice(2)) {
   }
   const p = r.pack!;
   const parts = [
-    ...Object.keys(p.instructions ?? {}).map((s) => `instructions for ${PACK_SLOTS[s as keyof typeof PACK_SLOTS]}`),
+    ...Object.keys(p.instructions ?? {}).map((s) => `instructions for ${isPackSlot(s) ? slotTitle(s) : s}`),
     p.frameworks?.length && `${p.frameworks.length} frameworks`,
     p.captionStyles?.length && `${p.captionStyles.length} caption styles`,
     p.designSystems?.length && `${p.designSystems.length} design systems`,
