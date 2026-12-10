@@ -372,11 +372,14 @@ function hasLoudnessFor(tl: NleTimeline, src: string, ctx?: NleRunContext): bool
   return false;
 }
 
+const SPEECH_NAME_RE = /\b(voice|speech|dialogue|dialog|vocals?|narration|voiceover|vo|host|guest|speaker|mic|interview)\b/i;
 const MUSIC_NAME_RE = /\b(music|bgm|song|songs|soundtrack|score|instrumental|underscore|ost|lofi|melody|backing|jingle)\b/i;
 const SFX_NAME_RE = /\b(sfx|foley|stinger|whoosh|pop|click|hit|impact|boom|ding|chime|swipe|riser|sound[\s_-]?effects?)\b/i;
 
 function defaultNormTargetFor(tl: NleTimeline, hit: { track: string; item: NleItem }): number {
   if (hit.track === "A1" || hit.track === "A2") return normTarget(hit.track);
+  const trackName = tl.tracks[hit.track]?.name ?? "";
+  if (SPEECH_NAME_RE.test(trackName)) return -16;
   const src = tl.sources[hit.item.src];
   const name = `${src?.name ?? ""} ${hit.item.name ?? ""}`;
   if (SFX_NAME_RE.test(name)) return normTarget(hit.track);
@@ -1504,6 +1507,7 @@ export function stateView(s: NleState, opts?: StateViewOptions) {
     return [id, {
       ...(t.name ? { name: t.name } : {}),
       ...(t.locked ? { locked: true } : {}),
+      ...(t.mute ? { mute: true } : {}),
       clips,
     }];
   }));

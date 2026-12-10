@@ -931,6 +931,40 @@ describe("the look's parts", () => {
     expect(a2.keys?.gain_db?.map(([, db]) => db)).toEqual([-17, -29, -29, -17]);
   });
 
+  it("fixAudioIssues skips speech tracks on A3..A9 during SFX_SPIKE and only attenuates non-speech SFX", async () => {
+    const { fixAudioIssues } = await import("./critique");
+    const tl: Timeline = {
+      name: "Guest Speech Safe",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: {
+        host: { versionId: "host", name: "host.wav", fps: 30, tc: 0, dur: 180, w: 0, h: 0 },
+        guest: { versionId: "guest", name: "guest.wav", fps: 30, tc: 0, dur: 180, w: 0, h: 0 },
+        pop: { versionId: "pop", name: "pop.wav", fps: 30, tc: 0, dur: 15, w: 0, h: 0 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        A1: { name: "Host", items: [{ src: "host", in: 0, len: 180, rec: 0, gainDb: 0 }] },
+        A3: { name: "Guest", items: [{ src: "guest", in: 0, len: 180, rec: 0, gainDb: 0 }] },
+        A4: { name: "SFX", items: [{ src: "pop", in: 0, len: 15, rec: 60, gainDb: 0 }] },
+      },
+      markers: [],
+    };
+    const res = fixAudioIssues(tl, {
+      integratedLufs: -16,
+      truePeakDbtp: -1.5,
+      maxShortTermLufs: -4,
+      maxMomentaryLufs: -2,
+      lraLu: 5,
+      sampled: false,
+      issues: [{ code: "SFX_SPIKE", detail: "Spike at 2s", atS: 2.0 }],
+    });
+    expect(res.changed).toBe(true);
+    expect(res.timeline.tracks.A3.items[0]!.gainDb).toBe(0); // Guest voice untouched!
+    expect(res.timeline.tracks.A4!.items[0]!.gainDb!).toBeLessThan(0); // SFX attenuated!
+  });
+
   it("holds a talking-cut round-1 draft with SFX_SPIKE before Review, attenuates offending A3 clip, and queues round-2 preview (REM-08)", async () => {
     const e = (await createEdit("mem-a", { name: "Talking SFX Spike", sources: ["ver_a"] }))!;
     const tl: Timeline = {

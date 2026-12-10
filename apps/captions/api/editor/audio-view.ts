@@ -281,6 +281,50 @@ export interface AudioBalanceFinding {
   detail: string;
 }
 
+/** Shared per-track level + balance warning formatter used by both `analyzeTimelineSound` (`editor_view`/Critique) and `enrichNleStateSound` (`nle_state`). */
+function formatTrackBalance(opts: {
+  id: string;
+  name: string;
+  played: number;
+  ducked: number;
+  anyDucked: boolean;
+  isSpeech: boolean;
+  isBed: boolean;
+  overlapsSpeech: boolean;
+  voiceLufs: number | null;
+  voiceLabel: string;
+  voiceVerb: string;
+  prefix: string;
+}): { line: string; warning?: string } {
+  const underSpeech = opts.anyDucked && Number.isFinite(opts.ducked) ? round1(opts.ducked) : round1(opts.played);
+  const levelText =
+    opts.anyDucked && Number.isFinite(opts.ducked) && Math.abs(opts.played - opts.ducked) >= 0.5
+      ? `${opts.prefix}${fmtLufs(opts.ducked)} ducked / ${fmtLufs(opts.played)} open`
+      : `${opts.prefix}${fmtLufs(opts.played)}`;
+
+  if (opts.isSpeech) {
+    return { line: `${opts.id} ("${opts.name}"): ${levelText}${opts.id === "A1" ? "" : " (speech)"}` };
+  }
+
+  let relNote = "";
+  let warning: string | undefined;
+  if (opts.voiceLufs !== null && opts.overlapsSpeech) {
+    const underLu = round1(opts.voiceLufs - underSpeech);
+    relNote =
+      underLu >= 0
+        ? ` (${underLu.toFixed(1)} LU under ${opts.voiceLabel})`
+        : ` (${Math.abs(underLu).toFixed(1)} LU LOUDER than ${opts.voiceLabel}!)`;
+    if (opts.isBed && underLu < 8) {
+      const delta = round1(opts.voiceLufs - 15 - underSpeech);
+      warning = `Balance warning: ${opts.id} ("${opts.name}") plays at ${fmtLufs(underSpeech)} over speech while ${opts.voiceVerb} ${fmtLufs(opts.voiceLufs)} (${underLu >= 0 ? `only ${underLu.toFixed(1)} LU below voice` : `${Math.abs(underLu).toFixed(1)} LU louder than voice`}) — music/beds under voice should sit ~14–18 LU below voice (about ${fmtDb(delta)} dB change).`;
+    } else if (!opts.isBed && underLu < 0) {
+      const delta = round1(opts.voiceLufs - 6 - underSpeech);
+      warning = `Balance warning: ${opts.id} ("${opts.name}") SFX plays at ${fmtLufs(underSpeech)} over speech while ${opts.voiceVerb} ${fmtLufs(opts.voiceLufs)} (${Math.abs(underLu).toFixed(1)} LU louder than voice) — SFX over speech should sit ~4–8 LU below voice (about ${fmtDb(delta)} dB change).`;
+    }
+  }
+  return { line: `${opts.id} ("${opts.name}"): ${levelText}${relNote}`, ...(warning ? { warning } : {}) };
+}
+
 /**
  * Computes per-track sound lines, structured balance warnings, and measuring flag for `tl`.
  * Shared by `summarizeTimelineSound` (for `editor_view`) and `audioBalanceFindings` (for `renderChecks` / Critique).
@@ -433,38 +477,22 @@ function analyzeTimelineSound(
       continue;
     }
 
-    const underSpeech = s.anyDucked && Number.isFinite(ducked) ? round1(ducked) : round1(played);
-    const levelText =
-      s.anyDucked && Number.isFinite(ducked) && Math.abs(played - ducked) >= 0.5
-        ? `plays ${fmtLufs(ducked)} ducked / ${fmtLufs(played)} open`
-        : `plays ${fmtLufs(played)}`;
-
-    let relNote = "";
-    if (s.isSpeech) {
-      relNote = " (speech)";
-    } else if (a1Rendered !== null && s.overlapsSpeech) {
-      const underLu = round1(a1Rendered - underSpeech);
-      relNote =
-        underLu >= 0
-          ? ` (${underLu.toFixed(1)} LU under voice)`
-          : ` (${Math.abs(underLu).toFixed(1)} LU LOUDER than voice!)`;
-      if (s.isBed && underLu < 8) {
-        const suggestedDelta = round1(a1Rendered - 15 - underSpeech);
-        findings.push({
-          track: s.id,
-          rec: s.firstOverlapRec,
-          detail: `Balance warning: ${s.id} ("${s.name}") plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${underLu >= 0 ? `only ${underLu.toFixed(1)} LU below voice` : `${Math.abs(underLu).toFixed(1)} LU louder than voice`}) — music/beds under voice should sit ~14–18 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
-        });
-      } else if (!s.isBed && underLu < 0) {
-        const suggestedDelta = round1(a1Rendered - 6 - underSpeech);
-        findings.push({
-          track: s.id,
-          rec: s.firstOverlapRec,
-          detail: `Balance warning: ${s.id} ("${s.name}") SFX plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${Math.abs(underLu).toFixed(1)} LU louder than voice) — SFX over speech should sit ~4–8 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
-        });
-      }
-    }
-    trackLines.push(`${s.id} ("${s.name}"): ${levelText}${relNote}`);
+    const formatted = formatTrackBalance({
+      id: s.id,
+      name: s.name,
+      played,
+      ducked,
+      anyDucked: s.anyDucked,
+      isSpeech: s.isSpeech,
+      isBed: s.isBed,
+      overlapsSpeech: s.overlapsSpeech,
+      voiceLufs: a1Rendered,
+      voiceLabel: "voice",
+      voiceVerb: "A1 voice renders at",
+      prefix: "plays ",
+    });
+    if (formatted.warning) findings.push({ track: s.id, rec: s.firstOverlapRec, detail: formatted.warning });
+    trackLines.push(formatted.line);
   }
 
   return { trackLines, findings, anyMeasuring };
@@ -522,14 +550,15 @@ export function enrichNleStateSound(
   if (!tracks || typeof tracks !== "object" || Array.isArray(tracks)) return;
 
   type NleClip = Record<string, unknown>;
-  type NleTrack = { name?: string; locked?: boolean; clips?: NleClip[] };
+  type NleTrack = { name?: string; locked?: boolean; mute?: boolean; clips?: NleClip[] };
 
   const audioEntries = Object.entries(tracks as Record<string, NleTrack>).filter(([id]) => /^A\d+$/.test(id));
   if (!audioEntries.length) return;
 
-  // Build speech spans (in seconds) from A1 + speech-named A* tracks
+  // Build speech spans (in seconds) from unmuted A1 + speech-named A* tracks
   const speechSpans: [number, number][] = [];
   for (const [id, tr] of audioEntries) {
+    if (tr.mute) continue;
     const fakeTrack = { name: tr.name ?? id, items: [] } as Track;
     if (!isSpeechTrack(id, fakeTrack)) continue;
     for (const c of tr.clips ?? []) {
@@ -555,6 +584,7 @@ export function enrichNleStateSound(
   let anyMeasuring = false;
 
   for (const [id, tr] of audioEntries) {
+    if (tr.mute) continue;
     const clips = Array.isArray(tr.clips) ? tr.clips : [];
     if (!clips.length) continue;
     const isSpeech = isSpeechTrack(id, { name: tr.name ?? id, items: [] } as Track);
@@ -627,28 +657,22 @@ export function enrichNleStateSound(
       if (s.measuring) trackSummary.push(`${s.id} ("${s.name}"): measuring…`);
       continue;
     }
-    const underSpeech = s.anyDucked && Number.isFinite(ducked) ? round1(ducked) : round1(played);
-    const levelText =
-      s.anyDucked && Number.isFinite(ducked) && Math.abs(played - ducked) >= 0.5
-        ? `${fmtLufs(ducked)} ducked / ${fmtLufs(played)} open`
-        : fmtLufs(played);
-    if (s.isSpeech) {
-      trackSummary.push(`${s.id} ("${s.name}"): ${levelText}${s.id === "A1" ? "" : " (speech)"}`);
-      continue;
-    }
-    let rel = "";
-    if (a1Lufs !== null && s.overlapsSpeech) {
-      const underLu = round1(a1Lufs - underSpeech);
-      rel = underLu >= 0 ? ` (${underLu.toFixed(1)} LU under A1)` : ` (${Math.abs(underLu).toFixed(1)} LU LOUDER than A1!)`;
-      if (s.isBed && underLu < 8) {
-        const delta = round1(a1Lufs - 15 - underSpeech);
-        warnings.push(`${s.id} ("${s.name}") plays at ${fmtLufs(underSpeech)} while A1 plays at ${fmtLufs(a1Lufs)} — music/beds under speech should sit ~14–18 LU below voice (about ${fmtDb(delta)} dB change).`);
-      } else if (!s.isBed && underLu < 0) {
-        const delta = round1(a1Lufs - 6 - underSpeech);
-        warnings.push(`${s.id} ("${s.name}") SFX plays at ${fmtLufs(underSpeech)} while A1 plays at ${fmtLufs(a1Lufs)} — lower by about ${fmtDb(delta)} dB.`);
-      }
-    }
-    trackSummary.push(`${s.id} ("${s.name}"): ${levelText}${rel}`);
+    const formatted = formatTrackBalance({
+      id: s.id,
+      name: s.name,
+      played,
+      ducked,
+      anyDucked: s.anyDucked,
+      isSpeech: s.isSpeech,
+      isBed: s.isBed,
+      overlapsSpeech: s.overlapsSpeech,
+      voiceLufs: a1Lufs,
+      voiceLabel: "A1",
+      voiceVerb: "A1 plays at",
+      prefix: "",
+    });
+    if (formatted.warning) warnings.push(formatted.warning);
+    trackSummary.push(formatted.line);
   }
 
   if (trackSummary.length || warnings.length || anyMeasuring) {
@@ -658,6 +682,35 @@ export function enrichNleStateSound(
       ...(anyMeasuring ? { measuring: true } : {}),
     };
   }
+}
+
+/**
+ * Reads cached integrated loudness (LUFS) for one library version (`readLoud` + SQLite `probe.activeRmsDbfs` fallback).
+ * Returns undefined when unmeasured or unavailable. Never queues remote work.
+ */
+export async function readCachedOneLufs(
+  id: string,
+  probeStmt?: ReturnType<ReturnType<typeof libraryDb>["prepare"]>,
+): Promise<number | undefined> {
+  if (!id || id.startsWith("local_")) return undefined;
+  try {
+    const blocks = await readLoud(id);
+    if (blocks && blocks.length > 0) {
+      const l = gatedLufs(blocks);
+      if (Number.isFinite(l)) return round1(l);
+    }
+    const stmt = probeStmt ?? libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
+    const row = stmt.get(id) as { probe: string | null } | undefined;
+    if (row?.probe) {
+      const p = JSON.parse(row.probe) as { activeRmsDbfs?: number };
+      if (typeof p.activeRmsDbfs === "number" && Number.isFinite(p.activeRmsDbfs)) {
+        return round1(p.activeRmsDbfs);
+      }
+    }
+  } catch {
+    /* unmeasured or unavailable source: fall back to preset defaults */
+  }
+  return undefined;
 }
 
 /**
@@ -674,29 +727,15 @@ export async function readCachedSourceLufs(tl: Timeline): Promise<Record<string,
   if (!ids.size) return {};
 
   const out: Record<string, number> = {};
-  let probeStmt: ReturnType<ReturnType<typeof libraryDb>["prepare"]> | null = null;
+  let probeStmt: ReturnType<ReturnType<typeof libraryDb>["prepare"]> | undefined;
   for (const id of ids) {
     try {
-      const blocks = await readLoud(id);
-      if (blocks && blocks.length > 0) {
-        const l = gatedLufs(blocks);
-        if (Number.isFinite(l)) {
-          out[id] = round1(l);
-          continue;
-        }
-      }
-      // Short clip or unmeasured full blocks: fall back to probe activeRmsDbfs if present in DB
       probeStmt ??= libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
-      const row = probeStmt.get(id) as { probe: string | null } | undefined;
-      if (row?.probe) {
-        const p = JSON.parse(row.probe) as { activeRmsDbfs?: number };
-        if (typeof p.activeRmsDbfs === "number" && Number.isFinite(p.activeRmsDbfs)) {
-          out[id] = round1(p.activeRmsDbfs);
-        }
-      }
     } catch {
-      /* unmeasured or unavailable source: fall back to preset defaults */
+      probeStmt = undefined;
     }
+    const lufs = await readCachedOneLufs(id, probeStmt);
+    if (lufs !== undefined) out[id] = lufs;
   }
   return out;
 }

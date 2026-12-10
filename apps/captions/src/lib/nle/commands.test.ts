@@ -519,5 +519,21 @@ describe("Step 1 NLE parity: stateView window/include, surgical commands, resolv
       { audioContext: { sourceLufs: { song: -10 } } },
     ).tl;
     expect(normedSong.tracks.A3!.items[0]!.norm_db).toBe(-20); // -30 - (-10) = -20 dB (music target, not -24 SFX)
+
+    // 10. Guest speech track on A3 normalizes to -16 LUFS (not -30 music), and muted track emits mute: true in stateView
+    const guestTl = reel();
+    guestTl.sources.guest = { name: "guest.wav", fps: 25, dur: 1500 };
+    guestTl.tracks.A2.mute = true;
+    guestTl.tracks.A3 = {
+      name: "Guest",
+      items: [{ src: "guest", rec: 0, len: 750, in: 0, _k: "g3" }],
+    };
+    expect(stateView(stateOf(guestTl)).tracks.A2).toMatchObject({ mute: true });
+    const normedGuest = runAll(
+      stateOf(guestTl),
+      [{ id: "normalize", ref: "A3:1" }],
+      { audioContext: { sourceLufs: { guest: -28 } } },
+    ).tl;
+    expect(normedGuest.tracks.A3!.items[0]!.norm_db).toBe(12); // -16 - (-28) = +12 dB (voice target!)
   });
 });

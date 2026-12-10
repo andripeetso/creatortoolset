@@ -46,6 +46,7 @@ import type { FramingMode } from "../../contracts/editor-policy";
 import { trackIdsOf, type TimelineSource } from "../../contracts/editor";
 import { applyEdits, clampFades, draftView, EditRefused, sanitizeItemEdits } from "./edits";
 import { decodeLoudnessBlocks, fetchSoundMap, gatedLufs, readCachedSourceLufs } from "./audio-view";
+import { isSpeechTrack } from "./bed";
 import { soundOf } from "./sound";
 import {
   AUDIO_MIX_PRESETS,
@@ -1949,27 +1950,32 @@ editorApp.post("/:id/drafts/:name/intent/audio-mix", (c) =>
     if (presetRaw !== undefined && (typeof presetRaw !== "string" || !(AUDIO_MIX_PRESETS as readonly string[]).includes(presetRaw))) {
       return { error: `preset must be one of ${AUDIO_MIX_PRESETS.join(", ")}` };
     }
-    const measuredLufs = await readCachedSourceLufs(d.timeline);
+    const willNormalize = b.normalize !== false;
+    const measuredLufs = willNormalize ? await readCachedSourceLufs(d.timeline) : {};
     const nonVoiceIds = new Set<string>();
-    for (const tid of trackIdsOf(d.timeline.tracks, "A", true)) {
-      for (const it of d.timeline.tracks[tid]?.items ?? []) {
-        if (it.enabled !== false && it.src && !it.src.startsWith("local_")) nonVoiceIds.add(it.src);
+    if (willNormalize) {
+      for (const tid of trackIdsOf(d.timeline.tracks, "A", true)) {
+        const tr = d.timeline.tracks[tid];
+        if (!tr || tr.mute || isSpeechTrack(tid, tr as typeof tr & { role?: string; speech?: boolean; tags?: string[] })) continue;
+        for (const it of tr.items) {
+          if (it.enabled !== false && it.src && !it.src.startsWith("local_")) nonVoiceIds.add(it.src);
+        }
       }
-    }
-    const missing = [...nonVoiceIds].filter((id) => measuredLufs[id] === undefined);
-    if (missing.length) {
-      // Kick off measurement on any cold-cache source and wait briefly so fast local files calibrate on the first call.
-      const fresh = await fetchSoundMap((batch) => soundOf(r.user, batch), missing, 2000).catch(() => ({}));
-      for (const [id, info] of Object.entries(fresh)) {
-        if (typeof info?.blocks === "string" && info.blocks.length > 0) {
-          const l = gatedLufs(decodeLoudnessBlocks(info.blocks));
-          if (Number.isFinite(l)) measuredLufs[id] = Math.round(l * 10) / 10;
-        } else if (typeof info?.shortLufs === "number" && Number.isFinite(info.shortLufs)) {
-          measuredLufs[id] = Math.round(info.shortLufs * 10) / 10;
+      const missing = [...nonVoiceIds].filter((id) => measuredLufs[id] === undefined);
+      if (missing.length) {
+        // Kick off measurement on any cold-cache source and wait briefly so fast local files calibrate on the first call.
+        const fresh = await fetchSoundMap((batch) => soundOf(r.user, batch), missing, 2000).catch(() => ({}));
+        for (const [id, info] of Object.entries(fresh)) {
+          if (typeof info?.blocks === "string" && info.blocks.length > 0) {
+            const l = gatedLufs(decodeLoudnessBlocks(info.blocks));
+            if (Number.isFinite(l)) measuredLufs[id] = Math.round(l * 10) / 10;
+          } else if (typeof info?.shortLufs === "number" && Number.isFinite(info.shortLufs)) {
+            measuredLufs[id] = Math.round(info.shortLufs * 10) / 10;
+          }
         }
       }
     }
-    const stillUnmeasured = [...nonVoiceIds].filter((id) => measuredLufs[id] === undefined).length;
+    const stillUnmeasured = willNormalize ? [...nonVoiceIds].filter((id) => measuredLufs[id] === undefined).length : 0;
     const res = mixTimelineAudio(d.timeline, {
       ...(typeof presetRaw === "string" ? { preset: presetRaw as AudioMixPreset } : {}),
       ...(typeof b.normalize === "boolean" ? { normalize: b.normalize } : {}),

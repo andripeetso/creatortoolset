@@ -9,6 +9,7 @@ const tempRoot = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "
 process.env.DATA_DIR = tempRoot;
 const { keepLoud } = await import("./analyze");
 const { libraryDb } = await import("../library/db");
+const { sandboxMusicGainDb } = await import("./sandbox/runtime");
 const {
   audioBalanceFindings,
   blocksInRange,
@@ -301,6 +302,24 @@ describe("audio-view: BS.1770 decoding, per-clip LUFS tags, and mix balance summ
     const mix = stateResult.sound_mix as { tracks: string[]; warnings?: string[] };
     expect(mix.warnings?.length).toBe(1);
     expect(mix.warnings![0]).toContain('A3 ("Music")');
+
+    // Muted track in nle_state is skipped (no false warning)
+    const mutedState: Record<string, unknown> = {
+      tracks: {
+        A1: { name: "Voice", clips: [{ ref: "A1:1", rec: 0, len: 10, src_key: "ver_v", gain_db: 0 }] },
+        A2: { name: "Music", mute: true, clips: [{ ref: "A2:1", rec: 0, len: 10, src_key: "ver_m", gain_db: 0 }] },
+      },
+    };
+    enrichNleStateSound(mutedState, sound, decodeSoundMap(sound));
+    expect((mutedState.sound_mix as { warnings?: string[] }).warnings).toBeUndefined();
+
+    // sandboxMusicGainDb calibrates linearly with duckUnderVoiceDb, honors explicit gainDb, and falls back when unmeasured
+    expect(sandboxMusicGainDb({ hasVoice: true, measuredLufs: -9 })).toBe(-21); // -30 - (-9)
+    expect(sandboxMusicGainDb({ hasVoice: true, duckUnderVoiceDb: 0, measuredLufs: -9 })).toBe(-13); // -22 - (-9) (no duck!)
+    expect(sandboxMusicGainDb({ hasVoice: true, duckUnderVoiceDb: -4, measuredLufs: -9 })).toBe(-17); // -26 - (-9)
+    expect(sandboxMusicGainDb({ hasVoice: false, measuredLufs: -9 })).toBe(-13); // -22 open
+    expect(sandboxMusicGainDb({ hasVoice: true, gainDb: -12, duckUnderVoiceDb: -6, measuredLufs: -9 })).toBe(-18); // explicit gain honored
+    expect(sandboxMusicGainDb({ hasVoice: true, measuredLufs: null })).toBe(-26); // -18 + -8 fallback
 
     // audioBalanceFindings picks up cached loudness for Critique / renderChecks
     await keepLoud("ver_bal_voice", new Float32Array(20).fill(10 ** ((-16 + 0.691) / 10)));

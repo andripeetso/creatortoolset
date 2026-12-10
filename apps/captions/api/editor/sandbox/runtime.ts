@@ -416,6 +416,24 @@ async function measureCueLufs(
  * SFX, and `MASTER_LIMITER_FILTER` true-peak ceiling) into a stereo 48 kHz WAV, returning the exact
  * calibrated cue parameters applied so `ClosedManifest` preserves Pass-2 audio parity.
  */
+/** Computes sandbox music cue gain (dB): respects explicit `gainDb`, else calibrates from measured LUFS and linear `duckUnderVoiceDb`. */
+export function sandboxMusicGainDb(opts: {
+  gainDb?: number;
+  duckUnderVoiceDb?: number;
+  hasVoice: boolean;
+  measuredLufs: number | null;
+}): number {
+  const explicitGain = typeof opts.gainDb === "number" && Number.isFinite(opts.gainDb);
+  const duck = opts.hasVoice ? (typeof opts.duckUnderVoiceDb === "number" && Number.isFinite(opts.duckUnderVoiceDb) ? opts.duckUnderVoiceDb : -8) : 0;
+  if (explicitGain) return opts.gainDb! + duck;
+  if (opts.measuredLufs !== null && Number.isFinite(opts.measuredLufs) && opts.measuredLufs > -60) {
+    const openTarget = MUSIC_TARGET_LUFS + 8; // -22 LUFS open; default duck -8 lands at MUSIC_TARGET_LUFS (-30 LUFS)
+    const target = opts.hasVoice ? Math.max(-44, Math.min(-18, openTarget + duck)) : openTarget;
+    return target - opts.measuredLufs;
+  }
+  return -18 + duck;
+}
+
 async function renderSandboxAudioBus(opts: {
   cues: SandboxAudioCue[];
   durationS: number;
@@ -460,20 +478,13 @@ async function renderSandboxAudioBus(opts: {
       gainDb = voiceBusGainDb(measured, VOICE_TARGET_LUFS) + (typeof cue.gainDb === "number" ? cue.gainDb : 0);
     } else if (cue.kind === "music") {
       const explicitGain = typeof cue.gainDb === "number" && Number.isFinite(cue.gainDb);
-      const duck = hasVoice ? (typeof cue.duckUnderVoiceDb === "number" ? cue.duckUnderVoiceDb : -8) : 0;
-      if (explicitGain) {
-        gainDb = cue.gainDb! + duck;
-      } else {
-        const measured = await measureCueLufs(filePath, inS, durS, opts.workdir, opts.remainingMs(), opts.signal);
-        if (measured !== null && Number.isFinite(measured) && measured > -60) {
-          const target = hasVoice
-            ? MUSIC_TARGET_LUFS + (typeof cue.duckUnderVoiceDb === "number" ? Math.min(0, cue.duckUnderVoiceDb + 8) : -2)
-            : -22;
-          gainDb = target - measured;
-        } else {
-          gainDb = -18 + duck;
-        }
-      }
+      const measured = explicitGain ? null : await measureCueLufs(filePath, inS, durS, opts.workdir, opts.remainingMs(), opts.signal);
+      gainDb = sandboxMusicGainDb({
+        gainDb: cue.gainDb,
+        duckUnderVoiceDb: cue.duckUnderVoiceDb,
+        hasVoice,
+        measuredLufs: measured,
+      });
     } else {
       const onsetS = cue.align === "start" ? 0 : (meta.onsetS ?? 0);
       if (onsetS > 0.01) {

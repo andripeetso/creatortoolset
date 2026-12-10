@@ -13,7 +13,7 @@ import type { StemClip, StemsInput } from "../work/tasks/enhance";
 import { dropTask, startTask, taskFor, taskWaitLine } from "../work/tasks";
 import { libraryDb } from "../library/db";
 import { Waiting } from "./analyze";
-import { readCachedSourceLufs } from "./audio-view";
+import { readCachedOneLufs } from "./audio-view";
 import { asksMusic, bedSong, cutEnd, laySound } from "./bed";
 import { hydrateSoundOnsets } from "./sfx";
 import type { StepContext } from "./engine";
@@ -587,12 +587,7 @@ export async function soundStep({ edit, job, variant, signal }: StepContext): Pr
   let songLufs: number | undefined;
   if (!d.timeline.plan && !edit.plan && !d.timeline.tracks.A2.items.length) {
     const song = bedSong(edit);
-    if (song) {
-      const cached = await readCachedSourceLufs({ ...d.timeline, tracks: { ...d.timeline.tracks, A2: { name: "Music", items: [{ src: song.src.versionId, in: 0, len: 1, rec: 0 }] } } }).catch(
-        (): Record<string, number> => ({}),
-      );
-      songLufs = cached[song.src.versionId];
-    }
+    if (song) songLufs = await readCachedOneLufs(song.src.versionId);
   }
   const laid = laySound(edit, d, songLufs !== undefined ? { songLufs } : undefined);
   const ai = `${AI_NOTE} (sound)`;
