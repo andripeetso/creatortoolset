@@ -41,6 +41,19 @@ describe("describeChanges", () => {
 });
 
 describe("describeEdits", () => {
+  it("says a piece cut out with its voice as one cut, never as a muted stretch", () => {
+    // the same piece removed on both tracks (a cut made in Review): only a voice removed on its own leaves silence
+    const said = describeEdits(
+      [
+        { key: "A1:596", label: "First line", remove: true },
+        { key: "V1:596", label: "First line", remove: true },
+        { key: "A1:900", label: "Later line", remove: true },
+      ],
+      30,
+    );
+    expect(said).toBe("First line on V1: taken out with its voice, what follows moves up; Later line on A1: voice taken out (silent there, the picture stays)");
+  });
+
   it("says each clip's edit with its track, and stops at its length", () => {
     expect(describeEdits([{ key: "V1:30", label: "Second line", remove: true }, { key: "V2:0", label: "Logo", move: 50 }], 25))
       .toBe("Second line on V1: taken out with its voice, what follows moves up; Logo on V2: 2.00 s later");

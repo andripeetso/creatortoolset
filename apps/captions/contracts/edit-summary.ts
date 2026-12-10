@@ -20,8 +20,16 @@ const join = (parts: string[]) => {
 };
 
 /** Review-style edits (one per clip): "Second line on V1: taken out with its voice; Logo on V2: 0.40 s later". */
-export const describeEdits = (edits: ItemEdit[], fps: number): string =>
-  join(edits.map((e) => `${e.label} on ${e.key.split(":")[0]}: ${describeEdit(e, fps)}`));
+export const describeEdits = (edits: ItemEdit[], fps: number): string => {
+  // a voice piece taken out together with its picture is one cut, said by the picture's line: said on its own it would
+  // read "silent there, the picture stays", which is the opposite of what was done
+  const cutWhole = new Set(edits.filter((e) => e.remove && e.key.startsWith("V1:")).map((e) => e.key.slice(3)));
+  return join(
+    edits
+      .filter((e) => !(e.remove && e.key.startsWith("A1:") && cutWhole.has(e.key.slice(3))))
+      .map((e) => `${e.label} on ${e.key.split(":")[0]}: ${describeEdit(e, fps)}`),
+  );
+};
 
 interface Clip {
   src: string;
