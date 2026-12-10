@@ -3054,12 +3054,17 @@ export async function purgeStaleUploads(now = Date.now()): Promise<number> {
 
 /** A video Rejected before `before` and not changed since. */
 export const rejectedBefore = (m: Meta, before: number) => m.approval?.status === "rejected" && (m.approval.at ?? Infinity) < before && m.updatedAt < before;
+/** When a video's comments last changed (a comment counts as a change), 0 without any. */
+const commentedAt = async (id: string) => (await stat(commentsPath(id)).catch(() => null))?.mtimeMs ?? 0;
 
-/** The trash empties itself after TRASH_DAYS; a video left Rejected for REJECTED_DAYS goes into it; an upload nobody
- *  resumed goes after UPLOAD_DAYS. */
-async function purgeTrash(): Promise<void> {
+/** The trash empties itself after TRASH_DAYS; a video left Rejected, with no new comment, for REJECTED_DAYS goes into
+ *  it; an upload nobody resumed goes after UPLOAD_DAYS. One video failing to move never stops the rest. */
+export async function purgeTrash(): Promise<void> {
   const before = Date.now() - REJECTED_DAYS * 86_400_000;
-  for (const m of await allMetas()) if (rejectedBefore(m, before)) await trashAsset(m.id, (now) => rejectedBefore(now, before));
+  for (const m of await allMetas()) {
+    if (!rejectedBefore(m, before) || (await commentedAt(m.id)) >= before) continue;
+    await trashAsset(m.id, (now) => rejectedBefore(now, before)).catch((e) => console.error(`[review] rejected ${m.id} to trash:`, e));
+  }
   const cutoff = Date.now() - TRASH_DAYS * 86_400_000;
   for (const id of await readdir(path.join(ROOT, "trash")).catch(() => [] as string[])) {
     const m = await readTrashed(id);
@@ -3077,8 +3082,7 @@ setInterval(() => void purgeTrash().catch(() => {}), 6 * 3600_000).unref();
  *  their owners' folders left empty. The library drops each one (syncLibrary). */
 export async function purgeExpiredReview(expired: Expired): Promise<void> {
   for (const m of await allMetas()) {
-    const commented = (await stat(commentsPath(m.id)).catch(() => null))?.mtimeMs ?? 0;
-    if (expired(m.owner, Math.max(m.updatedAt, commented))) await purgeVideo(m);
+    if (expired(m.owner, Math.max(m.updatedAt, await commentedAt(m.id)))) await purgeVideo(m);
   }
   for (const id of await readdir(path.join(ROOT, "trash")).catch(() => [] as string[])) {
     const m = await readTrashed(id);
