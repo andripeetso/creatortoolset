@@ -80,6 +80,7 @@ import { canReveal } from "./library/clip";
 import type { LibraryFilters } from "@/lib/library";
 import { restoreFolder, setFolderRule, tabCounts, type TabCounts } from "./library/api";
 import { GalleryGrid, GalleryTile } from "./library/Gallery";
+import { toggleQuickPlay } from "./library/quick-play";
 import { Near } from "./library/Near";
 import { DRAG, putBack, ROLL_LABEL, rollOfFolder, takeOut, takesRoll, type Roll } from "./library/moves";
 import type { AssistantRef } from "@contracts/assistant";
@@ -1018,6 +1019,8 @@ export default function LibraryPage() {
       (e) => setError(message(e)),
     );
   // a clip's right-click menu; a plug-in source's item has none
+  // a sound plays in place on a click (quick-play.ts); the server plays it as it plays the clip window's (ClipPanel serverPlays)
+  const playOf = (a: AssetCard) => (a.kind === "audio" && !a.review ? () => void toggleQuickPlay(a, serverKind === "mac" || !library || !hostsNone(library.settings.upload)) : undefined);
   const menuFor = (a: AssetCard) =>
     a.id.startsWith("ext_") ? undefined : (
       <ClipMenu
@@ -1130,7 +1133,7 @@ export default function LibraryPage() {
   const importFailed = folderUploads.some((u) => u.status === "failed");
   const tile = (a: AssetCard) => (
     <ClipPick key={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
-      <AssetTile asset={a} onOpen={() => openClip(a)} drag={dragOf(a)} ownShape={kind === "image"} />
+      <AssetTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={kind === "image"} />
     </ClipPick>
   );
 
@@ -1454,7 +1457,7 @@ export default function LibraryPage() {
                       size={cardSize}
                       tile={(a, ownShape) => (
                         <ClipPick key={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
-                          <GalleryTile asset={a} onOpen={() => openClip(a)} drag={dragOf(a)} ownShape={ownShape} />
+                          <GalleryTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={ownShape} />
                         </ClipPick>
                       )}
                     />

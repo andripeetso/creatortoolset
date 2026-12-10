@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { AudioLines, Clock, FileText, Image as ImageIcon, Laptop, Loader2, Video } from "lucide-react";
+import { AudioLines, Clock, FileText, Image as ImageIcon, Laptop, Loader2, Square, Video } from "lucide-react";
 import { SPRITE_FRAMES, type AssetCard, type AssetKind } from "@contracts/library";
 import { ClipStage } from "@/components/LibraryProcessing";
 import { useDropPreview } from "@/lib/drop-thumbs";
@@ -8,6 +8,7 @@ import { localThumb } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
 import { Near, ThumbImg } from "./Near";
+import { stopQuickPlay, useQuickPlay } from "./quick-play";
 
 /** The Media Library's clips as cards and as list rows (LibraryPage.tsx), and their frames before the list is known. */
 
@@ -195,8 +196,15 @@ export const across = (e: { clientX: number; currentTarget: Element }) => {
  */
 export type Drag = { draggable: boolean; onDragStart: (e: React.DragEvent) => void };
 
-export function AssetTile({ asset: a, onOpen, drag, ownShape = false }: { asset: AssetCard; onOpen: () => void; drag?: Drag; ownShape?: boolean }) {
-  const Icon = KIND_ICON[a.kind];
+/** How far a sound playing in place has played (quick-play.ts), along its tile's foot. */
+export function Heard({ at }: { at: number }) {
+  return <div aria-hidden className="absolute bottom-0 left-0 h-0.5 bg-violet-400" style={{ width: `${at * 100}%` }} />;
+}
+
+/** `onPlay`: a sound's click plays it in place; a double click opens it. */
+export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag; ownShape?: boolean }) {
+  const heard = useQuickPlay(a.id);
+  const Icon = heard !== null ? Square : KIND_ICON[a.kind];
   const drop = useDropPreview(a.id, !a.thumbUrl);
   const transfer = cardTransferState(a);
   const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
@@ -215,7 +223,15 @@ export function AssetTile({ asset: a, onOpen, drag, ownShape = false }: { asset:
     : {};
   const shape = `${a.width || 4} / ${a.height || 3}`;
   return (
-    <button type="button" onClick={onOpen} data-state={a.state} {...drag} className="group flex w-full min-w-0 flex-col gap-1.5 text-left">
+    <button
+      type="button"
+      onClick={onPlay ?? onOpen}
+      onDoubleClick={onPlay && (() => (stopQuickPlay(), onOpen()))}
+      aria-pressed={onPlay ? heard !== null : undefined}
+      data-state={a.state}
+      {...drag}
+      className="group flex w-full min-w-0 flex-col gap-1.5 text-left"
+    >
       <div
         ref={picture}
         {...scrub}
@@ -251,6 +267,7 @@ export function AssetTile({ asset: a, onOpen, drag, ownShape = false }: { asset:
             <div aria-hidden className="absolute bottom-0 left-0 h-0.5 bg-white/90" style={{ width: `${at * 100}%` }} />
           </>
         )}
+        {heard !== null && <Heard at={heard} />}
         {isHere(a) && <HereMark className="absolute bottom-1.5 left-1.5 rounded bg-black/70 p-1 text-white" />}
         {a.durationS !== undefined && (
           <span className="absolute bottom-1.5 right-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[11px] text-white">

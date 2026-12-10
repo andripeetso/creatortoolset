@@ -1,10 +1,12 @@
 import { useRef, useState, type ReactNode } from "react";
+import { Square } from "lucide-react";
 import { failedWords, LIBRARY_WORDS, type AssetCard } from "@contracts/library";
 import { useDropPreview } from "@/lib/drop-thumbs";
 import { cn } from "@/lib/utils";
 import { Near, ThumbImg } from "./Near";
 import { cardColumns } from "./views";
-import { across, CardStateOverlay, cardTransferState, clock, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
+import { stopQuickPlay, useQuickPlay } from "./quick-play";
+import { across, CardStateOverlay, Heard, cardTransferState, clock, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
 
 /**
  * The Gallery view (LibraryPage.tsx): only clips, big and edge to edge across the open tab. Tall clips stand in one
@@ -49,8 +51,10 @@ export function GalleryGrid({ assets, size, tile, lead = [] }: { assets: readonl
   );
 }
 
-export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: AssetCard; onOpen: () => void; drag?: Drag; ownShape: boolean }) {
-  const Icon = KIND_ICON[a.kind];
+/** `onPlay`: a sound's click plays it in place, a double click opens it (AssetTile), and its name always shows (nothing else tells sounds apart). */
+export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag; ownShape: boolean }) {
+  const heard = useQuickPlay(a.id);
+  const Icon = heard !== null ? Square : KIND_ICON[a.kind];
   const drop = useDropPreview(a.id, !a.thumbUrl || !(a.width && a.height));
   const isWide = wide(a, drop?.aspect);
   const transfer = cardTransferState(a);
@@ -70,7 +74,9 @@ export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: Asset
   return (
     <button
       type="button"
-      onClick={onOpen}
+      onClick={onPlay ?? onOpen}
+      onDoubleClick={onPlay && (() => (stopQuickPlay(), onOpen()))}
+      aria-pressed={onPlay ? heard !== null : undefined}
       ref={self}
       data-state={a.state}
       {...drag}
@@ -108,6 +114,7 @@ export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: Asset
           <div aria-hidden className="absolute bottom-0 left-0 h-0.5 bg-white/90" style={{ width: `${at * 100}%` }} />
         </>
       )}
+      {heard !== null && <Heard at={heard} />}
       {/* on the picture's own dark labels: white words in both themes */}
       {tags.length > 0 && (
         <span className="gallery-tags absolute left-1.5 right-14 top-1.5 flex flex-wrap gap-1 overflow-hidden">
@@ -140,7 +147,8 @@ export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: Asset
       )}
       <span
         className={cn(
-          "pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-2 pt-5 text-xs font-medium text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
+          "pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-2 pt-5 text-xs font-medium text-white transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
+          !onPlay && "opacity-0",
           active ? "pb-2.5" : "pb-1.5",
         )}
       >
