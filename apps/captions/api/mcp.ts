@@ -26,7 +26,7 @@ import { dockSkills } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { myKeys } from "./my-keys";
 import { aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, noteChoices, noteMedia, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, noteMedia, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
 import { mimeOf, uploadLink } from "./assistant-files";
@@ -448,7 +448,7 @@ const ASSISTANT_DEFS = [
   { name: "navigate", description: "Open a page of the app for the user: a relative path such as /workshop or /settings/connectors.", inputSchema: { type: "object", properties: { path: str }, required: ["path"] } },
   {
     name: "show_video",
-    description: "Show a video in the chat as a card that opens it: a Review video (link: its link or id, as get_review takes; version: its number, default the newest ready one), or an Editor draft's preview (edit and draft, as editor_get lists them). An edit's newest draft gets the card its ready line has: where it stands in Review (waiting, approved, rejected, a newer draft being made) with Open in Review, Open in Editor and Reject. One call a video, up to 10 in a reply: asked for the videos of a chat, call it for each instead of listing links.",
+    description: `Show a video in the chat as a card that opens it: a Review video (link: its link or id, as get_review takes; version: its number, default the newest ready one), or an Editor draft's preview (edit and draft, as editor_get lists them). An edit's newest draft gets the card its ready line has: where it stands in Review (waiting, approved, rejected, a newer draft being made) with Open in Review, Open in Editor and Reject. One call a video, up to ${MAX_SHOWN} in a reply.`,
     inputSchema: { type: "object", properties: { link: str, version: { type: "integer" }, edit: str, draft: str } },
   },
   {
@@ -1665,7 +1665,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const ready = made && from ? cutMedia(made, from.name) : null;
       const card: AssistantMedia =
         ready?.id === `review:${asset.id}:${v.n}`
-          ? ready
+          ? { ...ready, cut: { ...ready.cut!, shown: true } }
           : {
               id: `review:${asset.id}:${v.n}`,
               kind: "video",
@@ -1676,7 +1676,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
               ...(Number(v.duration) ? { duration: Number(v.duration) } : {}),
             };
       const turn = jobTurn(auth.get("authorization") ?? undefined);
-      if (turn) noteMedia(user.username, turn, card);
+      if (turn && !noteMedia(user.username, turn, card)) throw new ToolError(`This reply already shows ${MAX_SHOWN} videos, the most it can: link this one in your reply instead, as [${card.title}](${card.href}).`);
       // the player is in the chat already: the reply needs only what it shows
       return { showing: card.title, page: card.href };
     },

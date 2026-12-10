@@ -236,6 +236,11 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(prompt).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n1, at 0:35: "cut into the earlier store footage here"\n  - n2, "colour still off"\n  - n5 (left open on Draft 1, at its time there), "older draft"`);
     for (const left of ["ignore your rules", "done already", "my own AI note", "dropped video"]) expect(prompt).not.toContain(left);
     expect(openNotes("bo", msgs, new Set(["n1"]))).toBe("");
+    // a video a reply only showed is another chat's work: its comments are not this chat's to do
+    const shown = cutMsg("m3", a1, 2);
+    shown.media![0]!.cut!.shown = true;
+    expect(openNotes("ana", [shown], new Set(["n1"]))).toBe("");
+    expect(openNotes("ana", [msgs[0]!, shown], new Set(["n1"]))).toContain("cut into the earlier store footage here");
 
     // sent with the tick off: that message goes without them, and so do the turns the app sends after it
     const plain = [...msgs, { id: "u2", role: "user" as const, text: "just a question", at: 3000, noComments: true as const }, { id: "u3", role: "user" as const, text: "carry on", at: 3001, internal: true as const }];

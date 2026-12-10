@@ -77,6 +77,10 @@ describe("FeedbackBar multi-video feedback strip", () => {
       },
       ...msgWithCuts,
     ];
+    // a video a reply only showed is not this chat's to take comments for, unless the chat made it too
+    const shown = (asset: string): AssistantMessage => ({ id: `s-${asset}`, role: "assistant", text: "", at: 400, media: [{ id: `review:${asset}:1`, kind: "video", title: "Shown", src: "/s", href: `/review/${asset}?v=1`, cut: { asset, n: 1, shown: true, comments: 1, openComments: 1 } }] });
+    expect(chatFeedbackVideos([shown("elsewhere")], null)).toEqual([]);
+    expect(chatFeedbackVideos([shown("elsewhere"), ...withReplaced], null)).toHaveLength(chatFeedbackVideos(withReplaced, null).length);
     const videos = chatFeedbackVideos(withReplaced, null);
     expect(videos.map((v) => [v.shortTitle, v.openComments])).toEqual([
       ["Version A", 2],

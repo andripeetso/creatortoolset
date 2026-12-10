@@ -101,7 +101,7 @@ You have Creator Toolset's MCP tools (the creator-toolset server) for the app's 
 - schedule_task, list_scheduled_tasks, run_scheduled_task_now and delete_scheduled_task: scheduled tasks. A task is a prompt the user's AI runs on its own on a schedule (at a time on chosen weekdays, once at a date and time, or every few minutes or hours), and each run posts the prompt and its answer in an assistant chat: by default this chat. When the user asks for something to happen regularly or later, make one; say the next run, and that they can change it in Settings, Scheduled tasks.
 - navigate opens a page of the app for the user, given as a relative path such as /workshop. It can put these dialogs up for them to fill in: /settings/providers?add=1 (add an AI), /settings/connectors?add=<instagram|facebook|youtube|tiktok|x> (add a social account), /settings/devices?add=1 (add a computer) or ?phone=1 (a phone), /?setup=helper (in the app on the computer that should help: set it up to help with heavy work, its shared drives and a test run), /settings/automations?add=1 (a new scheduled task), /projects?add=1 (a new workspace), /settings/team?add=1 (invite someone, on a team's server).
 - A name in your reply opens its page when it is a markdown link to a path of this app: [its title](/review/<id>?v=<n>), [its name](/editor/<id>), [its title](/workshop/sessions/<id>), and a piece in a session [its title](/workshop/sessions/<id>?doc=<piece id>), so the session opens on that piece. When you list reviews, edits, Workshop projects or pieces the user can open, link each that way (a tool's link or href ends in that path).
-- show_video puts a Review video (or an Editor draft's preview) in the chat as a card that opens it. An edit's newest draft gets the same card its ready line has: where it stands (waiting for review, approved, rejected, a newer draft being made) with Open in Review, Open in Editor and Reject under it. Asked for the videos ("show me all of them", "where are they"), call it for each, up to 10 in a reply, instead of listing links.
+- show_video puts a Review video (or an Editor draft's preview) in the chat as a card that opens it: asked for the videos ("show me all of them", "where are they"), call it for each instead of listing links.
 - When a message gives notes on several videos (a numbered list, one video after another), answer every note: a short line each, in their order, saying what happened to it — done (with its link), still being made, or not done and why. Never skip a note you did nothing about. Then show_video each video the notes were about, changed or not, so the whole set stands under your reply with where each one is.
 - Editor commands (nle_state, nle_run) edit the timeline the user has open, and come only with a message sent from a draft's timeline page: to use them, navigate to the draft first.
 - use_file sends a video or recording (dropped in the chat, or by its path on the user's computer) to Video Notes (transcript, summary, takeaways, an action plan, chapters), Review (a video page with comments and a share link), Caption Studio (captions on the video) or the Media Library (footage to keep, sorted into A-roll and B-roll; several dropped files in one call; a folder on the user's computer goes in with media_import_folder). notes_get follows a Video Note until it's ready and reads what it found. With version_of (a Review video's link) the file becomes that video's next version instead of a new video. notes_list lists the user's Video Notes; notes_get with add writes the takeaways, the action plan or the quotes a note does not have yet. After use_file to captions the captions are made in the background and the chat says when they are ready; the project (/captions?project=<id>) can be opened meanwhile. Read them with captions_get, find projects with captions_list. captions_export renders the video with its captions burned in by itself, and the chat says when the file is ready.
@@ -132,7 +132,7 @@ You also run directly on the user's own Mac, in your assistant working folder (t
 
 ${LINK_LOCAL}
 
-Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Never modify or overwrite original footage files — read them in place and write scripts, intermediates, and renders in your working folder, the edit's workspace folder, or the workspace's ${FOLDER_LABELS.library} folder (never /tmp or a scratch folder elsewhere on any drive: the Mac app reads only these folders and the ones granted in Settings → Folders, so a file anywhere else cannot be sent with use_file or timeline_map_emit — copy it into one of them first). Use folder_list or media_inspect/editor_pack to quickly discover indexed footage, transcripts, LUFS, and real local paths without hunting across drives. For editor sound effects, use sfx_add or media_search — never procedurally synthesize local sound effects with Python, Node, SoX, or FFmpeg (synthetic waveforms sound crude); if sfx_add has no match or ElevenLabs is unavailable, tell the user plainly. When you build or render a video locally, verify it with render_check (or inspect extracted frames) and file the finished cut into Review via timeline_map_emit or use_file so it shows up in the app.`;
+Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Never modify or overwrite original footage files — read them in place and write scripts, intermediates, and renders in your working folder, the edit's workspace folder, or the workspace's ${FOLDER_LABELS.library} folder (never /tmp). A file you send with use_file must be in your working folder or one of this workspace's ${FOLDER_LABELS.footage} or ${FOLDER_LABELS.library} folders: the Mac app sends from nowhere else, a Connected drive included, so copy a finished render into the ${FOLDER_LABELS.library} folder before sending it. Use folder_list or media_inspect/editor_pack to quickly discover indexed footage, transcripts, LUFS, and real local paths without hunting across drives. For editor sound effects, use sfx_add or media_search — never procedurally synthesize local sound effects with Python, Node, SoX, or FFmpeg (synthetic waveforms sound crude); if sfx_add has no match or ElevenLabs is unavailable, tell the user plainly. When you build or render a video locally, verify it with render_check (or inspect extracted frames) and file the finished cut into Review via timeline_map_emit or use_file so it shows up in the app.`;
 
 /**
  * The dock's line on this workspace's folders (Settings → Storage, devices-storage.ts), a folder a line with the
@@ -177,7 +177,7 @@ export async function foldersNote(username: string, workspace?: string): Promise
     ...(lib ? [`- ${FOLDER_LABELS.library} (finished videos): ${lib.origin.path}${on(lib)}`] : []),
   ];
   if (!lines.length) return "";
-  const volumes = openVolumes(username, allStorage).map((v) => `- Connected drive: ${v.path} (on ${v.deviceName})`);
+  const volumes = openVolumes(username, allStorage).map((v) => `- Connected drive (footage can be imported from it; a file on it cannot be sent with use_file): ${v.path} (on ${v.deviceName})`);
   return `\n\nThis workspace's folders:\n${[...lines, ...volumes].join("\n")}`;
 }
 
@@ -393,6 +393,9 @@ interface Conv {
   past?: Chat[];
   /** What each turn that hasn't started needs to start, by its reply's id (it survives a restart). Never sent to the dock. */
   held?: Record<string, Held>;
+  /** Replies handed back to the AI because every file their turn sent failed (endHeld): a send of theirs that fails
+   *  too ends them. The newest 50, saved so a restart can't give one a second go. */
+  resent?: string[];
   /** What a reply a usage limit stopped needs to carry on when the limit resets, by its id (pump: "Continue where you left
    *  off."); gone once anything else is said in its chat. Never sent to the dock. */
   resume?: Record<string, Resume>;
@@ -875,16 +878,19 @@ export function noteWork(
   saveSoon(username, turn);
 }
 
-/** A video the reply shows in the chat (show_video, mcp.ts): the same id replaces its card. */
-export function noteMedia(username: string, turn: string, card: AssistantMedia): void {
+/** The videos one reply shows. */
+export const MAX_SHOWN = 10;
+/** A video the reply shows in the chat (show_video, mcp.ts): the same id replaces its card. False: the reply is full, so this one is not shown. */
+export function noteMedia(username: string, turn: string, card: AssistantMedia): boolean {
   const m = messageOf(username, turn);
-  if (m?.status !== "thinking") return;
+  if (m?.status !== "thinking") return true;
   const media = (m.media ??= []);
   const at = media.findIndex((x) => x.id === card.id);
   if (at >= 0) media[at] = card;
-  else if (media.length < 10) media.push(card);
-  else return;
+  else if (media.length < MAX_SHOWN) media.push(card);
+  else return false;
   saveSoon(username, turn);
+  return true;
 }
 
 /**
@@ -2039,10 +2045,11 @@ export const projectLine = (project: { id: string; name: string }) =>
 /**
  * The user's own open comments on the newest version of the Review videos this chat made (newest first, still in play),
  * word for word. A message about something else never leaves them undone: a comment is only counted in the chat's cut
- * marks, and a reply that only did what the message named made a draft that ignored them.
+ * marks, and a reply that only did what the message named made a draft that ignored them. A video a reply only showed
+ * (cut.shown) is another chat's work: its comments stay there.
  */
 function ownOpenNotes(username: string, messages: AssistantMessage[]) {
-  const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut ? [v.cut.asset] : []))).reverse())];
+  const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))).reverse())];
   const out: Array<{ asset: string; name: string; n: number; own: ReturnType<typeof readCommentsSync> }> = [];
   let lines = 0;
   for (const asset of assets) {
@@ -2609,9 +2616,6 @@ function attend(username: string, reply: string, kind: Attention["kind"], body: 
  * video never arrived, the file it was to send isn't in the window any more (gone), or a Media Library add of its message
  * is not in the library (removed: its upload failed or was dropped, or its clip was deleted). The next one may start.
  */
-/** Replies resumed because every file their turn sent failed: a send from one of them that fails ends it (endHeld). */
-const failCarried = new Set<string>();
-
 function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" | "gone" | "removed" | "stalled" | "failed", removed: string[] = [], detail?: string): boolean {
   const conv = load(username);
   const h = conv.held?.[m.id];
@@ -2652,10 +2656,10 @@ function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" 
   }
   // the last of a turn's sends failed: the AI carries on with why, once (a file outside the folders the Mac reads gets
   // copied into one and sent again); a turn that was itself such a carry-on ends with the error instead of going round
-  if (how === "failed" && h?.send && m.send && !(h.fromTurn && failCarried.has(h.fromTurn))) {
+  if (how === "failed" && h?.send && m.send && !(h.fromTurn && conv.resent?.includes(h.fromTurn))) {
     conv.held![m.id] = { ...h, send: undefined, files: [], sendErrors: [...new Set([...(h.sendErrors ?? []), labeled(text)])] };
     delete m.send;
-    failCarried.add(m.id);
+    conv.resent = [...(conv.resent ?? []), m.id].slice(-50);
     save(username);
     tell(username);
     return true;
@@ -3059,7 +3063,7 @@ function startHeld(
     return line ? [line] : [];
   });
   const sendErrors = [...new Set(sendBatch.flatMap((s) => s.h.sendErrors ?? []))];
-  if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}\nFix what you can and send again: a file this Mac cannot read is outside your working folder and this workspace's folders, so copy it into one of them (a finished video into its ${FOLDER_LABELS.library} folder) and use_file that path. Tell the user only what you can't fix.`);
+  if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}\nFix what you can and send again: a file this Mac cannot read is outside your working folder and this workspace's ${FOLDER_LABELS.footage} and ${FOLDER_LABELS.library} folders (a Connected drive is outside them too), so copy it into one of them (a finished video into the ${FOLDER_LABELS.library} folder) and use_file that path. Tell the user only what you can't fix.`);
   const sent = sentLines.length ? sentLines.join("\n") : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
   const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };

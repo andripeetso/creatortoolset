@@ -45,14 +45,16 @@ export function shortenTitles(titles: string[]): string[] {
 
 /**
  * Unique reviewable videos from this chat's cut cards plus the currently open Review video, with live comment counts
- * and statuses. Skips replaced/trashed/rejected cuts unless currently open (a rejected cut's notes are done with).
+ * and statuses. Skips replaced/trashed/rejected cuts unless currently open (a rejected cut's notes are done with), and a
+ * video a reply only showed (cut.shown) that the chat has no ready line of: its comments are not sent from here.
  */
 export function chatFeedbackVideos(messages: AssistantMessage[] | undefined, current: CurrentFeedback | null): FeedbackVideoItem[] {
   const byKey = new Map<string, Omit<FeedbackVideoItem, "shortTitle">>();
+  const made = new Set((messages ?? []).flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))));
   for (const m of messages ?? []) {
     for (const v of m.media ?? []) {
       const cut = v.cut;
-      if (!cut) continue;
+      if (!cut || (cut.shown && !made.has(cut.asset))) continue;
       const key = `${cut.asset}:${cut.n}`;
       const isCurrent = !!current && current.asset === cut.asset && current.n === cut.n;
       const comments = isCurrent ? current.comments.length : (cut.comments ?? 0);

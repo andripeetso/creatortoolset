@@ -164,8 +164,9 @@ export interface AssistantMedia {
    * (marks Rejected in Review) and, when `next` is set ("B-roll", "cards"), an "Add <next>" button that POSTs
    * /api/review/assets/<asset>/approval to queue that pass. Without `next`, final approval stays in Review.
    * `state`, `latest`, `rejected`, `comments` and `openComments` are computed live when the chat is read (absent = current version, awaiting review, no comments).
+   * `shown`: a reply showed it because it was asked to (show_video). Its comments are this chat's to do only when the chat has a ready line of that video too.
    */
-  cut?: { asset: string; n: number; next?: string; editor?: string; state?: CutState; latest?: number; rejected?: true; comments?: number; openComments?: number; symbolic?: SymbolicMeta };
+  cut?: { asset: string; n: number; next?: string; editor?: string; shown?: true; state?: CutState; latest?: number; rejected?: true; comments?: number; openComments?: number; symbolic?: SymbolicMeta };
 }
 
 /**

@@ -486,13 +486,24 @@ describe("show_video", () => {
       return chat.messages.at(-1)!.media!;
     };
     expect((await toolOf(job.mcp.token, "show_video", { edit: edit.id, draft: "v1" })).error).toBe(false);
-    const asCut = [{ title: "Tiny Roll · Draft 1", cut: { asset: id, n: 1, editor: `/editor/${edit.id}/v1` } }];
+    const asCut = [{ title: "Tiny Roll · Draft 1", cut: { asset: id, n: 1, editor: `/editor/${edit.id}/v1`, shown: true } }];
     expect(await cutOf()).toMatchObject(asCut);
     await toolOf(job.mcp.token, "show_video", { link: id, version: 1 });
     expect((await cutOf())[0]!.cut).toBeUndefined();
     await setVersion(id, 1, { draft: { edit: edit.id, name: "v1" } });
     await toolOf(job.mcp.token, "show_video", { link: id });
     expect(await cutOf()).toMatchObject(asCut);
+    // an older draft keeps the plain card: the edit's newest is another
+    await saveStep(edit.id, "review", { v1: { assetId: id, n: 2 } });
+    await toolOf(job.mcp.token, "show_video", { link: id, version: 1 });
+    expect((await cutOf())[0]!.cut).toBeUndefined();
+    // a full reply takes no more, and says so instead of answering that it shows
+    const { MAX_SHOWN, noteMedia } = await import("./assistant");
+    const turn = (await import("./auth")).jobTurn(`Bearer ${job.mcp.token}`)!;
+    const more = (i: number) => noteMedia("ana", turn, { id: `more:${i}`, kind: "video", title: "More", src: "/x", href: "/x" });
+    for (let i = 1; i < MAX_SHOWN; i++) expect(more(i)).toBe(true);
+    expect(more(MAX_SHOWN)).toBe(false);
+    expect(await cutOf()).toHaveLength(MAX_SHOWN);
     await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Here it is." }, { authorization: `Bearer ${mac.token}` }) });
 
     const nico = mintJobToken("nico", "turn-show");
