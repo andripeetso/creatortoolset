@@ -912,7 +912,7 @@ describe("card_make surgical overlays, direct scripts, and editor_view card meta
     const cardProps = ((schema.inputSchema as any).properties.cards.items as any).properties;
     expect(cardProps.script.description).toContain("kitFrame(t, card)");
     expect(cardProps.script.description).toContain("words:[{w,at,end}]");
-    expect(cardProps.script.description).toContain("Never test, preview, or render card scripts locally");
+    expect(cardProps.script.description).not.toContain("Never test, preview, or render card scripts locally");
     expect(cardProps.note.description).toContain("1000");
 
     const { ctx } = fakeCtx((path, method, body) => {

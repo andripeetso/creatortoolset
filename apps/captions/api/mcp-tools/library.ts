@@ -310,12 +310,17 @@ export const libraryTools: ToolModule = {
 
       const resolvedAssetId = typeof d.id === "string" && d.id ? d.id : assetId;
       const probe = d.versionId && !fromSource(resolvedAssetId) ? probeMetaForVersions(libraryDb(), [d.versionId], lib).get(d.versionId) : undefined;
+      const localPath =
+        d.versionId && !fromSource(resolvedAssetId) && serverKind() !== "cloud"
+          ? ((libraryDb().prepare("SELECT source_path FROM asset_versions WHERE id = ?").get(d.versionId) as { source_path: string | null } | undefined)?.source_path ?? undefined)
+          : undefined;
       const page = formatTimestampedTranscript(d.transcript?.segments ?? [], offsetS, limitChars);
       const hearing = (d.jobs ?? []).find((j) => j.kind === "transcribe" && j.state !== "done");
       // a source's clip opens where its plug-in says (link in its answer), not on the library's page
       const link = fromSource(resolvedAssetId) ? (typeof d.link === "string" ? d.link : undefined) : appLink(lib, resolvedAssetId);
       return {
         ...pick(d, ["id", "versionId", "title", "kind", "state", "durationS", "roll", "finished", "tags"]),
+        ...(localPath ? { local_path: localPath } : {}),
         ...(probe ? { probe } : {}),
         ...(d.capturedAt ? { captured: when(d.capturedAt) } : {}),
         ...shown(d),
@@ -348,7 +353,7 @@ export const libraryTools: ToolModule = {
         .prepare(
           `SELECT v.id AS version_id, a.id AS asset_id, a.library_id, a.title, a.kind,
                   CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll,
-                  v.state, v.probe, v.bytes, ${FILE_DATE} AS filmed_at,
+                  v.state, v.probe, v.bytes, v.source_path, ${FILE_DATE} AS filmed_at,
                   ${KNOWN("v.id")} AS description,
                   (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id) AS tags
            FROM asset_versions v
@@ -367,6 +372,7 @@ export const libraryTools: ToolModule = {
         state: string;
         probe: string | null;
         bytes: number | null;
+        source_path: string | null;
         filmed_at: number | null;
         description: string | null;
         tags: string | null;
@@ -412,6 +418,7 @@ export const libraryTools: ToolModule = {
         const roll = r.roll && !inReview(r.asset_id) ? r.roll : undefined;
         const captured = r.filmed_at ? when(r.filmed_at) : undefined;
         const tags = r.tags ? r.tags.split("\x1f").filter(Boolean) : [];
+        const allowLocalPath = serverKind() !== "cloud";
         clips.push({
           versionId: r.version_id,
           assetId: r.asset_id,
@@ -419,6 +426,7 @@ export const libraryTools: ToolModule = {
           kind: r.kind,
           ...(roll ? { roll } : {}),
           state: r.state,
+          ...(allowLocalPath && r.source_path ? { local_path: r.source_path } : {}),
           ...(captured ? { captured } : {}),
           ...(probe ? { probe } : {}),
           speechShare,

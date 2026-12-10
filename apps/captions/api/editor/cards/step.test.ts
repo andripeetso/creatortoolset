@@ -626,13 +626,13 @@ describe.skipIf(rootReplaced)("a script that throws on the Mac", () => {
     await toCards(e);
     const cards = libraryDb().prepare("SELECT id FROM edit_jobs WHERE edit_id = ? AND kind = 'cards'").get(e) as { id: number };
     await call("maker", "POST", `/api/editor/${e}/jobs/${cards.id}/retry`);
-    answers = [SCRIPT];
+    answers = [SCRIPT, '{"ok":true}'];
     only(e);
     await step(); // the make, again
     await drawOnMac();
-    await step(); // no call is left for the look, as before
-    expect(asked).toHaveLength(3);
-    expect(readCards(e, "v1")).toMatchObject({ calls: 3, draws: 1, done: true });
+    await step(); // after retry, look still runs inside the raised MAX_CALLS headroom
+    expect(asked).toHaveLength(4);
+    expect(readCards(e, "v1")).toMatchObject({ calls: 4, draws: 1, done: true });
     expect(readCards(e, "v1")).not.toHaveProperty("note");
     expect(cardsOnCut(e)).toHaveLength(2);
     await call("maker", "POST", `/api/editor/${e}/stop`);
@@ -649,10 +649,10 @@ describe.skipIf(rootReplaced)("a script that throws on the Mac", () => {
     await step(); // the look corrects it
     expect((await drawOnMac({ colour: "blue" })).script).toBe(better);
     await step();
-    expect(asked).toHaveLength(MAX_CALLS);
-    expect(MAX_CALLS).toBe(4);
-    expect(readCards(e, "v1")).toMatchObject({ calls: MAX_CALLS, draws: MAX_DRAWS, done: true });
-    expect(MAX_DRAWS).toBe(3);
+    expect(asked).toHaveLength(4);
+    expect(MAX_CALLS).toBe(8);
+    expect(readCards(e, "v1")).toMatchObject({ calls: 4, draws: 3, done: true });
+    expect(MAX_DRAWS).toBe(6);
     expect(await claim()).toEqual({ job: null });
     expect(cardsOnCut(e)).toHaveLength(2);
     await call("maker", "POST", `/api/editor/${e}/stop`);
@@ -794,7 +794,7 @@ describe.skipIf(rootReplaced)("cards never hold an edit up", () => {
     answers = [PLAN, `function kitFrame(t, card) {}\n${"/".repeat(SCRIPT_MAX)}`];
     await toCards(long);
     expect(asked).toHaveLength(2);
-    expect(await ended(long)).toEqual({ cards: [], note: "Cards: the AI's card script is over 60,000 characters" });
+    expect(await ended(long)).toEqual({ cards: [], note: `Cards: the AI's card script is over ${SCRIPT_MAX.toLocaleString("en-US")} characters` });
     expect(existsSync(path.join(editDir(long), "cards", "v1", "script.txt"))).toBe(false);
 
     const none = await newEdit();
@@ -991,10 +991,10 @@ describe.skipIf(rootReplaced)("the caps", () => {
     expect(() => parsePlan("no JSON here", lines)).toThrow();
   });
 
-  it("a script of 60,000 characters is taken, one character more is refused, and a code fence is dropped", () => {
+  it("a script of SCRIPT_MAX characters is taken, one character more is refused, and a code fence is dropped", () => {
     const at = (n: number) => `function kitFrame(t, card) {}${" ".repeat(n - 30)};`;
     expect(parseScript(at(SCRIPT_MAX))).toHaveLength(SCRIPT_MAX);
-    expect(() => parseScript(at(SCRIPT_MAX + 1))).toThrow("over 60,000 characters");
+    expect(() => parseScript(at(SCRIPT_MAX + 1))).toThrow(`over ${SCRIPT_MAX.toLocaleString("en-US")} characters`);
     expect(parseScript("```javascript\nfunction kitFrame() {}\n```")).toBe("function kitFrame() {}");
     expect(() => parseScript("Here is some advice.")).toThrow("not a card script");
     expect(() => parseScript("// kitFrame without a function")).toThrow("not a card script");

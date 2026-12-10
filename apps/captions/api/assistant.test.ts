@@ -130,7 +130,7 @@ describe("before an AI is connected", () => {
     expect(job.model).toBe("gpt-x");
     expect(job.mcp?.url).toMatch(/\/api\/mcp$/);
     expect(jobTokenUser(`Bearer ${job.mcp!.token}`)?.username).toBe("nico");
-    expect(job.asks).toBeUndefined();
+    expect(job.asks).toBe(true);
     expect(job.system).not.toContain(NO_TOOLS_NOTE.trim());
     // the dock shows no "· no app tools" (AssistantDock: only for an AI with none)
     expect(((await (await app.request("/api/assistant", { headers: { cookie } })).json()) as { aiName: string; tools: boolean })).toMatchObject({ aiName: "Codex", tools: true });
@@ -143,20 +143,20 @@ describe("before an AI is connected", () => {
     }
     expect(last).toMatchObject({ role: "assistant", text: "Hi from Codex.", status: "done" });
     expect(jobTokenUser(`Bearer ${job.mcp!.token}`)).toBeNull();
-    // Gemini CLI, Grok and Antigravity get the app's tools the same way: a job token for the turn, no asks
-    for (const [driver, name] of [["gemini", "Gemini"], ["grok", "Grok"], ["antigravity", "Antigravity"]]) {
+    // Gemini CLI, Grok, Antigravity and OpenCode get the app's tools + Mac harness tools the same way
+    for (const [driver, name] of [["gemini", "Gemini"], ["grok", "Grok"], ["antigravity", "Antigravity"], ["opencode", "OpenCode"]]) {
       await ai(driver, name);
       await app.request("/api/assistant/turn", { method: "POST", ...json({ text: `hello ${driver}` }, { cookie }) });
       const turn = (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json()) as Job;
       expect(turn).toMatchObject({ driver });
       expect(jobTokenUser(`Bearer ${turn.mcp!.token}`)?.username).toBe("nico");
-      expect(turn.asks).toBeUndefined();
+      expect(turn.asks).toBe(true);
       expect(turn.system).not.toContain(NO_TOOLS_NOTE.trim());
       await app.request(`/api/devices/relay/${turn.id}/done`, { method: "POST", ...json({ text: "Hi." }, device) });
       await vi.waitFor(() => expect(jobTokenUser(`Bearer ${turn.mcp!.token}`)).toBeNull());
     }
-    // an AI with no tools (OpenCode) answers from the message alone: no token, the note, and the dock says so
-    await ai("opencode", "OpenCode");
+    // an AI with no tools (Muse Code) answers from the message alone: no token, the note, and the dock says so
+    await ai("musecode", "Muse Code");
     await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "hello again" }, { cookie }) });
     const plain = (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json()) as Job;
     expect(plain.mcp).toBeUndefined();
@@ -805,20 +805,21 @@ describe("a chat's workspace", () => {
     /** A message in her chat, up to her Mac taking its reply: what the AI is sent. */
     const send = async (body: Record<string, unknown>) => {
       expect((await app.request(`/api/assistant/chats/${id}/turn`, { method: "POST", ...json(body, { cookie }) })).status).toBe(202);
-      return (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json()) as { id: string; system: string; mcp: { token: string } };
+      return (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json()) as { id: string; system: string; user: string; mcp: { token: string } };
     };
     const done = (job: { id: string }) => app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Done." }, device) });
     const kept = async () => ((await (await app.request(`/api/assistant/chats/${id}`, { headers: { cookie } })).json()) as { workspace?: string }).workspace;
-    // while it is given, her chat there is told the owner's instructions
+    // while it is given, her chat there is told the owner's instructions (in <system-reminder> on the user turn so system stays cache-static)
     const one = await send({ text: "Make a reel", workspace: given });
-    expect(one.system).toContain("Owner's rule: never show faces.");
+    expect(one.user).toContain("Owner's rule: never show faces.");
     expect(await kept()).toBe(given);
     await done(one);
     // taken away: the next reply in that chat is told nothing of it; the chat is her own first brand's, and its tools work there
     give([]);
     const two = await send({ text: "And another" });
-    expect(two.system).not.toContain("Owner's rule");
-    expect(two.system).toContain("Workspace: Tiny Gardens");
+    expect(two.user).not.toContain("Owner's rule");
+    expect(two.user).toContain("Workspace: Tiny Gardens");
+    expect(two.system).toBe(one.system);
     expect(await kept()).toBe(own);
     expect((JSON.parse((await toolOf(two.mcp.token, "workshop_projects")).text) as { current: string }).current).toBe(own);
     await done(two);

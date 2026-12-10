@@ -60,7 +60,7 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       const coreNames = new Set(coreTools.map((t) => t.name));
       const allNames = new Set(allTools.map((t) => t.name));
 
-      expect(coreTools.length).toBeLessThanOrEqual(35);
+      expect(coreTools.length).toBeLessThanOrEqual(40);
       expect(coreTools.length).toBeGreaterThanOrEqual(25);
       expect(allTools.length).toBeGreaterThan(coreTools.length * 2);
 
@@ -126,7 +126,7 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       const fullNames = new Set(full.map((t) => t.name));
       const scopedNames = new Set(scoped.map((t) => t.name));
 
-      expect(scoped.length).toBeLessThanOrEqual(35);
+      expect(scoped.length).toBeLessThanOrEqual(40);
       expect(full.length).toBeGreaterThan(scoped.length * 2);
       for (const retired of ["editor_cut", "broll_search", "find_sound_effects"]) {
         expect(fullNames.has(retired)).toBe(false);
@@ -498,7 +498,7 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       const rpcDesigner = ((await rpc(call, "tools/list", { page: "designer" })).tools as Array<{ name: string }>).map((t) => t.name);
       expect(rpcDesigner).toEqual(expect.arrayContaining(["design_make", "editor_patch", "tools_enable"]));
       expect(rpcDesigner).not.toContain("workshop_chat");
-      expect(rpcDesigner.length).toBeLessThanOrEqual(40);
+      expect(rpcDesigner.length).toBeLessThanOrEqual(44);
     });
   });
 

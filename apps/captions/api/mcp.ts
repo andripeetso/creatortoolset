@@ -136,11 +136,10 @@ Short videos from a long recording (a podcast, a talk): editor_create with momen
 own and cuts each as a video of its own; editor_get then lists them with each one's title and what is said in it. A
 script from each goes in a new Workshop project: workshop_new_session, then workshop_new_piece (kind reel) with those words.
 
-Closed-First & 3-tier editing:
-1. Bespoke / creative / unconstrained motion or hybrid footage+overlay cuts: use render_sandbox (stage_only=true to visually inspect _images and Audio QC, fix if needed, then file_to_review=true for a Closed-First symbolic Review version).
-2. Structured footage & fast intent edits: prefer plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange) over large editor_patch arrays for reframing, audio mixing or ducking, and section reordering.
-3. Surgical NLE tweaks on materialized cuts: reserve editor_patch, sfx_add, and nle_run calls for small targeted tweaks.
-All edits, cards, and renders go through Creator Toolset MCP tools (never invoke local shell render commands unless explicitly asked). When attaching a symbolic Review timeline map to a closed render from the app's render pipeline or an explicit ingested master file inside the edit folder, call timeline_map_emit (passing masterPath when referencing a specific edit-folder master).`;
+Editing paths (use whichever makes the best video):
+1. Direct local build/render on the Mac: inspect pre-work via editor_pack / media_inspect (real local file paths, word timestamps, LUFS, beats, shot descriptions), build/render in the edit's working folder (FFmpeg, Remotion, Playwright/Canvas/HTML, Python, EffectCraft), verify with render_check, and file the master to Review with timeline_map_emit (passing masterPath) or use_file.
+2. Isolated bespoke motion or hybrid composites (when no local shell is available): use render_sandbox (stage_only=true to inspect _images and Audio QC, fix if needed, then file_to_review=true for a Closed-First symbolic Review version).
+3. Structured footage & fast intent edits: use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange), or surgical editor_patch, sfx_add, card_make, and nle_run tweaks. Never invent procedural local WAV sound effects when real/library SFX exist, and never mutate original footage files.`;
 
 const INSTRUCTIONS = `Creator Toolset, as the signed-in user's account.
 Write replies in plain, everyday language for content creators: never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes, and do not wrap ordinary words, settings, numbers, or aspect ratios in backticks.
@@ -1219,6 +1218,15 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const at = await reviewOf({ json, origin }, a.link);
       if (!at.manage && a.status !== "approved" && a.status !== "changes") throw new ToolError("That video is someone else's: on its share link you can approve it or ask for changes (approved, changes), nothing else.");
       const r = await json(`${at.path}/approval`, "POST", { status: a.status, ...(a.status === "approved" && typeof a.words === "string" ? { words: a.words } : {}) });
+      if (a.status === "rejected" && typeof r.id === "string") {
+        const { findEditByReviewAsset } = await import("./editor/store");
+        const { appendRejectedNote } = await import("./editor/pack");
+        const hit = findEditByReviewAsset(r.id);
+        if (hit) {
+          const reason = typeof a.words === "string" && a.words.trim() ? `: ${a.words.trim()}` : "";
+          appendRejectedNote(hit.edit.id, `${hit.variant} (Review ${r.id}) marked rejected${reason}`);
+        }
+      }
       // an owner's Approve also sends the cut to Finals: a refusal is said, so the chat can pass it on
       const finals = r.finals as { pieceId?: string; error?: string } | undefined;
       return { id: r.id, name: r.name, approval: (r.approval as Args | undefined)?.status, ...(finals ? { finals: finals.error ? `Not in Finals: ${finals.error}` : "In Finals" } : {}) };
@@ -2273,8 +2281,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         params.scoped === true ||
         params.includeAll === false ||
         paramPage !== undefined ||
-        paramDomains !== undefined ||
-        (turnPage !== undefined && params.includeAll !== true);
+        paramDomains !== undefined;
 
       const listed = listToolsForSession({
         page: paramPage ?? turnPage,
@@ -2330,7 +2337,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  * past this account (a link for other people, a pull from Instagram). A tool in none of them (a plug-in's) is labelled
  * as one that can remove, so an AI app asks before it runs.
  */
-const READS = new Set("anim_inspect anim_preview editor_view editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
+const READS = new Set("anim_inspect anim_preview editor_view editor_pack render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
 const REPLACES = new Set("anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
 const ADDS = new Set("anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);

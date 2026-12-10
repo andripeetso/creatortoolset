@@ -235,6 +235,24 @@ final class AcpRunTests: XCTestCase {
         XCTAssertEqual(answer.usage["thinking"] as? Int, 20)
     }
 
+    func testAcpAnswerAllowsNativeToolsWhenAsksAndAutoPermissionMode() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-asks-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("full_agent.py")
+        try Self.fullAgent.write(to: script, atomically: true, encoding: .utf8)
+
+        let token = "ctj_" + String(repeating: "a", count: 48)
+        let raw = #"{"id":"r-auto","system":"S","user":"U","driver":"antigravity","asks":true,"permissionMode":"auto","mcp":{"url":"http://127.0.0.1:3773/api/mcp","token":"\#(token)"}}"#
+        let req = RelayRequest(json: Data(raw.utf8))!
+        let opts = RelayOptions(model: "", effort: "recommended", home: "", resume: "", driver: "antigravity",
+                                acp: AcpLaunch(command: "/usr/bin/python3", args: [script.path]))
+        let answer = try acpAnswer(req, opts, work: dir, send: { _ in true })
+        let summary = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(answer.text.utf8)) as? [String: Any])
+        XCTAssertEqual(summary["mcpPerm"] as? String, "allow")
+        XCTAssertEqual(summary["writePerm"] as? String, "allow")
+    }
+
     func testAcpRecommendedEffortKeepsAgentDefaultThinkingLevel() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-rec-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

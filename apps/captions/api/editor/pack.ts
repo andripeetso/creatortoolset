@@ -1,0 +1,365 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type { EditFeedback, Timeline } from "../../contracts/editor";
+import { resolveEditPolicy } from "../../contracts/editor-policy";
+import { serverKind } from "../lib/env";
+import { libraryDb } from "../library/db";
+import { checkRender, probe, type ProbeSummary, type RenderCheck } from "../library/media/probe";
+import { runMediaBuffer } from "../library/media/run";
+import { parseProbeMeta } from "../library/query";
+import { segmentsOf, wordsOf } from "../library/transcribe";
+import { readCommentsSync, readMetaSync } from "../review";
+import { analyzeAudioQc, type AudioQcReport } from "./audio-qc";
+import { decodeSoundMap, gatedLufs } from "./audio-view";
+import { stretchesOf } from "../library/stretches";
+import { energyFile } from "./analyze";
+import type { SourceSound } from "./sound";
+import { editDir, readDraft, readEdit, readStep, type EditMeta } from "./store";
+
+/**
+ * Edit Workspace Pack ("load by path") + local deterministic render QC (`render_check`).
+ * Materializes pre-computed media intelligence (real local paths, probes, LUFS, full word-level
+ * transcripts, shot breakdowns, Review comments, progress.md, rejected.md) into `<editDir>/pack/`
+ * so any agentic harness can read, script, and render directly without context bloat.
+ */
+
+export interface PackFootageEntry {
+  versionId: string;
+  assetId: string;
+  title: string;
+  kind: string;
+  roll?: string;
+  localPath?: string;
+  probe?: ReturnType<typeof parseProbeMeta>;
+  lufs?: { integrated?: number; peakDb?: number };
+  tags: string[];
+  description?: string;
+  shots?: Array<{ startS: number; endS: number; description?: string; flaws?: string[]; camera?: string }>;
+  transcriptFile?: string;
+  wordCount?: number;
+}
+
+export interface EditPackResult {
+  editId: string;
+  name: string;
+  packDir: string;
+  files: {
+    brief: string;
+    footage: string;
+    reviewNotes: string;
+    progress: string;
+    rejected: string;
+    transcriptsDir: string;
+  };
+  clipCount: number;
+  transcriptCount: number;
+  openCommentCount: number;
+  rejectedCount: number;
+}
+
+export function packDirOf(editId: string): string {
+  return path.join(editDir(editId), "pack");
+}
+
+function writeJsonAtomic(file: string, data: unknown): void {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
+  renameSync(tmp, file);
+}
+
+function readSourceSoundSafe(versionId: string): SourceSound | null {
+  try {
+    const file = energyFile(versionId);
+    if (!existsSync(file)) return null;
+    return JSON.parse(readFileSync(file, "utf-8")) as SourceSound;
+  } catch {
+    return null;
+  }
+}
+
+/** Appends a unique rejection / dead-end entry to `<editDir>/pack/rejected.md` so future turns never repeat rejected approaches. */
+export function appendRejectedNote(editId: string, entry: string): string {
+  const dir = packDirOf(editId);
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "rejected.md");
+  const clean = entry.replace(/\s+/g, " ").trim();
+  const existing = existsSync(file) ? readFileSync(file, "utf-8") : "# Rejected Approaches & Dead Ends\n\n";
+  if (!clean || existing.includes(clean)) {
+    if (!existsSync(file)) writeFileSync(file, existing, "utf-8");
+    return file;
+  }
+  const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+  const next = `${existing.trimEnd()}\n- [${stamp}] ${clean}\n`;
+  writeFileSync(file, next, "utf-8");
+  return file;
+}
+
+/** Materializes `<editDir>/pack/` with brief, footage (including real local paths), full transcripts, Review notes, progress.md, and rejected.md. */
+export function buildEditPack(editId: string, variant?: string): EditPackResult | null {
+  const edit = readEdit(editId);
+  if (!edit) return null;
+
+  const dir = packDirOf(editId);
+  const transcriptsDir = path.join(dir, "transcripts");
+  mkdirSync(transcriptsDir, { recursive: true });
+
+  const db = libraryDb();
+  const activeDraft = variant ? readDraft(editId, variant) : null;
+  const tl: Timeline | undefined = activeDraft?.timeline;
+
+  const sourceIds = [
+    ...new Set([
+      ...edit.sources,
+      ...(edit.song ? [edit.song] : []),
+      ...Object.keys(tl?.sources ?? {}).filter((id) => !id.startsWith("local_") && !id.startsWith("sandbox_")),
+    ]),
+  ];
+
+  const rows = sourceIds.length
+    ? (db
+        .prepare(
+          `SELECT v.id AS version_id, a.id AS asset_id, a.title, a.kind, a.roll, v.probe, v.bytes, v.source_path,
+                  (SELECT d.text FROM descriptions d WHERE d.version_id = v.id ORDER BY CASE d.source WHEN 'user' THEN 0 ELSE 1 END LIMIT 1) AS description,
+                  (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id) AS tags
+           FROM asset_versions v
+           JOIN assets a ON a.id = v.asset_id
+           WHERE v.id IN (SELECT value FROM json_each(?))`,
+        )
+        .all(JSON.stringify(sourceIds)) as Array<{
+        version_id: string;
+        asset_id: string;
+        title: string;
+        kind: string;
+        roll: string | null;
+        probe: string | null;
+        bytes: number | null;
+        source_path: string | null;
+        description: string | null;
+        tags: string | null;
+      }>)
+    : [];
+
+  const allowLocalPath = serverKind() !== "cloud";
+  const soundMap: Record<string, SourceSound> = {};
+  for (const r of rows) {
+    const s = readSourceSoundSafe(r.version_id);
+    if (s) soundMap[r.version_id] = s;
+  }
+  const decoded = decodeSoundMap(soundMap);
+
+  const footage: PackFootageEntry[] = [];
+  let transcriptCount = 0;
+  for (const r of rows) {
+    const p = parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes });
+    const words = wordsOf(db, r.version_id) ?? [];
+    const segs = segmentsOf(db, r.version_id);
+    let transcriptFile: string | undefined;
+    if (words.length || segs.length) {
+      const tf = path.join(transcriptsDir, `${r.version_id}.json`);
+      writeJsonAtomic(tf, { versionId: r.version_id, title: r.title, segments: segs, words });
+      transcriptFile = tf;
+      transcriptCount++;
+    }
+    const shots = stretchesOf(db, r.version_id);
+    const blocks = decoded.get(r.version_id);
+    const lufsVal = blocks?.length ? gatedLufs(blocks) : undefined;
+    const lufs = lufsVal !== undefined && Number.isFinite(lufsVal) ? { integrated: Math.round(lufsVal * 10) / 10 } : undefined;
+    const tags = r.tags ? r.tags.split("\x1f").filter(Boolean) : [];
+    footage.push({
+      versionId: r.version_id,
+      assetId: r.asset_id,
+      title: r.title,
+      kind: r.kind,
+      ...(r.roll ? { roll: r.roll } : {}),
+      ...(allowLocalPath && r.source_path ? { localPath: r.source_path } : {}),
+      ...(p ? { probe: p } : {}),
+      ...(lufs ? { lufs } : {}),
+      tags,
+      ...(r.description ? { description: r.description } : {}),
+      ...(shots.length
+        ? {
+            shots: shots.map((s) => ({
+              startS: s.a,
+              endS: s.b,
+              ...(s.text ? { description: s.text } : {}),
+              ...(s.flaws.length ? { flaws: s.flaws } : {}),
+              ...(s.camera ? { camera: s.camera } : {}),
+            })),
+          }
+        : {}),
+      ...(transcriptFile ? { transcriptFile } : {}),
+      ...(words.length ? { wordCount: words.length } : {}),
+    });
+  }
+
+  // Gather Review comments & rejected versions across all filed previews of this edit
+  const reviews = readStep(editId, "review") ?? {};
+  const reviewNotes: Array<{
+    variant: string;
+    assetId: string;
+    versionN: number;
+    approval?: string;
+    comments: Array<{ id: string; t: number | null; text: string; author?: string; resolved: boolean }>;
+  }> = [];
+  const rejectedLines: string[] = [];
+  let openCommentCount = 0;
+  for (const [vName, rev] of Object.entries(reviews)) {
+    const meta = readMetaSync(rev.assetId);
+    const ver = meta?.versions.find((x) => x.n === rev.n);
+    const comments = readCommentsSync(rev.assetId)
+      .filter((c) => !c.ai && (c.version === undefined || c.version === rev.n))
+      .map((c) => ({
+        id: c.id,
+        t: typeof c.t === "number" ? c.t : null,
+        text: c.text,
+        ...(c.author ? { author: c.author } : {}),
+        resolved: !!c.resolved,
+      }));
+    openCommentCount += comments.filter((c) => !c.resolved).length;
+    const approvalStatus = meta?.approval?.status;
+    if (approvalStatus === "rejected") {
+      const why = comments.map((c) => c.text).join("; ");
+      rejectedLines.push(`${vName} (Review v${rev.n}) was REJECTED${why ? `: ${why}` : ""}`);
+    }
+    reviewNotes.push({
+      variant: vName,
+      assetId: rev.assetId,
+      versionN: rev.n,
+      ...(approvalStatus ? { approval: approvalStatus } : {}),
+      comments,
+    });
+  }
+
+  const policy = resolveEditPolicy(edit);
+  const briefFile = path.join(dir, "brief.json");
+  writeJsonAtomic(briefFile, {
+    editId: edit.id,
+    name: edit.name,
+    mode: edit.mode ?? "auto",
+    brief: edit.brief,
+    script: edit.script ?? "",
+    targetS: edit.targetS ?? null,
+    song: edit.song ?? null,
+    policy,
+    feedback: (edit.feedback ?? []) as EditFeedback[],
+    previews: reviews,
+  });
+
+  const footageFile = path.join(dir, "footage.json");
+  writeJsonAtomic(footageFile, { editId: edit.id, clips: footage });
+
+  const reviewNotesFile = path.join(dir, "review-notes.json");
+  writeJsonAtomic(reviewNotesFile, { editId: edit.id, feedback: edit.feedback ?? [], reviews: reviewNotes });
+
+  const progressFile = path.join(dir, "progress.md");
+  if (!existsSync(progressFile)) {
+    writeFileSync(
+      progressFile,
+      `# Progress — ${edit.name} (${edit.id})\n\n- Goal: ${edit.brief || "(see brief.json)"}\n- Pack materialized: ${footage.length} clips, ${transcriptCount} full transcripts.\n`,
+      "utf-8",
+    );
+  }
+
+  const rejectedFile = path.join(dir, "rejected.md");
+  if (!existsSync(rejectedFile)) {
+    writeFileSync(rejectedFile, "# Rejected Approaches & Dead Ends\n\n", "utf-8");
+  }
+  for (const line of rejectedLines) appendRejectedNote(editId, line);
+
+  return {
+    editId: edit.id,
+    name: edit.name,
+    packDir: dir,
+    files: {
+      brief: briefFile,
+      footage: footageFile,
+      reviewNotes: reviewNotesFile,
+      progress: progressFile,
+      rejected: rejectedFile,
+      transcriptsDir,
+    },
+    clipCount: footage.length,
+    transcriptCount,
+    openCommentCount,
+    rejectedCount: rejectedLines.length,
+  };
+}
+
+export interface LocalRenderCheckResult {
+  ok: boolean;
+  path: string;
+  probe: ProbeSummary;
+  video: RenderCheck;
+  audio: AudioQcReport | null;
+  issues: string[];
+  frames?: Array<{ label: string; timeS: number; mimeType: "image/jpeg"; data: string }>;
+}
+
+/** Deterministic L1 video + audio QC check on any rendered video file, with optional high-res frame extraction. */
+export async function runRenderCheck(
+  filePath: string,
+  opts: { expectAudio?: boolean; timestamps?: number[]; frameWidth?: number; targetLufs?: number } = {},
+): Promise<LocalRenderCheckResult> {
+  if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
+  const p = await probe(filePath);
+  const expectAudio = opts.expectAudio ?? Boolean(p.acodec);
+  const video = await checkRender(filePath, {
+    duration: Math.max(0.2, p.duration || 0.2),
+    ...(p.width && p.height ? { width: p.width, height: p.height } : {}),
+    sound: expectAudio,
+    rejectBlack: true,
+  });
+  const audio = p.acodec
+    ? await analyzeAudioQc(filePath, { durationS: p.duration || 1, hasAudioClips: expectAudio }).catch(() => null)
+    : null;
+
+  const issues: string[] = [];
+  if (!video.ok) issues.push(video.why);
+  if (audio && !audio.unchecked && audio.issues.length) {
+    for (const iss of audio.issues) {
+      issues.push(`${iss.code}: ${iss.detail}`);
+    }
+  }
+
+  let frames: LocalRenderCheckResult["frames"];
+  const maxWidth = Math.max(320, Math.min(1080, Math.round(opts.frameWidth ?? 720)));
+  if (opts.timestamps?.length && p.vcodec) {
+    frames = [];
+    const stamps = opts.timestamps.slice(0, 12);
+    for (let i = 0; i < stamps.length; i++) {
+      const t = Math.max(0, Math.min(Math.max(0, (p.duration || 1) - 0.05), stamps[i]!));
+      const buf = await runMediaBuffer(
+        [
+          "-ss", t.toFixed(3),
+          "-i", filePath,
+          "-map", "0:v:0",
+          "-frames:v", "1",
+          "-vf", `scale='min(${maxWidth},iw)':-2`,
+          "-f", "image2",
+          "-vcodec", "mjpeg",
+          "-q:v", "3",
+          "pipe:1",
+        ],
+        { soon: true },
+      ).catch(() => null);
+      if (buf?.length) {
+        frames.push({
+          label: `Frame ${i + 1} @ ${t.toFixed(2)}s`,
+          timeS: Math.round(t * 100) / 100,
+          mimeType: "image/jpeg",
+          data: buf.toString("base64"),
+        });
+      }
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    path: filePath,
+    probe: p,
+    video,
+    audio,
+    issues,
+    ...(frames?.length ? { frames } : {}),
+  };
+}

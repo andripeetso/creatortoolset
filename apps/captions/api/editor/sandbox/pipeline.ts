@@ -92,7 +92,7 @@ function sanitizeVariant(raw?: string): string {
   return v;
 }
 
-async function extractInspectionFrames(mp4Path: string, durationS: number, count = 4): Promise<SandboxStageFrame[]> {
+async function extractInspectionFrames(mp4Path: string, durationS: number, count = 6): Promise<SandboxStageFrame[]> {
   const fracs = count <= 1 ? [0.5] : Array.from({ length: count }, (_, i) => (i + 0.5) / count);
   const frames: SandboxStageFrame[] = [];
   for (let i = 0; i < fracs.length; i++) {
@@ -103,10 +103,10 @@ async function extractInspectionFrames(mp4Path: string, durationS: number, count
         "-i", mp4Path,
         "-map", "0:v:0",
         "-frames:v", "1",
-        "-vf", "scale='min(480,iw)':-2",
+        "-vf", "scale='min(720,iw)':-2",
         "-f", "image2",
         "-vcodec", "mjpeg",
-        "-q:v", "5",
+        "-q:v", "3",
         "pipe:1",
       ],
       { soon: true },

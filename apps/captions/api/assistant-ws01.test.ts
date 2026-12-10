@@ -53,6 +53,7 @@ await saveSettings(
       { id: "claude", driver: "claude", name: "Claude", enabled: true, device: mac.device.id },
       { id: "codex", driver: "codex", name: "Codex", enabled: true, device: mac.device.id },
       { id: "opencode", driver: "opencode", name: "OpenCode", enabled: true, device: mac.device.id },
+      { id: "musecode", driver: "musecode", name: "Muse Code", enabled: true, device: mac.device.id },
     ],
     default: { instance: "claude", model: "claude-opus-5-5", effort: "xhigh" },
   },
@@ -98,18 +99,20 @@ describe("WS-01: prompt hygiene, compact non-tool system, and 16k workspace cap"
   it("removes Reels dogma and contradictory rules from SYSTEM and MAC_NOTE", () => {
     expect(SYSTEM).not.toContain("face on camera in the first 1.5 s");
     expect(SYSTEM).not.toContain("Start with my usual setup");
+    expect(SYSTEM).not.toContain("At most two fix rounds");
     expect(SYSTEM).toContain("media_inspect");
     expect(SYSTEM).toContain("Never assume vertical talking-head Reels");
-    expect(MAC_NOTE).toContain("Never use Bash");
+    expect(MAC_NOTE).not.toContain("Never use Bash");
     expect(MAC_NOTE).toContain("folder_list");
+    expect(MAC_NOTE).toContain("render_check");
     expect(MAC_NOTE).not.toContain("JS syntax/dry-run verification");
   });
 
-  it("sends compact NO_TOOLS_SYSTEM + NO_TOOLS_NOTE (not the full 15KB MCP manual) to non-tool drivers", async () => {
+  it("sends compact NO_TOOLS_SYSTEM + NO_TOOLS_NOTE (not the full MCP manual) to non-tool drivers and full tools to OpenCode", async () => {
     await newChat();
     const res = await app.request("/api/assistant/turn", {
       method: "POST",
-      ...json({ text: "Quick question", ai: { instance: "opencode", model: "qwen3-coder", effort: "high" } }, { cookie }),
+      ...json({ text: "Quick question", ai: { instance: "musecode", model: "muse-1", effort: "high" } }, { cookie }),
     });
     expect(res.status).toBe(202);
     const job = await claim();
@@ -119,6 +122,17 @@ describe("WS-01: prompt hygiene, compact non-tool system, and 16k workspace cap"
     expect(job.system).not.toContain("editor_rebuild");
     expect(job.system.length).toBeLessThan(SYSTEM.length / 2);
     await finish(job.id, "Answered.");
+
+    await newChat();
+    const oc = await app.request("/api/assistant/turn", {
+      method: "POST",
+      ...json({ text: "Edit with OpenCode", ai: { instance: "opencode", model: "qwen3-coder", effort: "high" } }, { cookie }),
+    });
+    expect(oc.status).toBe(202);
+    const ocJob = await claim();
+    expect(ocJob.mcp).toBeDefined();
+    expect(ocJob.asks).toBe(true);
+    await finish(ocJob.id, "Done.");
   });
 
   it("caps inline workspaceContext at DOCK_CONTEXT_MAX (16,000 chars) and points to workspace_files", async () => {
@@ -177,10 +191,10 @@ describe("WS-01: persistent ledger, internal MAC_NOTE, multimodal parity, and to
     expect(resumed.user).toContain("edit:e77:patch:1");
     expect(resumed.user).toContain("Verify audio sync on e77");
     expect(resumed.user).toContain("edit:e77=1");
-    // Internal auto-resume keeps MAC_NOTE while keeping asks & permissionMode off
+    // Internal auto-resume keeps MAC_NOTE and preserves asks + auto permissionMode (default macPermissions is "auto")
     expect(resumed.system).toContain(MAC_NOTE.trim().slice(0, 60));
-    expect(resumed.asks).toBeUndefined();
-    expect(resumed.permissionMode).toBeUndefined();
+    expect(resumed.asks).toBe(true);
+    expect(resumed.permissionMode).toBe("auto");
     await finish(resumed.id, "- [x] Trim intro\n- [x] Verify audio sync on e77");
   });
 

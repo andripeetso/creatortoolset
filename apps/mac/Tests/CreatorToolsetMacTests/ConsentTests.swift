@@ -97,6 +97,18 @@ final class ConsentTests: XCTestCase {
         XCTAssertFalse(consent.hasChatConsent)
         store.setChatAnswers("studio.example.com", true)
         XCTAssertTrue(consent.hasChatConsent)
+
+        // This Mac's own loopback server defaults to allowed unless explicitly turned off
+        let local = Consent(host: "localhost:43127", store: store) { _, _, _, _ in
+            XCTFail("hasChatConsent must never pop an alert")
+            return false
+        }
+        XCTAssertTrue(Consent.isLocalHost("localhost:43127"))
+        XCTAssertTrue(Consent.isLocalHost("127.0.0.1:43127"))
+        XCTAssertFalse(Consent.isLocalHost("studio.example.com"))
+        XCTAssertTrue(local.hasChatConsent)
+        store.setChatAnswers("localhost:43127", false)
+        XCTAssertFalse(local.hasChatConsent)
     }
 
     // 35: a server not in the window never opens anything; its kept answers still hold

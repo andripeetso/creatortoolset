@@ -16,22 +16,22 @@ import { editDir } from "../store";
  * Every number here is a cap in code.
  */
 
-/** Cards a version gets at most (c1..c24; matches Mac CardSheet.maxCards). */
-export const MAX_CARDS = 24;
+/** Cards a version gets at most (c1..c64; matches Mac CardSheet.maxCards). */
+export const MAX_CARDS = 64;
 /** Characters on a card at most. */
-export const CARD_TEXT_MAX = 160;
+export const CARD_TEXT_MAX = 240;
 /** Characters in a card's per-card creative direction note at most. */
-export const CARD_NOTE_MAX = 1000;
+export const CARD_NOTE_MAX = 2000;
 /** Shortest card duration in seconds (supports snappy meme squiggles, reaction pop-ups, stingers). */
 export const MIN_CARD_SECONDS = 0.2;
 /** Seconds a card lasts at most (supports long continuous overlays, lower-thirds, and visualizers). */
 export const MAX_CARD_SECONDS = 300;
 /** The longest script taken from the AI, in characters. A longer answer is refused, never cut. */
-export const SCRIPT_MAX = 60_000;
-/** A version's cards are sent to be drawn at most this many times: the script as made, its fix when it threw on the Mac, and once more when the look at the stills corrects it. */
-export const MAX_DRAWS = 3;
-/** AI calls a version's cards take at most: plan, make, fix, look. The fourth only for a version whose script threw and was fixed. */
-export const MAX_CALLS = 4;
+export const SCRIPT_MAX = 200_000;
+/** A version's cards are sent to be drawn at most this many times. */
+export const MAX_DRAWS = 6;
+/** AI calls a version's cards take at most. */
+export const MAX_CALLS = 8;
 /** The Mac's words about a script that threw, in characters, that the fix call carries at most. */
 export const ERROR_MAX = 500;
 /** Notes this step writes start with this. */

@@ -27,16 +27,16 @@ import type { MountedSandboxContext } from "./context";
  * and shared `audio-bus.ts` loudness & peak mastering.
  */
 
-export const SANDBOX_MAX_DURATION_S = 180;
+export const SANDBOX_MAX_DURATION_S = 600;
 export const SANDBOX_MIN_DURATION_S = 0.5;
-export const SANDBOX_MAX_FRAMES = 5400;
+export const SANDBOX_MAX_FRAMES = 18_000;
 export const SANDBOX_MAX_TOTAL_LAYER_FRAMES = SANDBOX_MAX_FRAMES * 2;
-export const SANDBOX_MAX_LAYERS = 12;
-export const SANDBOX_MAX_AUDIO_CUES = 48;
-export const SANDBOX_MAX_GRAPH_INPUTS = 16;
-export const SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
-export const SANDBOX_DEFAULT_TIMEOUT_MS = 120_000;
-export const SANDBOX_MAX_TIMEOUT_MS = 300_000;
+export const SANDBOX_MAX_LAYERS = 32;
+export const SANDBOX_MAX_AUDIO_CUES = 128;
+export const SANDBOX_MAX_GRAPH_INPUTS = 32;
+export const SANDBOX_MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;
+export const SANDBOX_DEFAULT_TIMEOUT_MS = 180_000;
+export const SANDBOX_MAX_TIMEOUT_MS = 600_000;
 
 export interface RenderedAlphaLayer {
   name: string;
@@ -80,17 +80,19 @@ const HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
 /** Strict allowlist of safe, pure-transform video/audio filters permitted in graph mode. */
 const ALLOWED_SANDBOX_FILTERS: ReadonlySet<string> = new Set([
   "scale", "crop", "pad", "setsar", "setdar", "fps", "format",
-  "overlay", "blend", "xfade", "fade", "afade",
-  "eq", "hue", "curves", "colorbalance", "colortemperature", "vibrance",
-  "gblur", "boxblur", "unsharp", "vignette",
-  "transpose", "hflip", "vflip", "rotate", "zoompan",
+  "overlay", "blend", "tblend", "tmix", "xfade", "fade", "afade",
+  "eq", "hue", "curves", "colorbalance", "colortemperature", "vibrance", "colorchannelmixer",
+  "gblur", "boxblur", "unsharp", "vignette", "atadenoise", "hqdn3d", "deband",
+  "transpose", "hflip", "vflip", "rotate", "zoompan", "perspective", "lenscorrection", "displace",
+  "minterpolate", "chromashift", "rgbashift", "sobel", "edgedetect",
   "trim", "atrim", "setpts", "asetpts", "tpad", "split", "asplit", "concat", "null", "anull", "copy",
   "drawbox", "drawgrid", "drawtext",
   "chromakey", "colorkey", "alphamerge", "alphaextract", "premultiply", "unpremultiply",
   "negate", "lutrgb", "lutyuv", "geq",
-  "volume", "adelay", "amix", "amerge", "aformat", "aresample",
-  "highpass", "lowpass", "acompressor", "alimiter", "loudnorm", "dynaudnorm",
-  "aecho", "atempo", "pan", "channelmap", "silencedetect",
+  "showwaves", "showspectrum", "avectorscope", "showfreqs",
+  "volume", "adelay", "amix", "amerge", "aformat", "aresample", "asetrate",
+  "highpass", "lowpass", "equalizer", "acompressor", "sidechaincompress", "alimiter", "loudnorm", "dynaudnorm", "afftdn",
+  "aecho", "atempo", "rubberband", "pan", "channelmap", "silencedetect", "agate",
   "nullsrc", "color", "testsrc", "testsrc2", "anullsrc",
 ]);
 

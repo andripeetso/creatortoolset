@@ -691,7 +691,7 @@ export const editorAgentTools: ToolModule = {
                 script: {
                   type: "string",
                   description:
-                    "Optional plain JS defining kitFrame(t, card) (offline sandbox; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). Every card MUST paint visible pixels across its timeline (a solid-black or empty transparent card is rejected with 'drew nothing'). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start), audio?:{rms,bass,beats,fps} (0..1 per-frame audio envelope)}; for overlay mode #stage starts transparent. Never test, preview, or render card scripts locally with Bash, Node, Python, a local browser, or video encoders — pass them to card_make and inspect with editor_look after rendering.",
+                    "Optional plain JS defining kitFrame(t, card) (offline sandbox; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). Every card MUST paint visible pixels across its timeline (a solid-black or empty transparent card is rejected with 'drew nothing'). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start), audio?:{rms,bass,beats,fps} (0..1 per-frame audio envelope)}; for overlay mode #stage starts transparent.",
                 },
               },
               required: ["from", "to"],
@@ -905,7 +905,11 @@ export const editorAgentTools: ToolModule = {
           recipeRef: str,
           masterPath: {
             type: "string",
-            description: "Optional path relative to the edit folder pointing to an existing rendered/ingested closed master MP4 (e.g. previews/v1.mp4).",
+            description: "Path to a rendered master MP4: relative inside the edit folder (e.g. previews/v1.mp4) OR an absolute local path on this Mac.",
+          },
+          file_to_review: {
+            type: "boolean",
+            description: "When true (with a local masterPath), also files the rendered master as the next Review version in one step.",
           },
           symbols: { type: "array", items: { type: "object" } },
           markers: { type: "array", items: { type: "object" } },
@@ -916,6 +920,52 @@ export const editorAgentTools: ToolModule = {
           detectCuts: { type: "boolean" },
         },
         required: ["edit", "version"],
+      },
+    },
+    {
+      name: "editor_pack",
+      description:
+        "Materialize an inspectable Edit Workspace Pack on disk (<editDir>/pack/) containing brief.json, footage.json (real local paths, probes, LUFS, shot breakdowns), full word-level transcripts/*.json (untruncated), review-notes.json, progress.md, and rejected.md. Use this to work directly with local tools/scripts at zero context bloat.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version: { type: "string", description: "Optional version name (e.g. v1) to include its timeline sources." },
+        },
+        required: ["edit"],
+      },
+    },
+    {
+      name: "render_check",
+      description:
+        "Run deterministic Video & Audio QC (codec, duration, rotation/turn-tag, black/blank frames, BS.1770 integrated LUFS, true peak dBTP) on any locally rendered video file, optionally extracting high-res inspection frames at specific timestamps.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Absolute local path to the rendered video file." },
+          expect_audio: { type: "boolean", description: "Require an audible audio stream (defaults to whether the file has audio)." },
+          timestamps: { type: "array", items: { type: "number" }, description: "Optional timestamps in seconds (up to 12) to extract as inspection frames." },
+          frame_width: { type: "integer", description: "Max pixel width for extracted frames (320–1080, default 720)." },
+          target_lufs: { type: "number", description: "Optional target loudness in LUFS (default -16)." },
+        },
+        required: ["path"],
+      },
+    },
+    {
+      name: "editor_evaluate",
+      description:
+        "Run an independent, fresh-context L2 Skeptical Evaluator over a rendered cut (either a filed version or a local rendered MP4 path) against the brief, rejected approaches, deterministic QC, and high-res frames. Returns structured EXPECTED vs SAW findings, rubric scores, and honest loop exit (pass | continue | stall | budget).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version: { type: "string", description: "Optional draft version name (e.g. v1) when evaluating a filed preview." },
+          path: { type: "string", description: "Optional local path to a rendered video file to evaluate before filing." },
+          timestamps: { type: "array", items: { type: "number" }, description: "Optional timestamps in seconds (up to 12) to inspect." },
+          max_frames: { type: "integer", description: "Frames to sample when timestamps are omitted (2–12, default 8)." },
+          max_rounds: { type: "integer", description: "Max evaluation rounds before budget exit (default 5)." },
+        },
+        required: ["edit"],
       },
     },
   ],
@@ -1760,6 +1810,7 @@ export const editorAgentTools: ToolModule = {
       if (typeof a.generator === "string") payload.generator = a.generator;
       if (typeof a.recipeRef === "string") payload.recipeRef = a.recipeRef;
       if (typeof a.masterPath === "string" && a.masterPath.trim()) payload.masterPath = a.masterPath.trim();
+      if (a.file_to_review === true || a.fileToReview === true) payload.fileToReview = true;
       if (Array.isArray(a.symbols)) payload.symbols = a.symbols;
       if (Array.isArray(a.markers)) payload.markers = a.markers;
       if (typeof a.durationFrames === "number") payload.durationFrames = a.durationFrames;
@@ -1769,9 +1820,58 @@ export const editorAgentTools: ToolModule = {
       if (typeof a.detectCuts === "boolean") payload.detectCuts = a.detectCuts;
       return ctx.json<Args>(`${draftOf(path, draft)}/symbolic-map`, "POST", payload);
     },
+
+    editor_pack: async (a, ctx) => {
+      const ep = pathOf(a.edit);
+      const v = typeof a.version === "string" && a.version.trim() ? `?variant=${encodeURIComponent(a.version.trim())}` : "";
+      return ctx.json<Args>(`${ep}/pack${v}`);
+    },
+
+    render_check: async (a, ctx) => {
+      const p = typeof a.path === "string" ? a.path.trim() : "";
+      if (!p) throw new ToolError("Give path: the absolute local path to the rendered video file.");
+      const res = await ctx.json<Args & { frames?: Array<{ label: string; data: string; mimeType: string }> }>(
+        "/api/editor/render-check",
+        "POST",
+        {
+          path: p,
+          ...(typeof a.expect_audio === "boolean" ? { expectAudio: a.expect_audio } : {}),
+          ...(Array.isArray(a.timestamps) ? { timestamps: a.timestamps } : {}),
+          ...(typeof a.frame_width === "number" ? { frameWidth: a.frame_width } : {}),
+          ...(typeof a.target_lufs === "number" ? { targetLufs: a.target_lufs } : {}),
+        },
+      );
+      const { frames, ...rest } = res;
+      return {
+        ...rest,
+        ...(frames?.length
+          ? {
+              _images: frames.map((f) => ({
+                text: f.label,
+                jpeg: f.data,
+                mimeType: f.mimeType,
+              })),
+            }
+          : {}),
+      };
+    },
+
+    editor_evaluate: async (a, ctx) => {
+      const ep = pathOf(a.edit);
+      return ctx.json<Args>(`${ep}/evaluate`, "POST", {
+        ...(typeof a.version === "string" && a.version.trim() ? { version: a.version.trim() } : {}),
+        ...(typeof a.path === "string" && a.path.trim() ? { path: a.path.trim() } : {}),
+        ...(Array.isArray(a.timestamps) ? { timestamps: a.timestamps } : {}),
+        ...(typeof a.max_frames === "number" ? { maxFrames: a.max_frames } : {}),
+        ...(typeof a.max_rounds === "number" ? { maxRounds: a.max_rounds } : {}),
+      });
+    },
   },
   steps: {
     editor_view: "Reading the edit",
+    editor_pack: "Building edit workspace pack",
+    render_check: "Checking rendered video",
+    editor_evaluate: "Running independent evaluator",
     editor_takes: "Reading the takes",
     broll_search: "Searching B-roll",
     timeline_compose: "Composing the timeline",

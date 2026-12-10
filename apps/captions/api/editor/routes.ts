@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { deviceOf } from "../lib/devices";
-import { hasTeam } from "../lib/env";
+import { hasTeam, serverKind } from "../lib/env";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
 import { canStartEditTurn, chatBusy, editChat, isAdminHere, picturesInChat, startEditTurn, unattended } from "../assistant";
@@ -25,7 +25,7 @@ import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
 import { lineTakes } from "./takes";
-import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, probe as probeMedia, type ProbeSummary } from "../library/media/probe";
 import { ensureLibrary, homeOf } from "../library/access";
 import { buildAssetQuery, knownOf } from "../library/query";
 import { stretchesOf } from "../library/stretches";
@@ -71,7 +71,9 @@ import type { NleItem, NleTimeline } from "../../src/lib/nle/model";
 import { critiqueVideoFile } from "./critique";
 import { BACKGROUND_KINDS } from "./ended";
 import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
-import { facesOf, previewFile, previewSize, rendersOf } from "./preview";
+import { facesOf, fileInReview, keepUpright, previewFile, previewSize, rendersOf } from "./preview";
+import { buildEditPack, runRenderCheck } from "./pack";
+import { evaluateRender } from "./evaluator";
 import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
 import { voiceApp } from "./voice";
@@ -2829,27 +2831,51 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       typeof b.recipeRef === "string" && b.recipeRef.trim() ? b.recipeRef.trim().slice(0, 260) : `drafts/${name}.json`;
 
     let mp4Path: string | undefined;
-    if (typeof b.masterPath === "string" && b.masterPath.trim()) {
-      let safe: string | null = null;
-      try {
-        safe = safeEditFile(r.e.id, b.masterPath.trim());
-      } catch {
-        return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
+    const rawMaster = typeof b.masterPath === "string" ? b.masterPath.trim() : "";
+    const wantFileToReview = b.fileToReview === true || b.file_to_review === true;
+    if (rawMaster) {
+      if (serverKind() !== "cloud" && path.isAbsolute(rawMaster)) {
+        const resolved = path.resolve(rawMaster);
+        const info = await stat(resolved).catch(() => null);
+        if (!info?.isFile()) return c.json({ error: "masterPath does not exist on disk", code: "invalid" }, 400);
+        const dest = previewFile(r.e.id, name);
+        await mkdir(path.dirname(dest), { recursive: true });
+        if (path.resolve(dest) !== resolved) await copyFile(resolved, dest);
+        await keepUpright(dest).catch(() => false);
+        mp4Path = dest;
+      } else {
+        let safe: string | null = null;
+        try {
+          safe = safeEditFile(r.e.id, rawMaster);
+        } catch {
+          return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
+        }
+        if (!safe) return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
+        if (!existsSync(safe)) return c.json({ error: "masterPath does not exist in edit directory", code: "invalid" }, 400);
+        mp4Path = safe;
       }
-      if (!safe) return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
-      if (!existsSync(safe)) return c.json({ error: "masterPath does not exist in edit directory", code: "invalid" }, 400);
-      mp4Path = safe;
     } else {
       const prev = previewFile(r.e.id, name);
       if (existsSync(prev)) mp4Path = prev;
     }
 
+    const probedMaster = mp4Path ? await probeMedia(mp4Path).catch(() => null) : null;
+    const finalFps = probedMaster?.fps && probedMaster.fps > 0 && typeof b.fps !== "number" ? probedMaster.fps : fps;
+    const finalW = probedMaster?.width && typeof b.width !== "number" ? probedMaster.width : width;
+    const finalH = probedMaster?.height && typeof b.height !== "number" ? probedMaster.height : height;
+    const finalFrames =
+      typeof b.durationFrames === "number" && Number.isFinite(b.durationFrames) && b.durationFrames > 0
+        ? Math.round(b.durationFrames)
+        : probedMaster?.duration && probedMaster.duration > 0
+          ? Math.max(1, Math.round(probedMaster.duration * finalFps))
+          : durationFrames;
+
     const manifest = await buildClosedManifest({
       ...(mp4Path ? { mp4Path } : {}),
-      fps,
-      width,
-      height,
-      durationFrames,
+      fps: finalFps,
+      width: finalW,
+      height: finalH,
+      durationFrames: finalFrames,
       generator,
       recipeRef,
       ...(declaredSymbols ? { declaredSymbols } : {}),
@@ -2866,12 +2892,17 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       variant: name,
       materializing: false,
     };
-    await markDraft(r.e.id, name, { ...d, symbolic });
+    const updatedTimeline: Timeline = { ...d.timeline, fps: finalFps, width: finalW, height: finalH };
+    await markDraft(r.e.id, name, { ...d, timeline: updatedTimeline, symbolic });
+
+    if (wantFileToReview && mp4Path) {
+      await fileInReview(r.e, name, updatedTimeline, [], r.user);
+    }
 
     const rev = readStep(r.e.id, "review")?.[name];
     if (rev) {
-      const spoken = wordsFor(d.timeline);
-      const baseView = draftView(d.timeline, spoken);
+      const spoken = wordsFor(updatedTimeline);
+      const baseView = draftView(updatedTimeline, spoken);
       await fileSymbolicReviewMap({
         assetId: rev.assetId,
         versionN: rev.n,
@@ -2894,6 +2925,95 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       ...(rev ? { review: rev } : {}),
     });
   });
+});
+
+/** Materializes `<editDir>/pack/` (brief, footage with local paths, full transcripts, Review notes, progress.md, rejected.md). */
+editorApp.get("/:id/pack", async (c) => {
+  const r = await load(c);
+  if (!r) return notFound(c);
+  const variant = c.req.query("variant") || undefined;
+  const pack = buildEditPack(r.e.id, variant);
+  if (!pack) return notFound(c);
+  return c.json(pack);
+});
+
+/** Independent fresh-context L2 Evaluator for a rendered cut (preview or local master path). */
+editorApp.post("/:id/evaluate", async (c) => {
+  const r = await load(c);
+  if (!r) return notFound(c);
+  const b = (await c.req.json().catch(() => null)) as {
+    version?: unknown;
+    path?: unknown;
+    timestamps?: unknown;
+    maxFrames?: unknown;
+    maxRounds?: unknown;
+  } | null;
+  let videoPath = "";
+  const rawPath = typeof b?.path === "string" ? b.path.trim() : "";
+  if (rawPath) {
+    if (serverKind() !== "cloud" && path.isAbsolute(rawPath)) {
+      videoPath = path.resolve(rawPath);
+    } else {
+      try {
+        videoPath = safeEditFile(r.e.id, rawPath);
+      } catch {
+        return c.json({ error: "Invalid video path", code: "invalid" }, 400);
+      }
+    }
+  } else {
+    const draft = typeof b?.version === "string" && b.version.trim() ? b.version.trim() : (draftNames(r.e.id).at(-1) ?? "v1");
+    videoPath = previewFile(r.e.id, draft);
+  }
+  if (!existsSync(videoPath)) return c.json({ error: "Rendered video file not found", code: "not_found" }, 404);
+  const timestamps = Array.isArray(b?.timestamps) ? b.timestamps.map(Number).filter((n) => Number.isFinite(n) && n >= 0) : undefined;
+  const maxFrames = typeof b?.maxFrames === "number" && Number.isFinite(b.maxFrames) ? b.maxFrames : undefined;
+  const maxRounds = typeof b?.maxRounds === "number" && Number.isFinite(b.maxRounds) ? b.maxRounds : undefined;
+  try {
+    const out = await evaluateRender({
+      actor: r.user,
+      editId: r.e.id,
+      videoPath,
+      ...(timestamps?.length ? { timestamps } : {}),
+      ...(maxFrames !== undefined ? { maxFrames } : {}),
+      ...(maxRounds !== undefined ? { maxRounds } : {}),
+    });
+    return c.json({
+      editId: r.e.id,
+      pass: out.verdict.pass,
+      exit: out.exit,
+      round: out.round,
+      scores: out.verdict.scores,
+      findings: out.verdict.findings,
+      summary: out.verdict.summary,
+      qc: { ok: out.qc.ok, issues: out.qc.issues, video: out.qc.video, audio: out.qc.audio },
+    });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err), code: "failed" }, 500);
+  }
+});
+
+/** Deterministic local video + audio QC check for harness-rendered masters (non-cloud installs). */
+editorApp.post("/render-check", async (c) => {
+  const user = c.get("user");
+  if (!user || user.role === "visitor" || user.viewOnly) return c.json({ error: "Forbidden", code: "forbidden" }, 403);
+  if (serverKind() === "cloud") return c.json({ error: "render_check on local paths is not available on Cloud", code: "forbidden" }, 403);
+  const b = (await c.req.json().catch(() => null)) as { path?: unknown; expectAudio?: unknown; timestamps?: unknown; frameWidth?: unknown; targetLufs?: unknown } | null;
+  const rawPath = typeof b?.path === "string" ? b.path.trim() : "";
+  if (!rawPath || !path.isAbsolute(rawPath)) return c.json({ error: "Give an absolute local file path", code: "invalid" }, 400);
+  const timestamps = Array.isArray(b?.timestamps) ? b.timestamps.map(Number).filter((n) => Number.isFinite(n) && n >= 0) : undefined;
+  const frameWidth = typeof b?.frameWidth === "number" && Number.isFinite(b.frameWidth) ? b.frameWidth : undefined;
+  const targetLufs = typeof b?.targetLufs === "number" && Number.isFinite(b.targetLufs) ? b.targetLufs : undefined;
+  try {
+    const result = await runRenderCheck(rawPath, {
+      ...(typeof b?.expectAudio === "boolean" ? { expectAudio: b.expectAudio } : {}),
+      ...(timestamps?.length ? { timestamps } : {}),
+      ...(frameWidth !== undefined ? { frameWidth } : {}),
+      ...(targetLufs !== undefined ? { targetLufs } : {}),
+    });
+    return c.json(result);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
+  }
 });
 
 /** Authenticated Range-aware serving of materialized baked layer clips (`baked/<variant>/<file>`). */

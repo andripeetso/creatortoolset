@@ -71,7 +71,7 @@ export async function completeVisionWithFallback<T>(
   const name = typeof who === "string" ? who : who?.username;
   const job = opts.job ?? "analyzer";
   const own = opts.ai ?? aiScope.getStore();
-  const apiCeiling = opts.maxEffort ?? (job === "editor" ? "high" : undefined);
+  const apiCeiling = opts.maxEffort;
   const picked = aiFor(who, job, label, own, opts.maxEffort ? { maxEffort: opts.maxEffort } : undefined);
   // a local model answers text only: pictures go to the account's own Anthropic key when it has one, never to the local address
   const route = picked.localModel

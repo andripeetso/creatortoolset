@@ -48,8 +48,8 @@ let acpDefaults: [String: AcpLaunch] = [
 /// its build agent, which every run uses: a person's own default agent or rules that allow the shell did not undo them.
 /// Not kept in: a run folder inside a git repository (OpenCode reads up to that repository's top); app run folders sit
 /// under ~/Library and the temporary folder. The other ACP kinds were not measured (not installed here).
-func acpRules(driver: String, web: Bool, mode: String = "") -> [String: String] {
-    guard driver == "opencode" else { return [:] }
+func acpRules(driver: String, web: Bool, mode: String = "", asks: Bool = false) -> [String: String] {
+    guard driver == "opencode", !asks else { return [:] }
     let rules = ["*": "deny", "external_directory": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
                  "todowrite": "allow", "webfetch": web ? "allow" : "deny"]
     let chosen = mode.isEmpty ? "build" : mode
@@ -311,11 +311,13 @@ func realPath(_ path: String) -> String {
 /// The home's API key is dropped too (the subscription only); nothing printed or posted here. A plug-in instance's
 /// `extra` (the instance's Keychain values) goes after the home, never over the subscription keys or the folder.
 /// `baseUrl` (checked) is set last, so it wins over the home's own ANTHROPIC_BASE_URL.
-func claudeEnv(base: [String: String], home: String, baseUrl: String = "", extra: [String: String] = [:]) -> [String: String] {
+func claudeEnv(base: [String: String], home: String, baseUrl: String = "", extra: [String: String] = [:], asks: Bool = false) -> [String: String] {
     let stripped = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]
     var env = base.filter { !stripped.contains($0.key) }
-    env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
-    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    if !asks {
+        env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    }
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env.removeValue(forKey: "CLAUDE_CONFIG_DIR")
     if !home.isEmpty {
@@ -365,9 +367,13 @@ func claudeArguments(model: String, effort: String, systemFile: String, tools: S
                      mcpConfigFile: String = "", asks: Bool = false, permissionMode: String = "manual") -> [String] {
     var args = ["-p", "--model", model]
     if let e = explicitEffort(effort) { args += ["--effort", e] }
-    args += ["--output-format", "stream-json", "--verbose", "--include-partial-messages",
-             "--system-prompt-file", systemFile, "--tools", tools, "--strict-mcp-config",
-             "--setting-sources", ""]
+    args += ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    if asks {
+        // Owner interactive/agentic turn: keep Claude Code's native prompt, tools (including Agent/skills), user settings, and user MCPs.
+        args += ["--append-system-prompt-file", systemFile]
+    } else {
+        args += ["--system-prompt-file", systemFile, "--tools", tools, "--strict-mcp-config", "--setting-sources", ""]
+    }
     if !session { args.append("--no-session-persistence") }   // a cold run leaves no transcript behind
     if !resume.isEmpty { args += ["--resume", resume] + (fork ? ["--fork-session"] : []) }
     if !mcpConfigFile.isEmpty { args += ["--mcp-config", mcpConfigFile] }
@@ -686,11 +692,15 @@ let geminiTools = ["read_file": "Read", "grep_search": "Grep", "glob": "Glob", "
 /// This CLI has no effort flag.
 /// `policy`: the file of geminiPolicy's rules for this run (a CLI that takes one). `mcp`: the app's own MCP server is in this
 /// run (runMcpFiles), and only that server of all the person's is.
-func geminiArguments(model: String, policy: String = "", mcp: Bool = false, resume: String = "") -> [String] {
-    var args = ["-o", "stream-json", "--approval-mode", "plan", "--skip-trust"]
+func geminiArguments(model: String, policy: String = "", mcp: Bool = false, resume: String = "",
+                     asks: Bool = false, permissionMode: String = "manual") -> [String] {
+    let approval = asks
+        ? (permissionMode == "bypassPermissions" || permissionMode == "auto" ? "yolo" : "default")
+        : "plan"
+    var args = ["-o", "stream-json", "--approval-mode", approval, "--skip-trust"]
     if !resume.isEmpty { args += ["--resume", resume] }
-    if mcp { args += ["--allowed-mcp-server-names", "creator-toolset"] }
-    if !policy.isEmpty { args += ["--policy", policy] }
+    if mcp && !asks { args += ["--allowed-mcp-server-names", "creator-toolset"] }
+    if !asks && !policy.isEmpty { args += ["--policy", policy] }
     if !model.isEmpty { args += ["-m", model] }
     return args
 }
@@ -800,14 +810,27 @@ func codexRunFolder() -> URL {
 /// sign-in is not in that file and is still used.
 /// `mcpURL`: the app's own MCP server for this run only (the assistant), its token read from `codexTokenEnv`. Its calls
 /// need no approval (exec has no one to ask).
-func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "", resume: String = "") -> [String] {
-    // `exec resume` takes the same flags but -C: the process starts in `cwd` either way (runStream)
-    var args = resume.isEmpty ? ["exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-C", cwd]
-        : ["exec", "resume", "--json", "--skip-git-repo-check", "--ignore-user-config"]
+func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "", resume: String = "",
+                    asks: Bool = false, permissionMode: String = "manual") -> [String] {
+    // `exec resume` takes the same flags except -C: the process starts in `cwd` either way (runStream).
+    var args = resume.isEmpty ? ["exec", "--json", "--skip-git-repo-check"] : ["exec", "resume", "--json", "--skip-git-repo-check"]
+    if !asks { args.append("--ignore-user-config") }
+    if resume.isEmpty { args += ["-C", cwd] }
     if let e = explicitEffort(effort) { args += ["-c", "model_reasoning_effort=" + e] }
-    args += ["-c", "default_permissions=\"\(codexProfile)\"",
-             "-c", "permissions.\(codexProfile).filesystem={\":minimal\"=\"read\",\":project_roots\"=\"read\"}",
-             "-c", "shell_environment_policy.inherit=\"core\""]
+    if asks {
+        // Owner interactive/agentic turn: let Codex read footage across drives and execute tools per macPermissions.
+        if permissionMode == "bypassPermissions" {
+            args.append("--dangerously-bypass-approvals-and-sandbox")
+        } else if permissionMode == "auto" {
+            args += ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "approval_policy=\"never\""]
+        } else {
+            args += ["-c", "sandbox_mode=\"workspace-write\""]
+        }
+    } else {
+        args += ["-c", "default_permissions=\"\(codexProfile)\"",
+                 "-c", "permissions.\(codexProfile).filesystem={\":minimal\"=\"read\",\":project_roots\"=\"read\"}",
+                 "-c", "shell_environment_policy.inherit=\"core\""]
+    }
     if !mcpURL.isEmpty {
         let server = "mcp_servers.creator-toolset."
         args += ["-c", server + "url=\"\(mcpURL)\"", "-c", server + "bearer_token_env_var=\"\(codexTokenEnv)\"",
@@ -943,17 +966,25 @@ func grokInline(_ user: String, files: [String: String], budget: Int = grokInlin
 /// writes, image tools and workflows as edits). With both, none of those calls ran on either version; this server's MCP
 /// calls and the web tools still ran.
 func grokArguments(cwd: String, model: String, effort: String, system: String, web: Bool, promptFile: String, mcp: Bool = false,
-                   resume: String = "", fork: Bool = false) -> [String] {
+                   resume: String = "", fork: Bool = false, asks: Bool = false, permissionMode: String = "manual") -> [String] {
     var args = ["--prompt-file", promptFile, "--verbatim",
-                "--output-format", "streaming-messages-json", "--include-partial-messages", "--no-memory", "--no-subagents",
-                "--cwd", cwd]
+                "--output-format", "streaming-messages-json", "--include-partial-messages"]
+    if !asks { args += ["--no-memory", "--no-subagents"] }
+    args += ["--cwd", cwd]
     if let e = explicitEffort(effort) { args += ["--reasoning-effort", e] }
-    args += ["--permission-mode", "dontAsk",
-             "--system-prompt-override", system, "--disallowed-tools", "run_terminal_cmd,search_replace,Agent"]
-    if !model.isEmpty { args += ["-m", model] }
-    args += ["--tools", web ? grokWebTools : "todo_write"]
-    for rule in ["Read(**)", "Edit", "Write", "Bash"] { args += ["--deny", rule] }
-    if !web { args.append("--disable-web-search") }
+    if asks {
+        let mode = permissionMode == "bypassPermissions" ? "bypassPermissions" : permissionMode == "auto" ? "auto" : "dontAsk"
+        args += ["--permission-mode", mode, "--system-prompt-override", system]
+        if !model.isEmpty { args += ["-m", model] }
+        if !web { args.append("--disable-web-search") }
+    } else {
+        args += ["--permission-mode", "dontAsk",
+                 "--system-prompt-override", system, "--disallowed-tools", "run_terminal_cmd,search_replace,Agent"]
+        if !model.isEmpty { args += ["-m", model] }
+        args += ["--tools", web ? grokWebTools : "todo_write"]
+        for rule in ["Read(**)", "Edit", "Write", "Bash"] { args += ["--deny", rule] }
+        if !web { args.append("--disable-web-search") }
+    }
     if mcp { args += ["--allow", "MCPTool(creator-toolset__*)"] }
     if !resume.isEmpty { args += ["--resume", resume] + (fork ? ["--fork-session"] : []) }
     return args

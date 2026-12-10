@@ -92,8 +92,8 @@ final class CardJobsTests: XCTestCase {
         refused(sheet(["a"], seconds: 0), "length")
         refused(sheet(["a"], seconds: 301), "length")
         refused(sheet(["a"], script: ""), "no script")
-        refused(sheet([]), "1 to 24 cards")
-        refused(sheet(Array(repeating: "a", count: 25)), "1 to 24 cards")
+        refused(sheet([]), "1 to 64 cards")
+        refused(sheet(Array(repeating: "a", count: 65)), "1 to 64 cards")
         refused(#"{"width":320,"height":568,"fps":30,"script":"x","cards":[{"seconds":1}]}"#, "no id")
         refused(sheet(["a"], script: String(repeating: "x", count: CardSheet.maxBytes)), "over \(CardSheet.maxBytes / 1_000_000) MB")
     }

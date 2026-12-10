@@ -473,7 +473,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
         height: 640,
         fps: 15,
         durationS: 1.0,
-        layers: Array.from({ length: 13 }, (_, i) => ({ name: `L${i}`, html: ALPHA_BADGE_HTML })),
+        layers: Array.from({ length: 33 }, (_, i) => ({ name: `L${i}`, html: ALPHA_BADGE_HTML })),
       }),
     ).toThrow(/layer limit/i);
 
@@ -485,7 +485,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
         fps: 15,
         durationS: 1.0,
         html: { html: KINETIC_HTML },
-        audio: Array.from({ length: 49 }, () => ({ asset: "$ASSET_0", kind: "sfx" as const, atS: 0 })),
+        audio: Array.from({ length: 129 }, () => ({ asset: "$ASSET_0", kind: "sfx" as const, atS: 0 })),
       }),
     ).toThrow(/audio cue limit/i);
 

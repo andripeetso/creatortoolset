@@ -449,6 +449,10 @@ async function analyzeWork({ edit, signal }: StepContext, { planned, notes, read
     ...(Object.keys(pairs).length ? { pairs } : {}),
   };
   await saveStep(edit.id, "analysis", analysis);
+  if (edit.mode === "agent") {
+    const { buildEditPack } = await import("./pack");
+    buildEditPack(edit.id);
+  }
 }
 
 /** A source as pairing reads it (sync.ts PairSource). */

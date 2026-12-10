@@ -205,6 +205,9 @@ export const nextFor = (
   hasCards = false,
   opts?: NextForOptions,
 ): string[] => {
+  if (kind === "analyze" && edit.mode === "agent") {
+    return [];
+  }
   if (kind === "file") {
     const actor = opts?.actor ?? edit.createdBy;
     if (actor && isSymbolicUnmaterialized(opts?.draft?.symbolic) && readWorkPrefs(actor).timelineMode === "always_materialize") {

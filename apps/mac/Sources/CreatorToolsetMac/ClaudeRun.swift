@@ -105,7 +105,7 @@ func runAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL
     case "codex": return try codexAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "grok": return try grokAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "musecode": return try museAnswer(req, opts, cli: cli, work: work, send: send, step: step)
-    case "cursor", "opencode", "antigravity", "pi", "acp": return try acpAnswer(req, opts, work: work, send: send, step: step)
+    case "cursor", "opencode", "antigravity", "pi", "acp": return try acpAnswer(req, opts, work: work, send: send, step: step, ask: ask)
     default: return try claudeAnswer(req, opts, cli: cli, work: work, send: send, step: step, ask: ask)
     }
 }
@@ -130,7 +130,7 @@ private final class AcpSpeech {
 /// gives up after 60 s of silence, and an agent can read a file and think for minutes before it writes (measured: Antigravity
 /// on a 3-minute video, 62 s with nothing; longer on 10 minutes).
 func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @escaping (String) -> Bool,
-               step: @escaping (String) -> Void = { _ in }, aliveEvery: TimeInterval = aliveEverySeconds,
+               step: @escaping (String) -> Void = { _ in }, ask: AskSite? = nil, aliveEvery: TimeInterval = aliveEverySeconds,
                watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
     guard let launch = opts.acp else { throw RelayError(message: "\(driverLabel(opts.driver)) has no command to start") }
     guard let program = which(launch.command) else {
@@ -142,13 +142,12 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tmp) }
 
-    // a fresh folder of the run's own in the temporary folder, or its chat's there (kept for its session): never a
-    // Workshop session's kept one. The request's files are written each turn, and OpenCode reads up to the top of a git
-    // repository its folder sits in (measured; a home folder that is one would open the whole home)
-    let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: !chatSession(req))
+    // Owner asking turns run in the persistent assistant folder (req.workdir) with native permissions honored;
+    // single-shot and non-asking turns stay isolated in a fresh temp folder (or chat session folder).
+    let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: !req.asks && !chatSession(req))
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let environment = driverEnv(base: ProcessInfo.processInfo.environment).merging(opts.env) { _, value in value }
-        .merging(acpRules(driver: opts.driver, web: req.web, mode: opts.mode)) { _, rule in rule }
+        .merging(acpRules(driver: opts.driver, web: req.web, mode: opts.mode, asks: req.asks)) { _, rule in rule }
     let mcp = req.mcp.map { AcpMcpServer(name: "creator-toolset", url: $0.url, token: $0.token) }
     let speech = AcpSpeech()
     let run: AcpRun
@@ -176,8 +175,26 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
                 }
             },
             onStep: step,
-            onPermission: { ask in
-                mcp != nil && ask.mcpServer == "creator-toolset" ? .allow : .deny
+            onPermission: { perm in
+                if mcp != nil && perm.mcpServer == "creator-toolset" { return .allow }
+                guard req.asks else { return .deny }
+                if req.permissionMode == "bypassPermissions" || req.permissionMode == "auto" { return .allow }
+                guard let ask else { return .deny }
+                let q = PermissionAsk(id: UUID().uuidString, tool: driverLabel(opts.driver),
+                                      description: perm.title.isEmpty ? "Run a tool" : perm.title,
+                                      reason: "", detail: perm.title, input: [:])
+                let deadline = Date().addingTimeInterval(askGiveUpSeconds)
+                while Date() < deadline {
+                    speech.lock.lock()
+                    let isStopped = speech.stopped
+                    speech.lock.unlock()
+                    if isStopped { return .deny }
+                    if let status = ask(q), status != "waiting" {
+                        return status == "allowed" ? .allow : .deny
+                    }
+                    Thread.sleep(forTimeInterval: askEverySeconds)
+                }
+                return .deny
             }
         )
     } catch let error as AcpError {
@@ -285,7 +302,7 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
                                asks: req.asks, permissionMode: req.permissionMode)
     let home = claudeConfigDir(home: opts.home)
     // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
-    let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env),
+    let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env, asks: req.asks),
                                 prompt: requestText(req.user, folder: folder), folder: folder && !req.asks && req.mcp == nil, send: send, step: step, tmp: tmp,
                                 stream: ClaudeStream(cwd: cwd.path), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
@@ -334,21 +351,24 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
 
     let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp)
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
-    // the assistant: the app's MCP server for this run, in the run's own fresh folder (never a Workshop session's)
+    // the assistant: the app's MCP server for this run
     var env = driverEnv(base: ProcessInfo.processInfo.environment).merging(geminiSignInEnv) { _, new in new }
-    // its rules live in a policy file: a Gemini CLI that takes none could leave plan mode and run a shell command, so it is not run
-    guard let takesPolicy = geminiTakesPolicy(cli) else { throw ClaudeFailure(message: "Gemini didn't start in time. Try again.") }
-    guard takesPolicy else { throw ClaudeFailure(message: geminiTooOld) }
-    let mcp = req.mcp.flatMap { cwd.path.hasPrefix(tmp.path) || chatSession(req) ? $0 : nil }
+    var policy = ""
+    let mcp = req.mcp.flatMap { req.asks || cwd.path.hasPrefix(tmp.path) || chatSession(req) ? $0 : nil }
     if let mcp {
         try runMcpFiles(driver: "gemini", url: mcp.url, cwd: cwd)
         env.merge(runMcpEnv(driver: "gemini", token: mcp.token)) { _, new in new }
     }
-    let file = tmp.appendingPathComponent("policy.toml")
-    try geminiPolicy(mcp: mcp != nil).write(to: file, atomically: true, encoding: .utf8)
-    let policy = file.path
+    if !req.asks {
+        // single-shot/background runs stay fenced in plan mode via a policy file
+        guard let takesPolicy = geminiTakesPolicy(cli) else { throw ClaudeFailure(message: "Gemini didn't start in time. Try again.") }
+        guard takesPolicy else { throw ClaudeFailure(message: geminiTooOld) }
+        let file = tmp.appendingPathComponent("policy.toml")
+        try geminiPolicy(mcp: mcp != nil).write(to: file, atomically: true, encoding: .utf8)
+        policy = file.path
+    }
     let resume = chatSession(req) ? opts.resume : ""
-    let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil, resume: resume), cwd: cwd,
+    let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil, resume: resume, asks: req.asks, permissionMode: req.permissionMode), cwd: cwd,
                                 env: env, prompt: prompt, folder: folder,
                                 send: send, step: step, tmp: tmp, stream: GeminiStream(cwd: cwd.path),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
@@ -383,19 +403,20 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, emptyFolder: emptyFolder)
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let pictures = codexPictures(req.files, cwd: cwd)
-    // its fence is a permission profile: a Codex without profiles is not run, and neither is one that gave no answer in
-    // time (never unfenced by a slow start). A program that isn't there fails below, in runStream's words
-    switch codexTakesProfile(cli) {
-    case .some(false): throw ClaudeFailure(message: codexTooOld)
-    case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Codex didn't start in time. Try again.")
-    default: break
+    if !req.asks {
+        // single-shot/background runs stay fenced by a read-only permission profile
+        switch codexTakesProfile(cli) {
+        case .some(false): throw ClaudeFailure(message: codexTooOld)
+        case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Codex didn't start in time. Try again.")
+        default: break
+        }
     }
     // the assistant: the app's MCP server for this run, its token only in this process's environment
     let mcp = req.mcp
     var env = driverEnv(base: ProcessInfo.processInfo.environment, home: opts.home)
     if let mcp { env[codexTokenEnv] = mcp.token }
     let resume = chatSession(req) ? opts.resume : ""
-    let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "", resume: resume)
+    let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "", resume: resume, asks: req.asks, permissionMode: req.permissionMode)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: prompt, folder: folder,
                                 send: send, step: step, tmp: tmp, stream: CodexStream(),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
@@ -425,19 +446,19 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tmp) }
 
-    // the run's own fresh, empty folder, or its chat's (kept for its session): never a Workshop session's or the
-    // assistant's, whose files it could read
-    let cwd = chatSession(req) ? chatFolder(req.session) : tmp.appendingPathComponent("folder")
+    let cwd = req.workdir ?? (chatSession(req) ? chatFolder(req.session) : tmp.appendingPathComponent("folder"))
     try fm.createDirectory(at: cwd, withIntermediateDirectories: true)
     let system = req.files["sessions/INDEX.md"] != nil ? req.system + piecesNote : req.system
     let promptFile = tmp.appendingPathComponent("prompt.txt")
     try prompt.write(to: promptFile, atomically: true, encoding: .utf8)
     // the assistant: the app's MCP server for this run, in that folder
     var env = driverEnv(base: ProcessInfo.processInfo.environment)
-    switch grokSupportsRules(cli) {
-    case .some(false): throw ClaudeFailure(message: grokTooOld)
-    case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Grok didn't start in time. Try again.")
-    default: break
+    if !req.asks {
+        switch grokSupportsRules(cli) {
+        case .some(false): throw ClaudeFailure(message: grokTooOld)
+        case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Grok didn't start in time. Try again.")
+        default: break
+        }
     }
     if let mcp = req.mcp {
         try runMcpFiles(driver: "grok", url: mcp.url, cwd: cwd)
@@ -445,7 +466,8 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     }
     let resume = chatSession(req) ? opts.resume : ""
     let args = grokArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, system: system, web: req.web,
-                             promptFile: promptFile.path, mcp: req.mcp != nil, resume: resume, fork: req.fork)
+                             promptFile: promptFile.path, mcp: req.mcp != nil, resume: resume, fork: req.fork,
+                             asks: req.asks, permissionMode: req.permissionMode)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env,
                                 prompt: "", folder: false, send: send, step: step, tmp: tmp, stream: ClaudeStream(cwd: cwd.path),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))

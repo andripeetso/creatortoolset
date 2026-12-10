@@ -121,12 +121,13 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
 
     // Exceeding MAX_CARDS across 2 staged + (MAX_CARDS - 1) new valid cards is refused with MAX_CARDS error
     const overflowTracks = ["V3", "V4", "V5", "V6", "V7", "V8", "V9"] as const;
+    const perTrack = Math.ceil((MAX_CARDS - 1) / overflowTracks.length);
     const extraCards = Array.from({ length: MAX_CARDS - 1 }, (_, i) => ({
       text: `Extra ${i + 1}`,
-      from: (i % 4) * 2.5,
-      to: (i % 4) * 2.5 + 1.5,
+      from: (i % perTrack) * 0.5,
+      to: (i % perTrack) * 0.5 + 0.3,
       mode: "overlay",
-      track: overflowTracks[Math.floor(i / 4)]!,
+      track: overflowTracks[Math.floor(i / perTrack)]!,
     }));
     const tooMany = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
       cards: extraCards,
@@ -510,9 +511,9 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     const perCardScript = "function kitFrame(t, card) { return { opacity: 1 }; }";
     const sharedScript = "function kitFrame(t, card) { stage.textContent = card.text; }";
 
-    // Accepts 1000-char note and returns assigned ids + staged: true
-    expect(CARD_NOTE_MAX).toBe(1000);
-    expect(MAX_CARDS).toBe(24);
+    // Accepts CARD_NOTE_MAX note and returns assigned ids + staged: true
+    expect(CARD_NOTE_MAX).toBe(2000);
+    expect(MAX_CARDS).toBe(64);
     const longNote = "n".repeat(CARD_NOTE_MAX);
     const staged = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
       cards: [
@@ -548,17 +549,18 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect((await call("other", "GET", `/api/editor/${id}/cards/v1/c1/script`)).status).toBe(404);
     expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c99/script`)).status).toBe(404);
 
-    // Fill up to exact MAX_CARDS (2 + 22 = 24) with render: true -> returns assigned ids + queued: true
+    // Fill up to exact MAX_CARDS (2 + (MAX_CARDS - 2) = MAX_CARDS) with render: true -> returns assigned ids + queued: true
     const tracks = ["V4", "V5", "V6", "V7", "V8", "V9"] as const;
-    const fill22 = Array.from({ length: MAX_CARDS - 2 }, (_, i) => ({
+    const perTrack = Math.ceil((MAX_CARDS - 2) / tracks.length);
+    const fill = Array.from({ length: MAX_CARDS - 2 }, (_, i) => ({
       text: `Fill ${i + 1}`,
-      from: (i % 4) * 2.5,
-      to: (i % 4) * 2.5 + 1.5,
+      from: (i % perTrack) * 0.5,
+      to: (i % perTrack) * 0.5 + 0.3,
       mode: "overlay",
-      track: tracks[Math.floor(i / 4)]!,
+      track: tracks[Math.floor(i / perTrack)]!,
     }));
     const queued = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
-      cards: fill22,
+      cards: fill,
       render: true,
     });
     expect(queued.status).toBe(200);
@@ -566,7 +568,7 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect(queuedBody.queued).toBe(true);
     expect(queuedBody.ids).toHaveLength(MAX_CARDS - 2);
     expect(queuedBody.ids[0]).toBe("c3");
-    expect(queuedBody.ids.at(-1)).toBe("c24");
+    expect(queuedBody.ids.at(-1)).toBe(`c${MAX_CARDS}`);
     settle(id);
   });
 

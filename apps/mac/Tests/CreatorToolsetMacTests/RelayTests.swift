@@ -1426,17 +1426,40 @@ final class RelayTests: XCTestCase {
         XCTAssertFalse(request(#"{"id":"a3","mcp":{"url":"https://example.test/api/mcp","token":"\#(jobToken)"}}"#).asks)   // an automation
     }
 
-    func testAskingRunHasTheMacToolsAndPreAllowsOnlyWebAndTheApp() {
+    func testAskingRunKeepsNativeClaudeToolsAndAppendsSystemPrompt() {
         let tools = [macTools, webTools].joined(separator: ",")
         let args = claudeArguments(model: "claude-opus-5-5", effort: "xhigh", systemFile: "/tmp/s.txt", tools: tools, session: false,
                                    resume: "", mcpConfigFile: "/tmp/m.json", asks: true)
-        XCTAssertEqual(args[args.firstIndex(of: "--tools")! + 1], "Read,Glob,Grep,Bash,Edit,Write,WebSearch,WebFetch")
+        XCTAssertFalse(args.contains("--tools"), "asking turn must not strip native Claude Code tools (Agent, skills, etc.)")
+        XCTAssertFalse(args.contains("--strict-mcp-config"))
+        XCTAssertFalse(args.contains("--setting-sources"))
+        XCTAssertEqual(args[args.firstIndex(of: "--append-system-prompt-file")! + 1], "/tmp/s.txt")
+        XCTAssertFalse(args.contains("--system-prompt-file"))
         XCTAssertEqual(args[args.firstIndex(of: "--allowedTools")! + 1], "WebSearch,WebFetch,mcp__creator-toolset__*")
         XCTAssertEqual(args[args.firstIndex(of: "--permission-mode")! + 1], "manual")
         XCTAssertEqual(args[args.firstIndex(of: "--permission-prompt-tool")! + 1], "stdio")
         XCTAssertEqual(args[args.firstIndex(of: "--input-format")! + 1], "stream-json")
         XCTAssertFalse(args.contains("dontAsk"))
         XCTAssertFalse(args.contains("--dangerously-skip-permissions"))
+
+        let askEnv = claudeEnv(base: ["PATH": "/usr/bin"], home: "", asks: true)
+        XCTAssertNil(askEnv["CLAUDE_CODE_DISABLE_CLAUDE_MDS"])
+        XCTAssertNil(askEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"])
+
+        // Un-caged asking arguments for non-Claude drivers too
+        XCTAssertEqual(acpRules(driver: "opencode", web: true, asks: true), [:])
+        let codexAuto = codexArguments(cwd: "/tmp/run", model: "gpt-x", effort: "high", mcpURL: "http://127.0.0.1:3773/api/mcp", asks: true, permissionMode: "auto")
+        XCTAssertFalse(codexAuto.contains("--ignore-user-config"))
+        XCTAssertTrue(codexAuto.contains("sandbox_mode=\"danger-full-access\""))
+        let codexBypass = codexArguments(cwd: "/tmp/run", model: "gpt-x", effort: "high", asks: true, permissionMode: "bypassPermissions")
+        XCTAssertTrue(codexBypass.contains("--dangerously-bypass-approvals-and-sandbox"))
+        let geminiAuto = geminiArguments(model: "gemini-3.1-pro", policy: "/t/p.toml", mcp: true, asks: true, permissionMode: "auto")
+        XCTAssertEqual(geminiAuto[geminiAuto.firstIndex(of: "--approval-mode")! + 1], "yolo")
+        XCTAssertFalse(geminiAuto.contains("--policy"))
+        let grokAuto = grokArguments(cwd: "/tmp/run", model: "grok-4", effort: "high", system: "S", web: true, promptFile: "/t/p.txt", mcp: true, asks: true, permissionMode: "auto")
+        XCTAssertFalse(grokAuto.contains("--no-subagents"))
+        XCTAssertFalse(grokAuto.contains("--deny"))
+        XCTAssertEqual(grokAuto[grokAuto.firstIndex(of: "--permission-mode")! + 1], "auto")
     }
 
     func testPermissionModeParsingArgsAndConsentGate() {

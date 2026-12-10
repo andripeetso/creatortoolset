@@ -129,8 +129,9 @@ describe("an account with no skills", () => {
     const withSkill = await dockTurn();
     await withSkill.end();
     const block = skillLines([skill], "tool");
-    expect(withSkill.job.system).toBe(`${before.job.system}\n\n${block}`);
-    expect({ ...sent(withSkill.job), system: "" }).toEqual({ ...sent(before.job), system: "" });
+    expect(withSkill.job.system).toBe(before.job.system);
+    expect(withSkill.job.user).toBe(`<system-reminder>\n${block}\n</system-reminder>\n\n${before.job.user}`);
+    expect({ ...sent(withSkill.job), user: "" }).toEqual({ ...sent(before.job), user: "" });
     expect(withSkill.tools.filter((t) => t.name !== "skill_read")).toEqual(before.tools);
     expect(withSkill.tools.filter((t) => t.name === "skill_read")).toHaveLength(1);
     // an AI key from outside the app never gets the tool
@@ -191,7 +192,7 @@ describe("where a skill reaches", () => {
     expect(turn.job.system + turn.job.user).not.toContain("Open on the result");
 
     const dock = await dockTurn();
-    expect(dock.job.system).toContain(`[Skill "Hook rules"] When writing the first line of a reel`);
+    expect(dock.job.user).toContain(`[Skill "Hook rules"] When writing the first line of a reel`);
     expect(dock.job.system + dock.job.user).not.toContain("Open on the result");
     expect(dock.job.files).toBeUndefined();
     // the assistant opens it with its one tool, by the name on its line
@@ -221,13 +222,13 @@ describe("where a skill reaches", () => {
     // the assistant goes by the project the app is in
     await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: b.project });
     const dockB = await dockTurn();
-    expect(dockB.job.system).not.toContain("[Skill ");
+    expect(dockB.job.system + dockB.job.user).not.toContain("[Skill ");
     expect(dockB.tools.map((t) => t.name)).not.toContain("skill_read");
     expect(await tool(dockB.token, "skill_read", { name: "Hook rules" })).toEqual({ error: true, text: "The user has no skill switched on here." });
     await dockB.end();
     await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: a.project });
     const dockA = await dockTurn();
-    expect(dockA.job.system).toContain(`[Skill "Hook rules"]`);
+    expect(dockA.job.user).toContain(`[Skill "Hook rules"]`);
     expect(dockA.tools.map((t) => t.name)).toContain("skill_read");
     await dockA.end();
     await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: null });
@@ -245,7 +246,7 @@ describe("where a skill reaches", () => {
     expect((await call(me, "/api/assistant/turn", "POST", { text: "And the first line?" })).status).toBe(202);
     const job = await claim();
     const token = `Bearer ${job.mcp!.token}`;
-    expect(job.system).toContain(`[Skill "Hook rules"]`);
+    expect(job.user).toContain(`[Skill "Hook rules"]`);
     expect((await toolsOf(token)).map((t) => t.name)).toContain("skill_read");
     expect(JSON.parse((await tool(token, "skill_read", { name: "Hook rules" })).text)).toMatchObject({ name: "Hook rules", text: HOOKS.body });
     await relay(`${job.id}/done`, { text: "Done." });
@@ -387,7 +388,7 @@ describe("what a skill may hold", () => {
     for (const f of files) expect(f).toHaveLength(SKILL_LIMITS.body + 1);
     const dock = await dockTurn();
     await dock.end();
-    expect(dock.job.system.match(/\[Skill "/g)).toHaveLength(SKILL_LIMITS.perTurn);
+    expect(dock.job.user.match(/\[Skill "/g)).toHaveLength(SKILL_LIMITS.perTurn);
   });
 
   it("an account keeps thirty", async () => {
@@ -468,11 +469,12 @@ describe("a skill saved before skills had a place", () => {
     const raw = readFileSync(file, "utf8");
 
     const dock = await dockTurn();
-    // the skill's line goes before the turn's memory, which ends with the workspace's context (lib/workshop/context.ts)
-    const at = before.job.system.indexOf("\n\nThis workspace's context.");
+    // dynamic skills + workspace context ride inside <system-reminder> on the user turn so job.system stays cache-static
+    expect(dock.job.system).toBe(before.job.system);
+    const at = before.job.user.indexOf("This workspace's context.");
     expect(at).toBeGreaterThan(0);
-    expect(dock.job.system).toBe(`${before.job.system.slice(0, at)}\n\n${skillLines([today], "tool")}${before.job.system.slice(at)}`);
-    expect({ ...sent(dock.job), system: "" }).toEqual({ ...sent(before.job), system: "" });
+    expect(dock.job.user).toBe(`${before.job.user.slice(0, at)}${skillLines([today], "tool")}\n\n${before.job.user.slice(at)}`);
+    expect({ ...sent(dock.job), user: "" }).toEqual({ ...sent(before.job), user: "" });
     expect(dock.tools.filter((t) => t.name !== "skill_read")).toEqual(before.tools);
     expect(JSON.parse((await tool(dock.token, "skill_read", { name: "Old hooks" })).text)).toEqual({ name: "Old hooks", when: today.when, text: today.body });
     await dock.end();

@@ -19,7 +19,7 @@ export const EDIT_FORMATS = [
 
 export type EditFormat = (typeof EDIT_FORMATS)[number];
 
-export const EDIT_MODES = ["auto", "direct", "script", "plan", "moments"] as const;
+export const EDIT_MODES = ["auto", "direct", "script", "plan", "moments", "agent"] as const;
 export type EditMode = (typeof EDIT_MODES)[number];
 
 export type EditChronology = "preserve" | "reorder_script" | "beat_synced";

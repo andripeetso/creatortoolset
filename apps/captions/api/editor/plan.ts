@@ -45,9 +45,9 @@ export const SPEECH_SHARE = 0.15;
 export const SPEED = { min: 0.25, max: 4 };
 /** A cut moved onto a beat keeps every shot at least this long (seconds). */
 export const MIN_SHOT_S = 0.2;
-const MAX_SHOT_S = 60;
-const MAX_FX = 8;
-const MAX_TEXTS = 30;
+const MAX_SHOT_S = 300;
+const MAX_FX = 64;
+const MAX_TEXTS = 200;
 /** A shot's own sound under the song. */
 export const UNDER_DB = -12;
 /** An effect this close to a beat lands on it (seconds). */
@@ -150,7 +150,7 @@ export function speechShare(sentences: Pick<Sentence, "s" | "e">[], soundS: numb
  */
 export function isPlanned(edit: EditMeta, sentences: Sentence[]): boolean {
   if (edit.mode === "plan") return true;
-  if (edit.mode === "script" || edit.mode === "direct" || edit.mode === "moments") return false;
+  if (edit.mode === "script" || edit.mode === "direct" || edit.mode === "moments" || edit.mode === "agent") return false;
   if (edit.plan || allBroll(edit)) return true;
   const probe = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
   return !edit.sources.some((id) => {

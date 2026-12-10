@@ -79,9 +79,9 @@ struct CardSheet {
     let script: String
     let cards: [Card]
 
-    /// What one step may ask of this Mac (matches server MAX_CARDS = 24, MAX_CARD_SECONDS = 300).
+    /// What one step may ask of this Mac (matches server MAX_CARDS = 64, MAX_CARD_SECONDS = 300).
     static let maxBytes = 20_000_000
-    static let maxCards = 24
+    static let maxCards = 64
     static let maxSide = 4096
     static let maxSeconds = 300.0
     static let maxFps = 120.0

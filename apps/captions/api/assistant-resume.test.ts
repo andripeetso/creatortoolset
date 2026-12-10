@@ -384,22 +384,29 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
       await work(`Bearer ${humanJob.mcp.token}`, "tiny_resume", "rn1");
       await finish(humanJob.id, "Queued.");
 
-      // Auto-resume via workEnded prepends resumeNote and is internal (no asks, no permissionMode)
+      // Auto-resume via workEnded prepends resumeNote and preserves Mac tools under macPermissions=allow
       expect(workEnded("rita", "edit:rn1", { status: "done", resumeNote: "IMPORTANT — Animation note: Draft 1 drew 0 animation cards (SyntaxError)" })).toBe(true);
       const resumeJob = await claim();
       expect(resumeJob.user).toContain("IMPORTANT — Animation note: Draft 1 drew 0 animation cards (SyntaxError)");
       expect(resumeJob.user).toContain(RESUME_TEXT);
-      expect(resumeJob.asks).toBeUndefined();
-      expect(resumeJob.permissionMode).toBeUndefined();
+      expect(resumeJob.asks).toBe(true);
+      expect(resumeJob.permissionMode).toBe("bypassPermissions");
       expect(resumeJob.timeoutMs).toBe(60 * 60_000);
       await finish(resumeJob.id, "Fixed.");
 
-      // startEditTurn (e.g. Director's pass / Review revision) is also internal (no asks, no permissionMode)
+      // startEditTurn keeps Mac tools under allow, and drops asks when macPermissions=ask (manual)
       expect(startEditTurn("rita", { id: "ed-sec-1", name: "Sec Edit" }, "Director's pass on untrusted review comment", true)).toBeTruthy();
       const internalJob = await claim();
-      expect(internalJob.asks).toBeUndefined();
-      expect(internalJob.permissionMode).toBeUndefined();
+      expect(internalJob.asks).toBe(true);
+      expect(internalJob.permissionMode).toBe("bypassPermissions");
       await finish(internalJob.id, "Reviewed.");
+
+      expect((await setPerm("ask")).status).toBe(200);
+      expect(startEditTurn("rita", { id: "ed-sec-2", name: "Sec Edit 2" }, "Director's pass in ask mode", true)).toBeTruthy();
+      const manualInternal = await claim();
+      expect(manualInternal.asks).toBeUndefined();
+      expect(manualInternal.permissionMode).toBeUndefined();
+      await finish(manualInternal.id, "Reviewed in ask mode.");
     } finally {
       expect((await setPerm("ask")).status).toBe(200);
     }

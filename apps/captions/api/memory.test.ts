@@ -86,7 +86,8 @@ describe("with nothing kept, nothing is different", () => {
     await a.end();
     await newChat();
     const b = await turn("Hello");
-    expect(b.job.system).toBe(`${UNCHANGED}\n\nStanding rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I post every day at 18:00`);
+    expect(b.job.system).toBe(UNCHANGED);
+    expect(b.job.user).toContain("Standing rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I post every day at 18:00");
     await b.end();
     await removeAll();
     await newChat();
@@ -158,8 +159,9 @@ describe("only what the person said is kept", () => {
     expect((await kept()).map((f) => f.text)).toEqual(["I don’t use emojis", "No music on talking reels"]);
     await newChat();
     const next = await turn("Hello again");
-    expect(next.job.system.endsWith("(their list: Settings, Memory):\n- No music on talking reels\n- I don’t use emojis")).toBe(true);
-    expect(next.job.user).toBe("User: Hello again\n\nAnswer the user's last message.");
+    expect(next.job.system).toBe(UNCHANGED);
+    expect(next.job.user).toContain("(their list: Settings, Memory):\n- No music on talking reels\n- I don’t use emojis");
+    expect(next.job.user.endsWith("User: Hello again\n\nAnswer the user's last message.")).toBe(true);
     await next.end();
     await removeAll();
   });
@@ -383,7 +385,9 @@ describe("the store has a fixed size", () => {
     expect((await kept()).map((f) => f.text)).toEqual([fits, ...all.slice(0, N).reverse()]);
     await newChat();
     const next = await turn("Hello");
-    const block = next.job.system.slice(UNCHANGED.length);
+    expect(next.job.system).toBe(UNCHANGED);
+    const remMatch = /<system-reminder>\n([\s\S]*?)\n<\/system-reminder>/.exec(next.job.user);
+    const block = `\n\n${remMatch?.[1] ?? ""}`;
     expect(block.length).toBeGreaterThan(MEMORY_CAP);
     expect(block.length).toBeLessThanOrEqual(MEMORY_BLOCK_MAX);
     expect(MEMORY_BLOCK_MAX).toBeLessThan(MEMORY_CAP + 250);
@@ -415,20 +419,22 @@ describe("projects are kept apart", () => {
 
       await newChat();
       const here = await turn("Hello");
-      expect(here.job.system.slice(UNCHANGED.length)).toContain(
-        `\n\nStanding rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone\nOnly for their current workspace, "Tiny Acrobatics":\n- we never show faces`,
+      expect(here.job.system).toBe(UNCHANGED);
+      expect(here.job.user).toContain(
+        `Standing rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone\nOnly for their current workspace, "Tiny Acrobatics":\n- we never show faces`,
       );
-      expect(here.job.system).toContain("Workspace: Tiny Acrobatics");
+      expect(here.job.user).toContain("Workspace: Tiny Acrobatics");
       await here.end();
 
       await enter(garden);
       await newChat();
       const there = await turn("Hello");
-      expect(there.job.system.slice(UNCHANGED.length)).toContain(
-        "\n\nStanding rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone",
+      expect(there.job.system).toBe(UNCHANGED);
+      expect(there.job.user).toContain(
+        "Standing rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone",
       );
-      expect(there.job.system).toContain("Workspace: Tiny Gardens");
-      expect(there.job.system).not.toContain("faces");
+      expect(there.job.user).toContain("Workspace: Tiny Gardens");
+      expect(there.job.user).not.toContain("faces");
       // forget reaches what this chat holds: the other project's fact is not named here and not removed from here
       expect(await tool(there.token, "forget", { quote: "we never show faces" })).toEqual({ error: true, text: "Nothing kept says that." });
       expect(await tool(there.token, "forget", { quote: "never show" })).toEqual({ error: true, text: "Nothing kept says that." });
@@ -512,8 +518,9 @@ describe("each workspace its own", () => {
     await enter(garden);
     await newChat();
     const there = await turn("Hello");
-    expect(there.job.system).toContain("I only film on my phone");
-    expect(there.job.system).not.toContain("dawn");
+    expect(there.job.system).toBe(UNCHANGED);
+    expect(there.job.user).toContain("I only film on my phone");
+    expect(there.job.user).not.toContain("dawn");
     await there.end();
 
     // shared by all workspaces again: a new fact is about the person

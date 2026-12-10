@@ -54,11 +54,12 @@ describe("Prompt hygiene (REM-03)", () => {
     expect(SYSTEM).toContain("stage: true");
   });
 
-  it("does not contradict MAC_NOTE local-shell rendering rules in EDITOR_GUIDE or SYSTEM", () => {
-    expect(MAC_NOTE).toContain("All edits, cards, renders, animations, library imports, styles, and reviews must go through Creator Toolset MCP tools");
-    expect(SYSTEM).toContain("All edits, cards, renders, animations, library imports, styles, and reviews must go through Creator Toolset MCP tools");
-    expect(EDITOR_GUIDE).toContain("All edits, cards, and renders");
-    expect(EDITOR_GUIDE).toContain("Creator Toolset MCP tools");
+  it("aligns MAC_NOTE, SYSTEM, and EDITOR_GUIDE around native harness freedom + render_check + Review filing", () => {
+    expect(MAC_NOTE).not.toContain("Never use Bash");
+    expect(MAC_NOTE).toContain("render_check");
+    expect(SYSTEM).toContain("render_check");
+    expect(EDITOR_GUIDE).toContain("render_check");
+    expect(EDITOR_GUIDE).toContain("editor_pack");
   });
 
   it("forbids procedural local SFX synthesis and closes the editor_critique self-grading loophole", () => {
