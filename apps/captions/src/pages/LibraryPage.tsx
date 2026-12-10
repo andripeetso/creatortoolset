@@ -1019,8 +1019,10 @@ export default function LibraryPage() {
       (e) => setError(message(e)),
     );
   // a clip's right-click menu; a plug-in source's item has none
-  // a sound plays in place on a click (quick-play.ts); the server plays it as it plays the clip window's (ClipPanel serverPlays)
-  const playOf = (a: AssetCard) => (a.kind === "audio" && !a.review ? () => void toggleQuickPlay(a, serverKind === "mac" || !library || !hostsNone(library.settings.upload)) : undefined);
+  // whether the server plays this library's files (Upload none: only a computer's copy plays), for the clip window and a sound's tile
+  const serverHas = serverKind === "mac" || !library || !hostsNone(library.settings.upload);
+  // a sound plays in place on a click (quick-play.ts); a plug-in source's item has no file here to play (openClip)
+  const playOf = (a: AssetCard) => (a.kind === "audio" && !a.review && !a.id.startsWith("ext_") ? () => void toggleQuickPlay(a, serverHas) : undefined);
   const menuFor = (a: AssetCard) =>
     a.id.startsWith("ext_") ? undefined : (
       <ClipMenu
@@ -1566,9 +1568,7 @@ export default function LibraryPage() {
               asset={preview}
               startAt={startAt}
               serverPlays={
-                serverKind === "mac" ||
-                !library ||
-                !hostsNone(library.settings.upload) ||
+                serverHas ||
                 !!preview.review ||
                 (!!preview.finished && !hostsNone(library.settings.finalsUpload ?? "all"))
               }

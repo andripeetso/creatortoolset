@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-vi.mock("@/lib/here", () => ({ localOf: vi.fn(async () => undefined) }));
+const localOf = vi.fn(async (_library: string, _version: string): Promise<string | undefined> => undefined);
+vi.mock("@/lib/here", () => ({ localOf: (library: string, version: string) => localOf(library, version) }));
 
 const played: string[] = [];
 class FakeAudio {
@@ -57,5 +58,19 @@ describe("quick play", () => {
     await act(() => toggleQuickPlay(sound("a"), false));
     expect(played).toEqual([]);
     expect(a.result.current).toBeNull();
+  });
+
+  it("a sound still being found on this computer never plays once another was clicked", async () => {
+    let found!: (url: string) => void;
+    localOf.mockImplementationOnce(() => new Promise((r) => (found = r)));
+    const a = renderHook("a");
+    const b = renderHook("b");
+    const slow = toggleQuickPlay(sound("a"));
+    await act(() => toggleQuickPlay(sound("b")));
+    found("ctlocal://a");
+    await act(() => slow);
+    expect(played).toEqual(["/api/library/media/v-b/play"]);
+    expect(a.result.current).toBeNull();
+    expect(b.result.current).toBe(0);
   });
 });
