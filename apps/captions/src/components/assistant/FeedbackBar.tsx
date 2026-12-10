@@ -44,7 +44,7 @@ export function shortenTitles(titles: string[]): string[] {
 
 /**
  * Unique reviewable videos from this chat's cut cards plus the currently open Review video, with live comment counts
- * and statuses. Skips replaced/trashed cuts unless currently open, and rejected cuts with no comments unless open.
+ * and statuses. Skips replaced/trashed/rejected cuts unless currently open (a rejected cut's notes are done with).
  */
 export function chatFeedbackVideos(messages: AssistantMessage[] | undefined, current: CurrentFeedback | null): FeedbackVideoItem[] {
   const byKey = new Map<string, Omit<FeedbackVideoItem, "shortTitle">>();
@@ -58,11 +58,7 @@ export function chatFeedbackVideos(messages: AssistantMessage[] | undefined, cur
       const openComments = isCurrent
         ? current.comments.filter((c) => !c.resolved).length
         : (cut.openComments ?? cut.comments ?? 0);
-      if ((cut.state === "removed" || cut.state === "replaced") && !isCurrent) {
-        byKey.delete(key);
-        continue;
-      }
-      if (cut.state === "rejected" && !isCurrent && comments === 0) {
+      if ((cut.state === "removed" || cut.state === "replaced" || cut.state === "rejected") && !isCurrent) {
         byKey.delete(key);
         continue;
       }
@@ -222,7 +218,8 @@ function VideoPicker({
 }
 
 /**
- * Over the message box while a Review video stands beside the chats OR any cut in this chat has feedback: one plain
+ * Over the message box only while a Review video stands beside the chats (owner, 2026-12-10: plain chatting shows no
+ * comments; the cut cards keep theirs): one plain
  * neutral line until unrolled or feedback mode is on. A compact video/version dropdown replaces stacked video pills so
  * the bar stays uncluttered while still letting you switch versions and jump/resolve/delete timecoded comments inline.
  *
@@ -291,7 +288,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
     }
   }, [currentKey]);
 
-  if (count === null && totalComments === 0) return null;
+  if (count === null) return null;
 
   const canUnroll = videos.length > 0 && (videos.length > 1 || totalComments > 0);
   const currentCount = currentItem?.comments ?? count ?? 0;

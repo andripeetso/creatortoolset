@@ -83,6 +83,11 @@ describe("FeedbackBar multi-video feedback strip", () => {
       ["Version C", 0],
     ]);
 
+    // nothing over the message box while no Review video stands beside the chat
+    expect(renderBar(withReplaced).textContent).toBe("/");
+    act(() => root!.unmount());
+    host!.remove();
+    useFeedback.setState({ count: 0 });
     const el = renderBar(withReplaced);
     expect(el.textContent).toContain("3 open");
     expect(el.querySelector('[title*="across 2 videos"]')).not.toBeNull();
@@ -98,7 +103,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(options).toEqual(["Version A2", "Version B1", "Version CNeeds review"]);
   });
 
-  it("skips empty rejected drafts unless open on the right, and preserves draft numbers on fallback current videos", () => {
+  it("skips rejected drafts unless open on the right, and preserves draft numbers on fallback current videos", () => {
     const withRejected: AssistantMessage[] = [
       {
         id: "m1",
@@ -112,7 +117,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
         ],
       },
     ];
-    // a1 is rejected with 0 comments and not current -> omitted; a2 has a comment -> kept; current a1:3 not in messages -> keeps Draft 3
+    // a1 and a2 are rejected and not current -> omitted, comments or not; current a1:3 not in messages -> keeps Draft 3
     const videos = chatFeedbackVideos(withRejected, {
       asset: "a1",
       n: 3,
@@ -122,11 +127,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
       focus: vi.fn(),
       patch: vi.fn(),
     });
-    expect(videos.map((v) => v.shortTitle)).toEqual([
-      "Video 2 · Draft 5 · Version A",
-      "Video 2 · Draft 5 · Version B",
-      "Video 1 · Draft 3",
-    ]);
+    expect(videos.map((v) => v.shortTitle)).toEqual(["Video 2 · Draft 5 · Version B", "Video 1 · Draft 3"]);
   });
 
   it("opens the current video's feedback list by default in feedback mode, seeks live, and lets the user hide and re-show it", async () => {
@@ -281,6 +282,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     vi.stubGlobal("fetch", fetchMock);
     useChatMode.setState({ on: true, page: false, bare: false });
 
+    useFeedback.setState({ count: 0 }); // a Review video beside the chat (not one of these)
     const el = renderBar(msgWithCuts);
     // Unrolling immediately loads the default video (Version A) in 1 click
     await act(async () => {
@@ -498,6 +500,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
+    useFeedback.setState({ count: 0 });
     const el = renderBar(msgWithCuts);
     await act(async () => {
       el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
