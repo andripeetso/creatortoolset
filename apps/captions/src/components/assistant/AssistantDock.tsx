@@ -765,9 +765,10 @@ export function AssistantDock() {
       const sendName = m.send.name || folderName(path);
       const ws = view?.workspace ?? useWorkspace.getState().currentProjectId ?? undefined;
       const at = (p: { pct: number; error?: string }) => setSendState((s) => ({ ...s, [reply]: p }));
-      const fail = (error: string) => {
+      // fixable: the AI can put it right itself, so the reply goes back to it instead of ending in this error
+      const fail = (error: string, fixable = false) => {
         at({ pct: 0, error });
-        void sendAnswer(reply, { error }).then((r) => r.ok && setView(r.data));
+        void sendAnswer(reply, { error, ...(fixable ? { fixable: true as const } : {}) }).then((r) => r.ok && setView(r.data));
       };
       const uploadFile = (file: File) =>
         uploadVideo(file, {
@@ -839,7 +840,8 @@ export function AssistantDock() {
           const res = await fetch(url, { headers: { Range: "bytes=0-0" }, signal: probeCtl.signal });
           if (!res.ok) {
             const msg = await macReadError(res);
-            if (!probeCtl.signal.aborted) fail(msg);
+            // outside the folders this Mac reads (403), or not where the AI said (404): the AI can copy or find it
+            if (!probeCtl.signal.aborted) fail(msg, res.status === 403 || res.status === 404);
             return;
           }
           const rangeHeader = res.headers.get("Content-Range") ?? "";

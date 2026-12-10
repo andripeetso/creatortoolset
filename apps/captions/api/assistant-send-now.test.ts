@@ -686,7 +686,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     await p.answer(carry.id, "Added to Music.");
   });
 
-  it("a send answered with an error hands the turn back to the AI with that reason, once, including mid-upload after { id }", async () => {
+  it("a send answered with an error ends the reply with that reason (mid-upload after { id } too); one the AI can fix is handed back to it, once", async () => {
     const { mkdirSync, writeFileSync } = await import("node:fs");
     const { ensureLibrary } = await import("./library/access");
     const { libraryDb } = await import("./library/db");
@@ -700,13 +700,15 @@ describe("a video dropped in the Mac app goes as its path", () => {
     await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Downloads/clip.mov", to: "library" });
     await p.answer(job.id, "Adding it.");
     const reply = (await p.view()).messages.at(-1)!;
-    // the AI carries on with why, so it can fix it (copy the file somewhere the Mac reads) and send again
+    // one the chat marks fixable: the AI carries on with why, so it can copy the file somewhere the Mac reads and send again
     const next = p.claim();
-    const res = await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ error: "Add a Media folder in Settings → Folders" }, { cookie: p.cookie }) });
+    const res = await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ error: "This Mac cannot read that file", fixable: true }, { cookie: p.cookie }) });
     expect(res.status).toBe(200);
     const carry = await next;
-    expect(carry.user).toContain(`"clip.mov": Add a Media folder in Settings → Folders`);
+    expect(carry.user).toContain(`"clip.mov": This Mac cannot read that file`);
     expect(carry.user).toContain("copy it into one of them");
+    // the reason stays on the reply, whatever becomes of the AI's turn
+    expect((await p.view()).messages.find((x) => x.id === reply.id)).toMatchObject({ status: "thinking", steps: [`"clip.mov": This Mac cannot read that file`] });
     // the hand-back is saved with the chat, so a restart can't give the same reply a second go
     const saved = JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "assistant", "ned.json"), "utf-8")) as { resent?: string[] };
     expect(saved.resent).toEqual([reply.id]);
@@ -715,7 +717,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     await tool(carry.mcp.token, "use_file", { path: "/Volumes/Work/Media/clip.mov", to: "library" });
     await p.answer(carry.id, "Trying again.");
     const again = (await p.view()).messages.at(-1)!;
-    const res2 = await app.request(`/api/assistant/sends/${again.id}`, { method: "POST", ...json({ error: "Still unreadable" }, { cookie: p.cookie }) });
+    const res2 = await app.request(`/api/assistant/sends/${again.id}`, { method: "POST", ...json({ error: "Still unreadable", fixable: true }, { cookie: p.cookie }) });
     expect(((await res2.json()) as View).messages.at(-1)).toMatchObject({ status: "error", text: "Still unreadable" });
 
     // mid-upload failure after { id } was posted still settles conv.held cleanly
@@ -726,10 +728,10 @@ describe("a video dropped in the Mac app goes as its path", () => {
     const reply2 = (await p.view()).messages.at(-1)!;
     const up = await p.upload("big.mov");
     expect((await app.request(`/api/assistant/sends/${reply2.id}`, { method: "POST", ...json({ id: up.id }, { cookie: p.cookie }) })).status).toBe(200);
-    const next2 = p.claim();
+    // not one the AI can fix: it ends there, in the error
     const fail = await app.request(`/api/assistant/sends/${reply2.id}`, { method: "POST", ...json({ error: "Disk disconnected" }, { cookie: p.cookie }) });
     expect(fail.status).toBe(200);
-    expect((await next2).user).toContain(`"big.mov": Disk disconnected`);
+    expect(((await fail.json()) as View).messages.at(-1)).toMatchObject({ status: "error", text: "Disk disconnected" });
   });
 
   it("a send answered as read where it is takes only a Media Library send of a clip of this account's", async () => {
@@ -757,7 +759,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(404);
   });
 
-  it("multiple use_file(path) calls in one turn settle into one resumed reply (or one resumed turn carrying every error when all fail)", async () => {
+  it("multiple use_file(path) calls in one turn settle into one resumed reply (or one merged error when all fail; one resumed turn when the AI can fix any of them)", async () => {
     const { mkdirSync, writeFileSync } = await import("node:fs");
     const { ensureLibrary } = await import("./library/access");
     const { libraryDb } = await import("./library/db");
@@ -810,7 +812,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     await p.answer(carry2.id, "Used whoosh2; missing.wav failed.");
     expect((await settled(p)).messages.filter((m) => m.status === "error")).toHaveLength(0);
 
-    // 3) All fail: ONE resumed turn carries every file's error (not one bubble per file), so the AI can fix and resend
+    // 3) All fail, the first in a way the AI can fix: ONE resumed turn carries every file's error, so it can fix and resend
     await p.send({ text: "Add three bad files", context: { path: "/", mac: true } });
     const job3 = await p.claim();
     await tool(job3.mcp.token, "use_file", { path: "/tmp/sfx/a.wav", to: "library", sound: "effect" });
@@ -820,14 +822,29 @@ describe("a video dropped in the Mac app goes as its path", () => {
     const sends3 = (await p.view()).messages.filter((m) => m.status === "thinking" && m.send);
     expect(sends3).toHaveLength(3);
     const next3 = p.claim();
-    expect((await app.request(`/api/assistant/sends/${sends3[0]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) })).status).toBe(200);
+    expect((await app.request(`/api/assistant/sends/${sends3[0]!.id}`, { method: "POST", ...json({ error: "denied", fixable: true }, { cookie: p.cookie }) })).status).toBe(200);
     expect((await app.request(`/api/assistant/sends/${sends3[1]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) })).status).toBe(200);
     const lastFail = await app.request(`/api/assistant/sends/${sends3[2]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) });
     expect(lastFail.status).toBe(200);
     const carry3 = await next3;
     expect(carry3.user).toContain(`- "a.wav": denied\n- "b.wav": denied\n- "c.wav": denied`);
+    expect(carry3.user).toContain("Fix what you can and send again");
     await p.answer(carry3.id, "None of the three could be read.");
     expect((await settled(p)).messages.filter((m) => m.status === "error")).toHaveLength(0);
+
+    // 3b) All fail and the AI can fix none: ONE red error with a line per file (not one bubble per file)
+    await p.send({ text: "Add two bad files", context: { path: "/", mac: true } });
+    const job3b = await p.claim();
+    await tool(job3b.mcp.token, "use_file", { path: "/tmp/sfx/d.wav", to: "library", sound: "effect" });
+    await tool(job3b.mcp.token, "use_file", { path: "/tmp/sfx/e.wav", to: "library", sound: "effect" });
+    await p.answer(job3b.id, "Sending two.");
+    const sends3b = (await p.view()).messages.filter((m) => m.status === "thinking" && m.send);
+    expect(sends3b).toHaveLength(2);
+    expect((await app.request(`/api/assistant/sends/${sends3b[0]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) })).status).toBe(200);
+    const lastFail3b = await app.request(`/api/assistant/sends/${sends3b[1]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) });
+    const errs = ((await lastFail3b.json()) as View).messages.filter((m) => m.status === "error");
+    expect(errs).toHaveLength(1);
+    expect(errs[0]!.text).toBe(`"d.wav": denied\n"e.wav": denied`);
 
     // 4) Cancelling one sibling while another is ready folds cancellation into the surviving turn (no dangling *Stopped.* below it)
     await p.send({ text: "Add two and cancel second", context: { path: "/", mac: true } });
@@ -844,6 +861,8 @@ describe("a video dropped in the Mac app goes as its path", () => {
     const carry4 = await next4;
     expect(carry4.user).toContain(`version_id ver_w`);
     expect(carry4.user).toContain(`"drop.wav" was cancelled by the user.`);
+    // a cancelled file is never one to fix and send again
+    expect(carry4.user).not.toContain("send again");
     await p.answer(carry4.id, "Used keep.wav only.");
     const after4 = await settled(p);
     expect(after4.messages.some((m) => m.text === "*Stopped.*")).toBe(false);

@@ -295,7 +295,11 @@ it("shows inline Mac guidance and a Cancel button for a pending m.send outside t
   expect(answers).toEqual([{ url: "/api/assistant/stop", body: { reply: "r1" } }]);
 });
 
-it("probes ctlocal://media/ in the Mac app when droppedByPath misses and reports honest errors instead of faking { gone: true }", async () => {
+// 409: the drive is away, which only the user can fix. 403: the file is outside the folders this Mac reads, which the AI can.
+it.each([
+  [409, { error: 'The disk "LaCie" isn\'t connected. Connect it and try again.' }],
+  [403, { error: "This Mac cannot read that file (grant access to its folder in Settings → Folders, or drop it into chat).", fixable: true }],
+] as const)("probes ctlocal://media/ in the Mac app when droppedByPath misses and reports honest errors instead of faking { gone: true } (%i)", async (status, answer) => {
   useChatMode.setState({ on: true });
   (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage: vi.fn(async () => ({})) } } };
   const answers: Array<{ url: string; body: unknown }> = [];
@@ -322,7 +326,7 @@ it("probes ctlocal://media/ in the Mac app when droppedByPath misses and reports
     if (s.startsWith("ctlocal://media/")) {
       const headers = new Headers(init?.headers);
       probed.push({ url: s, range: headers.get("Range") });
-      return new Response(JSON.stringify({ state: "disk_away", disk: "LaCie" }), { status: 409, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ state: "disk_away", disk: "LaCie" }), { status, headers: { "content-type": "application/json" } });
     }
     if (s === "/api/assistant/sends/r2" && init?.method === "POST") {
       answers.push({ url: s, body: JSON.parse(String(init.body)) });
@@ -343,7 +347,7 @@ it("probes ctlocal://media/ in the Mac app when droppedByPath misses and reports
   expect(probed[0]!.url).toContain("?ws=ws_demo");
   expect(probed[0]!.range).toBe("bytes=0-0");
   expect(answers).toHaveLength(1);
-  expect(answers[0]!.body).toEqual({ error: 'The disk "LaCie" isn\'t connected. Connect it and try again.' });
+  expect(answers[0]!.body).toEqual(answer);
 });
 
 it("renders answered approval cards above the error message on a failed reply", async () => {

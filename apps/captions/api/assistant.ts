@@ -132,7 +132,7 @@ You also run directly on the user's own Mac, in your assistant working folder (t
 
 ${LINK_LOCAL}
 
-Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Never modify or overwrite original footage files — read them in place and write scripts, intermediates, and renders in your working folder, the edit's workspace folder, or the workspace's ${FOLDER_LABELS.library} folder (never /tmp). A file you send with use_file must be in your working folder or one of this workspace's ${FOLDER_LABELS.footage} or ${FOLDER_LABELS.library} folders: the Mac app sends from nowhere else, a Connected drive included, so copy a finished render into the ${FOLDER_LABELS.library} folder before sending it. Use folder_list or media_inspect/editor_pack to quickly discover indexed footage, transcripts, LUFS, and real local paths without hunting across drives. For editor sound effects, use sfx_add or media_search — never procedurally synthesize local sound effects with Python, Node, SoX, or FFmpeg (synthetic waveforms sound crude); if sfx_add has no match or ElevenLabs is unavailable, tell the user plainly. When you build or render a video locally, verify it with render_check (or inspect extracted frames) and file the finished cut into Review via timeline_map_emit or use_file so it shows up in the app.`;
+Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Never modify or overwrite original footage files — read them in place and write scripts, intermediates, and renders in your working folder, the edit's workspace folder, or the workspace's ${FOLDER_LABELS.library} folder (never /tmp). A file you made (a render, an export) is sent with use_file only from your working folder or one of this workspace's ${FOLDER_LABELS.footage} or ${FOLDER_LABELS.library} folders, never from a Connected drive or a scratch folder elsewhere: copy it into the ${FOLDER_LABELS.library} folder first. A file the user dropped or named is sent from where it is. Use folder_list or media_inspect/editor_pack to quickly discover indexed footage, transcripts, LUFS, and real local paths without hunting across drives. For editor sound effects, use sfx_add or media_search — never procedurally synthesize local sound effects with Python, Node, SoX, or FFmpeg (synthetic waveforms sound crude); if sfx_add has no match or ElevenLabs is unavailable, tell the user plainly. When you build or render a video locally, verify it with render_check (or inspect extracted frames) and file the finished cut into Review via timeline_map_emit or use_file so it shows up in the app.`;
 
 /**
  * The dock's line on this workspace's folders (Settings → Storage, devices-storage.ts), a folder a line with the
@@ -177,7 +177,7 @@ export async function foldersNote(username: string, workspace?: string): Promise
     ...(lib ? [`- ${FOLDER_LABELS.library} (finished videos): ${lib.origin.path}${on(lib)}`] : []),
   ];
   if (!lines.length) return "";
-  const volumes = openVolumes(username, allStorage).map((v) => `- Connected drive (footage can be imported from it; a file on it cannot be sent with use_file): ${v.path} (on ${v.deviceName})`);
+  const volumes = openVolumes(username, allStorage).map((v) => `- Connected drive (footage can be imported from it): ${v.path} (on ${v.deviceName})`);
   return `\n\nThis workspace's folders:\n${[...lines, ...volumes].join("\n")}`;
 }
 
@@ -436,6 +436,9 @@ interface Held {
   fromTurn?: string;
   /** Failure lines carried over from sibling askSend calls in the same `fromTurn`. */
   sendErrors?: string[];
+  /** One of this turn's sends failed in a way the AI can put right (the chat says so: the file is outside the folders the
+   *  Mac reads, or not where the AI said): the reply is handed back to the AI, with how to fix it (endHeld, startHeld). */
+  fixable?: true;
   /** Starts without waiting for its videos (the turn's `later`): the client keeps uploading them after it ends. */
   later?: true;
   /** Its chat's own AI when it was sent (Chat.ai); one that can't run any more falls back to the default (startHeld). */
@@ -2647,6 +2650,7 @@ function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" 
       const sibling = conv.held![siblingId]!;
       const note = how === "stopped" ? `${lost[0] ?? "A file"} was cancelled by the user.` : labeled(text);
       sibling.sendErrors = [...(sibling.sendErrors ?? []), ...(h.sendErrors ?? []), note];
+      if (h.fixable) sibling.fixable = true;
       const idx = list.indexOf(m);
       if (idx >= 0) list.splice(idx, 1);
       save(username);
@@ -2654,11 +2658,15 @@ function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" 
       return true;
     }
   }
-  // the last of a turn's sends failed: the AI carries on with why, once (a file outside the folders the Mac reads gets
-  // copied into one and sent again); a turn that was itself such a carry-on ends with the error instead of going round
-  if (how === "failed" && h?.send && m.send && !(h.fromTurn && conv.resent?.includes(h.fromTurn))) {
-    conv.held![m.id] = { ...h, send: undefined, files: [], sendErrors: [...new Set([...(h.sendErrors ?? []), labeled(text)])] };
+  // the last of a turn's sends failed, one of them in a way the AI can put right: the AI carries on with why, once (a
+  // file outside the folders the Mac reads gets copied into one and sent again); a turn that was itself such a carry-on
+  // ends with the error instead of going round
+  if (how === "failed" && h?.fixable && h.send && m.send && !(h.fromTurn && conv.resent?.includes(h.fromTurn))) {
+    const sendErrors = [...new Set([...(h.sendErrors ?? []), labeled(text)])];
+    conv.held![m.id] = { ...h, send: undefined, files: [], sendErrors };
     delete m.send;
+    // the reasons stay on the reply whatever becomes of the AI's turn (a provider error would otherwise be all it says)
+    m.steps = [...(m.steps ?? []), ...sendErrors];
     conv.resent = [...(conv.resent ?? []), m.id].slice(-50);
     save(username);
     tell(username);
@@ -3063,7 +3071,10 @@ function startHeld(
     return line ? [line] : [];
   });
   const sendErrors = [...new Set(sendBatch.flatMap((s) => s.h.sendErrors ?? []))];
-  if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}\nFix what you can and send again: a file this Mac cannot read is outside your working folder and this workspace's ${FOLDER_LABELS.footage} and ${FOLDER_LABELS.library} folders (a Connected drive is outside them too), so copy it into one of them (a finished video into the ${FOLDER_LABELS.library} folder) and use_file that path. Tell the user only what you can't fix.`);
+  const fix = sendBatch.some((s) => s.h.fixable)
+    ? `\nFix what you can and send again: a file this Mac cannot read is outside your working folder and this workspace's ${FOLDER_LABELS.footage} and ${FOLDER_LABELS.library} folders (a Connected drive is outside them too), so copy it into one of them (a finished video into the ${FOLDER_LABELS.library} folder) and use_file that path. Never send a file the user cancelled again. Tell the user only what you can't fix.`
+    : "";
+  if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}${fix}`);
   const sent = sentLines.length ? sentLines.join("\n") : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
   const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
@@ -4070,12 +4081,13 @@ assistantApp.post("/saved", async (c) => {
 /**
  * The dock's answer to a reply's send (askSend): { id } is the upload it started for that file (the reply carries on once it
  * is in), { gone: true } says the file isn't in that window any more (it was reloaded), { error } says adding on the Mac
- * failed (e.g. disconnected drive or no Media folder), and { added: assetId } says a send to the Media Library was added
+ * failed (e.g. disconnected drive or no Media folder), with fixable: true when the AI can put it right (the file is outside
+ * the folders the Mac reads, or not where the AI said), and { added: assetId } says a send to the Media Library was added
  * directly on that Mac without uploading from the chat.
  */
 assistantApp.post("/sends/:reply", async (c) => {
   const u = c.get("user");
-  const b = (await c.req.json().catch(() => null)) as { id?: unknown; gone?: unknown; added?: unknown; error?: unknown } | null;
+  const b = (await c.req.json().catch(() => null)) as { id?: unknown; gone?: unknown; added?: unknown; error?: unknown; fixable?: unknown } | null;
   const conv = load(u.username);
   const reply = c.req.param("reply");
   const h = conv.held?.[reply];
@@ -4083,6 +4095,7 @@ assistantApp.post("/sends/:reply", async (c) => {
   if (!h?.send || !m?.send) return c.json({ error: "No message is waiting for that file" }, 404);
   if (typeof b?.error === "string" && b.error.trim()) {
     for (const id of h.files) void removeFile(u.username, id).catch(() => {});
+    if (b.fixable === true) h.fixable = true;
     endHeld(u.username, m, "failed", [], b.error.trim().slice(0, 500));
   } else if (m.send.id) return c.json({ error: "No message is waiting for that file" }, 404);
   else if (b?.gone === true) endHeld(u.username, m, "gone");
