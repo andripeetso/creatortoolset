@@ -115,7 +115,7 @@ export { sendFile };
  *   uploads/<uploadId>/  chunked upload parts (resumable; swept after UPLOAD_DAYS)
  *   links/<token>        share token -> asset id, or "project:<id>" for a project link
  *   projects.json        every user's projects (folders); a video points at one with projectId
- *   trash/<id>/          a deleted video, as it was, for TRASH_DAYS
+ *   trash/<id>/          a deleted video, as it was, for TRASH_DAYS (a Rejected one lands here after REJECTED_DAYS)
  *   notifications/<user>.json  that user's inbox, newest first
  */
 
@@ -146,6 +146,8 @@ const trashDir = (id: string) => path.join(ROOT, "trash", id);
 const inboxPath = (user: string) => path.join(ROOT, "notifications", `${user}.json`);
 const PROJECT_LINK = "project:";
 const TRASH_DAYS = 30;
+/** A video still Rejected, and untouched, this long after its rejection moves to the trash (restorable there for TRASH_DAYS). */
+const REJECTED_DAYS = 30;
 const UPLOAD_DAYS = 7;
 
 export const APPROVALS = ["none", "in_progress", "needs_review", "changes", "rejected", "approved"] as const;
@@ -2878,15 +2880,15 @@ reviewApp.delete("/assets/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-/** Into the trash as it is; its share link stops working until it's restored. */
-export async function trashAsset(id: string): Promise<boolean> {
+/** Into the trash as it is; its share link stops working until it's restored. With `still`, only if it holds under the lock. */
+export async function trashAsset(id: string, still?: (m: Meta) => boolean): Promise<boolean> {
   for (const [key, child] of children) if (key.startsWith(`${id}/`)) child.kill("SIGKILL");
   const { dropTask } = await tasks();
   let owner = "";
   let moved = false;
   await withLock(id, async () => {
     const meta = await readMeta(id);
-    if (!meta) return;
+    if (!meta || (still && !still(meta))) return;
     for (const v of meta.versions) {
       const key = `${id}/${v.n}`;
       offloaded.delete(key);
@@ -3050,8 +3052,14 @@ export async function purgeStaleUploads(now = Date.now()): Promise<number> {
   return removed;
 }
 
-/** The trash empties itself after TRASH_DAYS; an upload nobody resumed goes after UPLOAD_DAYS. */
+/** A video Rejected before `before` and not changed since. */
+export const rejectedBefore = (m: Meta, before: number) => m.approval?.status === "rejected" && (m.approval.at ?? Infinity) < before && m.updatedAt < before;
+
+/** The trash empties itself after TRASH_DAYS; a video left Rejected for REJECTED_DAYS goes into it; an upload nobody
+ *  resumed goes after UPLOAD_DAYS. */
 async function purgeTrash(): Promise<void> {
+  const before = Date.now() - REJECTED_DAYS * 86_400_000;
+  for (const m of await allMetas()) if (rejectedBefore(m, before)) await trashAsset(m.id, (now) => rejectedBefore(now, before));
   const cutoff = Date.now() - TRASH_DAYS * 86_400_000;
   for (const id of await readdir(path.join(ROOT, "trash")).catch(() => [] as string[])) {
     const m = await readTrashed(id);

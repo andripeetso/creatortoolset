@@ -569,6 +569,7 @@ export default function ReviewPage() {
             ))}
           </nav>
         )}
+        {rejected && <p className="-mt-2 mb-4 text-xs text-zinc-500">Rejected videos move to the trash 30 days after they're rejected.</p>}
         {/* nothing to search or sort: an empty Review or project shows its drop zone alone */}
         {!trash && (q || listed === null || listed.length > 0 || listedProjects.length > 0) && (
           <BrowseBar

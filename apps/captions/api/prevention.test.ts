@@ -89,7 +89,7 @@ const AGE_DELETES: Record<string, string> = {
   "api/enhance.ts": "ENHANCE_KEEP_DAYS, off unless set",
   "api/instagram.ts": "INSTAGRAM_KEEP_DAYS, off unless set",
   "api/projects.ts": "Caption Studio trash and ORIGINALS_KEEP_DAYS (off unless set)",
-  "api/review.ts": "Review's own trash (its videos mirror into the library: owner item)",
+  "api/review.ts": "Review's own trash, and Rejected videos into it after REJECTED_DAYS (its videos mirror into the library: owner item)",
   "api/retention.ts": "CONTENT_EXPIRES=1 only, never library or export files",
   "api/admin.ts": "shows retention's days",
   "api/kept.ts": "shows the trash days of Caption Studio and Review",
