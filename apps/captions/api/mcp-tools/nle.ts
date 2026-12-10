@@ -1,4 +1,6 @@
 import { nleCommandSummary } from "../../src/lib/nle/commands";
+import { decodeSoundMap, enrichNleStateSound, fetchSoundMap } from "../editor/audio-view";
+import type { SourceSound } from "../editor/sound";
 import type { TimedWord } from "../library/transcribe";
 import { ToolError, type Args, type ToolContext, type ToolModule } from "./types";
 
@@ -238,6 +240,28 @@ export const nleTools: ToolModule = {
         const counts = isObj(result.counts) ? { ...result.counts } : {};
         counts.words = projected.length;
         result.counts = counts;
+      }
+
+      // Attach measured LUFS (src_lufs / plays_lufs) and voice-vs-music balance summary to audio tracks.
+      if (isObj(result.tracks)) {
+        const audioSrcIds = new Set<string>();
+        for (const [tid, tr] of Object.entries(result.tracks)) {
+          if (!/^A\d+$/.test(tid) || !isObj(tr) || !Array.isArray(tr.clips)) continue;
+          for (const clip of tr.clips) {
+            if (isObj(clip) && !clip.off && typeof clip.src_key === "string" && clip.src_key && !clip.src_key.startsWith("local_")) {
+              audioSrcIds.add(clip.src_key);
+            }
+          }
+        }
+        if (audioSrcIds.size) {
+          const sound = await fetchSoundMap(
+            (batch) => ctx.json<Record<string, SourceSound>>("/api/editor/sound", "POST", { sources: batch }),
+            [...audioSrcIds],
+          );
+          if (Object.keys(sound).length) {
+            enrichNleStateSound(result, sound, decodeSoundMap(sound));
+          }
+        }
       }
 
       return { ...res, result };

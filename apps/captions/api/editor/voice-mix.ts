@@ -13,7 +13,8 @@ import type { StemClip, StemsInput } from "../work/tasks/enhance";
 import { dropTask, startTask, taskFor, taskWaitLine } from "../work/tasks";
 import { libraryDb } from "../library/db";
 import { Waiting } from "./analyze";
-import { asksMusic, cutEnd, laySound } from "./bed";
+import { readCachedSourceLufs } from "./audio-view";
+import { asksMusic, bedSong, cutEnd, laySound } from "./bed";
 import { hydrateSoundOnsets } from "./sfx";
 import type { StepContext } from "./engine";
 import { localFiles } from "./preview";
@@ -583,7 +584,17 @@ export async function soundStep({ edit, job, variant, signal }: StepContext): Pr
     const lib = (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined)?.library_id;
     if (lib) await hydrateSoundOnsets(lib).catch(() => {});
   }
-  const laid = laySound(edit, d);
+  let songLufs: number | undefined;
+  if (!d.timeline.plan && !edit.plan && !d.timeline.tracks.A2.items.length) {
+    const song = bedSong(edit);
+    if (song) {
+      const cached = await readCachedSourceLufs({ ...d.timeline, tracks: { ...d.timeline.tracks, A2: { name: "Music", items: [{ src: song.src.versionId, in: 0, len: 1, rec: 0 }] } } }).catch(
+        (): Record<string, number> => ({}),
+      );
+      songLufs = cached[song.src.versionId];
+    }
+  }
+  const laid = laySound(edit, d, songLufs !== undefined ? { songLufs } : undefined);
   const ai = `${AI_NOTE} (sound)`;
   if (laid !== d) await saveDraft(edit.id, variant, (d = { ...d, ...laid, notes: [...laid.notes.filter((n) => n !== ai), ai] }));
   const tl = d.timeline;

@@ -1,6 +1,6 @@
 import { cleanEdits, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFeedback, type Item, type LineTakes, type Timeline } from "../../contracts/editor";
-import { decodeSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
+import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
 import { HOUSE_RULES } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
 import type { SourceSound } from "../editor/sound";
@@ -365,11 +365,14 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       }
     }
     const ids = [...audioIds];
-    for (let i = 0; i < ids.length; i += 50) {
-      const chunk = await ctx
-        .json<Record<string, SourceSound>>("/api/editor/sound", "POST", { sources: ids.slice(i, i + 50) })
-        .catch(() => null);
-      if (chunk && typeof chunk === "object") Object.assign(soundMap, chunk);
+    if (ids.length) {
+      Object.assign(
+        soundMap,
+        await fetchSoundMap(
+          (batch) => ctx.json<Record<string, SourceSound>>("/api/editor/sound", "POST", { sources: batch }),
+          ids,
+        ),
+      );
     }
   }
   const decodedSound = decodeSoundMap(soundMap);
@@ -657,7 +660,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_patch",
       description:
-        "Change a version's cut without making it again across unified V1..V9 and A1..A9 tracks: supports add (any V1..V9/A1..A9, including on blank timelines), remove, head, tail, move, reorder (V1 index), slip, split, track, copy_of, take, speed (0.25..4), zoom (0.05..10), pan, tilt, rot (-360..360), opacity (0..1), crop (4-edge [l,t,r,b] or V1 WindowCrop), fade_in, fade_out, trans, gain/gainDb (-60..30), and off. Optional sources (auto-collected from add/take when omitted) and render (default true; pass false to stage before editor_render). All edits apply atomically or none.",
+        "Change a version's cut without making it again across unified V1..V9 and A1..A9 tracks: supports add (any V1..V9/A1..A9, including on blank timelines), remove, head, tail, move, reorder (V1 index), slip, split, track, copy_of, take, speed (0.25..4), zoom (0.05..10), pan, tilt, rot (-360..360), opacity (0..1), crop (4-edge [l,t,r,b] or V1 WindowCrop), fade_in, fade_out, trans, gain/gainDb (-60..12), and off. Optional sources (auto-collected from add/take when omitted) and render (default true; pass false to stage before editor_render). All edits apply atomically or none.",
       inputSchema: {
         type: "object",
         properties: { edit, version, edits: { type: "array", items: { type: "object" } }, sources: { type: "array", items: str }, render: renderOpt },

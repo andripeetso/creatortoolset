@@ -11,7 +11,7 @@ import {
   type SandboxRecipe,
 } from "../../../contracts/sandbox";
 import { runScrubbedMediaTool } from "../../library/media/run";
-import { MASTER_LIMITER_FILTER, VOICE_TARGET_LUFS, voiceBusGainDb } from "../audio-bus";
+import { MASTER_LIMITER_FILTER, MUSIC_TARGET_LUFS, VOICE_TARGET_LUFS, voiceBusGainDb } from "../audio-bus";
 import { parseEbur128Output } from "../audio-qc";
 import { renderHtmlFramesToVideo } from "../generate";
 import { keepUpright } from "../preview";
@@ -459,9 +459,21 @@ async function renderSandboxAudioBus(opts: {
       const measured = await measureCueLufs(filePath, inS, durS, opts.workdir, opts.remainingMs(), opts.signal);
       gainDb = voiceBusGainDb(measured, VOICE_TARGET_LUFS) + (typeof cue.gainDb === "number" ? cue.gainDb : 0);
     } else if (cue.kind === "music") {
-      const base = typeof cue.gainDb === "number" ? cue.gainDb : -18;
+      const explicitGain = typeof cue.gainDb === "number" && Number.isFinite(cue.gainDb);
       const duck = hasVoice ? (typeof cue.duckUnderVoiceDb === "number" ? cue.duckUnderVoiceDb : -8) : 0;
-      gainDb = base + duck;
+      if (explicitGain) {
+        gainDb = cue.gainDb! + duck;
+      } else {
+        const measured = await measureCueLufs(filePath, inS, durS, opts.workdir, opts.remainingMs(), opts.signal);
+        if (measured !== null && Number.isFinite(measured) && measured > -60) {
+          const target = hasVoice
+            ? MUSIC_TARGET_LUFS + (typeof cue.duckUnderVoiceDb === "number" ? Math.min(0, cue.duckUnderVoiceDb + 8) : -2)
+            : -22;
+          gainDb = target - measured;
+        } else {
+          gainDb = -18 + duck;
+        }
+      }
     } else {
       const onsetS = cue.align === "start" ? 0 : (meta.onsetS ?? 0);
       if (onsetS > 0.01) {

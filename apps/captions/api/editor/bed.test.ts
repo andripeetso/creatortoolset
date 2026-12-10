@@ -168,4 +168,16 @@ describe("the sound of a cut around speech", () => {
     expect(pop).toBeDefined();
     expect(Math.abs(pop!.rec - Math.round((12 + 1.42) * FPS))).toBeLessThanOrEqual(1);
   });
+
+  it("layBed calibrates baseDb and duckDb from measured sourceLufs when available instead of blind -10/-22 dB", () => {
+    const loud = layBed(cut(), src("loud", 60, 0), { sourceLufs: -9 });
+    const quiet = layBed(cut(), src("quiet", 60, 0), { sourceLufs: -24 });
+    const loudBed = loud.tracks.A2.items[0] as unknown as { gainDb: number; keys: { gain_db: [number, number][] } };
+    const quietBed = quiet.tracks.A2.items[0] as unknown as { gainDb: number; keys: { gain_db: [number, number][] } };
+    // Both target -32 LUFS ducked / -24 LUFS open
+    expect(loudBed.gainDb).toBe(-15);
+    expect(Math.min(...loudBed.keys.gain_db.map((k) => k[1]))).toBe(-23);
+    expect(quietBed.gainDb).toBe(0);
+    expect(Math.min(...quietBed.keys.gain_db.map((k) => k[1]))).toBe(-8);
+  });
 });

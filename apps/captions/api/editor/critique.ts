@@ -19,6 +19,8 @@ import { NeedsKey, wordsOf } from "../library/transcribe";
 import { sourcePath } from "../review";
 import { ask, onComputer } from "../work/on-computer";
 import { AUDIO_QC_THRESHOLDS, analyzeAudioQc, type AudioQcIssue, type AudioQcReport } from "./audio-qc";
+import { audioBalanceFindings } from "./audio-view";
+import { isSpeechTrack } from "./bed";
 import { blackAtEnd, cutsOf, hasPictureToEnd, oddAt, probeFrameSize, TAIL_S, wordSlips, withFound, type Found } from "./checks";
 import { Waiting } from "./analyze";
 import type { StepContext } from "./engine";
@@ -527,7 +529,7 @@ export function fixAudioIssues(
   let changed = false;
 
   const round1 = (n: number) => Math.round(n * 10) / 10;
-  const clampGain = (g: number) => Math.max(-40, Math.min(12, round1(g)));
+  const clampGain = (g: number) => Math.max(-60, Math.min(12, round1(g)));
 
   const ensureCloned = (tid: AnyTrackId) => {
     if (cloned.has(tid)) return;
@@ -599,8 +601,12 @@ export function fixAudioIssues(
   };
 
   const allAudioTracks = trackIdsOf(tl.tracks, "A");
-  const sfxTracks = allAudioTracks.filter((t) => t !== "A1" && t !== "A2");
-  const nonVoiceTracks = allAudioTracks.filter((t) => t !== "A1");
+  const isSpeech = (t: AnyTrackId) => {
+    const tr = tracks[t];
+    return !!tr && isSpeechTrack(t, tr as typeof tr & { role?: string; speech?: boolean; tags?: string[] });
+  };
+  const sfxTracks = allAudioTracks.filter((t) => t !== "A1" && t !== "A2" && !isSpeech(t));
+  const nonVoiceTracks = allAudioTracks.filter((t) => !isSpeech(t));
 
   for (const issue of qc.issues) {
     if (issue.code === "SFX_SPIKE") {
@@ -689,7 +695,11 @@ export async function renderChecks(
     opts?.onAudioQc?.(qc);
     audioFound = audioQcIssuesToFound(qc.issues, tl.fps, end);
   }
-  return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black, ...audioFound].sort((a, b) => a.rec - b.rec);
+  const balanceFound: Found[] = (await audioBalanceFindings(tl).catch(() => [])).map((b) => ({
+    rec: Math.max(0, Math.min(Math.max(0, end - 1), b.rec)),
+    why: `Audio QC [VOICE_BALANCE]: ${b.detail}`,
+  }));
+  return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black, ...audioFound, ...balanceFound].sort((a, b) => a.rec - b.rec);
 }
 
 /** One shot of a cut as the picture shows it: when it plays (seconds), which footage and where in it, and whether it is a cutaway or animated card. */

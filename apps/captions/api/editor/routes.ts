@@ -43,9 +43,10 @@ import { describeEdits } from "../../contracts/edit-summary";
 import { cleanEdits, isSymbolicUnmaterialized } from "../../contracts/edit-timeline";
 import type { ClosedGenerator, ClosedSymbol, SymbolicMeta } from "../../contracts/closed-manifest";
 import type { FramingMode } from "../../contracts/editor-policy";
-import type { TimelineSource } from "../../contracts/editor";
+import { trackIdsOf, type TimelineSource } from "../../contracts/editor";
 import { applyEdits, clampFades, draftView, EditRefused, sanitizeItemEdits } from "./edits";
-import { readCachedSourceLufs } from "./audio-view";
+import { decodeLoudnessBlocks, fetchSoundMap, gatedLufs, readCachedSourceLufs } from "./audio-view";
+import { soundOf } from "./sound";
 import {
   AUDIO_MIX_PRESETS,
   FRAMING_MODES,
@@ -1943,12 +1944,32 @@ editorApp.post("/:id/drafts/:name/intent/reframe", (c) =>
 
 /** High-level intent: cleans A2/A3..A9 track hygiene, normalizes levels by preset (using measured LUFS when available), anti-stacks SFX, and ducks music under speech. */
 editorApp.post("/:id/drafts/:name/intent/audio-mix", (c) =>
-  runIntentDraft(c, async (d, _r, b) => {
+  runIntentDraft(c, async (d, r, b) => {
     const presetRaw = b.preset;
     if (presetRaw !== undefined && (typeof presetRaw !== "string" || !(AUDIO_MIX_PRESETS as readonly string[]).includes(presetRaw))) {
       return { error: `preset must be one of ${AUDIO_MIX_PRESETS.join(", ")}` };
     }
     const measuredLufs = await readCachedSourceLufs(d.timeline);
+    const nonVoiceIds = new Set<string>();
+    for (const tid of trackIdsOf(d.timeline.tracks, "A", true)) {
+      for (const it of d.timeline.tracks[tid]?.items ?? []) {
+        if (it.enabled !== false && it.src && !it.src.startsWith("local_")) nonVoiceIds.add(it.src);
+      }
+    }
+    const missing = [...nonVoiceIds].filter((id) => measuredLufs[id] === undefined);
+    if (missing.length) {
+      // Kick off measurement on any cold-cache source and wait briefly so fast local files calibrate on the first call.
+      const fresh = await fetchSoundMap((batch) => soundOf(r.user, batch), missing, 2000).catch(() => ({}));
+      for (const [id, info] of Object.entries(fresh)) {
+        if (typeof info?.blocks === "string" && info.blocks.length > 0) {
+          const l = gatedLufs(decodeLoudnessBlocks(info.blocks));
+          if (Number.isFinite(l)) measuredLufs[id] = Math.round(l * 10) / 10;
+        } else if (typeof info?.shortLufs === "number" && Number.isFinite(info.shortLufs)) {
+          measuredLufs[id] = Math.round(info.shortLufs * 10) / 10;
+        }
+      }
+    }
+    const stillUnmeasured = [...nonVoiceIds].filter((id) => measuredLufs[id] === undefined).length;
     const res = mixTimelineAudio(d.timeline, {
       ...(typeof presetRaw === "string" ? { preset: presetRaw as AudioMixPreset } : {}),
       ...(typeof b.normalize === "boolean" ? { normalize: b.normalize } : {}),
@@ -1956,14 +1977,19 @@ editorApp.post("/:id/drafts/:name/intent/audio-mix", (c) =>
       ...(typeof b.cleanTracks === "boolean" ? { cleanTracks: b.cleanTracks } : {}),
       ...(Object.keys(measuredLufs).length ? { measuredLufs } : {}),
     });
+    const summary =
+      stillUnmeasured > 0
+        ? `${res.summary} (${stillUnmeasured} audio source${stillUnmeasured === 1 ? "" : "s"} had no measured LUFS yet and used preset dB defaults; measuring started — re-run shortly to refine.)`
+        : res.summary;
     return {
       timeline: res.timeline,
-      summary: res.summary,
+      summary,
       extra: {
         sfxNormalized: res.sfxNormalized,
         sfxRerouted: res.sfxRerouted,
         duckPoints: res.duckPoints,
         ...(res.lufsCalibrated ? { lufsCalibrated: res.lufsCalibrated } : {}),
+        ...(stillUnmeasured > 0 ? { unmeasuredSources: stillUnmeasured } : {}),
       },
     };
   }),

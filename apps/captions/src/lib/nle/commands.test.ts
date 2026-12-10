@@ -501,5 +501,23 @@ describe("Step 1 NLE parity: stateView window/include, surgical commands, resolv
       { audioContext: { measuredBlocks: { cam: b64 } } },
     ).tl;
     expect(normed.tracks.A1.items[0].norm_db).toBeCloseTo(6.7, 0);
+
+    // 9. stateView includes gain_db, norm_db, and gain_range by default without needing include: ["details"],
+    //    and normalize defaults music on A3 to -30 LUFS (not -24 SFX target)
+    const musicTl = reel();
+    musicTl.sources.song = { name: "Theme Song.mp3", fps: 25, dur: 1500 };
+    musicTl.tracks.A3 = {
+      name: "Sound",
+      items: [{ src: "song", rec: 0, len: 750, in: 0, gain_db: -10, norm_db: -4, keys: { gain_db: [[0, -10, "linear"], [50, -22, "linear"]] }, _k: "s3" }],
+    };
+    const defaultView = stateView(stateOf(musicTl));
+    expect(defaultView.tracks.A3!.clips[0]).toMatchObject({ gain_db: -10, norm_db: -4, gain_range: [-22, -10] });
+
+    const normedSong = runAll(
+      stateOf(musicTl),
+      [{ id: "normalize", ref: "A3:1" }],
+      { audioContext: { sourceLufs: { song: -10 } } },
+    ).tl;
+    expect(normedSong.tracks.A3!.items[0]!.norm_db).toBe(-20); // -30 - (-10) = -20 dB (music target, not -24 SFX)
   });
 });

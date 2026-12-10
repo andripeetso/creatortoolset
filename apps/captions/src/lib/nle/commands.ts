@@ -372,10 +372,24 @@ function hasLoudnessFor(tl: NleTimeline, src: string, ctx?: NleRunContext): bool
   return false;
 }
 
+const MUSIC_NAME_RE = /\b(music|bgm|song|songs|soundtrack|score|instrumental|underscore|ost|lofi|melody|backing|jingle)\b/i;
+const SFX_NAME_RE = /\b(sfx|foley|stinger|whoosh|pop|click|hit|impact|boom|ding|chime|swipe|riser|sound[\s_-]?effects?)\b/i;
+
+function defaultNormTargetFor(tl: NleTimeline, hit: { track: string; item: NleItem }): number {
+  if (hit.track === "A1" || hit.track === "A2") return normTarget(hit.track);
+  const src = tl.sources[hit.item.src];
+  const name = `${src?.name ?? ""} ${hit.item.name ?? ""}`;
+  if (SFX_NAME_RE.test(name)) return normTarget(hit.track);
+  if (MUSIC_NAME_RE.test(name)) return -30;
+  const durS = tl.timeline.fps > 0 ? hit.item.len / tl.timeline.fps : 0;
+  const audioOnly = src ? !(src.w && src.h) : false;
+  return audioOnly && durS >= 20 ? -30 : normTarget(hit.track);
+}
+
 function runNormalizeWithCtx(s: NleState, p: Record<string, number>, ctx?: NleRunContext): NleState {
   const keys = soundKeys(s.tl, s.sel);
   if (!keys.length) throw new Error("nothing to do it on: pick sound clips with ref");
-  const target = p.target ?? normTarget(find(s.tl, keys[0]!)!.track);
+  const target = p.target ?? defaultNormTargetFor(s.tl, find(s.tl, keys[0]!)!);
   const relative = p.relative === 1;
   const sourceLufs = ctx?.audioContext?.sourceLufs;
   const measuredBlocks = ctx?.audioContext?.measuredBlocks;
@@ -1432,6 +1446,22 @@ export function stateView(s: NleState, opts?: StateViewOptions) {
         ...(i.link !== undefined ? { link: String(i.link) } : {}),
       };
 
+      if (!video) {
+        const gain = i.gain_db ?? 0;
+        if (Math.abs(gain) > 1e-6) obj.gain_db = r3(gain);
+        const norm = typeof i.norm_db === "number" ? i.norm_db : 0;
+        if (Math.abs(norm) > 1e-6) obj.norm_db = r3(norm);
+        const gKeys = i.keys?.gain_db;
+        if (gKeys && gKeys.length > 0) {
+          const vals = gKeys.map((k) => k[1]).filter((v) => typeof v === "number" && Number.isFinite(v));
+          if (vals.length > 0) {
+            const lo = r3(Math.min(...vals));
+            const hi = r3(Math.max(...vals));
+            if (hi - lo >= 0.5) obj.gain_range = [lo, hi];
+          }
+        }
+      }
+
       if (includeDetails) {
         const sfps = typeof srcEntry?.fps === "number" && srcEntry.fps > 0 ? srcEntry.fps : fps;
         const rate = rateOf(s.tl, i);
@@ -1441,12 +1471,6 @@ export function stateView(s: NleState, opts?: StateViewOptions) {
         if (Number.isFinite(room.after)) obj.after = sec(room.after);
         const speed = i.speed ?? 1;
         if (Math.abs(speed - 1) > 1e-6) obj.speed = r3(speed);
-        if (!video) {
-          const gain = i.gain_db ?? 0;
-          if (Math.abs(gain) > 1e-6) obj.gain_db = r3(gain);
-          const norm = typeof i.norm_db === "number" ? i.norm_db : 0;
-          if (Math.abs(norm) > 1e-6) obj.norm_db = r3(norm);
-        }
         if (i.fade_in && i.fade_in > 0) obj.fade_in = sec(i.fade_in);
         if (i.fade_out && i.fade_out > 0) obj.fade_out = sec(i.fade_out);
         if (i.enabled === false || t.mute) obj.muted = true;

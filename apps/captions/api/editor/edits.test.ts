@@ -830,6 +830,25 @@ describe("clips added and takes swapped by hand", () => {
     // 1920x1080 on 1080x1920 timeline needs coverZoom > 3 so there are no black bars
     expect(swapped.tracks.V1.items[1]!.zoom).toBeGreaterThan(3);
   });
+
+  it("sanitizeItemEdits does not stamp -12 dB SFX default onto music clips or speech tracks placed on A3..A9", () => {
+    const t = three();
+    t.tracks.A3 = { name: "Guest", items: [] };
+    t.tracks.A4 = { name: "Sound", items: [] };
+    t.sources.GUEST = { versionId: "GUEST", name: "guest.wav", fps: 30, tc: 0, dur: 900, w: 0, h: 0, mediaKind: "audio" };
+    t.sources.SONG = { versionId: "SONG", name: "Theme Song.mp3", fps: 30, tc: 0, dur: 900, w: 0, h: 0, soundKind: "music" };
+    t.sources.POP = { versionId: "POP", name: "pop.wav", fps: 30, tc: 0, dur: 15, w: 0, h: 0, soundKind: "effect" };
+
+    const { edits } = sanitizeItemEdits(t, [
+      { key: "A3:new1", label: "Guest", add: { track: "A3", src: "GUEST", in: 0, rec: 0, len: 300 } },
+      { key: "A4:new2", label: "Theme Song", add: { track: "A4", src: "SONG", in: 0, rec: 0, len: 600 } },
+      { key: "A4:new3", label: "Pop", add: { track: "A4", src: "POP", in: 0, rec: 30, len: 15 } },
+    ]);
+
+    expect(edits[0]!.gain).toBeUndefined(); // Guest voice untouched
+    expect(edits[1]!.gain).toBeUndefined(); // Music on A4 untouched
+    expect(edits[2]!.gain).toBe(-12); // Real SFX still gets default -12 dB
+  });
 });
 
 describe("sanitizeItemEdits & universal framing clamp (T1)", () => {

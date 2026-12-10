@@ -62,6 +62,8 @@ export interface BedDuckOptions {
   speechSpans?: [number, number][];
   /** Optional explicit list of voice track IDs (in addition to A1 and speech-tagged A* tracks). */
   voiceTracks?: readonly string[];
+  /** Optional measured source integrated loudness (LUFS) so bed level targets real LUFS instead of a blind offset. */
+  sourceLufs?: number;
 }
 
 const SPEECH_TRACK_NAME = /\b(voice|speech|dialogue|dialog|vocals?|narration|voiceover|vo|host|guest|speaker|mic|interview)\b/i;
@@ -115,17 +117,28 @@ export function resolveDuckParams(opts?: BedDuckOptions): { baseDb: number; duck
   let duckDb = BED_DUCK_DB;
   let attackMs = BED_ATTACK_MS;
   let releaseMs = BED_RELEASE_MS;
+  let duckedTargetLufs = -32;
+  let swellLu = 8;
   if (opts?.policy?.format === "podcast_interview") {
     baseDb = -12;
     duckDb = -14;
+    duckedTargetLufs = -34;
   } else if (opts?.policy?.format === "documentary") {
     baseDb = -10;
     duckDb = -12;
     attackMs = 200;
     releaseMs = 500;
+    duckedTargetLufs = -30;
   } else if (opts?.policy?.format === "montage_music") {
     baseDb = -6;
     duckDb = -8;
+    duckedTargetLufs = -26;
+    swellLu = 6;
+  }
+  if (typeof opts?.sourceLufs === "number" && Number.isFinite(opts.sourceLufs)) {
+    const duckedDb = Math.max(-60, Math.min(12, Math.round((duckedTargetLufs - opts.sourceLufs) * 10) / 10));
+    baseDb = Math.max(-60, Math.min(12, Math.round((duckedDb + swellLu) * 10) / 10));
+    duckDb = Math.min(0, Math.round((duckedDb - baseDb) * 10) / 10);
   }
   return {
     baseDb: typeof opts?.baseDb === "number" && Number.isFinite(opts.baseDb) ? opts.baseDb : baseDb,
@@ -383,14 +396,22 @@ export function laySfx(
  * when its set is the library's (and policy sfxStyle !== "none") and there is a card to mark and A3 is empty.
  * Returns the draft unchanged when nothing was laid. A planned cut has its own (plan.ts).
  */
-export function laySound(edit: EditMeta, d: { timeline: Timeline; notes: string[] }): { timeline: Timeline; notes: string[] } {
+export function laySound(
+  edit: EditMeta,
+  d: { timeline: Timeline; notes: string[] },
+  opts?: { songLufs?: number },
+): { timeline: Timeline; notes: string[] } {
   if (d.timeline.plan || edit.plan) return d;
   let { timeline } = d;
   const notes = [...d.notes];
   if (!timeline.tracks.A2.items.length && !notes.some((n) => n.startsWith(MUSIC_NOTE))) {
     const song = bedSong(edit);
     if (song) {
-      timeline = layBed(timeline, song.src, edit.policy ? { policy: edit.policy } : undefined);
+      const bedOpts: BedDuckOptions = {
+        ...(edit.policy ? { policy: edit.policy } : {}),
+        ...(typeof opts?.songLufs === "number" && Number.isFinite(opts.songLufs) ? { sourceLufs: opts.songLufs } : {}),
+      };
+      timeline = layBed(timeline, song.src, Object.keys(bedOpts).length ? bedOpts : undefined);
       if (timeline.tracks.A2.items.length) notes.push(`${MUSIC_NOTE}: ${song.title}, under the voice`);
     }
   }

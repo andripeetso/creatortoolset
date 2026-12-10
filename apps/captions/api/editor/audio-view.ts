@@ -242,16 +242,55 @@ function itemEnergySlice(
 }
 
 /**
- * Builds the `Sound:` mix readout lines for `editor_view`: per-track measured playing LUFS,
- * A1 render voice-bus auto-calibration projection toward -16 LUFS, and concrete balance warnings
- * whenever an overlapping non-speech track sits too close to or louder than voice.
+ * Fetches `/api/editor/sound` in chunks of 50 and, if any source just started measuring (`line` without
+ * blocks/`shortLufs`), polls only those pending sources briefly (up to `maxWaitMs`) so fast local
+ * measurements return real LUFS on the very first call instead of falling back to blind offsets.
  */
-export function summarizeTimelineSound(
+export async function fetchSoundMap(
+  post: (ids: string[]) => Promise<Record<string, SourceSound> | null>,
+  ids: readonly string[],
+  maxWaitMs = 2500,
+): Promise<Record<string, SourceSound>> {
+  const unique = [...new Set(ids.filter((id) => id && !id.startsWith("local_")))];
+  const out: Record<string, SourceSound> = {};
+  const fetchBatch = async (batch: string[]) => {
+    for (let i = 0; i < batch.length; i += 50) {
+      const chunk = await post(batch.slice(i, i + 50)).catch(() => null);
+      if (chunk && typeof chunk === "object") Object.assign(out, chunk);
+    }
+  };
+  await fetchBatch(unique);
+  const isPending = (id: string) => {
+    const info = out[id];
+    return !!info?.line && !info.blocks && typeof info.shortLufs !== "number" && !info.error;
+  };
+  let pending = unique.filter(isPending);
+  if (!pending.length || maxWaitMs <= 0) return out;
+  const deadline = Date.now() + maxWaitMs;
+  while (pending.length && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, Math.min(500, Math.max(50, deadline - Date.now()))));
+    await fetchBatch(pending);
+    pending = pending.filter(isPending);
+  }
+  return out;
+}
+
+export interface AudioBalanceFinding {
+  track: string;
+  rec: number;
+  detail: string;
+}
+
+/**
+ * Computes per-track sound lines, structured balance warnings, and measuring flag for `tl`.
+ * Shared by `summarizeTimelineSound` (for `editor_view`) and `audioBalanceFindings` (for `renderChecks` / Critique).
+ */
+function analyzeTimelineSound(
   tl: Timeline,
   sound: Readonly<Record<string, SourceSound>>,
   decoded: ReadonlyMap<string, Float32Array>,
   window?: { fromS: number; toS: number },
-): string[] {
+): { trackLines: string[]; findings: AudioBalanceFinding[]; anyMeasuring: boolean } {
   const fps = tl.fps > 0 ? tl.fps : 30;
   const audioTrackIds = trackIdsOf(tl.tracks, "A");
   const speechSpans = speechSpansOf(tl);
@@ -275,6 +314,7 @@ export function summarizeTimelineSound(
     id: string;
     name: string;
     clips: number;
+    firstOverlapRec: number;
     rawBlocks: number[];
     playedBlocks: number[];
     duckedBlocks: number[];
@@ -305,10 +345,12 @@ export function summarizeTimelineSound(
     let anyDucked = false;
     let isBed = tid === "A2";
     let overlapsSpeech = false;
+    let firstOverlapRec = items[0]!.rec;
     let measuring = false;
 
     for (const it of items) {
       if (!isSpeech && overlapsAny(it.rec, it.rec + it.len, speechSpans)) {
+        if (!overlapsSpeech) firstOverlapRec = it.rec;
         overlapsSpeech = true;
       }
       if (!isBed && !isSpeech) {
@@ -342,6 +384,7 @@ export function summarizeTimelineSound(
       id: tid,
       name: tr.name || tid,
       clips: items.length,
+      firstOverlapRec,
       rawBlocks,
       playedBlocks,
       duckedBlocks,
@@ -353,7 +396,7 @@ export function summarizeTimelineSound(
     });
   }
 
-  if (!stats.length) return [];
+  if (!stats.length) return { trackLines: [], findings: [], anyMeasuring: false };
 
   const a1 = stats.find((s) => s.id === "A1");
   const a1Played = a1 ? gatedLufs(a1.playedBlocks) : -Infinity;
@@ -364,7 +407,7 @@ export function summarizeTimelineSound(
       : null;
 
   const trackLines: string[] = [];
-  const warnings: string[] = [];
+  const findings: AudioBalanceFinding[] = [];
 
   for (const s of stats) {
     const played = gatedLufs(s.playedBlocks);
@@ -407,30 +450,214 @@ export function summarizeTimelineSound(
           : ` (${Math.abs(underLu).toFixed(1)} LU LOUDER than voice!)`;
       if (s.isBed && underLu < 8) {
         const suggestedDelta = round1(a1Rendered - 15 - underSpeech);
-        warnings.push(
-          `Balance warning: ${s.id} ("${s.name}") plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${underLu >= 0 ? `only ${underLu.toFixed(1)} LU below voice` : `${Math.abs(underLu).toFixed(1)} LU louder than voice`}) — music/beds under voice should sit ~14–18 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
-        );
+        findings.push({
+          track: s.id,
+          rec: s.firstOverlapRec,
+          detail: `Balance warning: ${s.id} ("${s.name}") plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${underLu >= 0 ? `only ${underLu.toFixed(1)} LU below voice` : `${Math.abs(underLu).toFixed(1)} LU louder than voice`}) — music/beds under voice should sit ~14–18 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
+        });
       } else if (!s.isBed && underLu < 0) {
         const suggestedDelta = round1(a1Rendered - 6 - underSpeech);
-        warnings.push(
-          `Balance warning: ${s.id} ("${s.name}") SFX plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${Math.abs(underLu).toFixed(1)} LU louder than voice) — SFX over speech should sit ~4–8 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
-        );
+        findings.push({
+          track: s.id,
+          rec: s.firstOverlapRec,
+          detail: `Balance warning: ${s.id} ("${s.name}") SFX plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${Math.abs(underLu).toFixed(1)} LU louder than voice) — SFX over speech should sit ~4–8 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
+        });
       }
     }
     trackLines.push(`${s.id} ("${s.name}"): ${levelText}${relNote}`);
   }
 
+  return { trackLines, findings, anyMeasuring };
+}
+
+/**
+ * Builds the `Sound:` mix readout lines for `editor_view`: per-track measured playing LUFS,
+ * A1 render voice-bus auto-calibration projection toward -16 LUFS, and concrete balance warnings
+ * whenever an overlapping non-speech track sits too close to or louder than voice.
+ */
+export function summarizeTimelineSound(
+  tl: Timeline,
+  sound: Readonly<Record<string, SourceSound>>,
+  decoded: ReadonlyMap<string, Float32Array>,
+  window?: { fromS: number; toS: number },
+): string[] {
+  const { trackLines, findings, anyMeasuring } = analyzeTimelineSound(tl, sound, decoded, window);
   if (!trackLines.length && !anyMeasuring) return [];
 
   const out: string[] = [];
   if (trackLines.length) {
     out.push(`Sound mix (measured LUFS; higher = louder; render calibrates A1 voice bus to ${VOICE_TARGET_LUFS} LUFS before mixing A2..A9): ${trackLines.join(" | ")}`);
   }
-  for (const w of warnings) out.push(`- ${w}`);
+  for (const f of findings) out.push(`- ${f.detail}`);
   if (anyMeasuring) {
     out.push(`- Some audio sources are being measured right now — call editor_view again in a few seconds for their measured LUFS.`);
   }
   return out;
+}
+
+/**
+ * Deterministic voice-vs-music/SFX balance check for Critique (`renderChecks`), using cached
+ * per-source loudness without blocking on unmeasured files.
+ */
+export async function audioBalanceFindings(tl: Timeline): Promise<AudioBalanceFinding[]> {
+  const cached = await readCachedSourceLufs(tl);
+  if (!Object.keys(cached).length) return [];
+  const sound: Record<string, SourceSound> = {};
+  for (const [id, lufs] of Object.entries(cached)) {
+    sound[id] = { shortLufs: lufs };
+  }
+  return analyzeTimelineSound(tl, sound, new Map()).findings;
+}
+
+/**
+ * Enriches an `nle_state` result in place with per-clip measured LUFS (`src_lufs`, `plays_lufs`)
+ * and a `sound_mix` summary (track levels + balance warnings) using `/api/editor/sound` data.
+ */
+export function enrichNleStateSound(
+  result: Record<string, unknown>,
+  sound: Readonly<Record<string, SourceSound>>,
+  decoded: ReadonlyMap<string, Float32Array>,
+): void {
+  const tracks = result.tracks;
+  if (!tracks || typeof tracks !== "object" || Array.isArray(tracks)) return;
+
+  type NleClip = Record<string, unknown>;
+  type NleTrack = { name?: string; locked?: boolean; clips?: NleClip[] };
+
+  const audioEntries = Object.entries(tracks as Record<string, NleTrack>).filter(([id]) => /^A\d+$/.test(id));
+  if (!audioEntries.length) return;
+
+  // Build speech spans (in seconds) from A1 + speech-named A* tracks
+  const speechSpans: [number, number][] = [];
+  for (const [id, tr] of audioEntries) {
+    const fakeTrack = { name: tr.name ?? id, items: [] } as Track;
+    if (!isSpeechTrack(id, fakeTrack)) continue;
+    for (const c of tr.clips ?? []) {
+      if (c.off || c.muted) continue;
+      const rec = typeof c.rec === "number" ? c.rec : 0;
+      const len = typeof c.len === "number" ? c.len : 0;
+      if (len > 0) speechSpans.push([rec, rec + len]);
+    }
+  }
+
+  type TrackAccum = {
+    id: string;
+    name: string;
+    isSpeech: boolean;
+    isBed: boolean;
+    overlapsSpeech: boolean;
+    anyDucked: boolean;
+    measuring: boolean;
+    playedBlocks: number[];
+    duckedBlocks: number[];
+  };
+  const stats: TrackAccum[] = [];
+  let anyMeasuring = false;
+
+  for (const [id, tr] of audioEntries) {
+    const clips = Array.isArray(tr.clips) ? tr.clips : [];
+    if (!clips.length) continue;
+    const isSpeech = isSpeechTrack(id, { name: tr.name ?? id, items: [] } as Track);
+    let isBed = id === "A2";
+    let overlapsSpeech = false;
+    let anyDucked = false;
+    let measuring = false;
+    const playedBlocks: number[] = [];
+    const duckedBlocks: number[] = [];
+
+    for (const c of clips) {
+      if (c.off || c.muted) continue;
+      const srcKey = typeof c.src_key === "string" ? c.src_key : "";
+      const rec = typeof c.rec === "number" ? c.rec : 0;
+      const len = typeof c.len === "number" ? c.len : 0;
+      const inS = typeof c.in === "number" ? c.in : undefined;
+      const speed = typeof c.speed === "number" && c.speed > 0 ? c.speed : 1;
+      if (!isSpeech && speechSpans.some(([s0, s1]) => rec < s1 && s0 < rec + len)) overlapsSpeech = true;
+      if (!isBed && !isSpeech && len >= 4) isBed = true;
+
+      const gainDb = typeof c.gain_db === "number" && Number.isFinite(c.gain_db) ? c.gain_db : 0;
+      const normDb = typeof c.norm_db === "number" && Number.isFinite(c.norm_db) ? c.norm_db : 0;
+      const range = Array.isArray(c.gain_range) && c.gain_range.length === 2 ? (c.gain_range as [number, number]) : null;
+      const minEff = (range ? range[0] : gainDb) + normDb;
+      const maxEff = (range ? range[1] : gainDb) + normDb;
+      const ducked = maxEff - minEff >= 1;
+      if (ducked) anyDucked = true;
+
+      const info = srcKey ? sound[srcKey] : undefined;
+      const blocks = srcKey ? decoded.get(srcKey) : undefined;
+      let slice: number[] = [];
+      if (blocks && blocks.length > 0) {
+        slice = inS !== undefined && len > 0 ? blocksInRange(blocks, inS, len * speed) : Array.from(blocks);
+      } else if (typeof info?.shortLufs === "number" && Number.isFinite(info.shortLufs)) {
+        slice = [lufsToEnergy(info.shortLufs)];
+      } else if (info?.line) {
+        measuring = true;
+        anyMeasuring = true;
+      }
+
+      if (slice.length) {
+        const srcLufs = gatedLufs(slice);
+        if (Number.isFinite(srcLufs)) {
+          const rSrc = round1(srcLufs);
+          c.src_lufs = rSrc;
+          c.plays_lufs = ducked ? [round1(rSrc + minEff), round1(rSrc + maxEff)] : round1(rSrc + minEff);
+        }
+        const playScale = 10 ** (maxEff / 10);
+        const duckScale = 10 ** (minEff / 10);
+        for (const e of slice) {
+          playedBlocks.push(e * playScale);
+          duckedBlocks.push(e * duckScale);
+        }
+      }
+    }
+
+    stats.push({ id, name: tr.name || id, isSpeech, isBed, overlapsSpeech, anyDucked, measuring, playedBlocks, duckedBlocks });
+  }
+
+  const a1 = stats.find((s) => s.id === "A1");
+  const a1Played = a1 ? gatedLufs(a1.playedBlocks) : -Infinity;
+  const a1Lufs = Number.isFinite(a1Played) ? round1(a1Played) : null;
+
+  const trackSummary: string[] = [];
+  const warnings: string[] = [];
+  for (const s of stats) {
+    const played = gatedLufs(s.playedBlocks);
+    const ducked = gatedLufs(s.duckedBlocks);
+    if (!Number.isFinite(played)) {
+      if (s.measuring) trackSummary.push(`${s.id} ("${s.name}"): measuring…`);
+      continue;
+    }
+    const underSpeech = s.anyDucked && Number.isFinite(ducked) ? round1(ducked) : round1(played);
+    const levelText =
+      s.anyDucked && Number.isFinite(ducked) && Math.abs(played - ducked) >= 0.5
+        ? `${fmtLufs(ducked)} ducked / ${fmtLufs(played)} open`
+        : fmtLufs(played);
+    if (s.isSpeech) {
+      trackSummary.push(`${s.id} ("${s.name}"): ${levelText}${s.id === "A1" ? "" : " (speech)"}`);
+      continue;
+    }
+    let rel = "";
+    if (a1Lufs !== null && s.overlapsSpeech) {
+      const underLu = round1(a1Lufs - underSpeech);
+      rel = underLu >= 0 ? ` (${underLu.toFixed(1)} LU under A1)` : ` (${Math.abs(underLu).toFixed(1)} LU LOUDER than A1!)`;
+      if (s.isBed && underLu < 8) {
+        const delta = round1(a1Lufs - 15 - underSpeech);
+        warnings.push(`${s.id} ("${s.name}") plays at ${fmtLufs(underSpeech)} while A1 plays at ${fmtLufs(a1Lufs)} — music/beds under speech should sit ~14–18 LU below voice (about ${fmtDb(delta)} dB change).`);
+      } else if (!s.isBed && underLu < 0) {
+        const delta = round1(a1Lufs - 6 - underSpeech);
+        warnings.push(`${s.id} ("${s.name}") SFX plays at ${fmtLufs(underSpeech)} while A1 plays at ${fmtLufs(a1Lufs)} — lower by about ${fmtDb(delta)} dB.`);
+      }
+    }
+    trackSummary.push(`${s.id} ("${s.name}"): ${levelText}${rel}`);
+  }
+
+  if (trackSummary.length || warnings.length || anyMeasuring) {
+    result.sound_mix = {
+      tracks: trackSummary,
+      ...(warnings.length ? { warnings } : {}),
+      ...(anyMeasuring ? { measuring: true } : {}),
+    };
+  }
 }
 
 /**

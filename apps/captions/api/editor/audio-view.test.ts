@@ -10,9 +10,12 @@ process.env.DATA_DIR = tempRoot;
 const { keepLoud } = await import("./analyze");
 const { libraryDb } = await import("../library/db");
 const {
+  audioBalanceFindings,
   blocksInRange,
   decodeLoudnessBlocks,
   decodeSoundMap,
+  enrichNleStateSound,
+  fetchSoundMap,
   formatAudioClipTag,
   gatedLufs,
   readCachedSourceLufs,
@@ -259,5 +262,64 @@ describe("audio-view: BS.1770 decoding, per-clip LUFS tags, and mix balance summ
     expect(got.ver_song_cached).toBeCloseTo(-11.5, 1);
     expect(got.ver_sfx_probe).toBe(-14.2);
     expect(got.ver_missing).toBeUndefined();
+  });
+
+  it("fetchSoundMap polls only pending sources briefly, enrichNleStateSound attaches LUFS & balance warnings, and audioBalanceFindings flags buried voice", async () => {
+    let calls = 0;
+    const polled = await fetchSoundMap(
+      async (ids) => {
+        calls++;
+        const out: Record<string, SourceSound> = {};
+        for (const id of ids) {
+          out[id] = id === "s_cold" && calls === 1 ? { line: "Measuring the sound" } : { blocks: encodeConstantLufs(-9, 20) };
+        }
+        return out;
+      },
+      ["s_warm", "s_cold"],
+      1500,
+    );
+    expect(calls).toBe(2);
+    expect(polled.s_cold?.blocks).toBeTruthy();
+
+    // nle_state enrichment adds src_lufs, plays_lufs, and sound_mix warnings
+    const stateResult: Record<string, unknown> = {
+      tracks: {
+        A1: { name: "Voice", clips: [{ ref: "A1:1", rec: 0, len: 10, src_key: "ver_v", gain_db: 0 }] },
+        A3: { name: "Music", clips: [{ ref: "A3:1", rec: 0, len: 10, src_key: "ver_m", gain_db: -8 }] },
+      },
+    };
+    const sound: Record<string, SourceSound> = {
+      ver_v: { blocks: encodeConstantLufs(-18, 40) },
+      ver_m: { blocks: encodeConstantLufs(-9, 40) }, // plays -17 LUFS -> 1 LU louder than A1!
+    };
+    enrichNleStateSound(stateResult, sound, decodeSoundMap(sound));
+    const tracks = stateResult.tracks as Record<string, { clips: Record<string, unknown>[] }>;
+    expect(tracks.A1!.clips[0]!.src_lufs).toBe(-18);
+    expect(tracks.A1!.clips[0]!.plays_lufs).toBe(-18);
+    expect(tracks.A3!.clips[0]!.src_lufs).toBe(-9);
+    expect(tracks.A3!.clips[0]!.plays_lufs).toBe(-17);
+    const mix = stateResult.sound_mix as { tracks: string[]; warnings?: string[] };
+    expect(mix.warnings?.length).toBe(1);
+    expect(mix.warnings![0]).toContain('A3 ("Music")');
+
+    // audioBalanceFindings picks up cached loudness for Critique / renderChecks
+    await keepLoud("ver_bal_voice", new Float32Array(20).fill(10 ** ((-16 + 0.691) / 10)));
+    await keepLoud("ver_bal_song", new Float32Array(20).fill(10 ** ((-9 + 0.691) / 10)));
+    const balTl = makeTimeline(
+      {
+        V1: { name: "V1", items: [] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "Voice", items: [{ src: "ver_bal_voice", in: 0, len: 180, rec: 0 }] },
+        A2: { name: "Music", items: [{ src: "ver_bal_song", in: 0, len: 180, rec: 0, gainDb: -8 }] }, // plays -17 LUFS (only 1 LU under voice!)
+        A3: { name: "SFX", items: [] },
+      },
+      {
+        ver_bal_voice: { versionId: "ver_bal_voice", name: "v.wav", fps: 30, tc: 0, dur: 180, w: 0, h: 0 },
+        ver_bal_song: { versionId: "ver_bal_song", name: "song.mp3", fps: 30, tc: 0, dur: 180, w: 0, h: 0 },
+      },
+    );
+    const findings = await audioBalanceFindings(balTl);
+    expect(findings.length).toBe(1);
+    expect(findings[0]!.detail).toContain('A2 ("Music")');
   });
 });

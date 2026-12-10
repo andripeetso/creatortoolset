@@ -2,9 +2,10 @@ import { DEFAULT_EYELINE, defaultTrackName, isOverlayTrack, isStillSource, isTra
 import { editedSpan, isEdgeCrop, playPlan, splitView, type EdgeCrop, type ItemEdit, type TakeSwap, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
 import { coverZoom } from "./broll";
+import { isSpeechTrack } from "./bed";
 import type { PathKey } from "./framing";
 import { centreOn, fillZoom, fitted, panLimit, pathIn, pickKey, tiltFor, tiltLimit, windowOf } from "./framing";
-import { looksLikeSfxOnMusicTrack, SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
+import { looksLikeMusicClip, looksLikeSfxOnMusicTrack, SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
 
 /**
  * A draft on Review's timeline, and the hand/agent edits cut into the draft's next version with no AI.
@@ -515,16 +516,23 @@ export function sanitizeItemEdits(
     }
   });
 
+  const isSpeechLane = (tid: string): boolean => {
+    const tr = tl.tracks[tid as AnyTrackId];
+    return !!tr && isSpeechTrack(tid, tr as Track & { role?: string; speech?: boolean; tags?: string[] });
+  };
+
   const pickSfxTrack = (rec: number, endRec: number): SfxTrackId => {
     for (const tid of SFX_TRACKS) {
+      if (isSpeechLane(tid)) continue;
       const spans = occupied.get(tid)!;
       if (!spans.some(([s0, s1]) => s0 < endRec && rec < s1)) {
         spans.push([rec, endRec]);
         return tid;
       }
     }
-    occupied.get("A3")!.push([rec, endRec]);
-    return "A3";
+    const fallback = SFX_TRACKS.find((tid) => !isSpeechLane(tid)) ?? "A3";
+    occupied.get(fallback)!.push([rec, endRec]);
+    return fallback;
   };
 
   const out: ItemEdit[] = edits.map((e, i) => {
@@ -555,9 +563,15 @@ export function sanitizeItemEdits(
       const addRecord = next.add as (typeof next.add & { gain?: number | null; gainDb?: number | null }) | undefined;
       const rawGain = next.gain ?? next.gainDb ?? addRecord?.gain ?? addRecord?.gainDb;
       if (rawGain === undefined || rawGain === null) {
-        if (next.add && isSfxTrack(effectiveTrack)) {
-          next.gain = defaultGain;
-          notes.push(`Applied default SFX gain ${defaultGain} dB to "${next.label}" on ${effectiveTrack}`);
+        if (next.add && isSfxTrack(effectiveTrack) && !isSpeechLane(effectiveTrack)) {
+          const src = tl.sources[next.add.src];
+          const sfps = src?.fps || tl.fps || 30;
+          const spd = typeof next.speed === "number" && Number.isFinite(next.speed) && next.speed > 0 ? next.speed : 1;
+          const durS = sfps > 0 && next.add.len > 0 ? next.add.len / (sfps * spd) : 0;
+          if (!looksLikeMusicClip(src, { hintParts: [next.label, next.add.src], durS })) {
+            next.gain = defaultGain;
+            notes.push(`Applied default SFX gain ${defaultGain} dB to "${next.label}" on ${effectiveTrack}`);
+          }
         }
       } else if (typeof rawGain === "number" && Number.isFinite(rawGain)) {
         const clamped = clampAudioGain(rawGain);
