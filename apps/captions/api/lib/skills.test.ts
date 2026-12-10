@@ -215,7 +215,7 @@ describe("skills from a plug-in", () => {
     expect(await packInstructions("ana", "analyzer.ideas", null, KEY)).toBe("");
     // Community → Installed names what the plug-in adds
     const plugins = (await call<{ plugins: Array<{ id: string; adds?: Array<{ text: string }> }> }>("/api/plugins")).body.plugins;
-    expect(plugins.find((p) => p.id === "tiny-studio")!.adds!.map((a) => a.text)).toEqual(["Skill for Caption Studio lines: Short lines"]);
+    expect(plugins.find((p) => p.id === "tiny-studio")!.adds!.map((a) => a.text)).toEqual(["Skill for Caption Studio: Short lines"]);
     // a switch is the person's: an AI key can't flip it
     expect((await call("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: false }, { ...me, authorization: "Bearer nope" })).status).not.toBe(200);
     await call("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: false });
@@ -276,16 +276,23 @@ describe("a person's own skills at the plain places", () => {
     await call("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: false });
   });
 
-  it("a place whose job has no project takes no projects, and a skill goes only to a place there is", async () => {
+  it("a place whose job has no project takes no projects, a skill goes only to a place there is, and its place can be changed", async () => {
     await clear();
-    expect((await call("/api/skills", "POST", { name: "Lines", body: "x", place: "captions.lines", projectIds: ["p1"] })).body).toEqual({ error: "A skill for Caption Studio lines goes to every workspace." });
+    expect((await call("/api/skills", "POST", { name: "Lines", body: "x", place: "captions.lines", projectIds: ["p1"] })).body).toEqual({ error: "A skill for Caption Studio goes to every workspace." });
     expect((await call("/api/skills", "POST", { name: "Script", body: "x", place: "editor.script", projectIds: ["p1"] })).status).toBe(400);
     expect((await call("/api/skills", "POST", { name: "Cards", body: "x", place: "editor.cards" })).status).toBe(400);
     const review = (await call<Skill>("/api/skills", "POST", { name: "Review", body: "REVIEW-OWN", place: "workshop.review", projectIds: ["p1"] })).body;
     expect(await packInstructions("ana", "workshop.review", "p1", KEY)).toContain("REVIEW-OWN");
     expect(await packInstructions("ana", "workshop.review", "p2", KEY)).toBe("");
-    expect((await call(`/api/skills/${review.id}`, "PATCH", { place: "assistant" })).body).toMatchObject({ place: "workshop.review" });
+    // its place is the tag the person gives it: at the new place it is checked as a new skill is there
+    expect((await call(`/api/skills/${review.id}`, "PATCH", { place: "editor.cards" })).status).toBe(400);
+    expect((await call(`/api/skills/${review.id}`, "PATCH", { place: "assistant" })).body).toEqual({ error: "Say when to use it, in one line." });
     expect((await mine()).skills.map((s) => s.place)).toEqual(["workshop.review"]);
+    const moved = (await call<Skill>(`/api/skills/${review.id}`, "PATCH", { place: "captions.lines" })).body;
+    expect(moved).toMatchObject({ place: "captions.lines" });
+    expect(moved.projectIds).toBeUndefined();
+    expect(await packInstructions("ana", "workshop.review", "p1", KEY)).toBe("");
+    expect((await call<Skill>(`/api/skills/${review.id}`, "PATCH", { place: "assistant", when: "Use for reviews" })).body.place).toBeUndefined();
   });
 });
 

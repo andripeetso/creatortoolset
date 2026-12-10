@@ -1,5 +1,5 @@
 import { useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Globe, Pencil, Plus, Trash2 } from "lucide-react";
+import { FileText, Globe, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   SKILL_LIMITS,
@@ -18,6 +18,7 @@ import {
   type SkillPlace,
 } from "@contracts/skills";
 import { isPackSkillSlot } from "@contracts/packs";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -25,7 +26,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useCachedLoad } from "@/lib/local-cache";
 import { addSkill, droppedSkillFile, listSkills, removeSkill, setSharedOn, updateSkill } from "@/lib/skills";
 import { cn } from "@/lib/utils";
-import { Card, EmptyRow, ErrorRow, FormDialog, ListRow, LoadingRow, RowMenu, Section, saveFailed } from "@/components/settings/ui";
+import { Card, EmptyRow, ErrorRow, FormDialog, ListRow, LoadingRow, RowMenu, Section, SettingsSelect, saveFailed } from "@/components/settings/ui";
 import { msg } from "@/components/settings/helpers";
 import { ProjectsPicker } from "./ProjectsPicker";
 import { PublishDialog } from "./PublishDialog";
@@ -39,77 +40,71 @@ async function draftOf(file: File | null): Promise<SkillDraft | { error: string 
 const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
 
 /**
- * Community → Skills: every skill, one section per place it acts, headed with the tool's own words. Each place lists
- * the person's own (switch, projects, edit, publish, remove), then the ones their packs and the server's plug-ins bring
- * (a source line and a switch). An AI Editor script skill has no switch: an editing style picks it. A tool's page in
- * Settings → Tools shows only its own places (`places`), each headed by `title`.
+ * Community → Skills: one list of every skill, each tagged with where it is used. The person's own first (tag, switch,
+ * projects, edit, publish, remove), then the ones their packs and the server's plug-ins bring (a source line and a
+ * switch). An Editor skill has no switch: an editing style picks it. A file dropped on the list opens Add with its
+ * text in the fields. A tool's page in Settings → Tools lists only its own places (`places`).
  */
-export function SkillsView({ places = SKILL_PLACES, title = placeLabel }: { places?: readonly SkillPlace[]; title?: (p: SkillPlace) => string } = {}) {
+export function SkillsView({ places = SKILL_PLACES }: { places?: readonly SkillPlace[] } = {}) {
   // own: this window's saves read the list again too, and a pack installed here brings its skills
   const data = useCachedLoad<{ skills: Skill[]; shared?: SharedSkill[] }>("/api/skills", listSkills, { topic: ["skills", "packs"], own: true });
-  const [editing, setEditing] = useState<{ place: SkillPlace; skill?: Skill; draft?: SkillDraft } | null>(null);
-  const [over, setOver] = useState<SkillPlace | null>(null);
+  const [editing, setEditing] = useState<{ skill?: Skill; draft?: SkillDraft } | null>(null);
   const [publishing, setPublishing] = useState<Skill | null>(null);
+  const [over, setOver] = useState(false);
   const reload = () => data.refresh().catch(() => {});
-  /** A file dropped on a place opens its Add dialog with the file's text in the fields; nothing is saved until Add skill. */
-  const drop = (place: SkillPlace) => (e: DragEvent) => {
+  /** A dropped file opens Add with the file's text in the fields; nothing is saved until Add skill. */
+  const drop = (e: DragEvent) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
-    setOver(null);
+    setOver(false);
     void droppedSkillFile(e.dataTransfer, pickSkillFile)
       .then(draftOf)
       .then(
-        (read) => ("error" in read ? void toast.error(read.error) : setEditing({ place, draft: read })),
+        (read) => ("error" in read ? void toast.error(read.error) : setEditing({ draft: read })),
         () => void toast.error("Could not read the file"),
       );
   };
   if (!data.data)
     return <Card>{data.error ? <ErrorRow title="Could not load skills" detail={data.error} retry={() => void reload()} /> : <LoadingRow />}</Card>;
-  const own = data.data.skills;
-  const shared = data.data.shared ?? [];
+  const own = data.data.skills.filter((s) => places.includes(placeOf(s)));
+  const shared = (data.data.shared ?? []).filter((s) => places.includes(s.place));
+  // on a tool's own page with one place the tag would only say the page's name again
+  const tagOf = (p: SkillPlace) => (places.length > 1 ? placeLabel(p) : undefined);
   return (
     <>
-      {places.map((place) => {
-        const mine = own.filter((s) => placeOf(s) === place);
-        const theirs = shared.filter((s) => s.place === place);
-        return (
-          <div
-            key={place}
-            onDragOver={(e) => {
-              if (!hasFiles(e)) return;
-              e.preventDefault();
-              setOver(place);
-            }}
-            onDragLeave={() => setOver(null)}
-            onDrop={drop(place)}
-            className={cn("rounded-lg", over === place && "outline-dashed outline-2 outline-offset-4 outline-ring")}
-          >
-            <Section
-              title={title(place)}
-              action={
-                <Button size="xs" variant="ghost" onClick={() => setEditing({ place })} aria-label={`Add a skill for ${placeLabel(place)}`}>
-                  <Plus className="size-3" /> Add
-                </Button>
-              }
-            >
-              {/* an empty place is a row too: a title with nothing under it reads as a page that did not load */}
-              <Card>
-                {mine.length === 0 && theirs.length === 0 && <EmptyRow title="No skills" />}
-                {mine.map((s) => (
-                  <OwnRow key={s.id} skill={s} onEdit={() => setEditing({ place, skill: s })} onPublish={() => setPublishing(s)} onChanged={reload} />
-                ))}
-                {theirs.map((s) => (
-                  <SharedRow key={s.id} skill={s} onChanged={reload} />
-                ))}
-              </Card>
-            </Section>
-          </div>
-        );
-      })}
+      <div
+        onDragOver={(e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={drop}
+        className={cn("rounded-lg", over && "outline-dashed outline-2 outline-offset-4 outline-ring")}
+      >
+        <Section
+          title="Skills"
+          action={
+            <Button size="xs" variant="ghost" onClick={() => setEditing({})} aria-label="Add a skill">
+              <Plus className="size-3" /> Add
+            </Button>
+          }
+        >
+          <Card>
+            {own.length === 0 && shared.length === 0 && <EmptyRow title="No skills" />}
+            {own.map((s) => (
+              <OwnRow key={s.id} skill={s} tag={tagOf(placeOf(s))} onEdit={() => setEditing({ skill: s })} onPublish={() => setPublishing(s)} onChanged={reload} />
+            ))}
+            {shared.map((s) => (
+              <SharedRow key={s.id} skill={s} tag={tagOf(s.place)} onChanged={reload} />
+            ))}
+          </Card>
+        </Section>
+      </div>
       {editing && (
         <SkillDialog
-          key={editing.skill?.id ?? editing.place}
-          place={editing.place}
+          key={editing.skill?.id ?? "new"}
+          places={places}
           initial={editing.skill ?? null}
           draft={editing.draft}
           onClose={() => setEditing(null)}
@@ -124,13 +119,26 @@ export function SkillsView({ places = SKILL_PLACES, title = placeLabel }: { plac
   );
 }
 
-function OwnRow({ skill: s, onEdit, onPublish, onChanged }: { skill: Skill; onEdit: () => void; onPublish: () => void; onChanged: () => Promise<void> }) {
+/** A skill's name with the tag that says where it is used. */
+const named = (name: string, tag?: string) => (
+  <>
+    {name}
+    {tag && (
+      <Badge variant="secondary" className="ml-2 align-middle font-normal">
+        {tag}
+      </Badge>
+    )}
+  </>
+);
+
+function OwnRow({ skill: s, tag, onEdit, onPublish, onChanged }: { skill: Skill; tag?: string; onEdit: () => void; onPublish: () => void; onChanged: () => Promise<void> }) {
   const place = placeOf(s);
   const save = (patch: Parameters<typeof updateSkill>[1]) => updateSkill(s.id, patch).then(onChanged).catch((e) => saveFailed(msg(e)));
   return (
     <ListRow
-      title={s.name}
-      subtitle={s.when || undefined}
+      icon={<FileText />}
+      title={named(s.name, tag)}
+      subtitle={s.when || (pickedByStyle(place) ? "Used through an editing style" : undefined)}
       // under the text, not beside it: on a phone the row's right end has room for the switch and the menu only
       status={everyProject(place) ? undefined : <ProjectsPicker value={s.projectIds ?? []} onChange={(ids) => void save({ projectIds: ids.length ? ids : null })} />}
       actions={
@@ -156,10 +164,11 @@ function OwnRow({ skill: s, onEdit, onPublish, onChanged }: { skill: Skill; onEd
   );
 }
 
-function SharedRow({ skill: s, onChanged }: { skill: SharedSkill; onChanged: () => Promise<void> }) {
+function SharedRow({ skill: s, tag, onChanged }: { skill: SharedSkill; tag?: string; onChanged: () => Promise<void> }) {
   return (
     <ListRow
-      title={s.name}
+      icon={<FileText />}
+      title={named(s.name, tag)}
       subtitle={`${s.source === "community" ? "Community" : "Plug-in"}: ${s.from}`}
       actions={
         pickedByStyle(s.place) ? undefined : (
@@ -179,9 +188,10 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** Add or edit one skill of a place. A dropped or chosen file fills the fields; what is saved is what the fields show. */
-function SkillDialog({ place, initial, draft, onClose, onSaved }: { place: SkillPlace; initial: Skill | null; draft?: SkillDraft; onClose: () => void; onSaved: () => void }) {
+/** Add or edit one skill, and tag where it is used. A dropped or chosen file fills the fields; what is saved is what the fields show. */
+function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: readonly SkillPlace[]; initial: Skill | null; draft?: SkillDraft; onClose: () => void; onSaved: () => void }) {
   const [d, setD] = useState<SkillDraft>(() => draft ?? { name: initial?.name ?? "", when: initial?.when ?? "", body: initial?.body ?? "" });
+  const [place, setPlace] = useState<SkillPlace>(() => (initial ? placeOf(initial) : places[0]!));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [over, setOver] = useState(false);
@@ -210,7 +220,7 @@ function SkillDialog({ place, initial, draft, onClose, onSaved }: { place: Skill
     if ("error" in checked) return setError(checked.error);
     setBusy(true);
     try {
-      if (initial) await updateSkill(initial.id, checked.skill);
+      if (initial) await updateSkill(initial.id, { ...checked.skill, ...(place !== placeOf(initial) ? { place } : {}) });
       else if (!(await addSkill({ ...checked.skill, place })).on) toast(`Saved and turned off: ${SKILL_LIMITS.perTurn} skills are already on here`);
       onSaved();
     } catch (e) {
@@ -221,7 +231,7 @@ function SkillDialog({ place, initial, draft, onClose, onSaved }: { place: Skill
   };
 
   return (
-    <FormDialog open onOpenChange={(open) => !open && onClose()} title={placeLabel(place)} submitLabel={initial ? "Save" : "Add skill"} onSubmit={submit} busy={busy} error={error} wide>
+    <FormDialog open onOpenChange={(open) => !open && onClose()} title={initial?.name ?? "New skill"} submitLabel={initial ? "Save" : "Add skill"} onSubmit={submit} busy={busy} error={error} wide>
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -235,6 +245,19 @@ function SkillDialog({ place, initial, draft, onClose, onSaved }: { place: Skill
         <Field label="Name">
           <Input value={d.name} onChange={(e) => set({ name: e.target.value })} maxLength={SKILL_LIMITS.name} aria-label="Name" className="h-8" />
         </Field>
+        {places.length > 1 && (
+          <Field label="Tool">
+            <SettingsSelect
+              label="Tool"
+              value={place}
+              onValueChange={(v) => {
+                setError(null);
+                setPlace(v as SkillPlace);
+              }}
+              options={places.map((p) => ({ value: p, label: placeLabel(p) }))}
+            />
+          </Field>
+        )}
         {byLine && (
           <Field label="When to use it">
             <Input value={d.when} onChange={(e) => set({ when: e.target.value })} maxLength={SKILL_LIMITS.when} aria-label="When to use it" className="h-8" />

@@ -6,7 +6,7 @@ import { canUseTile, useAuth, useMe } from "@/lib/auth";
 import { useSetup, useSetupLive } from "@/lib/setup";
 import { MY_KEYS, type MyKeyEnv } from "@contracts/service-keys";
 import { HOME_TILES, HOME_TILE_LINES, HOME_TILE_NAMES, isHomeTile, needsLine, readiness, type Have, type HomeTile, type Need } from "@contracts/tools";
-import { SLOT_TOOL, slotSpot, type InstalledPack, type PackSkillSlot, type PackSlot } from "@contracts/packs";
+import { SLOT_TOOL, type InstalledPack, type PackSkillSlot } from "@contracts/packs";
 import { SKILL_PLACES, type SkillPlace } from "@contracts/skills";
 import type { StepsView } from "@contracts/editor-steps";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -210,7 +210,7 @@ function ToolPage({ tile, steps, recorder }: { tile: HomeTile; steps: Steps; rec
           </Card>
         </Section>
       )}
-      {places.length > 0 && <SkillsView places={places} title={(p) => `Skills for ${slotSpot(p as PackSlot)}`} />}
+      {places.length > 0 && <SkillsView places={places} />}
       {canAddTo(tile, steps.view) && (
         <div>
           <Button asChild size="sm" variant="outline">

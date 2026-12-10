@@ -198,15 +198,27 @@ export function addSkill(username: string, raw: { name?: unknown; when?: unknown
   });
 }
 
-/** Change a skill's text, switch it on or off, or tick the projects it is for (`projectIds: null` = every project). Its place stays. */
-export function updateSkill(username: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown; projectIds?: unknown }): Promise<Skill | null> {
+/**
+ * Change a skill's text, its place (the tag that says where it is used), switch it on or off, or tick the projects it
+ * is for (`projectIds: null` = every project). At its new place it is checked as a new one is there: a line that says
+ * when to use it where one is read, and no projects where a job has none.
+ */
+export function updateSkill(username: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown; projectIds?: unknown; place?: unknown }): Promise<Skill | null> {
+  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Community → Skills lists."));
   return change(username, ({ skills }) => {
     const skill = skills.find((s) => s.id === id);
     if (!skill) return null;
-    const place = placeOf(skill);
+    const place = raw.place === undefined ? placeOf(skill) : (raw.place as SkillPlace);
+    const moved = place !== placeOf(skill);
     // a refusal below throws before anything is saved: `skills` is this call's own copy
     const wasOn = skill.on;
-    if (raw.name !== undefined || raw.when !== undefined || raw.body !== undefined) {
+    if (moved) {
+      // the assistant's are kept without a place, as addSkill keeps them
+      if (place === "assistant") delete skill.place;
+      else skill.place = place;
+      if (everyProject(place)) delete skill.projectIds;
+    }
+    if (moved || raw.name !== undefined || raw.when !== undefined || raw.body !== undefined) {
       Object.assign(skill, draftOf({ name: raw.name ?? skill.name, when: raw.when ?? skill.when, body: raw.body ?? skill.body }, place));
       if (skills.some((s) => s !== skill && placeOf(s) === place && sameName(s.name, skill.name))) throw new SkillError(`You already have a skill named "${skill.name}".`);
     }
@@ -218,7 +230,7 @@ export function updateSkill(username: string, id: string, raw: { name?: unknown;
       else delete skill.projectIds;
     }
     // only a change that puts this skill in more places can pass the limit
-    if (skill.on && (!wasOn || raw.projectIds !== undefined) && tooManyOn(skills, place)) throw new SkillError(TOO_MANY);
+    if (skill.on && (!wasOn || moved || raw.projectIds !== undefined) && tooManyOn(skills, place)) throw new SkillError(TOO_MANY);
     skill.updatedAt = Date.now();
     return skill;
   });

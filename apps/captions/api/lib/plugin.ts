@@ -15,7 +15,8 @@ import type { StorageFolder, UploadRelayTus } from "../../contracts/storage";
 import type { BlobStore } from "../library/storage/types";
 import { CARDS_DRAW_KIND, COPY_KIND, CUTOUT_KIND, FOLDER_LIST_KIND, HELPER_CHECK_KIND, LIBRARY_LOOK_KIND, RESOLVE_KIND, SPLIT_KIND, TRANSCRIBE_KIND, type DeviceJob } from "../../contracts/devices";
 import type { SessionUser } from "../users";
-import { PACK_ITEM_KINDS, PACK_LIMITS, SLOT_TOOL, checkPackSkill, skillNameKey, slotTitle, type PackDesignSystem, type PackItemKind, type PackOrigin, type PackSkill } from "../../contracts/packs";
+import { placeLabel } from "../../contracts/skills";
+import { PACK_ITEM_KINDS, PACK_LIMITS, SLOT_TOOL, checkPackSkill, skillNameKey, type PackDesignSystem, type PackItemKind, type PackOrigin, type PackSkill } from "../../contracts/packs";
 
 // The plug-in slot. A plug-in is a folder plugins/<id>/ that scripts/plugins.mjs finds at build time:
 // plugin.ts is its server entry (definePlugin), web.tsx its browser entry (defineWebPlugin, src/lib/plugin.ts).
@@ -282,7 +283,7 @@ export function describeServerPlugins(plugins: ServerPlugin[], admin: boolean): 
     if (p.finals) adds.push({ text: "Finals hook", to: "/finals" });
     if (p.activity) adds.push({ text: "Rows in the Mac menu bar panel" });
     for (const n of p.needs ?? []) adds.push({ text: `${TOOL_NAMES[n.tool]} setup: ${n.what.charAt(0).toLowerCase()}${n.what.slice(1)}`, to: "/settings/tools" });
-    for (const k of checkedSkills(p)) adds.push({ text: `Skill for ${slotTitle(k.slot)}: ${k.name}`, to: `/settings/tools/${SLOT_TOOL[k.slot]}` });
+    for (const k of checkedSkills(p)) adds.push({ text: `Skill for ${placeLabel(k.slot)}: ${k.name}`, to: `/settings/tools/${SLOT_TOOL[k.slot]}` });
     d.adds = adds;
     return d;
   });

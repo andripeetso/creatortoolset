@@ -1,4 +1,5 @@
-import { PACK_SKILL_SLOTS, slotTitle, type PackSkill, type PackSkillSlot } from "./packs";
+import { PACK_SKILL_SLOTS, SLOT_TOOL, slotTitle, type PackSkill, type PackSkillSlot } from "./packs";
+import { HOME_TILE_NAMES } from "./tools";
 
 /**
  * Skills: reference text for one place in the app where an AI works. A skill is a name, the place it acts, the text,
@@ -15,8 +16,12 @@ export const SKILL_PLACES = ["assistant", "workshop.write", ...PACK_SKILL_SLOTS]
 export type SkillPlace = (typeof SKILL_PLACES)[number];
 export const isSkillPlace = (s: unknown): s is SkillPlace => (SKILL_PLACES as readonly unknown[]).includes(s);
 
-/** The place in the tool's own words: the heading of its section. */
-export const placeLabel = (p: SkillPlace): string => (p === "assistant" ? "Assistant" : slotTitle(p));
+/** The place as the tag a skill carries: its tool's name, with the spot's noun only where a tool has two places ("Content Workshop checks"). */
+export const placeLabel = (p: SkillPlace): string => {
+  if (p === "assistant") return "Assistant";
+  const alone = SKILL_PLACES.filter((q) => q !== "assistant" && SLOT_TOOL[q] === SLOT_TOOL[p]).length === 1;
+  return alone ? HOME_TILE_NAMES[SLOT_TOOL[p]] : slotTitle(p);
+};
 
 /** Places where the AI gets one line per skill and opens one when the job fits: a skill there says when to use it. */
 export const opensByLine = (p: SkillPlace): boolean => p === "assistant" || p === "workshop.write";

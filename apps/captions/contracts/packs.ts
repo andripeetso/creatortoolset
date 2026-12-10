@@ -31,7 +31,7 @@ export const SLOT_TOOL: Record<PackSlot, HomeTile> = {
   "editor.script": "editor",
   "editor.cards": "editor",
 };
-/** A slot's name on screen: one noun, so a title with its tool's name stays within three words. */
+/** A slot's name on screen after its tool's: one noun, so the title stays within three words. */
 const SLOT_SPOT: Record<PackSlot, string> = {
   "workshop.write": "writing",
   "workshop.review": "checks",
@@ -40,9 +40,7 @@ const SLOT_SPOT: Record<PackSlot, string> = {
   "editor.script": "scripts",
   "editor.cards": "cards",
 };
-/** The slot's name on its own tool's page: "scripts". */
-export const slotSpot = (s: PackSlot): string => SLOT_SPOT[s];
-/** The slot's name everywhere else on screen: "Editor scripts". */
+/** The slot's name on screen: "Editor scripts". */
 export const slotTitle = (s: PackSlot): string => `${HOME_TILE_NAMES[SLOT_TOOL[s]]} ${SLOT_SPOT[s]}`;
 
 /**

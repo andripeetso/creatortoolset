@@ -6,7 +6,7 @@ import { SkillError, addSkill, dockSkills, listSkills, removeSkill, setSharedOn,
 
 /**
  * Community → Skills (contracts/skills.ts, api/lib/skills.ts): the person's own skills and the ones their installed packs
- * and the server's plug-ins bring. The list, add one for a place, change (text, on or off, the projects it is for) and
+ * and the server's plug-ins bring. The list, add one for a place, change (text, place, on or off, the projects it is for) and
  * remove; a shared skill's switch; and the one read the assistant's skill_read makes, which serves only their own.
  *
  * A write takes a place, a name, the line that says when to use it, and the body, and keeps nothing else: a dropped

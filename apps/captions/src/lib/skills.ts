@@ -19,7 +19,7 @@ async function call<T>(path: string, method = "GET", body?: unknown): Promise<T>
 export const listSkills = () => call<{ skills: Skill[]; shared?: SharedSkill[] }>("");
 export const addSkill = (draft: SkillDraft & { place: SkillPlace }) => call<Skill>("", "POST", draft);
 /** `projectIds: null` = every project. */
-export const updateSkill = (id: string, patch: Partial<SkillDraft> & { on?: boolean; projectIds?: string[] | null }) => call<Skill>(`/${encodeURIComponent(id)}`, "PATCH", patch);
+export const updateSkill = (id: string, patch: Partial<SkillDraft> & { on?: boolean; projectIds?: string[] | null; place?: SkillPlace }) => call<Skill>(`/${encodeURIComponent(id)}`, "PATCH", patch);
 export const removeSkill = (id: string) => call<{ ok: true }>(`/${encodeURIComponent(id)}`, "DELETE");
 export const setSharedOn = (id: string, on: boolean) => call<SharedSkill>(`/shared/${encodeURIComponent(id)}`, "PATCH", { on });
 

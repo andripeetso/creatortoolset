@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { PageTitleContext } from "@/components/settings/page-action";
 import { Card, ErrorRow, LoadingRow } from "@/components/settings/ui";
 import { PACK_KINDS, PACK_TOOLS, packKinds, reachesTool } from "@/components/community/packs-helpers";
 import { ExploreView, KindView, ToolView } from "@/components/community/CatalogViews";
@@ -89,7 +90,9 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
     ) : section === "other" ? (
       <ToolPlugins steps={steps} tool={null} q={q} />
     ) : section === "skills" ? (
-      <SkillsView />
+      <PageTitleContext.Provider value="Skills">
+        <SkillsView />
+      </PageTitleContext.Provider>
     ) : section === "installed" ? (
       <InstalledView plugins={plugins} folderPlugins={data.folderPlugins} installed={data.installed} updates={data.updates} reload={data.reload} error={data.error} />
     ) : section === "tool" && !PACK_TOOLS.includes(sub as HomeTile) ? (
