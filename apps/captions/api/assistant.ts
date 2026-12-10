@@ -2172,7 +2172,8 @@ function videosNow(messages: AssistantMessage[]): string {
   });
   if (lines.length < 2) return "";
   const out = rejected ? "\nA rejected video is out: the user turned it down. Never make a new draft of it, bring its parts back into another video, or count it among their videos, unless they ask for it by name." : "";
-  return `The videos this chat made, as they stand now:\n${lines.join("\n")}${out}`;
+  const again = lines.some((l) => l.includes(", approved")) ? "\nAn approved video stays as it is. When the user asks for a change to one, set it to changes (review_set_approval) before you start, so Review says it is being reworked, and say in your reply that it will need their review again." : "";
+  return `The videos this chat made, as they stand now:\n${lines.join("\n")}${out}${again}`;
 }
 
 /** The prompt: the recent messages, persisted working state, what came with the newest message, and the live clock at the dynamic tail. `all`: the whole chat, when `messages` is only what came after a kept session's last reply. */

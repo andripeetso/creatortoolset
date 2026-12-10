@@ -467,14 +467,19 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     let d = await draft();
     expect(d.view.tracks.find((t) => t.id === "V1")!.items.map((i) => i.key)).toEqual(["V1:0", "V1:30"]);
     expect(d.filed).toBeNull();
-    await saveStep(id, "review", { v1: { assetId: "rev-t", n: 2 } });
-    await saveFiled(id, "rev-t", 2, { variant: "v1", timeline });
-    expect((await draft()).filed).toEqual({ assetId: "rev-t", n: 2 });
+    await saveStep(id, "review", { v1: { assetId: "33333333-0000-4000-8000-0000000000a1", n: 2 } });
+    await saveFiled(id, "33333333-0000-4000-8000-0000000000a1", 2, { variant: "v1", timeline });
+    expect((await draft()).filed).toEqual({ assetId: "33333333-0000-4000-8000-0000000000a1", n: 2 });
+    // Review has that cut as approved: changing the cut says so there at once, not when the next draft lands
+    const metaFile = path.join(dir, "review", "33333333-0000-4000-8000-0000000000a1", "meta.json");
+    mkdirSync(path.dirname(metaFile), { recursive: true });
+    writeFileSync(metaFile, JSON.stringify({ id: "33333333-0000-4000-8000-0000000000a1", name: "Tiny Acrobatics", owner: "maker", createdAt: 1, updatedAt: 1, approval: { status: "approved" }, versions: [], links: [] }));
     const cut = (body: object) => call("maker", "POST", `/api/editor/${id}/drafts/v1/cut`, body);
     // the draft is what Review has: nothing to render without edits
     expect((await cut({ edits: [] })).status).toBe(400);
     const e = await json<Edit>(cut({ edits: [{ key: "V1:30", label: "Second line", remove: true }] }));
     expect(queued(e)).toEqual([["post", "v1"]]);
+    expect((JSON.parse(readFileSync(metaFile, "utf8")) as { approval: { status: string } }).approval.status).toBe("changes");
     const after = readDraft(id, "v1")!;
     expect(after.timeline.tracks.V1.items.map((i) => i.rec)).toEqual([0]);
     const handNotes = ["Cut by hand in Review: 1 timeline edit on version 1", "Cut by hand on the timeline: 1 timeline edit (Second line on V1: taken out with its voice, what follows moves up)"];

@@ -90,7 +90,7 @@ import { dismiss, finishedText, keep, propose, stillFile, videoStills } from "./
 import { buildClosedManifest, draftManifestPath, fileSymbolicReviewMap, readClosedManifest, writeClosedManifest } from "./symbolic";
 import { cancelPendingMaterialize, markRead as markFeedbackRead, stopEdit, wakeEditorWorkers } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
-import { answerComments, readComments, readMeta } from "../review";
+import { answerComments, readComments, readMeta, setApproval } from "../review";
 import { inProjectOf, loadSharedWorkspaceAccess, projectOf } from "../lib/project-of";
 import { MEDIA_EXT } from "../work/tasks";
 import { sharedHere } from "../lib/workshop/workspace";
@@ -2207,6 +2207,10 @@ async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<Return
     },
     expectedRev !== undefined ? { expectedRev } : undefined,
   );
+  // an approved video whose cut changes is no longer the cut that was approved: Review says so at once, not when the
+  // next draft lands (one stayed Approved for an hour while its next draft was being made)
+  const at = readStep(r.e.id, "review")?.[name];
+  if (at) await setApproval(at.assetId, "changes", r.user.username, "approved");
 }
 
 /**
