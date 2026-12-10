@@ -2593,6 +2593,9 @@ function attend(username: string, reply: string, kind: Attention["kind"], body: 
  * video never arrived, the file it was to send isn't in the window any more (gone), or a Media Library add of its message
  * is not in the library (removed: its upload failed or was dropped, or its clip was deleted). The next one may start.
  */
+/** Replies resumed because every file their turn sent failed: a send from one of them that fails ends it (endHeld). */
+const failCarried = new Set<string>();
+
 function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" | "gone" | "removed" | "stalled" | "failed", removed: string[] = [], detail?: string): boolean {
   const conv = load(username);
   const h = conv.held?.[m.id];
@@ -2630,6 +2633,16 @@ function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" 
       tell(username);
       return true;
     }
+  }
+  // the last of a turn's sends failed: the AI carries on with why, once (a file outside the folders the Mac reads gets
+  // copied into one and sent again); a turn that was itself such a carry-on ends with the error instead of going round
+  if (how === "failed" && h?.send && m.send && !(h.fromTurn && failCarried.has(h.fromTurn))) {
+    conv.held![m.id] = { ...h, send: undefined, files: [], sendErrors: [...new Set([...(h.sendErrors ?? []), labeled(text)])] };
+    delete m.send;
+    failCarried.add(m.id);
+    save(username);
+    tell(username);
+    return true;
   }
   const finalText = how !== "stopped" && h?.sendErrors?.length ? [...new Set([...h.sendErrors, labeled(text)])].join("\n") : text;
   Object.assign(m, { status: how === "lost" || how === "removed" || how === "stalled" || how === "failed" ? "error" : "done", text: finalText, wait: undefined, at: Date.now() });
@@ -3030,7 +3043,7 @@ function startHeld(
     return line ? [line] : [];
   });
   const sendErrors = [...new Set(sendBatch.flatMap((s) => s.h.sendErrors ?? []))];
-  if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}`);
+  if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}\nFix what you can and send again: a file this Mac cannot read is outside your working folder and this workspace's folders, so copy it into one of them (a finished video into its ${FOLDER_LABELS.library} folder) and use_file that path. Tell the user only what you can't fix.`);
   const sent = sentLines.length ? sentLines.join("\n") : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
   const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
