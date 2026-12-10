@@ -476,6 +476,23 @@ describe("show_video", () => {
     expect((await app.request(card.poster!, { headers: { cookie } })).status).toBe(200);
     // anyone else's cookie can't
     expect((await app.request(card.src, { headers: { cookie: await cookieOf("nico") } })).status).toBe(404);
+    // the newest draft of an edit is the draft's own card (where it stands, Open in Editor, Reject), by its edit or by its Review link
+    const { createEdit, saveStep } = await import("./editor/store");
+    const { setVersion } = await import("./review");
+    const edit = (await createEdit("ana", { name: "Tiny Roll" }, false, undefined, "ana"))!;
+    await saveStep(edit.id, "review", { v1: { assetId: id, n: 1 } });
+    const cutOf = async () => {
+      const chat = (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as { messages: Array<{ media?: Array<{ title: string; cut?: { asset: string; n: number; editor?: string } }> }> };
+      return chat.messages.at(-1)!.media!;
+    };
+    expect((await toolOf(job.mcp.token, "show_video", { edit: edit.id, draft: "v1" })).error).toBe(false);
+    const asCut = [{ title: "Tiny Roll · Draft 1", cut: { asset: id, n: 1, editor: `/editor/${edit.id}/v1` } }];
+    expect(await cutOf()).toMatchObject(asCut);
+    await toolOf(job.mcp.token, "show_video", { link: id, version: 1 });
+    expect((await cutOf())[0]!.cut).toBeUndefined();
+    await setVersion(id, 1, { draft: { edit: edit.id, name: "v1" } });
+    await toolOf(job.mcp.token, "show_video", { link: id });
+    expect(await cutOf()).toMatchObject(asCut);
     await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Here it is." }, { authorization: `Bearer ${mac.token}` }) });
 
     const nico = mintJobToken("nico", "turn-show");

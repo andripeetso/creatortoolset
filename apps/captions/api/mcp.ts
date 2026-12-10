@@ -47,7 +47,9 @@ import { libraryTools } from "./mcp-tools/library";
 import { ANIMATOR_TOOLS } from "./mcp-tools/animator";
 import { animatorEngineStatus } from "./animator-relay";
 import { NLE_TOOLS } from "./mcp-tools/nle";
+import { cutMedia } from "./editor/ended";
 import { nleHere } from "./editor/nle-bridge";
+import { readEdit } from "./editor/store";
 import { mainSourceFor } from "./library/access";
 import { setupNeeded } from "./library/access";
 import { libraryDb } from "./library/db";
@@ -446,7 +448,7 @@ const ASSISTANT_DEFS = [
   { name: "navigate", description: "Open a page of the app for the user: a relative path such as /workshop or /settings/connectors.", inputSchema: { type: "object", properties: { path: str }, required: ["path"] } },
   {
     name: "show_video",
-    description: "Play a video inside the chat, with a link to its page: a Review video (link: its link or id, as get_review takes; version: its number, default the newest ready one), or an Editor draft's preview (edit and draft, as editor_get lists them).",
+    description: "Show a video in the chat as a card that opens it: a Review video (link: its link or id, as get_review takes; version: its number, default the newest ready one), or an Editor draft's preview (edit and draft, as editor_get lists them). An edit's newest draft gets the card its ready line has: where it stands in Review (waiting, approved, rejected, a newer draft being made) with Open in Review, Open in Editor and Reject. One call a video, up to 10 in a reply: asked for the videos of a chat, call it for each instead of listing links.",
     inputSchema: { type: "object", properties: { link: str, version: { type: "integer" }, edit: str, draft: str } },
   },
   {
@@ -1656,15 +1658,23 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       if (v.status !== "ready") throw new ToolError(`Version ${v.n} is ${v.status === "error" ? "broken" : "still processing"}.`);
       // the page that opens it: the owner's /review/<id>, or the share link's own page
       const page = path.replace(/^\/api\/review\/assets\//, "/review/").replace(/^\/api\/review\/s\//, "/r/").replace(/^\/api\/review\/p\/([^/]+)\/a\//, "/rp/$1/");
-      const card: AssistantMedia = {
-        id: `review:${asset.id}:${v.n}`,
-        kind: "video",
-        title: versions.length > 1 ? `${asset.name} · version ${v.n}` : String(asset.name),
-        src: `${path}/v/${v.n}/play`,
-        poster: `${path}/v/${v.n}/thumb`,
-        href: `${page}?v=${v.n}`,
-        ...(Number(v.duration) ? { duration: Number(v.duration) } : {}),
-      };
+      // an edit's newest draft shows as its ready line did (where it stands, Open in Review, Open in Editor, Reject):
+      // the edit the call named and read, or the one this account's own Review version says made it
+      const from = a.edit ? { edit: String(a.edit), name: String(a.draft) } : (v.draft as { edit: string; name: string } | undefined);
+      const made = from ? readEdit(from.edit) : null;
+      const ready = made && from ? cutMedia(made, from.name) : null;
+      const card: AssistantMedia =
+        ready?.id === `review:${asset.id}:${v.n}`
+          ? ready
+          : {
+              id: `review:${asset.id}:${v.n}`,
+              kind: "video",
+              title: versions.length > 1 ? `${asset.name} · version ${v.n}` : String(asset.name),
+              src: `${path}/v/${v.n}/play`,
+              poster: `${path}/v/${v.n}/thumb`,
+              href: `${page}?v=${v.n}`,
+              ...(Number(v.duration) ? { duration: Number(v.duration) } : {}),
+            };
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       if (turn) noteMedia(user.username, turn, card);
       // the player is in the chat already: the reply needs only what it shows
