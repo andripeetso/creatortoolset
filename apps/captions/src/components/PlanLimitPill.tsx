@@ -106,7 +106,7 @@ export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
         align={stacked ? "start" : "end"}
         collisionPadding={8}
         onOpenAutoFocus={(e) => e.preventDefault()}
-        className="w-64 p-1"
+        className="w-auto min-w-64 max-w-80 p-1"
       >
         <div className="flex items-start gap-2 px-2 py-1.5">
           <Gauge className="mt-0.5 size-3.5 shrink-0 text-amber-500" aria-hidden />
