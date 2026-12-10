@@ -1,44 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { Check, ChevronDown, ChevronRight, ChevronsUpDown, MessageSquareText } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronsUpDown, MessageSquarePlus, MessageSquareText } from "lucide-react";
 import type { AssistantMessage, CutState } from "@contracts/assistant";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useChatMode, washTo } from "@/lib/chat-mode";
 import { useFeedback, type CurrentFeedback } from "@/lib/review-feedback";
 import { FeedbackComments } from "./FeedbackComments";
 
 const setSlot = (el: HTMLElement | null) => useFeedback.setState({ slot: el });
-
-/**
- * Where the message box sends: the chat, or the open Review video's comments. Both stay in sight with the live one
- * filled in, so the box never leaves it to guessing (owner, 2026-12-10).
- */
-function SendsTo({ on, onTint }: { on: boolean; onTint?: boolean }) {
-  const item = `h-6 px-2 text-[11px] data-[state=on]:pointer-events-none ${
-    onTint
-      ? "border-white/40 text-white hover:bg-white/15 hover:text-white data-[state=on]:bg-white data-[state=on]:text-black"
-      : "text-muted-foreground data-[state=on]:bg-foreground data-[state=on]:text-background"
-  }`;
-  return (
-    <>
-      <span className={onTint ? "shrink-0 text-white/90" : "shrink-0 text-muted-foreground"}>Sends to</span>
-      <ToggleGroup
-        type="single"
-        variant="outline"
-        size="sm"
-        aria-label="Sends to"
-        className="shrink-0 shadow-none"
-        value={on ? "video" : "chat"}
-        onValueChange={(v) => v && useFeedback.setState({ on: v === "video" })}
-      >
-        <ToggleGroupItem value="chat" className={item}>Chat</ToggleGroupItem>
-        <ToggleGroupItem value="video" className={item}>Video comments</ToggleGroupItem>
-      </ToggleGroup>
-    </>
-  );
-}
+const setOn = (on: boolean) => useFeedback.setState({ on });
 
 function scrollToChatVideo(key: string) {
   let target: HTMLElement | undefined;
@@ -249,9 +220,10 @@ function VideoPicker({
 
 /**
  * Over the message box while a Review video stands beside the chats, or while the person's open comments would go to the
- * AI with a chat message (`notes`: the server's own count of them). It says where the box sends (the Sends to switch:
- * chat, or that video's comments) and what goes with it (the Send with comments tick, per message), then stays one plain
- * neutral line until unrolled or feedback mode is on (owner, 2026-12-10). A compact video/version dropdown replaces stacked video pills so
+ * AI with a chat message (`notes`: the server's own count of them). Closed, the box is the chat's: the line says what
+ * goes with a message (the Send with comments tick, per message) and offers Comment on video. Open (feedback mode), the
+ * box writes comments on that video until Back to chat (owner, 2026-12-10: open = comments, closed = chat; a two-way
+ * "Sends to" switch read as neither). A compact video/version dropdown replaces stacked video pills so
  * the bar stays uncluttered while still letting you switch versions and jump/resolve/delete timecoded comments inline.
  *
  * In feedback mode the box writes on the video on the right, so the dropdown shows that video and picking another one
@@ -367,15 +339,23 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
           }`}
         >
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <SendsTo on onTint />
+            <MessageSquareText className="size-3.5 shrink-0" aria-hidden />
+            <span className="shrink-0 font-semibold [text-shadow:0_1px_1px_rgb(0_0_0/0.2)]">Commenting on</span>
             {currentItem ? (
               <VideoPicker videos={videos} selected={currentItem} onSelect={selectVideo} onTint />
             ) : (
               <span className="min-w-0 flex-1 truncate text-white/95 [text-shadow:0_1px_1px_rgb(0_0_0/0.2)]">
-                {currentCount} comment{currentCount === 1 ? "" : "s"}
+                this video · {currentCount} comment{currentCount === 1 ? "" : "s"}
               </span>
             )}
           </div>
+          <button
+            type="button"
+            onClick={() => setOn(false)}
+            className="shrink-0 rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-black hover:bg-white/90"
+          >
+            Back to chat
+          </button>
         </div>
 
         {showDrawer && (
@@ -437,7 +417,6 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
   return (
     <div className="mx-4 -mb-4 rounded-t-2xl border border-b-0 border-border bg-muted/40 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in">
       <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1">
-        {count !== null && <SendsTo on={false} />}
         {notes > 0 && (
           <label
             className="flex shrink-0 items-center gap-1.5 font-medium"
@@ -459,6 +438,17 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
           </button>
         ) : notes > 0 ? null : (
           <div className="flex min-w-0 flex-1 items-center gap-2">{chatHead}</div>
+        )}
+        {count !== null && (
+          <button
+            type="button"
+            onClick={() => setOn(true)}
+            title="Opens the comment box: what you write there is added to the video's comments, not sent as a chat message"
+            className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-md bg-[color-mix(in_srgb,var(--workspace-tint)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--workspace-tint)] hover:bg-[color-mix(in_srgb,var(--workspace-tint)_22%,transparent)]"
+          >
+            <MessageSquarePlus className="size-3" aria-hidden />
+            Comment on video
+          </button>
         )}
       </div>
       {expanded && (

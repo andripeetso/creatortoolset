@@ -223,7 +223,7 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
               type="button"
               onClick={openFeedback}
               className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[color-mix(in_srgb,var(--workspace-tint)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--workspace-tint)] hover:bg-[color-mix(in_srgb,var(--workspace-tint)_22%,transparent)] dark:text-white"
-              title="Open this video in feedback mode"
+              title="Comment on this video"
             >
               <MessageSquarePlus className="size-3" aria-hidden />
               <span>Comment</span>

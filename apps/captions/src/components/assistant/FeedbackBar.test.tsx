@@ -92,15 +92,16 @@ describe("FeedbackBar multi-video feedback strip", () => {
     const el = renderBar(withReplaced);
     expect(el.textContent).toContain("3 open");
     expect(el.querySelector('[title*="across 2 videos"]')).not.toBeNull();
-    // one plain line until it is unrolled, led by where the box sends: the chat
-    const sendsTo = () => [...el.querySelectorAll<HTMLButtonElement>('[aria-label="Sends to"] button')];
-    expect(sendsTo().map((b) => [b.textContent, b.getAttribute("aria-checked")])).toEqual([["Chat", "true"], ["Video comments", "false"]]);
-    // picking the other one turns the box into the video's comment box, and back
-    act(() => sendsTo()[1]!.click());
+    // one plain line until it is unrolled; closed, the box is the chat's and the line offers the comment box
+    const press = (label: string) => act(() => [...el.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+    expect(el.textContent).not.toContain("Commenting on");
+    // open = the box writes comments on the video, and says so; Back to chat closes it
+    press("Comment on video");
     expect(useFeedback.getState().on).toBe(true);
-    expect(sendsTo().map((b) => b.getAttribute("aria-checked"))).toEqual(["false", "true"]);
-    act(() => sendsTo()[0]!.click());
+    expect(el.textContent).toContain("Commenting on");
+    press("Back to chat");
     expect(useFeedback.getState().on).toBe(false);
+    expect(el.textContent).not.toContain("Commenting on");
     expect(el.querySelector('button[aria-label="Switch video"]')).toBeNull();
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     // unrolling shows one dropdown instead of a stack of pills
@@ -114,7 +115,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
   it("offers Send with comments wherever open comments would go with a chat message, and an unticked message goes without them", () => {
     // no Review video open: the chat's own open comments still go to the AI, so the tick shows (and nothing about where it sends)
     const el = renderBar(msgWithCuts, 2);
-    expect(el.querySelector('[aria-label="Sends to"]')).toBeNull();
+    expect(el.textContent).not.toContain("Comment on video");
     const tick = el.querySelector<HTMLButtonElement>('label button[role="checkbox"]')!;
     expect(tick.parentElement!.textContent).toBe("Send with 2 open comments");
     expect(tick.getAttribute("aria-checked")).toBe("true");
@@ -171,7 +172,8 @@ describe("FeedbackBar multi-video feedback strip", () => {
 
     const el = renderBar(msgWithCuts);
     // Header uses a compact video selector dropdown instead of stacked pills
-    expect(el.querySelector('[aria-label="Sends to"] [aria-checked="true"]')?.textContent).toBe("Video comments");
+    expect(el.textContent).toContain("Commenting on");
+    expect(el.textContent).toContain("Back to chat");
     expect(el.querySelector('button[aria-label="Switch video"]')?.textContent).toContain("Version A");
     // Compact drawer header does not repeat the full video title under the dropdown
     expect(el.textContent).not.toContain("Campaign – Video 2 · Draft 2 · Version A");
@@ -220,7 +222,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(el.textContent).not.toContain("Loading feedback");
   });
 
-  it("re-opens and animates a newly added comment even if the list was collapsed, and folds back on switching to Chat", async () => {
+  it("re-opens and animates a newly added comment even if the list was collapsed, and folds back on Back to chat", async () => {
     const base = {
       asset: "a1",
       n: 2,
@@ -269,7 +271,8 @@ describe("FeedbackBar multi-video feedback strip", () => {
       useFeedback.setState({ on: false, added: null });
     });
     expect(el.textContent).not.toContain("Fresh feedback");
-    expect(el.querySelector('[aria-label="Sends to"] [aria-checked="true"]')?.textContent).toBe("Chat");
+    expect(el.textContent).toContain("Comment on video");
+    expect(el.textContent).not.toContain("Back to chat");
     expect(el.querySelector('button[aria-label="Switch video"]')).toBeNull();
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     expect(el.querySelector('button[aria-label="Switch video"]')).not.toBeNull();
