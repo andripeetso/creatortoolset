@@ -114,6 +114,9 @@ const start = async (id: string, extra: Record<string, unknown> = {}) => {
   return { status: r.status, body: JSON.parse(text) as { compare?: View; error?: string } };
 };
 const sideOf = (v: View, title: string) => v.sides.find((s) => s.markdown?.includes(title))!.label as "A" | "B";
+// The run's own bookkeeping ends a moment after both sides read as done, and a pick in that moment is told "Still
+// writing" (409). On a busy machine a test's pick landed there (12-10): a pick that is meant to go through waits it out.
+const pick = (id: string, body: unknown, workspace?: string) => until(async () => call("POST", `/api/x/compare/sessions/${id}/pick`, body, workspace), (r) => r.status !== 409);
 
 beforeEach(() => {
   relay.calls = [];
@@ -151,7 +154,7 @@ describe("Compare", () => {
     await start(id);
     const done = await finished(id);
     const side = sideOf(done, "Walk after lunch.");
-    const r = await call("POST", `/api/x/compare/sessions/${id}/pick`, { side });
+    const r = await pick(id, { side });
     expect(r.status).toBe(200);
     const after = ((await r.json()) as { compare: View }).compare;
     expect(after.picked).toBe(side);
@@ -183,7 +186,7 @@ describe("Compare", () => {
     const id = session();
     await start(id);
     const done = await finished(id);
-    expect((await call("POST", `/api/x/compare/sessions/${id}/pick`, { side: sideOf(done, "Stretch every morning.") })).status).toBe(200);
+    expect((await pick(id, { side: sideOf(done, "Stretch every morning.") })).status).toBe(200);
     const docs = (await (await call("GET", `/api/workshop/sessions/${id}/docs`)).json()) as Array<{ kind: string; title: string }>;
     expect(docs.filter((d) => d.title === "Stretch daily")).toHaveLength(1);
     expect(docs.map((d) => d.kind).sort()).toEqual(["free", "notes"]);
@@ -196,7 +199,7 @@ describe("Compare", () => {
     const tallyBefore = await (await call("GET", "/api/x/compare/tally")).text();
     await start(id);
     await finished(id);
-    const r = await call("POST", `/api/x/compare/sessions/${id}/pick`, { side: null });
+    const r = await pick(id, { side: null });
     expect(r.status).toBe(200);
     expect(((await r.json()) as { compare: View }).compare.picked).toBe("neither");
     expect(await (await call("GET", `/api/workshop/sessions/${id}/drafts`)).json()).toEqual([]);
@@ -216,7 +219,7 @@ describe("Compare", () => {
     for (const text of seen) expect(text).not.toMatch(NAMES);
     const ok = done.sides.find((s) => s.status === "ready")!;
     expect((await call("POST", `/api/x/compare/sessions/${id}/pick`, { side: failed.label })).status).toBe(400);
-    const r = await call("POST", `/api/x/compare/sessions/${id}/pick`, { side: ok.label });
+    const r = await pick(id, { side: ok.label });
     expect(r.status).toBe(200);
     // after the pick the sentence is the AI's own
     expect(((await r.json()) as { compare: View }).compare.sides.find((s) => s.label === failed.label)!.error).toContain("Codex (Mac) is not signed in");
@@ -256,7 +259,7 @@ describe("Compare", () => {
     const id = session();
     await start(id);
     const done = await finished(id);
-    await call("POST", `/api/x/compare/sessions/${id}/pick`, { side: sideOf(done, "Stretch every morning.") });
+    await pick(id, { side: sideOf(done, "Stretch every morning.") });
     const kept = JSON.parse(readFileSync(file, "utf8")) as { compares: Array<{ sessionId: string }>; picks: Array<{ name: string; kind: string }> };
     expect(kept.picks).toHaveLength(PICKS_MAX);
     expect(kept.picks[0]).toMatchObject({ name: "Claude (work)", kind: "free" });
@@ -281,7 +284,7 @@ describe("Compare", () => {
     await start(id);
     await finished(id);
     expect(relay.calls.map((c) => c.system + c.user)).toEqual([generated.system + generated.user, generated.system + generated.user]);
-    await call("POST", `/api/x/compare/sessions/${id}/pick`, { side: null });
+    await pick(id, { side: null });
     relay.calls = [];
     relay.answer.agent = plan("Agent", "Stretch at noon.");
     await start(id, { b: { instance: "agent", model: "local", effort: "high" } });
@@ -321,7 +324,7 @@ describe("Compare", () => {
       const id = session();
       await start(id);
       const done = await finished(id);
-      expect((await call("POST", `/api/x/compare/sessions/${id}/pick`, { side: sideOf(done, title) }, workspace)).status).toBe(200);
+      expect((await pick(id, { side: sideOf(done, title) }, workspace)).status).toBe(200);
     };
     await pickIn(tiny, "Walk after lunch.");
     await pickIn(homes, "Stretch every morning.");

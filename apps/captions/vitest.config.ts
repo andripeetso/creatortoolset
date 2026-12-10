@@ -113,7 +113,7 @@ export default defineConfig({
     // a Mac running the suite is usually also running the apps people use: leave it half its cores (Linux and CI keep all)
     maxWorkers: process.platform === "darwin" ? "50%" : undefined,
     globalSetup: "./vitest.tmp.ts",
-    setupFiles: ["./vitest.server-work.ts", "./vitest.cleanup.ts"],
+    setupFiles: ["./vitest.server-work.ts", "./vitest.shared-disk.ts"],
     // No free-disk reserve in tests: the test machine's temp disk may be a small one that other runs fill (a /tmp in
     // memory), and the 20 GB default then refused every file saved to the Media Library. The reserve's own tests
     // (api/library/routes.test.ts) set it themselves. No cut model (api/library/cuts.ts): a test machine with a graphics
