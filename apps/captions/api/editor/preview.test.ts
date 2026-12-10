@@ -1514,12 +1514,12 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(readDraft(withVoice.id, "v1")?.audioQcRetried).toBeUndefined();
   }, 60_000);
 
-  it("fixAudioIssues CLIPPING falls back to A1 when non-voice clips are already clamped at -40 dB", async () => {
+  it("fixAudioIssues CLIPPING falls back to A1 when non-voice clips are already clamped at -60 dB", async () => {
     const { fixAudioIssues } = await import("./critique");
     const tl = timeline();
     tl.tracks.A2 = {
       name: "Music",
-      items: [{ src: "ver_a", in: 0, len: 30, rec: 0, gainDb: -40 }],
+      items: [{ src: "ver_a", in: 0, len: 30, rec: 0, gainDb: -60 }],
     };
     const fixed = fixAudioIssues(tl, {
       integratedLufs: -12,
@@ -1532,7 +1532,7 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
       unchecked: false,
     });
     expect(fixed.changed).toBe(true);
-    expect(fixed.timeline.tracks.A2?.items[0]?.gainDb).toBe(-40);
+    expect(fixed.timeline.tracks.A2?.items[0]?.gainDb).toBe(-60);
     expect(fixed.timeline.tracks.A1.items[0]?.gainDb).toBeLessThan(0);
   });
 
