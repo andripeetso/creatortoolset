@@ -1980,7 +1980,7 @@ function Header({
             <DropdownMenuItem key={v.n} onClick={() => pickVersion(v.n)} className="flex items-center gap-2">
               <span className="shrink-0 font-medium">{versionLabel(v)}</span>
               {/* a cut's file name only repeats the label; its time tells two saves of one draft apart */}
-              <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{cutOf(v.name) ? whenSaid(v.createdAt) : v.name}</span>
+              <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{cutOf(v.name) || v.draft ? whenSaid(v.createdAt) : v.name}</span>
               {v.captioned && <CC />}
               {v.removed && <span className="text-[10px] text-zinc-500" title="Video deleted to save space">No file</span>}
               {v.notBlurred && <span className="text-[10px] text-amber-300">Not blurred yet</span>}

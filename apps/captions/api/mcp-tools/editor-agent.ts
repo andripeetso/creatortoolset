@@ -660,7 +660,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_patch",
       description:
-        "Change a version's cut without making it again across unified V1..V9 and A1..A9 tracks: supports add (any V1..V9/A1..A9, including on blank timelines), remove, head, tail, move, reorder (V1 index), slip, split, track, copy_of, take, speed (0.25..4), zoom (0.05..10), pan, tilt, rot (-360..360), opacity (0..1), crop (4-edge [l,t,r,b] or V1 WindowCrop), fade_in, fade_out, trans, gain/gainDb (-60..12), and off. Optional sources (auto-collected from add/take when omitted) and render (default true; pass false to stage before editor_render). All edits apply atomically or none.",
+        "Change a version's cut without making it again across unified V1..V9 and A1..A9 tracks: supports add (any V1..V9/A1..A9, including on blank timelines), remove, head, tail, move, reorder (V1 index), slip, split, track, copy_of, take, speed (0.25..4), zoom (0.05..10), pan, tilt, rot (-360..360), opacity (0..1), crop (4-edge [l,t,r,b] or V1 WindowCrop), fade_in, fade_out, trans, gain/gainDb (-60..12), and off. Optional sources (auto-collected from add/take when omitted) and render (default true; pass false to stage before editor_render). All edits apply atomically or none. To take out something said (a repeated line, a mistake), remove or trim its clip, picture and voice together: never mute a talking clip and leave its picture running, which plays as dead silence.",
       inputSchema: {
         type: "object",
         properties: { edit, version, edits: { type: "array", items: { type: "object" } }, sources: { type: "array", items: str }, render: renderOpt },
