@@ -147,32 +147,42 @@ const savedSort = (): ReviewSort => {
 const byName = (x: { name: string }, y: { name: string }) => x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" });
 const activeAt = (a: ReviewAsset) => a.updatedAt ?? a.createdAt;
 
+/** A video turned down: out of In progress and Finished, kept under Rejected. */
+export const isRejected = (a: ReviewAsset) => a.approval.status === "rejected";
+/** Nothing left to do on it: finished, or turned down. A project of only such videos is a finished one. */
+export const putAway = (a: ReviewAsset) => isFinished(a) || isRejected(a);
+
 /**
- * What the folders view lists: the projects (top level only) and the videos, for the tab (`done`: Finished), the open
- * project, the search and the sort. A search at the top level finds videos in every project too, and a project by its
- * name. Recent: the server's order for videos (newest activity first), a project by its newest video, else when it was
- * made. Inside a project the finished ones go last. A video whose project is gone shows at the top level.
+ * What the folders view lists: the projects (top level only) and the videos, for the tab (`done`: Finished;
+ * `rejected`: the videos turned down, from every project, and no projects), the open project, the search and the sort.
+ * A search at the top level finds videos in every project too, and a project by its name. Recent: the server's order
+ * for videos (newest activity first), a project by its newest video, else when it was made. A rejected video shows
+ * under Rejected and inside its project only, never in In progress or Finished (one turned down kept coming back
+ * among the videos still to do). Inside a project the finished and rejected ones go last. A video whose project is
+ * gone shows at the top level.
  */
 export function reviewListing(
   assets: ReviewAsset[] | null,
   projects: ReviewProject[],
-  at: { project?: string; done: boolean; q: string; sort: ReviewSort },
+  at: { project?: string; done: boolean; rejected?: boolean; q: string; sort: ReviewSort },
 ): { projects: ReviewProject[]; videos: ReviewAsset[] | null } {
   const ids = new Set(projects.map((p) => p.id));
   const folderOf = (a: ReviewAsset) => (a.projectId && ids.has(a.projectId) ? a.projectId : undefined);
   const hit = (name: string) => !at.q || name.toLowerCase().includes(at.q);
   const inside = (p: ReviewProject) => assets?.filter((a) => folderOf(a) === p.id) ?? [];
-  const finished = (p: ReviewProject) => inside(p).length > 0 && inside(p).every(isFinished);
+  const finished = (p: ReviewProject) => inside(p).length > 0 && inside(p).every(putAway);
   const projectAt = (p: ReviewProject) => Math.max(p.createdAt, ...inside(p).map(activeAt));
+  const tab = (a: ReviewAsset) => (at.rejected ? isRejected(a) : !isRejected(a) && (at.q ? true : !folderOf(a)) && isFinished(a) === at.done);
   return {
-    projects: at.project
-      ? []
-      : projects.filter((p) => finished(p) === at.done && hit(p.name)).sort(at.sort === "name" ? byName : (x, y) => projectAt(y) - projectAt(x)),
+    projects:
+      at.project || at.rejected
+        ? []
+        : projects.filter((p) => finished(p) === at.done && hit(p.name)).sort(at.sort === "name" ? byName : (x, y) => projectAt(y) - projectAt(x)),
     videos:
       assets
-        ?.filter((a) => (at.q && !at.project ? true : folderOf(a) === at.project) && (!!at.project || isFinished(a) === at.done) && (hit(a.name) || hit(assetTitle(a.name))))
+        ?.filter((a) => (at.project ? folderOf(a) === at.project : tab(a)) && (hit(a.name) || hit(assetTitle(a.name))))
         .sort((x, y) => (at.sort === "name" ? byName(x, y) : 0))
-        .sort((x, y) => (at.project ? +isFinished(x) - +isFinished(y) : 0)) ?? null,
+        .sort((x, y) => (at.project ? +putAway(x) - +putAway(y) : 0)) ?? null,
   };
 }
 
@@ -225,24 +235,26 @@ export default function ReviewPage() {
   const trash = !project && params.get("trash") === "1";
   // the top level shows what's in progress; marked finished = Finished
   const done = !project && !trash && params.get("done") === "1";
+  const rejected = !project && !trash && !done && params.get("rejected") === "1";
   // a video whose project is gone shows at the top level
   const folderOf = (a: ReviewAsset) => projects.find((p) => p.id === a.projectId)?.id;
   const finished = (p: ReviewProject) => {
     const inside = assets?.filter((a) => folderOf(a) === p.id) ?? [];
-    return inside.length > 0 && inside.every(isFinished);
+    return inside.length > 0 && inside.every(putAway);
   };
   const q = find.trim().toLowerCase();
-  const { projects: listedProjects, videos: listed } = reviewListing(assets, projects, { project: project?.id, done, q, sort });
+  const { projects: listedProjects, videos: listed } = reviewListing(assets, projects, { project: project?.id, done, rejected, q, sort });
   // what is on screen: scrolled away from the top, the cards keep their places and a new video waits up there;
   // with the top in sight it comes in and the others slide over (lib/steady-list). Picks belong to the search they
   // were made in; another search or sort is another list.
-  const where = `${project?.id}|${trash}|${done}|${q}`;
+  const where = `${project?.id}|${trash}|${done}|${rejected}|${q}`;
   const grid = useRef<HTMLDivElement>(null);
   const cards = useSteadyList<ReviewProject | ReviewAsset>([...listedProjects, ...(listed ?? [])], grid, { scope: `${where}|${sort}` });
   const shownProjects = cards.filter((c): c is ReviewProject => !("versions" in c));
   const shown = listed && cards.filter((c): c is ReviewAsset => "versions" in c);
   const doneCount =
-    projects.filter(finished).length + (assets?.filter((a) => !folderOf(a) && isFinished(a)).length ?? 0);
+    projects.filter(finished).length + (assets?.filter((a) => !folderOf(a) && isFinished(a) && !isRejected(a)).length ?? 0);
+  const rejectedCount = assets?.filter(isRejected).length ?? 0;
 
   // Thumbnails fade in top to bottom: a picture may show once every picture above it has loaded. The page preloads
   // them in list order (the browser's own order is not the list's); the cards get the set that may show now.
@@ -538,8 +550,10 @@ export default function ReviewPage() {
         {!project && !trash && (
           <nav className="mb-5 flex gap-1 text-sm">
             {[
-              { label: "In progress", to: "/review", on: !done },
+              { label: "In progress", to: "/review", on: !done && !rejected },
               { label: "Finished", to: "/review?done=1", on: done, count: doneCount },
+              // only once something was turned down
+              ...(rejectedCount || rejected ? [{ label: "Rejected", to: "/review?rejected=1", on: rejected, count: rejectedCount }] : []),
             ].map((t) => (
               <Link
                 key={t.to}
@@ -585,9 +599,9 @@ export default function ReviewPage() {
           )
         ) : q && shown.length === 0 && shownProjects.length === 0 ? (
           <p className="mt-16 text-center text-sm text-zinc-500">No matches</p>
-        ) : done && shown.length === 0 && shownProjects.length === 0 ? (
+        ) : (done || rejected) && shown.length === 0 && shownProjects.length === 0 ? (
           <p className="mt-16 text-center text-sm text-zinc-500">
-            No finished videos
+            {rejected ? "No rejected videos" : "No finished videos"}
           </p>
         ) : editable && shown.length === 0 && uploads.length === 0 && (project || shownProjects.length === 0) ? (
           <button

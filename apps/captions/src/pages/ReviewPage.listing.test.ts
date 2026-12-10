@@ -21,6 +21,19 @@ const assets = [
 const names = (r: ReturnType<typeof reviewListing>) => [...r.projects.map((p) => `[${p.name}]`), ...(r.videos ?? []).map((v) => v.name)];
 
 describe("Review's folders view listing", () => {
+  it("a rejected video leaves In progress and Finished for Rejected, and stays in its project, last", () => {
+    const out = (a: A): A => ({ ...a, approval: { status: "rejected" } }) as A;
+    const list = assets.map((a) => (a.id === "v1" || a.id === "v4" || a.id === "v6" ? out(a) : a));
+    const all = (at: Partial<Parameters<typeof reviewListing>[2]>) => names(reviewListing(list, projects, { done: false, q: "", sort: "recent", ...at }));
+    expect(all({})).toEqual(["[Bath time tips]", "[Attic]", "Zebra loose", "Orphan"]);
+    // a project whose videos are all finished or rejected is a finished one
+    expect(all({ done: true })).toEqual(["[Rolling practice]"]);
+    expect(all({ rejected: true })).toEqual(["Crawl loose", "Roll B", "Done loose"]);
+    expect(all({ project: "new" })).toEqual(["Roll A", "Roll B"]);
+    // a search of In progress does not bring one back
+    expect(all({ q: "loose" })).toEqual(["Zebra loose"]);
+  });
+
   it("Recent: projects by their newest video (an empty one by when it was made), then the loose videos as the server sent them", () => {
     expect(names(reviewListing(assets, projects, { done: false, q: "", sort: "recent" }))).toEqual([
       "[Bath time tips]", // newest video 80
