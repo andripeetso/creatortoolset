@@ -10,6 +10,7 @@ import { useFeedback } from "@/lib/review-feedback";
 const { confirmDialogMock } = vi.hoisted(() => ({ confirmDialogMock: vi.fn(async () => true) }));
 vi.mock("@/lib/dialogs", () => ({ confirmDialog: confirmDialogMock }));
 
+import { turnOf } from "./AssistantDock";
 import { FeedbackBar, chatFeedbackVideos, shortenTitles } from "./FeedbackBar";
 import { VideoCards } from "./VideoCard";
 
@@ -24,17 +25,17 @@ function Where() {
   return <output hidden>{at.pathname + at.search}</output>;
 }
 
-const renderBar = (messages?: AssistantMessage[]) => {
+const renderBar = (messages?: AssistantMessage[], notes?: number) => {
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(<MemoryRouter><FeedbackBar messages={messages} /><Where /></MemoryRouter>));
+  act(() => root!.render(<MemoryRouter><FeedbackBar messages={messages} notes={notes} /><Where /></MemoryRouter>));
   return host;
 };
 
 afterEach(() => {
   if (root) act(() => root!.unmount());
   host?.remove();
-  useFeedback.setState({ count: null, current: null, on: false, slot: null, rev: 0, added: null });
+  useFeedback.setState({ count: null, current: null, on: false, slot: null, rev: 0, added: null, withComments: true });
   useChatMode.setState({ on: false, page: true, bare: false });
   confirmDialogMock.mockReset().mockResolvedValue(true);
   vi.unstubAllGlobals();
@@ -108,6 +109,21 @@ describe("FeedbackBar multi-video feedback strip", () => {
     act(() => trigger.click());
     const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].map((b) => b.textContent);
     expect(options).toEqual(["Version A2", "Version B1", "Version CNeeds review"]);
+  });
+
+  it("offers Send with comments wherever open comments would go with a chat message, and an unticked message goes without them", () => {
+    // no Review video open: the chat's own open comments still go to the AI, so the tick shows (and nothing about where it sends)
+    const el = renderBar(msgWithCuts, 2);
+    expect(el.querySelector('[aria-label="Sends to"]')).toBeNull();
+    const tick = el.querySelector<HTMLButtonElement>('label button[role="checkbox"]')!;
+    expect(tick.parentElement!.textContent).toBe("Send with 2 open comments");
+    expect(tick.getAttribute("aria-checked")).toBe("true");
+    expect(turnOf({ text: "hi" })).toEqual({ text: "hi" });
+    act(() => tick.click());
+    expect(tick.getAttribute("aria-checked")).toBe("false");
+    expect(useFeedback.getState().withComments).toBe(false);
+    // what the box queues while it is off (AssistantDock send) is posted as comments: false
+    expect(turnOf({ text: "hi", plain: true })).toEqual({ text: "hi", comments: false });
   });
 
   it("skips rejected drafts unless open on the right, and preserves draft numbers on fallback current videos", () => {

@@ -56,6 +56,8 @@ export interface AssistantMessage {
   /** A reply a usage limit stopped (status "error"): `until` is when the limit resets (absent: it didn't say), `resume`
    *  that the chat carries on by itself then ("Continue where you left off.", POST /chats/:id/limit). */
   limit?: { until?: number; resume?: true };
+  /** A user message sent with the box's "Send with comments" tick off: its reply is not told the open Review comments. */
+  noComments?: true;
   /** A user message the app sent for them: work the chat started failed, and the chat answers that by itself (api/assistant.ts wake). */
   woke?: true;
   /** A server-initiated prompt turn (e.g. revisePrompt, directorPass): not typed by the human, so the UI can render it cleanly. */
@@ -244,6 +246,8 @@ export interface AssistantTurnInput {
   later?: true;
   /** Retry: the chat's last question is asked again in place, its failed reply dropped, instead of a new message. */
   again?: true;
+  /** false: this message goes without the user's open Review comments (the box's "Send with comments" tick, `openNotes` on the view). */
+  comments?: false;
   /**
    * Ids of the caller's own Media Library uploads (POST /api/library/here/uploads, the iPhone app's upload road) for the
    * files sent with the message: each is a Media Library add (AssistantAdd). The message is saved at once and its reply
@@ -410,6 +414,8 @@ export interface AssistantView {
   /** This server takes a message's files as Media Library uploads (the turn's `uploads`) and holds the reply until each
    *  is ready. Absent on older servers: there a client sends them as `files`. */
   adds?: true;
+  /** How many of the user's open Review comments go to the AI with a message of this chat (api/assistant.ts openNotes); absent: none. */
+  openNotes?: number;
   /** The chat is put away until this time (ms; POST /chats/:id/snooze), as AssistantChat.snoozed. */
   snoozed?: number;
   /** The workspace the chat works in, once its first message has set it (AssistantChat.workspace). */

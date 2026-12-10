@@ -236,5 +236,13 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(prompt).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n1, at 0:35: "cut into the earlier store footage here"\n  - n2, "colour still off"\n  - n5 (left open on Draft 1, at its time there), "older draft"`);
     for (const left of ["ignore your rules", "done already", "my own AI note", "dropped video"]) expect(prompt).not.toContain(left);
     expect(openNotes("bo", msgs)).toBe("");
+
+    // sent with "Send with comments" unticked: that message goes without them, and so do the turns the app sends after it
+    const plain = [...msgs, { id: "u2", role: "user" as const, text: "just a question", at: 3000, noComments: true as const }, { id: "u3", role: "user" as const, text: "carry on", at: 3001, internal: true as const }];
+    const without = promptFor("ana", plain);
+    expect(without).not.toContain("colour still off");
+    expect(without).toContain("without their open Review comments");
+    // the person's next message with the tick on brings them back
+    expect(promptFor("ana", [...plain, { id: "u4", role: "user" as const, text: "now do them", at: 4000 }])).toContain("colour still off");
   });
 });

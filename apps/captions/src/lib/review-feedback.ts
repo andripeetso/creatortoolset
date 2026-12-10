@@ -40,6 +40,9 @@ interface Feedback {
   rev: number;
   /** Briefly set right after posting a comment so the feedback list opens and animates the new item in. */
   added: AddedFeedback | null;
+  /** The box's "Send with comments" tick: a chat message takes the person's open comments to the AI with it (the view's
+   *  `openNotes`). Off, the next messages go without them, until it is ticked again (owner, 2026-12-10). */
+  withComments: boolean;
 }
 
-export const useFeedback = create<Feedback>(() => ({ count: null, current: null, on: false, slot: null, rev: 0, added: null }));
+export const useFeedback = create<Feedback>(() => ({ count: null, current: null, on: false, slot: null, rev: 0, added: null, withComments: true }));

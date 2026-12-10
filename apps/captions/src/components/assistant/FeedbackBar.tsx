@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { Check, ChevronDown, ChevronRight, ChevronsUpDown, MessageSquareText } from "lucide-react";
 import type { AssistantMessage, CutState } from "@contracts/assistant";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useChatMode, washTo } from "@/lib/chat-mode";
@@ -247,9 +248,10 @@ function VideoPicker({
 }
 
 /**
- * Over the message box only while a Review video stands beside the chats (owner, 2026-12-10: plain chatting shows no
- * comments; the cut cards keep theirs). It leads with the Sends to switch (chat, or that video's comments), then one
- * plain neutral line until unrolled or feedback mode is on. A compact video/version dropdown replaces stacked video pills so
+ * Over the message box while a Review video stands beside the chats, or while the person's open comments would go to the
+ * AI with a chat message (`notes`: the server's own count of them). It says where the box sends (the Sends to switch:
+ * chat, or that video's comments) and what goes with it (the Send with comments tick, per message), then stays one plain
+ * neutral line until unrolled or feedback mode is on (owner, 2026-12-10). A compact video/version dropdown replaces stacked video pills so
  * the bar stays uncluttered while still letting you switch versions and jump/resolve/delete timecoded comments inline.
  *
  * In feedback mode the box writes on the video on the right, so the dropdown shows that video and picking another one
@@ -258,11 +260,12 @@ function VideoPicker({
  * Feedback mode wears the workspace's colour through --workspace-tint (index.css): the chat side turns the violet
  * classes grey (tailwind.config.js), and this mode has to stand out.
  */
-export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
+export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessage[]; notes?: number }) {
   const count = useFeedback((s) => s.count);
   const current = useFeedback((s) => s.current);
   const on = useFeedback((s) => s.on);
   const added = useFeedback((s) => s.added);
+  const withComments = useFeedback((s) => s.withComments);
   const [pickedKey, setPickedKey] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
   const [unrolled, setUnrolled] = useState(false);
@@ -317,7 +320,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
     }
   }, [currentKey]);
 
-  if (count === null) return null;
+  if (count === null && !notes) return null;
 
   const canUnroll = videos.length > 0 && (videos.length > 1 || totalComments > 0);
   const currentCount = currentItem?.comments ?? count ?? 0;
@@ -433,8 +436,17 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
 
   return (
     <div className="mx-4 -mb-4 rounded-t-2xl border border-b-0 border-border bg-muted/40 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in">
-      <div className="flex min-h-6 items-center gap-2">
-        <SendsTo on={false} />
+      <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1">
+        {count !== null && <SendsTo on={false} />}
+        {notes > 0 && (
+          <label
+            className="flex shrink-0 items-center gap-1.5 font-medium"
+            title="Your open comments on this chat's videos go to the assistant with the message, as things to do on the next draft. Unticked, the message goes without them"
+          >
+            <Checkbox className="size-3.5 [&_svg]:size-3" checked={withComments} onCheckedChange={(v) => useFeedback.setState({ withComments: v === true })} />
+            Send with {notes} open comment{notes === 1 ? "" : "s"}
+          </label>
+        )}
         {canUnroll ? (
           <button
             type="button"
@@ -443,9 +455,9 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
             className="flex min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
           >
             {unrolled ? <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden /> : <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />}
-            {chatHead}
+            {notes > 0 ? <span className="text-muted-foreground">{unrolled ? "Hide" : "Show"}</span> : chatHead}
           </button>
-        ) : (
+        ) : notes > 0 ? null : (
           <div className="flex min-w-0 flex-1 items-center gap-2">{chatHead}</div>
         )}
       </div>
