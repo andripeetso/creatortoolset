@@ -43,9 +43,10 @@ const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
  * Community → Skills: one list of every skill, each tagged with where it is used. The person's own first (tag, switch,
  * projects, edit, publish, remove), then the ones their packs and the server's plug-ins bring (a source line and a
  * switch). An Editor skill has no switch: an editing style picks it. A file dropped on the list opens Add with its
- * text in the fields. A tool's page in Settings → Tools lists only its own places (`places`).
+ * text in the fields: `className` gives that drop its room where the list is the whole page. A tool's page in Settings →
+ * Tools lists only its own places (`places`).
  */
-export function SkillsView({ places = SKILL_PLACES }: { places?: readonly SkillPlace[] } = {}) {
+export function SkillsView({ places = SKILL_PLACES, className }: { places?: readonly SkillPlace[]; className?: string } = {}) {
   // own: this window's saves read the list again too, and a pack installed here brings its skills
   const data = useCachedLoad<{ skills: Skill[]; shared?: SharedSkill[] }>("/api/skills", listSkills, { topic: ["skills", "packs"], own: true });
   const [editing, setEditing] = useState<{ skill?: Skill; draft?: SkillDraft } | null>(null);
@@ -80,7 +81,7 @@ export function SkillsView({ places = SKILL_PLACES }: { places?: readonly SkillP
         }}
         onDragLeave={() => setOver(false)}
         onDrop={drop}
-        className={cn("rounded-lg", over && "outline-dashed outline-2 outline-offset-4 outline-ring")}
+        className={cn("rounded-lg", className, over && "outline-dashed outline-2 outline-offset-4 outline-ring")}
       >
         <Section
           title="Skills"
@@ -121,14 +122,14 @@ export function SkillsView({ places = SKILL_PLACES }: { places?: readonly SkillP
 
 /** A skill's name with the tag that says where it is used. */
 const named = (name: string, tag?: string) => (
-  <>
-    {name}
+  <span className="flex min-w-0 items-center gap-2">
+    <span className="truncate">{name}</span>
     {tag && (
-      <Badge variant="secondary" className="ml-2 align-middle font-normal">
+      <Badge variant="secondary" className="shrink-0 font-normal">
         {tag}
       </Badge>
     )}
-  </>
+  </span>
 );
 
 function OwnRow({ skill: s, tag, onEdit, onPublish, onChanged }: { skill: Skill; tag?: string; onEdit: () => void; onPublish: () => void; onChanged: () => Promise<void> }) {

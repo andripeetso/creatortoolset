@@ -91,7 +91,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
       <ToolPlugins steps={steps} tool={null} q={q} />
     ) : section === "skills" ? (
       <PageTitleContext.Provider value="Skills">
-        <SkillsView />
+        <SkillsView className="min-h-[60vh]" />
       </PageTitleContext.Provider>
     ) : section === "installed" ? (
       <InstalledView plugins={plugins} folderPlugins={data.folderPlugins} installed={data.installed} updates={data.updates} reload={data.reload} error={data.error} />

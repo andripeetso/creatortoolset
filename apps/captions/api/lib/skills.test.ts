@@ -293,6 +293,11 @@ describe("a person's own skills at the plain places", () => {
     expect(moved.projectIds).toBeUndefined();
     expect(await packInstructions("ana", "workshop.review", "p1", KEY)).toBe("");
     expect((await call<Skill>(`/api/skills/${review.id}`, "PATCH", { place: "assistant", when: "Use for reviews" })).body.place).toBeUndefined();
+    // an editing style's pick is read only while the skill is tagged for the Editor
+    const pick = (await call<Skill>("/api/skills", "POST", { name: "Pick", body: "PICK-OWN", place: "editor.script" })).body;
+    expect(await skillText("ana", [pick.id])).toContain("PICK-OWN");
+    await call(`/api/skills/${pick.id}`, "PATCH", { place: "workshop.review" });
+    expect(await skillText("ana", [pick.id])).toBe("");
   });
 });
 

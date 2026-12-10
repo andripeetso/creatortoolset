@@ -398,7 +398,7 @@ export async function slotSkills(username: string, slot: PackSkillSlot, projectI
 export async function skillText(username: string, ids: string[], projectId?: string | null, run?: { ai: ProviderOpts; tools?: boolean }): Promise<string> {
   // on a computer: the server reads the edit's workspace's skills on the job's own route (work/serve.ts)
   if (onComputer.on) return ask("skillText", ids, projectId ?? null, run ? !!run.tools : null);
-  const picked = (await listSkills(username, projectId)).filter((s) => ids.includes(s.id) && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
+  const picked = (await listSkills(username, projectId)).filter((s) => ids.includes(s.id) && placeOf(s) === "editor.script" && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
   let shared: SharedSkill[] = [];
   if (run && !run.tools && ids.some((id) => /^(pack|plugin):/.test(id))) {
     // packs.ts reads this file for its slots, so it is loaded here when a style names a shared skill
