@@ -206,4 +206,50 @@ describe("a chat's Claude session", () => {
     expect(reopen({ ...kept, failed: 2 }, route("claude", "mac1"), msgs, "r2")).toBeUndefined();
     expect(reopen(kept, route("claude", "mac1"), [...msgs, { id: "r3", role: "assistant", text: "", at: 5, status: "thinking" }] as typeof msgs, "r3")).toBeUndefined();
   });
+
+  it("records the AI provider and model on each reply across model swaps", async () => {
+    const app = (await import("./boot")).default;
+    const { createUser } = await import("./users");
+    const { pairDevice } = await import("./lib/devices");
+    const { saveSettings } = await import("./lib/providers");
+    const { DEFAULT_SETTINGS } = await import("../contracts/providers");
+    createUser("eli", "password1");
+    const mac = pairDevice("eli", "Eli's Mac");
+    await saveSettings(
+      {
+        ...structuredClone(DEFAULT_SETTINGS),
+        instances: [
+          { id: "claude", driver: "claude", name: "Claude Code", enabled: true, device: mac.device.id },
+          { id: "codex", driver: "codex", name: "Codex", enabled: true, device: mac.device.id },
+        ],
+        default: { instance: "claude", model: "claude-opus-5-5", effort: "recommended" },
+      } as never,
+      "eli",
+    );
+    const login = await app.request("/api/auth/login", json({ username: "eli", password: "password1" }));
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const device = { authorization: `Bearer ${mac.token}` };
+    const claim = async () => (await (await app.request("/api/devices/relay/wait", json({ sessions: true }, device))).json()) as Job;
+    const relay = (id: string, what: string, body: unknown) => app.request(`/api/devices/relay/${id}/${what}`, json(body, device));
+    const view = async () => (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as View;
+
+    await app.request("/api/assistant/turn", json({ text: "Turn 1" }, { cookie }));
+    const j1 = await claim();
+    await relay(j1.id, "done", { text: "Answer 1", usage });
+    for (let i = 0; i < 100 && (await view()).messages.at(-1)?.status === "thinking"; i++) await tick(20);
+
+    await app.request(
+      "/api/assistant/turn",
+      json({ text: "Turn 2", ai: { instance: "codex", model: "gpt-6-luna", effort: "high" } }, { cookie }),
+    );
+    const j2 = await claim();
+    await relay(j2.id, "done", { text: "Answer 2", usage });
+    for (let i = 0; i < 100 && (await view()).messages.at(-1)?.status === "thinking"; i++) await tick(20);
+
+    const replies = (await view()).messages.filter((m) => m.role === "assistant");
+    expect(replies.map((r) => r.ai)).toEqual([
+      { instance: "claude", driver: "claude", model: "claude-opus-5-5", name: "Claude Code" },
+      { instance: "codex", driver: "codex", model: "gpt-6-luna", name: "Codex" },
+    ]);
+  });
 });

@@ -31,6 +31,14 @@ import type { SymbolicMeta } from "./closed-manifest";
 /** "none" = no AI connected yet (the dock can't talk), "claude" = Claude Code on a paired Mac (the only one for now), "other" = any other provider. */
 export type AssistantProvider = "none" | "claude" | "other";
 
+/** The AI provider and model that answered a reply, recorded so model swaps show inline in the chat. */
+export interface AssistantMessageAi {
+  instance: string;
+  driver: string;
+  model: string;
+  name?: string;
+}
+
 export interface AssistantMessage {
   id: string;
   /** "note" = something the app recorded, such as a key saved. */
@@ -41,6 +49,8 @@ export interface AssistantMessage {
   status?: "thinking" | "done" | "error";
   /** A reply that failed after streaming partial text (status "error"): the failure line shown below `text` (when absent, `text` itself is the error). */
   error?: string;
+  /** The AI that answered this reply (set when the turn starts and updated on automatic fallback). */
+  ai?: AssistantMessageAi;
   /** A reply: when it began working (one queued or waiting for its videos starts later than `at`). The dock's "Working for" counts from it. */
   started?: number;
   /** A reply a usage limit stopped (status "error"): `until` is when the limit resets (absent: it didn't say), `resume`

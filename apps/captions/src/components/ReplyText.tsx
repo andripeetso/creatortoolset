@@ -119,7 +119,7 @@ export function LinkedText({ text, linkClass = "underline underline-offset-2" }:
     <>
       {linkParts(text).map((p, i) =>
         p.href ? (
-          <a key={i} href={p.href} target="_blank" rel="noreferrer" className={cn("select-text break-all", linkClass)}>
+          <a key={i} href={p.href} target="_blank" rel="noreferrer" className={cn("select-text [overflow-wrap:anywhere]", linkClass)}>
             {p.text}
           </a>
         ) : (

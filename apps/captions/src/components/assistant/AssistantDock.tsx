@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
 import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
@@ -65,6 +65,7 @@ import { CopyButton } from "@/components/workshop/CopyButton";
 import { VideoCards } from "./VideoCard";
 import { ApprovalCards } from "./ApprovalCards";
 import { LimitBanner, LimitNotice } from "./LimitBanner";
+import { CommittedModelSwap, ErrorBox, PendingModelSwap, modelSwapsOf } from "./ChatNotices";
 import { FeedbackBar, FeedbackSlot } from "./FeedbackBar";
 import { useFeedback } from "@/lib/review-feedback";
 import { ActionCard } from "./ActionCard";
@@ -1526,41 +1527,61 @@ export function AssistantDock() {
           </div>
         )}
 
-        {chatting && !empty && (
-          <div className="flex flex-col gap-3">
-            {view.messages.map((m, i, all) => {
-              // the newest reply a usage limit stopped is said by the bar over the message box, older ones by a card in
-              // the chat, never as an error (owner, 11-14: "the inside the chat error makes it feel broken")
-              const quiet = quietLimit(all, i);
-              // the last reply failed or was cut off (a restart, the Mac gone): send the question again in place
-              let askAt = i - 1;
-              while (askAt >= 0 && all[askAt]!.role === "assistant" && all[askAt]!.status === "error") askAt--;
-              const asked = all[askAt];
-              const retry =
-                !quiet && i === all.length - 1 && m.status === "error" && asked?.role === "user" && !thinking && !busy
-                  ? () => void send({ text: asked.text, ...(asked.quote ? { quote: asked.quote } : {}), ...(asked.refs?.length ? { refs: asked.refs } : {}) }, true)
-                  : undefined;
-              // the newest reply's buttons (offer_choices) answer it in one press, until something else is said
-              const choose = i === all.length - 1 && m.status === "done" && m.choices?.length && !thinking && !busy ? chipSend : undefined;
-              // the newest reply asked for a folder (ask_folder): the Mac app's own open panel, and the choice goes as the next message
-              const folder =
-                i === all.length - 1 && m.status === "done" && m.folderAsk && !thinking && !busy && thisMacBridge()
-                  ? () => void chooseFolderOnMac().then((p) => p && submit({ ...EMPTY_DRAFT, folders: [p] }))
-                  : undefined;
-              const branch = m.role === "assistant" && m.status !== "thinking" ? () => void branchFrom(m.id) : undefined;
-              // a reply that waits (for its videos, or for the reply before it) is said under the message it answers
-              // (owner, 2026-11-15: "it should be placed underneath my message"); the server starts the first one
-              // waiting for a reply next, and Steer ends the reply before it now
-              const next = all[i + 1];
-              const waiting =
-                m.role === "user" && next?.wait
-                  ? { text: next.wait.text, onSteer: next.wait.for === "reply" && all.find((x) => x.wait?.for === "reply") === next ? stop : undefined }
-                  : undefined;
-              return <Message key={m.id} m={m} onRetry={retry} onChoose={choose} onFolder={folder} onView={setView} sending={sendState[m.id]} onCancelSend={() => cancelSend(m.id)} onBranch={branch} waiting={waiting} quiet={quiet} served={served} />;
-            })}
-            {notice && <NoticeLine notice={notice} onChip={chipSend} />}
-          </div>
-        )}
+        {chatting && !empty && (() => {
+          const { swaps, lastAi } = modelSwapsOf(view.messages);
+          return (
+            <div className="flex flex-col gap-3">
+              {view.messages.map((m, i, all) => {
+                // the newest reply a usage limit stopped is said by the bar over the message box, older ones by a card in
+                // the chat, never as an error (owner, 11-14: "the inside the chat error makes it feel broken")
+                const quiet = quietLimit(all, i);
+                // the last reply failed or was cut off (a restart, the Mac gone): send the question again in place
+                let askAt = i - 1;
+                while (askAt >= 0 && all[askAt]!.role === "assistant" && all[askAt]!.status === "error") askAt--;
+                const asked = all[askAt];
+                const retry =
+                  !quiet && i === all.length - 1 && m.status === "error" && asked?.role === "user" && !thinking && !busy
+                    ? () =>
+                        void send(
+                          {
+                            chat: view.id,
+                            text: asked.text,
+                            ...(asked.quote ? { quote: asked.quote } : {}),
+                            ...(asked.refs?.length ? { refs: asked.refs } : {}),
+                            ...(view.id in picks ? { ai: picks[view.id] } : {}),
+                          },
+                          true,
+                        )
+                    : undefined;
+                // the newest reply's buttons (offer_choices) answer it in one press, until something else is said
+                const choose = i === all.length - 1 && m.status === "done" && m.choices?.length && !thinking && !busy ? chipSend : undefined;
+                // the newest reply asked for a folder (ask_folder): the Mac app's own open panel, and the choice goes as the next message
+                const folder =
+                  i === all.length - 1 && m.status === "done" && m.folderAsk && !thinking && !busy && thisMacBridge()
+                    ? () => void chooseFolderOnMac().then((p) => p && submit({ ...EMPTY_DRAFT, folders: [p] }))
+                    : undefined;
+                const branch = m.role === "assistant" && m.status !== "thinking" ? () => void branchFrom(m.id) : undefined;
+                // a reply that waits (for its videos, or for the reply before it) is said under the message it answers
+                // (owner, 2026-11-15: "it should be placed underneath my message"); the server starts the first one
+                // waiting for a reply next, and Steer ends the reply before it now
+                const next = all[i + 1];
+                const waiting =
+                  m.role === "user" && next?.wait
+                    ? { text: next.wait.text, onSteer: next.wait.for === "reply" && all.find((x) => x.wait?.for === "reply") === next ? stop : undefined }
+                    : undefined;
+                const swap = swaps.get(i);
+                return (
+                  <Fragment key={m.id}>
+                    {swap && <CommittedModelSwap from={swap.from} to={swap.to} />}
+                    <Message m={m} onRetry={retry} onChoose={choose} onFolder={folder} onView={setView} sending={sendState[m.id]} onCancelSend={() => cancelSend(m.id)} onBranch={branch} waiting={waiting} quiet={quiet} served={served} />
+                  </Fragment>
+                );
+              })}
+              <PendingModelSwap view={view} picked={view.id in picks ? picks[view.id] : undefined} lastAi={lastAi} />
+              {notice && <NoticeLine notice={notice} onChip={chipSend} />}
+            </div>
+          );
+        })()}
 
         {pending && (
           <form
@@ -1587,19 +1608,7 @@ export function AssistantDock() {
           </form>
         )}
 
-        {error && (
-          <div role="alert" className="mt-3 flex items-start gap-2 text-xs text-destructive motion-safe:animate-in motion-safe:fade-in">
-            <span className="min-w-0 flex-1">{error}</span>
-            <button
-              type="button"
-              onClick={() => setError(null)}
-              aria-label="Dismiss error"
-              className="shrink-0 rounded p-0.5 text-destructive/70 transition-colors hover:bg-destructive/10 hover:text-destructive"
-            >
-              <X className="size-3.5" aria-hidden />
-            </button>
-          </div>
-        )}
+        {error && <ErrorBox text={error} onDismiss={() => setError(null)} className="mt-3 motion-safe:animate-in motion-safe:fade-in" />}
         <div ref={bottom} />
         <ScrollToEnd show={away} onClick={toEnd} />
       </div>
@@ -1958,14 +1967,15 @@ export function Message({
     </button>
   );
   const errLine = m.error ?? m.text;
+  const endedAt = (m.started ?? m.at) + (m.took ?? 0);
   if (m.status === "error" && !errLine)
     return (
-      <div>
+      <div className="max-w-[94%]">
         <WorkCards work={m.work} hidden={served} />
         <VideoCards media={m.media} />
         <ApprovalCards approvals={answered(m.approvals)} />
         <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
-        <p className={cn("text-destructive", enter)}>Reply failed</p>
+        <ErrorBox text="Reply failed" at={endedAt} providerReply={!!m.ai} className={enter} />
         {again}
       </div>
     );
@@ -1979,7 +1989,7 @@ export function Message({
       <Steps steps={steps.map((label) => ({ label }))} working={working && !!steps.length} took={m.took} />
       <WorkCards work={m.work} hidden={served} />
       <VideoCards media={m.media} />
-      {/* a used-up plan is a wait, said by a card (the newest only in the bar over the message box: quiet); a real failure in red */}
+      {/* a used-up plan is a wait, said by a card (the newest only in the bar over the message box: quiet); a real failure is boxed */}
       {m.status === "error" ? (
         <>
           {m.error && m.text.trim() && (
@@ -1994,9 +2004,12 @@ export function Message({
               <LimitNotice said={errLine} until={m.limit?.until} />
             </div>
           ) : (
-            <p className={cn("whitespace-pre-line", m.error && m.text.trim() && "mt-2", "text-destructive")}>
-              <LinkedText text={errLine} />
-            </p>
+            <ErrorBox
+              text={errLine}
+              at={endedAt}
+              providerReply={!!m.ai}
+              className={cn(m.error && m.text.trim() && "mt-2")}
+            />
           )}
         </>
       ) : (

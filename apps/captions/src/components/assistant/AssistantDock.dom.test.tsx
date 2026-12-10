@@ -483,3 +483,51 @@ it("never leaves it when a first effect runs twice (the dev server), with a new 
   expect(useWorkspace.getState().currentProjectId).toBe("ws_here");
   expect(shown).not.toContain("ws_other"); // not for a moment: a page of one workspace leaves when the window does
 });
+
+it("renders boxed provider errors and inline model swap dividers between turns", async () => {
+  useChatMode.setState({ on: true });
+  const claude = { instance: "claude", driver: "claude", model: "claude-opus-5-5", name: "Claude Code" };
+  const opencode = { instance: "opencode", driver: "opencode", model: "google-ai-plan/gemini-4-neon", name: "OpenCode" };
+  const view = {
+    id: "c-swap",
+    provider: "claude",
+    aiName: "OpenCode",
+    tools: true,
+    ai: { instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "recommended" },
+    defaultAi: { instance: "claude", model: "claude-opus-5-5", effort: "recommended" },
+    messages: [
+      { id: "u1", role: "user", text: "First turn", at: 1 },
+      {
+        id: "r1",
+        role: "assistant",
+        text: "Claude on the Mac: Claude: Claude Code can't use your Claude subscription · Pay at https://claude.ai/settings/billing",
+        at: 2,
+        status: "error",
+        ai: claude,
+      },
+      { id: "u2", role: "user", text: "Continue on Gemini", at: 3 },
+      { id: "r2", role: "assistant", text: "Picking up from here.", at: 4, status: "done", ai: opencode },
+    ],
+    past: [],
+    pending: null,
+    navigate: null,
+  };
+  vi.stubGlobal("fetch", async (url: string) => (String(url) === "/api/assistant" ? Response.json(view) : new Response(null, { status: 404 })));
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+  await act(async () => void (await new Promise((r) => setTimeout(r, 15))));
+
+  const alert = document.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("Provider error");
+  expect(alert?.textContent).toContain("Claude Code can't use your Claude subscription");
+  expect(alert?.textContent).not.toContain("Claude on the Mac:");
+
+  const sep = document.querySelector('[role="separator"]');
+  expect(sep?.textContent).toContain("Context handoff");
+  expect(sep?.textContent).toContain("Opus 5.5");
+  expect(sep?.textContent).toContain("Gemini 4 Neon");
+  const full = document.body.textContent ?? "";
+  expect(full.indexOf("Context handoff")).toBeGreaterThan(full.indexOf("Claude Code can't use your Claude subscription"));
+  expect(full.indexOf("Continue on Gemini")).toBeGreaterThan(full.indexOf("Context handoff"));
+});

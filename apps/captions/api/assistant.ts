@@ -52,7 +52,7 @@ import { readCommentsSync, readMetaSync } from "./review";
 import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
-import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
+import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantMessageAi, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
 /**
  * The in-app assistant (the dock, src/components/assistant): an account's chats (the dock's open one and the earlier
@@ -1588,6 +1588,14 @@ export const routeOf = (username: string, admin: boolean, ai?: Selection): Route
 };
 
 const providerOf = (route: Route | null): AssistantProvider => (!route ? "none" : route.instance.driver === "claude" ? "claude" : "other");
+
+/** The AI identity recorded on an assistant reply so model swaps show inline in the chat. */
+const aiOf = (r: Route): AssistantMessageAi => ({
+  instance: r.instance.id,
+  driver: r.instance.driver,
+  model: r.selection.model,
+  ...(r.instance.name ? { name: r.instance.name } : {}),
+});
 /** Every Mac CLI/ACP driver that connects to Creator Toolset's MCP server (under a job token); Muse Code has no MCP yet. */
 const TOOL_DRIVERS: string[] = ["claude", "codex", "gemini", "grok", "antigravity", "opencode", "cursor", "pi", "acp"];
 export const hasTools = (route: Route | null) => !!route && TOOL_DRIVERS.includes(route.instance.driver);
@@ -2127,6 +2135,14 @@ export async function answerWithTools(
   const fullGuide = SYSTEM + installGuide + (here ? `\n\n${here}` : "");
 
   const runOn = async (r: Route, text = prompt, session?: { key: string; resume?: string; fork?: true }): Promise<string> => {
+    const replyMsg = messageOf(username, opts.turn);
+    if (replyMsg) {
+      const nextAi = aiOf(r);
+      if (replyMsg.ai?.instance !== nextAi.instance || replyMsg.ai?.model !== nextAi.model || replyMsg.ai?.driver !== nextAi.driver) {
+        replyMsg.ai = nextAi;
+        saveSoon(username, opts.turn);
+      }
+    }
     const canAsk = hasTools(r);
     let kept: MacSession | undefined;
     const rToken = canAsk ? (token ??= mintJobToken(username, opts.turn)) : undefined;
@@ -2954,6 +2970,7 @@ function startHeld(
     attend(username, reply.id, "failed", reply.text);
     return false;
   }
+  reply.ai = aiOf(route);
   const images = (asked.images ?? []).flatMap((im) => {
     const f = imageFile(username, im.id);
     return f ? [{ name: im.name, type: f.type, data: readFileSync(f.file).toString("base64"), bytes: Buffer.alloc(0) }] : [];
@@ -3445,7 +3462,9 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   const lastAsk = failed?.role === "assistant" && failed.status === "error" && chat.messages[askAt]?.role === "user" ? chat.messages[askAt] : undefined;
   const again = input.again ? lastAsk : undefined;
   if (input.again && !again) return c.json({ error: "Nothing to retry" }, 404);
+  const prevRoute = (chat.ai && routeOf(u.username, u.role === "admin", chat.ai)) || route;
   if (input.ai !== undefined) chat.ai = input.ai ?? undefined;
+  const replyRoute = (chat.ai && routeOf(u.username, u.role === "admin", chat.ai)) || route;
   const now = Date.now();
   // whoever sends has seen the chat up to here: the reply to this is unread until they look again
   chat.seen = now;
@@ -3453,6 +3472,10 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   // and is back at work in it: a chat put away till later is no longer away
   chat.snooze = undefined;
   if (again && !failed!.work?.length && !failed!.steps?.length && !failed!.action) chat.messages.pop();
+  const prevReply = [...chat.messages].reverse().find((m) => m.role === "assistant");
+  if (prevReply && !prevReply.ai && (prevRoute.instance.id !== replyRoute.instance.id || prevRoute.selection.model !== replyRoute.selection.model)) {
+    prevReply.ai = aiOf(prevRoute);
+  }
   const images = input.images.map((im) => saveImage(u.username, im, im.bytes));
   const asked: AssistantMessage = again ?? {
     id: randomUUID(),
@@ -3469,7 +3492,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.refs.length ? { refs: input.refs } : {}),
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
   };
-  const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
+  const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);
   const effectiveContext = input.context ?? chatContextOf(chat);
   if (chat.messages.length === 2 && chat.title === undefined && chat.id && namesOn()) {
