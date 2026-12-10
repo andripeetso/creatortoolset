@@ -25,11 +25,11 @@ describe("formatChatError", () => {
   it("strips redundant Mac and provider prefixes for provider errors", () => {
     expect(
       formatChatError(
-        "Claude on the Mac: Claude: Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing",
+        "Claude on the Mac: Claude: Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead",
       ),
     ).toEqual({
       title: "Provider error",
-      body: "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing",
+      body: "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use a different provider",
     });
   });
 
@@ -62,7 +62,7 @@ describe("ErrorBox", () => {
     );
     const alert = document.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("Provider error");
-    expect(alert?.textContent).toContain("Pay at https://claude.ai/settings/billing or use an API key");
+    expect(alert?.textContent).toContain("Pay at https://claude.ai/settings/billing or use a different provider");
     expect(alert?.textContent).not.toContain("Claude on the Mac:");
     const link = alert?.querySelector("a");
     expect(link?.getAttribute("href")).toBe("https://claude.ai/settings/billing");

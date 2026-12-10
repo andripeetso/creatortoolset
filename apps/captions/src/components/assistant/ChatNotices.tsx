@@ -28,7 +28,8 @@ export function formatChatError(raw: string, providerReply = false): { title: st
     hasProviderPrefix = true;
     rest = rest.slice(labelMatch[0].length);
   }
-  const body = rest.trim() || trimmed;
+  // The CLI's own advice points at an API key; here the way out is another provider.
+  const body = (rest.trim() || trimmed).replace(/\bor use an? (?:Anthropic )?API key(?: instead)?/gi, "or use a different provider");
   const title = hasProviderPrefix || providerReply || PROVIDER_MENTION.test(trimmed) ? "Provider error" : "Error";
   return { title, body };
 }
