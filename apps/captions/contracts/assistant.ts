@@ -56,10 +56,11 @@ export interface AssistantMessage {
   /** A reply a usage limit stopped (status "error"): `until` is when the limit resets (absent: it didn't say), `resume`
    *  that the chat carries on by itself then ("Continue where you left off.", POST /chats/:id/limit). */
   limit?: { until?: number; resume?: true };
-  /** A user message sent with the box's "Send with comments" tick off: its reply is not told the open Review comments. */
+  /** A typed message that held new Review comments back (the box's tick off, and there were some): its reply is not told them. */
   noComments?: true;
-  /** A user message: the open Review comments (ids) it took to the AI. A comment goes once: later messages take only the
-   *  ones written or edited since, unless sent again on purpose (AssistantTurnInput.comments "all"). */
+  /** A typed message: the open Review comments (ids) it took to the AI, empty when none (every typed message has this or
+   *  `noComments`; one the app sent has neither). A comment goes once: later messages take only the ones written or edited
+   *  since, unless sent again on purpose (AssistantTurnInput.comments "all"), or the reply to this one failed. */
   notes?: string[];
   /** A user message the app sent for them: work the chat started failed, and the chat answers that by itself (api/assistant.ts wake). */
   woke?: true;

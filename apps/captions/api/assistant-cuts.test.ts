@@ -9,7 +9,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "assistant-cuts-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "assistant-cuts-test-secret";
 
-const { enrichMessages, openNotes, promptFor } = await import("./assistant");
+const { enrichMessages, noteStamp, openNotes, promptFor } = await import("./assistant");
 const { readMetaSync, setApproval } = await import("./review");
 const { libraryDb } = await import("./library/db");
 const { enqueueJob } = await import("./library/jobs");
@@ -244,7 +244,7 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(without).toContain("without their open Review comments");
 
     // a comment goes once: the next message takes none of the three again, only says they are still open
-    const next = promptFor("ana", [...msgs, { id: "u4", role: "user" as const, text: "and a title card", at: 4000 }]);
+    const next = promptFor("ana", [...msgs, { id: "u4", role: "user" as const, text: "and a title card", at: 4000, notes: [] }]);
     expect(next).not.toContain("colour still off");
     expect(next).toContain("3 more of the user's Review comments on this chat's videos are still open and not repeated here");
     // one sent again on purpose goes word for word, beside that line for the rest
@@ -252,5 +252,35 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(one).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n2, "colour still off"`);
     expect(one).toContain("2 more of the user's Review comments");
     expect(one).not.toContain("older draft");
+
+    // a message the app sent for the person (after a usage limit) is not their last: what they sent, or held back, still holds
+    const goOn = { id: "u6", role: "user" as const, text: "Continue where you left off.", at: 6000 };
+    expect(promptFor("ana", [...msgs, goOn])).toContain(`- n2, "colour still off"`);
+    expect(promptFor("ana", [...plain, goOn])).toContain("without their open Review comments");
+  });
+
+  it("stamps each typed message with the comments it takes: new ones once, the sent ones again only on purpose or after a failed reply", () => {
+    const a1 = seedAsset({ name: "Video E", editId: "edit_s1" });
+    const file = path.join(dir, "review", a1, "comments.json");
+    const note = (id: string, more: object = {}) => ({ id, version: 1, text: `note ${id}`, author: "ana", user: "ana", createdAt: 1000, ...more });
+    writeFileSync(file, JSON.stringify([note("s1"), note("s2")]));
+    const cut = cutMsg("m1", a1, 1);
+    const said = (id: string, at: number, stamp: object): AssistantMessage => ({ id, role: "user", text: "go", at, ...stamp });
+    const reply = (id: string, status: "done" | "error"): AssistantMessage => ({ id, role: "assistant", text: "", at: 0, status });
+
+    // the first message takes both; unticked, it holds them back and they stay to send
+    expect(noteStamp("ana", [cut], { noComments: true })).toEqual({ noComments: true });
+    const first = noteStamp("ana", [cut], {});
+    expect(first).toEqual({ notes: ["s1", "s2"] });
+    const sent = [cut, said("u1", 2000, first), reply("r1", "done")];
+    // the next takes none of them, ticked or not (nothing held back: no mark), unless they are sent again on purpose
+    expect(noteStamp("ana", sent, {})).toEqual({ notes: [] });
+    expect(noteStamp("ana", sent, { noComments: true })).toEqual({ notes: [] });
+    expect(noteStamp("ana", sent, { allComments: true })).toEqual({ notes: ["s1", "s2"] });
+    // one written since, and one edited since, are new again
+    writeFileSync(file, JSON.stringify([note("s1"), note("s2", { editedAt: 2500 }), note("s3")]));
+    expect(noteStamp("ana", sent, {})).toEqual({ notes: ["s2", "s3"] });
+    // the reply failed: that message took nothing to the AI, so its comments go with the next
+    expect(noteStamp("ana", [cut, said("u1", 2000, first), reply("r1", "error")], {})).toEqual({ notes: ["s1", "s2", "s3"] });
   });
 });

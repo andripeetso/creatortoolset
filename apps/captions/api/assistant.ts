@@ -2066,11 +2066,25 @@ function ownOpenNotes(username: string, messages: AssistantMessage[]) {
 function noteSplit(username: string, messages: AssistantMessage[]) {
   // shortcut: ownOpenNotes keeps 20 comments a video, so a 21st open one is never sent; split before that cap when someone has that many
   const at = new Map<string, number>();
-  for (const m of messages) for (const id of m.notes ?? []) at.set(id, m.at);
+  // a message whose reply failed took nothing to the AI: its comments are still to send
+  messages.forEach((m, i) => {
+    if (messages[i + 1]?.status !== "error") for (const id of m.notes ?? []) at.set(id, m.at);
+  });
   const fresh: string[] = [];
   const told: string[] = [];
   for (const v of ownOpenNotes(username, messages)) for (const c of v.own) (at.has(c.id) && at.get(c.id)! >= (c.editedAt ?? 0) ? told : fresh).push(c.id);
   return { fresh, told };
+}
+
+/**
+ * A typed message's stamp (sendTurn): the comments it takes to the AI (`notes`: the fresh ones, with `allComments` the
+ * told ones again; empty when there are none), or that it held fresh ones back (`noComments`, only when there were any).
+ * Every typed message has one, so promptFor tells the person's last message from one the app sent for them.
+ */
+export function noteStamp(username: string, messages: AssistantMessage[], want: { noComments?: true; allComments?: true }): Pick<AssistantMessage, "notes" | "noComments"> {
+  const { fresh, told } = noteSplit(username, messages);
+  if (want.noComments) return fresh.length ? { noComments: true } : { notes: [] };
+  return { notes: [...fresh, ...(want.allComments ? told : [])] };
 }
 
 /** The comments the person's last own message took (`only`), as a turn is told them, and one line for the others still open. */
@@ -2116,8 +2130,9 @@ export function promptFor(
   const earlier = opts?.historyTool && older > 0 ? `(${older} earlier message${older === 1 ? "" : "s"} of this chat are not shown: read them with chat_history (skip ${HISTORY}) when the request needs them.)` : "";
   const facts = input ? newestFacts(input, newest?.id ?? "", opts?.hasReadTool ?? true) : [];
   const clock = input ? clockLine(input.context) : null;
-  // what the person's last own message took, or went without: that holds for the turns the app sends after it too
-  const asked = [...done].reverse().find((m) => m.role === "user" && !m.internal && !m.woke);
+  // what the person's last typed message took, or held back (noteStamp; "Continue where you left off." after a limit, a
+  // task's prompt and a wake carry no stamp): that holds for the turns the app sends after it too
+  const asked = [...done].reverse().find((m) => m.role === "user" && (m.notes || m.noComments));
   const plain = asked?.noComments;
   const notes = openNotes(username, done, new Set(plain ? [] : asked?.notes));
   const sections = [
@@ -3535,9 +3550,6 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     prevReply.ai = aiOf(prevRoute);
   }
   const images = input.images.map((im) => saveImage(u.username, im, im.bytes));
-  // the open Review comments this message takes to the AI: the ones no message took yet, and on purpose the others again
-  const split = input.noComments || again ? null : noteSplit(u.username, chat.messages);
-  const noteIds = split ? [...split.fresh, ...(input.allComments ? split.told : [])] : [];
   const asked: AssistantMessage = again ?? {
     id: randomUUID(),
     role: "user",
@@ -3552,8 +3564,8 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.clips.length ? { clips: input.clips } : {}),
     ...(input.refs.length ? { refs: input.refs } : {}),
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
-    ...(input.noComments ? { noComments: true as const } : {}),
-    ...(noteIds.length ? { notes: noteIds } : {}),
+    // the open Review comments it takes to the AI: the ones no message took yet, and on purpose the others again
+    ...noteStamp(u.username, chat.messages, input),
   };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);

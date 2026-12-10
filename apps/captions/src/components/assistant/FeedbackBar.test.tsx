@@ -10,7 +10,7 @@ import { useFeedback } from "@/lib/review-feedback";
 const { confirmDialogMock } = vi.hoisted(() => ({ confirmDialogMock: vi.fn(async () => true) }));
 vi.mock("@/lib/dialogs", () => ({ confirmDialog: confirmDialogMock }));
 
-import { turnOf } from "./AssistantDock";
+import { commentsOf, turnOf } from "./AssistantDock";
 import { FeedbackBar, chatFeedbackVideos, shortenTitles } from "./FeedbackBar";
 import { VideoCards } from "./VideoCard";
 
@@ -134,6 +134,14 @@ describe("FeedbackBar multi-video feedback strip", () => {
     act(() => tick().click());
     expect(useFeedback.getState().resend).toBe(true);
     expect(turnOf({ text: "hi", comments: "all" })).toEqual({ text: "hi", comments: "all" });
+    // the ticks as a message takes them: the again tick only while it is the one showing; the untick whatever the page knows
+    const some = { fresh: ["c1"], told: ["c2"] };
+    const none = { fresh: [], told: ["c1", "c2"] };
+    expect(commentsOf(none, { withComments: true, resend: true })).toEqual({ comments: "all" });
+    expect(commentsOf(some, { withComments: true, resend: true })).toEqual({});
+    expect(commentsOf(some, { withComments: false, resend: false })).toEqual({ comments: false });
+    expect(commentsOf(undefined, { withComments: false, resend: false })).toEqual({ comments: false });
+    expect(commentsOf(none, { withComments: true, resend: false })).toEqual({});
     // none open at all, no video open: no line
     act(() => root!.render(<MemoryRouter><FeedbackBar messages={msgWithCuts} /><Where /></MemoryRouter>));
     expect(el.textContent).toBe("/");

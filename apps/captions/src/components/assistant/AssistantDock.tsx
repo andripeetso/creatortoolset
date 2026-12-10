@@ -459,6 +459,8 @@ export function AssistantDock() {
     const chat = it.chat;
     if (r.ok && chat && it.ai !== undefined) setPicks((p) => (p[chat] !== it.ai ? p : Object.fromEntries(Object.entries(p).filter(([k]) => k !== chat))));
     if (r.ok) {
+      // sent again on purpose, once: a message that failed and went back to the box keeps the tick
+      if (it.comments === "all") useFeedback.setState({ resend: false });
       if (r.data.id === openId.current) setView(r.data);
       else reloadChats();
     } else {
@@ -902,8 +904,6 @@ export function AssistantDock() {
     const keepDraft = Boolean(opts?.keepDraft && rawDraft && hasDraftContent(rawDraft));
     const curDraft = keepDraft ? null : rawDraft;
     const usedQuote = curDraft ? curDraft.quote : keepDraft ? null : quote;
-    const fb = useFeedback.getState();
-    if (fb.resend) useFeedback.setState({ resend: false });
     const it: Queued = {
       id: `${Date.now()}-${queue.length}`,
       ...(!rawDraft && view?.id ? { chat: view.id } : {}),
@@ -915,10 +915,7 @@ export function AssistantDock() {
       ...(clips.length ? { clips } : {}),
       ...(refs.length ? { refs } : {}),
       ...(usedQuote ? { quote: usedQuote } : {}),
-      // the box's comments tick (FeedbackBar): new ones go by default, unticked none do; nothing new, the sent ones go again when asked
-      ...(!rawDraft && view?.openNotes?.fresh.length
-        ? (fb.withComments ? {} : { comments: false as const })
-        : !rawDraft && view?.openNotes?.told.length && fb.resend ? { comments: "all" as const } : {}),
+      ...(rawDraft ? {} : commentsOf(view?.openNotes, useFeedback.getState())),
       ...(curDraft ? (curDraft.ai !== undefined ? { ai: curDraft.ai } : {}) : !keepDraft && view?.id && view.id in picks ? { ai: picks[view.id] } : {}),
     };
     // the chat on screen is still the other workspace's one being left (leavesChat): the message waits in the box
@@ -1731,6 +1728,14 @@ export const turnOf = (it: Omit<Queued, "id">) => ({
   ...(it.refs?.length ? { refs: it.refs.map((r) => ({ kind: r.kind, id: r.id, ...(r.subId ? { subId: r.subId } : {}) })) } : {}),
   ...(it.comments !== undefined ? { comments: it.comments } : {}),
 });
+
+/**
+ * What the box's comments ticks (FeedbackBar) say for a message, as POST /turn takes it: the sent ones again when that
+ * tick is the one showing and on, none while new ones are unticked, else nothing (the new ones go). The untick is sent
+ * whatever the page knows of new comments: the server has the newest, and marks the message only when it held some back.
+ */
+export const commentsOf = (n: AssistantView["openNotes"], fb: { withComments: boolean; resend: boolean }): Pick<Queued, "comments"> =>
+  !n?.fresh.length && n?.told.length && fb.resend ? { comments: "all" } : fb.withComments ? {} : { comments: false };
 
 /** "2 pictures, Pasted text": what a queued message carries besides its words. */
 const attachmentsLabel = (it: Queued) =>
