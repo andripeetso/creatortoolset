@@ -269,6 +269,28 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(stream.result?["session_id"] as? String, "s-1")
     }
 
+    /// A run that carries on after an answer (a background task it started ended) answers again on a new result line.
+    func testStreamKeepsEveryAnswerOfARunThatCarriesOn() {
+        var stream = ClaudeStream(cwd: "/tmp")
+        var texts: [String] = []
+        func said(_ text: String) -> [String] {
+            [
+                #"{"type":"stream_event","event":{"type":"message_start","message":{}}}"#,
+                #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"\#(text)"}}}"#,
+                #"{"type":"result","is_error":false,"result":"\#(text)","session_id":"s-1"}"#,
+            ]
+        }
+        for line in said("Draft 6 is ready.") + said("The other three are rendering.") {
+            for case .text(let t) in stream.feed(line) { texts.append(t) }
+        }
+        XCTAssertEqual(stream.result?["result"] as? String, "Draft 6 is ready.\n\nThe other three are rendering.")
+        // the second answer streams under the first, which stays on screen
+        XCTAssertEqual(texts, ["Draft 6 is ready.", "Draft 6 is ready.\n\nThe other three are rendering."])
+        // a failed last line says its own error, and never an earlier answer as the error
+        _ = stream.feed(#"{"type":"result","is_error":true,"result":"limit reached"}"#)
+        XCTAssertEqual(stream.result?["result"] as? String, "limit reached")
+    }
+
     func testStreamSkipsLinesThatAreNotJSON() {
         var stream = ClaudeStream(cwd: "/tmp")
         XCTAssertEqual(stream.feed("warning: something"), [])

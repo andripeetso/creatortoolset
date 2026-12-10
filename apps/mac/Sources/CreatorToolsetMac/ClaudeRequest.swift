@@ -502,6 +502,9 @@ struct ClaudeStream: RunStream {
     /// context window tokens of the latest assistant turn (input + cache_read + cache_creation, not summed across turns)
     private(set) var lastContextTokens = 0
     private var afterTool = false   // thinking after a read is its own step, not minutes on the read
+    /// What this run answered so far. A run carries on after an answer when a background task it started ends, and each
+    /// answer comes on a result line of its own: the last line alone would drop everything it said before.
+    private var answers: [String] = []
 
     init(cwd: String) { self.cwd = cwd }
 
@@ -533,7 +536,7 @@ struct ClaudeStream: RunStream {
             }
             if let delta = event["delta"] as? [String: Any], delta["type"] as? String == "text_delta" {
                 text += delta["text"] as? String ?? ""
-                updates.append(.text(text))
+                updates.append(.text((answers + [text]).joined(separator: "\n\n")))   // under what it already answered
             }
         case "assistant":
             let msg = obj["message"] as? [String: Any] ?? [:]
@@ -554,6 +557,10 @@ struct ClaudeStream: RunStream {
         case "result":
             var res = obj
             if lastContextTokens > 0 { res["_context"] = lastContextTokens }
+            if res["is_error"] as? Bool != true, let said = res["result"] as? String, !said.isEmpty {
+                answers.append(said)
+                res["result"] = answers.joined(separator: "\n\n")
+            }
             result = res
             updates.append(.result)
         case "control_request":
