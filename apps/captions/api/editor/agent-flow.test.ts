@@ -1,0 +1,167 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+
+const root = mkdtempSync(path.join(tmpdir(), "ct-agent-flow-"));
+process.env.DATA_DIR = root;
+process.env.APP_SECRET = "agent-flow-secret";
+process.env.PUBLIC_ORIGIN = "http://localhost";
+process.env.CT_SERVER = "mac";
+
+const { createUser, newApiKey } = await import("../users");
+const app = (await import("../boot")).default;
+const { ffmpegCommand } = await import("../ffmpeg-runtime");
+const { ensureLibrary } = await import("../library/access");
+const { libraryDb } = await import("../library/db");
+const { packDirOf } = await import("./pack");
+const { readEdit } = await import("./store");
+
+const alex = createUser("alex", "password1", { role: "admin" });
+const json = (body: unknown, extra: Record<string, string> = {}) => ({
+  headers: { "content-type": "application/json", ...extra },
+  body: JSON.stringify(body),
+});
+const cookie = (await app.request("/api/auth/login", { method: "POST", ...json({ username: "alex", password: "password1" }) }))
+  .headers.get("set-cookie")!
+  .split(";")[0]!;
+
+const auth = { authorization: `Bearer ${newApiKey(alex, "full")}` };
+
+async function mcpCall(name: string, args: Record<string, unknown> = {}) {
+  const res = await app.request("/api/mcp", {
+    method: "POST",
+    ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, auth),
+  });
+  const body = (await res.json()) as { result?: { content?: Array<{ type: string; text?: string }>; isError?: boolean } };
+  const text = body.result?.content?.find((c) => c.type === "text")?.text ?? "";
+  return { isError: body.result?.isError === true, text, parsed: text.startsWith("{") ? (JSON.parse(text) as Record<string, unknown>) : null };
+}
+
+function makeClip(file: string, color: string) {
+  execFileSync(ffmpegCommand(), [
+    "-v", "error", "-y",
+    "-f", "lavfi", "-i", `color=c=${color}:s=320x240:d=1.2:r=25`,
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+    file,
+  ]);
+}
+
+afterAll(() => {
+  process.env.CT_SERVER = "mac";
+});
+
+describe("Agentic video workflow integration (mode=agent, pack, render_check, local master filing, team-server fence)", () => {
+  it("runs editor_create(mode=agent) -> editor_pack -> render_check -> timeline_map_emit(masterPath, file_to_review) -> review_set_approval(rejected) and fences server mode", async () => {
+    const libId = await ensureLibrary("alex");
+    expect(libId).toBeTruthy();
+    libraryDb().prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.setupAt', ?) WHERE id = ?").run(new Date().toISOString(), libId!);
+
+    const srcFile = path.join(root, "source.mp4");
+    const goodMaster = path.join(root, "good-master.mp4");
+    const blackMaster = path.join(root, "black-master.mp4");
+    const fakeMaster = path.join(root, "not-a-video.txt");
+    makeClip(srcFile, "0x3377cc");
+    makeClip(goodMaster, "0x22aa55");
+    makeClip(blackMaster, "black");
+    writeFileSync(fakeMaster, "not a video");
+
+    const db = libraryDb();
+    const now = Date.now();
+    db.prepare("INSERT INTO assets (id, library_id, title, kind, roll, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "a_flow",
+      libId!,
+      "Source Clip",
+      "video",
+      "a",
+      now,
+      "alex",
+    );
+    db.prepare(
+      "INSERT INTO asset_versions (id, asset_id, n, sha256, source_key, source_path, state, probe, bytes, created_at, created_by) VALUES (?, ?, 1, ?, ?, ?, 'ready', ?, 2048, ?, ?)",
+    ).run(
+      "v_flow",
+      "a_flow",
+      "sha_flow",
+      "key_flow",
+      srcFile,
+      JSON.stringify({ duration: 1.2, width: 320, height: 240, fps: 25, vcodec: "h264", acodec: "aac" }),
+      now,
+      "alex",
+    );
+    db.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run("v_flow", "a_flow");
+
+    // 1. editor_create preserves mode: "agent" and omits directorPending
+    const created = await mcpCall("editor_create", {
+      sources: ["v_flow"],
+      name: "Agent Flow Test",
+      brief: "Test agentic local render",
+      mode: "agent",
+      start: false,
+    });
+    expect(created.isError, created.text).toBe(false);
+    const editId = String(created.parsed?.id ?? "");
+    expect(editId, created.text).toBeTruthy();
+    expect(readEdit(editId)?.mode).toBe("agent");
+    expect(readEdit(editId)?.directorPending).toBeUndefined();
+
+    // 2. editor_pack materializes brief, footage with localPath, progress.md, rejected.md
+    const packRes = await mcpCall("editor_pack", { edit: editId });
+    expect(packRes.isError).toBe(false);
+    const packFiles = packRes.parsed?.files as { footage: string; rejected: string };
+    const footageJson = JSON.parse(readFileSync(packFiles.footage, "utf-8")) as { clips: Array<{ localPath?: string }> };
+    expect(footageJson.clips[0]?.localPath).toBe(srcFile);
+
+    // 3. render_check passes on good master and fails on solid-black master
+    const goodQc = await mcpCall("render_check", { path: goodMaster, timestamps: [0.5] });
+    expect(goodQc.isError).toBe(false);
+    expect(goodQc.parsed?.ok).toBe(true);
+
+    const blackQc = await mcpCall("render_check", { path: blackMaster });
+    expect(blackQc.isError).toBe(false);
+    expect(blackQc.parsed?.ok).toBe(false);
+
+    // 4. timeline_map_emit rejects non-video and solid-black masters on a mode=agent edit (no pre-existing v1 draft!)
+    const badFake = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: fakeMaster, file_to_review: true });
+    expect(badFake.isError).toBe(true);
+
+    const badBlack = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: blackMaster, file_to_review: true });
+    expect(badBlack.isError).toBe(true);
+
+    // 5. timeline_map_emit bootstraps draft v1 and files a valid local master straight to Review
+    const filed = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: goodMaster, file_to_review: true });
+    expect(filed.isError).toBe(false);
+    const review = filed.parsed?.review as { assetId: string; n: number } | undefined;
+    expect(review?.assetId).toBeTruthy();
+
+    // 6. review_set_approval("rejected") automatically logs the rejection to pack/rejected.md
+    const rej = await mcpCall("review_set_approval", { link: `/review/${review!.assetId}`, status: "rejected", words: "Too bright" });
+    expect(rej.isError).toBe(false);
+    const rejectedFile = path.join(packDirOf(editId), "rejected.md");
+    expect(existsSync(rejectedFile)).toBe(true);
+    expect(readFileSync(rejectedFile, "utf-8")).toContain("marked rejected");
+
+    // 7. On a shared self-hosted team server (CT_SERVER=server), raw host paths are blocked and local_path is hidden
+    process.env.CT_SERVER = "server";
+    const srvQc = await app.request("/api/editor/render-check", { method: "POST", ...json({ path: goodMaster }, { cookie }) });
+    expect(srvQc.status).toBe(403);
+
+    const srvMap = await app.request(`/api/editor/${editId}/drafts/v1/symbolic-map`, {
+      method: "POST",
+      ...json({ masterPath: goodMaster, file_to_review: true }, { cookie }),
+    });
+    expect(srvMap.status).toBe(400);
+
+    const srvEval = await app.request(`/api/editor/${editId}/evaluate`, {
+      method: "POST",
+      ...json({ path: goodMaster }, { cookie }),
+    });
+    expect(srvEval.status).toBe(400);
+
+    const srvMedia = await mcpCall("media_get", { version_id: "v_flow" });
+    expect(srvMedia.isError).toBe(false);
+    expect(srvMedia.parsed?.local_path).toBeUndefined();
+  });
+});

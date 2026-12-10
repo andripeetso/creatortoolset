@@ -98,15 +98,17 @@ final class ConsentTests: XCTestCase {
         store.setChatAnswers("studio.example.com", true)
         XCTAssertTrue(consent.hasChatConsent)
 
-        // This Mac's own loopback server defaults to allowed unless explicitly turned off
-        let local = Consent(host: "localhost:43127", store: store) { _, _, _, _ in
+        // Only This Mac's own bundled local server defaults to allowed; SSH-tunneled loopback servers stay false
+        let local = Consent(host: "localhost:43127", isLocalServer: true, store: store) { _, _, _, _ in
             XCTFail("hasChatConsent must never pop an alert")
             return false
         }
-        XCTAssertTrue(Consent.isLocalHost("localhost:43127"))
-        XCTAssertTrue(Consent.isLocalHost("127.0.0.1:43127"))
-        XCTAssertFalse(Consent.isLocalHost("studio.example.com"))
+        let tunnel = Consent(host: "127.0.0.1:9999", isLocalServer: false, store: store) { _, _, _, _ in
+            XCTFail("hasChatConsent must never pop an alert")
+            return false
+        }
         XCTAssertTrue(local.hasChatConsent)
+        XCTAssertFalse(tunnel.hasChatConsent)
         store.setChatAnswers("localhost:43127", false)
         XCTAssertFalse(local.hasChatConsent)
     }

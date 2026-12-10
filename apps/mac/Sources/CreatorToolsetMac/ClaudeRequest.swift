@@ -692,15 +692,19 @@ let geminiTools = ["read_file": "Read", "grep_search": "Grep", "glob": "Glob", "
 /// This CLI has no effort flag.
 /// `policy`: the file of geminiPolicy's rules for this run (a CLI that takes one). `mcp`: the app's own MCP server is in this
 /// run (runMcpFiles), and only that server of all the person's is.
+/// Non-interactive CLIs (Gemini, Codex, Grok) close stdin after the prompt and have no stdio approval channel;
+/// only un-cage their write/shell tools when the user opted into automatic or bypass permissions.
+func allowsNonInteractiveTools(asks: Bool, permissionMode: String) -> Bool {
+    asks && (permissionMode == "auto" || permissionMode == "bypassPermissions")
+}
+
 func geminiArguments(model: String, policy: String = "", mcp: Bool = false, resume: String = "",
                      asks: Bool = false, permissionMode: String = "manual") -> [String] {
-    let approval = asks
-        ? (permissionMode == "bypassPermissions" || permissionMode == "auto" ? "yolo" : "default")
-        : "plan"
-    var args = ["-o", "stream-json", "--approval-mode", approval, "--skip-trust"]
+    let open = allowsNonInteractiveTools(asks: asks, permissionMode: permissionMode)
+    var args = ["-o", "stream-json", "--approval-mode", open ? "yolo" : "plan", "--skip-trust"]
     if !resume.isEmpty { args += ["--resume", resume] }
-    if mcp && !asks { args += ["--allowed-mcp-server-names", "creator-toolset"] }
-    if !asks && !policy.isEmpty { args += ["--policy", policy] }
+    if mcp && !open { args += ["--allowed-mcp-server-names", "creator-toolset"] }
+    if !open && !policy.isEmpty { args += ["--policy", policy] }
     if !model.isEmpty { args += ["-m", model] }
     return args
 }
@@ -812,19 +816,18 @@ func codexRunFolder() -> URL {
 /// need no approval (exec has no one to ask).
 func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "", resume: String = "",
                     asks: Bool = false, permissionMode: String = "manual") -> [String] {
+    let open = allowsNonInteractiveTools(asks: asks, permissionMode: permissionMode)
     // `exec resume` takes the same flags except -C: the process starts in `cwd` either way (runStream).
     var args = resume.isEmpty ? ["exec", "--json", "--skip-git-repo-check"] : ["exec", "resume", "--json", "--skip-git-repo-check"]
-    if !asks { args.append("--ignore-user-config") }
+    if !open { args.append("--ignore-user-config") }
     if resume.isEmpty { args += ["-C", cwd] }
     if let e = explicitEffort(effort) { args += ["-c", "model_reasoning_effort=" + e] }
-    if asks {
+    if open {
         // Owner interactive/agentic turn: let Codex read footage across drives and execute tools per macPermissions.
         if permissionMode == "bypassPermissions" {
             args.append("--dangerously-bypass-approvals-and-sandbox")
-        } else if permissionMode == "auto" {
-            args += ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "approval_policy=\"never\""]
         } else {
-            args += ["-c", "sandbox_mode=\"workspace-write\""]
+            args += ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "approval_policy=\"never\""]
         }
     } else {
         args += ["-c", "default_permissions=\"\(codexProfile)\"",
@@ -967,13 +970,14 @@ func grokInline(_ user: String, files: [String: String], budget: Int = grokInlin
 /// calls and the web tools still ran.
 func grokArguments(cwd: String, model: String, effort: String, system: String, web: Bool, promptFile: String, mcp: Bool = false,
                    resume: String = "", fork: Bool = false, asks: Bool = false, permissionMode: String = "manual") -> [String] {
+    let open = allowsNonInteractiveTools(asks: asks, permissionMode: permissionMode)
     var args = ["--prompt-file", promptFile, "--verbatim",
                 "--output-format", "streaming-messages-json", "--include-partial-messages"]
-    if !asks { args += ["--no-memory", "--no-subagents"] }
+    if !open { args += ["--no-memory", "--no-subagents"] }
     args += ["--cwd", cwd]
     if let e = explicitEffort(effort) { args += ["--reasoning-effort", e] }
-    if asks {
-        let mode = permissionMode == "bypassPermissions" ? "bypassPermissions" : permissionMode == "auto" ? "auto" : "dontAsk"
+    if open {
+        let mode = permissionMode == "bypassPermissions" ? "bypassPermissions" : "auto"
         args += ["--permission-mode", mode, "--system-prompt-override", system]
         if !model.isEmpty { args += ["-m", model] }
         if !web { args.append("--disable-web-search") }

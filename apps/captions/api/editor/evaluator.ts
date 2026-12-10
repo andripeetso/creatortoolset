@@ -3,6 +3,7 @@ import path from "node:path";
 import { completeVisionWithFallback, type VisionImage } from "../ai-vision";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { whoFor } from "../library/describe";
+import { probe } from "../library/media/probe";
 import { buildEditPack, packDirOf, runRenderCheck, type LocalRenderCheckResult } from "./pack";
 import { readEdit } from "./store";
 
@@ -173,8 +174,8 @@ export async function evaluateRender(opts: {
   if (!edit) throw new Error(`Edit not found: ${opts.editId}`);
   buildEditPack(opts.editId);
 
-  const initialProbe = await runRenderCheck(opts.videoPath);
-  const dur = initialProbe.probe.duration || 1;
+  const probed = await probe(opts.videoPath);
+  const dur = probed.duration || 1;
   const count = Math.max(2, Math.min(12, Math.round(opts.maxFrames ?? 8)));
   const timestamps = opts.timestamps?.length
     ? opts.timestamps.slice(0, 12)

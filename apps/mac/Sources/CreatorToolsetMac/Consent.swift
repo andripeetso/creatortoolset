@@ -89,6 +89,8 @@ typealias ConsentPrompt = (_ title: String, _ detail: String, _ yes: String, _ n
 /// One server's consent for the jobs it sends. Thread-safe: jobs run in parallel, alerts one at a time.
 final class Consent {
     let host: String
+    /// True only for This Mac's own bundled local server (exact host+port match via `isLocalServerHostKey`), never SSH tunnels.
+    let isLocalServer: Bool
     private let store: ConsentStore
     private let prompt: ConsentPrompt
     private let lock = NSLock()
@@ -105,8 +107,9 @@ final class Consent {
 
     private var isShown: Bool { Self.shownKey == host }
 
-    init(host: String, store: ConsentStore = ConsentStore(), prompt: @escaping ConsentPrompt) {
+    init(host: String, isLocalServer: Bool = false, store: ConsentStore = ConsentStore(), prompt: @escaping ConsentPrompt) {
         self.host = host
+        self.isLocalServer = isLocalServer
         self.store = store
         self.prompt = prompt
     }
@@ -154,23 +157,9 @@ final class Consent {
         return RelayError(message: "This Mac did not allow \(host) \(what). Allow it on the Mac when \(when), or \(fix) in Settings → Providers.")
     }
 
-    /// Whether `host` (formatted as `host` or `host:port`) points to this Mac's own loopback server.
-    static func isLocalHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        let bare: String
-        if lower.hasPrefix("[") {
-            bare = lower.split(separator: "]").first.map { String($0.dropFirst()) } ?? lower
-        } else if let colon = lower.lastIndex(of: ":"), lower[lower.index(after: colon)...].allSatisfy(\.isNumber) {
-            bare = String(lower[..<colon])
-        } else {
-            bare = lower
-        }
-        return bare == "localhost" || bare == "127.0.0.1" || bare == "::1"
-    }
-
     /// Whether this Mac already gave the server permission to answer the assistant's questions (read-only; never prompts).
-    /// This Mac's own loopback server defaults to allowed unless the user explicitly turned it off.
-    var hasChatConsent: Bool { store.chatAnswers(host) ?? Self.isLocalHost(host) }
+    /// This Mac's own bundled local server defaults to allowed unless the user explicitly turned it off.
+    var hasChatConsent: Bool { store.chatAnswers(host) ?? isLocalServer }
 
     /// Whether the server's chat answers the assistant's questions: asked on this Mac the first time, then kept. A server
     /// not in the window gets no, not kept, so it asks once it is shown.

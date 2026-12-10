@@ -228,6 +228,7 @@ final class RelayRunner {
     private let claiming = NSLock()
 
     init(base: URL, token: String, work: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+         isLocalServer: Bool = false,
          prompt: @escaping ConsentPrompt = { _, _, _, _ in false }, speech: SpeechLink? = nil,
          animator: @escaping () -> EffectCraftInstallation = { EffectCraftInstallation(appURL: nil, cliURL: nil, appIsBundle: false) },
          onStatus: @escaping (AIStatus) -> Void, onRevoked: @escaping () -> Void, onWork: @escaping () -> Bool = { false }) {
@@ -235,7 +236,7 @@ final class RelayRunner {
         self.speech = speech
         self.animator = animator
         announce = speech != nil
-        consent = Consent(host: [base.host, base.port.map(String.init)].compactMap { $0 }.joined(separator: ":"), prompt: prompt)
+        consent = Consent(host: [base.host, base.port.map(String.init)].compactMap { $0 }.joined(separator: ":"), isLocalServer: isLocalServer, prompt: prompt)
         self.home = home
         self.work = work
         self.onStatus = onStatus
@@ -640,7 +641,7 @@ final class RelayRunner {
                 let folder = assistantFolder(host: [api.base.host, api.base.port.map(String.init)].compactMap { $0 }.joined(separator: "-"), home: home)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 req.workdir = URL(fileURLWithPath: realPath(folder.path))
-                if req.asks { req.permissionMode = effectivePermissionMode(req) { consent.hasChatConsent || consent.chatAnswers() } }
+                if req.asks { req.permissionMode = effectivePermissionMode(req) { consent.hasChatConsent } }
             }
             let cli = binary(opts.driver, home: home) ?? opts.driver
             let answer = try runAnswer(req, opts, cli: cli, work: work, send: { [self] text in

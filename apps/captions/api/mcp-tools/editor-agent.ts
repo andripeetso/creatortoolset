@@ -682,12 +682,12 @@ export const editorAgentTools: ToolModule = {
               type: "object",
               properties: {
                 id: { type: "string", description: "Existing card id (e.g. c1) to surgically update/redraw only that card" },
-                text: { type: "string", description: "Card text (1–160 chars; optional or empty '' when updating an existing id or supplying a custom script for text-free graphics)" },
+                text: { type: "string", description: "Card text (1–240 chars; optional or empty '' when updating an existing id or supplying a custom script for text-free graphics)" },
                 from: { type: "number", description: "Start time in seconds on the cut" },
                 to: { type: "number", description: "End time in seconds on the cut (0.2 s to 300 s duration)" },
                 mode: { type: "string", enum: ["overlay", "cutaway"], description: "'overlay' = transparent over footage (default V3); 'cutaway' (default) = opaque on V2" },
                 track: { type: "string", description: "Optional video overlay track V2..V9" },
-                note: { type: "string", description: "Optional creative direction for this card (max 1000 chars)" },
+                note: { type: "string", description: "Optional creative direction for this card (max 2000 chars)" },
                 script: {
                   type: "string",
                   description:
@@ -946,7 +946,6 @@ export const editorAgentTools: ToolModule = {
           expect_audio: { type: "boolean", description: "Require an audible audio stream (defaults to whether the file has audio)." },
           timestamps: { type: "array", items: { type: "number" }, description: "Optional timestamps in seconds (up to 12) to extract as inspection frames." },
           frame_width: { type: "integer", description: "Max pixel width for extracted frames (320–1080, default 720)." },
-          target_lufs: { type: "number", description: "Optional target loudness in LUFS (default -16)." },
         },
         required: ["path"],
       },
@@ -1838,7 +1837,6 @@ export const editorAgentTools: ToolModule = {
           ...(typeof a.expect_audio === "boolean" ? { expectAudio: a.expect_audio } : {}),
           ...(Array.isArray(a.timestamps) ? { timestamps: a.timestamps } : {}),
           ...(typeof a.frame_width === "number" ? { frameWidth: a.frame_width } : {}),
-          ...(typeof a.target_lufs === "number" ? { targetLufs: a.target_lufs } : {}),
         },
       );
       const { frames, ...rest } = res;

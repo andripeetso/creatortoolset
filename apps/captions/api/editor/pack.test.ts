@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "ct-pack-test-"));
 process.env.APP_SECRET = "pack-test-secret";
+process.env.CT_SERVER = "mac";
 
 const { appendRejectedNote, buildEditPack, packDirOf } = await import("./pack");
 const { createEdit, saveEdit } = await import("./store");

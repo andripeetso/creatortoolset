@@ -31,7 +31,7 @@ export interface PackFootageEntry {
   roll?: string;
   localPath?: string;
   probe?: ReturnType<typeof parseProbeMeta>;
-  lufs?: { integrated?: number; peakDb?: number };
+  lufs?: { integrated?: number };
   tags: string[];
   description?: string;
   shots?: Array<{ startS: number; endS: number; description?: string; flaws?: string[]; camera?: string }>;
@@ -61,7 +61,7 @@ export function packDirOf(editId: string): string {
   return path.join(editDir(editId), "pack");
 }
 
-function writeJsonAtomic(file: string, data: unknown): void {
+function writeJsonSync(file: string, data: unknown): void {
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
   renameSync(tmp, file);
@@ -139,7 +139,7 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
       }>)
     : [];
 
-  const allowLocalPath = serverKind() !== "cloud";
+  const allowLocalPath = serverKind() === "mac";
   const soundMap: Record<string, SourceSound> = {};
   for (const r of rows) {
     const s = readSourceSoundSafe(r.version_id);
@@ -156,7 +156,7 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
     let transcriptFile: string | undefined;
     if (words.length || segs.length) {
       const tf = path.join(transcriptsDir, `${r.version_id}.json`);
-      writeJsonAtomic(tf, { versionId: r.version_id, title: r.title, segments: segs, words });
+      writeJsonSync(tf, { versionId: r.version_id, title: r.title, segments: segs, words });
       transcriptFile = tf;
       transcriptCount++;
     }
@@ -232,7 +232,7 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
 
   const policy = resolveEditPolicy(edit);
   const briefFile = path.join(dir, "brief.json");
-  writeJsonAtomic(briefFile, {
+  writeJsonSync(briefFile, {
     editId: edit.id,
     name: edit.name,
     mode: edit.mode ?? "auto",
@@ -246,10 +246,10 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
   });
 
   const footageFile = path.join(dir, "footage.json");
-  writeJsonAtomic(footageFile, { editId: edit.id, clips: footage });
+  writeJsonSync(footageFile, { editId: edit.id, clips: footage });
 
   const reviewNotesFile = path.join(dir, "review-notes.json");
-  writeJsonAtomic(reviewNotesFile, { editId: edit.id, feedback: edit.feedback ?? [], reviews: reviewNotes });
+  writeJsonSync(reviewNotesFile, { editId: edit.id, feedback: edit.feedback ?? [], reviews: reviewNotes });
 
   const progressFile = path.join(dir, "progress.md");
   if (!existsSync(progressFile)) {
@@ -298,7 +298,7 @@ export interface LocalRenderCheckResult {
 /** Deterministic L1 video + audio QC check on any rendered video file, with optional high-res frame extraction. */
 export async function runRenderCheck(
   filePath: string,
-  opts: { expectAudio?: boolean; timestamps?: number[]; frameWidth?: number; targetLufs?: number } = {},
+  opts: { expectAudio?: boolean; timestamps?: number[]; frameWidth?: number } = {},
 ): Promise<LocalRenderCheckResult> {
   if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
   const p = await probe(filePath);

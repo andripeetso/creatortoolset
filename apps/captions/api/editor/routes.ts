@@ -25,7 +25,7 @@ import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
 import { lineTakes } from "./takes";
-import { mayHaveAudio, probe as probeMedia, type ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, checkRender, probe as probeMedia, type ProbeSummary } from "../library/media/probe";
 import { ensureLibrary, homeOf } from "../library/access";
 import { buildAssetQuery, knownOf } from "../library/query";
 import { stretchesOf } from "../library/stretches";
@@ -35,7 +35,7 @@ import { ensureLibraryProxies } from "../library/places";
 import { PLACES_MAX } from "../../contracts/places";
 import { isId } from "../lib/ids";
 import { createReadStream, existsSync, statSync } from "node:fs";
-import { copyFile, link, mkdir, readFile, stat } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { PROPOSAL_STILLS } from "../../contracts/editor-styles";
 import path from "node:path";
@@ -2800,14 +2800,17 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
   }
 
   return withVersionLock(`${r.e.id}:${name}`, async () => {
-    const d = readDraft(r.e.id, name);
-    if (!d) return notFound(c);
+    let d = readDraft(r.e.id, name);
+    const rawMaster = typeof b.masterPath === "string" ? b.masterPath.trim() : "";
+    const wantFileToReview = b.fileToReview === true || b.file_to_review === true;
+    if (!d && !rawMaster) return notFound(c);
+
     if (declaredSymbols?.length) {
       const srcIds = [
         ...new Set(
           declaredSymbols
             .map((s) => s.src)
-            .filter((id): id is string => typeof id === "string" && id.length > 0 && !d.timeline.sources[id]?.file),
+            .filter((id): id is string => typeof id === "string" && id.length > 0 && !d?.timeline.sources[id]?.file),
         ),
       ];
       if (srcIds.length > 0) {
@@ -2819,10 +2822,10 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
     }
     cancelPendingMaterialize(r.e.id, name);
 
-    const endFrames = Math.max(0, ...Object.values(d.timeline.tracks).flatMap((tr) => tr?.items.map((i) => i.rec + i.len) ?? []));
-    const fps = typeof b.fps === "number" && Number.isFinite(b.fps) && b.fps > 0 ? b.fps : d.timeline.fps || 25;
-    const width = typeof b.width === "number" && Number.isFinite(b.width) && b.width > 0 ? Math.round(b.width) : d.timeline.width || 1080;
-    const height = typeof b.height === "number" && Number.isFinite(b.height) && b.height > 0 ? Math.round(b.height) : d.timeline.height || 1920;
+    const endFrames = d ? Math.max(0, ...Object.values(d.timeline.tracks).flatMap((tr) => tr?.items.map((i) => i.rec + i.len) ?? [])) : 0;
+    const fps = typeof b.fps === "number" && Number.isFinite(b.fps) && b.fps > 0 ? b.fps : d?.timeline.fps || 30;
+    const width = typeof b.width === "number" && Number.isFinite(b.width) && b.width > 0 ? Math.round(b.width) : d?.timeline.width || 1080;
+    const height = typeof b.height === "number" && Number.isFinite(b.height) && b.height > 0 ? Math.round(b.height) : d?.timeline.height || 1920;
     const durationFrames =
       typeof b.durationFrames === "number" && Number.isFinite(b.durationFrames) && b.durationFrames > 0
         ? Math.round(b.durationFrames)
@@ -2831,17 +2834,35 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       typeof b.recipeRef === "string" && b.recipeRef.trim() ? b.recipeRef.trim().slice(0, 260) : `drafts/${name}.json`;
 
     let mp4Path: string | undefined;
-    const rawMaster = typeof b.masterPath === "string" ? b.masterPath.trim() : "";
-    const wantFileToReview = b.fileToReview === true || b.file_to_review === true;
+    let probedMaster: ProbeSummary | null = null;
     if (rawMaster) {
-      if (serverKind() !== "cloud" && path.isAbsolute(rawMaster)) {
+      if (serverKind() === "mac" && path.isAbsolute(rawMaster)) {
         const resolved = path.resolve(rawMaster);
         const info = await stat(resolved).catch(() => null);
         if (!info?.isFile()) return c.json({ error: "masterPath does not exist on disk", code: "invalid" }, 400);
+        probedMaster = await probeMedia(resolved).catch(() => null);
+        if (!probedMaster?.vcodec) return c.json({ error: "masterPath is not a readable video file", code: "invalid" }, 400);
         const dest = previewFile(r.e.id, name);
         await mkdir(path.dirname(dest), { recursive: true });
-        if (path.resolve(dest) !== resolved) await copyFile(resolved, dest);
-        await keepUpright(dest).catch(() => false);
+        const tmpDest = `${dest}.tmp-${process.pid}-${Date.now()}.mp4`;
+        try {
+          await copyFile(resolved, tmpDest);
+          await keepUpright(tmpDest).catch(() => false);
+          const qc = await checkRender(tmpDest, {
+            duration: Math.max(0.2, probedMaster.duration || 0.2),
+            sound: Boolean(probedMaster.acodec),
+            ...(probedMaster.width && probedMaster.height ? { width: probedMaster.width, height: probedMaster.height } : {}),
+            rejectBlack: true,
+          });
+          if (!qc.ok) {
+            await rm(tmpDest, { force: true });
+            return c.json({ error: `Render check failed: ${qc.why}`, code: "invalid" }, 400);
+          }
+          await rename(tmpDest, dest);
+        } catch (err) {
+          await rm(tmpDest, { force: true });
+          throw err;
+        }
         mp4Path = dest;
       } else {
         let safe: string | null = null;
@@ -2852,14 +2873,17 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
         }
         if (!safe) return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
         if (!existsSync(safe)) return c.json({ error: "masterPath does not exist in edit directory", code: "invalid" }, 400);
+        probedMaster = await probeMedia(safe).catch(() => null);
         mp4Path = safe;
       }
     } else {
       const prev = previewFile(r.e.id, name);
-      if (existsSync(prev)) mp4Path = prev;
+      if (existsSync(prev)) {
+        mp4Path = prev;
+        probedMaster = await probeMedia(prev).catch(() => null);
+      }
     }
 
-    const probedMaster = mp4Path ? await probeMedia(mp4Path).catch(() => null) : null;
     const finalFps = probedMaster?.fps && probedMaster.fps > 0 && typeof b.fps !== "number" ? probedMaster.fps : fps;
     const finalW = probedMaster?.width && typeof b.width !== "number" ? probedMaster.width : width;
     const finalH = probedMaster?.height && typeof b.height !== "number" ? probedMaster.height : height;
@@ -2869,6 +2893,12 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
         : probedMaster?.duration && probedMaster.duration > 0
           ? Math.max(1, Math.round(probedMaster.duration * finalFps))
           : durationFrames;
+
+    const draftFile: DraftFile = d ?? {
+      timeline: { name: r.e.name, fps: finalFps, width: finalW, height: finalH, sources: {}, tracks: emptyTracks(), markers: [] },
+      notes: [],
+    };
+    if (!d) await saveDraft(r.e.id, name, draftFile);
 
     const manifest = await buildClosedManifest({
       ...(mp4Path ? { mp4Path } : {}),
@@ -2892,8 +2922,8 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       variant: name,
       materializing: false,
     };
-    const updatedTimeline: Timeline = { ...d.timeline, fps: finalFps, width: finalW, height: finalH };
-    await markDraft(r.e.id, name, { ...d, timeline: updatedTimeline, symbolic });
+    const updatedTimeline: Timeline = { ...draftFile.timeline, fps: finalFps, width: finalW, height: finalH };
+    await markDraft(r.e.id, name, { ...draftFile, timeline: updatedTimeline, symbolic });
 
     if (wantFileToReview && mp4Path) {
       await fileInReview(r.e, name, updatedTimeline, [], r.user);
@@ -2951,7 +2981,7 @@ editorApp.post("/:id/evaluate", async (c) => {
   let videoPath = "";
   const rawPath = typeof b?.path === "string" ? b.path.trim() : "";
   if (rawPath) {
-    if (serverKind() !== "cloud" && path.isAbsolute(rawPath)) {
+    if (serverKind() === "mac" && path.isAbsolute(rawPath)) {
       videoPath = path.resolve(rawPath);
     } else {
       try {
@@ -2992,23 +3022,21 @@ editorApp.post("/:id/evaluate", async (c) => {
   }
 });
 
-/** Deterministic local video + audio QC check for harness-rendered masters (non-cloud installs). */
+/** Deterministic local video + audio QC check for harness-rendered masters (This Mac only). */
 editorApp.post("/render-check", async (c) => {
   const user = c.get("user");
   if (!user || user.role === "visitor" || user.viewOnly) return c.json({ error: "Forbidden", code: "forbidden" }, 403);
-  if (serverKind() === "cloud") return c.json({ error: "render_check on local paths is not available on Cloud", code: "forbidden" }, 403);
-  const b = (await c.req.json().catch(() => null)) as { path?: unknown; expectAudio?: unknown; timestamps?: unknown; frameWidth?: unknown; targetLufs?: unknown } | null;
+  if (serverKind() !== "mac") return c.json({ error: "render_check on local paths is only available on This Mac", code: "forbidden" }, 403);
+  const b = (await c.req.json().catch(() => null)) as { path?: unknown; expectAudio?: unknown; timestamps?: unknown; frameWidth?: unknown } | null;
   const rawPath = typeof b?.path === "string" ? b.path.trim() : "";
   if (!rawPath || !path.isAbsolute(rawPath)) return c.json({ error: "Give an absolute local file path", code: "invalid" }, 400);
   const timestamps = Array.isArray(b?.timestamps) ? b.timestamps.map(Number).filter((n) => Number.isFinite(n) && n >= 0) : undefined;
   const frameWidth = typeof b?.frameWidth === "number" && Number.isFinite(b.frameWidth) ? b.frameWidth : undefined;
-  const targetLufs = typeof b?.targetLufs === "number" && Number.isFinite(b.targetLufs) ? b.targetLufs : undefined;
   try {
     const result = await runRenderCheck(rawPath, {
       ...(typeof b?.expectAudio === "boolean" ? { expectAudio: b.expectAudio } : {}),
       ...(timestamps?.length ? { timestamps } : {}),
       ...(frameWidth !== undefined ? { frameWidth } : {}),
-      ...(targetLufs !== undefined ? { targetLufs } : {}),
     });
     return c.json(result);
   } catch (err) {

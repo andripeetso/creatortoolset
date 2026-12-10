@@ -1456,10 +1456,18 @@ final class RelayTests: XCTestCase {
         let geminiAuto = geminiArguments(model: "gemini-3.1-pro", policy: "/t/p.toml", mcp: true, asks: true, permissionMode: "auto")
         XCTAssertEqual(geminiAuto[geminiAuto.firstIndex(of: "--approval-mode")! + 1], "yolo")
         XCTAssertFalse(geminiAuto.contains("--policy"))
+        // Manual mode keeps non-interactive CLIs fenced (stdin is closed, so interactive approval would hang)
+        let geminiManual = geminiArguments(model: "gemini-3.1-pro", policy: "/t/p.toml", mcp: true, asks: true, permissionMode: "manual")
+        XCTAssertEqual(geminiManual[geminiManual.firstIndex(of: "--approval-mode")! + 1], "plan")
+        XCTAssertTrue(geminiManual.contains("--policy"))
+        let codexManual = codexArguments(cwd: "/tmp/run", model: "gpt-x", effort: "high", asks: true, permissionMode: "manual")
+        XCTAssertTrue(codexManual.contains("--ignore-user-config"))
         let grokAuto = grokArguments(cwd: "/tmp/run", model: "grok-4", effort: "high", system: "S", web: true, promptFile: "/t/p.txt", mcp: true, asks: true, permissionMode: "auto")
         XCTAssertFalse(grokAuto.contains("--no-subagents"))
         XCTAssertFalse(grokAuto.contains("--deny"))
         XCTAssertEqual(grokAuto[grokAuto.firstIndex(of: "--permission-mode")! + 1], "auto")
+        let grokManual = grokArguments(cwd: "/tmp/run", model: "grok-4", effort: "high", system: "S", web: true, promptFile: "/t/p.txt", mcp: true, asks: true, permissionMode: "manual")
+        XCTAssertTrue(grokManual.contains("--no-subagents"))
     }
 
     func testPermissionModeParsingArgsAndConsentGate() {

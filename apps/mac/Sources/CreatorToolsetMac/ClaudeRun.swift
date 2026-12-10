@@ -359,8 +359,9 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
         try runMcpFiles(driver: "gemini", url: mcp.url, cwd: cwd)
         env.merge(runMcpEnv(driver: "gemini", token: mcp.token)) { _, new in new }
     }
-    if !req.asks {
-        // single-shot/background runs stay fenced in plan mode via a policy file
+    let open = allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode)
+    if !open {
+        // single-shot/background/manual runs stay fenced in plan mode via a policy file (stdin is closed)
         guard let takesPolicy = geminiTakesPolicy(cli) else { throw ClaudeFailure(message: "Gemini didn't start in time. Try again.") }
         guard takesPolicy else { throw ClaudeFailure(message: geminiTooOld) }
         let file = tmp.appendingPathComponent("policy.toml")
@@ -403,8 +404,8 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, emptyFolder: emptyFolder)
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let pictures = codexPictures(req.files, cwd: cwd)
-    if !req.asks {
-        // single-shot/background runs stay fenced by a read-only permission profile
+    if !allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode) {
+        // single-shot/background/manual runs stay fenced by a read-only permission profile
         switch codexTakesProfile(cli) {
         case .some(false): throw ClaudeFailure(message: codexTooOld)
         case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Codex didn't start in time. Try again.")
@@ -453,7 +454,7 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     try prompt.write(to: promptFile, atomically: true, encoding: .utf8)
     // the assistant: the app's MCP server for this run, in that folder
     var env = driverEnv(base: ProcessInfo.processInfo.environment)
-    if !req.asks {
+    if !allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode) {
         switch grokSupportsRules(cli) {
         case .some(false): throw ClaudeFailure(message: grokTooOld)
         case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Grok didn't start in time. Try again.")

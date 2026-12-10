@@ -1330,7 +1330,7 @@ final class Shell: NSObject, ObservableObject {
         let work = relayFolder(for: url, localData: local ? server?.dataDir : nil)
         let worker = Worker(folder: LocalServer.folder)
         worker.onNeedsUpdate = { UpdateWhenIdle.shared.neededByServer() }
-        let relay = RelayRunner(base: url, token: token, work: work,
+        let relay = RelayRunner(base: url, token: token, work: work, isLocalServer: local,
             prompt: windowConsentPrompt(window: { [weak self] in self?.webView.window }), speech: SpeechModels.link(host: host),
             animator: { EffectCraftBridge.discover() },
             onStatus: { [weak self] status in

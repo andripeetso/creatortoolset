@@ -311,7 +311,7 @@ export const libraryTools: ToolModule = {
       const resolvedAssetId = typeof d.id === "string" && d.id ? d.id : assetId;
       const probe = d.versionId && !fromSource(resolvedAssetId) ? probeMetaForVersions(libraryDb(), [d.versionId], lib).get(d.versionId) : undefined;
       const localPath =
-        d.versionId && !fromSource(resolvedAssetId) && serverKind() !== "cloud"
+        d.versionId && !fromSource(resolvedAssetId) && serverKind() === "mac"
           ? ((libraryDb().prepare("SELECT source_path FROM asset_versions WHERE id = ?").get(d.versionId) as { source_path: string | null } | undefined)?.source_path ?? undefined)
           : undefined;
       const page = formatTimestampedTranscript(d.transcript?.segments ?? [], offsetS, limitChars);
@@ -418,7 +418,7 @@ export const libraryTools: ToolModule = {
         const roll = r.roll && !inReview(r.asset_id) ? r.roll : undefined;
         const captured = r.filmed_at ? when(r.filmed_at) : undefined;
         const tags = r.tags ? r.tags.split("\x1f").filter(Boolean) : [];
-        const allowLocalPath = serverKind() !== "cloud";
+        const allowLocalPath = serverKind() === "mac";
         clips.push({
           versionId: r.version_id,
           assetId: r.asset_id,

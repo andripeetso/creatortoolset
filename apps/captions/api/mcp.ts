@@ -18,7 +18,7 @@ import { Hono } from "hono";
 import { MY_KEYS } from "../contracts/service-keys";
 import { TOOLS as APP_TOOLS, TOOL_NAMES, readiness, type SetupView } from "../contracts/tools";
 import { CHECK, EDITORS, JOBS, MAKES, TALK, TIMELINE_MODES } from "../contracts/work-prefs";
-import { EDIT_STEPS } from "../contracts/editor";
+import { EDIT_MODES, EDIT_STEPS } from "../contracts/editor";
 import { env, serverKind } from "./lib/env";
 import { routeFor } from "./lib/providers";
 import { deviceName } from "./lib/devices";
@@ -310,7 +310,7 @@ export const TOOLS = [
       "Make a new Editor edit and start it (analyze → script or plan → draft → B-roll → a preview of each version, filed in Review). Only for a video that has no edit yet: footage the user sends for an edit already started goes into that edit with editor_update add_sources. It cuts any footage into the kind of edit asked for: around what is said when someone talks, else as shots to a song or the brief. sources = the footage, as version_id from media_search or media_import_folder (up to 50): talking takes, any other clips, a song. script = what is said, when the user has one (a script file's text from media_import_folder); brief = what the edit is for and how it should feel, in the user's words: the kind of edit, its length ('max 25 s'; a hard or social edit with none is 15-25 s), what to open with (a clip or a moment: 'start with the boss fight'), the look (pace, effects, sizes: not every shot has to fill the frame), words on screen. plan=true = planned as shots even though someone talks (a montage, a music edit); footage where nobody speaks is planned without it. song = the version_id of a song to cut to (media_search kind audio). broll_folder = a Media Library folder id (media_folders) to cut B-roll from, only when the user asks for B-roll: a first cut or a cut of talking takes has none unless asked. animation_style = an animation style's id or name for animated cards (animation_style_save makes one). languages = the codes of what is spoken (et) when not their usual. versions = how many different versions (1-5), target_s = length in seconds (0 = as long as it needs). moments = from a long recording (a podcast, a talk), cut up to that many stand-alone parts (1-20) as short videos of their own: target_s is then about how long each, brief what to look for. style = the editing style for this kind of edit, its id or name (editor_style_save makes one). start=false only makes it. Takes still being transcribed are waited for. Returns the edit's id and link: editor_get follows it.",
     inputSchema: {
       type: "object",
-      properties: { sources: { type: "array", items: str }, name: str, brief: str, script: str, versions: { type: "integer" }, target_s: { type: "integer" }, moments: { type: "integer" }, plan: { type: "boolean" }, song: str, broll_folder: str, animation_style: str, languages: { type: "array", items: str }, style: str, start: { type: "boolean" } },
+      properties: { sources: { type: "array", items: str }, name: str, brief: str, script: str, mode: { type: "string", enum: [...EDIT_MODES], description: "Edit pipeline mode (pass 'agent' to run deterministic pre-work only and build/direct the cut yourself)." }, versions: { type: "integer" }, target_s: { type: "integer" }, moments: { type: "integer" }, plan: { type: "boolean" }, song: str, broll_folder: str, animation_style: str, languages: { type: "array", items: str }, style: str, start: { type: "boolean" } },
       required: ["sources"],
     },
   },
@@ -1328,7 +1328,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       if (gate) return { [ACTION_NEEDED]: gate };
       const sources = Array.isArray(a.sources) ? a.sources.map(String) : [];
       if (!sources.length) throw new ToolError("Give sources: the footage's version_id (media_search or media_import_folder).");
-      const body: Args = { sources, ...pick(a, ["name", "brief", "script", "versions", "languages", "moments", "plan", "song"]), ...(turn && !unattended(user.username, turn) ? { directorPending: true } : {}) };
+      const isAgent = a.mode === "agent";
+      const body: Args = { sources, ...pick(a, ["name", "brief", "script", "mode", "versions", "languages", "moments", "plan", "song"]), ...(turn && !unattended(user.username, turn) && !isAgent ? { directorPending: true } : {}) };
       if (a.target_s != null) body.targetS = a.target_s;
       if (a.broll_folder) body.brollCollectionId = a.broll_folder;
       // the style by its id or name, as editor_style_use takes it
@@ -1342,7 +1343,10 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         const waiting = downloadsWaiting(((await json(`/api/editor/${encodeURIComponent(id)}`)).jobs as Args[] | undefined) ?? []);
         if (waiting) return { [ACTION_NEEDED]: waiting };
       }
-      return { id, name: a.name ?? "Untitled edit", status: a.start !== false ? "started" : "made", link: `${origin}/editor/${id}`, note: "It runs by itself and files each version's preview in Review; the chat says when it is ready, so end your reply rather than wait." };
+      const note = isAgent
+        ? "Pre-work is running; call editor_pack when ready to read footage paths, transcripts, and LUFS, render locally, verify with render_check, and file via timeline_map_emit."
+        : "It runs by itself and files each version's preview in Review; the chat says when it is ready, so end your reply rather than wait.";
+      return { id, name: a.name ?? "Untitled edit", status: a.start !== false ? "started" : "made", link: `${origin}/editor/${id}`, note };
     },
     media_folders: async () => {
       const lib = await homeLibraryId();
