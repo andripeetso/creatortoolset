@@ -3,13 +3,14 @@ import type { AssistantMessage, AssistantMessageAi, AssistantView } from "@contr
 import type { ProvidersView, Selection } from "@contracts/providers";
 import { LinkedText } from "@/components/ReplyText";
 import { ProviderLogo } from "@/components/settings/ProviderLogos";
-import { activeSet, modelDisplayName, modelInfoOf, useProviders } from "@/lib/providers";
+import { activeSet, modelDisplayName, modelInfoOf } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { whenSaid } from "@/lib/when-said";
 
-const ON_MAC_PREFIX = /^([^:\n]{2,32}) on the Mac:\s*/i;
-const PROVIDER_LABEL_PREFIX = /^(Claude Code|Claude|Codex|Gemini CLI|Gemini|Grok|OpenCode|Cursor|Antigravity|Pi|Muse Code):\s*/i;
-const PROVIDER_MENTION = /\b(Claude|Codex|Gemini|Grok|OpenCode|Cursor|Antigravity|Muse Code|API Error|rate_limit|subscription)\b/i;
+const PROVIDER_NAMES = "Claude Code|Claude|Codex|Gemini CLI|Gemini|Grok|OpenCode|Cursor|Antigravity|Pi|Muse Code";
+const ON_MAC_PREFIX = new RegExp(`^(?:${PROVIDER_NAMES}) on the Mac:\\s*`, "i");
+const PROVIDER_LABEL_PREFIX = new RegExp(`^(?:${PROVIDER_NAMES}):\\s*`, "i");
+const PROVIDER_MENTION = new RegExp(`\\b(?:${PROVIDER_NAMES}|API Error|rate_limit|subscription)\\b`, "i");
 
 /** Strips redundant provider prefixes ("Claude on the Mac: Claude: …") and picks a clear box title. */
 export function formatChatError(raw: string, providerReply = false): { title: string; body: string } {
@@ -98,7 +99,7 @@ export interface ModelSwap {
 /** True when two turns use a different AI provider instance or model. */
 export function isModelSwap(a: AssistantMessageAi | undefined, b: AssistantMessageAi | undefined): boolean {
   if (!a || !b) return false;
-  return a.instance !== b.instance || (a.model !== b.model && (!!a.model || !!b.model));
+  return a.instance !== b.instance || a.model !== b.model;
 }
 
 /** Resolves a picker Selection into the same shape stored on AssistantMessage.ai. */
@@ -189,23 +190,18 @@ export function ModelSwapDivider({
   );
 }
 
-/** Committed inline swap divider that enriches model names from the live providers cache when available. */
-export function CommittedModelSwap({ from, to }: { from: AssistantMessageAi; to: AssistantMessageAi }) {
-  const providersView = useProviders().data;
-  return <ModelSwapDivider from={from} to={to} providersView={providersView} />;
-}
-
 /** Pending swap divider at the end of a chat when the picker's model differs from the chat's last reply. */
 export function PendingModelSwap({
   view,
   picked,
   lastAi,
+  providersView,
 }: {
   view: AssistantView;
   picked?: Selection | null;
   lastAi?: AssistantMessageAi;
+  providersView?: ProvidersView | null;
 }) {
-  const providersView = useProviders().data;
   if (view.provider === "none" || !view.messages.some((m) => m.role === "assistant")) return null;
   const from = lastAi ?? messageAiOf(view.ai ?? view.defaultAi, providersView);
   const selected = picked !== undefined ? (picked ?? undefined) : view.ai;

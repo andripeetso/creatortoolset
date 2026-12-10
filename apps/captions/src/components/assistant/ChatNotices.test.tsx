@@ -2,8 +2,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AssistantMessage } from "@contracts/assistant";
-import { ErrorBox, ModelSwapDivider, formatChatError, isModelSwap, modelSwapsOf } from "./ChatNotices";
+import type { AssistantMessage, AssistantView } from "@contracts/assistant";
+import { ErrorBox, ModelSwapDivider, PendingModelSwap, formatChatError, isModelSwap, modelSwapsOf } from "./ChatNotices";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,6 +37,10 @@ describe("formatChatError", () => {
     expect(formatChatError('"a.wav": denied\n"b.wav": denied')).toEqual({
       title: "Error",
       body: '"a.wav": denied\n"b.wav": denied',
+    });
+    expect(formatChatError("Could not open file on the Mac: permission denied")).toEqual({
+      title: "Error",
+      body: "Could not open file on the Mac: permission denied",
     });
   });
 
@@ -118,5 +122,54 @@ describe("modelSwapsOf & ModelSwapDivider", () => {
     const sep = document.querySelector('[role="separator"]');
     expect(sep?.textContent).toContain("Personal · Opus 5.5");
     expect(sep?.textContent).toContain("Work · Opus 5.5");
+  });
+});
+
+describe("PendingModelSwap", () => {
+  const claudeSel = { instance: "claude", model: "claude-opus-5-5", effort: "recommended" as const };
+  const opencodeSel = { instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "recommended" as const };
+  const baseView: AssistantView = {
+    id: "c1",
+    provider: "claude",
+    aiName: "Claude Code",
+    tools: true,
+    defaultAi: claudeSel,
+    messages: [
+      { id: "u1", role: "user", text: "Hi", at: 1 },
+      { id: "r1", role: "assistant", text: "Hello", at: 2, status: "done" },
+    ],
+    past: [],
+    pending: null,
+    navigate: null,
+  };
+
+  it("shows a pending swap on legacy chats without m.ai and when resetting back to default (picked = null)", () => {
+    // Legacy chat (no lastAi): picking a new model shows pending handoff from defaultAi
+    render(<PendingModelSwap view={baseView} picked={opencodeSel} />);
+    expect(document.querySelector('[role="separator"]')?.textContent).toContain("Context handoff pending");
+    expect(document.querySelector('[role="separator"]')?.textContent).toContain("Opus 5.5");
+    expect(document.querySelector('[role="separator"]')?.textContent).toContain("Gemini 4 Neon");
+
+    // Chat previously on opencode, reset back to default (picked = null) -> shows handoff back to defaultAi
+    act(() => root!.unmount());
+    root = null;
+    document.body.innerHTML = "";
+    render(
+      <PendingModelSwap
+        view={{ ...baseView, ai: opencodeSel }}
+        picked={null}
+        lastAi={{ instance: "opencode", driver: "opencode", model: "google-ai-plan/gemini-4-neon", name: "OpenCode" }}
+      />,
+    );
+    const back = document.querySelector('[role="separator"]')?.textContent ?? "";
+    expect(back).toContain("Context handoff pending");
+    expect(back.indexOf("Opus 5.5")).toBeGreaterThan(back.indexOf("Gemini 4 Neon"));
+
+    // Matching selection renders nothing
+    act(() => root!.unmount());
+    root = null;
+    document.body.innerHTML = "";
+    render(<PendingModelSwap view={baseView} picked={claudeSel} />);
+    expect(document.querySelector('[role="separator"]')).toBeNull();
   });
 });

@@ -2134,15 +2134,18 @@ export async function answerWithTools(
   const here = await (workspace ? workspaceScope.run({ id: workspace }, () => guideHere(username)) : guideHere(username));
   const fullGuide = SYSTEM + installGuide + (here ? `\n\n${here}` : "");
 
-  const runOn = async (r: Route, text = prompt, session?: { key: string; resume?: string; fork?: true }): Promise<string> => {
+  const setReplyAi = (r: Route) => {
     const replyMsg = messageOf(username, opts.turn);
-    if (replyMsg) {
-      const nextAi = aiOf(r);
-      if (replyMsg.ai?.instance !== nextAi.instance || replyMsg.ai?.model !== nextAi.model || replyMsg.ai?.driver !== nextAi.driver) {
-        replyMsg.ai = nextAi;
-        saveSoon(username, opts.turn);
-      }
+    if (!replyMsg) return;
+    const nextAi = aiOf(r);
+    if (replyMsg.ai?.instance !== nextAi.instance || replyMsg.ai?.model !== nextAi.model || replyMsg.ai?.driver !== nextAi.driver) {
+      replyMsg.ai = nextAi;
+      saveSoon(username, opts.turn);
     }
+  };
+
+  const runOn = async (r: Route, text = prompt, session?: { key: string; resume?: string; fork?: true }): Promise<string> => {
+    setReplyAi(r);
     const canAsk = hasTools(r);
     let kept: MacSession | undefined;
     const rToken = canAsk ? (token ??= mintJobToken(username, opts.turn)) : undefined;
@@ -2231,6 +2234,8 @@ export async function answerWithTools(
               throw fbErr;
             }
           }
+          // Every fallback also hit a limit before streaming: restore the original route so the rethrown error matches reply.ai.
+          if (fallbacks.length) setReplyAi(route);
         }
         throw e;
       }

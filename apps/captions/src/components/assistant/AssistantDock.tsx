@@ -65,7 +65,8 @@ import { CopyButton } from "@/components/workshop/CopyButton";
 import { VideoCards } from "./VideoCard";
 import { ApprovalCards } from "./ApprovalCards";
 import { LimitBanner, LimitNotice } from "./LimitBanner";
-import { CommittedModelSwap, ErrorBox, PendingModelSwap, modelSwapsOf } from "./ChatNotices";
+import { ErrorBox, ModelSwapDivider, PendingModelSwap, modelSwapsOf } from "./ChatNotices";
+import { useProviders } from "@/lib/providers";
 import { FeedbackBar, FeedbackSlot } from "./FeedbackBar";
 import { useFeedback } from "@/lib/review-feedback";
 import { ActionCard } from "./ActionCard";
@@ -179,6 +180,7 @@ export function AssistantDock() {
   const bubbleThrow = useThrow(bubbleRef, false, setPlace);
   const cardThrow = useThrow(cardRef, true, setPlace);
   const { talk } = useWorkTalk();
+  const providersView = useProviders().data;
   const setup = useSetup((s) => s.view);
   const connected = !!view && view.provider !== "none";
   const left = setup ? setupLeft(setup) : [];
@@ -1572,12 +1574,12 @@ export function AssistantDock() {
                 const swap = swaps.get(i);
                 return (
                   <Fragment key={m.id}>
-                    {swap && <CommittedModelSwap from={swap.from} to={swap.to} />}
+                    {swap && <ModelSwapDivider from={swap.from} to={swap.to} providersView={providersView} />}
                     <Message m={m} onRetry={retry} onChoose={choose} onFolder={folder} onView={setView} sending={sendState[m.id]} onCancelSend={() => cancelSend(m.id)} onBranch={branch} waiting={waiting} quiet={quiet} served={served} />
                   </Fragment>
                 );
               })}
-              <PendingModelSwap view={view} picked={view.id in picks ? picks[view.id] : undefined} lastAi={lastAi} />
+              <PendingModelSwap view={view} picked={view.id in picks ? picks[view.id] : undefined} lastAi={lastAi} providersView={providersView} />
               {notice && <NoticeLine notice={notice} onChip={chipSend} />}
             </div>
           );

@@ -531,3 +531,79 @@ it("renders boxed provider errors and inline model swap dividers between turns",
   expect(full.indexOf("Context handoff")).toBeGreaterThan(full.indexOf("Claude Code can't use your Claude subscription"));
   expect(full.indexOf("Continue on Gemini")).toBeGreaterThan(full.indexOf("Context handoff"));
 });
+
+it("forwards chat id and newly picked model when clicking Retry on a failed reply", async () => {
+  useChatMode.setState({ on: true });
+  const claude = { instance: "claude", driver: "claude", model: "claude-opus-5-5", name: "Claude Code" };
+  const view = {
+    id: "c-retry",
+    provider: "claude",
+    aiName: "Claude Code",
+    tools: true,
+    chats: true,
+    defaultAi: { instance: "claude", model: "claude-opus-5-5", effort: "recommended" },
+    messages: [
+      { id: "u1", role: "user", text: "Fix audio", at: 1 },
+      { id: "r1", role: "assistant", text: "Claude on the Mac: Claude: boom", at: 2, status: "error", ai: claude },
+    ],
+    past: [],
+    pending: null,
+    navigate: null,
+  };
+  const providers = {
+    using: "own",
+    own: {
+      instances: [
+        { id: "claude", driver: "claude", name: "Claude Code", enabled: true, device: "mac1" },
+        { id: "codex", driver: "codex", name: "Codex", enabled: true, device: "mac1" },
+      ],
+      default: { instance: "claude", model: "claude-opus-5-5", effort: "recommended" },
+      jobs: {},
+    },
+    devices: [{ id: "mac1", name: "My Mac", online: true }],
+    models: { "own:claude": ["claude-opus-5-5"], "own:codex": ["gpt-6-luna"] },
+    modelInfo: {},
+    usage: [],
+  };
+  const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const s = String(url);
+    if (s === "/api/assistant") return Response.json(view);
+    if (s === "/api/assistant/chats") return Response.json({ chats: [] });
+    if (s === "/api/providers") return Response.json(providers);
+    if (s === "/api/assistant/chats/c-retry/turn" && init?.method === "POST") {
+      sent.push({ url: s, body: JSON.parse(String(init.body)) as Record<string, unknown> });
+      return Response.json(view, { status: 202 });
+    }
+    return new Response(null, { status: 404 });
+  });
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+  await act(async () => void (await new Promise((r) => setTimeout(r, 25))));
+
+  // Open AiPicker, switch to Codex, pick gpt-6-luna
+  const pickerBtn = document.querySelector<HTMLButtonElement>('button[aria-label^="AI for this chat:"]');
+  expect(pickerBtn).not.toBeNull();
+  await act(async () => pickerBtn!.click());
+  const codexTab = document.querySelector<HTMLButtonElement>('button[role="tab"][aria-label="Codex"]');
+  expect(codexTab).not.toBeNull();
+  await act(async () => codexTab!.click());
+  const modelItem = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) => el.textContent?.includes("GPT 6 Luna"));
+  expect(modelItem).not.toBeUndefined();
+  await act(async () => modelItem!.click());
+
+  expect(document.querySelector('[role="separator"]')?.textContent).toContain("Context handoff pending");
+
+  const retryBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Retry"));
+  expect(retryBtn).not.toBeUndefined();
+  await act(async () => retryBtn!.click());
+  await act(async () => void (await new Promise((r) => setTimeout(r, 15))));
+
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.body).toMatchObject({
+    again: true,
+    text: "Fix audio",
+    ai: { instance: "codex", model: "gpt-6-luna", effort: "recommended" },
+  });
+});

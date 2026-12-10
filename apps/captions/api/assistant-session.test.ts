@@ -252,4 +252,44 @@ describe("a chat's Claude session", () => {
       { instance: "codex", driver: "codex", model: "gpt-6-luna", name: "Codex" },
     ]);
   });
+
+  it("restores reply.ai to the original provider when all limit fallbacks also hit a limit", async () => {
+    const app = (await import("./boot")).default;
+    const { createUser } = await import("./users");
+    const { pairDevice } = await import("./lib/devices");
+    const { saveSettings } = await import("./lib/providers");
+    const { DEFAULT_SETTINGS } = await import("../contracts/providers");
+    createUser("gus", "password1");
+    const mac = pairDevice("gus", "Gus's Mac");
+    await saveSettings(
+      {
+        ...structuredClone(DEFAULT_SETTINGS),
+        instances: [
+          { id: "claude", driver: "claude", name: "Claude Code", enabled: true, device: mac.device.id },
+          { id: "codex", driver: "codex", name: "Codex", enabled: true, device: mac.device.id },
+        ],
+        default: { instance: "claude", model: "claude-opus-5-5", effort: "recommended" },
+      } as never,
+      "gus",
+    );
+    const login = await app.request("/api/auth/login", json({ username: "gus", password: "password1" }));
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const device = { authorization: `Bearer ${mac.token}` };
+    const claim = async () => (await (await app.request("/api/devices/relay/wait", json({ sessions: true }, device))).json()) as Job;
+    const relay = (id: string, what: string, body: unknown) => app.request(`/api/devices/relay/${id}/${what}`, json(body, device));
+    const view = async () => (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as View;
+
+    await app.request("/api/assistant/turn", json({ text: "Try both" }, { cookie }));
+    const j1 = await claim();
+    await relay(j1.id, "fail", { error: "You've hit your limit · resets 5pm", limit: true });
+    const j2 = await claim();
+    await relay(j2.id, "fail", { error: "You've hit your limit · resets 6pm", limit: true });
+    for (let i = 0; i < 100 && (await view()).messages.at(-1)?.status === "thinking"; i++) await tick(20);
+
+    const last = (await view()).messages.at(-1);
+    expect(last).toMatchObject({
+      status: "error",
+      ai: { instance: "claude", driver: "claude", model: "claude-opus-5-5", name: "Claude Code" },
+    });
+  });
 });
