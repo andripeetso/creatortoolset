@@ -230,6 +230,8 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     }
     if opts.driver == "antigravity" && !answer.availableModels.isEmpty {
         recordAntigravityModels(answer.availableModels)
+    } else if opts.driver == "opencode" && !answer.availableModels.isEmpty {
+        recordOpencodeModels(binary: program, models: answer.availableModels)
     }
     speech.lock.lock()
     let wasStopped = speech.stopped

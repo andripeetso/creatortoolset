@@ -149,7 +149,7 @@ providersApp.put("/own", async (c) => {
  */
 export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null): Promise<ProviderCheck> {
   const device = inst.device ?? "";
-  const pickedModel = s?.default.instance === inst.id && s.default.model ? s.default.model : undefined;
+  const pickedModel = (s?.default.instance === inst.id ? s.default.model : inst.model) || undefined;
   const model = pickedModel ?? (await liveModelsFor(inst, { force: true, allowServerLocal: scope === "workspace" || findAdmin(scope) }))[0] ?? "";
   const started = Date.now();
   // note: the plan's limit is reached (the sentence with its reset time); the AI is signed in and reachable, so the check passes

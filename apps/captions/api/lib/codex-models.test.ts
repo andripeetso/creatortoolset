@@ -6,8 +6,8 @@ import { DRIVER_MODELS, type ProviderInstance } from "../../contracts/providers"
 
 process.env.DATA_DIR = mkdtempSync(path.join(os.tmpdir(), "codex-models-data-"));
 const { pairDevice, reportOf, saveReport } = await import("./devices");
-const { claudeLoginModels, clearClaudeModelsCache, parseClaudeInitModels } = await import("./local-ai");
-const { codexLoginModels, liveModelsFor, modelsFor, reportModelsFor } = await import("./providers");
+const { claudeLoginModels, clearClaudeModelsCache, clearOpencodeModelsCache, opencodeLoginModels, parseClaudeInitModels, parseOpencodeModels } = await import("./local-ai");
+const { codexLoginModels, liveModelsFor, modelsFor, parseSettings, reportModelsFor } = await import("./providers");
 
 const codex: ProviderInstance = { id: "codex", driver: "codex", name: "Codex", enabled: true };
 let home: string;
@@ -21,6 +21,7 @@ afterEach(() => {
   delete process.env.CT_LOCAL;
   delete process.env.CODEX_HOME;
   clearClaudeModelsCache();
+  clearOpencodeModelsCache();
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -191,5 +192,72 @@ describe("Antigravity's model list on a Server", () => {
       delete process.env.CT_APP_FOLDER;
       rmSync(app, { recursive: true, force: true });
     }
+  });
+});
+
+describe("OpenCode live model list and customModels", () => {
+  it("parses newline-separated provider/model slugs, strips ANSI codes, ignores junk, and dedupes", () => {
+    const raw = "\x1b[32mgoogle-ai-plan/gemini-4-neon\x1b[0m\n\nopencode-go/gpt-6-luna\nnot a valid model line\ngoogle-ai-plan/gemini-4-neon\nollama/qwen3:32b\n";
+    expect(parseOpencodeModels(raw)).toEqual(["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna", "ollama/qwen3:32b"]);
+  });
+
+  it("probes `opencode models` on This Mac, caches results, backs off on failure, and merges customModels", async () => {
+    const fake = path.join(home, "opencode");
+    writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+if (process.argv[2] === "models") {
+  process.stdout.write("google-ai-plan/gemini-4-neon\\nopencode-go/deepseek-v4-pro\\n");
+  process.exit(0);
+}
+process.exit(1);
+`,
+    );
+    chmodSync(fake, 0o755);
+
+    const oc: ProviderInstance = {
+      id: "opencode",
+      driver: "opencode",
+      name: "OpenCode",
+      enabled: true,
+      binaryPath: fake,
+      customModels: ["ollama/qwen3:32b", "google-ai-plan/gemini-4-neon"],
+    };
+    expect(await opencodeLoginModels({ bin: fake })).toEqual(["google-ai-plan/gemini-4-neon", "opencode-go/deepseek-v4-pro"]);
+    expect(await liveModelsFor(oc)).toEqual(["google-ai-plan/gemini-4-neon", "opencode-go/deepseek-v4-pro", "ollama/qwen3:32b"]);
+    expect(modelsFor(oc)).toEqual(["google-ai-plan/gemini-4-neon", "opencode-go/deepseek-v4-pro", "ollama/qwen3:32b"]);
+
+    const calls = path.join(home, "opencode-fail-calls.txt");
+    const bad = path.join(home, "bad-opencode");
+    writeFileSync(bad, `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(calls)}, "1\\n"); process.exit(1);\n`);
+    chmodSync(bad, 0o755);
+    expect(await opencodeLoginModels({ bin: bad })).toEqual([]);
+    expect(await opencodeLoginModels({ bin: bad })).toEqual([]);
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("validates, trims, and dedupes customModels in parseSettings", () => {
+    const parsed = parseSettings({
+      instances: [
+        {
+          id: "opencode",
+          driver: "opencode",
+          name: "OpenCode",
+          enabled: true,
+          customModels: [" google-ai-plan/gemini-4-neon ", "ollama/qwen3:32b", "google-ai-plan/gemini-4-neon"],
+        },
+      ],
+      default: { instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "high" },
+      jobs: {},
+    });
+    expect(parsed.instances[0]?.customModels).toEqual(["google-ai-plan/gemini-4-neon", "ollama/qwen3:32b"]);
+
+    expect(() =>
+      parseSettings({
+        instances: [{ id: "opencode", driver: "opencode", name: "OpenCode", enabled: true, customModels: ["bad model!"] }],
+        default: { instance: "opencode", model: "", effort: "high" },
+        jobs: {},
+      }),
+    ).toThrow(/not valid/i);
   });
 });

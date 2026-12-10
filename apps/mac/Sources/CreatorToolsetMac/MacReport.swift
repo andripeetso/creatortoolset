@@ -334,6 +334,129 @@ private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
     return boxLock.withLock { found }
 }
 
+/// Parses newline-separated `provider/model` slugs from `opencode models` output, stripping ANSI escapes and deduplicating.
+func parseOpencodeModels(_ output: String) -> [String] {
+    let clean = output.replacingOccurrences(of: #"\x1B\[[0-9;]*[A-Za-z]"#, with: "", options: .regularExpression)
+    let valid = #"^[A-Za-z0-9._/:-]{1,80}$"#
+    var seen = Set<String>()
+    var out: [String] = []
+    for raw in clean.split(whereSeparator: \.isNewline) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, s.range(of: valid, options: .regularExpression) != nil, seen.insert(s).inserted else { continue }
+        out.append(s)
+        if out.count >= 200 { break }
+    }
+    return out
+}
+
+private let opencodeModelsTtl: TimeInterval = 5 * 60
+private let opencodeModelsFailBackoff: TimeInterval = 60
+private let opencodeModelsLock = NSLock()
+private var opencodeModelsCache: [String: (changed: Date?, at: Date, models: [String])] = [:]
+private var opencodeModelsFailedAt: [String: Date] = [:]
+private var opencodeModelsInflight: [String: DispatchGroup] = [:]
+
+func resetOpencodeModelsCache() {
+    opencodeModelsLock.withLock {
+        opencodeModelsCache.removeAll()
+        opencodeModelsFailedAt.removeAll()
+    }
+}
+
+/// Records live OpenCode models learned from an ACP session so the next report carries them without an extra probe.
+func recordOpencodeModels(binary path: String, models: [String]) {
+    let clean = parseOpencodeModels(models.joined(separator: "\n"))
+    guard !clean.isEmpty else { return }
+    let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
+    opencodeModelsLock.withLock {
+        opencodeModelsCache[real] = (changed, Date(), clean)
+        opencodeModelsFailedAt.removeValue(forKey: real)
+    }
+}
+
+/// Queries `opencode models` for this Mac's configured OpenCode models (~0.1 s), cached 5 min per binary.
+/// Concurrent probes share one run and failures back off 60 s. With `probe: false`, returns only cached models.
+func opencodeModels(binary path: String, probe: Bool = true) -> [String] {
+    let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
+    let now = Date()
+    let hit = opencodeModelsLock.withLock { opencodeModelsCache[real] }
+    if let hit, hit.changed == changed, !hit.models.isEmpty {
+        if !probe || now.timeIntervalSince(hit.at) < opencodeModelsTtl { return hit.models }
+    }
+    guard probe else { return [] }
+    if let failedAt = opencodeModelsLock.withLock({ opencodeModelsFailedAt[real] }), now.timeIntervalSince(failedAt) < opencodeModelsFailBackoff {
+        return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    }
+    let waitGroup: DispatchGroup? = opencodeModelsLock.withLock {
+        if let existing = opencodeModelsInflight[real] { return existing }
+        let g = DispatchGroup()
+        g.enter()
+        opencodeModelsInflight[real] = g
+        return nil
+    }
+    if let waitGroup {
+        waitGroup.wait()
+        let fresh = opencodeModelsLock.withLock { opencodeModelsCache[real] }
+        return fresh.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    }
+    defer {
+        let g = opencodeModelsLock.withLock { opencodeModelsInflight.removeValue(forKey: real) }
+        g?.leave()
+    }
+    let models = probeOpencodeModels(binary: path)
+    if !models.isEmpty {
+        opencodeModelsLock.withLock {
+            opencodeModelsCache[real] = (changed, Date(), models)
+            opencodeModelsFailedAt.removeValue(forKey: real)
+        }
+        return models
+    }
+    opencodeModelsLock.withLock { opencodeModelsFailedAt[real] = Date() }
+    return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+}
+
+private func probeOpencodeModels(binary path: String) -> [String] {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = ["models"]
+    process.environment = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
+    let output = Pipe()
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    let done = DispatchSemaphore(value: 0)
+    let boxLock = NSLock()
+    var collected = Data()
+    output.fileHandleForReading.readabilityHandler = { handle in
+        let chunk = handle.availableData
+        if chunk.isEmpty {
+            handle.readabilityHandler = nil
+            return
+        }
+        boxLock.withLock { collected.append(chunk) }
+    }
+    process.terminationHandler = { _ in done.signal() }
+    do { try process.run() } catch {
+        output.fileHandleForReading.readabilityHandler = nil
+        return []
+    }
+    let timedOut = done.wait(timeout: .now() + 8) == .timedOut
+    if timedOut && process.isRunning {
+        process.terminate()
+        _ = done.wait(timeout: .now() + 1)
+    }
+    output.fileHandleForReading.readabilityHandler = nil
+    guard !timedOut, process.terminationStatus == 0 else { return [] }
+    let tail = output.fileHandleForReading.readDataToEndOfFile()
+    let data = boxLock.withLock { () -> Data in
+        collected.append(tail)
+        return collected
+    }
+    return parseOpencodeModels(String(decoding: data, as: UTF8.self))
+}
+
 /// the Mac relay drivers(): each driver's CLI, installed, its version, path and live models.
 /// The sign-in probe reads each CLI's login (Claude's from the keychain), so it runs only with the plan-limits opt-in on
 /// (Limits.swift). Off, a row has no signedIn or plan: the contract leaves both optional.
@@ -373,6 +496,9 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
                 if !models.isEmpty { row["models"] = models }
             } else if driver.id == "claude" {
                 let models = claudeModels(binary: path, home: nil, probe: probeModels && signIn)
+                if !models.isEmpty { row["models"] = models }
+            } else if driver.id == "opencode" {
+                let models = opencodeModels(binary: path, probe: probeModels)
                 if !models.isEmpty { row["models"] = models }
             }
         }

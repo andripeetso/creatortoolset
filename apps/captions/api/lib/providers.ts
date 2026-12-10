@@ -12,6 +12,7 @@ import {
   isDefaultHome,
   driverFields,
   ENV_NAME_RE,
+  MODEL_RE,
   SIGN_IN_ERROR_RE,
   runsOn,
   type Device,
@@ -30,7 +31,7 @@ import {
 import { env, serverKind } from "./env";
 import { canClaimFor, deviceExists, deviceOf, deviceScopeOf, isSharedDevice, isThisMachine } from "./devices";
 import { agyModels, agyModelsCached } from "./antigravity";
-import { claudeLoginModels, claudeModelsCached } from "./local-ai";
+import { claudeLoginModels, claudeModelsCached, opencodeLoginModels, opencodeModelsCached } from "./local-ai";
 import * as workspaces from "./workspaces";
 import type { Workspace } from "../../contracts/workspaces";
 import { USERNAME_RE, announceAdmins, findUser } from "../users";
@@ -241,7 +242,7 @@ const knownDriver = (id: unknown): boolean => DRIVERS.some((d) => d.id === id) |
 const runs = (driver: Driver) => DRIVERS.find((d) => d.id === driver)?.runs ?? false;
 const isEffort = (e: unknown): e is Effort => EFFORTS.includes(e as Effort);
 const ID_RE = /^[A-Za-z0-9_-]{1,60}$/;
-export const MODEL_RE = /^[A-Za-z0-9._/:-]{1,80}$/;
+export { MODEL_RE };
 
 /** The device an instance runs on ("" when none is picked: it runs nowhere). */
 export const deviceIdOf = (i: ProviderInstance): string => i.device ?? "";
@@ -322,8 +323,15 @@ function localModelsCached(inst: ProviderInstance): string[] {
   if (inst.driver === "codex") return codexLoginModels(inst.home);
   if (inst.driver === "antigravity") return agyModelsCached(undefined, inst.binaryPath);
   if (inst.driver === "claude") return claudeModelsCached(inst.home);
+  if (inst.driver === "opencode") return opencodeModelsCached(inst.binaryPath);
   return [];
 }
+
+/** Merges discovered models with any custom model ids saved on the instance, preserving order without duplicates. */
+const withCustomModels = (models: string[], inst: ProviderInstance): string[] => {
+  if (!inst.customModels?.length) return models;
+  return [...new Set([...models, ...inst.customModels])];
+};
 
 // Antigravity is installed by the server itself (antigravity.ts), so a Server reads its own copy's models too —
 // only when the caller may read the server's own install, and never for a user-supplied binaryPath on a Server.
@@ -331,15 +339,15 @@ const isLocalInstance = (inst: ProviderInstance, allowServerLocal = true): boole
   (serverKind() === "mac" || (allowServerLocal && serverKind() === "server" && inst.driver === "antigravity" && !inst.binaryPath)) &&
   (!inst.device || isThisMachine(inst.device));
 
-/** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback. */
+/** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback, plus customModels. */
 export function modelsFor(inst: ProviderInstance, opts: { allowServerLocal?: boolean } = {}): string[] {
   const reported = reportModelsFor(inst);
   if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
     const own = localModelsCached(inst);
-    if (own.length) return own;
+    if (own.length) return withCustomModels(own, inst);
   }
-  if (reported.length) return reported;
-  return DRIVER_MODELS[inst.driver] ?? [];
+  if (reported.length) return withCustomModels(reported, inst);
+  return withCustomModels(DRIVER_MODELS[inst.driver] ?? [], inst);
 }
 
 /**
@@ -353,10 +361,11 @@ export async function liveModelsFor(inst: ProviderInstance, opts: { force?: bool
     if (inst.driver === "codex") own = codexLoginModels(inst.home);
     else if (inst.driver === "antigravity") own = await agyModels(undefined, serverKind() === "mac" ? inst.binaryPath : undefined, opts);
     else if (inst.driver === "claude") own = await claudeLoginModels(inst.home, opts);
-    if (own.length) return own;
+    else if (inst.driver === "opencode") own = await opencodeLoginModels({ force: opts.force, bin: inst.binaryPath });
+    if (own.length) return withCustomModels(own, inst);
   }
-  if (reported.length) return reported;
-  return DRIVER_MODELS[inst.driver] ?? [];
+  if (reported.length) return withCustomModels(reported, inst);
+  return withCustomModels(DRIVER_MODELS[inst.driver] ?? [], inst);
 }
 
 function parseSelection(raw: unknown, instances: ProviderInstance[], what: string): Selection {
@@ -437,6 +446,17 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
     if (home && !opts.trustedFolder && !HOME_RE.test(home)) throw new Error("The account folder must be a full path inside the Mac user's folder, like /Users/you/.claude-work");
     const model = typeof i.model === "string" && (i.model === "" || MODEL_RE.test(i.model)) ? i.model : undefined;
     const effort = isEffort(i.effort) ? i.effort : undefined;
+    let customModels: string[] | undefined;
+    if (i.customModels !== undefined) {
+      const rawModels = i.customModels as unknown;
+      if (!Array.isArray(rawModels) || rawModels.length > 50) throw new Error(`${name}: add up to 50 custom model names`);
+      const seen = new Set<string>();
+      for (const m of rawModels) {
+        if (typeof m !== "string" || !MODEL_RE.test(m.trim())) throw new Error(`${name}: that model name is not valid`);
+        seen.add(m.trim());
+      }
+      if (seen.size) customModels = [...seen];
+    }
     instances.push({
       id: i.id,
       driver: i.driver as Driver,
@@ -447,6 +467,7 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
       ...(preset ? { preset: preset.id } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      ...(customModels ? { customModels } : {}),
       ...parseExtras(i, i.driver as Driver, name),
     });
   }

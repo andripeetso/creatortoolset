@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Check } from "lucide-react";
-import { EFFORTS, type Selection } from "@contracts/providers";
-import { activeSet, effectiveSelection, effortLabel, modelChoices, modelName, modelsOf, shortSelectionLabel, useProviders } from "@/lib/providers";
+import { EFFORTS, MODEL_RE, type Selection } from "@contracts/providers";
+import { activeSet, effectiveSelection, effortLabel, groupModelsByProvider, modelChoices, modelName, modelShortName, modelsOf, shortSelectionLabel, useProviders } from "@/lib/providers";
 import { ProviderLogo } from "@/components/settings/ProviderLogos";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
  */
 export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fallback?: Selection; onChange: (ai: Selection | null) => void }) {
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const view = useProviders().data;
   const set = view && activeSet(view);
   const fallback = given ?? set?.settings.default;
@@ -32,11 +33,20 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
   const label = shortSelectionLabel(shown, nameOf(shown.instance));
   const pick = (next: Selection | null) => {
     onChange(next);
+    setQuery("");
     setOpen(false);
   };
+  const typed = query.trim();
+  const customSlug = !!typed && MODEL_RE.test(typed) && (/[/:.-]/.test(typed) || instances.some((i) => modelsOf(view, i).length === 0));
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setQuery("");
+      }}
+    >
       <PopoverTrigger asChild>
         <button
           type="button"
@@ -53,7 +63,7 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
       {/* a press in it stays in it: the dock's click-away (it is portalled out of the dock) doesn't close the dock */}
       <PopoverContent data-wheel-own side="top" align="end" onPointerDown={(e) => e.stopPropagation()} className="z-[60] flex w-[29rem] max-w-[calc(100vw-2rem)] p-0">
         <Command className="min-w-0 flex-1 rounded-r-none">
-          <CommandInput placeholder="Search models…" />
+          <CommandInput value={query} onValueChange={setQuery} placeholder="Search models…" />
           <CommandList>
             <CommandEmpty>No models found</CommandEmpty>
             {fallback && (
@@ -67,19 +77,61 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
             )}
             {instances.map((inst) => {
               const own = effectiveSelection(set.settings, inst, modelsOf(view, inst));
-              const models = modelChoices(modelsOf(view, inst), own.model);
+              const baseModels = modelChoices(modelsOf(view, inst), own.model);
+              const models = ai?.instance === inst.id && ai.model ? modelChoices(baseModels, ai.model) : baseModels;
+              const groups = groupModelsByProvider(models);
+              const hasSubProviders = groups.some((g) => g.provider);
+              const renderItem = (m: string, subLabel?: string) => (
+                <CommandItem
+                  key={`${inst.id}:${m}`}
+                  value={`${inst.id} ${inst.name} ${inst.driver} ${m} ${m ? modelName(m) : "default model"} ${subLabel ?? ""}`}
+                  onSelect={() => pick({ instance: inst.id, model: m, effort: shown.effort })}
+                >
+                  <ProviderLogo driver={inst.driver} className="size-3.5" />
+                  <span className="flex-1 truncate">{m ? modelShortName(m) : "Default model"}</span>
+                  <Check className={cn("size-3.5", !(ai?.instance === inst.id && ai.model === m) && "invisible")} />
+                </CommandItem>
+              );
+              if (hasSubProviders) {
+                const ungrouped = groups.find((g) => !g.provider)?.models ?? [];
+                return (
+                  <div key={inst.id}>
+                    {ungrouped.length > 0 && <CommandGroup heading={inst.name}>{ungrouped.map((m) => renderItem(m))}</CommandGroup>}
+                    {groups
+                      .filter((g) => g.provider)
+                      .map((g) => (
+                        <CommandGroup key={`${inst.id}:${g.provider}`} heading={`${inst.name} · ${g.label}`}>
+                          {g.models.map((m) => renderItem(m, g.label))}
+                        </CommandGroup>
+                      ))}
+                  </div>
+                );
+              }
               return (
                 <CommandGroup key={inst.id} heading={inst.name}>
-                  {(models.length ? models : [""]).map((m) => (
-                    <CommandItem key={m} value={`${inst.id} ${inst.name} ${m ? modelName(m) : "default model"}`} onSelect={() => pick({ instance: inst.id, model: m, effort: shown.effort })}>
-                      <ProviderLogo driver={inst.driver} className="size-3.5" />
-                      <span className="flex-1 truncate">{m ? modelName(m) : "Default model"}</span>
-                      <Check className={cn("size-3.5", !(ai?.instance === inst.id && ai.model === m) && "invisible")} />
-                    </CommandItem>
-                  ))}
+                  {(models.length ? models : [""]).map((m) => renderItem(m))}
                 </CommandGroup>
               );
             })}
+            {customSlug && instances.some((i) => !modelsOf(view, i).includes(typed)) && (
+              <CommandGroup heading="Custom model">
+                {instances
+                  .filter((i) => !modelsOf(view, i).includes(typed))
+                  .map((i) => (
+                    <CommandItem
+                      key={`custom:${i.id}:${typed}`}
+                      value={`custom ${typed} ${i.name} ${i.driver}`}
+                      onSelect={() => pick({ instance: i.id, model: typed, effort: shown.effort })}
+                    >
+                      <ProviderLogo driver={i.driver} className="size-3.5" />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate font-mono text-xs">{typed}</span>
+                        <span className="truncate text-[10px] text-muted-foreground">{i.name}</span>
+                      </span>
+                    </CommandItem>
+                  ))}
+              </CommandGroup>
+            )}
           </CommandList>
         </Command>
         <div className="flex w-48 shrink-0 flex-col border-l p-1">

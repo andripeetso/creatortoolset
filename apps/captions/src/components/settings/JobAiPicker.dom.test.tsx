@@ -137,6 +137,47 @@ describe("JobAiPicker", () => {
     await act(async () => highBtn.click());
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it("groups provider/model entries by sub-provider and lets you pick a typed custom model ID", async () => {
+    const onChange = vi.fn();
+    const oc: ProviderInstance = { id: "opencode", name: "OpenCode", driver: "opencode", enabled: true, device: "d1" };
+    const set: ProviderSettings = {
+      instances: [oc],
+      default: { instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "high" },
+      jobs: {},
+    };
+    const host = await render(
+      <JobAiPicker
+        label="Default AI"
+        sel={set.default}
+        set={set}
+        listModels={() => ["google-ai-plan/gemini-4-neon", "opencode-go/deepseek-v4-pro"]}
+        onChange={onChange}
+      />,
+    );
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Default AI"]')!;
+    expect(trigger.textContent).toContain("Gemini 4 Neon");
+    expect(trigger.textContent).toContain("OpenCode · Google AI Plan");
+
+    await act(async () => trigger.click());
+    expect(document.body.textContent).toContain("OpenCode · Google AI Plan");
+    expect(document.body.textContent).toContain("OpenCode · OpenCode Go");
+    expect(document.body.textContent).toContain("DeepSeek V4 Pro");
+
+    // Pick a custom model ID by typing it directly into the search input
+    const input = document.body.querySelector<HTMLInputElement>("input[cmdk-input]")!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, "ollama/qwen3:32b");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const customItem = Array.from(document.body.querySelectorAll<HTMLElement>("[cmdk-item]")).find((el) =>
+      el.textContent?.includes("ollama/qwen3:32b"),
+    )!;
+    expect(customItem).toBeTruthy();
+    await act(async () => customItem.click());
+    expect(onChange).toHaveBeenCalledWith({ instance: "opencode", model: "ollama/qwen3:32b", effort: "high" });
+  });
 });
 
 describe("JobAiPicker on the person's own key", () => {

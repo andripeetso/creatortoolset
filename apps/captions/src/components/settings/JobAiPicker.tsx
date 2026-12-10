@@ -3,6 +3,7 @@ import { Check, ChevronDown } from "lucide-react";
 import { toast } from "sonner";
 import {
   EFFORTS,
+  MODEL_RE,
   type JobId,
   type ProviderCheck,
   type ProviderInstance,
@@ -15,12 +16,16 @@ import { useAuth } from "@/lib/auth";
 import {
   effectiveSelection,
   effortLabel,
+  groupModelsByProvider,
   modelChoices,
   modelName,
+  modelProviderLabel,
+  modelShortName,
   modelsOf,
   saveOwn,
   saveWorkspace,
   shortSelectionLabel,
+  splitModelId,
   useProviders,
 } from "@/lib/providers";
 import { ProviderLogo } from "./ProviderLogos";
@@ -93,12 +98,14 @@ export function JobAiPicker({
   onChange,
 }: JobAiPickerProps) {
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const isDefaultRow = !fallback;
   const cur: Selection = sel ?? fallback ?? set.default;
   const inst = set.instances.find((i) => i.id === cur.instance);
   const curModels = inst ? listModels(inst) : [];
   const resolvedCur = inst ? effectiveSelection(set, inst, curModels) : { model: cur.model, effort: cur.effort };
   const shownModel = cur.model || resolvedCur.model;
+  const shownParts = shownModel ? splitModelId(shownModel) : null;
   const shownEffort = cur.effort || resolvedCur.effort;
   const onKey = !!ownKey?.on;
   const explicit = !onKey && (isDefaultRow || !!sel);
@@ -115,6 +122,7 @@ export function JobAiPicker({
 
   const pick = (next: Selection | undefined) => {
     onChange(next);
+    setQuery("");
     setOpen(false);
   };
 
@@ -129,7 +137,7 @@ export function JobAiPicker({
     ? "Default"
     : inst
       ? shownModel
-        ? modelName(shownModel)
+        ? modelShortName(shownModel)
         : inst.name
       : "Select AI";
   const secondaryText = onKey
@@ -139,11 +147,23 @@ export function JobAiPicker({
       ? `${inst.name} · ${modelName(shownModel)}`
       : inst.name
     : explicit && inst && shownModel
-      ? inst.name
+      ? shownParts?.provider
+        ? `${inst.name} · ${modelProviderLabel(shownParts.provider)}`
+        : inst.name
       : undefined;
 
+  const typed = query.trim();
+  const customSlug = !!typed && MODEL_RE.test(typed) && (/[/:.-]/.test(typed) || visibleInstances.some((i) => listModels(i).length === 0));
+
   return (
-    <Popover open={open} onOpenChange={(next) => !disabled && setOpen(next)}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (disabled) return;
+        setOpen(next);
+        if (!next) setQuery("");
+      }}
+    >
       <PopoverTrigger asChild>
         {compact ? (
           <button
@@ -195,7 +215,7 @@ export function JobAiPicker({
         className="z-[60] flex w-[31rem] max-w-[calc(100vw-2rem)] p-0"
       >
         <Command className="min-w-0 flex-1 rounded-r-none">
-          <CommandInput placeholder="Search providers & models…" />
+          <CommandInput value={query} onValueChange={setQuery} placeholder="Search providers & models…" />
           <CommandList className="max-h-72">
             <CommandEmpty>No models found</CommandEmpty>
             {fallback && (
@@ -221,6 +241,7 @@ export function JobAiPicker({
                   value={`${OWN_KEY} ${OWN_KEY_NOTE}`}
                   onSelect={() => {
                     ownKey.pick();
+                    setQuery("");
                     setOpen(false);
                   }}
                 >
@@ -237,39 +258,79 @@ export function JobAiPicker({
               const own = effectiveSelection(set, i, listModels(i));
               const baseModels = modelChoices(listModels(i), own.model);
               const models = cur.instance === i.id && cur.model ? modelChoices(baseModels, cur.model) : baseModels;
+              const groups = groupModelsByProvider(models);
+              const hasSubProviders = groups.some((g) => g.provider);
               const check = checkOf?.(i);
               const dev = deviceNameOf?.(i);
-              const heading = (
+              const headingOf = (sub?: string) => (
                 <span className="flex items-center gap-1.5">
                   <HealthDot check={check} enabled={i.enabled} />
-                  <span className="truncate">{i.name}</span>
+                  <span className="truncate">{sub ? `${i.name} · ${sub}` : i.name}</span>
                   {!i.enabled && <span className="text-[10px] font-normal opacity-70">(off)</span>}
                   {dev && <span className="ml-auto truncate text-[10px] font-normal opacity-60">{dev}</span>}
                 </span>
               );
+              const renderItem = (m: string, subLabel?: string) => {
+                const selected = explicit && cur.instance === i.id && (m ? cur.model === m : !cur.model);
+                return (
+                  <CommandItem
+                    key={`${i.id}:${m}`}
+                    value={`${i.id} ${i.name} ${i.driver} ${m} ${m ? modelName(m) : "provider default"} ${subLabel ?? ""}`}
+                    onSelect={() => pick({ instance: i.id, model: m, effort: shownEffort })}
+                  >
+                    <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
+                    <span className="flex-1 truncate">{m ? modelShortName(m) : "Provider default"}</span>
+                    {m && m === own.model && (
+                      <span className="shrink-0 text-[10px] text-muted-foreground">default</span>
+                    )}
+                    <Check className={cn("size-3.5 shrink-0", !selected && "invisible")} />
+                  </CommandItem>
+                );
+              };
+              if (hasSubProviders) {
+                const ungrouped = groups.find((g) => !g.provider)?.models ?? [];
+                return (
+                  <div key={i.id}>
+                    <CommandGroup heading={headingOf()}>
+                      {renderItem("")}
+                      {ungrouped.map((m) => renderItem(m))}
+                    </CommandGroup>
+                    {groups
+                      .filter((g) => g.provider)
+                      .map((g) => (
+                        <CommandGroup key={`${i.id}:${g.provider}`} heading={headingOf(g.label)}>
+                          {g.models.map((m) => renderItem(m, g.label))}
+                        </CommandGroup>
+                      ))}
+                  </div>
+                );
+              }
               const choices = models.length ? ["", ...models] : [""];
               return (
-                <CommandGroup key={i.id} heading={heading}>
-                  {choices.map((m) => {
-                    const selected = explicit && cur.instance === i.id && (m ? cur.model === m : !cur.model);
-                    return (
-                      <CommandItem
-                        key={`${i.id}:${m}`}
-                        value={`${i.id} ${i.name} ${i.driver} ${m ? modelName(m) : "provider default"}`}
-                        onSelect={() => pick({ instance: i.id, model: m, effort: shownEffort })}
-                      >
-                        <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
-                        <span className="flex-1 truncate">{m ? modelName(m) : "Provider default"}</span>
-                        {m && m === own.model && (
-                          <span className="shrink-0 text-[10px] text-muted-foreground">default</span>
-                        )}
-                        <Check className={cn("size-3.5 shrink-0", !selected && "invisible")} />
-                      </CommandItem>
-                    );
-                  })}
+                <CommandGroup key={i.id} heading={headingOf()}>
+                  {choices.map((m) => renderItem(m))}
                 </CommandGroup>
               );
             })}
+            {customSlug && visibleInstances.some((i) => !listModels(i).includes(typed)) && (
+              <CommandGroup heading="Custom model">
+                {visibleInstances
+                  .filter((i) => !listModels(i).includes(typed))
+                  .map((i) => (
+                    <CommandItem
+                      key={`custom:${i.id}:${typed}`}
+                      value={`custom ${typed} ${i.name} ${i.driver}`}
+                      onSelect={() => pick({ instance: i.id, model: typed, effort: shownEffort })}
+                    >
+                      <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate font-mono text-xs">{typed}</span>
+                        <span className="truncate text-[10px] text-muted-foreground">{i.name}</span>
+                      </span>
+                    </CommandItem>
+                  ))}
+              </CommandGroup>
+            )}
           </CommandList>
         </Command>
         <div className="flex w-44 shrink-0 flex-col border-l p-1.5">

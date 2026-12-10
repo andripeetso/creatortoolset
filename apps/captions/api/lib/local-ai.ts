@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult } from "../../contracts/local-ai";
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
-import { addInstanceTo, DRIVERS, type Driver, type ProviderInstance } from "../../contracts/providers";
+import { addInstanceTo, DRIVERS, MODEL_RE, type Driver, type ProviderInstance } from "../../contracts/providers";
 import { checkInstance } from "../providers";
 import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveSettings } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
@@ -936,6 +936,75 @@ function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
     child.on("exit", () => finish([]));
     child.stdin?.write(`${JSON.stringify({ type: "control_request", request_id: "ct-models", request: { subtype: "initialize" } })}\n`);
   });
+}
+
+const OPENCODE_MODELS_TTL_MS = 5 * 60_000;
+const OPENCODE_MODELS_PROBE_MS = 8_000;
+const OPENCODE_MODELS_FAIL_BACKOFF_MS = 60_000;
+const opencodeModelCache = new Map<string, { bin: string; changed: number; at: number; models: string[] }>();
+const opencodeModelInflight = new Map<string, Promise<string[]>>();
+const opencodeModelFailedAt = new Map<string, number>();
+
+export function clearOpencodeModelsCache(bin?: string): void {
+  if (bin === undefined) {
+    opencodeModelCache.clear();
+    opencodeModelFailedAt.clear();
+  } else {
+    opencodeModelCache.delete(bin);
+    opencodeModelFailedAt.delete(bin);
+  }
+}
+
+/** Parses newline-separated `provider/model` slugs from `opencode models` output, stripping ANSI escapes and deduplicating. */
+export function parseOpencodeModels(output: string): string[] {
+  const seen = new Set<string>();
+  const clean = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  for (const raw of clean.split(/\r?\n/)) {
+    const s = raw.trim();
+    if (!s || !MODEL_RE.test(s) || seen.has(s)) continue;
+    seen.add(s);
+    if (seen.size >= 200) break;
+  }
+  return [...seen];
+}
+
+/** Last live OpenCode model list read on this Mac for `bin` (sync; empty when not read yet). */
+export function opencodeModelsCached(bin?: string): string[] {
+  if (bin) return opencodeModelCache.get(bin)?.models ?? [];
+  return opencodeModelCache.get("")?.models ?? opencodeModelCache.values().next().value?.models ?? [];
+}
+
+/**
+ * The models `opencode models` reports on this Mac. Cached 5 min per binary, deduplicated across concurrent callers,
+ * with a 60 s backoff after failed probes.
+ */
+export async function opencodeLoginModels(opts: { force?: boolean; bin?: string } = {}): Promise<string[]> {
+  const bin = opts.bin || (await otherAis()).find((o) => o.id === "opencode")?.bin;
+  if (!bin) return [];
+  const key = opts.bin ? bin : "";
+  const changed = changedAt(bin);
+  const hit = opencodeModelCache.get(key);
+  if (!opts.force && hit && hit.bin === bin && hit.changed === changed && Date.now() - hit.at < OPENCODE_MODELS_TTL_MS) return hit.models;
+  const failedAt = opencodeModelFailedAt.get(key);
+  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < OPENCODE_MODELS_FAIL_BACKOFF_MS) return hit?.models ?? [];
+  const live = opencodeModelInflight.get(key);
+  if (live) return live;
+  const probeRun = run(bin, ["models"], { timeout: OPENCODE_MODELS_PROBE_MS, env: { ...process.env, PATH: toolPath(bin) } })
+    .then((out) => {
+      const models = out.code === 0 ? parseOpencodeModels(out.stdout) : [];
+      if (models.length) {
+        opencodeModelFailedAt.delete(key);
+        opencodeModelCache.set(key, { bin, changed, at: Date.now(), models });
+      } else {
+        opencodeModelFailedAt.set(key, Date.now());
+      }
+      return models.length ? models : (hit?.models ?? []);
+    })
+    .finally(() => {
+      if (opencodeModelInflight.get(key) === probeRun) opencodeModelInflight.delete(key);
+    });
+  opencodeModelInflight.set(key, probeRun);
+  return probeRun;
 }
 
 /**

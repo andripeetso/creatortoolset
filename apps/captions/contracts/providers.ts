@@ -82,6 +82,8 @@ export const launchArgsAllowed = (driver: Driver): boolean => isAcpDriver(driver
  */
 /** an environment variable name the Mac passes on: letters, digits and _, not starting with a digit */
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+/** a model id (including provider-prefixed slugs like provider/model or provider/model:variant) */
+export const MODEL_RE = /^[A-Za-z0-9._/:-]{1,80}$/;
 /** Matches a check failure caused by missing sign-in (CLI login prompts or Antigravity "Authentication required"). */
 export const SIGN_IN_ERROR_RE = /sign in|signed in|log ?in|login|authenticat/i;
 
@@ -122,6 +124,8 @@ export interface ProviderInstance {
   /** this provider's model and thinking level: used when it is picked with no model of its own (see addInstanceTo) */
   model?: string;
   effort?: Effort;
+  /** extra model ids added by the person for this provider, shown alongside discovered models in pickers */
+  customModels?: string[];
   /** driver "acp": the command that starts the ACP agent on the Mac (the other ACP kinds start their own default command) */
   acp?: AcpCommand;
   /** the API endpoint the CLI sends its requests to (ANTHROPIC_BASE_URL). Only a plug-in's own instance sets it; the settings page never does, and parseSettings drops it. */

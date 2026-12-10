@@ -261,6 +261,8 @@ final class AcpRunTests: XCTestCase {
         XCTAssertEqual(acpMatchEffort("low", in: ["medium", "high"]), "medium")
         XCTAssertEqual(acpMatchModel("gemini-3.1-pro-preview", in: ["gemini-3.8-flash", "gemini-3.1-pro"]), "gemini-3.1-pro")
         XCTAssertEqual(acpMatchModel("gemini-3.8-flash", in: ["gemini-3.8-flash-high", "gemini-3.8-flash-low"]), "gemini-3.8-flash-high")
+        XCTAssertEqual(acpMatchModel("google-ai-plan/gemini-4-neon", in: ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"]), "google-ai-plan/gemini-4-neon")
+        XCTAssertEqual(acpMatchModel("gemini-4-neon", in: ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"]), "google-ai-plan/gemini-4-neon")
         XCTAssertNil(acpMatchModel("unknown-model", in: ["gemini-3.8-flash"]))
         XCTAssertEqual(acpToolStep(["title": "Read /tmp/work/notes.md?"], cwd: "/tmp/work"), "Read notes.md")
         XCTAssertEqual(acpToolStep(["title": "Read /a/b.txt"], cwd: ""), "Read /a/b.txt")

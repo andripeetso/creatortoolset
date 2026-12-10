@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { addInstanceTo, driverFields, removeInstanceFrom, type ProviderInstance, type ProviderSettings, type ProvidersView } from "@contracts/providers";
-import { autoTestDue, effectiveSelection, modelChoices, modelsOf, shortSelectionLabel } from "./providers";
+import { autoTestDue, effectiveSelection, groupModelsByProvider, modelChoices, modelName, modelShortName, modelsOf, shortSelectionLabel, splitModelId } from "./providers";
 
 const ready = { enabled: true, runs: true, online: true, reportAt: 100, installed: true };
 
@@ -181,5 +181,39 @@ describe("modelsOf: reads scoped live model lists from ProvidersView", () => {
     expect(modelsOf(baseView({ using: "workspace", models: { "workspace:antigravity": ["gemini-4-neon"] } }), inst)).toEqual(["gemini-4-neon"]);
     expect(modelsOf(baseView({ using: "own", models: { "alex:antigravity": ["gemini-4-carbon"] } }), inst)).toEqual(["gemini-4-carbon"]);
     expect(modelsOf(baseView(), inst)).toEqual([]);
+  });
+
+  it("merges instance customModels with discovered models without duplicates", () => {
+    const oc: ProviderInstance = {
+      id: "opencode",
+      driver: "opencode",
+      name: "OpenCode",
+      enabled: true,
+      device: "d1",
+      customModels: ["ollama/qwen3:32b", "google-ai-plan/gemini-4-neon"],
+    };
+    const view = baseView({
+      using: "workspace",
+      models: { "workspace:opencode": ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"] },
+    });
+    expect(modelsOf(view, oc)).toEqual(["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna", "ollama/qwen3:32b"]);
+  });
+});
+
+describe("provider-prefixed model formatting and grouping", () => {
+  it("splits, formats, shortens, and groups provider/model slugs cleanly", () => {
+    expect(splitModelId("google-ai-plan/gemini-4-neon")).toEqual({ provider: "google-ai-plan", model: "gemini-4-neon" });
+    expect(splitModelId("claude-opus-5-5")).toEqual({ model: "claude-opus-5-5" });
+    expect(modelShortName("google-ai-plan/gemini-4-neon")).toBe("Gemini 4 Neon");
+    expect(modelName("google-ai-plan/gemini-4-neon")).toBe("Gemini 4 Neon · Google AI Plan");
+    expect(modelName("claude-opus-5-5")).toBe("Claude Opus 5.5");
+    expect(shortSelectionLabel({ instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "high" }, "OpenCode")).toBe("Gemini 4 Neon High");
+    expect(groupModelsByProvider(["google-ai-plan/gemini-4-neon", "opencode-go/deepseek-v4-pro", "google-ai-plan/gemini-4-carbon"])).toEqual([
+      { provider: "google-ai-plan", label: "Google AI Plan", models: ["google-ai-plan/gemini-4-neon", "google-ai-plan/gemini-4-carbon"] },
+      { provider: "opencode-go", label: "OpenCode Go", models: ["opencode-go/deepseek-v4-pro"] },
+    ]);
+    expect(groupModelsByProvider(["claude-opus-5-5", "claude-sonnet-5-5"])).toEqual([
+      { models: ["claude-opus-5-5", "claude-sonnet-5-5"] },
+    ]);
   });
 });

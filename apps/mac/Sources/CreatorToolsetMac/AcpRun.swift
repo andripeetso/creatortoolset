@@ -682,14 +682,18 @@ func acpConfigOption(_ list: [[String: Any]], category: String, ids: [String] = 
     return (id, current, values)
 }
 
-/// Matches a requested model id against the session's advertised model values: exact, without `-preview`, or family prefix.
+/// Matches a requested model id against the session's advertised model values: exact, without `-preview`, family prefix, or bare model suffix after `/`.
 func acpMatchModel(_ requested: String, in values: [String]) -> String? {
     if values.contains(requested) { return requested }
     if requested.hasSuffix("-preview") {
         let base = String(requested.dropLast("-preview".count))
         if values.contains(base) { return base }
     }
-    return values.first { $0.hasPrefix(requested + "-") }
+    if let prefixed = values.first(where: { $0.hasPrefix(requested + "-") }) { return prefixed }
+    if !requested.contains("/") {
+        return values.first { $0.hasSuffix("/" + requested) }
+    }
+    return nil
 }
 
 /// Matches a Creator Toolset effort ("low", "medium", "high", "xhigh", "max") to the closest supported thinking level

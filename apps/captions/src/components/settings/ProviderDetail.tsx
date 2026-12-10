@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { ArrowLeft, Plus, X } from "lucide-react";
-import { DRIVERS, driverFields, ENV_NAME_RE, EFFORTS, type Effort, type ProviderCheck, type ProviderInstance } from "@contracts/providers";
+import { ArrowLeft, Check, ChevronDown, Plus, X } from "lucide-react";
+import { DRIVERS, driverFields, ENV_NAME_RE, EFFORTS, MODEL_RE, type Effort, type ProviderCheck, type ProviderInstance } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
-import { effortLabel, modelChoices, modelName } from "@/lib/providers";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { effortLabel, groupModelsByProvider, modelChoices, modelName, modelProviderLabel, modelShortName, splitModelId } from "@/lib/providers";
 import { fmtAgo } from "./helpers";
 import { cn } from "@/lib/utils";
 import { DriverMark, PROVIDER_ROW, type ProviderStatus } from "./ProviderInstanceCard";
@@ -166,19 +168,11 @@ export function ProviderDetail({
         title="Model"
         description="Used unless a job sets its own."
         control={
-          selection.model || models.length > 0 ? (
-            <SettingsSelect
-              label="Model"
-              value={selection.model || "tool-default"}
-              onValueChange={(m) => onChange({ model: m === "tool-default" ? "" : m })}
-              options={[
-                ...(!selection.model ? [{ value: "tool-default", label: "Tool default" }] : []),
-                ...modelChoices(models, selection.model).map((m) => ({ value: m, label: modelName(m) })),
-              ]}
-            />
-          ) : (
-            <span className="text-sm text-muted-foreground">Tool default</span>
-          )
+          <ModelPicker
+            value={selection.model}
+            models={models}
+            onChange={(m) => onChange({ model: m })}
+          />
         }
       />
       <Row
@@ -191,6 +185,16 @@ export function ProviderDetail({
             options={EFFORTS.map((e) => ({ value: e, label: effortLabel(e) }))}
           />
         }
+      />
+      <ListField
+        title="Custom models"
+        description="Extra model IDs shown in pickers."
+        add="Add model"
+        label="Model ID"
+        valid={MODEL_RE}
+        invalid="A model ID uses letters, digits, ., _, /, : and -."
+        value={inst.customModels ?? []}
+        onCommit={(list) => onChange({ customModels: list.length ? list : undefined })}
       />
 
       {/* folded only with three rows or more: one or two are drawn open, as rows of the panel */}
@@ -237,6 +241,98 @@ export function ProviderDetail({
 }
 
 const Rare = ({ fold, children }: { fold: boolean; children: ReactNode }) => (fold ? <Advanced summary="Advanced">{children}</Advanced> : <>{children}</>);
+
+/**
+ * Searchable model picker with sub-provider grouping (for `provider/model` slugs such as OpenCode's) and direct custom
+ * model ID entry when the typed value is not in the discovered list.
+ */
+function ModelPicker({ value, models, onChange }: { value: string; models: string[]; onChange: (model: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const choices = modelChoices(models, value);
+  const groups = groupModelsByProvider(choices);
+  const typed = query.trim();
+  const canUseTyped = !!typed && MODEL_RE.test(typed) && !choices.includes(typed);
+  const selectedParts = value ? splitModelId(value) : null;
+
+  const pick = (next: string) => {
+    onChange(next);
+    setQuery("");
+    setOpen(false);
+  };
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setQuery("");
+      }}
+    >
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label="Model"
+          title={value || "Tool default"}
+          className="flex h-9 w-full items-center gap-2 rounded-md border border-input bg-background px-3 text-left text-sm shadow-xs transition-colors hover:bg-accent/50 sm:w-64"
+        >
+          <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+            {value ? (
+              <>
+                <span className="truncate text-foreground">{modelShortName(value)}</span>
+                {selectedParts?.provider && (
+                  <span className="shrink-0 truncate text-xs text-muted-foreground">{modelProviderLabel(selectedParts.provider)}</span>
+                )}
+              </>
+            ) : (
+              <span className="truncate text-muted-foreground">Tool default</span>
+            )}
+          </span>
+          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="end" onPointerDown={(e) => e.stopPropagation()} className="z-[60] w-80 max-w-[calc(100vw-2rem)] p-0">
+        <Command>
+          <CommandInput value={query} onValueChange={setQuery} placeholder="Search or enter model ID…" />
+          <CommandList className="max-h-72">
+            <CommandEmpty>{typed && !MODEL_RE.test(typed) ? "Invalid model ID" : "No models found"}</CommandEmpty>
+            <CommandGroup>
+              <CommandItem value="tool default" onSelect={() => pick("")}>
+                <span className="flex-1 truncate text-muted-foreground">Tool default</span>
+                <Check className={cn("size-3.5 shrink-0", !!value && "invisible")} />
+              </CommandItem>
+            </CommandGroup>
+            {groups.map((g, idx) => (
+              <CommandGroup key={g.provider ?? `g-${idx}`} heading={g.label}>
+                {g.models.map((m) => (
+                  <CommandItem
+                    key={m}
+                    value={`${m} ${modelName(m)} ${g.label ?? ""}`}
+                    onSelect={() => pick(m)}
+                  >
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate">{modelShortName(m)}</span>
+                      {g.provider && <span className="truncate font-mono text-[10px] text-muted-foreground">{m}</span>}
+                    </span>
+                    <Check className={cn("size-3.5 shrink-0", value !== m && "invisible")} />
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            ))}
+            {canUseTyped && (
+              <CommandGroup heading="Custom">
+                <CommandItem value={`use custom ${typed}`} onSelect={() => pick(typed)}>
+                  <span className="flex-1 truncate font-mono text-xs">{typed}</span>
+                  <span className="shrink-0 text-[10px] text-muted-foreground">Use</span>
+                </CommandItem>
+              </CommandGroup>
+            )}
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  );
+}
 
 /** A list of short values (arguments, variable names): one field each with its remove button, and Add for one more. Saved as each field is left. */
 function ListField({ title, description, add, label, placeholder, valid, invalid, value, onCommit }: {

@@ -44,4 +44,42 @@ final class MacReportTests: XCTestCase {
         XCTAssertEqual(loginShellPath(now: t0.addingTimeInterval(96), fresh: false, read: read), "/custom/bin:/usr/bin")
         XCTAssertEqual(calls, 3)
     }
+
+    func testParseOpencodeModelsStripsAnsiAndFiltersInvalidLines() {
+        let raw = "\u{001B}[32mgoogle-ai-plan/gemini-4-neon\u{001B}[0m\n\nopencode-go/deepseek-v4-pro\nnot a valid line\ngoogle-ai-plan/gemini-4-neon\nollama/qwen3:32b\n"
+        XCTAssertEqual(parseOpencodeModels(raw), ["google-ai-plan/gemini-4-neon", "opencode-go/deepseek-v4-pro", "ollama/qwen3:32b"])
+    }
+
+    func testOpencodeModelsProbesCachesRecordsAndBacksOff() throws {
+        resetOpencodeModelsCache()
+        defer { resetOpencodeModelsCache() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("opencode-models-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fake = dir.appendingPathComponent("opencode")
+        let callsFile = dir.appendingPathComponent("calls.txt")
+        let script = """
+        #!/bin/sh
+        echo 1 >> "\(callsFile.path)"
+        if [ "$1" = "models" ]; then
+          printf 'google-ai-plan/gemini-4-neon\\nopencode-go/gpt-6-luna\\n'
+          exit 0
+        fi
+        exit 1
+        """
+        try script.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+
+        XCTAssertEqual(opencodeModels(binary: fake.path, probe: false), [])
+        XCTAssertEqual(opencodeModels(binary: fake.path, probe: true), ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"])
+        // Cached hit skips re-probing
+        XCTAssertEqual(opencodeModels(binary: fake.path, probe: true), ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"])
+        let callCount = try String(contentsOf: callsFile, encoding: .utf8).split(whereSeparator: \.isNewline).count
+        XCTAssertEqual(callCount, 1)
+
+        // Recording from an ACP session updates the cache immediately
+        recordOpencodeModels(binary: fake.path, models: ["anthropic/claude-opus-5-5"])
+        XCTAssertEqual(opencodeModels(binary: fake.path, probe: false), ["anthropic/claude-opus-5-5"])
+    }
 }

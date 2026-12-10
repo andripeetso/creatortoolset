@@ -61,15 +61,79 @@ export const removeDevice = (id: string) =>
 
 export const effortLabel = (e: Effort) => ({ recommended: "Recommended", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" })[e];
 
-/** "claude-opus-5-5" → "Claude Opus 5.5". Other ids are shown as they are, capitalised. */
-export function modelName(id: string): string {
+const PROVIDER_LABELS: Record<string, string> = {
+  opencode: "OpenCode",
+  "opencode-go": "OpenCode Go",
+  openai: "OpenAI",
+  openrouter: "OpenRouter",
+  anthropic: "Anthropic",
+  google: "Google",
+  "google-ai-plan": "Google AI Plan",
+  xai: "xAI",
+  deepseek: "DeepSeek",
+  ollama: "Ollama",
+};
+
+const WORD_LABELS: Record<string, string> = {
+  gpt: "GPT",
+  glm: "GLM",
+  ai: "AI",
+  api: "API",
+  deepseek: "DeepSeek",
+  opencode: "OpenCode",
+  openai: "OpenAI",
+  openrouter: "OpenRouter",
+};
+
+function formatSlug(slug: string): string {
   const parts: string[] = [];
-  for (const w of id.split("-")) {
+  for (const w of slug.split("-")) {
+    if (!w) continue;
     const last = parts[parts.length - 1];
     if (/^\d+$/.test(w) && last && /^\d/.test(last)) parts[parts.length - 1] = `${last}.${w}`;
-    else parts.push(/^\d/.test(w) ? w : w === "gpt" ? "GPT" : w.charAt(0).toUpperCase() + w.slice(1));
+    else parts.push(/^\d/.test(w) ? w : (WORD_LABELS[w.toLowerCase()] ?? w.charAt(0).toUpperCase() + w.slice(1)));
   }
   return parts.join(" ");
+}
+
+/** Splits a provider-prefixed model id (`google-ai-plan/gemini-4-neon`) into `{ provider, model }`. */
+export function splitModelId(id: string): { provider?: string; model: string } {
+  const slash = id.indexOf("/");
+  if (slash <= 0 || slash === id.length - 1) return { model: id };
+  return { provider: id.slice(0, slash), model: id.slice(slash + 1) };
+}
+
+/** Human-readable name for a sub-provider prefix (`google-ai-plan` → "Google AI Plan"). */
+export const modelProviderLabel = (provider: string): string => PROVIDER_LABELS[provider.toLowerCase()] ?? formatSlug(provider);
+
+/** Model display name without its sub-provider prefix ("google-ai-plan/gemini-4-neon" → "Gemini 4 Neon"). */
+export function modelShortName(id: string): string {
+  const { model } = splitModelId(id);
+  return model.split("/").map(formatSlug).join(" / ");
+}
+
+/** "claude-opus-5-5" → "Claude Opus 5.5"; "google-ai-plan/gemini-4-neon" → "Gemini 4 Neon · Google AI Plan". */
+export function modelName(id: string): string {
+  const { provider } = splitModelId(id);
+  const short = modelShortName(id);
+  return provider ? `${short} · ${modelProviderLabel(provider)}` : short;
+}
+
+/** Groups model ids by their sub-provider prefix when any contain `/`, preserving order. */
+export function groupModelsByProvider(models: string[]): Array<{ provider?: string; label?: string; models: string[] }> {
+  if (!models.some((m) => splitModelId(m).provider)) return models.length ? [{ models }] : [];
+  const groups = new Map<string, { provider?: string; label?: string; models: string[] }>();
+  for (const m of models) {
+    const { provider } = splitModelId(m);
+    const key = provider ?? "";
+    let g = groups.get(key);
+    if (!g) {
+      g = provider ? { provider, label: modelProviderLabel(provider), models: [] } : { models: [] };
+      groups.set(key, g);
+    }
+    g.models.push(m);
+  }
+  return [...groups.values()];
 }
 
 /** "Claude Opus 5.5 · High" */
@@ -77,7 +141,7 @@ export const selectionLabel = (s: Selection) => `${modelName(s.model)} · ${effo
 
 /** The message box's short form: "Opus 5.5" at Recommended (default), "Opus 5.5 High" when overridden, or the AI's name with no model of its own. */
 export const shortSelectionLabel = (s: Selection, name: string) => {
-  const base = s.model ? modelName(s.model).replace(/^Claude /, "") : name;
+  const base = s.model ? modelShortName(s.model).replace(/^Claude /, "") : name;
   return s.effort === "recommended" ? base : `${base} ${effortLabel(s.effort)}`;
 };
 
@@ -126,15 +190,17 @@ export function effectiveSelection(set: ProviderSettings, inst: ProviderInstance
 /** The device an instance runs on. Missing = none picked: it runs nowhere. */
 export const deviceOf = (inst: ProviderInstance) => inst.device ?? "";
 
-/** Models offered for an instance: the view's live list (keyed by `${scope}:${id}`), else the driver's fallback. */
+/** Models offered for an instance: the view's live list (keyed by `${scope}:${id}`), else the driver's fallback, plus customModels. */
 export function modelsOf(view: ProvidersView, inst: ProviderInstance): string[] {
   const suffix = `:${inst.id}`;
   const ws = view.models[`workspace${suffix}`];
   const ownKey = Object.keys(view.models).find((k) => k !== `workspace${suffix}` && k.endsWith(suffix));
   const own = ownKey ? view.models[ownKey] : undefined;
-  if (view.workspace?.settings.instances.includes(inst) && ws) return ws;
-  if (view.own?.instances.includes(inst) && own) return own;
-  return (view.using === "own" ? (own ?? ws) : (ws ?? own)) ?? DRIVER_MODELS[inst.driver] ?? [];
+  let base: string[];
+  if (view.workspace?.settings.instances.includes(inst) && ws) base = ws;
+  else if (view.own?.instances.includes(inst) && own) base = own;
+  else base = (view.using === "own" ? (own ?? ws) : (ws ?? own)) ?? DRIVER_MODELS[inst.driver] ?? [];
+  return inst.customModels?.length ? [...new Set([...base, ...inst.customModels])] : base;
 }
 
 /** The set that answers this account's jobs right now (what `using` says), or null when none does. */

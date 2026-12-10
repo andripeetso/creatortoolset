@@ -113,8 +113,22 @@ describe("ProviderDetail", () => {
     expect(html).not.toContain("Advanced");
   });
 
-  it("says the tool's own default instead of an empty model list", () => {
-    expect(detail({ id: "grok", driver: "grok", name: "Grok", enabled: true, device: "mac1" })).toContain("Tool default");
+  it("says the tool's own default instead of an empty model list, while still allowing selection and custom models", () => {
+    const html = detail({ id: "grok", driver: "grok", name: "Grok", enabled: true, device: "mac1" });
+    expect(html).toContain("Tool default");
+    expect(html).toContain('aria-label="Model"');
+    expect(html).toContain("Custom models");
+    expect(html).toContain("Add model");
+  });
+
+  it("shows provider-prefixed model names with their sub-provider label and lists custom models", () => {
+    const html = detail(
+      { id: "opencode", driver: "opencode", name: "OpenCode", enabled: true, device: "mac1", customModels: ["ollama/qwen3:32b"] },
+      { models: ["google-ai-plan/gemini-4-neon"], selection: { model: "google-ai-plan/gemini-4-neon", effort: "high" } },
+    );
+    expect(html).toContain("Gemini 4 Neon");
+    expect(html).toContain("Google AI Plan");
+    expect(html).toContain('aria-label="Remove ollama/qwen3:32b"');
   });
 
   it("the Status row rests on what is true, with no button to press; only a failed test offers another", () => {
