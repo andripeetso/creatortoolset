@@ -962,14 +962,15 @@ describe("which project a message is for", () => {
     const systemOf = (job: { id: string }) => (job as unknown as { system: string }).system;
     await p.send({ text: "One" });
     const one = await p.claim();
-    expect(systemOf(one)).toContain("Workspace: Tiny Acrobatics");
-    expect(systemOf(one)).not.toContain("Never show faces");
+    expect(one.user).toContain("Workspace: Tiny Acrobatics");
+    expect(one.user).not.toContain("Never show faces");
     // sent while the first reply is being written, so it waits; the instructions change before it starts
     await p.send({ text: "Two" });
     expect((await app.request(`/api/workshop/projects/${id}`, { method: "PATCH", ...json({ notes: "Never show faces." }, { cookie: p.cookie }) })).status).toBe(200);
     await p.answer(one.id, "Done.");
     const two = await p.claim();
-    expect(systemOf(two)).toContain("Instructions:\nNever show faces.");
+    expect(two.user).toContain("Instructions:\nNever show faces.");
+    expect(systemOf(two)).toBe(systemOf(one));
     await p.answer(two.id, "Done.");
     await settled(p);
     // nothing of it is kept with the chat: the next reply reads it again

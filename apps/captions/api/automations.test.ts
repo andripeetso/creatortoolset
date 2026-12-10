@@ -111,7 +111,7 @@ describe("scheduled tasks: REST, per account", () => {
     const { DEFAULT_SETTINGS } = await import("../contracts/providers");
     const erin = createUser("erin1", "password1");
     const mac = pairDevice("erin1", "Erin's Mac");
-    await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "oc", driver: "opencode", name: "OpenCode", enabled: true, device: mac.device.id }], default: { instance: "oc", model: "oc-1", effort: "high" } }, "erin1");
+    await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "mc", driver: "musecode", name: "Muse Code", enabled: true, device: mac.device.id }], default: { instance: "mc", model: "mc-1", effort: "high" } }, "erin1");
     const auth = `Bearer ${newApiKey(erin, "full")}`;
     const r = await req({ auth }, "POST", "/automations", { schedule: everyHour, prompt: "p" });
     expect(r.status).toBe(409);
@@ -187,21 +187,21 @@ describe("scheduled tasks: per workspace", () => {
     const swim = await made("Tiny Swimmers");
     expect((await req("bob", "PATCH", "/workshop/workspace", { currentProjectId: first })).status).toBe(200);
     const { streamMacClaude } = await import("./lib/mac-claude");
-    const systemOf = async (body: Record<string, unknown>) => {
+    const turnOf = async (body: Record<string, unknown>) => {
       await runAutomation("bobby", (await make("bob", { schedule: everyHour, prompt: "Plan the week", enabled: false, ...body })) as Automation, ready);
-      return vi.mocked(streamMacClaude).mock.calls.at(-1)![0];
+      return vi.mocked(streamMacClaude).mock.calls.at(-1)![1];
     };
-    // the run is told the task's workspace, not the one the app is in
-    const system = await systemOf({ name: "Swim week", project: swim });
-    expect(system).toContain("This workspace's context.");
-    expect(system).toContain("Workspace: Tiny Swimmers");
-    expect(system).not.toContain("Workspace: Tiny Acrobatics");
+    // the run is told the task's workspace (in <system-reminder> on the user turn so system stays cache-static), not the one the app is in
+    const turn = await turnOf({ name: "Swim week", project: swim });
+    expect(turn).toContain("This workspace's context.");
+    expect(turn).toContain("Workspace: Tiny Swimmers");
+    expect(turn).not.toContain("Workspace: Tiny Acrobatics");
     // its chat is that workspace's, so the reply's tools work there (mcp.ts reads the chat's); the app stays where it was
     const all = (await json(await req("bob", "GET", "/assistant/chats"))).chats as Json[];
     expect(all.find((c) => c.title === "Swim week")?.workspace).toBe(swim);
     expect((await json(await req("bob", "GET", "/workshop/workspace"))).currentProjectId).toBe(first);
     // a task for no workspace is told of none, as before
-    expect(await systemOf({ name: "Anywhere", project: null })).not.toContain("This workspace's context.");
+    expect(await turnOf({ name: "Anywhere", project: null })).not.toContain("This workspace's context.");
   });
 });
 

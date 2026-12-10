@@ -42,7 +42,7 @@ afterEach(() => {
 });
 afterAll(() => {
   nb3Timing.fetch = realFetch;
-  rmSync(dataDir, { recursive: true, force: true });
+  rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 /** Helper to make a real solid or patterned PNG buffer of exact dimensions. */
