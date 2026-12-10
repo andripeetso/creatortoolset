@@ -83,22 +83,22 @@ export function ProviderRail({
       {hasFavorites && (
         <>
           <Tip label="Favorites" side="left" delay={0}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={selected === "__favorites__"}
-            aria-label="Favorites"
-            onClick={() => onSelect("__favorites__")}
-            className={cn(
-              "relative flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
-              selected === "__favorites__" && "bg-accent text-foreground",
-            )}
-          >
-            {selected === "__favorites__" && (
-              <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />
-            )}
-            <Star className="size-4 fill-amber-400 text-amber-400" />
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selected === "__favorites__"}
+              aria-label="Favorites"
+              onClick={() => onSelect("__favorites__")}
+              className={cn(
+                "relative flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+                selected === "__favorites__" && "bg-accent text-foreground",
+              )}
+            >
+              {selected === "__favorites__" && (
+                <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />
+              )}
+              <Star className="size-4 fill-amber-400 text-amber-400" />
+            </button>
           </Tip>
           <div className="my-0.5 w-6 border-b border-border/60" />
         </>
@@ -110,26 +110,26 @@ export function ProviderRail({
         const tip = [i.name, dev, !i.enabled ? "(off)" : ""].filter(Boolean).join(" · ");
         return (
           <Tip key={i.id} label={tip} side="left" delay={0}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={active}
-            aria-label={i.name}
-            onClick={() => onSelect(i.id)}
-            className={cn(
-              "relative flex size-8 items-center justify-center rounded-md transition-colors hover:bg-accent",
-              active && "bg-accent",
-              !i.enabled && "opacity-50",
-            )}
-          >
-            {active && <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />}
-            <ProviderLogo driver={i.driver} className="size-4" />
-            {checkOf && (
-              <span className="absolute bottom-1 right-1">
-                <HealthDot check={check} enabled={i.enabled} />
-              </span>
-            )}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-label={i.name}
+              onClick={() => onSelect(i.id)}
+              className={cn(
+                "relative flex size-8 items-center justify-center rounded-md transition-colors hover:bg-accent",
+                active && "bg-accent",
+                !i.enabled && "opacity-50",
+              )}
+            >
+              {active && <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />}
+              <ProviderLogo driver={i.driver} className="size-4" />
+              {checkOf && (
+                <span className="absolute bottom-1 right-1">
+                  <HealthDot check={check} enabled={i.enabled} />
+                </span>
+              )}
+            </button>
           </Tip>
         );
       })}
@@ -299,7 +299,7 @@ export function ModelListPane({
 
   return (
     <Command className="min-w-0 flex-1 rounded-none">
-      <CommandInput value={query} onValueChange={onQueryChange} placeholder={placeholder} />
+      <CommandInput autoFocus value={query} onValueChange={onQueryChange} placeholder={placeholder} />
       <CommandList className="max-h-72">
         <CommandEmpty>No models found</CommandEmpty>
         {topGroups}
