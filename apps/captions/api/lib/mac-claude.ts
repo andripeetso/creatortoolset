@@ -340,13 +340,18 @@ interface Req {
 const reqs = new Map<string, Req>();
 /** the polls waiting for a request, each for its device; `step` asks again whether the hint is due (a poll that listed editor kinds) */
 let waiters: Array<{ device: string; fn: (r: Req | DeviceHint | null) => void; step?: () => Promise<DeviceHint | null> }> = [];
-const reportRefreshers = new Set<(device: string) => boolean>();
+const pendingReportRefresh = new Set<string>();
 
 /** Wakes a paired Mac's long poll (or queues for its next poll) so it re-probes CLIs and posts a fresh MacReport. */
 export function requestDeviceReport(device: string): boolean {
-  let woke = false;
-  for (const fn of reportRefreshers) if (fn(device)) woke = true;
-  return woke;
+  const idx = waiters.findIndex((w) => w.device === device);
+  if (idx >= 0) {
+    const [w] = waiters.splice(idx, 1);
+    w!.fn({ refreshReport: true });
+    return true;
+  }
+  pendingReportRefresh.add(device);
+  return false;
 }
 
 /** A step a device may claim was queued (a cut-out, lib/cutouts.ts): each held poll that listed editor kinds is asked again and answered with the hint when it is due. */
@@ -652,20 +657,6 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     await next();
   });
 
-  const pendingReportRefresh = new Set<string>();
-  const takeReportRefresh = (device: string): boolean => pendingReportRefresh.delete(device);
-  /** Requests a connected Mac to re-probe its CLIs/models and post a fresh report now. */
-  reportRefreshers.add((device: string) => {
-    const idx = waiters.findIndex((w) => w.device === device);
-    if (idx >= 0) {
-      const [w] = waiters.splice(idx, 1);
-      w!.fn({ refreshReport: true });
-      return true;
-    }
-    pendingReportRefresh.add(device);
-    return false;
-  });
-
   /** A waiting request for this device, or 204 after 25 s. A relay that sends {blobs: true} keeps big files itself (packFor);
    *  one that sends {sessions: true} keeps an assistant chat's session for every CLI it runs (keepsSessions). */
   app.post("/wait", async (c) => {
@@ -680,7 +671,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const step = "editor" in b || "work" in b ? await editorWaits?.(device, b.editor, b.work) : null;
     const queued = next(device);
     if (queued) return c.json(packFor(claim(queued), keeps));
-    if (takeReportRefresh(device)) return c.json({ refreshReport: true } satisfies DeviceHint);
+    if (pendingReportRefresh.delete(device)) return c.json({ refreshReport: true } satisfies DeviceHint);
     if (step) return c.json(step);
     const got = await new Promise<Req | DeviceHint | null>((resolve) => {
       const signal = c.req.raw?.signal;

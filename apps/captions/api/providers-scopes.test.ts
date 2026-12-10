@@ -310,6 +310,24 @@ describe("the check: admins any scope, others their own", () => {
     as({ username: "casey", role: "team" });
     expect((await app.request("/api/providers/workspace/claude_work/check", { method: "POST" })).status).toBe(403);
   });
+
+  it("models/refresh enforces scope permissions and wakes a waiting paired Mac", async () => {
+    as({ username: "casey", role: "team" });
+    expect((await app.request("/api/providers/workspace/claude_work/models/refresh", { method: "POST" })).status).toBe(403);
+
+    as({ username: "alex", role: "admin" });
+    const waitPromise = relay(alex.token, "/wait", { blobs: true });
+    await new Promise((r) => setTimeout(r, 20));
+    const res = await app.request("/api/providers/workspace/claude_work/models/refresh", { method: "POST" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { requestedRemote: boolean; models: string[]; modelInfo: unknown[] };
+    expect(body.requestedRemote).toBe(true);
+    expect(Array.isArray(body.models)).toBe(true);
+    expect(Array.isArray(body.modelInfo)).toBe(true);
+    const waitRes = await waitPromise;
+    expect(waitRes.status).toBe(200);
+    expect(await waitRes.json()).toEqual({ refreshReport: true });
+  });
 });
 
 describe("a Mac's report", () => {

@@ -487,6 +487,7 @@ private func probeOpencodeCatalog(binary path: String) -> [[String: Any]] {
 private let acpDriverCatalogLock = NSLock()
 private var acpDriverCatalogCache: [String: (at: Date, info: [[String: Any]])] = [:]
 private var acpDriverCatalogFailedAt: [String: Date] = [:]
+private var acpDriverCatalogInflight: [String: DispatchGroup] = [:]
 
 func recordAcpDriverCatalog(driver: String, binary path: String, info: [[String: Any]]) {
     guard !info.isEmpty else { return }
@@ -497,7 +498,7 @@ func recordAcpDriverCatalog(driver: String, binary path: String, info: [[String:
     }
 }
 
-/// Probes an ACP driver (`cursor`) via `initialize` + `session/new` (5-min cached, 60 s failure backoff).
+/// Probes an ACP driver (`cursor`) via `initialize` + `session/new` (5-min cached, concurrent probes deduplicated, 60 s failure backoff).
 func acpDriverCatalog(driver: String, binary path: String, args: [String], probe: Bool = true, fresh: Bool = false) -> [[String: Any]] {
     let key = "\(driver)\0\(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)"
     let now = Date()
@@ -506,6 +507,21 @@ func acpDriverCatalog(driver: String, binary path: String, args: [String], probe
     guard probe else { return hit?.info ?? [] }
     if !fresh, let failedAt = acpDriverCatalogLock.withLock({ acpDriverCatalogFailedAt[key] }), now.timeIntervalSince(failedAt) < opencodeModelsFailBackoff {
         return hit?.info ?? []
+    }
+    let waitGroup: DispatchGroup? = acpDriverCatalogLock.withLock {
+        if let existing = acpDriverCatalogInflight[key] { return existing }
+        let g = DispatchGroup()
+        g.enter()
+        acpDriverCatalogInflight[key] = g
+        return nil
+    }
+    if let waitGroup {
+        waitGroup.wait()
+        return acpDriverCatalogLock.withLock { acpDriverCatalogCache[key]?.info } ?? []
+    }
+    defer {
+        let g = acpDriverCatalogLock.withLock { acpDriverCatalogInflight.removeValue(forKey: key) }
+        g?.leave()
     }
     let env = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
     if let run = try? AcpRun(command: AcpCommand(executable: path, arguments: args, cwd: FileManager.default.temporaryDirectory, environment: env)) {
@@ -581,7 +597,7 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
             let signedIn = antigravitySignedIn(root: antigravity)
             row["signedIn"] = signedIn
             if signedIn {
-                let models = antigravityModels(root: antigravity, probe: probeModels)
+                let models = antigravityModels(root: antigravity, force: fresh, probe: probeModels)
                 if !models.isEmpty { row["models"] = models }
             }
             lock.withLock { rows[idx] = row }

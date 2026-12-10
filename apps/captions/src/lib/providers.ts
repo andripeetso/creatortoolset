@@ -210,8 +210,8 @@ export function visibleModelsForPicker(
 export const selectionLabel = (s: Selection) => `${modelName(s.model)} · ${effortLabel(s.effort)}`;
 
 /** The message box's short form: "Opus 5.5" at Recommended (default), "Opus 5.5 High" when overridden, or the AI's name with no model of its own. */
-export const shortSelectionLabel = (s: Selection, name: string) => {
-  const base = s.model ? modelShortName(s.model).replace(/^Claude /, "") : name;
+export const shortSelectionLabel = (s: Selection, name: string, info?: ModelInfo) => {
+  const base = s.model ? modelDisplayName(s.model, info).replace(/^Claude /, "") : name;
   return s.effort === "recommended" ? base : `${base} ${effortLabel(s.effort)}`;
 };
 

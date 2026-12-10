@@ -647,6 +647,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   models={modelsOf(view, detailInst)}
                   modelInfo={modelInfoOf(view, detailInst)}
                   selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
+                  isDefault={editing.default.instance === detailInst.id}
                   computers={!onDevice(detailInst) ? devices.map((d) => ({ id: d.id, name: d.name })) : undefined}
                   computerNote={!onDevice(detailInst) && deviceOf(detailInst) ? "Computer removed" : undefined}
                   backTo="/settings/providers"

@@ -247,6 +247,37 @@ describe("JobAiPicker", () => {
       effort: "high",
       mode: "plan",
     });
+
+    // Switching from OpenCode (with mode: "plan") to Claude must NOT leak mode: "plan" onto Claude
+    onChange.mockReset();
+    await act(async () =>
+      root!.render(
+        <JobAiPicker
+          label="Default AI"
+          sel={{ instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "high", mode: "plan" }}
+          set={set}
+          listModels={(i) => (i.id === "opencode" ? ["google-ai-plan/gemini-4-neon"] : ["claude-opus-5-5"])}
+          listModelInfo={(i) =>
+            i.id === "opencode"
+              ? [{ id: "google-ai-plan/gemini-4-neon", modes: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }] }]
+              : [{ id: "claude-opus-5-5", efforts: ["low", "high", "max"] }]
+          }
+          onChange={onChange}
+        />,
+      ),
+    );
+    await act(async () => trigger.click());
+    const claudeTab = document.body.querySelector<HTMLButtonElement>('button[role="tab"][aria-label="Claude"]')!;
+    await act(async () => claudeTab.click());
+    const claudeItem = Array.from(document.body.querySelectorAll<HTMLElement>("[cmdk-item]")).find((el) =>
+      el.textContent?.includes("Claude Opus 5.5"),
+    )!;
+    await act(async () => claudeItem.click());
+    expect(onChange).toHaveBeenCalledWith({
+      instance: "claude",
+      model: "claude-opus-5-5",
+      effort: "high",
+    });
   });
 });
 

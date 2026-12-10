@@ -529,4 +529,52 @@ final class AcpRunTests: XCTestCase {
         let answer = try run.prompt("hello", isSingleShot: false, watchdog: wd)
         XCTAssertEqual(answer.text, "done")
     }
+
+    func testConfigureSessionAppliesRequestedModeOverJsonRpc() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-mode-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("mode_agent.py")
+        let code = """
+        import json, sys
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\\n")
+            sys.stdout.flush()
+        mode = "build"
+        for line in sys.stdin:
+            msg = json.loads(line)
+            m = msg.get("method")
+            if m == "initialize":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif m == "session/new":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "sessionId": "s1",
+                    "configOptions": [
+                        {"id": "mode", "category": "mode", "currentValue": mode, "options": [
+                            {"value": "build", "name": "Build"},
+                            {"value": "plan", "name": "Plan"},
+                        ]}
+                    ]
+                }})
+            elif m == "session/set_config_option":
+                if msg["params"]["configId"] == "mode":
+                    mode = msg["params"]["value"]
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": [
+                    {"id": "mode", "category": "mode", "currentValue": mode, "options": [
+                        {"value": "build", "name": "Build"},
+                        {"value": "plan", "name": "Plan"},
+                    ]}
+                ]}})
+            elif m == "session/prompt":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                      "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": mode}}}})
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+        """
+        try code.write(to: script, atomically: true, encoding: .utf8)
+
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir), mode: "plan")
+        defer { run.close() }
+        let answer = try run.prompt("hello", isSingleShot: false)
+        XCTAssertEqual(answer.text, "plan")
+    }
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronRight, Star } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -195,10 +195,7 @@ export function ModelOptionsColumn({
             onClick={() => onMode(undefined)}
             className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-40"
           >
-            <span className="flex-1">
-              Default
-              {!fallbackMode && <span className="ml-1.5 text-[10px] text-muted-foreground" />}
-            </span>
+            <span className="flex-1">Default</span>
             <Check className={cn("size-3.5 shrink-0", !!mode && "invisible")} />
           </button>
           {modes.map((m) => (
@@ -221,6 +218,217 @@ export function ModelOptionsColumn({
         </>
       )}
     </div>
+  );
+}
+
+/** Keeps the current mode only when staying on the same provider and the target model supports it; otherwise uses the target provider's own mode. */
+export function resolveModeForPick(
+  targetInst: ProviderInstance,
+  targetModel: string,
+  targetInfoMap: ReadonlyMap<string, ModelInfo>,
+  currentInstanceId: string,
+  currentMode?: string,
+): string | undefined {
+  if (targetInst.id !== currentInstanceId) return targetInst.mode || undefined;
+  if (!currentMode) return undefined;
+  const targetModes =
+    (targetModel ? targetInfoMap.get(targetModel)?.modes : undefined) ??
+    [...targetInfoMap.values()].find((m) => m.modes?.length)?.modes ??
+    [];
+  return targetModes.some((m) => m.id === currentMode) ? currentMode : undefined;
+}
+
+export function withSelectionMode(s: Selection, mode: string | undefined): Selection {
+  const { mode: _, ...rest } = s;
+  return mode ? { ...rest, mode } : rest;
+}
+
+/** Shared center pane for JobAiPicker and AiPicker: search, Favorites view, sub-provider grouped models, legacy fold, and custom slug entry. */
+export function ModelListPane({
+  placeholder,
+  query,
+  onQueryChange,
+  activeTab,
+  set,
+  visibleInstances,
+  listModels,
+  infoMaps,
+  checkOf,
+  deviceNameOf,
+  showDefaultModelOption,
+  defaultModelLabel,
+  showDefaultBadge,
+  isSelected,
+  selectedModelOf,
+  onPickModel,
+  showLegacy,
+  onToggleLegacy,
+  topGroups,
+}: {
+  placeholder: string;
+  query: string;
+  onQueryChange: (q: string) => void;
+  activeTab: string;
+  set: ProviderSettings;
+  visibleInstances: ProviderInstance[];
+  listModels: (i: ProviderInstance) => string[];
+  infoMaps: ReadonlyMap<string, ReadonlyMap<string, ModelInfo>>;
+  checkOf?: (i: ProviderInstance) => ProviderCheck | undefined;
+  deviceNameOf?: (i: ProviderInstance) => string | undefined;
+  showDefaultModelOption: boolean;
+  defaultModelLabel: string;
+  showDefaultBadge: boolean;
+  isSelected: (inst: ProviderInstance, model: string) => boolean;
+  selectedModelOf: (inst: ProviderInstance) => string;
+  onPickModel: (inst: ProviderInstance, model: string) => void;
+  showLegacy: boolean;
+  onToggleLegacy: () => void;
+  topGroups?: ReactNode;
+}) {
+  const typed = query.trim();
+  const isSearching = typed.length > 0;
+  const customSlug = !!typed && MODEL_RE.test(typed) && (/[/:.-]/.test(typed) || visibleInstances.some((i) => listModels(i).length === 0));
+  const favoriteItems = visibleInstances.flatMap((i) => (i.favoriteModels ?? []).map((m) => ({ inst: i, model: m })));
+  const listedInstances = isSearching
+    ? visibleInstances
+    : activeTab === "__favorites__"
+      ? []
+      : visibleInstances.filter((i) => i.id === activeTab);
+
+  return (
+    <Command className="min-w-0 flex-1 rounded-none">
+      <CommandInput value={query} onValueChange={onQueryChange} placeholder={placeholder} />
+      <CommandList className="max-h-72">
+        <CommandEmpty>No models found</CommandEmpty>
+        {topGroups}
+        {!isSearching && activeTab === "__favorites__" && (
+          <CommandGroup heading="Favorites">
+            {favoriteItems.map(({ inst: i, model: m }) => {
+              const info = infoMaps.get(i.id)?.get(m);
+              const sub = modelSubProvider(m, info);
+              return (
+                <CommandItem
+                  key={`fav:${i.id}:${m}`}
+                  value={`favorite ${i.id} ${i.name} ${m} ${modelDisplayName(m, info)} ${sub ?? ""}`}
+                  onSelect={() => onPickModel(i, m)}
+                >
+                  <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate">{modelDisplayName(m, info)}</span>
+                    <span className="truncate text-[10px] text-muted-foreground">{sub ? `${i.name} · ${sub}` : i.name}</span>
+                  </span>
+                  <Check className={cn("size-3.5 shrink-0", !isSelected(i, m) && "invisible")} />
+                </CommandItem>
+              );
+            })}
+          </CommandGroup>
+        )}
+        {listedInstances.map((i) => {
+          const rawModels = listModels(i);
+          const infoMap = infoMaps.get(i.id) ?? new Map<string, ModelInfo>();
+          const own = effectiveSelection(set, i, rawModels);
+          const curM = selectedModelOf(i);
+          const baseModels = modelChoices(visibleModelsForPicker(rawModels, i, [own.model, curM]), own.model);
+          const allModels = curM ? modelChoices(baseModels, curM) : baseModels;
+          const favSet = new Set(i.favoriteModels ?? []);
+          const legacyModels = allModels.filter((m) => infoMap.get(m)?.legacy && m !== curM && !favSet.has(m));
+          const legacySet = new Set(legacyModels);
+          const mainModels = isSearching || showLegacy ? allModels : allModels.filter((m) => !legacySet.has(m));
+          const groups = groupModelsByProvider(mainModels, infoMap);
+          const hasSubProviders = groups.some((g) => g.provider);
+          const check = checkOf?.(i);
+          const dev = deviceNameOf?.(i);
+          const headingOf = (sub?: string) => (
+            <span className="flex items-center gap-1.5">
+              {checkOf && <HealthDot check={check} enabled={i.enabled} />}
+              <span className="truncate">{sub ? `${i.name} · ${sub}` : i.name}</span>
+              {!i.enabled && <span className="text-[10px] font-normal opacity-70">(off)</span>}
+              {dev && <span className="ml-auto truncate text-[10px] font-normal opacity-60">{dev}</span>}
+            </span>
+          );
+          const renderItem = (m: string, subLabel?: string) => {
+            const info = m ? infoMap.get(m) : undefined;
+            const display = m ? modelDisplayName(m, info) : defaultModelLabel;
+            return (
+              <CommandItem
+                key={`${i.id}:${m}`}
+                value={`${i.id} ${i.name} ${i.driver} ${m} ${display} ${m ? modelName(m) : defaultModelLabel.toLowerCase()} ${subLabel ?? ""}`}
+                onSelect={() => onPickModel(i, m)}
+              >
+                <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
+                <span className="flex-1 truncate">{display}</span>
+                {m && favSet.has(m) && <Star className="size-3 shrink-0 fill-amber-400 text-amber-400" />}
+                {showDefaultBadge && m && m === own.model && (
+                  <span className="shrink-0 text-[10px] text-muted-foreground">default</span>
+                )}
+                <Check className={cn("size-3.5 shrink-0", !isSelected(i, m) && "invisible")} />
+              </CommandItem>
+            );
+          };
+          const legacyToggle = !isSearching && legacyModels.length > 0 && (
+            <button
+              type="button"
+              onClick={onToggleLegacy}
+              className="flex w-full items-center gap-1 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+            >
+              <ChevronRight className={cn("size-3 transition-transform", showLegacy && "rotate-90")} />
+              {showLegacy ? "Hide older models" : `Older models (${legacyModels.length})`}
+            </button>
+          );
+          if (hasSubProviders) {
+            const ungrouped = groups.find((g) => !g.provider)?.models ?? [];
+            return (
+              <div key={i.id}>
+                {(showDefaultModelOption || ungrouped.length > 0) && (
+                  <CommandGroup heading={headingOf()}>
+                    {showDefaultModelOption && renderItem("")}
+                    {ungrouped.map((m) => renderItem(m))}
+                  </CommandGroup>
+                )}
+                {groups
+                  .filter((g) => g.provider)
+                  .map((g) => (
+                    <CommandGroup key={`${i.id}:${g.provider}`} heading={headingOf(g.label)}>
+                      {g.models.map((m) => renderItem(m, g.label))}
+                    </CommandGroup>
+                  ))}
+                {legacyToggle}
+              </div>
+            );
+          }
+          const choices = mainModels.length
+            ? (showDefaultModelOption ? ["", ...mainModels] : mainModels)
+            : [""];
+          return (
+            <div key={i.id}>
+              <CommandGroup heading={headingOf()}>
+                {choices.map((m) => renderItem(m))}
+              </CommandGroup>
+              {legacyToggle}
+            </div>
+          );
+        })}
+        {customSlug && visibleInstances.some((i) => !listModels(i).includes(typed)) && (
+          <CommandGroup heading="Custom model">
+            {visibleInstances
+              .filter((i) => !listModels(i).includes(typed))
+              .map((i) => (
+                <CommandItem
+                  key={`custom:${i.id}:${typed}`}
+                  value={`custom ${typed} ${i.name} ${i.driver}`}
+                  onSelect={() => onPickModel(i, typed)}
+                >
+                  <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate font-mono text-xs">{typed}</span>
+                    <span className="truncate text-[10px] text-muted-foreground">{i.name}</span>
+                  </span>
+                </CommandItem>
+              ))}
+          </CommandGroup>
+        )}
+      </CommandList>
+    </Command>
   );
 }
 
@@ -276,9 +484,18 @@ export function JobAiPicker({
   const [showLegacy, setShowLegacy] = useState(false);
   const isDefaultRow = !fallback;
   const cur: Selection = sel ?? fallback ?? set.default;
+  const visibleInstances = onlyEnabled
+    ? set.instances.filter((i) => i.enabled || i.id === cur.instance)
+    : set.instances;
+
+  // Build one ModelInfo lookup map per instance per render (reused by trigger, rail, favorites, and groups).
+  const infoMaps = new Map<string, Map<string, ModelInfo>>(
+    set.instances.map((i) => [i.id, new Map((listModelInfo ? listModelInfo(i) : []).map((m) => [m.id, m]))]),
+  );
+
   const inst = set.instances.find((i) => i.id === cur.instance);
   const curModels = inst ? listModels(inst) : [];
-  const curInfoMap = new Map((inst && listModelInfo ? listModelInfo(inst) : []).map((m) => [m.id, m]));
+  const curInfoMap = (inst && infoMaps.get(inst.id)) || new Map<string, ModelInfo>();
   const resolvedCur = inst ? effectiveSelection(set, inst, curModels) : { model: cur.model, effort: cur.effort, mode: cur.mode };
   const shownModel = cur.model || resolvedCur.model;
   const shownInfo = shownModel ? curInfoMap.get(shownModel) : undefined;
@@ -286,7 +503,7 @@ export function JobAiPicker({
   const shownEffort = cur.effort || resolvedCur.effort;
   const shownMode = cur.mode ?? resolvedCur.mode;
   const activeEfforts = supportedEffortsFor(shownInfo);
-  const activeModes = shownInfo?.modes ?? (inst && listModelInfo ? listModelInfo(inst).find((m) => m.modes?.length)?.modes : undefined) ?? [];
+  const activeModes = shownInfo?.modes ?? [...curInfoMap.values()].find((m) => m.modes?.length)?.modes ?? [];
   const onKey = !!ownKey?.on;
   const explicit = !onKey && (isDefaultRow || !!sel);
   const curCheck = inst ? checkOf?.(inst) : undefined;
@@ -295,15 +512,9 @@ export function JobAiPicker({
   const fallbackEffective = fallback && fallbackInst
     ? effectiveSelection(set, fallbackInst, listModels(fallbackInst))
     : undefined;
+  const fallbackInfo = fallbackInst && fallbackEffective?.model ? infoMaps.get(fallbackInst.id)?.get(fallbackEffective.model) : undefined;
 
-  const visibleInstances = onlyEnabled
-    ? set.instances.filter((i) => i.enabled || i.id === cur.instance)
-    : set.instances;
-
-  const favoriteItems = visibleInstances.flatMap((i) =>
-    (i.favoriteModels ?? []).map((m) => ({ inst: i, model: m })),
-  );
-  const hasFavorites = favoriteItems.length > 0;
+  const hasFavorites = visibleInstances.some((i) => (i.favoriteModels?.length ?? 0) > 0);
   const defaultTab = inst && visibleInstances.some((i) => i.id === inst.id) ? inst.id : (visibleInstances[0]?.id ?? "__favorites__");
   const [railTab, setRailTab] = useState<string>(defaultTab);
   const activeTab =
@@ -319,15 +530,16 @@ export function JobAiPicker({
     setOpen(false);
   };
 
-  const withMode = (s: Selection, mode: string | undefined): Selection => {
-    const { mode: _, ...rest } = s;
-    return mode ? { ...rest, mode } : rest;
+  const formatSummary = (model: string, info?: ModelInfo) => {
+    const sub = modelSubProvider(model, info);
+    const disp = modelDisplayName(model, info);
+    return sub ? `${disp} · ${sub}` : disp;
   };
 
   const compactText = onKey
     ? OWN_KEY
     : inst
-    ? shortSelectionLabel({ instance: inst.id, model: shownModel, effort: shownEffort }, inst.name)
+    ? shortSelectionLabel({ instance: inst.id, model: shownModel, effort: shownEffort }, inst.name, shownInfo)
     : "Select AI";
   const primaryText = onKey
     ? OWN_KEY
@@ -342,22 +554,13 @@ export function JobAiPicker({
     ? OWN_KEY_NOTE
     : !explicit && inst
     ? shownModel
-      ? `${inst.name} · ${modelName(shownModel)}`
+      ? `${inst.name} · ${formatSummary(shownModel, shownInfo)}`
       : inst.name
     : explicit && inst && shownModel
       ? shownSub
         ? `${inst.name} · ${shownSub}`
         : inst.name
       : undefined;
-
-  const typed = query.trim();
-  const isSearching = typed.length > 0;
-  const customSlug = !!typed && MODEL_RE.test(typed) && (/[/:.-]/.test(typed) || visibleInstances.some((i) => listModels(i).length === 0));
-  const listedInstances = isSearching
-    ? visibleInstances
-    : activeTab === "__favorites__"
-      ? []
-      : visibleInstances.filter((i) => i.id === activeTab);
 
   return (
     <Popover
@@ -379,7 +582,7 @@ export function JobAiPicker({
             type="button"
             disabled={disabled}
             aria-label={label}
-            title={inst ? `${inst.name}${shownModel ? ` · ${modelName(shownModel)}` : ""} · ${effortLabel(shownEffort)}${shownMode ? ` · ${shownMode}` : ""}` : label}
+            title={inst ? `${inst.name}${shownModel ? ` · ${formatSummary(shownModel, shownInfo)}` : ""} · ${effortLabel(shownEffort)}${shownMode ? ` · ${shownMode}` : ""}` : label}
             className={cn("flex h-6 max-w-48 min-w-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/80 px-2 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-40", className)}
           >
             {(onKey || inst) && <ProviderLogo driver={onKey ? "claude" : inst!.driver} className="size-3.5 shrink-0" />}
@@ -439,173 +642,69 @@ export function JobAiPicker({
             setQuery("");
           }}
         />
-        <Command className="min-w-0 flex-1 rounded-none">
-          <CommandInput value={query} onValueChange={setQuery} placeholder="Search providers & models…" />
-          <CommandList className="max-h-72">
-            <CommandEmpty>No models found</CommandEmpty>
-            {fallback && (
-              <CommandGroup>
-                <CommandItem value="default use default" onSelect={() => pick(undefined)}>
-                  {fallbackInst && <ProviderLogo driver={fallbackInst.driver} className="size-4 shrink-0" />}
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate font-medium">Default</span>
-                    {fallbackInst && (
-                      <span className="truncate text-[11px] text-muted-foreground">
-                        {fallbackInst.name}
-                        {fallbackEffective?.model ? ` · ${modelName(fallbackEffective.model)}` : ""}
-                      </span>
-                    )}
-                  </div>
-                  <Check className={cn("size-3.5 shrink-0", (sel || onKey) && "invisible")} />
-                </CommandItem>
-              </CommandGroup>
-            )}
-            {ownKey && (
-              <CommandGroup>
-                <CommandItem
-                  value={`${OWN_KEY} ${OWN_KEY_NOTE}`}
-                  onSelect={() => {
-                    ownKey.pick();
-                    setQuery("");
-                    setOpen(false);
-                  }}
-                >
-                  <ProviderLogo driver="claude" className="size-4 shrink-0" />
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate font-medium">{OWN_KEY}</span>
-                    <span className="truncate text-[11px] text-muted-foreground">{OWN_KEY_NOTE}</span>
-                  </div>
-                  <Check className={cn("size-3.5 shrink-0", !onKey && "invisible")} />
-                </CommandItem>
-              </CommandGroup>
-            )}
-            {!isSearching && activeTab === "__favorites__" && (
-              <CommandGroup heading="Favorites">
-                {favoriteItems.map(({ inst: i, model: m }) => {
-                  const infoMap = new Map((listModelInfo ? listModelInfo(i) : []).map((x) => [x.id, x]));
-                  const info = infoMap.get(m);
-                  const sub = modelSubProvider(m, info);
-                  const selected = explicit && cur.instance === i.id && cur.model === m;
-                  return (
-                    <CommandItem
-                      key={`fav:${i.id}:${m}`}
-                      value={`favorite ${i.id} ${i.name} ${m} ${modelDisplayName(m, info)} ${sub ?? ""}`}
-                      onSelect={() => pick(withMode({ instance: i.id, model: m, effort: shownEffort }, shownMode))}
-                    >
-                      <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate">{modelDisplayName(m, info)}</span>
-                        <span className="truncate text-[10px] text-muted-foreground">{sub ? `${i.name} · ${sub}` : i.name}</span>
-                      </span>
-                      <Check className={cn("size-3.5 shrink-0", !selected && "invisible")} />
-                    </CommandItem>
-                  );
-                })}
-              </CommandGroup>
-            )}
-            {listedInstances.map((i) => {
-              const rawModels = listModels(i);
-              const infoMap = new Map((listModelInfo ? listModelInfo(i) : []).map((x) => [x.id, x]));
-              const own = effectiveSelection(set, i, rawModels);
-              const keep = [own.model, cur.instance === i.id ? cur.model : ""];
-              const baseModels = modelChoices(visibleModelsForPicker(rawModels, i, keep), own.model);
-              const allModels = cur.instance === i.id && cur.model ? modelChoices(baseModels, cur.model) : baseModels;
-              const favSet = new Set(i.favoriteModels ?? []);
-              const legacyModels = allModels.filter((m) => infoMap.get(m)?.legacy && m !== cur.model && !favSet.has(m));
-              const legacySet = new Set(legacyModels);
-              const mainModels = isSearching || showLegacy ? allModels : allModels.filter((m) => !legacySet.has(m));
-              const groups = groupModelsByProvider(mainModels, infoMap);
-              const hasSubProviders = groups.some((g) => g.provider);
-              const check = checkOf?.(i);
-              const dev = deviceNameOf?.(i);
-              const headingOf = (sub?: string) => (
-                <span className="flex items-center gap-1.5">
-                  <HealthDot check={check} enabled={i.enabled} />
-                  <span className="truncate">{sub ? `${i.name} · ${sub}` : i.name}</span>
-                  {!i.enabled && <span className="text-[10px] font-normal opacity-70">(off)</span>}
-                  {dev && <span className="ml-auto truncate text-[10px] font-normal opacity-60">{dev}</span>}
-                </span>
-              );
-              const renderItem = (m: string, subLabel?: string) => {
-                const info = m ? infoMap.get(m) : undefined;
-                const display = m ? modelDisplayName(m, info) : "Provider default";
-                const selected = explicit && cur.instance === i.id && (m ? cur.model === m : !cur.model);
-                return (
-                  <CommandItem
-                    key={`${i.id}:${m}`}
-                    value={`${i.id} ${i.name} ${i.driver} ${m} ${display} ${m ? modelName(m) : "provider default"} ${subLabel ?? ""}`}
-                    onSelect={() => pick(withMode({ instance: i.id, model: m, effort: shownEffort }, shownMode))}
-                  >
-                    <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
-                    <span className="flex-1 truncate">{display}</span>
-                    {m && favSet.has(m) && <Star className="size-3 shrink-0 fill-amber-400 text-amber-400" />}
-                    {m && m === own.model && (
-                      <span className="shrink-0 text-[10px] text-muted-foreground">default</span>
-                    )}
-                    <Check className={cn("size-3.5 shrink-0", !selected && "invisible")} />
+        <ModelListPane
+          placeholder="Search providers & models…"
+          query={query}
+          onQueryChange={setQuery}
+          activeTab={activeTab}
+          set={set}
+          visibleInstances={visibleInstances}
+          listModels={listModels}
+          infoMaps={infoMaps}
+          checkOf={checkOf}
+          deviceNameOf={deviceNameOf}
+          showDefaultModelOption
+          defaultModelLabel="Provider default"
+          showDefaultBadge
+          isSelected={(i, m) => explicit && cur.instance === i.id && (m ? cur.model === m : !cur.model)}
+          selectedModelOf={(i) => (cur.instance === i.id ? cur.model : "")}
+          onPickModel={(i, m) => {
+            const nextMode = resolveModeForPick(i, m, infoMaps.get(i.id) ?? new Map(), cur.instance, shownMode);
+            pick(withSelectionMode({ instance: i.id, model: m, effort: shownEffort }, nextMode));
+          }}
+          showLegacy={showLegacy}
+          onToggleLegacy={() => setShowLegacy((v) => !v)}
+          topGroups={
+            <>
+              {fallback && (
+                <CommandGroup>
+                  <CommandItem value="default use default" onSelect={() => pick(undefined)}>
+                    {fallbackInst && <ProviderLogo driver={fallbackInst.driver} className="size-4 shrink-0" />}
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate font-medium">Default</span>
+                      {fallbackInst && (
+                        <span className="truncate text-[11px] text-muted-foreground">
+                          {fallbackInst.name}
+                          {fallbackEffective?.model ? ` · ${formatSummary(fallbackEffective.model, fallbackInfo)}` : ""}
+                        </span>
+                      )}
+                    </div>
+                    <Check className={cn("size-3.5 shrink-0", (sel || onKey) && "invisible")} />
                   </CommandItem>
-                );
-              };
-              const legacyToggle = !isSearching && legacyModels.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowLegacy((v) => !v)}
-                  className="flex w-full items-center gap-1 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-                >
-                  <ChevronRight className={cn("size-3 transition-transform", showLegacy && "rotate-90")} />
-                  {showLegacy ? "Hide older models" : `Older models (${legacyModels.length})`}
-                </button>
-              );
-              if (hasSubProviders) {
-                const ungrouped = groups.find((g) => !g.provider)?.models ?? [];
-                return (
-                  <div key={i.id}>
-                    <CommandGroup heading={headingOf()}>
-                      {renderItem("")}
-                      {ungrouped.map((m) => renderItem(m))}
-                    </CommandGroup>
-                    {groups
-                      .filter((g) => g.provider)
-                      .map((g) => (
-                        <CommandGroup key={`${i.id}:${g.provider}`} heading={headingOf(g.label)}>
-                          {g.models.map((m) => renderItem(m, g.label))}
-                        </CommandGroup>
-                      ))}
-                    {legacyToggle}
-                  </div>
-                );
-              }
-              const choices = mainModels.length ? ["", ...mainModels] : [""];
-              return (
-                <div key={i.id}>
-                  <CommandGroup heading={headingOf()}>
-                    {choices.map((m) => renderItem(m))}
-                  </CommandGroup>
-                  {legacyToggle}
-                </div>
-              );
-            })}
-            {customSlug && visibleInstances.some((i) => !listModels(i).includes(typed)) && (
-              <CommandGroup heading="Custom model">
-                {visibleInstances
-                  .filter((i) => !listModels(i).includes(typed))
-                  .map((i) => (
-                    <CommandItem
-                      key={`custom:${i.id}:${typed}`}
-                      value={`custom ${typed} ${i.name} ${i.driver}`}
-                      onSelect={() => pick(withMode({ instance: i.id, model: typed, effort: shownEffort }, shownMode))}
-                    >
-                      <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate font-mono text-xs">{typed}</span>
-                        <span className="truncate text-[10px] text-muted-foreground">{i.name}</span>
-                      </span>
-                    </CommandItem>
-                  ))}
-              </CommandGroup>
-            )}
-          </CommandList>
-        </Command>
+                </CommandGroup>
+              )}
+              {ownKey && (
+                <CommandGroup>
+                  <CommandItem
+                    value={`${OWN_KEY} ${OWN_KEY_NOTE}`}
+                    onSelect={() => {
+                      ownKey.pick();
+                      setQuery("");
+                      setOpen(false);
+                    }}
+                  >
+                    <ProviderLogo driver="claude" className="size-4 shrink-0" />
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate font-medium">{OWN_KEY}</span>
+                      <span className="truncate text-[11px] text-muted-foreground">{OWN_KEY_NOTE}</span>
+                    </div>
+                    <Check className={cn("size-3.5 shrink-0", !onKey && "invisible")} />
+                  </CommandItem>
+                </CommandGroup>
+              )}
+            </>
+          }
+        />
         <ModelOptionsColumn
           efforts={activeEfforts}
           effort={shownEffort}
@@ -614,8 +713,8 @@ export function JobAiPicker({
           mode={shownMode}
           fallbackMode={fallback?.mode}
           disabled={!cur.instance || onKey}
-          onEffort={(e) => pick(withMode({ instance: cur.instance, model: cur.model, effort: e }, shownMode))}
-          onMode={(nextMode) => pick(withMode({ instance: cur.instance, model: cur.model, effort: shownEffort }, nextMode))}
+          onEffort={(e) => pick(withSelectionMode({ instance: cur.instance, model: cur.model, effort: e }, shownMode))}
+          onMode={(nextMode) => pick(withSelectionMode({ instance: cur.instance, model: cur.model, effort: shownEffort }, nextMode))}
         />
       </PopoverContent>
     </Popover>

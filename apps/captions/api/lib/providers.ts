@@ -361,9 +361,8 @@ function localModelInfoCached(inst: ProviderInstance): ModelInfo[] {
   if (inst.driver === "claude") return claudeModelInfoCached(inst.home);
   if (inst.driver === "opencode") return opencodeModelInfoCached(inst.binaryPath);
   if (inst.driver === "cursor" || inst.driver === "acp") {
-    const bin = inst.binaryPath || (inst.driver === "acp" ? inst.acp?.command : "") || "";
     const args = inst.driver === "cursor" ? ["acp", ...(inst.launchArgs ?? [])] : [...(inst.acp?.args ?? []), ...(inst.launchArgs ?? [])];
-    return bin ? acpModelInfoCached(`${inst.driver}:${bin}:${args.join("\0")}`) : [];
+    return acpModelInfoCached(`${inst.driver}:${inst.binaryPath ?? ""}:${args.join("\0")}`);
   }
   return [];
 }

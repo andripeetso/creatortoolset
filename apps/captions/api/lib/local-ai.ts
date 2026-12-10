@@ -1219,7 +1219,7 @@ export async function acpLoginModelInfo(inst: ProviderInstance, opts: { force?: 
     return [];
   }
   if (!bin) return [];
-  const key = `${inst.driver}:${bin}:${args.join("\0")}`;
+  const key = `${inst.driver}:${inst.binaryPath ?? ""}:${args.join("\0")}`;
   const hit = acpCatalogCache.get(key);
   if (!opts.force && hit && Date.now() - hit.at < OPENCODE_MODELS_TTL_MS) return hit.info;
   const failedAt = acpCatalogFailedAt.get(key);

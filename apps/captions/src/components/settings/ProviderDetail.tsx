@@ -46,6 +46,7 @@ export function ProviderDetail({
   models,
   modelInfo,
   selection,
+  isDefault = false,
   computers,
   computerNote,
   backTo,
@@ -72,6 +73,8 @@ export function ProviderDetail({
   modelInfo?: ModelInfo[];
   /** the model, thinking level, and optional mode it really runs with (effectiveSelection) */
   selection: { model: string; effort: Effort; mode?: string };
+  /** whether this provider is currently the set's Default (allows clearing model back to Tool default) */
+  isDefault?: boolean;
   /** the computers this AI can move to (only when it runs on none, or on one that was removed) */
   computers?: Array<{ id: string; name: string }>;
   /** the state of its computer, when that needs saying: "Computer removed" */
@@ -205,6 +208,7 @@ export function ProviderDetail({
             value={selection.model}
             models={visibleModelsForPicker(models, inst, [selection.model])}
             infoById={infoById}
+            allowToolDefault={isDefault || models.length === 0 || !selection.model}
             onChange={(m) => onChange({ model: m })}
           />
         }
@@ -307,11 +311,13 @@ function ModelPicker({
   value,
   models,
   infoById,
+  allowToolDefault,
   onChange,
 }: {
   value: string;
   models: string[];
   infoById: ReadonlyMap<string, ModelInfo>;
+  allowToolDefault: boolean;
   onChange: (model: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -362,12 +368,14 @@ function ModelPicker({
           <CommandInput value={query} onValueChange={setQuery} placeholder="Search or enter model ID…" />
           <CommandList className="max-h-72">
             <CommandEmpty>{typed && !MODEL_RE.test(typed) ? "Invalid model ID" : "No models found"}</CommandEmpty>
-            <CommandGroup>
-              <CommandItem value="tool default" onSelect={() => pick("")}>
-                <span className="flex-1 truncate text-muted-foreground">Tool default</span>
-                <Check className={cn("size-3.5 shrink-0", !!value && "invisible")} />
-              </CommandItem>
-            </CommandGroup>
+            {allowToolDefault && (
+              <CommandGroup>
+                <CommandItem value="tool default" onSelect={() => pick("")}>
+                  <span className="flex-1 truncate text-muted-foreground">Tool default</span>
+                  <Check className={cn("size-3.5 shrink-0", !!value && "invisible")} />
+                </CommandItem>
+              </CommandGroup>
+            )}
             {groups.map((g, idx) => (
               <CommandGroup key={g.provider ?? `g-${idx}`} heading={g.label}>
                 {g.models.map((m) => {
@@ -450,20 +458,36 @@ function ProviderModelsManager({
   const groupOf = (id: string) => (favSet.has(id) ? "favorite" : hiddenSet.has(id) ? "hidden" : "shown");
 
   const toggleFavorite = (id: string) => {
-    const next = favSet.has(id) ? (inst.favoriteModels ?? []).filter((m) => m !== id) : [...(inst.favoriteModels ?? []), id];
-    onChange({ favoriteModels: next.length ? next : undefined });
+    const addingFav = !favSet.has(id);
+    const nextFav = addingFav ? [...(inst.favoriteModels ?? []), id] : (inst.favoriteModels ?? []).filter((m) => m !== id);
+    const nextHidden = addingFav && hiddenSet.has(id) ? (inst.hiddenModels ?? []).filter((m) => m !== id) : inst.hiddenModels;
+    onChange({
+      favoriteModels: nextFav.length ? nextFav : undefined,
+      ...(addingFav && hiddenSet.has(id) ? { hiddenModels: nextHidden?.length ? nextHidden : undefined } : {}),
+    });
   };
 
   const setHidden = (id: string, hide: boolean) => {
-    const next = hide
+    const nextHidden = hide
       ? [...new Set([...(inst.hiddenModels ?? []), id])]
       : (inst.hiddenModels ?? []).filter((m) => m !== id);
-    onChange({ hiddenModels: next.length ? next : undefined });
+    const nextFav = hide && favSet.has(id) ? (inst.favoriteModels ?? []).filter((m) => m !== id) : inst.favoriteModels;
+    onChange({
+      hiddenModels: nextHidden.length ? nextHidden : undefined,
+      ...(hide && favSet.has(id) ? { favoriteModels: nextFav?.length ? nextFav : undefined } : {}),
+    });
   };
 
   const toggleAllHidden = () => {
-    const next = allHidden ? [] : discoveredIds;
-    onChange({ hiddenModels: next.length ? next : undefined });
+    const nextHidden = allHidden ? [] : discoveredIds;
+    const hideSet = new Set(nextHidden);
+    const nextFav = (inst.favoriteModels ?? []).filter((m) => !hideSet.has(m));
+    onChange({
+      hiddenModels: nextHidden.length ? nextHidden : undefined,
+      ...(hideSet.size > 0 && nextFav.length !== (inst.favoriteModels ?? []).length
+        ? { favoriteModels: nextFav.length ? nextFav : undefined }
+        : {}),
+    });
   };
 
   const move = (id: string, dir: -1 | 1) => {
