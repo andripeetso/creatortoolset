@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Star } from "lucide-react";
 import { toast } from "sonner";
 import {
-  EFFORTS,
   MODEL_RE,
+  type Effort,
   type JobId,
+  type ModelInfo,
+  type ModelMode,
   type ProviderCheck,
   type ProviderInstance,
   type ProviderSettings,
@@ -18,15 +20,17 @@ import {
   effortLabel,
   groupModelsByProvider,
   modelChoices,
+  modelDisplayName,
+  modelInfoOf,
   modelName,
-  modelProviderLabel,
-  modelShortName,
+  modelSubProvider,
   modelsOf,
   saveOwn,
   saveWorkspace,
   shortSelectionLabel,
-  splitModelId,
+  supportedEffortsFor,
   useProviders,
+  visibleModelsForPicker,
 } from "@/lib/providers";
 import { ProviderLogo } from "./ProviderLogos";
 import { ownKeySet, useMyKeys } from "./MyKeysSection";
@@ -34,7 +38,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
 
-function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: boolean }) {
+export function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: boolean }) {
   const tone = !enabled
     ? "bg-muted-foreground/40"
     : check?.ok === true
@@ -52,6 +56,174 @@ function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: boolean
   return <span className={cn("inline-block size-1.5 shrink-0 rounded-full", tone)} title={title} />;
 }
 
+/** Left icon rail shared by JobAiPicker and AiPicker: ★ Favorites + one button per visible provider instance. */
+export function ProviderRail({
+  instances,
+  selected,
+  hasFavorites,
+  checkOf,
+  deviceNameOf,
+  onSelect,
+}: {
+  instances: ProviderInstance[];
+  selected: string;
+  hasFavorites: boolean;
+  checkOf?: (i: ProviderInstance) => ProviderCheck | undefined;
+  deviceNameOf?: (i: ProviderInstance) => string | undefined;
+  onSelect: (id: string) => void;
+}) {
+  if (instances.length <= 1 && !hasFavorites) return null;
+  return (
+    <div
+      role="tablist"
+      aria-label="Providers"
+      className="flex w-11 shrink-0 flex-col items-center gap-1 border-r bg-muted/25 p-1"
+    >
+      {hasFavorites && (
+        <>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={selected === "__favorites__"}
+            aria-label="Favorites"
+            title="Favorites"
+            onClick={() => onSelect("__favorites__")}
+            className={cn(
+              "relative flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+              selected === "__favorites__" && "bg-accent text-foreground",
+            )}
+          >
+            {selected === "__favorites__" && (
+              <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />
+            )}
+            <Star className="size-4 fill-amber-400 text-amber-400" />
+          </button>
+          <div className="my-0.5 w-6 border-b border-border/60" />
+        </>
+      )}
+      {instances.map((i) => {
+        const active = selected === i.id;
+        const dev = deviceNameOf?.(i);
+        const check = checkOf?.(i);
+        const tip = [i.name, dev, !i.enabled ? "(off)" : ""].filter(Boolean).join(" · ");
+        return (
+          <button
+            key={i.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            aria-label={i.name}
+            title={tip}
+            onClick={() => onSelect(i.id)}
+            className={cn(
+              "relative flex size-8 items-center justify-center rounded-md transition-colors hover:bg-accent",
+              active && "bg-accent",
+              !i.enabled && "opacity-50",
+            )}
+          >
+            {active && <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />}
+            <ProviderLogo driver={i.driver} className="size-4" />
+            {checkOf && (
+              <span className="absolute bottom-1 right-1">
+                <HealthDot check={check} enabled={i.enabled} />
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Right column shared by JobAiPicker and AiPicker: dynamic Thinking levels + optional Mode selector for the active model. */
+export function ModelOptionsColumn({
+  heading = "Thinking",
+  efforts,
+  effort,
+  fallbackEffort,
+  modes,
+  mode,
+  fallbackMode,
+  disabled,
+  onEffort,
+  onMode,
+}: {
+  heading?: string;
+  efforts: Effort[];
+  effort: Effort;
+  fallbackEffort?: Effort;
+  modes: ModelMode[];
+  mode?: string;
+  fallbackMode?: string;
+  disabled?: boolean;
+  onEffort: (e: Effort) => void;
+  onMode: (mode: string | undefined) => void;
+}) {
+  const showModes = modes.length > 0 || !!mode;
+  const shownEfforts = efforts.length ? (efforts.includes(effort) ? efforts : [...efforts, effort]) : [];
+  return (
+    <div className="flex w-44 shrink-0 flex-col border-l p-1.5">
+      <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">{heading}</p>
+      {shownEfforts.length > 0 ? (
+        shownEfforts.map((e) => (
+          <button
+            key={e}
+            type="button"
+            disabled={disabled}
+            onClick={() => onEffort(e)}
+            className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-40"
+          >
+            <span className="flex-1">
+              {effortLabel(e)}
+              {fallbackEffort === e && (
+                <span className="ml-1.5 text-[10px] text-muted-foreground">Default</span>
+              )}
+            </span>
+            <Check className={cn("size-3.5 shrink-0", effort !== e && "invisible")} />
+          </button>
+        ))
+      ) : (
+        <p className="px-2 py-1.5 text-xs text-muted-foreground">No thinking levels</p>
+      )}
+      {showModes && (
+        <>
+          <div className="my-1.5 border-t border-border/60" />
+          <p className="px-2 py-1 text-xs font-medium text-muted-foreground">Mode</p>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => onMode(undefined)}
+            className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-40"
+          >
+            <span className="flex-1">
+              Default
+              {!fallbackMode && <span className="ml-1.5 text-[10px] text-muted-foreground" />}
+            </span>
+            <Check className={cn("size-3.5 shrink-0", !!mode && "invisible")} />
+          </button>
+          {modes.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              disabled={disabled}
+              onClick={() => onMode(m.id)}
+              className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-40"
+            >
+              <span className="flex-1 truncate">
+                {m.label}
+                {fallbackMode === m.id && (
+                  <span className="ml-1.5 text-[10px] text-muted-foreground">Default</span>
+                )}
+              </span>
+              <Check className={cn("size-3.5 shrink-0", mode !== m.id && "invisible")} />
+            </button>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** A job on the person's own Anthropic key instead of a connected AI: the pick's name and its quiet line. */
 const OWN_KEY = "Anthropic API";
 const OWN_KEY_NOTE = "Your own key";
@@ -63,6 +235,7 @@ export interface JobAiPickerProps {
   fallback?: Selection;
   set: ProviderSettings;
   listModels: (i: ProviderInstance) => string[];
+  listModelInfo?: (i: ProviderInstance) => ModelInfo[];
   checkOf?: (i: ProviderInstance) => ProviderCheck | undefined;
   deviceNameOf?: (i: ProviderInstance) => string | undefined;
   disabled?: boolean;
@@ -78,8 +251,8 @@ export interface JobAiPickerProps {
 }
 
 /**
- * Rich searchable AI provider + model + thinking-level picker with provider logos and live health dots.
- * Used both in Settings → Providers → AI by job and inline inside tools (e.g. Caption Studio).
+ * 3-pane searchable AI provider + model + thinking/mode picker with left provider rail (Favorites + providers),
+ * sub-provider grouping, hidden-model filtering, legacy folding, and live health dots.
  */
 export function JobAiPicker({
   label,
@@ -87,6 +260,7 @@ export function JobAiPicker({
   fallback,
   set,
   listModels,
+  listModelInfo,
   checkOf,
   deviceNameOf,
   disabled,
@@ -99,14 +273,20 @@ export function JobAiPicker({
 }: JobAiPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [showLegacy, setShowLegacy] = useState(false);
   const isDefaultRow = !fallback;
   const cur: Selection = sel ?? fallback ?? set.default;
   const inst = set.instances.find((i) => i.id === cur.instance);
   const curModels = inst ? listModels(inst) : [];
-  const resolvedCur = inst ? effectiveSelection(set, inst, curModels) : { model: cur.model, effort: cur.effort };
+  const curInfoMap = new Map((inst && listModelInfo ? listModelInfo(inst) : []).map((m) => [m.id, m]));
+  const resolvedCur = inst ? effectiveSelection(set, inst, curModels) : { model: cur.model, effort: cur.effort, mode: cur.mode };
   const shownModel = cur.model || resolvedCur.model;
-  const shownParts = shownModel ? splitModelId(shownModel) : null;
+  const shownInfo = shownModel ? curInfoMap.get(shownModel) : undefined;
+  const shownSub = shownModel ? modelSubProvider(shownModel, shownInfo) : undefined;
   const shownEffort = cur.effort || resolvedCur.effort;
+  const shownMode = cur.mode ?? resolvedCur.mode;
+  const activeEfforts = supportedEffortsFor(shownInfo);
+  const activeModes = shownInfo?.modes ?? (inst && listModelInfo ? listModelInfo(inst).find((m) => m.modes?.length)?.modes : undefined) ?? [];
   const onKey = !!ownKey?.on;
   const explicit = !onKey && (isDefaultRow || !!sel);
   const curCheck = inst ? checkOf?.(inst) : undefined;
@@ -120,10 +300,28 @@ export function JobAiPicker({
     ? set.instances.filter((i) => i.enabled || i.id === cur.instance)
     : set.instances;
 
+  const favoriteItems = visibleInstances.flatMap((i) =>
+    (i.favoriteModels ?? []).map((m) => ({ inst: i, model: m })),
+  );
+  const hasFavorites = favoriteItems.length > 0;
+  const defaultTab = inst && visibleInstances.some((i) => i.id === inst.id) ? inst.id : (visibleInstances[0]?.id ?? "__favorites__");
+  const [railTab, setRailTab] = useState<string>(defaultTab);
+  const activeTab =
+    railTab === "__favorites__" && hasFavorites
+      ? "__favorites__"
+      : visibleInstances.some((i) => i.id === railTab)
+        ? railTab
+        : defaultTab;
+
   const pick = (next: Selection | undefined) => {
     onChange(next);
     setQuery("");
     setOpen(false);
+  };
+
+  const withMode = (s: Selection, mode: string | undefined): Selection => {
+    const { mode: _, ...rest } = s;
+    return mode ? { ...rest, mode } : rest;
   };
 
   const compactText = onKey
@@ -137,7 +335,7 @@ export function JobAiPicker({
     ? "Default"
     : inst
       ? shownModel
-        ? modelShortName(shownModel)
+        ? modelDisplayName(shownModel, shownInfo)
         : inst.name
       : "Select AI";
   const secondaryText = onKey
@@ -147,13 +345,19 @@ export function JobAiPicker({
       ? `${inst.name} · ${modelName(shownModel)}`
       : inst.name
     : explicit && inst && shownModel
-      ? shownParts?.provider
-        ? `${inst.name} · ${modelProviderLabel(shownParts.provider)}`
+      ? shownSub
+        ? `${inst.name} · ${shownSub}`
         : inst.name
       : undefined;
 
   const typed = query.trim();
+  const isSearching = typed.length > 0;
   const customSlug = !!typed && MODEL_RE.test(typed) && (/[/:.-]/.test(typed) || visibleInstances.some((i) => listModels(i).length === 0));
+  const listedInstances = isSearching
+    ? visibleInstances
+    : activeTab === "__favorites__"
+      ? []
+      : visibleInstances.filter((i) => i.id === activeTab);
 
   return (
     <Popover
@@ -161,7 +365,12 @@ export function JobAiPicker({
       onOpenChange={(next) => {
         if (disabled) return;
         setOpen(next);
-        if (!next) setQuery("");
+        if (next) {
+          setRailTab(defaultTab);
+        } else {
+          setQuery("");
+          setShowLegacy(false);
+        }
       }}
     >
       <PopoverTrigger asChild>
@@ -170,7 +379,7 @@ export function JobAiPicker({
             type="button"
             disabled={disabled}
             aria-label={label}
-            title={inst ? `${inst.name}${shownModel ? ` · ${modelName(shownModel)}` : ""} · ${effortLabel(shownEffort)}` : label}
+            title={inst ? `${inst.name}${shownModel ? ` · ${modelName(shownModel)}` : ""} · ${effortLabel(shownEffort)}${shownMode ? ` · ${shownMode}` : ""}` : label}
             className={cn("flex h-6 max-w-48 min-w-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/80 px-2 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-40", className)}
           >
             {(onKey || inst) && <ProviderLogo driver={onKey ? "claude" : inst!.driver} className="size-3.5 shrink-0" />}
@@ -199,6 +408,11 @@ export function JobAiPicker({
                     {effortLabel(shownEffort)}
                   </span>
                 )}
+                {explicit && shownMode && (
+                  <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">
+                    {activeModes.find((m) => m.id === shownMode)?.label ?? shownMode}
+                  </span>
+                )}
               </span>
               {secondaryText && (
                 <span className="truncate text-[11px] text-muted-foreground">{secondaryText}</span>
@@ -212,9 +426,20 @@ export function JobAiPicker({
         side="bottom"
         align={align}
         onPointerDown={(e) => e.stopPropagation()}
-        className="z-[60] flex w-[31rem] max-w-[calc(100vw-2rem)] p-0"
+        className="z-[60] flex w-[34rem] max-w-[calc(100vw-2rem)] overflow-hidden p-0"
       >
-        <Command className="min-w-0 flex-1 rounded-r-none">
+        <ProviderRail
+          instances={visibleInstances}
+          selected={activeTab}
+          hasFavorites={hasFavorites}
+          checkOf={checkOf}
+          deviceNameOf={deviceNameOf}
+          onSelect={(next) => {
+            setRailTab(next);
+            setQuery("");
+          }}
+        />
+        <Command className="min-w-0 flex-1 rounded-none">
           <CommandInput value={query} onValueChange={setQuery} placeholder="Search providers & models…" />
           <CommandList className="max-h-72">
             <CommandEmpty>No models found</CommandEmpty>
@@ -254,11 +479,42 @@ export function JobAiPicker({
                 </CommandItem>
               </CommandGroup>
             )}
-            {visibleInstances.map((i) => {
-              const own = effectiveSelection(set, i, listModels(i));
-              const baseModels = modelChoices(listModels(i), own.model);
-              const models = cur.instance === i.id && cur.model ? modelChoices(baseModels, cur.model) : baseModels;
-              const groups = groupModelsByProvider(models);
+            {!isSearching && activeTab === "__favorites__" && (
+              <CommandGroup heading="Favorites">
+                {favoriteItems.map(({ inst: i, model: m }) => {
+                  const infoMap = new Map((listModelInfo ? listModelInfo(i) : []).map((x) => [x.id, x]));
+                  const info = infoMap.get(m);
+                  const sub = modelSubProvider(m, info);
+                  const selected = explicit && cur.instance === i.id && cur.model === m;
+                  return (
+                    <CommandItem
+                      key={`fav:${i.id}:${m}`}
+                      value={`favorite ${i.id} ${i.name} ${m} ${modelDisplayName(m, info)} ${sub ?? ""}`}
+                      onSelect={() => pick(withMode({ instance: i.id, model: m, effort: shownEffort }, shownMode))}
+                    >
+                      <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate">{modelDisplayName(m, info)}</span>
+                        <span className="truncate text-[10px] text-muted-foreground">{sub ? `${i.name} · ${sub}` : i.name}</span>
+                      </span>
+                      <Check className={cn("size-3.5 shrink-0", !selected && "invisible")} />
+                    </CommandItem>
+                  );
+                })}
+              </CommandGroup>
+            )}
+            {listedInstances.map((i) => {
+              const rawModels = listModels(i);
+              const infoMap = new Map((listModelInfo ? listModelInfo(i) : []).map((x) => [x.id, x]));
+              const own = effectiveSelection(set, i, rawModels);
+              const keep = [own.model, cur.instance === i.id ? cur.model : ""];
+              const baseModels = modelChoices(visibleModelsForPicker(rawModels, i, keep), own.model);
+              const allModels = cur.instance === i.id && cur.model ? modelChoices(baseModels, cur.model) : baseModels;
+              const favSet = new Set(i.favoriteModels ?? []);
+              const legacyModels = allModels.filter((m) => infoMap.get(m)?.legacy && m !== cur.model && !favSet.has(m));
+              const legacySet = new Set(legacyModels);
+              const mainModels = isSearching || showLegacy ? allModels : allModels.filter((m) => !legacySet.has(m));
+              const groups = groupModelsByProvider(mainModels, infoMap);
               const hasSubProviders = groups.some((g) => g.provider);
               const check = checkOf?.(i);
               const dev = deviceNameOf?.(i);
@@ -271,15 +527,18 @@ export function JobAiPicker({
                 </span>
               );
               const renderItem = (m: string, subLabel?: string) => {
+                const info = m ? infoMap.get(m) : undefined;
+                const display = m ? modelDisplayName(m, info) : "Provider default";
                 const selected = explicit && cur.instance === i.id && (m ? cur.model === m : !cur.model);
                 return (
                   <CommandItem
                     key={`${i.id}:${m}`}
-                    value={`${i.id} ${i.name} ${i.driver} ${m} ${m ? modelName(m) : "provider default"} ${subLabel ?? ""}`}
-                    onSelect={() => pick({ instance: i.id, model: m, effort: shownEffort })}
+                    value={`${i.id} ${i.name} ${i.driver} ${m} ${display} ${m ? modelName(m) : "provider default"} ${subLabel ?? ""}`}
+                    onSelect={() => pick(withMode({ instance: i.id, model: m, effort: shownEffort }, shownMode))}
                   >
                     <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
-                    <span className="flex-1 truncate">{m ? modelShortName(m) : "Provider default"}</span>
+                    <span className="flex-1 truncate">{display}</span>
+                    {m && favSet.has(m) && <Star className="size-3 shrink-0 fill-amber-400 text-amber-400" />}
                     {m && m === own.model && (
                       <span className="shrink-0 text-[10px] text-muted-foreground">default</span>
                     )}
@@ -287,6 +546,16 @@ export function JobAiPicker({
                   </CommandItem>
                 );
               };
+              const legacyToggle = !isSearching && legacyModels.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowLegacy((v) => !v)}
+                  className="flex w-full items-center gap-1 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  <ChevronRight className={cn("size-3 transition-transform", showLegacy && "rotate-90")} />
+                  {showLegacy ? "Hide older models" : `Older models (${legacyModels.length})`}
+                </button>
+              );
               if (hasSubProviders) {
                 const ungrouped = groups.find((g) => !g.provider)?.models ?? [];
                 return (
@@ -302,14 +571,18 @@ export function JobAiPicker({
                           {g.models.map((m) => renderItem(m, g.label))}
                         </CommandGroup>
                       ))}
+                    {legacyToggle}
                   </div>
                 );
               }
-              const choices = models.length ? ["", ...models] : [""];
+              const choices = mainModels.length ? ["", ...mainModels] : [""];
               return (
-                <CommandGroup key={i.id} heading={headingOf()}>
-                  {choices.map((m) => renderItem(m))}
-                </CommandGroup>
+                <div key={i.id}>
+                  <CommandGroup heading={headingOf()}>
+                    {choices.map((m) => renderItem(m))}
+                  </CommandGroup>
+                  {legacyToggle}
+                </div>
               );
             })}
             {customSlug && visibleInstances.some((i) => !listModels(i).includes(typed)) && (
@@ -320,7 +593,7 @@ export function JobAiPicker({
                     <CommandItem
                       key={`custom:${i.id}:${typed}`}
                       value={`custom ${typed} ${i.name} ${i.driver}`}
-                      onSelect={() => pick({ instance: i.id, model: typed, effort: shownEffort })}
+                      onSelect={() => pick(withMode({ instance: i.id, model: typed, effort: shownEffort }, shownMode))}
                     >
                       <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
                       <span className="flex min-w-0 flex-1 flex-col">
@@ -333,26 +606,17 @@ export function JobAiPicker({
             )}
           </CommandList>
         </Command>
-        <div className="flex w-44 shrink-0 flex-col border-l p-1.5">
-          <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Thinking</p>
-          {EFFORTS.map((e) => (
-            <button
-              key={e}
-              type="button"
-              disabled={!cur.instance || onKey}
-              onClick={() => pick({ instance: cur.instance, model: cur.model, effort: e })}
-              className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-40"
-            >
-              <span className="flex-1">
-                {effortLabel(e)}
-                {fallback?.effort === e && (
-                  <span className="ml-1.5 text-[10px] text-muted-foreground">Default</span>
-                )}
-              </span>
-              <Check className={cn("size-3.5 shrink-0", shownEffort !== e && "invisible")} />
-            </button>
-          ))}
-        </div>
+        <ModelOptionsColumn
+          efforts={activeEfforts}
+          effort={shownEffort}
+          fallbackEffort={fallback?.effort}
+          modes={activeModes}
+          mode={shownMode}
+          fallbackMode={fallback?.mode}
+          disabled={!cur.instance || onKey}
+          onEffort={(e) => pick(withMode({ instance: cur.instance, model: cur.model, effort: e }, shownMode))}
+          onMode={(nextMode) => pick(withMode({ instance: cur.instance, model: cur.model, effort: shownEffort }, nextMode))}
+        />
       </PopoverContent>
     </Popover>
   );
@@ -361,7 +625,6 @@ export function JobAiPicker({
 /**
  * Self-contained inline AI switcher for a specific job (e.g. Caption Studio's `jobs.captions`), or for the Default
  * every job without a pick uses when no job is given (DefaultAiButton).
- * Updates the active editable provider set directly without reloading the page or disturbing ongoing work.
  */
 export function JobAiSwitcher({
   job,
@@ -397,7 +660,6 @@ export function JobAiSwitcher({
     const jobs = { ...editing.jobs };
     if (job && nextSel) jobs[job] = nextSel;
     else if (job) delete jobs[job];
-    // a pick here takes the job off the person's own key (Settings → Providers → AI by job), which answers ahead of it
     const nextSettings: ProviderSettings = job
       ? { ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== job) }
       : { ...editing, default: nextSel! };
@@ -438,25 +700,19 @@ export function JobAiSwitcher({
       set={editing}
       disabled={saving || !!me.viewOnly}
       listModels={(i) => modelsOf(view, i)}
+      listModelInfo={(i) => modelInfoOf(view, i)}
       checkOf={(i) => view.checks[`${scope}:${i.id}`]}
       deviceNameOf={(i) => view.devices.find((d) => d.id === i.device)?.name}
-      // the job on their own key shows as that: it answers ahead of the pick below until another AI is picked here
       ownKey={job && toOwn && editing.keyJobs?.includes(job) && ownKeySet(myKeys, "ANTHROPIC_API_KEY") ? { on: true, pick: () => {} } : undefined}
       onChange={(next) => void apply(next)}
     />
   );
 }
 
-/**
- * The Default AI as a button that is always there: in the bar on top of every page (AppBar), and under the chats in chat
- * mode, where index.css hides the page's own. Nothing on a phone (the bar keeps its one row; Settings → Providers has it
- * there), for an account with no AI of its own to change, or in a plain browser that only views.
- */
 export function DefaultAiButton({ align }: { align?: "start" | "end" }) {
   const me = useAuth((s) => s.me);
   if (!me || me.viewOnly) return null;
   return (
-    // contents: no box of its own, so it leaves no gap in the row while the picker draws nothing
     <span data-default-ai className="contents max-sm:hidden">
       <JobAiSwitcher
         label="Default AI"

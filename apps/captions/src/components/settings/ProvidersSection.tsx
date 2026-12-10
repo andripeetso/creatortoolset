@@ -9,6 +9,7 @@ import {
   removeInstanceFrom,
   runsOn,
   type Driver,
+  type ModelInfo,
   type ProviderCheck,
   type ProviderInstance,
   type ProviderSettings,
@@ -19,7 +20,7 @@ import {
 import type { CliId } from "@contracts/local-ai";
 import { hasTeam, useAuth } from "@/lib/auth";
 import { aiInstallProgressOnMac, installAiOnMac, type InstallProgress } from "@/lib/thisMac";
-import { autoTestDue, checkProvider, deviceOf, effectiveSelection, modelsOf, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
+import { autoTestDue, checkProvider, deviceOf, effectiveSelection, modelInfoOf, modelsOf, refreshProviderModels, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
@@ -92,6 +93,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     setParams((p) => (p.delete("add"), p), { replace: true });
   }, [params, setParams, view, me, isAdmin]);
   const [checking, setChecking] = useState<string | null>(null);
+  const [refreshingModels, setRefreshingModels] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState<string | null>(null);
   /** short click cooldown for Sign in (clears on window focus or after 4 s) so closing OAuth/Terminal never locks retry for 3 min */
   const [signInBusy, setSignInBusy] = useState<string | null>(null);
@@ -327,17 +329,48 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   // a copy of it as their own, as a Descriptions pick does (Media Library → Models).
   const saveMine = (next: ProviderSettings) => (toOwn ? save(next) : markSave(saveOwn(next).then(setView)).catch((e) => saveFailed(msg(e))));
 
-  // Changes one AI's fields and saves. The Default shows the AI's model and thinking level while it is the Default.
+  // Changes one AI's fields and saves. The Default shows the AI's model, thinking level and mode while it is the Default.
   const patch = (inst: ProviderInstance, p: Partial<ProviderInstance>) => {
     const base = editingRef.current;
     if (!base) return;
     let next = withInstance(base, inst.id, p);
-    if (base.default.instance === inst.id && (p.model !== undefined || p.effort !== undefined)) {
-      next = { ...next, default: { ...next.default, ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}) } };
+    if (base.default.instance === inst.id && (p.model !== undefined || p.effort !== undefined || p.mode !== undefined)) {
+      const nextDefault = {
+        ...next.default,
+        ...(p.model !== undefined ? { model: p.model } : {}),
+        ...(p.effort ? { effort: p.effort } : {}),
+        ...(p.mode !== undefined ? { mode: p.mode || undefined } : {}),
+      };
+      next = { ...next, default: nextDefault };
     }
     void save(next);
   };
   patchLatest.current = patch;
+
+  const refreshModels = async (inst: ProviderInstance) => {
+    const key = `${scope}:${inst.id}`;
+    setRefreshingModels(key);
+    try {
+      const res = await refreshProviderModels(scope, inst.id);
+      setView((v) =>
+        v
+          ? {
+              ...v,
+              models: { ...v.models, [key]: res.models },
+              modelInfo: { ...(v.modelInfo ?? {}), [key]: res.modelInfo },
+            }
+          : v,
+      );
+      if (res.requestedRemote) {
+        // Remote Mac wakes up to re-probe and post a fresh report; re-read shortly after.
+        window.setTimeout(() => void refreshProviders().catch(() => {}), 2500);
+      }
+    } catch (e) {
+      saveFailed(msg(e));
+    } finally {
+      setRefreshingModels(null);
+    }
+  };
 
   const remove = (inst: ProviderInstance) => {
     const base = editingRef.current;
@@ -612,12 +645,15 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   checking={checking === `${scope}:${detailInst.id}`}
                   canTest={(devices.find((d) => d.id === deviceOf(detailInst))?.online ?? true) && checking === null}
                   models={modelsOf(view, detailInst)}
+                  modelInfo={modelInfoOf(view, detailInst)}
                   selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
                   computers={!onDevice(detailInst) ? devices.map((d) => ({ id: d.id, name: d.name })) : undefined}
                   computerNote={!onDevice(detailInst) && deviceOf(detailInst) ? "Computer removed" : undefined}
                   backTo="/settings/providers"
                   onChange={(p) => patch(detailInst, p)}
                   onTest={() => void runCheck(detailInst)}
+                  onRefreshModels={() => void refreshModels(detailInst)}
+                  refreshingModels={refreshingModels === `${scope}:${detailInst.id}`}
                   onSignIn={statusOf(detailInst).action === "sign-in" && localHere && isLocalCli(detailInst.driver) ? () => signInHere(detailInst) : statusOf(detailInst).action === "sign-in" && canSignIn(detailInst) ? () => signIn(detailInst) : undefined}
                   signingIn={signInBusy === detailInst.driver}
                   install={statusOf(detailInst).action === "install" && canInstall(detailInst.driver, deviceOf(detailInst)) ? installButton(detailInst) : undefined}
@@ -660,6 +696,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                 set={shown}
                 disabled={!editing}
                 listModels={(i) => modelsOf(view, i)}
+                listModelInfo={(i) => modelInfoOf(view, i)}
                 checkOf={(i) => view.checks[`${scope}:${i.id}`]}
                 deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
                 onChange={(v) => v && editing && void save({ ...editing, default: v })}
@@ -680,6 +717,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   }
                   disabled={!editing}
                   listModels={(i) => modelsOf(view, i)}
+                  listModelInfo={(i) => modelInfoOf(view, i)}
                   checkOf={(i) => view.checks[`${scope}:${i.id}`]}
                   deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
                   onChange={(v) => {
@@ -794,6 +832,7 @@ function PickRow({
   set,
   disabled,
   listModels,
+  listModelInfo,
   checkOf,
   deviceNameOf,
   recommend,
@@ -811,6 +850,7 @@ function PickRow({
   set: ProviderSettings;
   disabled?: boolean;
   listModels: (i: ProviderInstance) => string[];
+  listModelInfo?: (i: ProviderInstance) => ModelInfo[];
   checkOf: (i: ProviderInstance) => ProviderCheck | undefined;
   deviceNameOf: (i: ProviderInstance) => string | undefined;
   onChange: (v: Selection | undefined) => void;
@@ -829,6 +869,7 @@ function PickRow({
           set={set}
           disabled={disabled}
           listModels={listModels}
+          listModelInfo={listModelInfo}
           checkOf={checkOf}
           deviceNameOf={deviceNameOf}
           ownKey={ownKey}

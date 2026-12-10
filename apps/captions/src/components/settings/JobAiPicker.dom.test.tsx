@@ -178,6 +178,76 @@ describe("JobAiPicker", () => {
     await act(async () => customItem.click());
     expect(onChange).toHaveBeenCalledWith({ instance: "opencode", model: "ollama/qwen3:32b", effort: "high" });
   });
+
+  it("shows provider rail (Favorites + providers), respects hiddenModels, filters efforts by ModelInfo, and picks Mode", async () => {
+    const onChange = vi.fn();
+    const claude: ProviderInstance = { id: "claude", name: "Claude", driver: "claude", enabled: true, device: "d1" };
+    const oc: ProviderInstance = {
+      id: "opencode",
+      name: "OpenCode",
+      driver: "opencode",
+      enabled: true,
+      device: "d1",
+      favoriteModels: ["google-ai-plan/gemini-4-neon"],
+      hiddenModels: ["opencode/hidden-one"],
+    };
+    const set: ProviderSettings = {
+      instances: [claude, oc],
+      default: { instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "high" },
+      jobs: {},
+    };
+    const host = await render(
+      <JobAiPicker
+        label="Default AI"
+        sel={set.default}
+        set={set}
+        listModels={(i) =>
+          i.id === "opencode"
+            ? ["google-ai-plan/gemini-4-neon", "opencode/hidden-one"]
+            : ["claude-opus-5-5"]
+        }
+        listModelInfo={(i) =>
+          i.id === "opencode"
+            ? [
+                {
+                  id: "google-ai-plan/gemini-4-neon",
+                  name: "Gemini 4 Neon",
+                  subProvider: "Google AI Ultra plan",
+                  efforts: ["low", "high"],
+                  modes: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }],
+                },
+              ]
+            : [{ id: "claude-opus-5-5", efforts: ["low", "high", "max"] }]
+        }
+        onChange={onChange}
+      />,
+    );
+
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Default AI"]')!;
+    await act(async () => trigger.click());
+
+    // Hidden model is excluded; real sub-provider name is shown; unsupported effort "Max" is hidden; Mode options appear
+    expect(document.body.textContent).toContain("OpenCode · Google AI Ultra plan");
+    expect(document.body.textContent).not.toContain("Hidden One");
+    expect(document.body.textContent).not.toContain("Max");
+    expect(document.body.textContent).toContain("Mode");
+    expect(document.body.textContent).toContain("Plan");
+
+    // Left rail has Favorites + Claude + OpenCode; switching to Favorites shows starred model
+    const favTab = document.body.querySelector<HTMLButtonElement>('button[role="tab"][aria-label="Favorites"]')!;
+    await act(async () => favTab.click());
+    expect(document.body.textContent).toContain("Gemini 4 Neon");
+
+    // Pick Plan mode
+    const planBtn = Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Plan")!;
+    await act(async () => planBtn.click());
+    expect(onChange).toHaveBeenCalledWith({
+      instance: "opencode",
+      model: "google-ai-plan/gemini-4-neon",
+      effort: "high",
+      mode: "plan",
+    });
+  });
 });
 
 describe("JobAiPicker on the person's own key", () => {

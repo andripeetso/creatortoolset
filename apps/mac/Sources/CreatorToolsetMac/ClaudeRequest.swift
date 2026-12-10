@@ -48,14 +48,17 @@ let acpDefaults: [String: AcpLaunch] = [
 /// its build agent, which every run uses: a person's own default agent or rules that allow the shell did not undo them.
 /// Not kept in: a run folder inside a git repository (OpenCode reads up to that repository's top); app run folders sit
 /// under ~/Library and the temporary folder. The other ACP kinds were not measured (not installed here).
-func acpRules(driver: String, web: Bool) -> [String: String] {
+func acpRules(driver: String, web: Bool, mode: String = "") -> [String: String] {
     guard driver == "opencode" else { return [:] }
     let rules = ["*": "deny", "external_directory": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
                  "todowrite": "allow", "webfetch": web ? "allow" : "deny"]
+    let chosen = mode.isEmpty ? "build" : mode
+    var agents: [String: Any] = ["build": ["permission": rules], "plan": ["permission": rules]]
+    agents[chosen] = ["permission": rules]
     func json(_ value: [String: Any]) -> String {
         (try? JSONSerialization.data(withJSONObject: value, options: .sortedKeys)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
-    return ["OPENCODE_PERMISSION": json(rules), "OPENCODE_CONFIG_CONTENT": json(["default_agent": "build", "agent": ["build": ["permission": rules]]])]
+    return ["OPENCODE_PERMISSION": json(rules), "OPENCODE_CONFIG_CONTENT": json(["default_agent": chosen, "agent": agents])]
 }
 
 /// An ACP agent's program and its arguments, as the job carries them.
@@ -75,6 +78,7 @@ struct RelayRequest {
     let driver: String
     let model: String
     let effort: String
+    let mode: String
     let home: String
     let session: String
     let resume: String
@@ -116,6 +120,7 @@ struct RelayRequest {
         driver = (obj["driver"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "claude"
         model = obj["model"] as? String ?? ""
         effort = (obj["effort"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultEffort
+        mode = obj["mode"] as? String ?? ""
         home = obj["home"] as? String ?? ""
         session = obj["session"] as? String ?? ""
         resume = obj["resume"] as? String ?? ""
@@ -163,6 +168,7 @@ let mcpTools = "mcp__creator-toolset__*"
 struct RelayOptions: Equatable {
     let model: String
     let effort: String
+    var mode = ""
     let home: String
     let resume: String
     /// the driver the request names: "claude", "gemini", "codex" or "grok"
@@ -249,9 +255,12 @@ func requestOptions(_ req: RelayRequest, root: URL = FileManager.default.homeDir
     if !req.baseUrl.isEmpty && !matches(req.baseUrl, "^https?://[^\\s]{1,300}\\z") {
         throw RelayError(message: "not an endpoint address: \(req.baseUrl)")
     }
+    if !req.mode.isEmpty && !matches(req.mode, "^[A-Za-z0-9._:-]{1,40}\\z") {
+        throw RelayError(message: "not a mode: \(req.mode)")
+    }
     let kept = isClaude || acp != nil ? providerEnv(instance: req.instance, names: req.envNames, read: read) : [:]
     let env = kept.merging(own) { _, mine in mine }
-    return RelayOptions(model: model, effort: req.effort, home: home, resume: req.resume, driver: req.driver, baseUrl: isClaude ? req.baseUrl : "", env: env, acp: acp,
+    return RelayOptions(model: model, effort: req.effort, mode: req.mode, home: home, resume: req.resume, driver: req.driver, baseUrl: isClaude ? req.baseUrl : "", env: env, acp: acp,
                         keychain: kept.keys.sorted())
 }
 

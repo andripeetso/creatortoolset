@@ -366,6 +366,13 @@ final class RelayRunner {
                     _ = try? api.call("POST", "/api/devices/relay/\(id)/fail", ["error": "This Mac could not read the request"], tries: 2)
                 }
             }
+            if reply.status == 200, Self.refreshReportWanted(reply.data) {
+                slots.signal()
+                DispatchQueue.global(qos: .utility).async { [api, home] in
+                    _ = try? api.call("POST", "/api/devices/relay/report", macReport(home: home, probeModels: true, fresh: true), tries: 2)
+                }
+                continue
+            }
             // a computer step waits: the worker claims it itself. Already running (or held for an update), the hint
             // is not news, and a server that repeats it at once is asked again a little later, never in a loop
             if reply.status == 200, Self.workWaits(reply.data), !onWork(), !Self.editorWaits(reply.data) {
@@ -455,6 +462,11 @@ final class RelayRunner {
     /// Whether a long poll's answer is the site's hint that an editor step of a listed kind waits: `{"editor": true}`.
     static func editorWaits(_ answer: Data) -> Bool {
         ((try? JSONSerialization.jsonObject(with: answer)) as? [String: Any])?["editor"] as? Bool == true
+    }
+
+    /// Whether a long poll's answer asks this Mac to re-probe CLIs/models and post a fresh report: `{"refreshReport": true}`.
+    static func refreshReportWanted(_ answer: Data) -> Bool {
+        ((try? JSONSerialization.jsonObject(with: answer)) as? [String: Any])?["refreshReport"] as? Bool == true
     }
 
     /// Whether a long poll's answer says a computer step waits for this Mac: `{"work": true}`.

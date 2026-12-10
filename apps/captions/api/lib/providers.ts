@@ -12,6 +12,7 @@ import {
   isDefaultHome,
   driverFields,
   ENV_NAME_RE,
+  MODE_RE,
   MODEL_RE,
   SIGN_IN_ERROR_RE,
   runsOn,
@@ -22,6 +23,7 @@ import {
   type DriverEntry,
   type Effort,
   type JobId,
+  type ModelInfo,
   type ProviderCheck,
   type ProviderInstance,
   type ProviderSettings,
@@ -31,7 +33,7 @@ import {
 import { env, serverKind } from "./env";
 import { canClaimFor, deviceExists, deviceOf, deviceScopeOf, isSharedDevice, isThisMachine } from "./devices";
 import { agyModels, agyModelsCached } from "./antigravity";
-import { claudeLoginModels, claudeModelsCached, opencodeLoginModels, opencodeModelsCached } from "./local-ai";
+import { acpLoginModelInfo, acpModelInfoCached, claudeLoginModelInfo, claudeModelInfoCached, opencodeLoginModelInfo, opencodeModelInfoCached } from "./local-ai";
 import * as workspaces from "./workspaces";
 import type { Workspace } from "../../contracts/workspaces";
 import { USERNAME_RE, announceAdmins, findUser } from "../users";
@@ -242,7 +244,7 @@ const knownDriver = (id: unknown): boolean => DRIVERS.some((d) => d.id === id) |
 const runs = (driver: Driver) => DRIVERS.find((d) => d.id === driver)?.runs ?? false;
 const isEffort = (e: unknown): e is Effort => EFFORTS.includes(e as Effort);
 const ID_RE = /^[A-Za-z0-9_-]{1,60}$/;
-export { MODEL_RE };
+export { MODE_RE, MODEL_RE };
 
 /** The device an instance runs on ("" when none is picked: it runs nowhere). */
 export const deviceIdOf = (i: ProviderInstance): string => i.device ?? "";
@@ -285,52 +287,99 @@ export function belongsTo(scope: Scope, deviceId: string, actor?: string): boole
   return d.owner === scope;
 }
 
+const EXPLICIT_EFFORTS = new Set<string>(EFFORTS.filter((e) => e !== "recommended"));
+
 /**
- * The models Codex's own login lists on this Mac: the `list`-visible slugs of its models_cache.json, by priority. Read
- * only by the server on the Mac (CT_LOCAL=1); a Codex update changes the list here, so a model the login refuses is
- * never offered or saved as the default. Empty when the file can't be read.
+ * Rich Codex models from `<home>/models_cache.json`: `list`-visible slugs ordered by priority, with display_name and
+ * supported_reasoning_levels mapped to Effort[].
  */
-export function codexLoginModels(home?: string): string[] {
+export function codexLoginModelInfo(home?: string): ModelInfo[] {
   try {
     const dir = home || process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-    const cache = JSON.parse(readFileSync(path.join(dir, "models_cache.json"), "utf8")) as { models?: { slug?: unknown; visibility?: unknown; priority?: unknown }[] };
+    const cache = JSON.parse(readFileSync(path.join(dir, "models_cache.json"), "utf8")) as {
+      models?: { slug?: unknown; visibility?: unknown; priority?: unknown; display_name?: unknown; supported_reasoning_levels?: unknown }[];
+    };
     return (cache.models ?? [])
       .filter((m) => m.visibility === "list" && typeof m.slug === "string")
       .sort((a, b) => Number(a.priority ?? 0) - Number(b.priority ?? 0))
-      .map((m) => m.slug as string);
+      .map((m): ModelInfo => {
+        const info: ModelInfo = { id: m.slug as string };
+        if (typeof m.display_name === "string" && m.display_name.trim()) info.name = m.display_name.trim().slice(0, 80);
+        if (Array.isArray(m.supported_reasoning_levels)) {
+          const levels = [
+            ...new Set(
+              m.supported_reasoning_levels
+                .map((x) => {
+                  const raw = typeof x === "string" ? x : x && typeof x === "object" ? (x as Record<string, unknown>).effort : "";
+                  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+                  return EXPLICIT_EFFORTS.has(s) ? (s as Effort) : null;
+                })
+                .filter((x): x is Effort => x !== null),
+            ),
+          ];
+          info.efforts = levels;
+        }
+        return info;
+      });
   } catch {
     return [];
   }
 }
 
-/** Live model ids last reported by `inst`'s paired Mac (matching the instance's account folder first, then its driver). */
-export function reportModelsFor(inst: ProviderInstance): string[] {
+export function codexLoginModels(home?: string): string[] {
+  return codexLoginModelInfo(home).map((m) => m.id);
+}
+
+/** Rich model metadata last reported by `inst`'s paired Mac (matching account folder first, then driver). */
+export function reportModelInfoFor(inst: ProviderInstance): ModelInfo[] {
   if (!inst.device) return [];
   const r = deviceOf(inst.device)?.report;
   if (!r) return [];
+  const pickRow = (row: { models?: string[]; modelInfo?: ModelInfo[] } | undefined): ModelInfo[] => {
+    if (row?.modelInfo?.length) return row.modelInfo;
+    if (row?.models?.length) return row.models.map((id) => ({ id }));
+    return [];
+  };
   if (inst.home) {
-    const h = r.homes.find((x) => x.driver === inst.driver && x.home === inst.home)?.models;
-    if (h?.length) return h;
+    const h = pickRow(r.homes.find((x) => x.driver === inst.driver && x.home === inst.home));
+    if (h.length) return h;
   } else {
-    const h = r.homes.find((x) => x.driver === inst.driver && isDefaultHome(inst.driver, x.home))?.models;
-    if (h?.length) return h;
+    const h = pickRow(r.homes.find((x) => x.driver === inst.driver && isDefaultHome(inst.driver, x.home)));
+    if (h.length) return h;
   }
-  const d = r.drivers.find((x) => x.driver === inst.driver)?.models;
-  return d?.length ? d : [];
+  return pickRow(r.drivers.find((x) => x.driver === inst.driver));
 }
 
-function localModelsCached(inst: ProviderInstance): string[] {
-  if (inst.driver === "codex") return codexLoginModels(inst.home);
-  if (inst.driver === "antigravity") return agyModelsCached(undefined, inst.binaryPath);
-  if (inst.driver === "claude") return claudeModelsCached(inst.home);
-  if (inst.driver === "opencode") return opencodeModelsCached(inst.binaryPath);
+/** Live model ids last reported by `inst`'s paired Mac (matching the instance's account folder first, then its driver). */
+export function reportModelsFor(inst: ProviderInstance): string[] {
+  return reportModelInfoFor(inst).map((m) => m.id);
+}
+
+function localModelInfoCached(inst: ProviderInstance): ModelInfo[] {
+  if (inst.driver === "codex") return codexLoginModelInfo(inst.home);
+  if (inst.driver === "antigravity") return agyModelsCached(undefined, inst.binaryPath).map((id) => ({ id }));
+  if (inst.driver === "claude") return claudeModelInfoCached(inst.home);
+  if (inst.driver === "opencode") return opencodeModelInfoCached(inst.binaryPath);
+  if (inst.driver === "cursor" || inst.driver === "acp") {
+    const bin = inst.binaryPath || (inst.driver === "acp" ? inst.acp?.command : "") || "";
+    const args = inst.driver === "cursor" ? ["acp", ...(inst.launchArgs ?? [])] : [...(inst.acp?.args ?? []), ...(inst.launchArgs ?? [])];
+    return bin ? acpModelInfoCached(`${inst.driver}:${bin}:${args.join("\0")}`) : [];
+  }
   return [];
 }
 
-/** Merges discovered models with any custom model ids saved on the instance, preserving order without duplicates. */
-const withCustomModels = (models: string[], inst: ProviderInstance): string[] => {
-  if (!inst.customModels?.length) return models;
-  return [...new Set([...models, ...inst.customModels])];
+/** Merges discovered ModelInfo[] with any custom model ids saved on the instance, preserving order without duplicates. */
+const withCustomModelInfo = (info: ModelInfo[], inst: ProviderInstance): ModelInfo[] => {
+  if (!inst.customModels?.length) return info;
+  const seen = new Set(info.map((m) => m.id));
+  const extra: ModelInfo[] = [];
+  for (const id of inst.customModels) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      extra.push({ id });
+    }
+  }
+  return extra.length ? [...info, ...extra] : info;
 };
 
 // Antigravity is installed by the server itself (antigravity.ts), so a Server reads its own copy's models too —
@@ -339,33 +388,43 @@ const isLocalInstance = (inst: ProviderInstance, allowServerLocal = true): boole
   (serverKind() === "mac" || (allowServerLocal && serverKind() === "server" && inst.driver === "antigravity" && !inst.binaryPath)) &&
   (!inst.device || isThisMachine(inst.device));
 
+/** Rich model metadata an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback, plus customModels. */
+export function modelInfoFor(inst: ProviderInstance, opts: { allowServerLocal?: boolean } = {}): ModelInfo[] {
+  const reported = reportModelInfoFor(inst);
+  if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
+    const own = localModelInfoCached(inst);
+    if (own.length) return withCustomModelInfo(own, inst);
+  }
+  if (reported.length) return withCustomModelInfo(reported, inst);
+  return withCustomModelInfo((DRIVER_MODELS[inst.driver] ?? []).map((id) => ({ id })), inst);
+}
+
 /** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback, plus customModels. */
 export function modelsFor(inst: ProviderInstance, opts: { allowServerLocal?: boolean } = {}): string[] {
-  const reported = reportModelsFor(inst);
-  if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
-    const own = localModelsCached(inst);
-    if (own.length) return withCustomModels(own, inst);
-  }
-  if (reported.length) return withCustomModels(reported, inst);
-  return withCustomModels(DRIVER_MODELS[inst.driver] ?? [], inst);
+  return modelInfoFor(inst, opts).map((m) => m.id);
 }
 
 /**
- * The live models an instance offers (async): for a remote paired Mac, what its report sent; on this Mac's server,
- * probes the CLI/ACP agent directly (5-min cached, zero tokens) so the picker always shows the account's real models.
+ * Rich live models an instance offers (async): for a remote paired Mac, what its report sent; on this Mac's server,
+ * probes the CLI/ACP agent directly (5-min cached, zero tokens) so pickers get real names, sub-providers, efforts & modes.
  */
-export async function liveModelsFor(inst: ProviderInstance, opts: { force?: boolean; allowServerLocal?: boolean } = {}): Promise<string[]> {
-  const reported = reportModelsFor(inst);
+export async function liveModelInfoFor(inst: ProviderInstance, opts: { force?: boolean; allowServerLocal?: boolean } = {}): Promise<ModelInfo[]> {
+  const reported = reportModelInfoFor(inst);
   if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
-    let own: string[] = [];
-    if (inst.driver === "codex") own = codexLoginModels(inst.home);
-    else if (inst.driver === "antigravity") own = await agyModels(undefined, serverKind() === "mac" ? inst.binaryPath : undefined, opts);
-    else if (inst.driver === "claude") own = await claudeLoginModels(inst.home, opts);
-    else if (inst.driver === "opencode") own = await opencodeLoginModels({ force: opts.force, bin: inst.binaryPath });
-    if (own.length) return withCustomModels(own, inst);
+    let own: ModelInfo[] = [];
+    if (inst.driver === "codex") own = codexLoginModelInfo(inst.home);
+    else if (inst.driver === "antigravity") own = (await agyModels(undefined, serverKind() === "mac" ? inst.binaryPath : undefined, opts)).map((id) => ({ id }));
+    else if (inst.driver === "claude") own = await claudeLoginModelInfo(inst.home, opts);
+    else if (inst.driver === "opencode") own = await opencodeLoginModelInfo({ force: opts.force, bin: inst.binaryPath });
+    else if (inst.driver === "cursor" || inst.driver === "acp") own = await acpLoginModelInfo(inst, opts);
+    if (own.length) return withCustomModelInfo(own, inst);
   }
-  if (reported.length) return withCustomModels(reported, inst);
-  return withCustomModels(DRIVER_MODELS[inst.driver] ?? [], inst);
+  if (reported.length) return withCustomModelInfo(reported, inst);
+  return withCustomModelInfo((DRIVER_MODELS[inst.driver] ?? []).map((id) => ({ id })), inst);
+}
+
+export async function liveModelsFor(inst: ProviderInstance, opts: { force?: boolean; allowServerLocal?: boolean } = {}): Promise<string[]> {
+  return (await liveModelInfoFor(inst, opts)).map((m) => m.id);
 }
 
 function parseSelection(raw: unknown, instances: ProviderInstance[], what: string): Selection {
@@ -375,7 +434,9 @@ function parseSelection(raw: unknown, instances: ProviderInstance[], what: strin
   // "" = the tool's own default model (a tool with no list of models here)
   if (typeof s.model !== "string" || (s.model !== "" && !MODEL_RE.test(s.model))) throw new Error(`${what}: that model name is not valid`);
   if (!isEffort(s.effort)) throw new Error(`${what}: choose a thinking level`);
-  return { instance: inst.id, model: s.model, effort: s.effort };
+  const mode = typeof s.mode === "string" && s.mode.trim() ? s.mode.trim() : undefined;
+  if (mode && !MODE_RE.test(mode)) throw new Error(`${what}: that mode name is not valid`);
+  return { instance: inst.id, model: s.model, effort: s.effort, ...(mode ? { mode } : {}) };
 }
 
 const HOME_RE = /^\/Users\/[^/]+\/[^\0]{1,200}$/;
@@ -446,17 +507,22 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
     if (home && !opts.trustedFolder && !HOME_RE.test(home)) throw new Error("The account folder must be a full path inside the Mac user's folder, like /Users/you/.claude-work");
     const model = typeof i.model === "string" && (i.model === "" || MODEL_RE.test(i.model)) ? i.model : undefined;
     const effort = isEffort(i.effort) ? i.effort : undefined;
-    let customModels: string[] | undefined;
-    if (i.customModels !== undefined) {
-      const rawModels = i.customModels as unknown;
-      if (!Array.isArray(rawModels) || rawModels.length > 50) throw new Error(`${name}: add up to 50 custom model names`);
+    const modeRaw = typeof i.mode === "string" ? i.mode.trim() : "";
+    if (modeRaw && !MODE_RE.test(modeRaw)) throw new Error(`${name}: that mode name is not valid`);
+    const parseModelList = (raw: unknown, max: number, label: string): string[] | undefined => {
+      if (raw === undefined) return undefined;
+      if (!Array.isArray(raw) || raw.length > max) throw new Error(`${name}: add up to ${max} ${label}`);
       const seen = new Set<string>();
-      for (const m of rawModels) {
+      for (const m of raw) {
         if (typeof m !== "string" || !MODEL_RE.test(m.trim())) throw new Error(`${name}: that model name is not valid`);
         seen.add(m.trim());
       }
-      if (seen.size) customModels = [...seen];
-    }
+      return seen.size ? [...seen] : undefined;
+    };
+    const customModels = parseModelList(i.customModels, 50, "custom model names");
+    const hiddenModels = parseModelList(i.hiddenModels, 200, "hidden model names");
+    const favoriteModels = parseModelList(i.favoriteModels, 50, "favorite model names");
+    const modelOrder = parseModelList(i.modelOrder, 200, "ordered model names");
     instances.push({
       id: i.id,
       driver: i.driver as Driver,
@@ -467,7 +533,11 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
       ...(preset ? { preset: preset.id } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      ...(modeRaw ? { mode: modeRaw } : {}),
       ...(customModels ? { customModels } : {}),
+      ...(hiddenModels ? { hiddenModels } : {}),
+      ...(favoriteModels ? { favoriteModels } : {}),
+      ...(modelOrder ? { modelOrder } : {}),
       ...parseExtras(i, i.driver as Driver, name),
     });
   }
@@ -608,7 +678,8 @@ function pickFrom(scope: Scope, s: ProviderSettings, runnable: ProviderInstance[
   const isDefault = s.default.instance === instance.id;
   const model = isDefault ? s.default.model : (instance.model ?? modelsFor(instance)[0] ?? "");
   const effort = isDefault ? s.default.effort : (instance.effort ?? s.default.effort);
-  return { scope, selection: { instance: instance.id, model, effort }, instance, device, source: "fallback" };
+  const mode = isDefault ? (s.default.mode ?? instance.mode) : instance.mode;
+  return { scope, selection: { instance: instance.id, model, effort, ...(mode ? { mode } : {}) }, instance, device, source: "fallback" };
 }
 
 function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, owner?: string): Route | null {
@@ -741,12 +812,13 @@ export const instanceIn = (scope: Scope, id: string): ProviderInstance | undefin
  * The instance fields a job carries to its Mac, each only when set: the plug-in endpoint, the environment names, the
  * launch arguments, and the ACP command (or the program a manual setup gave, for an ACP kind).
  */
-export const runFields = (i: ProviderInstance) => ({
+export const runFields = (i: ProviderInstance, sel?: Pick<Selection, "mode">) => ({
   ...(i.baseUrl ? { baseUrl: i.baseUrl } : {}),
   ...(i.envNames?.length ? { envNames: i.envNames } : {}),
   ...(i.launchArgs?.length ? { launchArgs: i.launchArgs } : {}),
   ...(i.acp ? { acp: i.acp } : {}),
   ...(i.binaryPath && isAcpDriver(i.driver) ? { binaryPath: i.binaryPath } : {}),
+  ...((sel?.mode ?? i.mode) ? { mode: sel?.mode ?? i.mode } : {}),
 });
 
 /**

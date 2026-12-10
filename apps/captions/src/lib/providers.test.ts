@@ -1,6 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { addInstanceTo, driverFields, removeInstanceFrom, type ProviderInstance, type ProviderSettings, type ProvidersView } from "@contracts/providers";
-import { autoTestDue, effectiveSelection, groupModelsByProvider, modelChoices, modelName, modelShortName, modelsOf, shortSelectionLabel, splitModelId } from "./providers";
+import {
+  autoTestDue,
+  effectiveSelection,
+  groupModelsByProvider,
+  modelChoices,
+  modelDisplayName,
+  modelInfoOf,
+  modelName,
+  modelShortName,
+  modelSubProvider,
+  modelsOf,
+  orderModelsForInstance,
+  shortSelectionLabel,
+  splitModelId,
+  supportedEffortsFor,
+  visibleModelsForPicker,
+} from "./providers";
 
 const ready = { enabled: true, runs: true, online: true, reportAt: 100, installed: true };
 
@@ -214,6 +230,46 @@ describe("provider-prefixed model formatting and grouping", () => {
     ]);
     expect(groupModelsByProvider(["claude-opus-5-5", "claude-sonnet-5-5"])).toEqual([
       { models: ["claude-opus-5-5", "claude-sonnet-5-5"] },
+    ]);
+  });
+
+  it("uses rich ModelInfo metadata for display names, sub-providers, efforts, ordering, and picker visibility", () => {
+    const info = [
+      { id: "google-ai-plan/gemini-4-neon", name: "Gemini 4 Neon", subProvider: "Google AI Ultra plan", efforts: ["low", "high"] as const },
+      { id: "opencode/fast-lite", name: "Fast Lite", subProvider: "OpenCode", efforts: [] as const },
+    ];
+    const infoMap = new Map(info.map((m) => [m.id, { ...m, efforts: [...m.efforts] }]));
+    expect(modelDisplayName("google-ai-plan/gemini-4-neon", infoMap.get("google-ai-plan/gemini-4-neon"))).toBe("Gemini 4 Neon");
+    expect(modelSubProvider("google-ai-plan/gemini-4-neon", infoMap.get("google-ai-plan/gemini-4-neon"))).toBe("Google AI Ultra plan");
+    expect(supportedEffortsFor(infoMap.get("google-ai-plan/gemini-4-neon"))).toEqual(["recommended", "low", "high"]);
+    expect(supportedEffortsFor(infoMap.get("opencode/fast-lite"))).toEqual([]);
+    expect(supportedEffortsFor(undefined)).toEqual(["recommended", "low", "medium", "high", "xhigh", "max"]);
+
+    const inst = {
+      favoriteModels: ["b"],
+      hiddenModels: ["c"],
+      modelOrder: ["d", "a"],
+      customModels: ["x"],
+    };
+    expect(orderModelsForInstance(["a", "b", "c", "d", "x"], inst)).toEqual(["b", "d", "a", "x", "c"]);
+    expect(visibleModelsForPicker(["a", "b", "c", "d", "x"], inst)).toEqual(["b", "d", "a", "x"]);
+    expect(visibleModelsForPicker(["a", "b", "c", "d", "x"], inst, ["c"])).toEqual(["b", "d", "a", "x", "c"]);
+
+    const view = {
+      workspace: null,
+      own: null,
+      using: "workspace" as const,
+      devices: [],
+      checks: {},
+      models: { "workspace:oc": ["google-ai-plan/gemini-4-neon"] },
+      modelInfo: { "workspace:oc": [{ id: "google-ai-plan/gemini-4-neon", name: "Gemini 4 Neon", subProvider: "Google AI Ultra plan" }] },
+      usage: [],
+      limits: [],
+      teamAi: null,
+    };
+    expect(modelInfoOf(view, { id: "oc", driver: "opencode", name: "OpenCode", enabled: true, customModels: ["ollama/qwen3:32b"] })).toEqual([
+      { id: "google-ai-plan/gemini-4-neon", name: "Gemini 4 Neon", subProvider: "Google AI Ultra plan" },
+      { id: "ollama/qwen3:32b" },
     ]);
   });
 });

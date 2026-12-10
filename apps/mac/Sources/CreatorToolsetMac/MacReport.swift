@@ -191,68 +191,110 @@ func signInFrom(driver: String, output: String) -> (signedIn: Bool, plan: String
 
 private let signInArgs: [String: [String]] = ["claude": ["auth", "status", "--json"], "codex": ["login", "status"], "musecode": ["usage", "--json"]]
 
-/// Codex's live model list from `<home>/models_cache.json`: `list`-visible slugs ordered by priority.
-func codexModels(home: URL) -> [String] {
+/// Rich Codex models from `<home>/models_cache.json`: `list`-visible entries ordered by priority, with display_name and efforts.
+func codexModelInfo(home: URL) -> [[String: Any]] {
     guard let obj = jsonObject(home.appendingPathComponent("models_cache.json")),
           let list = obj["models"] as? [[String: Any]] else { return [] }
-    let visible = list.compactMap { m -> (slug: String, priority: Double)? in
+    let explicitEfforts: Set<String> = ["low", "medium", "high", "xhigh", "max"]
+    let visible = list.compactMap { m -> (row: [String: Any], slug: String, priority: Double)? in
         guard (m["visibility"] as? String) == "list",
               let raw = m["slug"] as? String else { return nil }
         let slug = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !slug.isEmpty else { return nil }
         let priority = (m["priority"] as? NSNumber)?.doubleValue ?? 0
-        return (slug, priority)
+        var row: [String: Any] = ["id": slug]
+        if let dn = (m["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !dn.isEmpty {
+            row["name"] = String(dn.prefix(80))
+        }
+        if let levels = m["supported_reasoning_levels"] as? [Any] {
+            var seenE = Set<String>()
+            var efforts: [String] = []
+            for x in levels {
+                let rawE = (x as? String) ?? ((x as? [String: Any])?["effort"] as? String) ?? ""
+                let e = rawE.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if explicitEfforts.contains(e), seenE.insert(e).inserted { efforts.append(e) }
+            }
+            row["efforts"] = efforts
+        }
+        return (row, slug, priority)
     }
     var seen = Set<String>()
-    return visible.sorted { $0.priority < $1.priority }.compactMap { seen.insert($0.slug).inserted ? $0.slug : nil }
+    return visible.sorted { $0.priority < $1.priority }.compactMap { seen.insert($0.slug).inserted ? $0.row : nil }
 }
 
-/// Model ids from Claude Code's `initialize` control response (`response.models`).
-/// Prefers alias entries (`value == "default" || value != resolvedModel`) with a `resolvedModel`; falls back to
-/// distinct `resolvedModel || value` (excluding `"default"`).
-func parseClaudeInitModels(_ list: Any?) -> [String] {
+/// Codex's live model list from `<home>/models_cache.json`: `list`-visible slugs ordered by priority.
+func codexModels(home: URL) -> [String] {
+    codexModelInfo(home: home).compactMap { $0["id"] as? String }
+}
+
+/// Rich model metadata from Claude Code's `initialize` control response (`response.models`).
+func parseClaudeInitModelInfo(_ list: Any?) -> [[String: Any]] {
     guard let entries = list as? [[String: Any]] else { return [] }
+    let explicitEfforts: Set<String> = ["low", "medium", "high", "xhigh", "max"]
     var seen = Set<String>()
-    var out: [String] = []
-    func add(_ raw: String) {
+    var out: [[String: Any]] = []
+    func add(_ raw: String, entry m: [String: Any]) {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !s.isEmpty && s != "default" && seen.insert(s).inserted { out.append(s) }
+        guard !s.isEmpty, s != "default", seen.insert(s).inserted else { return }
+        var row: [String: Any] = ["id": s]
+        if let dn = (m["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !dn.isEmpty, dn.range(of: #"^(default|opus|sonnet|haiku|recommended)"#, options: [.regularExpression, .caseInsensitive]) == nil {
+            row["name"] = String(dn.prefix(80))
+        }
+        if let supports = m["supportsEffort"] as? Bool, !supports {
+            row["efforts"] = [String]()
+        } else if let levels = m["supportedEffortLevels"] as? [String] {
+            var seenE = Set<String>()
+            var efforts: [String] = []
+            for rawE in levels {
+                let e = rawE.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let mapped = (e == "extra_high" || e == "extra-high") ? "xhigh" : e
+                if explicitEfforts.contains(mapped), seenE.insert(mapped).inserted { efforts.append(mapped) }
+            }
+            if !efforts.isEmpty { row["efforts"] = efforts }
+        }
+        out.append(row)
     }
     for m in entries {
         let val = (m["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let res = (m["resolvedModel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !val.isEmpty && !res.isEmpty && (val == "default" || val != res) { add(res) }
+        if !val.isEmpty && !res.isEmpty && (val == "default" || val != res) { add(res, entry: m) }
     }
     if !out.isEmpty { return out }
     for m in entries {
         let res = (m["resolvedModel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let val = (m["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        add(res.isEmpty ? val : res)
+        add(res.isEmpty ? val : res, entry: m)
     }
     return out
+}
+
+/// Model ids from Claude Code's `initialize` control response (`response.models`).
+func parseClaudeInitModels(_ list: Any?) -> [String] {
+    parseClaudeInitModelInfo(list).compactMap { $0["id"] as? String }
 }
 
 private let claudeModelsTtl: TimeInterval = 5 * 60
 private let claudeModelsFailBackoff: TimeInterval = 60
 private let claudeModelsLock = NSLock()
-private var claudeModelsCache: [String: (changed: Date?, at: Date, models: [String])] = [:]
+private var claudeModelsCache: [String: (changed: Date?, at: Date, info: [[String: Any]])] = [:]
 private var claudeModelsFailedAt: [String: Date] = [:]
 private var claudeModelsInflight: [String: DispatchGroup] = [:]
 
 /// Queries Claude Code's `initialize` control handshake for the account's live models (0 tokens, ~0.2 s), cached 5 min
 /// per (binary, home). Concurrent probes share one run and failures back off 60 s. With `probe: false`, returns only cached models.
-func claudeModels(binary path: String, home: URL? = nil, probe: Bool = true) -> [String] {
+func claudeModelInfo(binary path: String, home: URL? = nil, probe: Bool = true, fresh: Bool = false) -> [[String: Any]] {
     let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
     let key = "\(real)\0\(home?.path ?? "")"
     let now = Date()
     let hit = claudeModelsLock.withLock { claudeModelsCache[key] }
-    if let hit, hit.changed == changed, !hit.models.isEmpty {
-        if !probe || now.timeIntervalSince(hit.at) < claudeModelsTtl { return hit.models }
+    if !fresh, let hit, hit.changed == changed, !hit.info.isEmpty {
+        if !probe || now.timeIntervalSince(hit.at) < claudeModelsTtl { return hit.info }
     }
-    guard probe else { return [] }
-    if let failedAt = claudeModelsLock.withLock({ claudeModelsFailedAt[key] }), now.timeIntervalSince(failedAt) < claudeModelsFailBackoff {
-        return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    guard probe else { return hit.flatMap { $0.changed == changed ? $0.info : nil } ?? [] }
+    if !fresh, let failedAt = claudeModelsLock.withLock({ claudeModelsFailedAt[key] }), now.timeIntervalSince(failedAt) < claudeModelsFailBackoff {
+        return hit.flatMap { $0.changed == changed ? $0.info : nil } ?? []
     }
     let waitGroup: DispatchGroup? = claudeModelsLock.withLock {
         if let existing = claudeModelsInflight[key] { return existing }
@@ -263,26 +305,30 @@ func claudeModels(binary path: String, home: URL? = nil, probe: Bool = true) -> 
     }
     if let waitGroup {
         waitGroup.wait()
-        let fresh = claudeModelsLock.withLock { claudeModelsCache[key] }
-        return fresh.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+        let freshHit = claudeModelsLock.withLock { claudeModelsCache[key] }
+        return freshHit.flatMap { $0.changed == changed ? $0.info : nil } ?? []
     }
     defer {
         let g = claudeModelsLock.withLock { claudeModelsInflight.removeValue(forKey: key) }
         g?.leave()
     }
-    let models = probeClaudeModels(binary: path, home: home)
-    if !models.isEmpty {
+    let info = probeClaudeModelInfo(binary: path, home: home)
+    if !info.isEmpty {
         claudeModelsLock.withLock {
-            claudeModelsCache[key] = (changed, Date(), models)
+            claudeModelsCache[key] = (changed, Date(), info)
             claudeModelsFailedAt.removeValue(forKey: key)
         }
-        return models
+        return info
     }
     claudeModelsLock.withLock { claudeModelsFailedAt[key] = Date() }
-    return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    return hit.flatMap { $0.changed == changed ? $0.info : nil } ?? []
 }
 
-private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
+func claudeModels(binary path: String, home: URL? = nil, probe: Bool = true) -> [String] {
+    claudeModelInfo(binary: path, home: home, probe: probe).compactMap { $0["id"] as? String }
+}
+
+private func probeClaudeModelInfo(binary path: String, home: URL?) -> [[String: Any]] {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--setting-sources", ""]
@@ -299,7 +345,7 @@ private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
 
     let done = DispatchSemaphore(value: 0)
     let boxLock = NSLock()
-    var found: [String] = []
+    var found: [[String: Any]] = []
     Thread {
         let reader = output.fileHandleForReading
         var buf = Data()
@@ -316,8 +362,8 @@ private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
                       let resp = msg["response"] as? [String: Any],
                       (resp["request_id"] as? String) == "ct-models",
                       let inner = resp["response"] as? [String: Any] else { continue }
-                let models = parseClaudeInitModels(inner["models"])
-                boxLock.withLock { found = models }
+                let info = parseClaudeInitModelInfo(inner["models"])
+                boxLock.withLock { found = info }
                 signalled = true
                 done.signal()
                 return
@@ -352,7 +398,7 @@ func parseOpencodeModels(_ output: String) -> [String] {
 private let opencodeModelsTtl: TimeInterval = 5 * 60
 private let opencodeModelsFailBackoff: TimeInterval = 60
 private let opencodeModelsLock = NSLock()
-private var opencodeModelsCache: [String: (changed: Date?, at: Date, models: [String])] = [:]
+private var opencodeModelsCache: [String: (changed: Date?, at: Date, info: [[String: Any]])] = [:]
 private var opencodeModelsFailedAt: [String: Date] = [:]
 private var opencodeModelsInflight: [String: DispatchGroup] = [:]
 
@@ -363,31 +409,37 @@ func resetOpencodeModelsCache() {
     }
 }
 
-/// Records live OpenCode models learned from an ACP session so the next report carries them without an extra probe.
-func recordOpencodeModels(binary path: String, models: [String]) {
-    let clean = parseOpencodeModels(models.joined(separator: "\n"))
-    guard !clean.isEmpty else { return }
+/// Records rich OpenCode models learned from an ACP session so the next report carries them without an extra probe.
+func recordOpencodeModelCatalog(binary path: String, info: [[String: Any]]) {
+    guard !info.isEmpty else { return }
     let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
     opencodeModelsLock.withLock {
-        opencodeModelsCache[real] = (changed, Date(), clean)
+        opencodeModelsCache[real] = (changed, Date(), info)
         opencodeModelsFailedAt.removeValue(forKey: real)
     }
 }
 
-/// Queries `opencode models` for this Mac's configured OpenCode models (~0.1 s), cached 5 min per binary.
-/// Concurrent probes share one run and failures back off 60 s. With `probe: false`, returns only cached models.
-func opencodeModels(binary path: String, probe: Bool = true) -> [String] {
+/// Records live OpenCode model ids learned from an ACP session so the next report carries them without an extra probe.
+func recordOpencodeModels(binary path: String, models: [String]) {
+    let clean = parseOpencodeModels(models.joined(separator: "\n"))
+    guard !clean.isEmpty else { return }
+    recordOpencodeModelCatalog(binary: path, info: clean.map { ["id": $0] })
+}
+
+/// Queries OpenCode's live model catalog (`opencode acp` `session/new` for real names, sub-providers, efforts & modes,
+/// falling back to `opencode models`). Cached 5 min per binary, deduplicated across concurrent callers, 60 s fail backoff.
+func opencodeModelCatalog(binary path: String, probe: Bool = true, fresh: Bool = false) -> [[String: Any]] {
     let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
     let now = Date()
     let hit = opencodeModelsLock.withLock { opencodeModelsCache[real] }
-    if let hit, hit.changed == changed, !hit.models.isEmpty {
-        if !probe || now.timeIntervalSince(hit.at) < opencodeModelsTtl { return hit.models }
+    if !fresh, let hit, hit.changed == changed, !hit.info.isEmpty {
+        if !probe || now.timeIntervalSince(hit.at) < opencodeModelsTtl { return hit.info }
     }
-    guard probe else { return [] }
-    if let failedAt = opencodeModelsLock.withLock({ opencodeModelsFailedAt[real] }), now.timeIntervalSince(failedAt) < opencodeModelsFailBackoff {
-        return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    guard probe else { return hit.flatMap { $0.changed == changed ? $0.info : nil } ?? [] }
+    if !fresh, let failedAt = opencodeModelsLock.withLock({ opencodeModelsFailedAt[real] }), now.timeIntervalSince(failedAt) < opencodeModelsFailBackoff {
+        return hit.flatMap { $0.changed == changed ? $0.info : nil } ?? []
     }
     let waitGroup: DispatchGroup? = opencodeModelsLock.withLock {
         if let existing = opencodeModelsInflight[real] { return existing }
@@ -398,23 +450,76 @@ func opencodeModels(binary path: String, probe: Bool = true) -> [String] {
     }
     if let waitGroup {
         waitGroup.wait()
-        let fresh = opencodeModelsLock.withLock { opencodeModelsCache[real] }
-        return fresh.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+        let freshHit = opencodeModelsLock.withLock { opencodeModelsCache[real] }
+        return freshHit.flatMap { $0.changed == changed ? $0.info : nil } ?? []
     }
     defer {
         let g = opencodeModelsLock.withLock { opencodeModelsInflight.removeValue(forKey: real) }
         g?.leave()
     }
-    let models = probeOpencodeModels(binary: path)
-    if !models.isEmpty {
+    let info = probeOpencodeCatalog(binary: path)
+    if !info.isEmpty {
         opencodeModelsLock.withLock {
-            opencodeModelsCache[real] = (changed, Date(), models)
+            opencodeModelsCache[real] = (changed, Date(), info)
             opencodeModelsFailedAt.removeValue(forKey: real)
         }
-        return models
+        return info
     }
     opencodeModelsLock.withLock { opencodeModelsFailedAt[real] = Date() }
-    return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    return hit.flatMap { $0.changed == changed ? $0.info : nil } ?? []
+}
+
+func opencodeModels(binary path: String, probe: Bool = true) -> [String] {
+    opencodeModelCatalog(binary: path, probe: probe).compactMap { $0["id"] as? String }
+}
+
+private func probeOpencodeCatalog(binary path: String) -> [[String: Any]] {
+    let env = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
+    if let run = try? AcpRun(command: AcpCommand(executable: path, arguments: ["acp"], cwd: FileManager.default.temporaryDirectory, environment: env)) {
+        defer { run.close() }
+        if let catalog = try? run.listCatalog(timeout: 6), !catalog.modelInfo.isEmpty {
+            return catalog.modelInfo
+        }
+    }
+    return probeOpencodeModels(binary: path).map { ["id": $0] }
+}
+
+private let acpDriverCatalogLock = NSLock()
+private var acpDriverCatalogCache: [String: (at: Date, info: [[String: Any]])] = [:]
+private var acpDriverCatalogFailedAt: [String: Date] = [:]
+
+func recordAcpDriverCatalog(driver: String, binary path: String, info: [[String: Any]]) {
+    guard !info.isEmpty else { return }
+    let key = "\(driver)\0\(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)"
+    acpDriverCatalogLock.withLock {
+        acpDriverCatalogCache[key] = (Date(), info)
+        acpDriverCatalogFailedAt.removeValue(forKey: key)
+    }
+}
+
+/// Probes an ACP driver (`cursor`) via `initialize` + `session/new` (5-min cached, 60 s failure backoff).
+func acpDriverCatalog(driver: String, binary path: String, args: [String], probe: Bool = true, fresh: Bool = false) -> [[String: Any]] {
+    let key = "\(driver)\0\(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)"
+    let now = Date()
+    let hit = acpDriverCatalogLock.withLock { acpDriverCatalogCache[key] }
+    if !fresh, let hit, !hit.info.isEmpty, !probe || now.timeIntervalSince(hit.at) < opencodeModelsTtl { return hit.info }
+    guard probe else { return hit?.info ?? [] }
+    if !fresh, let failedAt = acpDriverCatalogLock.withLock({ acpDriverCatalogFailedAt[key] }), now.timeIntervalSince(failedAt) < opencodeModelsFailBackoff {
+        return hit?.info ?? []
+    }
+    let env = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
+    if let run = try? AcpRun(command: AcpCommand(executable: path, arguments: args, cwd: FileManager.default.temporaryDirectory, environment: env)) {
+        defer { run.close() }
+        if let catalog = try? run.listCatalog(timeout: 6), !catalog.modelInfo.isEmpty {
+            acpDriverCatalogLock.withLock {
+                acpDriverCatalogCache[key] = (Date(), catalog.modelInfo)
+                acpDriverCatalogFailedAt.removeValue(forKey: key)
+            }
+            return catalog.modelInfo
+        }
+    }
+    acpDriverCatalogLock.withLock { acpDriverCatalogFailedAt[key] = Date() }
+    return hit?.info ?? []
 }
 
 private func probeOpencodeModels(binary path: String) -> [String] {
@@ -492,14 +597,33 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
                 if let plan = status.plan { row["plan"] = plan }
             }
             if driver.id == "codex" {
-                let models = codexModels(home: home.appendingPathComponent(".codex"))
-                if !models.isEmpty { row["models"] = models }
+                let info = codexModelInfo(home: home.appendingPathComponent(".codex"))
+                let models = info.compactMap { $0["id"] as? String }
+                if !models.isEmpty {
+                    row["models"] = models
+                    row["modelInfo"] = info
+                }
             } else if driver.id == "claude" {
-                let models = claudeModels(binary: path, home: nil, probe: probeModels && signIn)
-                if !models.isEmpty { row["models"] = models }
+                let info = claudeModelInfo(binary: path, home: nil, probe: probeModels && signIn, fresh: fresh)
+                let models = info.compactMap { $0["id"] as? String }
+                if !models.isEmpty {
+                    row["models"] = models
+                    row["modelInfo"] = info
+                }
             } else if driver.id == "opencode" {
-                let models = opencodeModels(binary: path, probe: probeModels)
-                if !models.isEmpty { row["models"] = models }
+                let info = opencodeModelCatalog(binary: path, probe: probeModels, fresh: fresh)
+                let models = info.compactMap { $0["id"] as? String }
+                if !models.isEmpty {
+                    row["models"] = models
+                    row["modelInfo"] = info
+                }
+            } else if driver.id == "cursor" {
+                let info = acpDriverCatalog(driver: "cursor", binary: path, args: ["acp"], probe: probeModels, fresh: fresh)
+                let models = info.compactMap { $0["id"] as? String }
+                if !models.isEmpty {
+                    row["models"] = models
+                    row["modelInfo"] = info
+                }
             }
         }
         lock.withLock { rows[idx] = row }
@@ -509,9 +633,10 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
 
 /// A Claude home for the report. `customEndpoint` says whether its settings.json env sets ANTHROPIC_BASE_URL (a custom
 /// API endpoint, e.g. a gateway). Only that yes or no is reported: the URL and any token stay on this Mac.
-func claudeHome(_ dir: URL, models: [String] = []) -> [String: Any] {
+func claudeHome(_ dir: URL, models: [String] = [], modelInfo: [[String: Any]] = []) -> [String: Any] {
     var row: [String: Any] = ["driver": "claude", "home": dir.path, "customEndpoint": !(homeEnv(dir.path)["ANTHROPIC_BASE_URL"] ?? "").isEmpty]
     if !models.isEmpty { row["models"] = models }
+    if !modelInfo.isEmpty { row["modelInfo"] = modelInfo }
     return row
 }
 
@@ -541,12 +666,16 @@ func homeReport(home: URL, probeModels: Bool = false) -> [[String: Any]] {
         let t = targets[idx]
         let row: [String: Any]
         if t.driver == "claude" {
-            let models = claudeBin.map { claudeModels(binary: $0, home: t.probeHome, probe: true) } ?? []
-            row = claudeHome(t.dir, models: models)
+            let info = claudeBin.map { claudeModelInfo(binary: $0, home: t.probeHome, probe: true) } ?? []
+            row = claudeHome(t.dir, models: info.compactMap { $0["id"] as? String }, modelInfo: info)
         } else {
             var r: [String: Any] = ["driver": "codex", "home": t.dir.path]
-            let models = codexModels(home: t.dir)
-            if !models.isEmpty { r["models"] = models }
+            let info = codexModelInfo(home: t.dir)
+            let models = info.compactMap { $0["id"] as? String }
+            if !models.isEmpty {
+                r["models"] = models
+                r["modelInfo"] = info
+            }
             row = r
         }
         lock.withLock { rows[idx] = row }

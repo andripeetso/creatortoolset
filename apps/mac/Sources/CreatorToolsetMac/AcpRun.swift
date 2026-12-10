@@ -75,6 +75,7 @@ struct AcpAnswer {
     var usage: [String: Any] = [:]
     var model: String = ""
     var availableModels: [String] = []
+    var availableModelInfo: [[String: Any]] = []
     /// the session the turn ran in, which the agent keeps for a chat's next turn
     var session: String = ""
 }
@@ -367,6 +368,7 @@ final class AcpRun {
     private let mcp: AcpMcpServer?
     private let model: String
     private let effort: String
+    private let mode: String
     /// a chat's kept session to reopen ("" = a new one)
     private let resume: String
     /// the text, seen tool-call ids, and watchdog activity of the prompt in progress, written by the reader thread
@@ -381,6 +383,7 @@ final class AcpRun {
     private var initialized = false
     private var activeModel = ""
     private var availableModels: [String] = []
+    private var availableModelInfo: [[String: Any]] = []
     /// How long `cancel()` waits after sending `session/cancel` before force-closing an unresponsive agent.
     var cancelGrace: TimeInterval = 3
     /// After session/load: the replay is over once the agent has sent nothing for `replayQuiet`, or after `replayWaitMax`.
@@ -388,7 +391,7 @@ final class AcpRun {
     var replayWaitMax: TimeInterval = 15
 
     /// Starts the agent process. Throws if the program can't be started.
-    init(command: AcpCommand, mcp: AcpMcpServer? = nil, model: String = "", effort: String = "", resume: String = "",
+    init(command: AcpCommand, mcp: AcpMcpServer? = nil, model: String = "", effort: String = "", mode: String = "", resume: String = "",
          onText: @escaping (String) -> Void = { _ in }, onStep: @escaping (String) -> Void = { _ in },
          onPermission: @escaping (AcpPermissionRequest) -> AcpPermission = { _ in .deny }) throws {
         let box = TurnBox()
@@ -396,6 +399,7 @@ final class AcpRun {
         self.mcp = mcp
         self.model = model
         self.effort = effort
+        self.mode = mode
         self.resume = resume
         cwd = command.cwd
         let cwdPath = command.cwd.path
@@ -542,14 +546,15 @@ final class AcpRun {
             throw failure
         }
         let usage = (result["usage"] as? [String: Any]).map(acpUsage) ?? [:]
-        return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel, availableModels: availableModels, session: session)
+        return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel, availableModels: availableModels, availableModelInfo: availableModelInfo, session: session)
     }
 
-    /// Applies requested model and thinking level from the agent's advertised configOptions (or legacy models list).
+    /// Applies requested model, thinking level, and agent/session mode from the agent's advertised configOptions (or legacy models/modes).
     /// Only values advertised by the session are sent, and an error falls back to the session's default so an unsupported
     /// option or missing model never fails the turn.
     private func configureSession(_ session: String, created: [String: Any]) {
-        availableModels = acpModelIds(from: created)
+        availableModelInfo = acpModelCatalog(from: created)
+        availableModels = availableModelInfo.isEmpty ? acpModelIds(from: created) : availableModelInfo.compactMap { $0["id"] as? String }
         var options = created["configOptions"] as? [[String: Any]] ?? []
         if let modelOpt = acpConfigOption(options, category: "model", ids: ["model"]) {
             activeModel = modelOpt.currentValue
@@ -573,9 +578,28 @@ final class AcpRun {
            let thoughtOpt = acpConfigOption(options, category: "thought_level", ids: acpEffortConfigIds),
            let target = acpMatchEffort(e, in: thoughtOpt.values),
            target.lowercased() != thoughtOpt.currentValue.lowercased() {
-            _ = try? connection.request("session/set_config_option",
-                                        ["sessionId": session, "configId": thoughtOpt.id, "value": target],
-                                        timeout: 30)
+            if let res = try? connection.request("session/set_config_option",
+                                                 ["sessionId": session, "configId": thoughtOpt.id, "value": target],
+                                                 timeout: 30),
+               let updated = res["configOptions"] as? [[String: Any]] {
+                options = updated
+            }
+        }
+        if !mode.isEmpty {
+            if let modeOpt = acpConfigOption(options, category: "mode", ids: ["mode", "agent"]),
+               let target = modeOpt.values.first(where: { $0.lowercased() == mode.lowercased() }),
+               target.lowercased() != modeOpt.currentValue.lowercased() {
+                _ = try? connection.request("session/set_config_option",
+                                            ["sessionId": session, "configId": modeOpt.id, "value": target],
+                                            timeout: 30)
+            } else if let legacyModes = created["modes"] as? [String: Any],
+                      let available = legacyModes["availableModes"] as? [[String: Any]] {
+                let current = legacyModes["currentModeId"] as? String ?? ""
+                let ids = available.compactMap { $0["id"] as? String }
+                if let target = ids.first(where: { $0.lowercased() == mode.lowercased() }), target.lowercased() != current.lowercased() {
+                    _ = try? connection.request("session/set_mode", ["sessionId": session, "modeId": target], timeout: 30)
+                }
+            }
         }
     }
 
@@ -587,17 +611,24 @@ final class AcpRun {
         _ = try connection.request("authenticate", ["methodId": method], timeout: timeout)
     }
 
-    /// Queries the agent's live model list via `initialize` (if not already done) + `session/new` without sending any prompt.
-    func listModels(timeout: TimeInterval = 15) throws -> [String] {
+    /// Queries the agent's live model catalog via `initialize` (if not already done) + `session/new` without sending any prompt.
+    func listCatalog(timeout: TimeInterval = 15) throws -> (models: [String], modelInfo: [[String: Any]]) {
         let deadline = Date().addingTimeInterval(timeout)
         if !initialized {
             _ = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: max(0.1, deadline.timeIntervalSinceNow))
             initialized = true
         }
         let created = try connection.request("session/new", ["cwd": cwd.path, "mcpServers": []], timeout: max(0.1, deadline.timeIntervalSinceNow))
-        let models = acpModelIds(from: created)
+        let info = acpModelCatalog(from: created)
+        let models = info.isEmpty ? acpModelIds(from: created) : info.compactMap { $0["id"] as? String }
+        availableModelInfo = info
         availableModels = models
-        return models
+        return (models, info)
+    }
+
+    /// Queries the agent's live model list via `initialize` (if not already done) + `session/new` without sending any prompt.
+    func listModels(timeout: TimeInterval = 15) throws -> [String] {
+        try listCatalog(timeout: timeout).models
     }
 
     /// Non-blocking cancellation (safe to call from `onText` on `readOutput()`'s thread).
@@ -638,6 +669,100 @@ final class AcpRun {
 
 /// Config option IDs recognized as thinking/reasoning effort controls across ACP agents.
 let acpEffortConfigIds = ["thinking_level", "thought_level", "reasoning_effort", "effort"]
+
+/// Rich ModelInfo dictionaries parsed from an ACP `session/new` response (`configOptions` model/thought_level/mode, else legacy `models`/`modes`).
+func acpModelCatalog(from created: [String: Any]) -> [[String: Any]] {
+    let options = created["configOptions"] as? [[String: Any]] ?? []
+    let explicitEfforts: Set<String> = ["low", "medium", "high", "xhigh", "max"]
+    func mapEffort(_ raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s == "extra_high" || s == "extra-high" { return "xhigh" }
+        return explicitEfforts.contains(s) ? s : nil
+    }
+    func flattenEntries(_ raw: Any?) -> [(value: String, name: String?, group: String?)] {
+        guard let list = raw as? [[String: Any]] else { return [] }
+        var out: [(String, String?, String?)] = []
+        for item in list {
+            if let v = item["value"] as? String {
+                out.append((v, item["name"] as? String, nil))
+            } else if let nested = item["options"] as? [[String: Any]] {
+                let g = (item["name"] as? String) ?? (item["group"] as? String)
+                for n in nested {
+                    if let v = n["value"] as? String { out.append((v, n["name"] as? String, g)) }
+                }
+            }
+        }
+        return out
+    }
+    func rawConfig(_ categories: [String], ids: [String]) -> [String: Any]? {
+        let cats = Set(categories.map { $0.lowercased() })
+        let idSet = Set(ids.map { $0.lowercased() })
+        return options.first { ($0["category"] as? String).map { cats.contains($0.lowercased()) } ?? false }
+            ?? options.first { ($0["id"] as? String).map { idSet.contains($0.lowercased()) } ?? false }
+    }
+
+    var efforts: [String] = []
+    if let thoughtOpt = rawConfig(["thought_level", "thinking"], ids: acpEffortConfigIds) {
+        var seen = Set<String>()
+        for entry in flattenEntries(thoughtOpt["options"]) {
+            if let mapped = mapEffort(entry.value), seen.insert(mapped).inserted { efforts.append(mapped) }
+        }
+    }
+
+    var modes: [[String: String]] = []
+    var seenModes = Set<String>()
+    let rawModeEntries: [(value: String, name: String?)]
+    if let modeOpt = rawConfig(["mode"], ids: ["mode", "agent"]) {
+        rawModeEntries = flattenEntries(modeOpt["options"]).map { ($0.value, $0.name) }
+    } else if let legacyModes = created["modes"] as? [String: Any], let avail = legacyModes["availableModes"] as? [[String: Any]] {
+        rawModeEntries = avail.compactMap { m in (m["id"] as? String).map { ($0, m["name"] as? String) } }
+    } else {
+        rawModeEntries = []
+    }
+    for m in rawModeEntries {
+        let id = m.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id.range(of: #"^[A-Za-z0-9._:-]{1,40}$"#, options: .regularExpression) != nil, seenModes.insert(id).inserted else { continue }
+        let label = (m.name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : String($0.prefix(60)) } ?? id
+        modes.append(["id": id, "label": label])
+        if modes.count >= 16 { break }
+    }
+
+    let rawModels: [(value: String, name: String?, group: String?)]
+    if let modelOpt = rawConfig(["model"], ids: ["model"]) {
+        rawModels = flattenEntries(modelOpt["options"])
+    } else if let legacy = created["models"] as? [String: Any], let avail = legacy["availableModels"] as? [[String: Any]] {
+        rawModels = avail.compactMap { m in (m["modelId"] as? String).map { ($0, m["name"] as? String, nil) } }
+    } else {
+        rawModels = []
+    }
+
+    var seen = Set<String>()
+    var out: [[String: Any]] = []
+    for item in rawModels {
+        let id = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id.range(of: #"^[A-Za-z0-9._/:-]{1,80}$"#, options: .regularExpression) != nil, seen.insert(id).inserted else { continue }
+        var row: [String: Any] = ["id": id]
+        let rawName = (item.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawName.isEmpty && rawName != id {
+            if id.contains("/"), let sep = rawName.range(of: " / ") {
+                let sp = String(rawName[..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let nm = String(rawName[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !sp.isEmpty { row["subProvider"] = String(sp.prefix(80)) }
+                if !nm.isEmpty { row["name"] = String(nm.prefix(80)) }
+            } else {
+                row["name"] = String(rawName.prefix(80))
+            }
+        }
+        if row["subProvider"] == nil, let g = item.group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            row["subProvider"] = String(g.prefix(80))
+        }
+        if !efforts.isEmpty { row["efforts"] = efforts }
+        if modes.count > 1 { row["modes"] = modes }
+        out.append(row)
+        if out.count >= 200 { break }
+    }
+    return out
+}
 
 /// Model ids advertised by an ACP `session/new` response (`configOptions` model select, else legacy `models.availableModels`).
 func acpModelIds(from created: [String: Any]) -> [String] {

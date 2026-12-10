@@ -384,23 +384,29 @@ export function saveReport(id: string, r: MacReport, version?: string): void {
   const cache = d.report?.machine?.cacheFolder;
   const picked = d.report?.machine?.cacheFolderPicked;
   if (r.machine && cache !== undefined && r.machine.cacheFolder === undefined) r.machine = { ...r.machine, cacheFolder: cache, cacheFolderPicked: picked };
-  // preserve live model lists across light reports (e.g. folder scans that skip probing), unless a driver is gone or signed out
+  // preserve live model lists and metadata across light reports (e.g. folder scans that skip probing), unless a driver is gone or signed out
   if (d.report?.drivers?.length) {
-    const prior = new Map(d.report.drivers.map((x) => [x.driver, x.models]));
+    const prior = new Map(d.report.drivers.map((x) => [x.driver, { models: x.models, modelInfo: x.modelInfo }]));
     r.drivers = r.drivers.map((x) => {
-      if (x.models?.length || !x.installed || x.signedIn === false) return x;
-      const keptModels = prior.get(x.driver);
-      return keptModels?.length ? { ...x, models: keptModels } : x;
+      if (!x.installed || x.signedIn === false) return x;
+      const kept = prior.get(x.driver);
+      if (!kept) return x;
+      const models = x.models?.length ? x.models : kept.models;
+      const modelInfo = x.modelInfo?.length ? x.modelInfo : (!x.models?.length ? kept.modelInfo : undefined);
+      return { ...x, ...(models?.length ? { models } : {}), ...(modelInfo?.length ? { modelInfo } : {}) };
     });
   }
   if (d.report?.homes?.length) {
-    const prior = new Map(d.report.homes.map((x) => [`${x.driver}\0${x.home}`, x.models]));
+    const prior = new Map(d.report.homes.map((x) => [`${x.driver}\0${x.home}`, { models: x.models, modelInfo: x.modelInfo }]));
     const driverState = new Map(r.drivers.map((x) => [x.driver, x]));
     r.homes = r.homes.map((x) => {
       const ds = driverState.get(x.driver);
-      if (x.models?.length || (ds && (!ds.installed || ds.signedIn === false))) return x;
-      const keptModels = prior.get(`${x.driver}\0${x.home}`);
-      return keptModels?.length ? { ...x, models: keptModels } : x;
+      if (ds && (!ds.installed || ds.signedIn === false)) return x;
+      const kept = prior.get(`${x.driver}\0${x.home}`);
+      if (!kept) return x;
+      const models = x.models?.length ? x.models : kept.models;
+      const modelInfo = x.modelInfo?.length ? x.modelInfo : (!x.models?.length ? kept.modelInfo : undefined);
+      return { ...x, ...(models?.length ? { models } : {}), ...(modelInfo?.length ? { modelInfo } : {}) };
     });
   }
   // a CLI installed, signed in, on another plan, or with a new model list is a change setup shows, and so is the app's new version; the machine's

@@ -1,50 +1,96 @@
 import { useState } from "react";
-import { Check } from "lucide-react";
-import { EFFORTS, MODEL_RE, type Selection } from "@contracts/providers";
-import { activeSet, effectiveSelection, effortLabel, groupModelsByProvider, modelChoices, modelName, modelShortName, modelsOf, shortSelectionLabel, useProviders } from "@/lib/providers";
+import { Check, ChevronRight, Star } from "lucide-react";
+import { MODEL_RE, type Selection } from "@contracts/providers";
+import {
+  activeSet,
+  effectiveSelection,
+  groupModelsByProvider,
+  modelChoices,
+  modelDisplayName,
+  modelInfoOf,
+  modelName,
+  modelSubProvider,
+  modelsOf,
+  shortSelectionLabel,
+  supportedEffortsFor,
+  useProviders,
+  visibleModelsForPicker,
+} from "@/lib/providers";
+import { ModelOptionsColumn, ProviderRail } from "@/components/settings/JobAiPicker";
 import { ProviderLogo } from "@/components/settings/ProviderLogos";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
 
 /**
- * The message box's AI button, in both chats: which of the person's AIs answers this chat (or Workshop session), with
- * its model and reasoning level. `ai` is its own pick, `fallback` what answers one with none (their default; the
- * default of the AIs that answer them when not given). Picking sets it here; Default goes back to theirs. Nothing
- * shows until their AIs are known.
+ * The message box's AI button, in both chats: 3-pane picker with left provider rail (Favorites + providers),
+ * sub-provider grouped models respecting hidden/favorite settings, and dynamic Reasoning + Mode options.
  */
 export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fallback?: Selection; onChange: (ai: Selection | null) => void }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [showLegacy, setShowLegacy] = useState(false);
   const view = useProviders().data;
   const set = view && activeSet(view);
   const fallback = given ?? set?.settings.default;
   const shown = ai ?? fallback;
+  const [railTab, setRailTab] = useState<string>("");
   if (!view || !set || !shown) return null;
-  // the AIs a computer can run for this account (the server refuses any other); hide any reported as not installed unless currently selected
+
   const installedOnDevice = (i: (typeof set.settings.instances)[number]) => {
     if (i.binaryPath) return true;
     const found = view.devices.find((d) => d.id === i.device)?.report?.drivers.find((d) => d.driver === i.driver);
     return !found || found.installed;
   };
   const instances = set.settings.instances.filter((i) => i.enabled && i.device && (i.id === shown.instance || installedOnDevice(i)));
+  const activeInst = set.settings.instances.find((i) => i.id === shown.instance);
+  const activeInfoList = activeInst ? modelInfoOf(view, activeInst) : [];
+  const activeInfo = shown.model ? activeInfoList.find((m) => m.id === shown.model) : undefined;
+  const activeEfforts = supportedEffortsFor(activeInfo);
+  const activeModes = activeInfo?.modes ?? activeInfoList.find((m) => m.modes?.length)?.modes ?? [];
   const nameOf = (id: string) => set.settings.instances.find((i) => i.id === id)?.name ?? "AI";
   const driverOf = (id: string) => set.settings.instances.find((i) => i.id === id)?.driver ?? "";
   const label = shortSelectionLabel(shown, nameOf(shown.instance));
+
+  const favoriteItems = instances.flatMap((i) => (i.favoriteModels ?? []).map((m) => ({ inst: i, model: m })));
+  const hasFavorites = favoriteItems.length > 0;
+  const defaultTab = instances.some((i) => i.id === shown.instance) ? shown.instance : (instances[0]?.id ?? "__favorites__");
+  const activeTab =
+    railTab === "__favorites__" && hasFavorites
+      ? "__favorites__"
+      : instances.some((i) => i.id === railTab)
+        ? railTab
+        : defaultTab;
+
   const pick = (next: Selection | null) => {
     onChange(next);
     setQuery("");
     setOpen(false);
   };
+  const withMode = (s: Selection, mode: string | undefined): Selection => {
+    const { mode: _, ...rest } = s;
+    return mode ? { ...rest, mode } : rest;
+  };
   const typed = query.trim();
+  const isSearching = typed.length > 0;
   const customSlug = !!typed && MODEL_RE.test(typed) && (/[/:.-]/.test(typed) || instances.some((i) => modelsOf(view, i).length === 0));
+  const listedInstances = isSearching
+    ? instances
+    : activeTab === "__favorites__"
+      ? []
+      : instances.filter((i) => i.id === activeTab);
 
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) setQuery("");
+        if (next) {
+          setRailTab(defaultTab);
+        } else {
+          setQuery("");
+          setShowLegacy(false);
+        }
       }}
     >
       <PopoverTrigger asChild>
@@ -55,16 +101,23 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
           title={ai ? `This chat's AI: ${nameOf(shown.instance)}, ${label}` : `Default AI: ${nameOf(shown.instance)}, ${label}`}
         >
           <ProviderLogo driver={driverOf(shown.instance)} inherit className="size-3.5 opacity-80" />
-          {/* the default says so in its hover text and list, not on the button: it stays short */}
           <span className={cn("truncate", !ai && "opacity-70")}>{label}</span>
         </button>
       </PopoverTrigger>
-      {/* over the floating dock (z-[55]) */}
-      {/* a press in it stays in it: the dock's click-away (it is portalled out of the dock) doesn't close the dock */}
-      <PopoverContent data-wheel-own side="top" align="end" onPointerDown={(e) => e.stopPropagation()} className="z-[60] flex w-[29rem] max-w-[calc(100vw-2rem)] p-0">
-        <Command className="min-w-0 flex-1 rounded-r-none">
+      <PopoverContent data-wheel-own side="top" align="end" onPointerDown={(e) => e.stopPropagation()} className="z-[60] flex w-[32rem] max-w-[calc(100vw-2rem)] overflow-hidden p-0">
+        <ProviderRail
+          instances={instances}
+          selected={activeTab}
+          hasFavorites={hasFavorites}
+          deviceNameOf={(i) => view.devices.find((d) => d.id === i.device)?.name}
+          onSelect={(next) => {
+            setRailTab(next);
+            setQuery("");
+          }}
+        />
+        <Command className="min-w-0 flex-1 rounded-none">
           <CommandInput value={query} onValueChange={setQuery} placeholder="Search models…" />
-          <CommandList>
+          <CommandList className="max-h-72">
             <CommandEmpty>No models found</CommandEmpty>
             {fallback && (
               <CommandGroup>
@@ -75,22 +128,67 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
                 </CommandItem>
               </CommandGroup>
             )}
-            {instances.map((inst) => {
-              const own = effectiveSelection(set.settings, inst, modelsOf(view, inst));
-              const baseModels = modelChoices(modelsOf(view, inst), own.model);
-              const models = ai?.instance === inst.id && ai.model ? modelChoices(baseModels, ai.model) : baseModels;
-              const groups = groupModelsByProvider(models);
+            {!isSearching && activeTab === "__favorites__" && (
+              <CommandGroup heading="Favorites">
+                {favoriteItems.map(({ inst, model: m }) => {
+                  const infoMap = new Map(modelInfoOf(view, inst).map((x) => [x.id, x]));
+                  const info = infoMap.get(m);
+                  const sub = modelSubProvider(m, info);
+                  return (
+                    <CommandItem
+                      key={`fav:${inst.id}:${m}`}
+                      value={`favorite ${inst.id} ${inst.name} ${m} ${modelDisplayName(m, info)} ${sub ?? ""}`}
+                      onSelect={() => pick(withMode({ instance: inst.id, model: m, effort: shown.effort }, shown.mode))}
+                    >
+                      <ProviderLogo driver={inst.driver} className="size-3.5" />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate">{modelDisplayName(m, info)}</span>
+                        <span className="truncate text-[10px] text-muted-foreground">{sub ? `${inst.name} · ${sub}` : inst.name}</span>
+                      </span>
+                      <Check className={cn("size-3.5", !(ai?.instance === inst.id && ai.model === m) && "invisible")} />
+                    </CommandItem>
+                  );
+                })}
+              </CommandGroup>
+            )}
+            {listedInstances.map((inst) => {
+              const rawModels = modelsOf(view, inst);
+              const infoMap = new Map(modelInfoOf(view, inst).map((x) => [x.id, x]));
+              const own = effectiveSelection(set.settings, inst, rawModels);
+              const keep = [own.model, ai?.instance === inst.id ? ai.model : ""];
+              const baseModels = modelChoices(visibleModelsForPicker(rawModels, inst, keep), own.model);
+              const allModels = ai?.instance === inst.id && ai.model ? modelChoices(baseModels, ai.model) : baseModels;
+              const favSet = new Set(inst.favoriteModels ?? []);
+              const legacyModels = allModels.filter((m) => infoMap.get(m)?.legacy && m !== ai?.model && !favSet.has(m));
+              const legacySet = new Set(legacyModels);
+              const mainModels = isSearching || showLegacy ? allModels : allModels.filter((m) => !legacySet.has(m));
+              const groups = groupModelsByProvider(mainModels, infoMap);
               const hasSubProviders = groups.some((g) => g.provider);
-              const renderItem = (m: string, subLabel?: string) => (
-                <CommandItem
-                  key={`${inst.id}:${m}`}
-                  value={`${inst.id} ${inst.name} ${inst.driver} ${m} ${m ? modelName(m) : "default model"} ${subLabel ?? ""}`}
-                  onSelect={() => pick({ instance: inst.id, model: m, effort: shown.effort })}
+              const renderItem = (m: string, subLabel?: string) => {
+                const info = m ? infoMap.get(m) : undefined;
+                const display = m ? modelDisplayName(m, info) : "Default model";
+                return (
+                  <CommandItem
+                    key={`${inst.id}:${m}`}
+                    value={`${inst.id} ${inst.name} ${inst.driver} ${m} ${display} ${m ? modelName(m) : "default model"} ${subLabel ?? ""}`}
+                    onSelect={() => pick(withMode({ instance: inst.id, model: m, effort: shown.effort }, shown.mode))}
+                  >
+                    <ProviderLogo driver={inst.driver} className="size-3.5" />
+                    <span className="flex-1 truncate">{display}</span>
+                    {m && favSet.has(m) && <Star className="size-3 shrink-0 fill-amber-400 text-amber-400" />}
+                    <Check className={cn("size-3.5", !(ai?.instance === inst.id && ai.model === m) && "invisible")} />
+                  </CommandItem>
+                );
+              };
+              const legacyToggle = !isSearching && legacyModels.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowLegacy((v) => !v)}
+                  className="flex w-full items-center gap-1 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground"
                 >
-                  <ProviderLogo driver={inst.driver} className="size-3.5" />
-                  <span className="flex-1 truncate">{m ? modelShortName(m) : "Default model"}</span>
-                  <Check className={cn("size-3.5", !(ai?.instance === inst.id && ai.model === m) && "invisible")} />
-                </CommandItem>
+                  <ChevronRight className={cn("size-3 transition-transform", showLegacy && "rotate-90")} />
+                  {showLegacy ? "Hide older models" : `Older models (${legacyModels.length})`}
+                </button>
               );
               if (hasSubProviders) {
                 const ungrouped = groups.find((g) => !g.provider)?.models ?? [];
@@ -104,13 +202,17 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
                           {g.models.map((m) => renderItem(m, g.label))}
                         </CommandGroup>
                       ))}
+                    {legacyToggle}
                   </div>
                 );
               }
               return (
-                <CommandGroup key={inst.id} heading={inst.name}>
-                  {(models.length ? models : [""]).map((m) => renderItem(m))}
-                </CommandGroup>
+                <div key={inst.id}>
+                  <CommandGroup heading={inst.name}>
+                    {(mainModels.length ? mainModels : [""]).map((m) => renderItem(m))}
+                  </CommandGroup>
+                  {legacyToggle}
+                </div>
               );
             })}
             {customSlug && instances.some((i) => !modelsOf(view, i).includes(typed)) && (
@@ -121,7 +223,7 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
                     <CommandItem
                       key={`custom:${i.id}:${typed}`}
                       value={`custom ${typed} ${i.name} ${i.driver}`}
-                      onSelect={() => pick({ instance: i.id, model: typed, effort: shown.effort })}
+                      onSelect={() => pick(withMode({ instance: i.id, model: typed, effort: shown.effort }, shown.mode))}
                     >
                       <ProviderLogo driver={i.driver} className="size-3.5" />
                       <span className="flex min-w-0 flex-1 flex-col">
@@ -134,23 +236,17 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
             )}
           </CommandList>
         </Command>
-        <div className="flex w-48 shrink-0 flex-col border-l p-1">
-          <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Reasoning</p>
-          {EFFORTS.map((e) => (
-            <button
-              key={e}
-              type="button"
-              onClick={() => pick({ ...shown, effort: e })}
-              className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent hover:text-accent-foreground"
-            >
-              <span className="flex-1">
-                {effortLabel(e)}
-                {fallback?.effort === e && <span className="ml-1.5 text-xs text-muted-foreground">Default</span>}
-              </span>
-              <Check className={cn("size-3.5", shown.effort !== e && "invisible")} />
-            </button>
-          ))}
-        </div>
+        <ModelOptionsColumn
+          heading="Reasoning"
+          efforts={activeEfforts}
+          effort={shown.effort}
+          fallbackEffort={fallback?.effort}
+          modes={activeModes}
+          mode={shown.mode}
+          fallbackMode={fallback?.mode}
+          onEffort={(e) => pick(withMode({ ...shown, effort: e }, shown.mode))}
+          onMode={(nextMode) => pick(withMode(shown, nextMode))}
+        />
       </PopoverContent>
     </Popover>
   );

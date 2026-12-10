@@ -148,7 +148,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: !chatSession(req))
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let environment = driverEnv(base: ProcessInfo.processInfo.environment).merging(opts.env) { _, value in value }
-        .merging(acpRules(driver: opts.driver, web: req.web)) { _, rule in rule }
+        .merging(acpRules(driver: opts.driver, web: req.web, mode: opts.mode)) { _, rule in rule }
     let mcp = req.mcp.map { AcpMcpServer(name: "creator-toolset", url: $0.url, token: $0.token) }
     let speech = AcpSpeech()
     let run: AcpRun
@@ -158,6 +158,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
             mcp: mcp,
             model: opts.model,
             effort: opts.effort,
+            mode: opts.mode,
             resume: chatSession(req) ? opts.resume : "",
             onText: { chunk in
                 speech.lock.lock()
@@ -230,8 +231,14 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     }
     if opts.driver == "antigravity" && !answer.availableModels.isEmpty {
         recordAntigravityModels(answer.availableModels)
-    } else if opts.driver == "opencode" && !answer.availableModels.isEmpty {
-        recordOpencodeModels(binary: program, models: answer.availableModels)
+    } else if opts.driver == "opencode" {
+        if !answer.availableModelInfo.isEmpty {
+            recordOpencodeModelCatalog(binary: program, info: answer.availableModelInfo)
+        } else if !answer.availableModels.isEmpty {
+            recordOpencodeModels(binary: program, models: answer.availableModels)
+        }
+    } else if opts.driver == "cursor" && !answer.availableModelInfo.isEmpty {
+        recordAcpDriverCatalog(driver: opts.driver, binary: program, info: answer.availableModelInfo)
     }
     speech.lock.lock()
     let wasStopped = speech.stopped

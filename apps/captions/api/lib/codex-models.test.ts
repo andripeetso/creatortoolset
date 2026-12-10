@@ -6,8 +6,8 @@ import { DRIVER_MODELS, type ProviderInstance } from "../../contracts/providers"
 
 process.env.DATA_DIR = mkdtempSync(path.join(os.tmpdir(), "codex-models-data-"));
 const { pairDevice, reportOf, saveReport } = await import("./devices");
-const { claudeLoginModels, clearClaudeModelsCache, clearOpencodeModelsCache, opencodeLoginModels, parseClaudeInitModels, parseOpencodeModels } = await import("./local-ai");
-const { codexLoginModels, liveModelsFor, modelsFor, parseSettings, reportModelsFor } = await import("./providers");
+const { claudeLoginModels, clearClaudeModelsCache, clearOpencodeModelsCache, opencodeLoginModels, parseAcpCatalogFromSession, parseClaudeInitModelInfo, parseClaudeInitModels, parseOpencodeModels } = await import("./local-ai");
+const { codexLoginModelInfo, codexLoginModels, liveModelsFor, modelsFor, parseSettings, reportModelInfoFor, reportModelsFor } = await import("./providers");
 
 const codex: ProviderInstance = { id: "codex", driver: "codex", name: "Codex", enabled: true };
 let home: string;
@@ -229,11 +229,12 @@ process.exit(1);
 
     const calls = path.join(home, "opencode-fail-calls.txt");
     const bad = path.join(home, "bad-opencode");
-    writeFileSync(bad, `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(calls)}, "1\\n"); process.exit(1);\n`);
+    writeFileSync(bad, `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(calls)}, (process.argv[2] || "") + "\\n"); process.exit(1);\n`);
     chmodSync(bad, 0o755);
     expect(await opencodeLoginModels({ bin: bad })).toEqual([]);
+    // Second call hits the 60 s failure backoff without spawning again
     expect(await opencodeLoginModels({ bin: bad })).toEqual([]);
-    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(["acp", "models"]);
   });
 
   it("validates, trims, and dedupes customModels in parseSettings", () => {
@@ -259,5 +260,113 @@ process.exit(1);
         jobs: {},
       }),
     ).toThrow(/not valid/i);
+  });
+
+  it("parses rich ACP session catalogs, Claude effort capabilities, Codex metadata, and instance curation fields", () => {
+    const acp = parseAcpCatalogFromSession({
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "google-ai-plan/gemini-4-neon",
+          options: [
+            { value: "google-ai-plan/gemini-4-neon", name: "Google AI Ultra plan / Gemini 4 Neon" },
+            { value: "opencode-go/gpt-6-luna", name: "OpenCode Go / GPT-6 Luna" },
+          ],
+        },
+        {
+          id: "effort",
+          category: "thought_level",
+          currentValue: "default",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Xhigh" },
+            { value: "default", name: "Default" },
+          ],
+        },
+        {
+          id: "mode",
+          category: "mode",
+          currentValue: "build",
+          options: [
+            { value: "build", name: "Build" },
+            { value: "plan", name: "Plan" },
+          ],
+        },
+      ],
+    });
+    expect(acp).toEqual([
+      {
+        id: "google-ai-plan/gemini-4-neon",
+        name: "Gemini 4 Neon",
+        subProvider: "Google AI Ultra plan",
+        efforts: ["low", "medium", "high", "xhigh"],
+        modes: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }],
+      },
+      {
+        id: "opencode-go/gpt-6-luna",
+        name: "GPT-6 Luna",
+        subProvider: "OpenCode Go",
+        efforts: ["low", "medium", "high", "xhigh"],
+        modes: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }],
+      },
+    ]);
+
+    expect(
+      parseClaudeInitModelInfo([
+        { value: "opus", resolvedModel: "claude-opus-5-5", supportedEffortLevels: ["low", "medium", "high", "max"] },
+        { value: "haiku", resolvedModel: "claude-haiku-5-5", supportsEffort: false },
+      ]),
+    ).toEqual([
+      { id: "claude-opus-5-5", efforts: ["low", "medium", "high", "max"] },
+      { id: "claude-haiku-5-5", efforts: [] },
+    ]);
+
+    writeFileSync(
+      path.join(home, "models_cache.json"),
+      JSON.stringify({
+        models: [
+          { slug: "gpt-6-luna", visibility: "list", priority: 1, display_name: "GPT-6-Luna", supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }] },
+        ],
+      }),
+    );
+    expect(codexLoginModelInfo()).toEqual([{ id: "gpt-6-luna", name: "GPT-6-Luna", efforts: ["low", "high"] }]);
+
+    const curated = parseSettings({
+      instances: [
+        {
+          id: "opencode",
+          driver: "opencode",
+          name: "OpenCode",
+          enabled: true,
+          mode: "plan",
+          hiddenModels: ["opencode/big-pickle"],
+          favoriteModels: ["google-ai-plan/gemini-4-neon"],
+          modelOrder: ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"],
+        },
+      ],
+      default: { instance: "opencode", model: "google-ai-plan/gemini-4-neon", effort: "high", mode: "plan" },
+      jobs: {},
+    });
+    expect(curated.instances[0]).toMatchObject({
+      mode: "plan",
+      hiddenModels: ["opencode/big-pickle"],
+      favoriteModels: ["google-ai-plan/gemini-4-neon"],
+      modelOrder: ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"],
+    });
+    expect(curated.default.mode).toBe("plan");
+
+    // MacReport modelInfo is preserved across light reports
+    const { device } = pairDevice("alex", "RichMac");
+    saveReport(device.id, {
+      at: Date.now(),
+      drivers: [{ driver: "opencode", installed: true, models: ["google-ai-plan/gemini-4-neon"], modelInfo: acp }],
+      homes: [],
+    });
+    expect(reportModelInfoFor({ id: "oc", driver: "opencode", name: "OpenCode", enabled: true, device: device.id })).toEqual(acp);
+    saveReport(device.id, { at: Date.now() + 1000, drivers: [{ driver: "opencode", installed: true }], homes: [] });
+    expect(reportModelInfoFor({ id: "oc", driver: "opencode", name: "OpenCode", enabled: true, device: device.id })).toEqual(acp);
   });
 });

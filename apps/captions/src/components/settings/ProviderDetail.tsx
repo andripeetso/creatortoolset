@@ -1,11 +1,31 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { ArrowLeft, Check, ChevronDown, Plus, X } from "lucide-react";
-import { DRIVERS, driverFields, ENV_NAME_RE, EFFORTS, MODEL_RE, type Effort, type ProviderCheck, type ProviderInstance } from "@contracts/providers";
+import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Plus, RefreshCw, Star, X } from "lucide-react";
+import {
+  DRIVERS,
+  driverFields,
+  ENV_NAME_RE,
+  MODEL_RE,
+  type Effort,
+  type ModelInfo,
+  type ProviderCheck,
+  type ProviderInstance,
+} from "@contracts/providers";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { effortLabel, groupModelsByProvider, modelChoices, modelName, modelProviderLabel, modelShortName, splitModelId } from "@/lib/providers";
+import { Switch } from "@/components/ui/switch";
+import {
+  effortLabel,
+  groupModelsByProvider,
+  modelChoices,
+  modelDisplayName,
+  modelName,
+  modelSubProvider,
+  orderModelsForInstance,
+  supportedEffortsFor,
+  visibleModelsForPicker,
+} from "@/lib/providers";
 import { fmtAgo } from "./helpers";
 import { cn } from "@/lib/utils";
 import { DriverMark, PROVIDER_ROW, type ProviderStatus } from "./ProviderInstanceCard";
@@ -14,8 +34,8 @@ import { Advanced, RowMenu, Row, SettingsSelect, Status, TextField, saveFailed, 
 
 /**
  * One AI provider's settings: the right half of the Providers panel from `lg`, its own page below it. Rows with a line
- * between them, no cards of their own: Status, Name, Model, Thinking, and Advanced with only the fields the Mac reads
- * for this tool (driverFields). Remove is in the header's menu and asks first.
+ * between them, no cards of their own: Status, Name, Model, Thinking, Mode (when advertised), Models (show/hide,
+ * favorites, ordering, custom IDs, refresh), and Advanced with only the fields the Mac reads for this tool.
  */
 export function ProviderDetail({
   inst,
@@ -24,12 +44,15 @@ export function ProviderDetail({
   checking,
   canTest,
   models,
+  modelInfo,
   selection,
   computers,
   computerNote,
   backTo,
   onChange,
   onTest,
+  onRefreshModels,
+  refreshingModels,
   onSignIn,
   signingIn,
   install,
@@ -45,8 +68,10 @@ export function ProviderDetail({
   canTest: boolean;
   /** the models this AI offers; empty = the tool's own default */
   models: string[];
-  /** the model and thinking level it really runs with (effectiveSelection): the same values the Default row shows */
-  selection: { model: string; effort: Effort };
+  /** rich per-model metadata (names, sub-providers, supported efforts, modes) when known */
+  modelInfo?: ModelInfo[];
+  /** the model, thinking level, and optional mode it really runs with (effectiveSelection) */
+  selection: { model: string; effort: Effort; mode?: string };
   /** the computers this AI can move to (only when it runs on none, or on one that was removed) */
   computers?: Array<{ id: string; name: string }>;
   /** the state of its computer, when that needs saying: "Computer removed" */
@@ -55,6 +80,9 @@ export function ProviderDetail({
   backTo?: string;
   onChange: (patch: Partial<ProviderInstance>) => void;
   onTest: () => void;
+  /** re-probes live models on this provider's computer */
+  onRefreshModels?: () => void;
+  refreshingModels?: boolean;
   /** set only where the Mac app shows this page and the AI is on this Mac: opens the CLI's sign-in in Terminal */
   onSignIn?: () => void;
   /** true while a sign-in flow for this provider is in progress */
@@ -68,6 +96,11 @@ export function ProviderDetail({
 }) {
   const driver = DRIVERS.find((d) => d.id === inst.driver);
   const fields = driverFields(inst.driver);
+  const infoById = new Map((modelInfo ?? []).map((m) => [m.id, m]));
+  const selectedInfo = selection.model ? infoById.get(selection.model) : undefined;
+  const efforts = supportedEffortsFor(selectedInfo);
+  const modes = selectedInfo?.modes ?? modelInfo?.find((m) => m.modes?.length)?.modes ?? [];
+  const showMode = modes.length > 0 || !!selection.mode;
   const testTitle = "Sends one short test question.";
   // what is true when it works: the last test, its model and how long it took
   const answered = check?.ok && !check.note
@@ -82,6 +115,9 @@ export function ProviderDetail({
         onTest();
       },
     },
+    ...(onRefreshModels
+      ? [{ label: "Refresh models", onSelect: onRefreshModels }]
+      : []),
     ...(onDeleteProgram
       ? [{ label: "Delete program", destructive: true, onSelect: onDeleteProgram, confirm: { title: "Delete the Antigravity program?", body: "The downloaded program is deleted from this computer; the sign-in stays.", ok: "Delete" } }]
       : []),
@@ -92,9 +128,6 @@ export function ProviderDetail({
       confirm: { title: `Remove ${inst.name}?`, body: "Its settings are removed from Creator Toolset; its sign-in on the computer stays.", ok: "Remove" },
     },
   ];
-  // one line, always there, so nothing under it moves: what needs the person in its colour, else what is true. Laid out
-  // as a flex row: set in a line of text, the status with its dot is a pixel taller than words alone, and a test
-  // starting or ending moved every row under it by that pixel
   const statusLine = (
     <span className="flex min-w-0">
       {checking ? (
@@ -106,9 +139,10 @@ export function ProviderDetail({
       )}
     </span>
   );
+  const effortChoices = efforts.length ? (efforts.includes(selection.effort) ? efforts : [...efforts, selection.effort]) : [];
+
   return (
     <div className="min-w-0 [&>*+*]:border-t [&>*+*]:border-border/50">
-      {/* as tall as a row of the list beside it, so the first line runs straight across the panel */}
       <div className={cn(PROVIDER_ROW, "flex items-center gap-2.5 px-3 sm:px-4")}>
         {backTo && (
           <Button asChild variant="ghost" size="icon-xs" className="lg:hidden" aria-label="Back to Providers">
@@ -127,7 +161,6 @@ export function ProviderDetail({
         description={statusLine}
         control={
           status.action === "test" ? (
-            // only a failed test offers another here; a working provider shows no button ("Test" is in the menu)
             <Button size="sm" variant="outline" className="min-w-28 justify-center" disabled={!canTest || checking} title={testTitle} onClick={onTest}>
               {checking ? "Testing…" : "Test"}
             </Button>
@@ -170,7 +203,8 @@ export function ProviderDetail({
         control={
           <ModelPicker
             value={selection.model}
-            models={models}
+            models={visibleModelsForPicker(models, inst, [selection.model])}
+            infoById={infoById}
             onChange={(m) => onChange({ model: m })}
           />
         }
@@ -178,23 +212,46 @@ export function ProviderDetail({
       <Row
         title="Thinking"
         control={
-          <SettingsSelect
-            label="Thinking level"
-            value={selection.effort}
-            onValueChange={(e) => onChange({ effort: e as ProviderInstance["effort"] })}
-            options={EFFORTS.map((e) => ({ value: e, label: effortLabel(e) }))}
-          />
+          effortChoices.length > 0 ? (
+            <SettingsSelect
+              label="Thinking level"
+              value={selection.effort}
+              onValueChange={(e) => onChange({ effort: e as ProviderInstance["effort"] })}
+              options={effortChoices.map((e) => ({ value: e, label: effortLabel(e) }))}
+            />
+          ) : (
+            <span className="text-sm text-muted-foreground">None</span>
+          )
         }
       />
-      <ListField
-        title="Custom models"
-        description="Extra model IDs shown in pickers."
-        add="Add model"
-        label="Model ID"
-        valid={MODEL_RE}
-        invalid="A model ID uses letters, digits, ., _, /, : and -."
-        value={inst.customModels ?? []}
-        onCommit={(list) => onChange({ customModels: list.length ? list : undefined })}
+      {showMode && (
+        <Row
+          title="Mode"
+          description="Agent mode used unless a job sets its own."
+          control={
+            <SettingsSelect
+              label="Mode"
+              value={selection.mode || "default"}
+              onValueChange={(m) => onChange({ mode: m === "default" ? "" : m })}
+              options={[
+                { value: "default", label: "Default" },
+                ...modes.map((m) => ({ value: m.id, label: m.label })),
+                ...(selection.mode && !modes.some((m) => m.id === selection.mode)
+                  ? [{ value: selection.mode, label: selection.mode }]
+                  : []),
+              ]}
+            />
+          }
+        />
+      )}
+
+      <ProviderModelsManager
+        inst={inst}
+        models={models}
+        infoById={infoById}
+        onChange={onChange}
+        onRefresh={onRefreshModels}
+        refreshing={refreshingModels}
       />
 
       {/* folded only with three rows or more: one or two are drawn open, as rows of the panel */}
@@ -243,17 +300,28 @@ export function ProviderDetail({
 const Rare = ({ fold, children }: { fold: boolean; children: ReactNode }) => (fold ? <Advanced summary="Advanced">{children}</Advanced> : <>{children}</>);
 
 /**
- * Searchable model picker with sub-provider grouping (for `provider/model` slugs such as OpenCode's) and direct custom
- * model ID entry when the typed value is not in the discovered list.
+ * Searchable model picker with real sub-provider grouping (for `provider/model` slugs such as OpenCode's) and direct
+ * custom model ID entry when the typed value is not in the discovered list.
  */
-function ModelPicker({ value, models, onChange }: { value: string; models: string[]; onChange: (model: string) => void }) {
+function ModelPicker({
+  value,
+  models,
+  infoById,
+  onChange,
+}: {
+  value: string;
+  models: string[];
+  infoById: ReadonlyMap<string, ModelInfo>;
+  onChange: (model: string) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const choices = modelChoices(models, value);
-  const groups = groupModelsByProvider(choices);
+  const groups = groupModelsByProvider(choices, infoById);
   const typed = query.trim();
   const canUseTyped = !!typed && MODEL_RE.test(typed) && !choices.includes(typed);
-  const selectedParts = value ? splitModelId(value) : null;
+  const selectedInfo = value ? infoById.get(value) : undefined;
+  const selectedSub = value ? modelSubProvider(value, selectedInfo) : undefined;
 
   const pick = (next: string) => {
     onChange(next);
@@ -279,10 +347,8 @@ function ModelPicker({ value, models, onChange }: { value: string; models: strin
           <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
             {value ? (
               <>
-                <span className="truncate text-foreground">{modelShortName(value)}</span>
-                {selectedParts?.provider && (
-                  <span className="shrink-0 truncate text-xs text-muted-foreground">{modelProviderLabel(selectedParts.provider)}</span>
-                )}
+                <span className="truncate text-foreground">{modelDisplayName(value, selectedInfo)}</span>
+                {selectedSub && <span className="shrink-0 truncate text-xs text-muted-foreground">{selectedSub}</span>}
               </>
             ) : (
               <span className="truncate text-muted-foreground">Tool default</span>
@@ -304,19 +370,19 @@ function ModelPicker({ value, models, onChange }: { value: string; models: strin
             </CommandGroup>
             {groups.map((g, idx) => (
               <CommandGroup key={g.provider ?? `g-${idx}`} heading={g.label}>
-                {g.models.map((m) => (
-                  <CommandItem
-                    key={m}
-                    value={`${m} ${modelName(m)} ${g.label ?? ""}`}
-                    onSelect={() => pick(m)}
-                  >
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate">{modelShortName(m)}</span>
-                      {g.provider && <span className="truncate font-mono text-[10px] text-muted-foreground">{m}</span>}
-                    </span>
-                    <Check className={cn("size-3.5 shrink-0", value !== m && "invisible")} />
-                  </CommandItem>
-                ))}
+                {g.models.map((m) => {
+                  const info = infoById.get(m);
+                  const display = modelDisplayName(m, info);
+                  return (
+                    <CommandItem key={m} value={`${m} ${display} ${modelName(m)} ${g.label ?? ""}`} onSelect={() => pick(m)}>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate">{display}</span>
+                        {(g.provider || display !== m) && <span className="truncate font-mono text-[10px] text-muted-foreground">{m}</span>}
+                      </span>
+                      <Check className={cn("size-3.5 shrink-0", value !== m && "invisible")} />
+                    </CommandItem>
+                  );
+                })}
               </CommandGroup>
             ))}
             {canUseTyped && (
@@ -331,6 +397,264 @@ function ModelPicker({ value, models, onChange }: { value: string; models: strin
         </Command>
       </PopoverContent>
     </Popover>
+  );
+}
+
+const FILTER_THRESHOLD = 8;
+
+/**
+ * Full model list for a provider: filter, favorite (star), show/hide in pickers (with Hide all / Show all),
+ * reorder, refresh live catalog, and add/remove custom model IDs.
+ */
+function ProviderModelsManager({
+  inst,
+  models,
+  infoById,
+  onChange,
+  onRefresh,
+  refreshing,
+}: {
+  inst: ProviderInstance;
+  models: string[];
+  infoById: ReadonlyMap<string, ModelInfo>;
+  onChange: (patch: Partial<ProviderInstance>) => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
+}) {
+  const [filter, setFilter] = useState("");
+  const [adding, setAdding] = useState(false);
+
+  const customList = inst.customModels ?? [];
+  const customSet = new Set(customList);
+  const favSet = new Set(inst.favoriteModels ?? []);
+  const hiddenSet = new Set((inst.hiddenModels ?? []).filter((m) => !customSet.has(m)));
+  // Keep any starred model that temporarily dropped out of discovery so its star can still be cleared.
+  const allIds = [...new Set([...models, ...customList, ...(inst.favoriteModels ?? [])])];
+  const ordered = orderModelsForInstance(allIds, inst);
+  const discoveredIds = allIds.filter((id) => !customSet.has(id));
+  const allHidden = discoveredIds.length > 0 && discoveredIds.every((id) => hiddenSet.has(id));
+  const favCount = ordered.filter((id) => favSet.has(id)).length;
+  const hiddenCount = discoveredIds.filter((id) => hiddenSet.has(id)).length;
+
+  const showFilter = allIds.length > FILTER_THRESHOLD;
+  const q = filter.trim().toLowerCase();
+  const visible = q
+    ? ordered.filter((id) => {
+        const info = infoById.get(id);
+        const name = modelDisplayName(id, info).toLowerCase();
+        const sub = (modelSubProvider(id, info) ?? "").toLowerCase();
+        return id.toLowerCase().includes(q) || name.includes(q) || sub.includes(q);
+      })
+    : ordered;
+
+  const groupOf = (id: string) => (favSet.has(id) ? "favorite" : hiddenSet.has(id) ? "hidden" : "shown");
+
+  const toggleFavorite = (id: string) => {
+    const next = favSet.has(id) ? (inst.favoriteModels ?? []).filter((m) => m !== id) : [...(inst.favoriteModels ?? []), id];
+    onChange({ favoriteModels: next.length ? next : undefined });
+  };
+
+  const setHidden = (id: string, hide: boolean) => {
+    const next = hide
+      ? [...new Set([...(inst.hiddenModels ?? []), id])]
+      : (inst.hiddenModels ?? []).filter((m) => m !== id);
+    onChange({ hiddenModels: next.length ? next : undefined });
+  };
+
+  const toggleAllHidden = () => {
+    const next = allHidden ? [] : discoveredIds;
+    onChange({ hiddenModels: next.length ? next : undefined });
+  };
+
+  const move = (id: string, dir: -1 | 1) => {
+    const idx = ordered.indexOf(id);
+    const nextIdx = idx + dir;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= ordered.length) return;
+    if (groupOf(ordered[idx]!) !== groupOf(ordered[nextIdx]!)) return;
+    const next = [...ordered];
+    [next[idx], next[nextIdx]] = [next[nextIdx]!, next[idx]!];
+    onChange({ modelOrder: next });
+  };
+
+  const addCustom = (raw: string) => {
+    const slug = raw.trim();
+    if (!slug) return;
+    if (!MODEL_RE.test(slug)) {
+      saveFailed("A model ID uses letters, digits, ., _, /, : and -.");
+      return false;
+    }
+    if (customSet.has(slug)) return true;
+    onChange({ customModels: [...customList, slug] });
+    return true;
+  };
+
+  const removeCustom = (slug: string) => {
+    const nextCustom = customList.filter((m) => m !== slug);
+    const nextFav = (inst.favoriteModels ?? []).filter((m) => m !== slug);
+    const nextOrder = (inst.modelOrder ?? []).filter((m) => m !== slug);
+    onChange({
+      customModels: nextCustom.length ? nextCustom : undefined,
+      ...(inst.favoriteModels ? { favoriteModels: nextFav.length ? nextFav : undefined } : {}),
+      ...(inst.modelOrder ? { modelOrder: nextOrder.length ? nextOrder : undefined } : {}),
+    });
+  };
+
+  const summary = [
+    `${allIds.length} ${allIds.length === 1 ? "model" : "models"}`,
+    favCount > 0 ? `${favCount} ${favCount === 1 ? "favorite" : "favorites"}` : "",
+    hiddenCount > 0 ? `${hiddenCount} hidden` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  return (
+    <Row
+      title="Models"
+      description={allIds.length > 0 ? summary : "Choose which models appear in pickers, or add a model ID."}
+      control={
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onRefresh && (
+            <Button size="sm" variant="ghost" disabled={refreshing} onClick={onRefresh} aria-label="Refresh models" title="Refresh models">
+              <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
+              <span className="hidden sm:inline">{refreshing ? "Refreshing…" : "Refresh"}</span>
+            </Button>
+          )}
+          {discoveredIds.length > 0 && (
+            <Button size="sm" variant="ghost" onClick={toggleAllHidden}>
+              {allHidden ? "Show all" : "Hide all"}
+            </Button>
+          )}
+          <Button size="sm" variant="outline" disabled={customList.length >= 50} onClick={() => setAdding(true)}>
+            <Plus /> Add model
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-2">
+        {showFilter && (
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && filter) {
+                e.stopPropagation();
+                setFilter("");
+              }
+            }}
+            aria-label="Filter models"
+            placeholder="Filter models"
+            spellCheck={false}
+            className="h-8 w-full rounded-md border border-input bg-transparent px-2.5 text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring sm:w-64"
+          />
+        )}
+
+        {adding && (
+          <div className="flex items-center gap-1.5">
+            <input
+              autoFocus
+              aria-label="Model ID"
+              spellCheck={false}
+              className="h-8 w-full rounded-md border border-input bg-transparent px-2.5 font-mono text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive sm:w-64"
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                if (!v) {
+                  setAdding(false);
+                  return;
+                }
+                if (addCustom(v) === false) {
+                  e.target.setAttribute("aria-invalid", "true");
+                  return;
+                }
+                setAdding(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+                if (e.key === "Escape") {
+                  e.currentTarget.value = "";
+                  setAdding(false);
+                }
+              }}
+            />
+            <Button size="xs" variant="ghost" onMouseDown={(e) => e.preventDefault()} onClick={() => setAdding(false)}>
+              Cancel
+            </Button>
+          </div>
+        )}
+
+        {visible.length > 0 && (
+          <div className="max-h-72 overflow-y-auto rounded-md border border-border/50 divide-y divide-border/40">
+            {visible.map((id, idx) => {
+              const info = infoById.get(id);
+              const isCustom = customSet.has(id);
+              const isFav = favSet.has(id);
+              const isHidden = hiddenSet.has(id);
+              const group = groupOf(id);
+              const prev = visible[idx - 1];
+              const startsGroup = !prev || groupOf(prev) !== group;
+              const label = modelDisplayName(id, info);
+              const sub = modelSubProvider(id, info);
+              const noThinking = info?.efforts !== undefined && info.efforts.length === 0;
+              const ordIdx = ordered.indexOf(id);
+              const canUp = !q && !isHidden && ordIdx > 0 && groupOf(ordered[ordIdx - 1]!) === group;
+              const canDown = !q && !isHidden && ordIdx < ordered.length - 1 && groupOf(ordered[ordIdx + 1]!) === group;
+
+              return (
+                <div key={id}>
+                  {startsGroup && (favCount > 0 || hiddenCount > 0) && (
+                    <div className="bg-muted/30 px-2.5 py-1 text-[10px] font-medium text-muted-foreground">
+                      {group === "favorite" ? "Favorites" : group === "hidden" ? "Hidden" : "Shown"}
+                    </div>
+                  )}
+                  <div className={cn("flex items-center gap-2 px-2 py-1.5 text-xs hover:bg-muted/30", isHidden && "opacity-55")}>
+                    <button
+                      type="button"
+                      aria-label={isFav ? `Remove ${id} from favorites` : `Favorite ${id}`}
+                      title={isFav ? "Remove from favorites" : "Add to favorites"}
+                      onClick={() => toggleFavorite(id)}
+                      className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <Star className={cn("size-3.5", isFav && "fill-amber-400 text-amber-400")} />
+                    </button>
+                    <div className="min-w-0 flex-1" title={id}>
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="truncate font-medium text-foreground">{label}</span>
+                        {sub && <span className="shrink-0 truncate text-[11px] text-muted-foreground">{sub}</span>}
+                        {isCustom && <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">Custom</span>}
+                        {noThinking && <span className="shrink-0 text-[10px] text-muted-foreground">No thinking</span>}
+                      </div>
+                      {label !== id && <div className="truncate font-mono text-[10px] text-muted-foreground/80">{id}</div>}
+                    </div>
+                    {!q && !isHidden && (
+                      <div className="flex shrink-0 items-center">
+                        <Button size="icon-xs" variant="ghost" disabled={!canUp} aria-label={`Move ${id} up`} onClick={() => move(id, -1)}>
+                          <ArrowUp className="size-3" />
+                        </Button>
+                        <Button size="icon-xs" variant="ghost" disabled={!canDown} aria-label={`Move ${id} down`} onClick={() => move(id, 1)}>
+                          <ArrowDown className="size-3" />
+                        </Button>
+                      </div>
+                    )}
+                    {isCustom ? (
+                      <Button size="icon-xs" variant="ghost" aria-label={`Remove ${id}`} onClick={() => removeCustom(id)}>
+                        <X className="size-3.5" />
+                      </Button>
+                    ) : (
+                      <Switch
+                        checked={!isHidden}
+                        aria-label={`Show ${id} in pickers`}
+                        onCheckedChange={(checked) => setHidden(id, !checked)}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {q && visible.length === 0 && <p className="text-xs text-muted-foreground">No matching models.</p>}
+      </div>
+    </Row>
   );
 }
 

@@ -4,7 +4,9 @@
  */
 import {
   DRIVER_MODELS,
+  EFFORTS,
   type Effort,
+  type ModelInfo,
   type ProviderCheck,
   type ProviderInstance,
   type ProviderSettings,
@@ -51,6 +53,12 @@ export const checkProvider = (scope: Scope, id: string) =>
   // a test the computer never answers ends here, so "Testing…" is never the resting state
   fetch(`/api/providers/${encodeURIComponent(scope)}/${encodeURIComponent(id)}/check`, { method: "POST", signal: AbortSignal.timeout(90_000) }).then((r) =>
     json<ProviderCheck>(r),
+  );
+
+/** Re-probes a provider's live model catalog (and wakes a paired Mac to report fresh models). */
+export const refreshProviderModels = (scope: Scope, id: string) =>
+  fetch(`/api/providers/${encodeURIComponent(scope)}/${encodeURIComponent(id)}/models/refresh`, { method: "POST", signal: AbortSignal.timeout(30_000) }).then((r) =>
+    json<{ models: string[]; modelInfo: ModelInfo[]; requestedRemote: boolean }>(r),
   );
 
 export const renameDevice = (id: string, name: string) =>
@@ -119,21 +127,83 @@ export function modelName(id: string): string {
   return provider ? `${short} · ${modelProviderLabel(provider)}` : short;
 }
 
-/** Groups model ids by their sub-provider prefix when any contain `/`, preserving order. */
-export function groupModelsByProvider(models: string[]): Array<{ provider?: string; label?: string; models: string[] }> {
-  if (!models.some((m) => splitModelId(m).provider)) return models.length ? [{ models }] : [];
+/** Display name for one model: real reported name when known, else formatted slug without sub-provider prefix. */
+export const modelDisplayName = (id: string, info?: ModelInfo): string => info?.name?.trim() || modelShortName(id);
+
+/** Sub-provider label for one model: real reported sub-provider when known, else formatted prefix before `/`. */
+export function modelSubProvider(id: string, info?: ModelInfo): string | undefined {
+  if (info?.subProvider?.trim()) return info.subProvider.trim();
+  const { provider } = splitModelId(id);
+  return provider ? modelProviderLabel(provider) : undefined;
+}
+
+/** Thinking levels a model offers: `[]` when the model has no thinking control, `["recommended", ...efforts]` when known, else all EFFORTS. */
+export function supportedEffortsFor(info?: ModelInfo): Effort[] {
+  if (!info || info.efforts === undefined) return [...EFFORTS];
+  if (info.efforts.length === 0) return [];
+  return ["recommended", ...info.efforts.filter((e) => e !== "recommended")];
+}
+
+/** Groups model ids by their sub-provider (real metadata when available, else prefix before `/`), preserving order. */
+export function groupModelsByProvider(
+  models: string[],
+  infoById?: ReadonlyMap<string, ModelInfo>,
+): Array<{ provider?: string; label?: string; models: string[] }> {
+  const providerKeyOf = (m: string): { key: string; label?: string } => {
+    const reported = infoById?.get(m)?.subProvider?.trim();
+    const prefix = splitModelId(m).provider;
+    if (reported) return { key: prefix ?? reported.toLowerCase(), label: reported };
+    if (prefix) return { key: prefix, label: modelProviderLabel(prefix) };
+    return { key: "" };
+  };
+  if (!models.some((m) => providerKeyOf(m).key !== "")) return models.length ? [{ models }] : [];
   const groups = new Map<string, { provider?: string; label?: string; models: string[] }>();
   for (const m of models) {
-    const { provider } = splitModelId(m);
-    const key = provider ?? "";
+    const { key, label } = providerKeyOf(m);
     let g = groups.get(key);
     if (!g) {
-      g = provider ? { provider, label: modelProviderLabel(provider), models: [] } : { models: [] };
+      g = key ? { provider: key, label, models: [] } : { models: [] };
       groups.set(key, g);
     }
     g.models.push(m);
   }
   return [...groups.values()];
+}
+
+/** Sorts models into Favorites, Shown, then Hidden, honoring `modelOrder` within each group. */
+export function orderModelsForInstance(
+  models: string[],
+  inst: Pick<ProviderInstance, "favoriteModels" | "hiddenModels" | "modelOrder" | "customModels">,
+): string[] {
+  const fav = new Set(inst.favoriteModels ?? []);
+  const custom = new Set(inst.customModels ?? []);
+  const hidden = new Set((inst.hiddenModels ?? []).filter((m) => !custom.has(m)));
+  const rank = new Map((inst.modelOrder ?? []).map((id, idx) => [id, idx]));
+  const baseIdx = new Map(models.map((id, idx) => [id, idx]));
+  const groupRank = (id: string) => (fav.has(id) ? 0 : hidden.has(id) ? 2 : 1);
+  return [...models].sort((a, b) => {
+    const g = groupRank(a) - groupRank(b);
+    if (g !== 0) return g;
+    const ra = rank.get(a);
+    const rb = rank.get(b);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return (baseIdx.get(a) ?? 0) - (baseIdx.get(b) ?? 0);
+  });
+}
+
+/** Models an instance shows in pickers: omits `hiddenModels` (except custom models and `keep`) and applies favorites + custom ordering. */
+export function visibleModelsForPicker(
+  models: string[],
+  inst: Pick<ProviderInstance, "favoriteModels" | "hiddenModels" | "modelOrder" | "customModels">,
+  keep: string[] = [],
+): string[] {
+  const custom = new Set(inst.customModels ?? []);
+  const kept = new Set(keep.filter(Boolean));
+  const hidden = new Set(inst.hiddenModels ?? []);
+  const filtered = models.filter((m) => !hidden.has(m) || custom.has(m) || kept.has(m));
+  return orderModelsForInstance(filtered, inst);
 }
 
 /** "Claude Opus 5.5 · High" */
@@ -182,13 +252,34 @@ export const modelChoices = (models: string[], current: string): string[] => [..
  * Default's own pick is the Default's (routing uses it); any other AI runs on its own model and effort, falling back to
  * the tool's first model and the Default's effort (server pick(), api/lib/providers.ts).
  */
-export function effectiveSelection(set: ProviderSettings, inst: ProviderInstance, models: string[]): { model: string; effort: Effort } {
-  if (set.default.instance === inst.id) return { model: set.default.model, effort: set.default.effort };
-  return { model: inst.model ?? models[0] ?? "", effort: inst.effort ?? set.default.effort };
+export function effectiveSelection(set: ProviderSettings, inst: ProviderInstance, models: string[]): { model: string; effort: Effort; mode?: string } {
+  if (set.default.instance === inst.id) {
+    const mode = set.default.mode ?? inst.mode;
+    return { model: set.default.model, effort: set.default.effort, ...(mode ? { mode } : {}) };
+  }
+  return { model: inst.model ?? models[0] ?? "", effort: inst.effort ?? set.default.effort, ...(inst.mode ? { mode: inst.mode } : {}) };
 }
 
 /** The device an instance runs on. Missing = none picked: it runs nowhere. */
 export const deviceOf = (inst: ProviderInstance) => inst.device ?? "";
+
+/** Rich model metadata for an instance: the view's live `modelInfo` (keyed by `${scope}:${id}`), else `modelsOf`, plus customModels. */
+export function modelInfoOf(view: ProvidersView, inst: ProviderInstance): ModelInfo[] {
+  const suffix = `:${inst.id}`;
+  const map = view.modelInfo ?? {};
+  const ws = map[`workspace${suffix}`];
+  const ownKey = Object.keys(map).find((k) => k !== `workspace${suffix}` && k.endsWith(suffix));
+  const own = ownKey ? map[ownKey] : undefined;
+  let base: ModelInfo[] | undefined;
+  if (view.workspace?.settings.instances.includes(inst) && ws) base = ws;
+  else if (view.own?.instances.includes(inst) && own) base = own;
+  else base = view.using === "own" ? (own ?? ws) : (ws ?? own);
+  if (!base) base = modelsOf(view, inst).map((id) => ({ id }));
+  if (!inst.customModels?.length) return base;
+  const seen = new Set(base.map((m) => m.id));
+  const extra = inst.customModels.filter((id) => !seen.has(id)).map((id): ModelInfo => ({ id }));
+  return extra.length ? [...base, ...extra] : base;
+}
 
 /** Models offered for an instance: the view's live list (keyed by `${scope}:${id}`), else the driver's fallback, plus customModels. */
 export function modelsOf(view: ProvidersView, inst: ProviderInstance): string[] {

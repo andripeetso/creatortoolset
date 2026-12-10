@@ -13,7 +13,7 @@ import { jobTurn, mintJobToken, revokeJobTokens, touchJobTokens } from "./auth";
 import { announceSoon } from "./lib/announce-soon";
 import { noteFailure } from "./lib/failures";
 import { env, hasTeam, serverKind } from "./lib/env";
-import { instanceIn, limitFallbacks, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
+import { instanceIn, limitFallbacks, MODE_RE, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
 import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keptOpen, MacClaudeError, onAdopt, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
@@ -650,7 +650,9 @@ function readSelection(v: unknown): Selection {
   const x = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
   if (typeof x.instance !== "string" || !x.instance || x.instance.length > 60 || typeof x.model !== "string" || (x.model !== "" && !MODEL_RE.test(x.model)) || !(EFFORTS as readonly unknown[]).includes(x.effort))
     throw new Error("That AI provider is not available: pick another in the message box.");
-  return { instance: x.instance, model: x.model, effort: x.effort as Selection["effort"] };
+  const mode = typeof x.mode === "string" && x.mode.trim() ? x.mode.trim() : undefined;
+  if (mode && !MODE_RE.test(mode)) throw new Error("That AI provider is not available: pick another in the message box.");
+  return { instance: x.instance, model: x.model, effort: x.effort as Selection["effort"], ...(mode ? { mode } : {}) };
 }
 
 /** A picture's file in the Mac's folder: attached/<message id, 8 chars>/NN-<name>.<ext>, the same for the whole chat. */
@@ -2149,7 +2151,7 @@ export async function answerWithTools(
         label: opts.label,
         background: opts.background,
         web: true, // the assistant may search and read the web, as the Workshop's writer does
-        provider: { instance: r.instance.id, driver: r.instance.driver, home: r.instance.home, model: r.selection.model, effort: r.selection.effort, device: r.device, scope: r.scope, ...runFields(r.instance) },
+        provider: { instance: r.instance.id, driver: r.instance.driver, home: r.instance.home, model: r.selection.model, effort: r.selection.effort, device: r.device, scope: r.scope, ...runFields(r.instance, r.selection) },
         mcp: rToken ? { url, token: rToken } : undefined,
         files: opts.files,
         permissionMode,

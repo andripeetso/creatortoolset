@@ -61,7 +61,7 @@ final class MacReportTests: XCTestCase {
         let callsFile = dir.appendingPathComponent("calls.txt")
         let script = """
         #!/bin/sh
-        echo 1 >> "\(callsFile.path)"
+        echo "$1" >> "\(callsFile.path)"
         if [ "$1" = "models" ]; then
           printf 'google-ai-plan/gemini-4-neon\\nopencode-go/gpt-6-luna\\n'
           exit 0
@@ -73,13 +73,78 @@ final class MacReportTests: XCTestCase {
 
         XCTAssertEqual(opencodeModels(binary: fake.path, probe: false), [])
         XCTAssertEqual(opencodeModels(binary: fake.path, probe: true), ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"])
-        // Cached hit skips re-probing
+        // Cached hit skips re-probing (only the initial acp -> models fallback ran)
         XCTAssertEqual(opencodeModels(binary: fake.path, probe: true), ["google-ai-plan/gemini-4-neon", "opencode-go/gpt-6-luna"])
-        let callCount = try String(contentsOf: callsFile, encoding: .utf8).split(whereSeparator: \.isNewline).count
-        XCTAssertEqual(callCount, 1)
+        let invoked = try String(contentsOf: callsFile, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+        XCTAssertEqual(invoked, ["acp", "models"])
 
         // Recording from an ACP session updates the cache immediately
         recordOpencodeModels(binary: fake.path, models: ["anthropic/claude-opus-5-5"])
         XCTAssertEqual(opencodeModels(binary: fake.path, probe: false), ["anthropic/claude-opus-5-5"])
+    }
+
+    func testRichModelCatalogParsersAndRefreshHint() throws {
+        // Codex models_cache.json display_name + supported_reasoning_levels
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("codex-rich-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let codexJson = #"{"models":[{"slug":"gpt-6-luna","visibility":"list","priority":1,"display_name":"GPT-6-Luna","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}]}"#
+        try codexJson.write(to: dir.appendingPathComponent("models_cache.json"), atomically: true, encoding: .utf8)
+        let codexInfo = codexModelInfo(home: dir)
+        XCTAssertEqual(codexInfo.count, 1)
+        XCTAssertEqual(codexInfo[0]["id"] as? String, "gpt-6-luna")
+        XCTAssertEqual(codexInfo[0]["name"] as? String, "GPT-6-Luna")
+        XCTAssertEqual(codexInfo[0]["efforts"] as? [String], ["low", "high"])
+
+        // Claude initialize response supportsEffort: false & supportedEffortLevels
+        let claudeInfo = parseClaudeInitModelInfo([
+            ["value": "opus", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "medium", "high", "max"]],
+            ["value": "haiku", "resolvedModel": "claude-haiku-5-5", "supportsEffort": false],
+        ])
+        XCTAssertEqual(claudeInfo.count, 2)
+        XCTAssertEqual(claudeInfo[0]["efforts"] as? [String], ["low", "medium", "high", "max"])
+        XCTAssertEqual(claudeInfo[1]["efforts"] as? [String], [])
+
+        // ACP session/new rich catalog (OpenCode shape)
+        let acpInfo = acpModelCatalog(from: [
+            "configOptions": [
+                [
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "google-ai-plan/gemini-4-neon",
+                    "options": [["value": "google-ai-plan/gemini-4-neon", "name": "Google AI Ultra plan / Gemini 4 Neon"]],
+                ],
+                [
+                    "id": "effort",
+                    "category": "thought_level",
+                    "currentValue": "default",
+                    "options": [["value": "low", "name": "Low"], ["value": "high", "name": "High"], ["value": "xhigh", "name": "Xhigh"]],
+                ],
+                [
+                    "id": "mode",
+                    "category": "mode",
+                    "currentValue": "build",
+                    "options": [["value": "build", "name": "Build"], ["value": "plan", "name": "Plan"]],
+                ],
+            ],
+        ])
+        XCTAssertEqual(acpInfo.count, 1)
+        XCTAssertEqual(acpInfo[0]["id"] as? String, "google-ai-plan/gemini-4-neon")
+        XCTAssertEqual(acpInfo[0]["name"] as? String, "Gemini 4 Neon")
+        XCTAssertEqual(acpInfo[0]["subProvider"] as? String, "Google AI Ultra plan")
+        XCTAssertEqual(acpInfo[0]["efforts"] as? [String], ["low", "high", "xhigh"])
+        XCTAssertEqual((acpInfo[0]["modes"] as? [[String: String]])?.map { $0["id"] ?? "" }, ["build", "plan"])
+
+        // OpenCode sandbox rules remain enforced on both build and plan when mode is set
+        let rules = acpRules(driver: "opencode", web: false, mode: "plan")
+        let cfg = try XCTUnwrap(rules["OPENCODE_CONFIG_CONTENT"].flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] })
+        XCTAssertEqual(cfg["default_agent"] as? String, "plan")
+        let agents = try XCTUnwrap(cfg["agent"] as? [String: [String: [String: String]]])
+        XCTAssertEqual(agents["plan"]?["permission"]?["*"], "deny")
+        XCTAssertEqual(agents["build"]?["permission"]?["*"], "deny")
+
+        // Relay refreshReport hint
+        XCTAssertTrue(RelayRunner.refreshReportWanted(Data(#"{"refreshReport":true}"#.utf8)))
+        XCTAssertFalse(RelayRunner.refreshReportWanted(Data(#"{"editor":true}"#.utf8)))
     }
 }

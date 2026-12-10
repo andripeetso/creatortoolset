@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { DRIVERS, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type Scope } from "../../contracts/providers";
+import { DRIVERS, EFFORTS, MODE_RE, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope } from "../../contracts/providers";
 import type { DeviceHint } from "../../contracts/devices";
 import { isLimitNotice, limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
 import { env, keepsOverRestart } from "./env";
@@ -79,7 +79,9 @@ export interface MacOpts {
     /** ACP kinds: the launch arguments, the local command for driver "acp", and the program a manual setup gave */
     launchArgs?: string[];
     acp?: AcpCommand;
-    binaryPath?: string; };
+    binaryPath?: string;
+    /** optional agent/session mode id (e.g. "build", "plan") */
+    mode?: string; };
   /** Each tool call as Claude makes it ("Searched the web: …", "Read my-posts/INDEX.md"). */
   onStep?: (label: string) => void;
   /** A Workshop session's folder, kept on the Mac with its Claude session, or an assistant chat's session (any CLI the Mac
@@ -338,6 +340,14 @@ interface Req {
 const reqs = new Map<string, Req>();
 /** the polls waiting for a request, each for its device; `step` asks again whether the hint is due (a poll that listed editor kinds) */
 let waiters: Array<{ device: string; fn: (r: Req | DeviceHint | null) => void; step?: () => Promise<DeviceHint | null> }> = [];
+const reportRefreshers = new Set<(device: string) => boolean>();
+
+/** Wakes a paired Mac's long poll (or queues for its next poll) so it re-probes CLIs and posts a fresh MacReport. */
+export function requestDeviceReport(device: string): boolean {
+  let woke = false;
+  for (const fn of reportRefreshers) if (fn(device)) woke = true;
+  return woke;
+}
 
 /** A step a device may claim was queued (a cut-out, lib/cutouts.ts): each held poll that listed editor kinds is asked again and answered with the hint when it is due. */
 export async function wakeEditorPolls(): Promise<void> {
@@ -642,6 +652,20 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     await next();
   });
 
+  const pendingReportRefresh = new Set<string>();
+  const takeReportRefresh = (device: string): boolean => pendingReportRefresh.delete(device);
+  /** Requests a connected Mac to re-probe its CLIs/models and post a fresh report now. */
+  reportRefreshers.add((device: string) => {
+    const idx = waiters.findIndex((w) => w.device === device);
+    if (idx >= 0) {
+      const [w] = waiters.splice(idx, 1);
+      w!.fn({ refreshReport: true });
+      return true;
+    }
+    pendingReportRefresh.add(device);
+    return false;
+  });
+
   /** A waiting request for this device, or 204 after 25 s. A relay that sends {blobs: true} keeps big files itself (packFor);
    *  one that sends {sessions: true} keeps an assistant chat's session for every CLI it runs (keepsSessions). */
   app.post("/wait", async (c) => {
@@ -656,6 +680,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const step = "editor" in b || "work" in b ? await editorWaits?.(device, b.editor, b.work) : null;
     const queued = next(device);
     if (queued) return c.json(packFor(claim(queued), keeps));
+    if (takeReportRefresh(device)) return c.json({ refreshReport: true } satisfies DeviceHint);
     if (step) return c.json(step);
     const got = await new Promise<Req | DeviceHint | null>((resolve) => {
       const signal = c.req.raw?.signal;
@@ -827,12 +852,50 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
       }
       return seen.size ? [...seen] : undefined;
     };
-    const withModels = <T extends { models?: unknown }>(rows: T[]) =>
+    const cleanModelInfo = (x: unknown): ModelInfo[] | undefined => {
+      if (!Array.isArray(x)) return undefined;
+      const explicitEfforts = new Set<string>(EFFORTS.filter((e) => e !== "recommended"));
+      const seen = new Set<string>();
+      const out: ModelInfo[] = [];
+      for (const raw of x) {
+        if (!raw || typeof raw !== "object") continue;
+        const o = raw as Record<string, unknown>;
+        const id = typeof o.id === "string" ? o.id.trim() : "";
+        if (!MODEL_RE.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        const entry: ModelInfo = { id };
+        if (typeof o.name === "string" && o.name.trim()) entry.name = o.name.trim().slice(0, 80);
+        if (typeof o.subProvider === "string" && o.subProvider.trim()) entry.subProvider = o.subProvider.trim().slice(0, 80);
+        if (Array.isArray(o.efforts)) {
+          entry.efforts = [...new Set(o.efforts.filter((e): e is Effort => typeof e === "string" && explicitEfforts.has(e)))];
+        }
+        if (Array.isArray(o.modes)) {
+          const seenMode = new Set<string>();
+          const modes: ModelMode[] = [];
+          for (const m of o.modes) {
+            if (!m || typeof m !== "object") continue;
+            const mo = m as Record<string, unknown>;
+            const mid = typeof mo.id === "string" ? mo.id.trim() : "";
+            if (!MODE_RE.test(mid) || seenMode.has(mid)) continue;
+            seenMode.add(mid);
+            modes.push({ id: mid, label: (typeof mo.label === "string" && mo.label.trim() ? mo.label.trim() : mid).slice(0, 60) });
+            if (modes.length >= 16) break;
+          }
+          if (modes.length > 1) entry.modes = modes;
+        }
+        if (o.legacy === true) entry.legacy = true;
+        out.push(entry);
+        if (out.length >= 200) break;
+      }
+      return out.length ? out : undefined;
+    };
+    const withModels = <T extends { models?: unknown; modelInfo?: unknown }>(rows: T[]) =>
       rows.map((row) => {
         if (!row || typeof row !== "object") return row;
-        const { models: raw, ...rest } = row;
-        const models = cleanModels(raw);
-        return (models ? { ...rest, models } : rest) as T;
+        const { models: raw, modelInfo: rawInfo, ...rest } = row;
+        const modelInfo = cleanModelInfo(rawInfo);
+        const models = cleanModels(raw) ?? modelInfo?.map((m) => m.id);
+        return { ...rest, ...(models ? { models } : {}), ...(modelInfo ? { modelInfo } : {}) } as T;
       });
     const machine = parseMachine(b.machine);
     const r: MacReport = { at: Date.now(), drivers: withModels(list(b.drivers)), homes: withModels(list(b.homes)), ...(machine ? { machine } : {}) };
@@ -893,7 +956,7 @@ const pack = (r: Req) => ({
   user: wellFormed(r.user),
   web: r.web,
   ...(r.files ? { files: Object.fromEntries(Object.entries(r.files).map(([k, v]) => [wellFormed(k), wellFormed(v)])) } : {}),
-  ...(r.provider ? { instance: r.provider.instance, driver: r.provider.driver, ...(r.provider.effort !== "recommended" ? { effort: r.provider.effort } : {}), ...(r.provider.home ? { home: r.provider.home } : {}), ...(r.provider.scope ? { scope: r.provider.scope } : {}), ...(r.provider.baseUrl ? { baseUrl: r.provider.baseUrl } : {}), ...(r.provider.envNames?.length ? { envNames: r.provider.envNames } : {}), ...(r.provider.launchArgs?.length ? { launchArgs: r.provider.launchArgs } : {}), ...(r.provider.acp ? { acp: r.provider.acp } : {}), ...(r.provider.binaryPath ? { binaryPath: r.provider.binaryPath } : {}) } : {}),
+  ...(r.provider ? { instance: r.provider.instance, driver: r.provider.driver, ...(r.provider.effort !== "recommended" ? { effort: r.provider.effort } : {}), ...(r.provider.mode ? { mode: r.provider.mode } : {}), ...(r.provider.home ? { home: r.provider.home } : {}), ...(r.provider.scope ? { scope: r.provider.scope } : {}), ...(r.provider.baseUrl ? { baseUrl: r.provider.baseUrl } : {}), ...(r.provider.envNames?.length ? { envNames: r.provider.envNames } : {}), ...(r.provider.launchArgs?.length ? { launchArgs: r.provider.launchArgs } : {}), ...(r.provider.acp ? { acp: r.provider.acp } : {}), ...(r.provider.binaryPath ? { binaryPath: r.provider.binaryPath } : {}) } : {}),
   ...(r.model || r.provider ? { model: askedModel(r) } : {}),
   ...(r.session ? { session: r.session.key, ...(r.session.chat ? { chat: true } : {}), ...(r.session.resume ? { resume: r.session.resume, ...(r.session.fork ? { fork: true } : {}) } : {}) } : {}),
   ...(r.mcp ? { mcp: r.mcp } : {}),

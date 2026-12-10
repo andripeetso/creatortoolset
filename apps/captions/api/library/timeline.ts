@@ -173,7 +173,7 @@ export function antigravityRoute(actor: string | null): ProviderOpts | null {
         label: AGY_LABEL,
         background: true,
         once: true,
-        provider: { instance: inst.id, driver: inst.driver, home: inst.home, model: r.selection.model, effort: r.selection.effort, device: r.device, scope: r.scope, ...runFields(inst) },
+        provider: { instance: inst.id, driver: inst.driver, home: inst.home, model: r.selection.model, effort: r.selection.effort, device: r.device, scope: r.scope, ...runFields(inst, r.selection) },
       },
     };
   }

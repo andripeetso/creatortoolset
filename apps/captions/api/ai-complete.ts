@@ -184,7 +184,7 @@ export function aiFor(
     mac: {
       label,
       ...(lightweight ? { background: true } : {}),
-      provider: { instance: instance.id, driver: instance.driver, home: instance.home, model: selection.model, effort, device: r.device, scope: r.scope, ...runFields(instance) },
+      provider: { instance: instance.id, driver: instance.driver, home: instance.home, model: selection.model, effort, device: r.device, scope: r.scope, ...runFields(instance, selection) },
     },
   };
 }

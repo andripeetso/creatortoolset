@@ -84,6 +84,8 @@ export const launchArgsAllowed = (driver: Driver): boolean => isAcpDriver(driver
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 /** a model id (including provider-prefixed slugs like provider/model or provider/model:variant) */
 export const MODEL_RE = /^[A-Za-z0-9._/:-]{1,80}$/;
+/** an agent/session mode id advertised by an ACP or CLI provider (e.g. "build", "plan") */
+export const MODE_RE = /^[A-Za-z0-9._:-]{1,40}$/;
 /** Matches a check failure caused by missing sign-in (CLI login prompts or Antigravity "Authentication required"). */
 export const SIGN_IN_ERROR_RE = /sign in|signed in|log ?in|login|authenticat/i;
 
@@ -104,6 +106,25 @@ export const EFFORTS = ["recommended", "low", "medium", "high", "xhigh", "max"] 
 export type Effort = (typeof EFFORTS)[number];
 export const DEFAULT_EFFORT: Effort = "recommended";
 
+/** One advertised agent/session mode (e.g. OpenCode's Build / Plan or an ACP session mode). */
+export interface ModelMode {
+  id: string;
+  label: string;
+}
+
+/** Rich metadata for one model reported by a CLI or ACP agent; optional fields fall back to slug formatting and defaults. */
+export interface ModelInfo {
+  id: string;
+  name?: string;
+  subProvider?: string;
+  /** Explicit thinking levels this model supports (excluding "recommended"); empty array = no thinking control; absent = unknown */
+  efforts?: Effort[];
+  /** Session/agent modes advertised alongside this model */
+  modes?: ModelMode[];
+  /** Deprecated or superseded model, tucked under a collapsible Older section in pickers */
+  legacy?: boolean;
+}
+
 export interface ProviderInstance {
   /** "claude_work", "codex"… stable: jobs point at it */
   id: string;
@@ -121,11 +142,18 @@ export interface ProviderInstance {
   launchArgs?: string[];
   /** names of environment variables passed to the CLI; their values stay on the Mac, never here (see driverFields) */
   envNames?: string[];
-  /** this provider's model and thinking level: used when it is picked with no model of its own (see addInstanceTo) */
+  /** this provider's model, thinking level, and optional agent/session mode */
   model?: string;
   effort?: Effort;
+  mode?: string;
   /** extra model ids added by the person for this provider, shown alongside discovered models in pickers */
   customModels?: string[];
+  /** discovered model ids hidden from pickers (still editable in Settings → Providers) */
+  hiddenModels?: string[];
+  /** starred model ids pinned to Favorites and the top of pickers */
+  favoriteModels?: string[];
+  /** optional custom display order of model ids within Favorites and Shown */
+  modelOrder?: string[];
   /** driver "acp": the command that starts the ACP agent on the Mac (the other ACP kinds start their own default command) */
   acp?: AcpCommand;
   /** the API endpoint the CLI sends its requests to (ANTHROPIC_BASE_URL). Only a plug-in's own instance sets it; the settings page never does, and parseSettings drops it. */
@@ -146,6 +174,8 @@ export interface Selection {
   instance: string;
   model: string;
   effort: Effort;
+  /** optional agent/session mode id (e.g. "build", "plan") when the provider/model offers modes */
+  mode?: string;
 }
 
 /**
@@ -241,8 +271,8 @@ export interface Device {
 /** What the Mac app found on the Mac (the Mac relay `report`, hourly and at start). */
 export interface MacReport {
   at: number;
-  /** `signedIn` and `plan`: what the CLI itself says (`claude auth status --json`: its subscriptionType and planTier; `codex login status`), never read from its files. `models`: the live model ids the CLI or ACP agent reported for this Mac. */
-  drivers: Array<{ driver: Driver; installed: boolean; version?: string; path?: string; signedIn?: boolean; plan?: string; models?: string[] }>;
+  /** `signedIn` and `plan`: what the CLI itself says (`claude auth status --json`: its subscriptionType and planTier; `codex login status`), never read from its files. `models`: the live model ids the CLI or ACP agent reported for this Mac; `modelInfo`: rich metadata when available. */
+  drivers: Array<{ driver: Driver; installed: boolean; version?: string; path?: string; signedIn?: boolean; plan?: string; models?: string[]; modelInfo?: ModelInfo[] }>;
   /** config folders found for a driver, e.g. ~/.claude-work, with each login's live models when known */
   homes: Array<{
     driver: Driver;
@@ -250,6 +280,7 @@ export interface MacReport {
     /** a Claude folder whose settings.json sets a custom API endpoint (ANTHROPIC_BASE_URL); only the yes or no is sent, never the URL or token */
     customEndpoint?: boolean;
     models?: string[];
+    modelInfo?: ModelInfo[];
   }>;
   /** the computer itself: what it is and how busy it was when it reported */
   machine?: Machine;
@@ -475,6 +506,8 @@ export interface ProvidersView {
   /** by `${scope}:${instanceId}` */
   checks: Record<string, ProviderCheck>;
   models: Record<string, string[]>;
+  /** Rich per-model metadata (display name, sub-provider, supported efforts, modes, legacy flag) by `${scope}:${instanceId}`. */
+  modelInfo?: Record<string, ModelInfo[]>;
   /**
    * this account's usage (admins: the workspace's too), 90 days by hour (UTC). `workspace`: the Workshop workspace the
    * calls ran in, by its id; absent for calls made in none and for all recorded before 2026-11-16. `model` and the token

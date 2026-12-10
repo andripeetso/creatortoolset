@@ -1,11 +1,11 @@
 import { Hono } from "hono";
-import type { ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope } from "../contracts/providers";
+import type { ModelInfo, ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope } from "../contracts/providers";
 import type { AuthVars } from "./auth";
 import { limitLine } from "../contracts/plans";
 import { TEAM_AI_TOOLS } from "../contracts/workspaces";
-import { MacClaudeError, streamMacClaude, macUsageLines } from "./lib/mac-claude";
+import { MacClaudeError, requestDeviceReport, streamMacClaude, macUsageLines } from "./lib/mac-claude";
 import { forViewer, isOnline, listDevices } from "./lib/devices";
-import { deviceIdOf, driverCatalog, dropOwnSettings, instanceIn, liveModelsFor, ownSettings, parseSettings, providerChecks, providerSettings, recordCheck, routeFor, runFields, saveSettings } from "./lib/providers";
+import { deviceIdOf, driverCatalog, dropOwnSettings, instanceIn, liveModelInfoFor, liveModelsFor, ownSettings, parseSettings, providerChecks, providerSettings, recordCheck, routeFor, runFields, saveSettings } from "./lib/providers";
 import { limitsFor, type LimitRef } from "./lib/limits";
 import { hasTeam } from "./lib/env";
 import { budgetLeft, spentThisMonth } from "./lib/workspaces";
@@ -57,9 +57,11 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
     ...(own?.instances ?? []).map((i): [string, ProviderInstance] => [`${u.username}:${i.id}`, i]),
     ...(seesWorkspace ? ws.instances.map((i): [string, ProviderInstance] => [`workspace:${i.id}`, i]) : []),
   ];
-  const models: Record<string, string[]> = Object.fromEntries(
-    await Promise.all(modelEntries.map(async ([k, i]) => [k, await liveModelsFor(i, { allowServerLocal: admin })] as const)),
+  const resolvedModels = await Promise.all(
+    modelEntries.map(async ([k, i]) => [k, await liveModelInfoFor(i, { allowServerLocal: admin })] as const),
   );
+  const models: Record<string, string[]> = Object.fromEntries(resolvedModels.map(([k, info]) => [k, info.map((m) => m.id)]));
+  const modelInfo: Record<string, ModelInfo[]> = Object.fromEntries(resolvedModels);
 
   // only existing instances (never removed ones); disabled instances drop any plan-limit note so the top bar stays quiet
   const mem = providerChecks();
@@ -106,7 +108,7 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   const left = admin ? null : budgetLeft(u.username);
   const teamAi = left === null ? null : { budgetUsd: left + spentThisMonth(u.username), spentUsd: spentThisMonth(u.username), left, ready: hasTeam() && TEAM_AI_TOOLS.some((t) => !!teamAiKey(u.username, t).key) };
 
-  return { workspace, own: own && forPage(own), using, devices, checks, models, usage, limits, teamAi };
+  return { workspace, own: own && forPage(own), using, devices, checks, models, modelInfo, usage, limits, teamAi };
 }
 
 const findAdmin = (owner: string) => findUser(owner)?.role === "admin";
@@ -179,4 +181,17 @@ providersApp.post("/:scope/:id/check", async (c) => {
   if (!inst) return c.json({ error: "Provider not found" }, 404);
   const s = scope === "workspace" ? providerSettings() : ownSettings(scope);
   return c.json(await checkInstance(scope, inst, s));
+});
+
+/** Re-probes a provider's live models (local probe on This Mac, and wakes a remote paired Mac to re-report). */
+providersApp.post("/:scope/:id/models/refresh", async (c) => {
+  const u = c.get("user");
+  const scope = c.req.param("scope");
+  if (scope !== u.username && u.role !== "admin") return c.json({ error: "Admins only, or your own providers" }, 403);
+  const inst = instanceIn(scope, c.req.param("id"));
+  if (!inst) return c.json({ error: "Provider not found" }, 404);
+  const device = deviceIdOf(inst);
+  const requestedRemote = !!device && requestDeviceReport(device);
+  const info = await liveModelInfoFor(inst, { force: true, allowServerLocal: scope === "workspace" || findAdmin(scope) });
+  return c.json({ models: info.map((m) => m.id), modelInfo: info, requestedRemote });
 });

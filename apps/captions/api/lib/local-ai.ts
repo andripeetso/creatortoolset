@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult } from "../../contracts/local-ai";
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
-import { addInstanceTo, DRIVERS, MODEL_RE, type Driver, type ProviderInstance } from "../../contracts/providers";
+import { addInstanceTo, DRIVERS, EFFORTS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
 import { checkInstance } from "../providers";
 import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveSettings } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
@@ -788,39 +788,59 @@ export function folderEnv(id: Driver, home: string | undefined, env: NodeJS.Proc
   return home ? { ...rest, [name]: home } : rest;
 }
 
+const EXPLICIT_EFFORTS = new Set<string>(EFFORTS.filter((e) => e !== "recommended"));
+const mapEffortToken = (raw: string): Effort | null => {
+  const s = raw.trim().toLowerCase();
+  if (s === "extra_high" || s === "extra-high") return "xhigh";
+  return EXPLICIT_EFFORTS.has(s) ? (s as Effort) : null;
+};
+
 /**
- * Model ids from Claude Code's `initialize` control response (`response.models`).
- * Claude Code returns one entry per alias (`value` like `"default"`, `"opus"`, `"sonnet"`, `"haiku"`) with
- * `resolvedModel` holding the real model id. Prefer alias entries with a `resolvedModel` so the picker tracks the
- * account's current models; if none exist (custom gateway or older CLI), fall back to distinct `resolvedModel || value`.
+ * Rich model entries from Claude Code's `initialize` control response (`response.models`).
+ * Prefers alias entries (`value === "default" || value !== resolvedModel`) with a `resolvedModel`;
+ * captures displayName and supportedEffortLevels/supportsEffort when present.
  */
-export function parseClaudeInitModels(list: unknown): string[] {
+export function parseClaudeInitModelInfo(list: unknown): ModelInfo[] {
   if (!Array.isArray(list)) return [];
   const entries = list.filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
-  const seen = new Set<string>();
-  const add = (v: unknown) => {
-    const s = typeof v === "string" ? v.trim() : "";
-    if (s && s !== "default" && !seen.has(s)) seen.add(s);
+  const byId = new Map<string, ModelInfo>();
+  const add = (idRaw: unknown, m: Record<string, unknown>) => {
+    const id = typeof idRaw === "string" ? idRaw.trim() : "";
+    if (!id || id === "default" || byId.has(id)) return;
+    const info: ModelInfo = { id };
+    const dn = typeof m.displayName === "string" ? m.displayName.trim() : "";
+    if (dn && !/^(default|opus|sonnet|haiku|recommended)/i.test(dn)) info.name = dn.slice(0, 80);
+    if (m.supportsEffort === false) {
+      info.efforts = [];
+    } else if (Array.isArray(m.supportedEffortLevels)) {
+      const levels = [...new Set(m.supportedEffortLevels.map((x) => (typeof x === "string" ? mapEffortToken(x) : null)).filter((x): x is Effort => x !== null))];
+      if (levels.length) info.efforts = levels;
+    }
+    byId.set(id, info);
   };
   for (const m of entries) {
     const val = typeof m.value === "string" ? m.value.trim() : "";
     const res = typeof m.resolvedModel === "string" ? m.resolvedModel.trim() : "";
-    if (val && res && (val === "default" || val !== res)) add(res);
+    if (val && res && (val === "default" || val !== res)) add(res, m);
   }
-  if (seen.size > 0) return [...seen];
+  if (byId.size > 0) return [...byId.values()];
   for (const m of entries) {
     const res = typeof m.resolvedModel === "string" ? m.resolvedModel.trim() : "";
     const val = typeof m.value === "string" ? m.value.trim() : "";
-    add(res || val);
+    add(res || val, m);
   }
-  return [...seen];
+  return [...byId.values()];
+}
+
+export function parseClaudeInitModels(list: unknown): string[] {
+  return parseClaudeInitModelInfo(list).map((m) => m.id);
 }
 
 const CLAUDE_MODELS_TTL_MS = 5 * 60_000;
 const CLAUDE_MODELS_PROBE_MS = 8_000;
 const CLAUDE_MODELS_FAIL_BACKOFF_MS = 60_000;
-const claudeModelCache = new Map<string, { bin: string; changed: number; at: number; models: string[] }>();
-const claudeModelInflight = new Map<string, Promise<string[]>>();
+const claudeModelCache = new Map<string, { bin: string; changed: number; at: number; info: ModelInfo[] }>();
+const claudeModelInflight = new Map<string, Promise<ModelInfo[]>>();
 const claudeModelFailedAt = new Map<string, number>();
 
 export function clearClaudeModelsCache(home?: string): void {
@@ -833,41 +853,50 @@ export function clearClaudeModelsCache(home?: string): void {
   }
 }
 
+/** Last live Claude model info read on this Mac for `home` (sync; empty when not read yet). */
+export function claudeModelInfoCached(home?: string): ModelInfo[] {
+  return claudeModelCache.get(home ?? "")?.info ?? [];
+}
+
 /** Last live Claude model list read on this Mac for `home` (sync; empty when not read yet). */
 export function claudeModelsCached(home?: string): string[] {
-  return claudeModelCache.get(home ?? "")?.models ?? [];
+  return claudeModelInfoCached(home).map((m) => m.id);
 }
 
 /**
- * The models Claude Code's own `initialize` handshake reports for `home` on this Mac. Cached 5 min per
+ * Rich models Claude Code's own `initialize` handshake reports for `home` on this Mac. Cached 5 min per
  * (binary mtime, home), deduplicated across concurrent callers, with a 60 s backoff after failed probes. No prompt is sent (0 tokens).
  */
-export async function claudeLoginModels(home?: string, opts: { force?: boolean; bin?: string } = {}): Promise<string[]> {
+export async function claudeLoginModelInfo(home?: string, opts: { force?: boolean; bin?: string } = {}): Promise<ModelInfo[]> {
   const bin = opts.bin ?? (await binFor("claude"));
   if (!bin) return [];
   const key = home ?? "";
   const changed = changedAt(bin);
   const hit = claudeModelCache.get(key);
-  if (!opts.force && hit && hit.bin === bin && hit.changed === changed && Date.now() - hit.at < CLAUDE_MODELS_TTL_MS) return hit.models;
+  if (!opts.force && hit && hit.bin === bin && hit.changed === changed && Date.now() - hit.at < CLAUDE_MODELS_TTL_MS) return hit.info;
   const failedAt = claudeModelFailedAt.get(key);
-  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < CLAUDE_MODELS_FAIL_BACKOFF_MS) return hit?.models ?? [];
+  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < CLAUDE_MODELS_FAIL_BACKOFF_MS) return hit?.info ?? [];
   const live = claudeModelInflight.get(key);
   if (live) return live;
-  const probeRun = probeClaudeModels(bin, home)
-    .then((models) => {
-      if (models.length) {
+  const probeRun = probeClaudeModelInfo(bin, home)
+    .then((info) => {
+      if (info.length) {
         claudeModelFailedAt.delete(key);
-        claudeModelCache.set(key, { bin, changed, at: Date.now(), models });
+        claudeModelCache.set(key, { bin, changed, at: Date.now(), info });
       } else {
         claudeModelFailedAt.set(key, Date.now());
       }
-      return models.length ? models : (hit?.models ?? []);
+      return info.length ? info : (hit?.info ?? []);
     })
     .finally(() => {
       if (claudeModelInflight.get(key) === probeRun) claudeModelInflight.delete(key);
     });
   claudeModelInflight.set(key, probeRun);
   return probeRun;
+}
+
+export async function claudeLoginModels(home?: string, opts: { force?: boolean; bin?: string } = {}): Promise<string[]> {
+  return (await claudeLoginModelInfo(home, opts)).map((m) => m.id);
 }
 
 /** String env overrides from `<home>/settings.json`'s `env` object (mirrors apps/mac ClaudeRequest.swift `homeEnv`). */
@@ -885,10 +914,10 @@ function claudeHomeEnv(home: string): Record<string, string> {
   }
 }
 
-function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
+function probeClaudeModelInfo(bin: string, home?: string): Promise<ModelInfo[]> {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (models: string[]) => {
+    const finish = (info: ModelInfo[]) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -897,7 +926,7 @@ function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
       } catch {
         // already exited
       }
-      resolve(models);
+      resolve(info);
     };
     const env: NodeJS.ProcessEnv = { ...process.env, PATH: toolPath(bin) };
     for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CONFIG_DIR"]) delete env[k];
@@ -923,7 +952,7 @@ function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
         try {
           const msg = JSON.parse(line) as { type?: string; response?: { request_id?: string; response?: { models?: unknown } } };
           if (msg.type === "control_response" && msg.response?.request_id === "ct-models") {
-            finish(parseClaudeInitModels(msg.response?.response?.models));
+            finish(parseClaudeInitModelInfo(msg.response?.response?.models));
             return;
           }
         } catch {
@@ -938,11 +967,153 @@ function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
   });
 }
 
+/** Extracts flat `{ value, name }` select options from an ACP configOption's `options` (flat or grouped). */
+function flattenAcpSelect(raw: unknown): Array<{ value: string; name?: string; group?: string }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ value: string; name?: string; group?: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.value === "string") {
+      out.push({ value: o.value, name: typeof o.name === "string" ? o.name : undefined });
+    } else if (Array.isArray(o.options)) {
+      const group = typeof o.name === "string" ? o.name : typeof o.group === "string" ? o.group : undefined;
+      for (const nested of o.options) {
+        if (!nested || typeof nested !== "object") continue;
+        const n = nested as Record<string, unknown>;
+        if (typeof n.value === "string") out.push({ value: n.value, name: typeof n.name === "string" ? n.name : undefined, group });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Parses an ACP `session/new` result into rich `ModelInfo[]`: model ids, display names, sub-provider labels (splitting
+ * `"Google AI Ultra plan / Gemini 4 Neon"` when the id is `provider/model`), advertised thinking levels, and modes.
+ */
+export function parseAcpCatalogFromSession(created: unknown): ModelInfo[] {
+  if (!created || typeof created !== "object") return [];
+  const res = created as Record<string, unknown>;
+  const opts = Array.isArray(res.configOptions) ? res.configOptions.filter((x): x is Record<string, unknown> => !!x && typeof x === "object") : [];
+  const findOpt = (cats: string[], ids: string[]) =>
+    opts.find((o) => typeof o.category === "string" && cats.includes(o.category.toLowerCase())) ??
+    opts.find((o) => typeof o.id === "string" && ids.includes(o.id.toLowerCase()));
+
+  const thoughtOpt = findOpt(["thought_level", "thinking"], ["thinking_level", "thought_level", "reasoning_effort", "effort"]);
+  const efforts = thoughtOpt
+    ? [...new Set(flattenAcpSelect(thoughtOpt.options).map((o) => mapEffortToken(o.value)).filter((x): x is Effort => x !== null))]
+    : undefined;
+
+  const modeOpt = findOpt(["mode"], ["mode", "agent"]);
+  const modesRaw = modeOpt
+    ? flattenAcpSelect(modeOpt.options)
+    : Array.isArray((res.modes as Record<string, unknown> | undefined)?.availableModes)
+      ? ((res.modes as Record<string, unknown>).availableModes as Array<Record<string, unknown>>)
+          .filter((m) => m && typeof m.id === "string")
+          .map((m) => ({ value: m.id as string, name: typeof m.name === "string" ? m.name : undefined }))
+      : [];
+  const modes: ModelMode[] = [];
+  const seenMode = new Set<string>();
+  for (const m of modesRaw) {
+    const id = m.value.trim();
+    if (!id || !MODE_RE.test(id) || seenMode.has(id)) continue;
+    seenMode.add(id);
+    modes.push({ id, label: (m.name?.trim() || id).slice(0, 60) });
+    if (modes.length >= 16) break;
+  }
+
+  const modelOpt = findOpt(["model"], ["model"]);
+  const rawModels = modelOpt
+    ? flattenAcpSelect(modelOpt.options)
+    : Array.isArray((res.models as Record<string, unknown> | undefined)?.availableModels)
+      ? ((res.models as Record<string, unknown>).availableModels as Array<Record<string, unknown>>)
+          .filter((m) => m && typeof m.modelId === "string")
+          .map((m) => ({ value: m.modelId as string, name: typeof m.name === "string" ? m.name : undefined, group: undefined as string | undefined }))
+      : [];
+
+  const seen = new Set<string>();
+  const out: ModelInfo[] = [];
+  for (const item of rawModels) {
+    const id = item.value.trim();
+    if (!id || !MODEL_RE.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    const info: ModelInfo = { id };
+    const rawName = item.name?.trim() ?? "";
+    if (rawName && rawName !== id) {
+      const sep = id.includes("/") ? rawName.indexOf(" / ") : -1;
+      if (sep > 0) {
+        info.subProvider = rawName.slice(0, sep).trim().slice(0, 80);
+        info.name = rawName.slice(sep + 3).trim().slice(0, 80);
+      } else {
+        info.name = rawName.slice(0, 80);
+      }
+    }
+    if (!info.subProvider && item.group?.trim()) info.subProvider = item.group.trim().slice(0, 80);
+    if (efforts && efforts.length) info.efforts = efforts;
+    if (modes.length > 1) info.modes = modes;
+    out.push(info);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+/** Probes an ACP stdio agent via `initialize` + `session/new` (no prompt, 0 tokens) and returns its rich model catalog. */
+export function probeAcpCatalog(bin: string, args: string[], timeoutMs = 6_000): Promise<ModelInfo[]> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (info: ModelInfo[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+        // already exited
+      }
+      resolve(info);
+    };
+    const child = spawn(bin, args, { env: { ...process.env, PATH: toolPath(bin) }, stdio: ["pipe", "pipe", "ignore"] });
+    const timer = setTimeout(() => finish([]), timeoutMs);
+    let buf = "";
+    const send = (msg: unknown) => {
+      try {
+        child.stdin?.write(`${JSON.stringify(msg)}\n`);
+      } catch {
+        finish([]);
+      }
+    };
+    child.stdout?.on("data", (d: Buffer) => {
+      buf += d.toString();
+      for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: unknown };
+          if (msg.id === 1) {
+            if (msg.error) return finish([]);
+            send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: os.tmpdir(), mcpServers: [] } });
+          } else if (msg.id === 2) {
+            return finish(msg.result ? parseAcpCatalogFromSession(msg.result) : []);
+          }
+        } catch {
+          // ignore non-JSON lines
+        }
+      }
+    });
+    child.stdin?.on("error", () => {});
+    child.on("error", () => finish([]));
+    child.on("exit", () => finish([]));
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
+  });
+}
+
 const OPENCODE_MODELS_TTL_MS = 5 * 60_000;
 const OPENCODE_MODELS_PROBE_MS = 8_000;
 const OPENCODE_MODELS_FAIL_BACKOFF_MS = 60_000;
-const opencodeModelCache = new Map<string, { bin: string; changed: number; at: number; models: string[] }>();
-const opencodeModelInflight = new Map<string, Promise<string[]>>();
+const opencodeModelCache = new Map<string, { bin: string; changed: number; at: number; info: ModelInfo[] }>();
+const opencodeModelInflight = new Map<string, Promise<ModelInfo[]>>();
 const opencodeModelFailedAt = new Map<string, number>();
 
 export function clearOpencodeModelsCache(bin?: string): void {
@@ -968,42 +1139,107 @@ export function parseOpencodeModels(output: string): string[] {
   return [...seen];
 }
 
+/** Last live OpenCode model info read on this Mac for `bin` (sync; empty when not read yet). */
+export function opencodeModelInfoCached(bin?: string): ModelInfo[] {
+  if (bin) return opencodeModelCache.get(bin)?.info ?? [];
+  return opencodeModelCache.get("")?.info ?? opencodeModelCache.values().next().value?.info ?? [];
+}
+
 /** Last live OpenCode model list read on this Mac for `bin` (sync; empty when not read yet). */
 export function opencodeModelsCached(bin?: string): string[] {
-  if (bin) return opencodeModelCache.get(bin)?.models ?? [];
-  return opencodeModelCache.get("")?.models ?? opencodeModelCache.values().next().value?.models ?? [];
+  return opencodeModelInfoCached(bin).map((m) => m.id);
 }
 
 /**
- * The models `opencode models` reports on this Mac. Cached 5 min per binary, deduplicated across concurrent callers,
- * with a 60 s backoff after failed probes.
+ * Rich OpenCode model catalog on this Mac: tries `opencode acp` (`initialize` + `session/new`, ~0.6 s, zero tokens) for
+ * real display names, sub-provider labels, thinking levels and Build/Plan modes, falling back to `opencode models`.
+ * Cached 5 min per binary, deduplicated across concurrent callers, with a 60 s backoff after failed probes.
  */
-export async function opencodeLoginModels(opts: { force?: boolean; bin?: string } = {}): Promise<string[]> {
+export async function opencodeLoginModelInfo(opts: { force?: boolean; bin?: string } = {}): Promise<ModelInfo[]> {
   const bin = opts.bin || (await otherAis()).find((o) => o.id === "opencode")?.bin;
   if (!bin) return [];
   const key = opts.bin ? bin : "";
   const changed = changedAt(bin);
   const hit = opencodeModelCache.get(key);
-  if (!opts.force && hit && hit.bin === bin && hit.changed === changed && Date.now() - hit.at < OPENCODE_MODELS_TTL_MS) return hit.models;
+  if (!opts.force && hit && hit.bin === bin && hit.changed === changed && Date.now() - hit.at < OPENCODE_MODELS_TTL_MS) return hit.info;
   const failedAt = opencodeModelFailedAt.get(key);
-  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < OPENCODE_MODELS_FAIL_BACKOFF_MS) return hit?.models ?? [];
+  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < OPENCODE_MODELS_FAIL_BACKOFF_MS) return hit?.info ?? [];
   const live = opencodeModelInflight.get(key);
   if (live) return live;
-  const probeRun = run(bin, ["models"], { timeout: OPENCODE_MODELS_PROBE_MS, env: { ...process.env, PATH: toolPath(bin) } })
-    .then((out) => {
-      const models = out.code === 0 ? parseOpencodeModels(out.stdout) : [];
-      if (models.length) {
+  const probeRun = (async (): Promise<ModelInfo[]> => {
+    const acp = await probeAcpCatalog(bin, ["acp"], 6_000);
+    if (acp.length) return acp;
+    const out = await run(bin, ["models"], { timeout: OPENCODE_MODELS_PROBE_MS, env: { ...process.env, PATH: toolPath(bin) } });
+    return out.code === 0 ? parseOpencodeModels(out.stdout).map((id) => ({ id })) : [];
+  })()
+    .then((info) => {
+      if (info.length) {
         opencodeModelFailedAt.delete(key);
-        opencodeModelCache.set(key, { bin, changed, at: Date.now(), models });
+        opencodeModelCache.set(key, { bin, changed, at: Date.now(), info });
       } else {
         opencodeModelFailedAt.set(key, Date.now());
       }
-      return models.length ? models : (hit?.models ?? []);
+      return info.length ? info : (hit?.info ?? []);
     })
     .finally(() => {
       if (opencodeModelInflight.get(key) === probeRun) opencodeModelInflight.delete(key);
     });
   opencodeModelInflight.set(key, probeRun);
+  return probeRun;
+}
+
+export async function opencodeLoginModels(opts: { force?: boolean; bin?: string } = {}): Promise<string[]> {
+  return (await opencodeLoginModelInfo(opts)).map((m) => m.id);
+}
+
+const acpCatalogCache = new Map<string, { at: number; info: ModelInfo[] }>();
+const acpCatalogInflight = new Map<string, Promise<ModelInfo[]>>();
+const acpCatalogFailedAt = new Map<string, number>();
+
+export function clearAcpCatalogCache(): void {
+  acpCatalogCache.clear();
+  acpCatalogFailedAt.clear();
+}
+
+export function acpModelInfoCached(key: string): ModelInfo[] {
+  return acpCatalogCache.get(key)?.info ?? [];
+}
+
+/** Probes other ACP drivers (`cursor`, `pi`, `acp`) locally on This Mac via `initialize` + `session/new` (5-min cached). */
+export async function acpLoginModelInfo(inst: ProviderInstance, opts: { force?: boolean } = {}): Promise<ModelInfo[]> {
+  let bin = inst.binaryPath;
+  let args = inst.launchArgs ?? [];
+  if (inst.driver === "cursor") {
+    bin = bin || (await otherAis()).find((o) => o.id === "cursor")?.bin;
+    args = ["acp", ...args];
+  } else if (inst.driver === "acp" && inst.acp?.command) {
+    bin = bin || inst.acp.command;
+    args = [...(inst.acp.args ?? []), ...args];
+  } else {
+    return [];
+  }
+  if (!bin) return [];
+  const key = `${inst.driver}:${bin}:${args.join("\0")}`;
+  const hit = acpCatalogCache.get(key);
+  if (!opts.force && hit && Date.now() - hit.at < OPENCODE_MODELS_TTL_MS) return hit.info;
+  const failedAt = acpCatalogFailedAt.get(key);
+  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < OPENCODE_MODELS_FAIL_BACKOFF_MS) return hit?.info ?? [];
+  const live = acpCatalogInflight.get(key);
+  if (live) return live;
+  const probeRun = probeAcpCatalog(bin, args, 6_000)
+    .then((info) => {
+      if (info.length) {
+        acpCatalogFailedAt.delete(key);
+        acpCatalogCache.set(key, { at: Date.now(), info });
+      } else {
+        acpCatalogFailedAt.set(key, Date.now());
+      }
+      return info.length ? info : (hit?.info ?? []);
+    })
+    .finally(() => {
+      if (acpCatalogInflight.get(key) === probeRun) acpCatalogInflight.delete(key);
+    });
+  acpCatalogInflight.set(key, probeRun);
   return probeRun;
 }
 

@@ -305,7 +305,7 @@ export interface CardsDraw {
 export const EDITOR_HINT = { editor: true } as const;
 
 /** A long poll's hint: `editor`, a device step waits (claim it); `work`, a work package step waits (start the worker). */
-export type DeviceHint = { editor?: true; work?: true };
+export type DeviceHint = { editor?: true; work?: true; refreshReport?: true };
 
 /** The answer to done and fail. `editor: true`: another step this device could claim waits, so it may claim at once. */
 export interface DeviceEnded {
