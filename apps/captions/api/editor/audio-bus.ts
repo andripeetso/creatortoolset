@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import type { Item, Timeline } from "../../contracts/editor";
-import { runMediaTool } from "../library/media/run";
+import { ffmpeg, runMediaTool, withSignal } from "../library/media/run";
 import { parseEbur128Output } from "./audio-qc";
 
 /**
@@ -69,21 +69,16 @@ export function voiceBusGainDb(
   return round2(Math.max(VOICE_GAIN_MIN_DB, Math.min(maxBoost, raw)));
 }
 
-/**
- * Measures the integrated loudness (LUFS) of a concatenated A1 voice bus (`listFile`) in one fast
- * audio-only EBU R128 pass. Returns null when silent or unmeasurable.
- */
-export async function measureConcatVoiceLufs(listFile: string, signal?: AbortSignal): Promise<number | null> {
-  if (!listFile || signal?.aborted || !existsSync(listFile)) return null;
+/** Runs one fast audio-only EBU R128 pass over `inputArgs` (guarding `filePath` exists) and returns integrated LUFS. */
+async function measureInputLufs(inputArgs: string[], filePath: string, signal?: AbortSignal): Promise<number | null> {
+  if (!filePath || signal?.aborted || !existsSync(filePath)) return null;
   try {
     let stderr = "";
     const res = await runMediaTool(
       [
         "-nostdin",
         "-nostats",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", listFile,
+        ...inputArgs,
         "-vn",
         "-af", "ebur128=peak=none",
         "-f", "null",
@@ -107,6 +102,44 @@ export async function measureConcatVoiceLufs(listFile: string, signal?: AbortSig
   } catch {
     return null;
   }
+}
+
+/**
+ * Measures the integrated loudness (LUFS) of a concatenated A1 voice bus (`listFile`) in one fast
+ * audio-only EBU R128 pass. Returns null when silent or unmeasurable.
+ */
+export const measureConcatVoiceLufs = (listFile: string, signal?: AbortSignal): Promise<number | null> =>
+  measureInputLufs(["-f", "concat", "-safe", "0", "-i", listFile], listFile, signal);
+
+/**
+ * Measures the integrated loudness (LUFS) of a single audio/media file in one fast
+ * audio-only EBU R128 pass. Returns null when silent or unmeasurable.
+ */
+export const measureAudioFileLufs = (filePath: string, signal?: AbortSignal): Promise<number | null> =>
+  measureInputLufs(["-i", filePath], filePath, signal);
+
+/**
+ * Renders the unified A1 voice bus (`listFile` `[0:a]` + unlinked `A1` clips in `a1Mix`) into a
+ * stereo 48 kHz PCM WAV so both `preview.ts` and `plan-render.ts` can measure and calibrate A1
+ * before mixing `A2..A9`, while respecting abort signals.
+ */
+export async function renderVoiceBusWav(
+  listFile: string,
+  a1Mix: { inputs: string[]; filter: string },
+  outWavPath: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const args = [
+    "-f", "concat", "-safe", "0", "-i", listFile,
+    ...a1Mix.inputs,
+    "-filter_complex", a1Mix.filter,
+    "-map", "[sfxm]",
+    "-vn",
+    "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+    outWavPath,
+  ];
+  await (signal ? withSignal(signal, () => ffmpeg(args)) : ffmpeg(args));
+  return outWavPath;
 }
 
 /**
@@ -133,44 +166,6 @@ export async function measureMixedLufs(
         "-filter_complex", `${sfx.filter};[sfxm]ebur128=peak=none[m]`,
         "-map", "[m]",
         "-vn",
-        "-f", "null",
-        "-",
-      ],
-      {
-        soon: true,
-        timeoutMs: 20_000,
-        signal,
-        maxStderrBytes: 64_000,
-        onStderrChunk: (chunk) => {
-          stderr += chunk;
-          if (stderr.length > 64_000) stderr = stderr.slice(-32_000);
-        },
-      },
-    );
-    if (res.aborted || res.timedOut || res.code !== 0) return null;
-    const report = parseEbur128Output(stderr || res.stderr);
-    if (report.integratedLufs === null || report.integratedLufs <= SILENCE_FLOOR_LUFS) return null;
-    return report.integratedLufs;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Measures the integrated loudness (LUFS) of a single audio/media file in one fast
- * audio-only EBU R128 pass. Returns null when silent or unmeasurable.
- */
-export async function measureAudioFileLufs(filePath: string, signal?: AbortSignal): Promise<number | null> {
-  if (!filePath || signal?.aborted || !existsSync(filePath)) return null;
-  try {
-    let stderr = "";
-    const res = await runMediaTool(
-      [
-        "-nostdin",
-        "-nostats",
-        "-i", filePath,
-        "-vn",
-        "-af", "ebur128=peak=none",
         "-f", "null",
         "-",
       ],

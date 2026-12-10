@@ -691,6 +691,56 @@ describe("arrangeTimelineSections", () => {
     expect(Math.max(...keyVals)).toBe(-15);
     expect(res.duckPoints).toBeGreaterThan(0);
   });
+
+  it("leaves guest/second speech tracks on A3 untouched, clears stale norm_db on LUFS calibration, and ducks quiet songs without flipping sign", () => {
+    const tl = makeTimeline({
+      sources: {
+        host: { versionId: "host", name: "host.wav", fps: 30, tc: 0, dur: 900, w: 0, h: 0, mediaKind: "audio" },
+        guest: { versionId: "guest", name: "guest.wav", fps: 30, tc: 0, dur: 900, w: 0, h: 0, mediaKind: "audio" },
+        loudSong: { versionId: "loudSong", name: "Song.mp3", fps: 30, tc: 0, dur: 900, w: 0, h: 0, soundKind: "music" },
+        quietSong: { versionId: "quietSong", name: "Quiet.mp3", fps: 30, tc: 0, dur: 900, w: 0, h: 0, soundKind: "music" },
+        pop: { versionId: "pop", name: "pop.wav", fps: 30, tc: 0, dur: 15, w: 0, h: 0, soundKind: "effect" },
+      },
+      tracks: {
+        V1: { name: "V1", items: [] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "Host", items: [{ src: "host", in: 0, len: 300, rec: 150 }] },
+        A2: {
+          name: "Music",
+          items: [
+            { src: "loudSong", in: 0, len: 450, rec: 0, norm_db: -14 } as unknown as Item,
+            { src: "quietSong", in: 0, len: 450, rec: 450 },
+            { src: "pop", in: 0, len: 15, rec: 60 },
+          ],
+        },
+        A3: { name: "Guest", items: [{ src: "guest", in: 0, len: 600, rec: 0, gainDb: 0 }] },
+      },
+    });
+
+    const res = mixTimelineAudio(tl, {
+      preset: "voice_first",
+      duckMusic: true,
+      cleanTracks: true,
+      measuredLufs: { loudSong: -9, quietSong: -36, pop: -10 },
+    });
+
+    // 1. Guest voice on A3 must NOT be treated as music or ducked, and misplaced pop must route to A4 (not A3)
+    const guestItem = res.timeline.tracks.A3.items[0] as Item & { keys?: { gain_db?: unknown } };
+    expect(guestItem.gainDb).toBe(0);
+    expect(guestItem.keys?.gain_db).toBeUndefined();
+    expect(res.timeline.tracks.A4?.items.some((i) => i.src === "pop")).toBe(true);
+
+    // 2. Stale norm_db on loudSong must be cleared so gainFilter doesn't double-apply -14 + -23
+    const loudItem = res.timeline.tracks.A2.items.find((i) => i.src === "loudSong") as Item & { norm_db?: number };
+    expect(loudItem.norm_db).toBeUndefined();
+
+    // 3. Quiet -36 LUFS song under voice_first (-32 LUFS ducked, -24 LUFS open) gets +4 dB ducked / +12 dB open (never inverted)
+    const quietItem = res.timeline.tracks.A2.items.find((i) => i.src === "quietSong") as Item & { keys?: { gain_db?: [number, number, string?][] } };
+    expect(quietItem.keys?.gain_db?.length).toBeGreaterThan(0);
+    const qVals = quietItem.keys!.gain_db!.map((k) => k[1]);
+    expect(Math.min(...qVals)).toBe(4);
+    expect(Math.max(...qVals)).toBe(12);
+  });
 });
 
 describe("MCP intent tool registration and work-prefs schema", () => {

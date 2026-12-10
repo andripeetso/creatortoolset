@@ -1,9 +1,10 @@
-import type { Item, Timeline } from "../../contracts/editor";
+import type { Item, Timeline, Track } from "../../contracts/editor";
 import { trackIdsOf } from "../../contracts/editor";
 import { libraryDb } from "../library/db";
 import { readLoud } from "./analyze";
 import { hasIntentionalVoiceAttenuation, VOICE_TARGET_LUFS, voiceBusGainDb } from "./audio-bus";
-import { speechSpansOf } from "./bed";
+import { isSpeechTrack, speechSpansOf } from "./bed";
+import { looksLikeMusicClip } from "./sfx";
 import type { SourceSound } from "./sound";
 
 /** Blocks a second in a measured source (`work/tasks/loudness.ts`): block i covers [i / 10, i / 10 + 0.4] s. */
@@ -182,7 +183,7 @@ export function formatAudioClipTag(
   } else {
     const total = g.minEffectiveDb;
     if (Math.abs(g.normDb) >= 0.05) {
-      parts.push(`gain ${fmtDb(g.gainDb)} dB + norm ${fmtDb(g.normDb)} dB`);
+      parts.push(`gain ${fmtDb(total - g.normDb)} dB + norm ${fmtDb(g.normDb)} dB`);
     } else if (Math.abs(total) >= 0.05) {
       parts.push(`gain ${fmtDb(total)} dB`);
     } else {
@@ -216,6 +217,30 @@ function overlapsAny(a0: number, a1: number, spans: readonly [number, number][])
   return false;
 }
 
+function itemEnergySlice(
+  tl: Timeline,
+  it: Item,
+  decoded: ReadonlyMap<string, Float32Array>,
+  sound: Readonly<Record<string, SourceSound>>,
+  fps: number,
+): number[] {
+  const src = tl.sources[it.src];
+  const sfps = src?.fps && src.fps > 0 ? src.fps : fps;
+  const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
+  const fromS = Math.max(0, it.in / sfps);
+  const durS = Math.max(0, (it.len / fps) * spd);
+  const blocks = decoded.get(it.src);
+  if (blocks && blocks.length > 0) {
+    const slice = blocksInRange(blocks, fromS, durS);
+    if (slice.length) return slice;
+  }
+  const info = sound[it.src];
+  if (typeof info?.shortLufs === "number" && Number.isFinite(info.shortLufs)) {
+    return [lufsToEnergy(info.shortLufs)];
+  }
+  return [];
+}
+
 /**
  * Builds the `Sound:` mix readout lines for `editor_view`: per-track measured playing LUFS,
  * A1 render voice-bus auto-calibration projection toward -16 LUFS, and concrete balance warnings
@@ -231,6 +256,21 @@ export function summarizeTimelineSound(
   const audioTrackIds = trackIdsOf(tl.tracks, "A");
   const speechSpans = speechSpansOf(tl);
 
+  // Render calibrates A1 once across the entire track, so always compute the voice-bus gain unwindowed.
+  const fullA1Blocks: number[] = [];
+  if (tl.tracks.A1 && !tl.tracks.A1.mute) {
+    for (const it of tl.tracks.A1.items) {
+      if (it.enabled === false || it.len <= 0) continue;
+      const g = clipGainInfo(it, fps);
+      const scale = 10 ** (g.maxEffectiveDb / 10);
+      for (const e of itemEnergySlice(tl, it, decoded, sound, fps)) fullA1Blocks.push(e * scale);
+    }
+  }
+  const fullA1Played = gatedLufs(fullA1Blocks);
+  const a1BusGain = Number.isFinite(fullA1Played)
+    ? voiceBusGainDb(fullA1Played, VOICE_TARGET_LUFS, { respectAttenuation: hasIntentionalVoiceAttenuation(tl) })
+    : 0;
+
   type TrackStat = {
     id: string;
     name: string;
@@ -239,6 +279,8 @@ export function summarizeTimelineSound(
     playedBlocks: number[];
     duckedBlocks: number[];
     anyDucked: boolean;
+    isSpeech: boolean;
+    isBed: boolean;
     overlapsSpeech: boolean;
     measuring: boolean;
   };
@@ -256,16 +298,24 @@ export function summarizeTimelineSound(
     });
     if (!items.length) continue;
 
+    const isSpeech = isSpeechTrack(tid, tr as Track & { role?: string; speech?: boolean; tags?: string[] });
     const rawBlocks: number[] = [];
     const playedBlocks: number[] = [];
     const duckedBlocks: number[] = [];
     let anyDucked = false;
+    let isBed = tid === "A2";
     let overlapsSpeech = false;
     let measuring = false;
 
     for (const it of items) {
-      if (tid !== "A1" && overlapsAny(it.rec, it.rec + it.len, speechSpans)) {
+      if (!isSpeech && overlapsAny(it.rec, it.rec + it.len, speechSpans)) {
         overlapsSpeech = true;
+      }
+      if (!isBed && !isSpeech) {
+        const durS = it.len / fps;
+        if (durS >= 4 || looksLikeMusicClip(tl.sources[it.src], { hintParts: [it.src], durS })) {
+          isBed = true;
+        }
       }
       const g = clipGainInfo(it, fps);
       if (g.ducked) anyDucked = true;
@@ -276,16 +326,7 @@ export function summarizeTimelineSound(
         anyMeasuring = true;
       }
 
-      const src = tl.sources[it.src];
-      const sfps = src?.fps && src.fps > 0 ? src.fps : fps;
-      const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
-      const fromS = Math.max(0, it.in / sfps);
-      const durS = Math.max(0, (it.len / fps) * spd);
-      const blocks = decoded.get(it.src);
-      let slice = blocks && blocks.length > 0 ? blocksInRange(blocks, fromS, durS) : [];
-      if (!slice.length && typeof info?.shortLufs === "number" && Number.isFinite(info.shortLufs)) {
-        slice = [lufsToEnergy(info.shortLufs)];
-      }
+      const slice = itemEnergySlice(tl, it, decoded, sound, fps);
       if (!slice.length) continue;
 
       const playScale = 10 ** (g.maxEffectiveDb / 10);
@@ -305,6 +346,8 @@ export function summarizeTimelineSound(
       playedBlocks,
       duckedBlocks,
       anyDucked,
+      isSpeech,
+      isBed,
       overlapsSpeech,
       measuring,
     });
@@ -314,10 +357,11 @@ export function summarizeTimelineSound(
 
   const a1 = stats.find((s) => s.id === "A1");
   const a1Played = a1 ? gatedLufs(a1.playedBlocks) : -Infinity;
-  const a1BusGain = Number.isFinite(a1Played)
-    ? voiceBusGainDb(a1Played, VOICE_TARGET_LUFS, { respectAttenuation: hasIntentionalVoiceAttenuation(tl) })
-    : 0;
-  const a1Rendered = Number.isFinite(a1Played) ? round1(a1Played + a1BusGain) : null;
+  const a1Rendered = Number.isFinite(a1Played)
+    ? round1(a1Played + a1BusGain)
+    : Number.isFinite(fullA1Played)
+      ? round1(fullA1Played + a1BusGain)
+      : null;
 
   const trackLines: string[] = [];
   const warnings: string[] = [];
@@ -353,16 +397,23 @@ export function summarizeTimelineSound(
         : `plays ${fmtLufs(played)}`;
 
     let relNote = "";
-    if (a1Rendered !== null && s.overlapsSpeech) {
+    if (s.isSpeech) {
+      relNote = " (speech)";
+    } else if (a1Rendered !== null && s.overlapsSpeech) {
       const underLu = round1(a1Rendered - underSpeech);
       relNote =
         underLu >= 0
           ? ` (${underLu.toFixed(1)} LU under voice)`
           : ` (${Math.abs(underLu).toFixed(1)} LU LOUDER than voice!)`;
-      if (underLu < 8) {
+      if (s.isBed && underLu < 8) {
         const suggestedDelta = round1(a1Rendered - 15 - underSpeech);
         warnings.push(
           `Balance warning: ${s.id} ("${s.name}") plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${underLu >= 0 ? `only ${underLu.toFixed(1)} LU below voice` : `${Math.abs(underLu).toFixed(1)} LU louder than voice`}) — music/beds under voice should sit ~14–18 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
+        );
+      } else if (!s.isBed && underLu < 0) {
+        const suggestedDelta = round1(a1Rendered - 6 - underSpeech);
+        warnings.push(
+          `Balance warning: ${s.id} ("${s.name}") SFX plays at ${fmtLufs(underSpeech)} over speech while A1 voice renders at ${fmtLufs(a1Rendered)} (${Math.abs(underLu).toFixed(1)} LU louder than voice) — SFX over speech should sit ~4–8 LU below voice (about ${fmtDb(suggestedDelta)} dB change).`,
         );
       }
     }
@@ -396,7 +447,7 @@ export async function readCachedSourceLufs(tl: Timeline): Promise<Record<string,
   if (!ids.size) return {};
 
   const out: Record<string, number> = {};
-  let db: ReturnType<typeof libraryDb> | null = null;
+  let probeStmt: ReturnType<ReturnType<typeof libraryDb>["prepare"]> | null = null;
   for (const id of ids) {
     try {
       const blocks = await readLoud(id);
@@ -408,8 +459,8 @@ export async function readCachedSourceLufs(tl: Timeline): Promise<Record<string,
         }
       }
       // Short clip or unmeasured full blocks: fall back to probe activeRmsDbfs if present in DB
-      db ??= libraryDb();
-      const row = db.prepare("SELECT probe FROM asset_versions WHERE id = ?").get(id) as { probe: string | null } | undefined;
+      probeStmt ??= libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
+      const row = probeStmt.get(id) as { probe: string | null } | undefined;
       if (row?.probe) {
         const p = JSON.parse(row.probe) as { activeRmsDbfs?: number };
         if (typeof p.activeRmsDbfs === "number" && Number.isFinite(p.activeRmsDbfs)) {

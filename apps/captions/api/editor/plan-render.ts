@@ -6,7 +6,7 @@ import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } 
 import { filterEscape, requireFontsDir } from "../export";
 import { hasSound } from "../library/media/probe";
 import { ffmpeg, ffmpegTo, withSignal } from "../library/media/run";
-import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, renderVoiceBusWav, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { cdlFilter, type Cdl } from "./grade";
@@ -679,17 +679,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         { tempDir: parts, durationS: total, signal },
       );
       if (a1Mix) {
-        voiceBusWav = path.join(parts, "voice-bus.wav");
-        const voiceArgs = [
-          "-f", "concat", "-safe", "0", "-i", listFile,
-          ...a1Mix.inputs,
-          "-filter_complex", a1Mix.filter,
-          "-map", "[sfxm]",
-          "-vn",
-          "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
-          voiceBusWav,
-        ];
-        await (signal ? withSignal(signal, () => ffmpeg(voiceArgs)) : ffmpeg(voiceArgs));
+        voiceBusWav = await renderVoiceBusWav(listFile, a1Mix, path.join(parts, "voice-bus.wav"), signal);
       }
     }
     const voiceLufs = voiceBusWav

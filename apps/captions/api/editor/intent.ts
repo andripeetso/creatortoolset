@@ -10,7 +10,7 @@ import {
   type Track,
 } from "../../contracts/editor";
 import type { FramingMode } from "../../contracts/editor-policy";
-import { duckKeyframes, speechSpansOf, type KeyedItem } from "./bed";
+import { duckKeyframes, isSpeechTrack, speechSpansOf, type KeyedItem } from "./bed";
 import { clampFades } from "./edits";
 import { fitted, frameForMode, panLimit, pathIn, tiltFor, tiltLimit } from "./framing";
 import { looksLikeMusicClip, looksLikeSfxOnMusicTrack, SFX_ANTISTACK_SAME_S, SFX_TRACKS, type SfxTrackId } from "./sfx";
@@ -249,17 +249,20 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
   const hasStartCollision = (items: readonly Item[], rec: number) =>
     items.some((it) => Math.abs(it.rec - rec) < minGapFrames);
 
+  const isSpeech = (tid: string, tr: Track | undefined): boolean =>
+    !!tr && isSpeechTrack(tid, tr as Track & { role?: string; speech?: boolean; tags?: string[] });
+
   const pickSfxLane = (item: Item, exclude?: SfxTrackId): SfxTrackId | null => {
     const endRec = item.rec + item.len;
     // Pass 1: no overlap AND no start collision within minGapFrames
     for (const tid of SFX_TRACKS) {
-      if (tid === exclude) continue;
+      if (tid === exclude || isSpeech(tid, tracks[tid])) continue;
       const items = tracks[tid]?.items ?? [];
       if (!hasOverlap(items, item.rec, endRec) && !hasStartCollision(items, item.rec)) return tid;
     }
     // Pass 2: no start collision within minGapFrames
     for (const tid of SFX_TRACKS) {
-      if (tid === exclude) continue;
+      if (tid === exclude || isSpeech(tid, tracks[tid])) continue;
       const items = tracks[tid]?.items ?? [];
       if (!hasStartCollision(items, item.rec)) return tid;
     }
@@ -291,7 +294,7 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
     );
     for (const tid of SFX_TRACKS) {
       const tr = tracks[tid];
-      if (!tr || tr.items.length < 2) continue;
+      if (!tr || tr.items.length < 2 || isSpeech(tid, tr)) continue;
       tr.items.sort((a, b) => a.rec - b.rec);
       const kept: Item[] = [];
       for (let idx = 0; idx < tr.items.length; idx++) {
@@ -340,9 +343,9 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
     if (!tid.startsWith("A")) continue;
     const tr = tracks[tid];
     if (!tr) continue;
-    const isSfx = (SFX_TRACKS as readonly string[]).includes(tid);
+    const isSfx = (SFX_TRACKS as readonly string[]).includes(tid) && !isSpeech(tid, tr);
     for (const rawItem of tr.items) {
-      const item = rawItem as Item & { gain_db?: number };
+      const item = rawItem as Item & { gain_db?: number; norm_db?: number };
       const curGain =
         typeof item.gain_db === "number" && Number.isFinite(item.gain_db)
           ? item.gain_db
@@ -357,16 +360,19 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
           // intentionally tiered SFX shift by delta from prior preset (idempotent).
           const srcLufs = measuredOf(item.src);
           let targetDb: number;
+          let calibrated = false;
           if (curGain === undefined || Math.abs(curGain) < 1e-6) {
             if (srcLufs !== undefined) {
               targetDb = clampAudioGain(round1(presetLufs.sfxLufs - srcLufs));
               lufsCalibrated++;
+              calibrated = true;
             } else {
               targetDb = preset.sfxDb;
             }
           } else {
             targetDb = clampAudioGain(curGain + presetDeltaDb);
           }
+          if (calibrated && item.norm_db !== undefined) delete item.norm_db;
           if (item.gainDb !== targetDb || item.gain_db !== targetDb) {
             item.gainDb = targetDb;
             item.gain_db = targetDb;
@@ -392,8 +398,8 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
   // 4. Music normalization + dynamic ducking on A2 AND any music clips placed on A3..A9
   const nextTl: Timeline = { ...tl, tracks: tracks as Timeline["tracks"], ...(normalize ? { audioMixPreset: presetName } : {}) };
   const speechSpans = duckMusic ? speechSpansOf(nextTl) : [];
-  const mixMusicItem = (raw: Item): KeyedItem & { gain_db?: number } => {
-    const item = raw as KeyedItem & { gain_db?: number };
+  const mixMusicItem = (raw: Item): KeyedItem & { gain_db?: number; norm_db?: number } => {
+    const item = raw as KeyedItem & { gain_db?: number; norm_db?: number };
     const srcFps = tl.sources[item.src]?.fps || fps;
     const curGain =
       typeof item.gain_db === "number" && Number.isFinite(item.gain_db)
@@ -404,35 +410,40 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
     const srcLufs = measuredOf(item.src);
     const targetMusicDb =
       srcLufs !== undefined ? clampAudioGain(round1(presetLufs.musicLufs - srcLufs)) : preset.musicDb;
-    if (normalize && srcLufs !== undefined) lufsCalibrated++;
+    const clearNorm = normalize && srcLufs !== undefined;
+    if (clearNorm) lufsCalibrated++;
     const baseDb =
       srcLufs !== undefined
-        ? clampAudioGain(Math.min(0, round1(targetMusicDb + presetLufs.musicSwellLu)))
+        ? clampAudioGain(round1(targetMusicDb + presetLufs.musicSwellLu))
         : clampAudioGain(Math.min(-6, preset.musicDb + 10));
-    const duckDb = round1(targetMusicDb - baseDb);
+    const duckDb = Math.min(0, round1(targetMusicDb - baseDb));
+    const { norm_db: _droppedNorm, ...withoutNorm } = item;
+    const baseItem = clearNorm ? withoutNorm : item;
 
     if (duckMusic && speechSpans.length > 0) {
       const effBase = normalize ? baseDb : clampAudioGain(curGain ?? baseDb);
       const effDuck = normalize ? duckDb : Math.min(-4, targetMusicDb - effBase);
-      const keys = duckKeyframes(speechSpans, item, fps, srcFps, { baseDb: effBase, duckDb: effDuck });
-      if (keys.length) {
-        duckPoints += keys.length;
-        return {
-          ...item,
-          gainDb: effBase,
-          gain_db: effBase,
-          keys: { ...(item.keys ?? {}), gain_db: keys },
-        };
+      if (effDuck < -0.1) {
+        const keys = duckKeyframes(speechSpans, baseItem, fps, srcFps, { baseDb: effBase, duckDb: effDuck });
+        if (keys.length) {
+          duckPoints += keys.length;
+          return {
+            ...baseItem,
+            gainDb: effBase,
+            gain_db: effBase,
+            keys: { ...(baseItem.keys ?? {}), gain_db: keys },
+          };
+        }
       }
     }
-    // Strip stale gain_db ducking keyframes when ducking is disabled or no speech spans cover this clip.
-    const cleanedKeys = item.keys
+    // Strip stale gain_db ducking keyframes when ducking is disabled, no speech spans cover this clip, or duckDb is 0.
+    const cleanedKeys = baseItem.keys
       ? (() => {
-          const { gain_db: _g, ...otherKeys } = item.keys;
+          const { gain_db: _g, ...otherKeys } = baseItem.keys;
           return Object.keys(otherKeys).length ? otherKeys : undefined;
         })()
       : undefined;
-    const { keys: _prevKeys, ...withoutKeys } = item;
+    const { keys: _prevKeys, ...withoutKeys } = baseItem;
     const base = cleanedKeys ? { ...withoutKeys, keys: cleanedKeys } : withoutKeys;
     if (normalize) {
       return { ...base, gainDb: targetMusicDb, gain_db: targetMusicDb };
@@ -445,7 +456,7 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
   }
   for (const tid of SFX_TRACKS) {
     const tr = tracks[tid];
-    if (!tr?.items.length) continue;
+    if (!tr?.items.length || isSpeech(tid, tr)) continue;
     tr.items = tr.items.map((item) => (looksLikeMusicOnSfxTrack(tl, item) ? mixMusicItem(item) : item));
   }
 

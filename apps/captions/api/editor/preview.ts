@@ -31,7 +31,7 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
-import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, renderVoiceBusWav, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { analyzeAudioQc } from "./audio-qc";
 import { atempo, renderChunkedSfxMix, renderPlanPreview, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
@@ -1349,16 +1349,7 @@ export async function renderPreview(
         { tempDir: parts, durationS: previewSeconds(tl), signal },
       );
       if (a1Mix) {
-        voiceBusWav = path.join(parts, "voice-bus.wav");
-        await ffmpeg([
-          "-f", "concat", "-safe", "0", "-i", listFile,
-          ...a1Mix.inputs,
-          "-filter_complex", a1Mix.filter,
-          "-map", "[sfxm]",
-          "-vn",
-          "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
-          voiceBusWav,
-        ]);
+        voiceBusWav = await renderVoiceBusWav(listFile, a1Mix, path.join(parts, "voice-bus.wav"), signal);
       }
     }
     const voiceLufs = voiceBusWav

@@ -67,7 +67,7 @@ export interface BedDuckOptions {
 const SPEECH_TRACK_NAME = /\b(voice|speech|dialogue|dialog|vocals?|narration|voiceover|vo|host|guest|speaker|mic|interview)\b/i;
 
 /** Whether an audio track carries speech/dialogue (A1, explicitly listed, or speech-tagged by name/metadata). */
-function isSpeechTrack(id: string, track: Track & { role?: string; speech?: boolean; tags?: string[] }, extra?: ReadonlySet<string>): boolean {
+export function isSpeechTrack(id: string, track: Track & { role?: string; speech?: boolean; tags?: string[] }, extra?: ReadonlySet<string>): boolean {
   if (track.mute) return false;
   if (id === "A1") return true;
   if (extra?.has(id)) return true;

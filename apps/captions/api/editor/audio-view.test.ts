@@ -1,14 +1,24 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 import type { Item, Timeline } from "../../contracts/editor";
-import {
+import type { SourceSound } from "./sound";
+
+const tempRoot = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "ct-audio-view-"));
+process.env.DATA_DIR = tempRoot;
+const { keepLoud } = await import("./analyze");
+const { libraryDb } = await import("../library/db");
+const {
   blocksInRange,
   decodeLoudnessBlocks,
   decodeSoundMap,
   formatAudioClipTag,
   gatedLufs,
+  readCachedSourceLufs,
   summarizeTimelineSound,
-} from "./audio-view";
-import type { SourceSound } from "./sound";
+} = await import("./audio-view");
+afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
 
 /** Encodes `count` constant BS.1770 400 ms block energies at `lufs` as base64 float32 (matching SourceSound.blocks). */
 function encodeConstantLufs(lufs: number, count = 40): string {
@@ -168,5 +178,86 @@ describe("audio-view: BS.1770 decoding, per-clip LUFS tags, and mix balance summ
     expect(joined).toContain('A2 ("Music"): plays -32.0 LUFS ducked / -24.0 LUFS open (16.0 LU under voice)');
     expect(joined).not.toContain("Balance warning");
     expect(joined).toContain("Some audio sources are being measured right now");
+  });
+
+  it("does not warn on normal short SFX (-20 LUFS) or second speech tracks, warns when SFX exceeds voice, and computes windowed A1 bus gain across the full track", () => {
+    const tl = makeTimeline(
+      {
+        V1: { name: "V1", items: [] },
+        V2: { name: "V2", items: [] },
+        A1: {
+          name: "Host",
+          items: [
+            { src: "quietVoice", in: 0, len: 300, rec: 0 }, // 0..10s at -28 LUFS
+            { src: "loudLaugh", in: 0, len: 60, rec: 300 }, // 10..12s at -18 LUFS
+          ],
+        },
+        A2: { name: "Music", items: [] },
+        A3: { name: "SFX", items: [{ src: "whoosh", in: 0, len: 15, rec: 30, gainDb: -8 }] }, // -20 LUFS (4 LU under -16 voice -> OK!)
+        A4: { name: "Guest", items: [{ src: "guest", in: 0, len: 300, rec: 0 }] }, // speech track -> never flagged as music
+        A5: { name: "LoudSFX", items: [{ src: "boom", in: 0, len: 15, rec: 60, gainDb: 0 }] }, // -12 LUFS (louder than voice -> warn!)
+      },
+      {
+        quietVoice: { versionId: "quietVoice", name: "host.wav", fps: 30, tc: 0, dur: 300, w: 0, h: 0 },
+        loudLaugh: { versionId: "loudLaugh", name: "laugh.wav", fps: 30, tc: 0, dur: 60, w: 0, h: 0 },
+        whoosh: { versionId: "whoosh", name: "whoosh.wav", fps: 30, tc: 0, dur: 15, w: 0, h: 0, soundKind: "effect" },
+        guest: { versionId: "guest", name: "guest.wav", fps: 30, tc: 0, dur: 300, w: 0, h: 0 },
+        boom: { versionId: "boom", name: "boom.wav", fps: 30, tc: 0, dur: 15, w: 0, h: 0, soundKind: "effect" },
+      },
+    );
+    const sound: Record<string, SourceSound> = {
+      quietVoice: { blocks: encodeConstantLufs(-28, 120) },
+      loudLaugh: { blocks: encodeConstantLufs(-18, 30) },
+      whoosh: { blocks: "", shortLufs: -12 },
+      guest: { blocks: encodeConstantLufs(-17, 120) },
+      boom: { blocks: "", shortLufs: -12 },
+    };
+    const decoded = decodeSoundMap(sound);
+
+    const full = summarizeTimelineSound(tl, sound, decoded).join("\n");
+    expect(full).toContain('A4 ("Guest"): plays -17.0 LUFS (speech)');
+    expect(full).not.toContain('Balance warning: A3');
+    expect(full).not.toContain('Balance warning: A4');
+    expect(full).toContain('Balance warning: A5 ("LoudSFX") SFX plays at -12.0 LUFS over speech');
+
+    // Window [10..12s] only contains loudLaugh (-18 LUFS), but full A1 averages ~ -23.7 LUFS (+7.7 dB bus gain), NOT +2 dB
+    const windowed = summarizeTimelineSound(tl, sound, decoded, { fromS: 10, toS: 12 }).join("\n");
+    expect(windowed).toMatch(/render voice bus \+[6-9](\.\d)? dB/);
+
+    // Flat keyframe + norm_db prints consistent effective gain before norm
+    const flatKeyItem = { src: "whoosh", in: 0, len: 15, rec: 0, gainDb: 0, norm_db: -3, keys: { gain_db: [[0, -18, "linear"]] } } as unknown as Item;
+    expect(formatAudioClipTag(tl, flatKeyItem, decoded, sound)).toBe("[gain -18 dB + norm -3 dB, src -12.0 → plays -33.0 LUFS]");
+  });
+
+  it("readCachedSourceLufs reads cached BS.1770 loudness files and falls back to SQLite probe activeRmsDbfs", async () => {
+    const energy = 10 ** ((-11.5 + 0.691) / 10);
+    await keepLoud("ver_song_cached", new Float32Array(20).fill(energy));
+
+    const db = libraryDb();
+    db.prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_t', 'ws_t', 'Test', 'local', '{}', 0)").run();
+    db.prepare("INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at) VALUES ('ast_t', 'lib_t', 'audio', 'Pop', 'maker', 0, NULL)").run();
+    db.prepare("INSERT OR REPLACE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at) VALUES ('ver_sfx_probe', 'ast_t', 1, 'k_sfx', 1, 'sha', 'ready', ?, 'maker', 0)").run(
+      JSON.stringify({ duration: 0.3, activeRmsDbfs: -14.2 }),
+    );
+
+    const tl = makeTimeline(
+      {
+        V1: { name: "V1", items: [] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "Voice", items: [] },
+        A2: { name: "Music", items: [{ src: "ver_song_cached", in: 0, len: 60, rec: 0 }] },
+        A3: { name: "SFX", items: [{ src: "ver_sfx_probe", in: 0, len: 9, rec: 0 }, { src: "ver_missing", in: 0, len: 9, rec: 15 }] },
+      },
+      {
+        ver_song_cached: { versionId: "ver_song_cached", name: "song.mp3", fps: 30, tc: 0, dur: 60, w: 0, h: 0 },
+        ver_sfx_probe: { versionId: "ver_sfx_probe", name: "pop.wav", fps: 30, tc: 0, dur: 9, w: 0, h: 0 },
+        ver_missing: { versionId: "ver_missing", name: "unknown.wav", fps: 30, tc: 0, dur: 9, w: 0, h: 0 },
+      },
+    );
+
+    const got = await readCachedSourceLufs(tl);
+    expect(got.ver_song_cached).toBeCloseTo(-11.5, 1);
+    expect(got.ver_sfx_probe).toBe(-14.2);
+    expect(got.ver_missing).toBeUndefined();
   });
 });
