@@ -33,7 +33,8 @@ import {
   listTrashedPieces,
   mergePiece,
   pieceVersions,
-  pieceZipUrl,
+  pieceSaveUrl,
+  saveChecked,
   restorePiece,
   trashPiece,
   type WorkshopFinal,
@@ -261,7 +262,8 @@ export function FinalsView({
 
 /** What a piece's right-click menu does: the piece window's own calls (lib/library). */
 export interface PieceActions {
-  zipUrl: (piece: Piece) => string;
+  /** saves its one version as the file itself, several as one zip; a refusal is said on the page */
+  onDownload: (piece: Piece) => void;
   onShare: (piece: Piece) => void;
   /** opens the post link form for the piece's winner (else its first version) */
   onPostLink: (piece: Piece) => void;
@@ -297,11 +299,7 @@ function PiecePointMenu({
         </Link>
       </DropdownMenuItem>
       {has && (
-        <DropdownMenuItem asChild>
-          <a href={actions.zipUrl(piece)} download>
-            Download
-          </a>
-        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.onDownload(piece)}>Download</DropdownMenuItem>
       )}
       <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share</DropdownMenuItem>
       {has && !piece.items.some((i) => i.postings.length > 0) && (
@@ -557,7 +555,7 @@ export default function FinalsPage() {
   const actions = useMemo<PieceActions | undefined>(() => {
     if (!library || library.readOnly) return undefined;
     return {
-      zipUrl: (p) => pieceZipUrl(library.id, p.id),
+      onDownload: (p) => void saveChecked(pieceSaveUrl(library.id, p)).then((said) => said && setError(said)),
       onShare: setSharing,
       onPostLink: setPosting,
       onPosted: (p) => post(library.id, p, { platform: PLATFORMS[0].id }, "marked as posted"),

@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, rm } from "node:fs/promises";
+import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import path from "node:path";
 import type { AuthVars } from "../auth";
@@ -9,6 +9,7 @@ import { PIECE_KINDS } from "../../contracts/library";
 import type { LibraryViewer } from "../../contracts/library-source";
 import { env } from "../lib/env";
 import { removeWhenDone, storedZip } from "../lib/workshop/deliveries";
+import { NOT_HERE } from "./helpers";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { sweepPlayCopies } from "../lib/play-copies";
 import { finalsCollectionId, isFinal } from "./finals";
@@ -1229,13 +1230,17 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
   const all = pieceOf(row);
   const seen = await visibleItems(viewer, libraryId, all);
   if (!seen.items.length && all.items.length) return notFound(c);
+  // ?check: the page asks before it saves (src/lib/library.ts saveChecked), so a refusal is said there and never saved as
+  // a file. It answers what the zip would hold, and nothing is copied or zipped for it
+  const check = c.req.query("check") !== undefined;
   // a bucket's files come through the shared cache, which another request may evict mid-stream: the zip reads its own copies
-  const scratch = libraryStore(libraryId).kind === "local" ? null : path.join(env.dataDir, "tmp", `zip-${randomUUID()}`);
+  const scratch = check || libraryStore(libraryId).kind === "local" ? null : path.join(env.dataDir, "tmp", `zip-${randomUUID()}`);
   let streaming = false;
   try {
     if (scratch) await mkdir(scratch, { recursive: true });
     const files: { path: string; name: string }[] = [];
     let refused: Received | undefined;
+    let leftOut = 0;
     for (const [n, item] of seen.items.entries()) {
       if (!item.versionId) continue; // an external ref has no file in this library
       const v = db()
@@ -1246,13 +1251,19 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
       const gate = await mayServe({ id: v.library_id, versionId: item.versionId }, "original");
       if (!gate.ok) {
         refused ??= gate;
+        leftOut++;
+        continue;
+      }
+      // a file that is not here (kept on a computer, its drive away) is left out, never the whole zip's failure
+      const src = await blobs.localCopy(v.source_key).catch(() => null);
+      if (!src || !(await stat(src).catch(() => null))?.isFile()) {
+        leftOut++;
         continue;
       }
       const ext = path.extname(v.source_path ?? "") || EXT_OF[v.mime ?? ""] || "";
       const named = (item.label || v.title).replace(/[^\w.-]+/g, "_").slice(0, 80);
       // a Review version's name already ends in its extension: never "cut.mp4.mp4"
       const base = (ext && named.toLowerCase().endsWith(ext.toLowerCase()) ? named.slice(0, -ext.length) : named) || "version";
-      const src = await blobs.localCopy(v.source_key);
       const file = scratch ? path.join(scratch, String(n)) : src;
       if (scratch) {
         // Pin cached file while copying into the ZIP's scratch dir so concurrent LRU eviction cannot unlink it
@@ -1261,7 +1272,8 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
       files.push({ path: file, name: `${String(n + 1).padStart(2, "0")}-${base}${ext}` });
     }
     // one refused version leaves the rest in the zip; only a zip with nothing in it answers the refusal
-    if (!files.length) return refused && !refused.ok ? c.json(refused.body, refused.status) : c.json({ error: "No versions to save", code: "conflict" }, 409);
+    if (!files.length) return refused && !refused.ok ? c.json(refused.body, refused.status) : c.json({ error: leftOut ? NOT_HERE : "No versions to save", code: "conflict" }, 409);
+    if (check) return c.json({ files: files.length, leftOut });
     const zip = await storedZip(files);
     if (scratch) removeWhenDone(zip.body, scratch);
     streaming = true;

@@ -60,6 +60,9 @@ const EXT: Record<string, string> = {
   "image/tiff": ".tiff",
 };
 
+/** A download none of whose files this server holds (they are on a computer, or their drive is away). */
+export const NOT_HERE = "These files aren't on this server";
+
 /** The name an original downloads as: the file's own name when it is read where it is, else its title with its type's extension. */
 export function downloadName(versionId: string): string {
   const v = db().prepare("SELECT a.title, v.source_path, v.mime FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as

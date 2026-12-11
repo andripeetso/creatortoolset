@@ -19,7 +19,7 @@ const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 const { createUser, setOff } = await import("./users");
 const app = (await import("./boot")).default;
 const { definePlugin, mountPlugins } = await import("./lib/plugin");
-const { libraryDb } = await import("./library/db");
+const { blobs, libraryDb } = await import("./library/db");
 const { addVersion, readMeta, reviewJobsDone } = await import("./review");
 afterAll(() => {
   mountPlugins(new Hono(), []);
@@ -93,6 +93,14 @@ describe.skipIf(!hasFfmpeg)("Approve sends to Finals", () => {
     expect(zip.startsWith("PK")).toBe(true);
     expect(zip).toContain("01-Tiny_Acrobatics_zip.mp4");
     expect(zip).not.toContain(".mp4.mp4");
+    // asked first by the page: what the zip would hold; once the file is gone, why there is nothing to save
+    const check = () => app.request(`/api/library/${lib}/pieces/${pieceId}/zip?check=1`, { headers: { cookie: cookies.zipper! } });
+    expect(await (await check()).json()).toEqual({ files: 1, leftOut: 0 });
+    const key = (libraryDb().prepare("SELECT source_key AS k FROM asset_versions WHERE asset_id = ?").get(id) as { k: string }).k;
+    rmSync(await blobs.localCopy(key)); // the library's own link to the file
+    const gone = await check();
+    expect(gone.status).toBe(409);
+    expect(await gone.json()).toMatchObject({ error: "These files aren't on this server" });
   });
 
   it("a video's next version goes into the piece its earlier one is in, whatever the new file is called", async () => {

@@ -76,6 +76,8 @@ describe("Download as one zip", () => {
   it("holds the originals the caller may see, two of one name both, and leaves out a refused clip and a gone file", async () => {
     registerLibrarySlot("test-bulk", { policies: [{ sourceId: "library", canSee: (_v, a) => a.assetId !== "hid" }] });
     try {
+      // asked first by the page: what the zip would hold, with nothing zipped
+      expect(await (await call("owner-z", "GET", "/api/library/lib_z/zip?ids=c1,c2,hid,gone,nope&check=1")).json()).toEqual({ files: 2, leftOut: 3 });
       const r = await call("owner-z", "GET", "/api/library/lib_z/zip?ids=c1,c2,hid,gone,nope");
       expect(r.status).toBe(200);
       expect(r.headers.get("content-type")).toBe("application/zip");

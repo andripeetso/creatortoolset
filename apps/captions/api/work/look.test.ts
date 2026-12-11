@@ -3,7 +3,7 @@
 // server's own picture code, sends the signal and the sheets, and the look lane writes the lines from them. A path the
 // server names off the computer's shares is never read.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -16,7 +16,8 @@ vi.mock("../ai-vision", () => ({ completeVisionWithFallback: vi.fn() }));
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
-const dir = mkdtempSync(path.join(scratch, "work-look-"));
+// its real path: a Mac's temp folder is a link (/var to /private/var), and the worker answers real paths
+const dir = realpathSync(mkdtempSync(path.join(scratch, "work-look-")));
 process.env.DATA_DIR = path.join(dir, "data");
 mkdirSync(process.env.DATA_DIR);
 process.env.LIBRARY_SCRATCH_DIR = path.join(dir, "data", "scratch");

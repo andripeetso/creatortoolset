@@ -360,16 +360,6 @@ export function PickBar({
   );
 }
 
-/** A file to save, as a link with `download` does it. */
-export function saveFile(href: string) {
-  const a = document.createElement("a");
-  a.href = href;
-  a.download = "";
-  document.body.append(a);
-  a.click();
-  a.remove();
-}
-
 
 /**
  * Show in Finder, in the Mac app. On the server on this Mac every clip has its file here; on a server elsewhere only a

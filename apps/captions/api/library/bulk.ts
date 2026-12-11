@@ -8,7 +8,7 @@ import { notifyLibraryChanges } from "../lib/events";
 import { libraryRole, mayWrite } from "./access";
 import { blobs, libraryDb, librarySetting } from "./db";
 import { enqueueJob } from "./jobs";
-import { downloadName } from "./helpers";
+import { downloadName, NOT_HERE } from "./helpers";
 import { readerOf } from "./routes";
 import { mayServe } from "./upload-gate";
 import { assetRef, canSee } from "./sources";
@@ -61,7 +61,9 @@ bulkApp.get("/:id/zip", async (c) => {
     if (!file || !(await stat(file).catch(() => null))?.isFile()) continue;
     files.push({ path: file, name: uniqueName(downloadName(a.v), taken) });
   }
-  if (!files.length) return notFound(c);
+  if (!files.length) return c.json({ error: NOT_HERE, code: "not_found" }, 404);
+  // asked first by the page (saveChecked): what the zip would hold, with nothing zipped
+  if (c.req.query("check") !== undefined) return c.json({ files: files.length, leftOut: ids.length - files.length });
   const zip = new ZipFile();
   // stored, not compressed: video does not shrink, and the zip starts at once
   for (const f of files) zip.addFile(f.path, f.name, { compress: false });

@@ -80,6 +80,7 @@ describe("Folders left out over every watched folder of a library", () => {
   });
 
   it("a renamed folder is no move into a left-out folder: the clip stays and reads the new path", async () => {
+    storage(["Private"], ["Private"]); // Footage leaves its Private out too: set here, never by an earlier test
     const a = path.join(footage, "Day 1", "a.mp4");
     put(a, "renamed");
     utimesSync(a, 1_700_000_000, 1_700_000_000);

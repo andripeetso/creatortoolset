@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "work-read-guard-"));
+// its real path: a Mac's temp folder is a link (/var to /private/var), and the guard answers real paths
+const dir = realpathSync(mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "work-read-guard-")));
 process.env.DATA_DIR = path.join(dir, "data");
 const share = path.join(dir, "mnt", "tiny");
 vi.mock("./disks", () => ({ machineDisks: () => [{ name: "tiny", path: share, freeGb: 1, network: true, server: "tiny-nas", fs: "smb", share: "TINY FOOTAGE" }] }));

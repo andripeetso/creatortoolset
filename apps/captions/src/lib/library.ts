@@ -677,6 +677,41 @@ const pieceUrl = (libraryId: string, pieceId: string) => `/api/library/${library
 const itemUrl = (libraryId: string, pieceId: string, itemId: string) => `${pieceUrl(libraryId, pieceId)}/items/${itemId}`;
 /** Save all: the piece's visible versions as one ZIP, in drag order (a download link, not a call). */
 export const pieceZipUrl = (libraryId: string, pieceId: string) => `${pieceUrl(libraryId, pieceId)}/zip`;
+/** What a piece's Download saves: its one version as the file itself, several as one zip. */
+export const pieceSaveUrl = (libraryId: string, piece: Piece) =>
+  piece.items.length === 1 && piece.items[0]!.versionId ? `/api/library/media/${piece.items[0]!.versionId}/source` : pieceZipUrl(libraryId, piece.id);
+
+/** A file to save, as a link with `download` does it. */
+export function saveFile(href: string) {
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = "";
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+/**
+ * A download asked for before it is saved: a link with `download` saves whatever comes back, a refusal included (as
+ * "zip.json"). Null once it is saving, else the words to show: why it is not, or how many files its zip leaves out.
+ */
+export async function saveChecked(href: string): Promise<string | null> {
+  const ask = new AbortController();
+  try {
+    // a zip says what it would hold without being built (?check); a file is asked for its first byte, and a redirect
+    // to where it is kept (a bucket's signed link) is the server agreeing
+    const res = await fetch(`${href}${href.includes("?") ? "&" : "?"}check=1`, { headers: { Range: "bytes=0-0" }, redirect: "manual", signal: ask.signal });
+    const said = res.headers.get("content-type")?.includes("json") ? ((await res.json().catch(() => null)) as { error?: string; leftOut?: number } | null) : null;
+    if (!res.ok && res.type !== "opaqueredirect") return said?.error || "This can't be downloaded";
+    saveFile(href);
+    if (!said?.leftOut) return null;
+    return said.leftOut === 1 ? "1 file was left out: it isn't on this server" : `${said.leftOut} files were left out: they aren't on this server`;
+  } catch {
+    return "The download didn't start. Try again.";
+  } finally {
+    ask.abort(); // a file's own answer is its bytes, and only the first was wanted
+  }
+}
 
 export const createPiece = (libraryId: string, input: { label: string; collectionId?: string; finals?: boolean; kind?: PieceKind | null }) =>
   send<Piece>(`/api/library/${libraryId}/pieces`, "POST", input);

@@ -77,7 +77,8 @@ import {
   mergePiece,
   restorePiece,
   patchPieceItem,
-  pieceZipUrl,
+  pieceSaveUrl,
+  saveChecked,
   removePieceItem,
   removePosting,
   renamePiece,
@@ -310,6 +311,16 @@ export function PieceEditor({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Download asks the server first, so its refusal is said here and never saved as a file
+  const [saving, setSaving] = useState(false);
+  const download = () => {
+    setSaving(true);
+    setError(null);
+    void saveChecked(pieceSaveUrl(libraryId, piece)).then((said) => {
+      setError(said);
+      setSaving(false);
+    });
+  };
   const [rowDrag, setRowDrag] = useState<{ from: number; to: number; startY: number; dy: number; mids: number[] } | null>(null);
   const rowDragRef = useRef<{ from: number; to: number; startY: number; dy: number; mids: number[] } | null>(null);
   const rowEls = useRef<(HTMLLIElement | null)[]>([]);
@@ -684,10 +695,8 @@ export function PieceEditor({
           </p>
         </div>
         {piece.items.length > 0 && (
-          <Button asChild variant="outline" size="sm">
-            <a href={pieceZipUrl(libraryId, piece.id)} download>
-              <Download className="h-4 w-4" /> Download
-            </a>
+          <Button variant="outline" size="sm" disabled={saving} onClick={download}>
+            <Download className="h-4 w-4" /> Download
           </Button>
         )}
         <Button variant="outline" size="sm" disabled={readOnly} onClick={() => setSharing({ kind: "piece", id: piece.id, title: piece.label })}>

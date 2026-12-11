@@ -40,6 +40,7 @@ import {
   setTrashed,
   emptyTrash,
   libraryZipUrl,
+  saveChecked,
   listTags,
   redoMany,
   retryClips,
@@ -65,7 +66,7 @@ import { FoundInClips } from "./library/FoundInClips";
 import { clipHref, folderMoveOptions, folderTo, foldersAt, holdsClips, moveOptions, moveSteps, takesFolders, trailOf } from "./library/folders";
 import { ClipShare } from "./library/ClipShare";
 import { useEndOfList, useEscapeSteps, useSelectAll, watchesEnd } from "./library/grid";
-import { ClipMenu, ClipPick, PickBar, redoKinds, RevealItem, saveFile, usePicks } from "./library/Selection";
+import { ClipMenu, ClipPick, PickBar, redoKinds, RevealItem, usePicks } from "./library/Selection";
 import { setOffline, useOffline } from "./library/offline-state";
 import { thisMacDevice } from "@/lib/providers";
 import { LibrarySettings, needsAttention } from "./library/LibrarySettings";
@@ -973,9 +974,9 @@ export default function LibraryPage() {
     picks.clear();
     changeCards((all) => all.map((x) => (done.includes(x.id) ? { ...x, blur: "yes", notBlurred: true } : x)));
   };
-  // one clip downloads as its original, several as one zip of theirs
+  // one clip downloads as its original, several as one zip of theirs; a refusal is said here, never saved as a file
   const download = (cards: AssetCard[]) =>
-    libId && saveFile(cards.length === 1 ? `/api/library/media/${cards[0]!.versionId}/source` : libraryZipUrl(libId, cards.map((a) => a.id)));
+    libId && void saveChecked(cards.length === 1 ? `/api/library/media/${cards[0]!.versionId}/source` : libraryZipUrl(libId, cards.map((a) => a.id))).then((said) => said && setError(said));
   const redo = (cards: AssetCard[], kind: string) => {
     if (!libId || !library) return;
     const label = redoKinds(library.settings).find((r) => r.kind === kind)?.label ?? kind;
