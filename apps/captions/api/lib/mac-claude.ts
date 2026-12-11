@@ -88,7 +88,7 @@ export interface MacOpts {
    * keeps one for: keepsSessions). resume = that session's id from the last turn (a "gone" failure when the Mac no longer
    * has it: the caller runs the turn again without it); fork = reopen it as a new session, the original left as it was;
    * chat = an assistant chat's (its key is the chat), which every CLI keeps, not Claude's alone. */
-  session?: { key: string; resume?: string; fork?: boolean; chat?: boolean };
+  session?: { key: string; resume?: string; fork?: boolean; chat?: boolean; wake?: boolean };
   /** The Claude session the answer ran in (only when `session` is given). */
   onSession?: (s: MacSession) => void;
   /** The answer ended with work its AI left running on the Mac, which keeps the run for it (`onBackgroundWork`). Called before the answer resolves. */
@@ -802,20 +802,20 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     return c.json({ ok: true });
   });
 
-  /**
-   * A run a Mac keeps for work its AI left running: is the work still wanted? 404 stops it (its card was stopped, or is
-   * gone). 410: this server gave the work up while the Mac was silent (asleep) and has started the chat to pick it up,
-   * so the Mac keeps the run for that reply and forgets the card.
-   */
-  app.post("/background/:id/alive", (c) => {
-    const state = backgroundSite?.alive(c.get("device"), c.req.param("id")) ?? "gone";
-    return state === "wanted" ? c.json({ ok: true }) : c.json({ error: state === "lost" ? "Gone" : "Not found" }, state === "lost" ? 410 : 404);
-  });
+  /** A run a Mac keeps for work its AI left running: is the work still wanted? 404 stops it (its card was stopped, or is gone). */
+  app.post("/background/:id/alive", (c) => (backgroundSite?.alive(c.get("device"), c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404)));
 
-  /** That work is over: `error` when it did not finish, `quiet` when a reply has read its result already (the chat is not started for it). */
+  /**
+   * That work is over: `error` when it did not finish, `quiet` when a reply has read its result already (the chat is
+   * not started for it), `stopped` when the person stopped the reply that held the run (nothing is started either).
+   */
   app.post("/background/:id/ended", async (c) => {
     const b = await body(c);
-    backgroundSite?.ended(c.get("device"), c.req.param("id"), { ...(typeof b.error === "string" && b.error ? { error: b.error.slice(0, 300) } : {}), quiet: b.quiet === true });
+    backgroundSite?.ended(c.get("device"), c.req.param("id"), {
+      ...(typeof b.error === "string" && b.error ? { error: b.error.slice(0, 300) } : {}),
+      quiet: b.quiet === true,
+      stopped: b.stopped === true,
+    });
     return c.json({ ok: true });
   });
 
@@ -971,7 +971,8 @@ const pack = (r: Req) => ({
   ...(r.files ? { files: Object.fromEntries(Object.entries(r.files).map(([k, v]) => [wellFormed(k), wellFormed(v)])) } : {}),
   ...(r.provider ? { instance: r.provider.instance, driver: r.provider.driver, ...(r.provider.effort !== "recommended" ? { effort: r.provider.effort } : {}), ...(r.provider.mode ? { mode: r.provider.mode } : {}), ...(r.provider.home ? { home: r.provider.home } : {}), ...(r.provider.scope ? { scope: r.provider.scope } : {}), ...(r.provider.baseUrl ? { baseUrl: r.provider.baseUrl } : {}), ...(r.provider.envNames?.length ? { envNames: r.provider.envNames } : {}), ...(r.provider.launchArgs?.length ? { launchArgs: r.provider.launchArgs } : {}), ...(r.provider.acp ? { acp: r.provider.acp } : {}), ...(r.provider.binaryPath ? { binaryPath: r.provider.binaryPath } : {}) } : {}),
   ...(r.model || r.provider ? { model: askedModel(r) } : {}),
-  ...(r.session ? { session: r.session.key, ...(r.session.chat ? { chat: true } : {}), ...(r.session.resume ? { resume: r.session.resume, ...(r.session.fork ? { fork: true } : {}) } : {}) } : {}),
+  // wake: the reply was started because work the AI left running has ended; a Mac that kept the run lets it carry the turn its CLI began for that
+  ...(r.session ? { session: r.session.key, ...(r.session.chat ? { chat: true } : {}), ...(r.session.wake ? { wake: true } : {}), ...(r.session.resume ? { resume: r.session.resume, ...(r.session.fork ? { fork: true } : {}) } : {}) } : {}),
   ...(r.mcp ? { mcp: r.mcp } : {}),
   ...(r.onAsk ? { asks: true, ...(r.permissionMode && r.permissionMode !== "manual" ? { permissionMode: r.permissionMode } : {}) } : {}),
   ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}),
@@ -1020,8 +1021,8 @@ function backgroundOf(b: Record<string, unknown>): MacBackground | undefined {
 
 /** Who answers a Mac about the work it keeps a run for (the assistant, which holds its card): set once at start. */
 interface BackgroundSite {
-  alive: (device: string, id: string) => "wanted" | "lost" | "gone";
-  ended: (device: string, id: string, end: { error?: string; quiet: boolean }) => void;
+  alive: (device: string, id: string) => boolean;
+  ended: (device: string, id: string, end: { error?: string; quiet: boolean; stopped: boolean }) => void;
 }
 let backgroundSite: BackgroundSite | undefined;
 export function onBackgroundWork(site: BackgroundSite): void {

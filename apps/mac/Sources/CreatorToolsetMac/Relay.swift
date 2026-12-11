@@ -699,22 +699,26 @@ final class RelayRunner {
                 return obj["status"] as? String
             })
             // the chat's run is still up, kept for work its AI left running: this reply goes to that same CLI
-            let keeps = opts.driver == "claude" && req.asks
-            if keeps, !req.fork, let kept = liveRuns.find(opts.resume) {
+            if let kept = liveRuns.run(for: req, opts) {
                 _ = try prepareFolder(req, work: work, tmp: FileManager.default.temporaryDirectory)   // this message's files, into the run's folder
-                if let end = kept.take(turn, prompt: userMessageLine(requestText(req.user, folder: !req.files.isEmpty || !req.session.isEmpty))) {
+                if let end = kept.take(turn, prompt: userMessageLine(requestText(req.user, folder: !req.files.isEmpty || !req.session.isEmpty)), wake: req.wake) {
                     report(end)
                     return
                 }
             }
-            let live = keeps ? LiveRun(runs: liveRuns, site: LiveRun.Site(alive: { [self] id in
-                // a blip is not a no: only the server saying so stops the work (404) or forgets its card (410)
-                if isStopped { return .no }
-                guard let reply = try? api.call("POST", "/api/devices/relay/background/\(id)/alive", tries: 1, timeout: 20) else { return .yes }
-                return reply.status == 404 ? .no : reply.status == 410 ? .lost : .yes
-            }, ended: { [self] id, failed, quiet in
-                var body: [String: Any] = ["quiet": quiet]
-                if let failed { body["error"] = failed }
+            // only a turn whose stdin stays open (asks) can be kept past its reply
+            let live = opts.driver == "claude" && req.asks ? LiveRun(runs: liveRuns, site: LiveRun.Site(alive: { [self] id in
+                // a blip is not a no: only the server saying the work is not wanted (404) stops it
+                guard !isStopped, let reply = try? api.call("POST", "/api/devices/relay/background/\(id)/alive", tries: 1, timeout: 20) else { return !isStopped }
+                return reply.status != 404
+            }, ended: { [self] id, how in
+                let body: [String: Any]
+                switch how {
+                case .done: body = [:]
+                case .quiet: body = ["quiet": true]
+                case .failed(let why): body = ["error": why]
+                case .stopped: body = ["stopped": true]
+                }
                 _ = try? api.call("POST", "/api/devices/relay/background/\(id)/ended", body, tries: 4)
             }), first: turn, report: report) : nil
             report(.success(try runAnswer(req, opts, cli: cli, work: work, send: turn.send, step: turn.step, ask: turn.ask, live: live)))

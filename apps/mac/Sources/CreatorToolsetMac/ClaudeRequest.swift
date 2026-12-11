@@ -84,6 +84,8 @@ struct RelayRequest {
     let resume: String
     /// Reopen `resume` as a new session (a branched chat), leaving the original as it was.
     let fork: Bool
+    /// the reply the server started by itself because work the AI left running has ended (LiveRun): it carries the turn the CLI began for that
+    let wake: Bool
     /// An assistant chat's turn: its `session` is the chat's, kept by whichever CLI runs it (chatSession).
     let chat: Bool
     /// The endpoint a plug-in instance sends its Claude requests to (ANTHROPIC_BASE_URL); "" = the CLI's own. Checked in requestOptions.
@@ -125,6 +127,7 @@ struct RelayRequest {
         session = obj["session"] as? String ?? ""
         resume = obj["resume"] as? String ?? ""
         fork = obj["fork"] as? Bool ?? false
+        wake = obj["wake"] as? Bool ?? false
         chat = obj["chat"] as? Bool ?? false
         baseUrl = obj["baseUrl"] as? String ?? ""
         instance = obj["instance"] as? String ?? ""

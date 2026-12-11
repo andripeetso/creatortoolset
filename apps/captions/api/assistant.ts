@@ -1255,6 +1255,9 @@ function resumesInRow(list: AssistantMessage[]): number {
     const m = list[i]!;
     if (m.role !== "user") continue;
     if (!m.woke) break;
+    // work the AI left running has ended: that turn was started by real work ending, not by the chat answering itself,
+    // so a long job of many such steps is never cut short (a failed one, "Work … failed", still counts)
+    if (m.text.startsWith(BACKGROUND_ENDED)) continue;
     n++;
   }
   return n;
@@ -1318,14 +1321,14 @@ const BACKGROUND = "background";
 const BACKGROUND_ENDED = "The work you left running in the background has ended. Read its result and carry on with what the user asked: finish it, or say plainly what is left.";
 const BACKGROUND_SILENT_MS = 3 * 60_000;
 const backgroundCard = (id: string): string => `${BACKGROUND}:${id}`;
-/** Each kept run's card: whose chat it is in, and when its Mac last said it is alive. One not heard of since this server started counts from its start. */
-const backgroundRuns = new Map<string, { username: string; seen: number; kept: number }>();
+/** Each kept run's card: whose chat it is in, which computer keeps the run, and when it last said it is alive. One not heard of since this server started counts from its start. */
+const backgroundRuns = new Map<string, { username: string; device?: string; seen: number; kept: number }>();
 const backgroundSince = Date.now();
 /** The replies that ended with such work: their tool token outlives them (ended). */
 const backgroundKept = new Set<string>();
 
-function backgroundStarted(username: string, turn: string, work: MacBackground): void {
-  backgroundRuns.set(backgroundCard(work.id), { username, seen: Date.now(), kept: 0 });
+function backgroundStarted(username: string, turn: string, work: MacBackground, device: string): void {
+  backgroundRuns.set(backgroundCard(work.id), { username, device, seen: Date.now(), kept: 0 });
   backgroundKept.add(turn);
   noteWork(
     username,
@@ -1362,18 +1365,24 @@ function backgroundOwner(card: string): string | undefined {
 const backgroundChat = (username: string, card: string): AssistantMessage[] | undefined =>
   everyChat(load(username)).find((list) => list.some((m) => m.work?.some((w) => w.id === card && w.status === "running")));
 
-checkWork(BACKGROUND, (id) => (Date.now() - (backgroundRuns.get(id)?.seen ?? backgroundSince) < BACKGROUND_SILENT_MS ? null : { status: "failed", detail: "The computer stopped running it" }));
+// A computer that is offline (asleep, its app closed) says nothing and can run nothing: its card waits for it. Only one
+// that is back and still silent about the work has lost it (its app was restarted), and the chat is started to pick it up.
+checkWork(BACKGROUND, (id) => {
+  const run = backgroundRuns.get(id);
+  if (run?.device && !isOnline(run.device)) return null;
+  return Date.now() - (run?.seen ?? backgroundSince) < BACKGROUND_SILENT_MS ? null : { status: "failed", detail: "The computer stopped running it" };
+});
 
 onBackgroundWork({
-  alive: (_device, id) => {
+  alive: (device, id) => {
     const card = backgroundCard(id);
     const username = backgroundOwner(card);
     const chat = username && backgroundChat(username, card);
-    // a card this server failed for the Mac's silence: the chat was started to pick the work up, and the run is still there for it
-    if (!username || !chat) return username && everyChat(load(username)).some((list) => list.some((m) => m.work?.some((w) => w.id === card && w.status === "failed"))) ? "lost" : "gone";
+    if (!username || !chat) return false;
     const now = Date.now();
     const run = backgroundRuns.get(card) ?? { username, seen: now, kept: 0 };
     run.seen = now;
+    run.device = device;
     // the run goes on using a reply's tool token for as long as it is kept: the token lasts with it
     if (now - run.kept > 60_000) {
       run.kept = now;
@@ -1381,15 +1390,17 @@ onBackgroundWork({
       if (last) moveJobTokens(new Set(chat.filter((m) => m.role === "assistant").map((m) => m.id)), last.id);
     }
     backgroundRuns.set(card, run);
-    return "wanted";
+    return true;
   },
   ended: (_device, id, end) => {
     const card = backgroundCard(id);
     const username = backgroundOwner(card);
     backgroundRuns.delete(card);
     if (!username) return;
+    // stopped: the person stopped the reply that held the run, and the work went with it. Nothing is started again.
+    if (end.stopped) workEnded(username, card, { status: "stopped", detail: "Stopped" });
     // quiet: a reply has read the result already, so the card ends and the chat is not started for it
-    if (end.quiet) workEnded(username, card, { status: "done", detail: "Finished", resume: "" });
+    else if (end.quiet) workEnded(username, card, { status: "done", detail: "Finished", resume: "" });
     else if (end.error) workEnded(username, card, { status: "failed", detail: end.error, resumeOnError: true });
     else workEnded(username, card, { status: "done", detail: "Finished" });
   },
@@ -2348,6 +2359,8 @@ export async function answerWithTools(
      *  `prompt` holding only what came after it; `full` is the whole chat's prompt, for a fallback provider or a session
      *  the Mac no longer has. */
     session?: { key: string; resume?: string; fork?: true; full: string };
+    /** The turn was started because work the AI left running has ended: on a Mac that kept the run, it carries the turn the CLI began by itself. */
+    wake?: boolean;
   },
 ): Promise<string> {
   // Claude Code, Codex, Gemini CLI, Grok and Antigravity get Creator Toolset's MCP tools (under a job token for this answer); only Claude
@@ -2376,7 +2389,14 @@ export async function answerWithTools(
     // a run the Mac keeps for work this chat's AI left running goes on using an earlier reply's tool token: its tools act for this reply now
     if (rToken) {
       const earlier = chatWith(load(username), opts.turn)?.messages ?? [];
-      if (earlier.some((m) => m.work?.some((w) => w.kind === "background"))) moveJobTokens(new Set(earlier.filter((m) => m.role === "assistant" && m.id !== opts.turn).map((m) => m.id)), opts.turn);
+      const cards = earlier.flatMap((m) => (m.work ?? []).filter((w) => w.kind === "background"));
+      if (cards.length) {
+        const before = new Set(earlier.filter((m) => m.role === "assistant" && m.id !== opts.turn).map((m) => m.id));
+        moveJobTokens(before, opts.turn);
+        for (const id of before) backgroundKept.delete(id);
+        // the work is still running: the run outlives this reply as well, and its token with it
+        if (cards.some((w) => w.status === "running")) backgroundKept.add(opts.turn);
+      }
     }
     const includeMac = canAsk && (opts.macNote ?? !opts.background);
     // Keep system prompt static for prompt caching; dynamic memory/workspace/skills ride in a <system-reminder> on the user turn.
@@ -2412,13 +2432,13 @@ export async function answerWithTools(
         timeoutMs: ASSISTANT_TIMEOUT_MS,
         // what the reply needs to go on after a restart of the server (onAdopt below)
         keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
-        ...(session ? { session: { ...session, chat: true }, onSession: (s: MacSession) => (kept = s) } : {}),
+        ...(session ? { session: { ...session, chat: true, ...(opts.wake ? { wake: true } : {}) }, onSession: (s: MacSession) => (kept = s) } : {}),
         ...hooks,
         onStep: (label: string) => {
           hadStep = true;
           hooks.onStep(label);
         },
-        onBackground: (work: MacBackground) => backgroundStarted(username, opts.turn, work),
+        onBackground: (work: MacBackground) => backgroundStarted(username, opts.turn, work, r.device),
       }));
       if (kept) keepSession(username, opts.turn, r, kept.id);
       return answer;
@@ -2546,7 +2566,7 @@ async function ended(turn: string, answer: Promise<string>): Promise<string> {
     const limited = (e as { limited?: unknown } | null)?.limited;
     throw Object.assign(new Error((e instanceof Error ? e.message : String(e)).replace(/ctj_[a-f0-9]{48}/g, "")), limited ? { limited } : {});
   } finally {
-    if (!backgroundKept.delete(turn)) revokeJobTokens(turn);
+    if (!backgroundKept.has(turn)) revokeJobTokens(turn);
     turnWorkspace.delete(turn);
   }
 }
@@ -2613,7 +2633,8 @@ const runTurn = (username: string, replyId: string, route: Route, url: string, p
     if (run.cancel.aborted) throw new Error("Stopped");
     const perm = readWorkPrefs(username).macPermissions ?? DEFAULT_MAC_PERMISSIONS;
     const keepMac = !internal || perm === "auto" || perm === "allow";
-    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run, ...(keepMac ? { macNote: true } : { onAsk: undefined, macNote: true }), ...(session ? { session } : {}) });
+    const wake = internal && prompt.includes(BACKGROUND_ENDED);
+    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run, ...(keepMac ? { macNote: true } : { onAsk: undefined, macNote: true }), ...(session ? { session } : {}), ...(wake ? { wake: true } : {}) });
   });
 
 /** The server restarted under a reply and it could not go on (nothing was running on the Mac yet, or the Mac is gone too). */

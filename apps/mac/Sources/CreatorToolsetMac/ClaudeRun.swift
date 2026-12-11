@@ -6,8 +6,8 @@ import Foundation
 
 /// A finished answer, as the Mac relay answer() returns it.
 struct ClaudeAnswer {
-    let text: String
-    let usage: [String: Any]
+    var text: String
+    var usage: [String: Any]
     let session: String
     /// "new" (a Workshop session kept for next time), "resumed", or "" (no session)
     let state: String
@@ -736,6 +736,8 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
 
     let state = RunState(stream: stream)
     let terminateGroup = DispatchGroup()
+    // a reply that takes a kept run after a long quiet wait starts its own clock: the wait was not its silence
+    live?.taken = { state.with { $0.lastActivityAt = Date() } }
     // a run kept past its reply (`live`) delivers to whichever reply is being written, and to nobody while parked
     let sendNow: (String) -> Bool = { text in
         guard let live else { return send(text) }
@@ -831,26 +833,34 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
         }
         guard !snap.done else { return }
         let now = Date()
+        if let live {
+            // work with a card in the chat: the server is asked now and then whether it is still wanted, while a
+            // reply is being written too (a card nobody speaks for is taken for dead)
+            let askAlive = state.with { s -> Bool in
+                guard now.timeIntervalSince(s.askedAlive) >= watchdog.aliveEvery else { return false }
+                s.askedAlive = now
+                return true
+            }
+            if askAlive, !live.stillWanted() {
+                stopProcess(nil, false)
+                return
+            }
+        }
         if let live, live.parked {
-            // parked: no reply is being written, so silence is no fault. The server is asked now and then whether the
-            // work is still wanted, and a run that nothing holds any longer is closed.
-            let (askAlive, settle, quiet) = state.with { s -> (Bool, Bool, Bool) in
-                let ask = now.timeIntervalSince(s.askedAlive) >= watchdog.aliveEvery
-                if ask { s.askedAlive = now }
+            // parked: no reply is being written, so silence is no fault. A run that nothing holds any longer is closed.
+            let (settle, quiet) = state.with { s -> (Bool, Bool) in
                 let due = s.settleAt.map { now >= $0 } ?? false
                 if due { s.settleAt = nil }
-                return (ask, due, s.settleQuiet)
+                return (due, s.settleQuiet)
             }
             if settle {
-                live.endWork(quiet: quiet)
+                live.endWork(quiet ? .quiet : .done)
                 if quiet { stdin.close() }   // a reply read the result already: nothing more is coming
             } else if now.timeIntervalSince(snap.lastActivityAt) >= watchdog.parkTimeout {
-                live.endWork(failed: "Nothing happened for \(watchdogDurationText(watchdog.parkTimeout))")
+                live.endWork(.failed("Nothing happened for \(watchdogDurationText(watchdog.parkTimeout))"))
                 stopProcess(nil, false)
             } else if live.unheld, now.timeIntervalSince(snap.lastActivityAt) >= watchdog.wakeTimeout {
                 stdin.close()   // no card and no reply came for it: the CLI ends
-            } else if askAlive, !live.stillWanted() {
-                stopProcess(nil, false)
             }
             return
         }

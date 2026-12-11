@@ -11,7 +11,7 @@ process.env.PUBLIC_ORIGIN = "http://localhost";
 const { createUser } = await import("./users");
 const app = (await import("./boot")).default;
 const { MAC_NOTE, MAC_NOTE_KEEPS, sweepWork } = await import("./assistant");
-const { pairDevice } = await import("./lib/devices");
+const { pairDevice, touchDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
 
@@ -34,7 +34,7 @@ const cookie = (await app.request("/api/auth/login", { method: "POST", ...json({
 const viewOf = async () => (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as AssistantView;
 const newChat = async () => expect((await app.request("/api/assistant", { method: "DELETE", headers: { cookie } })).status).toBe(200);
 const asMac = { authorization: `Bearer ${mac.token}` };
-type RelayJob = { id: string; system: string; user: string; mcp?: { url: string; token: string } };
+type RelayJob = { id: string; system: string; user: string; resume?: string; wake?: boolean; mcp?: { url: string; token: string } };
 /** The Mac's long poll; `keeps`: its app keeps a run for work a reply leaves running, and says so. */
 const claim = async (keeps = true): Promise<RelayJob> => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json(keeps ? { background: true } : {}, asMac) })).json()) as RelayJob;
 const say = async (text: string) => expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text }, { cookie }) })).status).toBe(202);
@@ -69,6 +69,8 @@ describe("work a chat's AI leaves running on the Mac when its reply ends", () =>
     expect(await ended("work-0001")).toBe(200);
     const woke = await next;
     expect(woke.user).toContain("The work you left running in the background has ended.");
+    // it resumes the session the Mac keeps, and says it is the reply for that work's end: the Mac lets it carry the turn its CLI began
+    expect(woke).toMatchObject({ resume: "ses-1", wake: true });
     expect((await cards())[0]).toMatchObject({ status: "done", detail: "Finished" });
     // the run on the Mac goes on with the first reply's tool token: it acts for the reply being written now
     expect(await callsTool(first.mcp!.token)).toBe(true);
@@ -91,13 +93,19 @@ describe("work a chat's AI leaves running on the Mac when its reply ends", () =>
     expect((await app.request("/api/assistant/background/work-0002/stop", { method: "POST", headers: { cookie } })).status).toBe(404);
   });
 
-  it("work a later reply has already read ends quietly, and work that failed starts the chat to recover", async () => {
+  it("work a later reply has already read ends quietly, work that went with a stopped reply is stopped, and work that failed starts the chat to recover", async () => {
     await newChat();
     await say("Render it");
     await done((await claim()).id, "Rendering.", "work-0003");
     expect(await ended("work-0003", { quiet: true })).toBe(200);
     expect((await cards())[0]).toMatchObject({ status: "done" });
     expect((await viewOf()).messages.at(-1)).toMatchObject({ role: "assistant", text: "Rendering." });
+
+    await say("Once more");
+    await done((await claim()).id, "Rendering once more.", "work-0006");
+    expect(await ended("work-0006", { stopped: true })).toBe(200);
+    expect((await cards()).at(-1)).toMatchObject({ id: "background:work-0006", status: "stopped" });
+    expect((await viewOf()).messages.at(-1)).toMatchObject({ role: "assistant", text: "Rendering once more." });
 
     await say("Again");
     await done((await claim()).id, "Rendering again.", "work-0004");
@@ -106,6 +114,43 @@ describe("work a chat's AI leaves running on the Mac when its reply ends", () =>
     const recover = await next;
     expect(recover.user).toContain("Work background:work-0004 failed: The run on this Mac ended.");
     await done(recover.id, "Started it again.");
+  });
+
+  it("a message while the work runs leaves the kept run its tools, and its reply is not a reason to give the work up", async () => {
+    await newChat();
+    await say("Render it");
+    const first = await claim();
+    await done(first.id, "Rendering.", "work-0007");
+    // the person asks how it goes: the reply is written by the same run on the Mac, with the first reply's token
+    await say("How is it going?");
+    const asked = await claim();
+    expect(asked.wake).toBeUndefined();
+    expect(await callsTool(first.mcp!.token)).toBe(true);
+    expect((await viewOf()).messages.at(-1)?.steps).toContain("Checking what's set up");
+    await done(asked.id, "Halfway.");
+    // the work is still running: that reply's end did not take the run's token with it
+    expect(await callsTool(first.mcp!.token)).toBe(true);
+    expect((await cards())[0]).toMatchObject({ status: "running" });
+    const next = claim();
+    expect(await ended("work-0007")).toBe(200);
+    const woke = await next;
+    expect(await callsTool(first.mcp!.token)).toBe(true);
+    expect((await viewOf()).messages.at(-1)?.steps).toContain("Checking what's set up");
+    await done(woke.id, "It is in Review.");
+  });
+
+  it("a long job of many such steps is never cut short: each end of work starts the next reply", async () => {
+    await newChat();
+    await say("Make the whole documentary");
+    await done((await claim()).id, "Step 0 is running.", "step-0000");
+    for (let n = 1; n <= 12; n++) {
+      const next = claim();
+      expect(await ended(`step-${String(n - 1).padStart(4, "0")}`)).toBe(200);
+      const job = await next;
+      expect(job.user).toContain("The work you left running in the background has ended.");
+      await done(job.id, `Step ${n} is running.`, `step-${String(n).padStart(4, "0")}`);
+    }
+    expect(await ended("step-0012", { quiet: true })).toBe(200);
   });
 
   it("a Mac that stops saying it is alive fails the card, and an app that ends the run with the reply is told so", async () => {
@@ -119,16 +164,24 @@ describe("work a chat's AI leaves running on the Mac when its reply ends", () =>
     expect(await alive("work-0005")).toBe(200);
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
+      // the Mac is asleep (it says nothing at all): its card waits for it, however long
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await sweepWork();
+      await sweepWork();
+      expect((await cards())[0]).toMatchObject({ status: "running" });
+      // it is back, and its run is still there
+      touchDevice(mac.device.id);
+      expect(await alive("work-0005")).toBe(200);
+      // back again later, but silent about the work (its app was restarted): the work is lost, and the chat picks it up
       vi.setSystemTime(Date.now() + 4 * 60_000);
-      const next = claim();
+      touchDevice(mac.device.id);
       await sweepWork();
       await sweepWork(); // two sweeps in a row find it over
       vi.useRealTimers();
-      const recover = await next;
+      const recover = await claim();
       expect(recover.user).toContain("Work background:work-0005 failed: The computer stopped running it.");
       expect((await cards())[0]).toMatchObject({ status: "failed" });
-      // the Mac was only asleep: its run is still there, and is kept for the reply that picks the work up
-      expect(await alive("work-0005")).toBe(410);
+      expect(await alive("work-0005")).toBe(404);
       await done(recover.id, "On it.");
     } finally {
       vi.useRealTimers();

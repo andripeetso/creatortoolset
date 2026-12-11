@@ -4,9 +4,10 @@ import XCTest
 /// A run kept past its reply for work its AI left running (LiveRun), against a stand-in CLI that speaks the same lines:
 /// it says what it has running in the background, ends its turn, and later starts a turn of its own.
 final class LiveRunTests: XCTestCase {
-    /// The stand-in CLI. Its first message leaves a task running and answers STARTED. `wake`: the task then ends by
-    /// itself and the CLI answers FINISHED in a turn nobody asked for. `talk`: it stays until a second message, answers
-    /// that PONG with the task still running, and only then ends the task. `stay`: the task never ends.
+    /// The stand-in CLI. Its first message leaves a task running and answers STARTED (`mute`: with no words at all).
+    /// `wake`: the task then ends by itself and the CLI answers FINISHED in a turn nobody asked for. Every other mode
+    /// stays until a second message and ends the task after answering it: `talk` answers PONG, `slow` takes a while
+    /// to, `fail` answers with an error, `hang` writes a word and never ends its turn. `stay`: the task never ends.
     private func cli(_ mode: String, in dir: URL) throws -> (script: URL, heard: URL) {
         let heard = dir.appendingPathComponent("heard.txt")
         let script = dir.appendingPathComponent("cli.py")
@@ -16,8 +17,8 @@ final class LiveRunTests: XCTestCase {
         def out(o):
             sys.stdout.write(json.dumps(o) + "\\n")
             sys.stdout.flush()
-        def answer(text):
-            out({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": "s1"})
+        def answer(text, error=False):
+            out({"type": "result", "subtype": "error" if error else "success", "is_error": error, "result": text, "session_id": "s1"})
         def wake():
             time.sleep(0.4)
             out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
@@ -32,152 +33,246 @@ final class LiveRunTests: XCTestCase {
             out({"type": "system", "subtype": "init", "session_id": "s1"})
             if n == 1:
                 out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1", "description": "Render the cut"}]})
-                answer("STARTED")
+                answer("" if MODE == "mute" else "STARTED")
                 if MODE == "wake":
                     threading.Thread(target=wake).start()
+            elif MODE == "hang":
+                out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "working"}}})
             else:
-                answer("PONG")
+                if MODE == "slow":
+                    time.sleep(0.5)
+                answer("limit reached" if MODE == "fail" else "PONG", MODE == "fail")
                 threading.Thread(target=wake).start()
         """
         try code.write(to: script, atomically: true, encoding: .utf8)
         return (script, heard)
     }
 
-    private let fast = RunWatchdog(silenceTimeout: 5, singleShotNoOutputTimeout: 10, promptTimeout: 10, checkInterval: 0.03,
-                                   aliveEvery: 0.05, wakeTimeout: 3, settleTime: 0.3, parkTimeout: 30)
     private let quietTurn = LiveRun.Turn(send: { _ in true }, step: { _ in }, ask: nil)
 
-    private func answer(_ stream: ClaudeStream) -> ClaudeAnswer {
-        ClaudeAnswer(text: stream.result?["result"] as? String ?? "", usage: [:], session: stream.result?["session_id"] as? String ?? "", state: "")
+    private func watchdog(silence: TimeInterval = 5) -> RunWatchdog {
+        RunWatchdog(silenceTimeout: silence, singleShotNoOutputTimeout: 10, promptTimeout: 10, checkInterval: 0.03,
+                    aliveEvery: 0.05, wakeTimeout: 3, settleTime: 0.3, parkTimeout: 30)
     }
 
-    /// Starts the stand-in CLI as a chat's first reply; `ended` gets what the server would be told once its work is over.
-    private func start(_ mode: String, alive: @escaping () -> LiveRun.Wanted = { .yes },
-                       ended: @escaping (LiveRuns, String, String?, Bool) -> Void) throws -> (runs: LiveRuns, first: XCTestExpectation, firstEnd: () -> LiveRun.End?, exited: XCTestExpectation, heard: URL) {
+    /// What the server would be told, and what it would do: when the work is over it starts the chat's next reply,
+    /// whose job finds the run by its session and carries the turn the CLI began.
+    private final class Server {
+        let lock = NSLock()
+        var told: [LiveRun.Ended] = []
+        var wanted = true
+        var asked = 0
+        var woke: LiveRun.End?
+        let wokeEnd: XCTestExpectation
+        /// whether the run was still to be found the moment its last reply ended
+        var foundAfterLast: Bool?
+        init(_ test: XCTestCase) { wokeEnd = test.expectation(description: "the reply the work's end started") }
+        func with<T>(_ body: (Server) -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(self)
+        }
+    }
+
+    private struct Started {
+        let runs: LiveRuns
+        let server: Server
+        let first: XCTestExpectation
+        let firstEnd: () -> LiveRun.End?
+        let exited: XCTestExpectation
+        let heard: URL
+    }
+
+    /// Starts the stand-in CLI as a chat's first reply.
+    private func start(_ mode: String, silence: TimeInterval = 5) throws -> Started {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("live-run-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         let (script, heard) = try cli(mode, in: dir)
         let runs = LiveRuns()
+        let server = Server(self)
         let first = expectation(description: "the first reply ends")
         let exited = expectation(description: "the CLI ends")
         let lock = NSLock()
         var firstEnd: LiveRun.End?
-        let live = LiveRun(runs: runs, site: LiveRun.Site(alive: { _ in alive() }, ended: { id, failed, quiet in ended(runs, id, failed, quiet) }),
-                           first: quietTurn, report: { end in
-                               lock.lock()
-                               firstEnd = end
-                               lock.unlock()
-                               first.fulfill()
-                           })
-        let watchdog = fast
-        let answer = self.answer
+        let turn = quietTurn
+        let live = LiveRun(runs: runs, site: LiveRun.Site(alive: { _ in
+            server.with { s -> Bool in
+                s.asked += 1
+                return s.wanted
+            }
+        }, ended: { _, how in
+            server.with { $0.told.append(how) }
+            guard how == .done else { return }
+            DispatchQueue.global().async {
+                let end = runs.find("s1")?.take(turn, prompt: userMessageLine("The work has ended."), wake: true)
+                server.with {
+                    $0.woke = end
+                    $0.foundAfterLast = runs.find("s1") != nil
+                }
+                server.wokeEnd.fulfill()
+            }
+        }), first: quietTurn, report: { end in
+            lock.lock()
+            firstEnd = end
+            lock.unlock()
+            first.fulfill()
+        })
+        let limits = watchdog(silence: silence)
         DispatchQueue.global().async {
-            _ = try? runStream(cli: "/usr/bin/python3", args: [script.path], cwd: dir, env: ProcessInfo.processInfo.environment,
-                               prompt: "make the video", folder: false, send: { _ in true }, step: { _ in }, tmp: dir,
-                               stream: ClaudeStream(cwd: dir.path), ask: { _ in "denied" }, watchdog: watchdog, label: "Claude",
-                               live: live, turnAnswer: { answer($0) })
-            live.close(.failure(RelayError(message: "ended")))
+            // as claudeAnswer does: each turn's answer from its result line, and the run's end to whoever still waits
+            let outcome = try? runStream(cli: "/usr/bin/python3", args: [script.path], cwd: dir, env: ProcessInfo.processInfo.environment,
+                                         prompt: "make the video", folder: false, send: { _ in true }, step: { _ in }, tmp: dir,
+                                         stream: ClaudeStream(cwd: dir.path), ask: { _ in "denied" }, watchdog: limits, label: "Claude",
+                                         live: live, turnAnswer: { stream in
+                                             if stream.result?["is_error"] as? Bool == true { throw RelayError(message: "Claude: limit reached") }
+                                             return ClaudeAnswer(text: stream.result?["result"] as? String ?? "", usage: ["input": 1, "cost_usd": 0.25],
+                                                                 session: stream.result?["session_id"] as? String ?? "", state: "")
+                                         })
+            live.close(.failure(outcome?.killed == true ? ClaudeFailure(message: "the site stopped waiting", stopped: true) : RelayError(message: "ended")))
             exited.fulfill()
         }
-        return (runs, first, {
+        return Started(runs: runs, server: server, first: first, firstEnd: {
             lock.lock()
             defer { lock.unlock() }
             return firstEnd
-        }, exited, heard)
+        }, exited: exited, heard: heard)
     }
 
+    private func lines(_ file: URL) throws -> Int { try String(contentsOf: file, encoding: .utf8).split(separator: "\n").count }
+
     func testWorkLeftRunningKeepsTheRunAndItsEndStartsTheNextReply() throws {
-        let second = expectation(description: "the reply the work's end started")
-        let lock = NSLock()
-        var told: [String] = []
-        var next: LiveRun.End?
-        let turn = quietTurn
-        let run = try start("wake") { runs, id, failed, quiet in
-            lock.lock()
-            told.append("\(failed ?? "done")\(quiet ? " quietly" : "")")
-            lock.unlock()
-            // the server ends the card and starts the chat's next reply; its job finds the run by its session
-            DispatchQueue.global().async {
-                let end = runs.find("s1")?.take(turn, prompt: userMessageLine("The work has ended."))
-                lock.lock()
-                next = end
-                lock.unlock()
-                second.fulfill()
-            }
-        }
+        let run = try start("wake")
         wait(for: [run.first], timeout: 10)
         let first = try XCTUnwrap(run.firstEnd()).get()
         XCTAssertEqual(first.text, "STARTED")
         XCTAssertEqual(first.background?.tasks, ["Render the cut"])
         XCTAssertNotNil(run.runs.find("s1"), "the run is kept for the work it left running")
 
-        wait(for: [second, run.exited], timeout: 10)
-        lock.lock()
-        let woke = try XCTUnwrap(next).get()
-        let said = told
-        lock.unlock()
+        wait(for: [run.server.wokeEnd, run.exited], timeout: 10)
+        let woke = try XCTUnwrap(run.server.with { $0.woke }).get()
         XCTAssertEqual(woke.text, "FINISHED")
         XCTAssertNil(woke.background)
-        XCTAssertEqual(said, ["done"], "the server is told once, when the work ends")
-        XCTAssertNil(run.runs.find("s1"), "nothing is left running: the run is over")
+        XCTAssertEqual(run.server.with { $0.told }, [.done], "the server is told once, when the work ends")
+        // nothing is left running: the run is gone the moment that reply ends, so no later reply takes a CLI on its way out
+        XCTAssertEqual(run.server.with { $0.foundAfterLast }, false)
         // the CLI started that turn by itself: the server's words for it were never written to it
-        XCTAssertEqual(try String(contentsOf: run.heard, encoding: .utf8).split(separator: "\n").count, 1)
+        XCTAssertEqual(try lines(run.heard), 1)
     }
 
     func testTheChatsNextMessageGoesToTheSameRunWhileItsWorkRuns() throws {
-        let last = expectation(description: "the reply the work's end started")
-        let lock = NSLock()
-        var finished: LiveRun.End?
-        let turn = quietTurn
-        let run = try start("talk") { runs, _, _, _ in
-            DispatchQueue.global().async {
-                let end = runs.find("s1")?.take(turn, prompt: userMessageLine("The work has ended."))
-                lock.lock()
-                finished = end
-                lock.unlock()
-                last.fulfill()
-            }
-        }
+        // a quiet wait far longer than a reply may be silent: taking the run starts the reply's own clock
+        let run = try start("slow", silence: 1)
         wait(for: [run.first], timeout: 10)
         XCTAssertEqual(try XCTUnwrap(run.firstEnd()).get().text, "STARTED")
+        Thread.sleep(forTimeInterval: 1.3)
 
+        let before = run.server.with { $0.asked }
         let asked = try XCTUnwrap(run.runs.find("s1")?.take(quietTurn, prompt: userMessageLine("how is it going?"))).get()
         XCTAssertEqual(asked.text, "PONG")
         XCTAssertNil(asked.background, "the same work as before: its card is already in the chat")
+        // the server went on hearing that the work is alive while that reply was being written
+        XCTAssertGreaterThan(run.server.with { $0.asked }, before)
 
-        wait(for: [last, run.exited], timeout: 10)
-        lock.lock()
-        let end = try XCTUnwrap(finished).get()
-        lock.unlock()
-        XCTAssertEqual(end.text, "FINISHED")
+        wait(for: [run.server.wokeEnd, run.exited], timeout: 10)
+        XCTAssertEqual(try XCTUnwrap(run.server.with { $0.woke }).get().text, "FINISHED")
         let heard = try String(contentsOf: run.heard, encoding: .utf8)
         XCTAssertEqual(heard.split(separator: "\n").count, 2)
         XCTAssertTrue(heard.contains("how is it going?"))
     }
 
+    func testAReplyThatFailsDoesNotTakeTheWorkWithIt() throws {
+        let run = try start("fail")
+        wait(for: [run.first], timeout: 10)
+        let failed = try XCTUnwrap(run.runs.find("s1")?.take(quietTurn, prompt: userMessageLine("and the music?")))
+        XCTAssertThrowsError(try failed.get())
+        XCTAssertNotNil(run.runs.find("s1"), "the work has a card: the run stays for it")
+        wait(for: [run.server.wokeEnd, run.exited], timeout: 10)
+        XCTAssertEqual(try XCTUnwrap(run.server.with { $0.woke }).get().text, "FINISHED")
+    }
+
     func testWorkTheServerNoLongerWantsIsStopped() throws {
-        let lock = NSLock()
-        var wanted = LiveRun.Wanted.yes
-        var told: [String] = []
-        let run = try start("stay", alive: {
-            lock.lock()
-            defer { lock.unlock() }
-            return wanted
-        }, ended: { _, _, failed, _ in
-            lock.lock()
-            told.append(failed ?? "done")
-            lock.unlock()
-        })
+        let run = try start("stay")
+        run.server.wokeEnd.isInverted = true
         wait(for: [run.first], timeout: 10)
         XCTAssertNotNil(run.runs.find("s1"))
-        lock.lock()
-        wanted = .no   // its card was stopped in the chat
-        lock.unlock()
+        run.server.with { $0.wanted = false }   // its card was stopped in the chat
         wait(for: [run.exited], timeout: 10)
         XCTAssertNil(run.runs.find("s1"))
+        XCTAssertEqual(run.server.with { $0.told }, [.stopped])
+        wait(for: [run.server.wokeEnd], timeout: 0.1)
+    }
+
+    func testStoppingAReplyStopsTheWorkAndSaysSo() throws {
+        let run = try start("hang")
+        run.server.wokeEnd.isInverted = true
+        wait(for: [run.first], timeout: 10)
+        // the person presses Stop on the reply: the server no longer takes its text
+        let stopped = LiveRun.Turn(send: { _ in false }, step: { _ in }, ask: nil)
+        let end = try XCTUnwrap(run.runs.find("s1")?.take(stopped, prompt: userMessageLine("how is it going?")))
+        XCTAssertThrowsError(try end.get())
+        wait(for: [run.exited], timeout: 10)
+        // stopped, not failed: a failed card would start the chat again to pick the work up
+        XCTAssertEqual(run.server.with { $0.told }, [.stopped])
+        wait(for: [run.server.wokeEnd], timeout: 0.1)
+    }
+
+    func testAReplyWithNoWordsStillSaysTheWorkIsRunning() throws {
+        let run = try start("mute")
+        run.server.wokeEnd.isInverted = true
+        wait(for: [run.first], timeout: 10)
+        let first = try XCTUnwrap(run.firstEnd()).get()
+        XCTAssertEqual(first.text, LiveRun.silentStart)
+        XCTAssertNotNil(first.background)
+        run.server.with { $0.wanted = false }
+        wait(for: [run.exited], timeout: 10)
+        wait(for: [run.server.wokeEnd], timeout: 0.1)
+    }
+
+    func testATurnNobodyHeardIsCountedWithTheNextReply() throws {
+        let runs = LiveRuns()
+        let live = LiveRun(runs: runs, site: LiveRun.Site(alive: { _ in true }, ended: { _, _ in }), first: quietTurn, report: { _ in })
+        func answer(_ input: Int, _ cost: Double) -> LiveRun.End {
+            .success(ClaudeAnswer(text: "ok", usage: ["input": input, "output": 0, "cache_read": 0, "cache_write": 0, "cost_usd": cost], session: "s1", state: ""))
+        }
+        XCTAssertTrue(live.turnEnded(answer(1, 0.1), session: "s1", background: ["Render the cut"]))
+        XCTAssertTrue(live.turnEnded(answer(5, 0.5), session: "s1", background: ["Render the cut"]))   // a turn of the CLI's own, with no reply to carry it
+        let heard = expectation(description: "the next reply ends")
+        let lock = NSLock()
+        var end: LiveRun.End?
+        let turn = quietTurn
+        DispatchQueue.global().async {
+            let got = live.take(turn, prompt: Data())
+            lock.lock()
+            end = got
+            lock.unlock()
+            heard.fulfill()
+        }
+        while live.parked { Thread.sleep(forTimeInterval: 0.01) }
+        _ = live.turnEnded(answer(2, 0.25), session: "s1", background: [])
+        wait(for: [heard], timeout: 5)
         lock.lock()
-        XCTAssertEqual(told, ["The run on this Mac ended"])
+        let usage = try XCTUnwrap(end).get().usage
         lock.unlock()
+        XCTAssertEqual(usage["input"] as? Int, 7)
+        XCTAssertEqual(usage["cost_usd"] as? Double, 0.75)
+    }
+
+    func testAReplyThatMayNotAskQuestionsStillTakesTheKeptRun() throws {
+        let runs = LiveRuns()
+        let live = LiveRun(runs: runs, site: LiveRun.Site(alive: { _ in true }, ended: { _, _ in }), first: quietTurn, report: { _ in })
+        XCTAssertTrue(live.turnEnded(.success(ClaudeAnswer(text: "ok", usage: [:], session: "s1", state: "")), session: "s1", background: ["Render the cut"]))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("live-run-opts-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        func found(_ json: String) throws -> LiveRun? {
+            let request = try XCTUnwrap(RelayRequest(json: Data(json.utf8)))
+            return runs.run(for: request, try requestOptions(request, root: root))
+        }
+        // the reply the app starts when the work ends asks no questions under the "ask" setting: it is the one the run waits for
+        XCTAssertTrue(try found(#"{"id":"r1","system":"S","user":"U","session":"chat-1","chat":true,"resume":"s1","wake":true}"#) === live)
+        XCTAssertTrue(try found(#"{"id":"r2","system":"S","user":"U","session":"chat-1","chat":true,"resume":"s1","asks":true}"#) === live)
+        XCTAssertNil(try found(#"{"id":"r3","system":"S","user":"U","session":"chat-1","chat":true,"resume":"s1","fork":true}"#), "a branched chat reopens the session as a new one")
+        XCTAssertNil(try found(#"{"id":"r4","system":"S","user":"U","session":"chat-1","chat":true,"resume":"other"}"#))
+        XCTAssertNil(try found(#"{"id":"r5","system":"S","user":"U","driver":"codex","session":"chat-1","chat":true,"resume":"s1"}"#))
     }
 }

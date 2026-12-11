@@ -20,19 +20,27 @@ final class LiveRun {
         let ask: AskSite?
     }
 
-    /// What the server says of a parked run's work: it is still wanted; it gave the work up (this Mac was silent too
-    /// long, asleep: the card has failed and the chat is being started to pick the work up, in this same run); or the
-    /// work is not wanted any more (its card was stopped, the chat is gone).
-    enum Wanted { case yes, lost, no }
+    /// How a kept run's work ended, as the server is told: it is over (the chat goes on by itself); over, and a reply
+    /// has read its result already (the chat is not started for it); it did not finish (the chat is started to pick it
+    /// up); or the person stopped it (nothing is started).
+    enum Ended: Equatable {
+        case done
+        case quiet
+        case failed(String)
+        case stopped
+    }
 
-    /// The server's side of a parked run. `alive`: asked every half minute. `ended`: the work is over; `failed` says
-    /// why it did not finish, `quiet` that a reply has already read its result, so the chat is not started again for it.
+    /// The server's side of a kept run. `alive`: asked every half minute while the work's card is open, false once the
+    /// server no longer wants the work (its card was stopped, the chat is gone). `ended`: the work is over.
     struct Site {
-        let alive: (_ id: String) -> Wanted
-        let ended: (_ id: String, _ failed: String?, _ quiet: Bool) -> Void
+        let alive: (_ id: String) -> Bool
+        let ended: (_ id: String, _ how: Ended) -> Void
     }
 
     typealias End = Result<ClaudeAnswer, Error>
+
+    /// What a reply says when its AI left work running and ended its turn without a word: a reply with no text is a failure to the server.
+    static let silentStart = "Working in the background."
 
     private let cond = NSCondition()
     private let runs: LiveRuns
@@ -42,12 +50,17 @@ final class LiveRun {
     private var waiter: ((End) -> Void)?
     /// the card the server shows for the work, while there is one
     private var episode: String?
-    /// the CLI has started a turn of its own and waits for the reply that carries it
-    private var wantsTaker = false
+    /// the CLI is in a turn it started by itself (its work ended)
+    private var selfTurn = false
+    /// the server said the work is not wanted while a reply was being written: the run ends with that reply
+    private var unwanted = false
     private var closed = false
     private var session = ""
-    /// a line to the CLI's stdin: set by the run once its process is up
+    /// what a turn nobody heard used: it goes with the next reply's
+    private var owed: [String: Any] = [:]
+    /// a line to the CLI's stdin, and a note that a reply has just taken the run: set by the run once its process is up
     var write: (Data) -> Void = { _ in }
+    var taken: () -> Void = {}
 
     init(runs: LiveRuns, site: Site, first: Turn, report: @escaping (End) -> Void) {
         self.runs = runs
@@ -66,31 +79,54 @@ final class LiveRun {
     var current: Turn? { locked { turn } }
     /// No reply is being written, and the run is still up.
     var parked: Bool { locked { turn == nil && !closed } }
-    /// Parked with nothing for the server to show: no card, so nobody would be told when it ends.
-    var unheld: Bool { locked { turn == nil && !closed && episode == nil && !wantsTaker } }
+    /// Parked with nothing for the server to show and no turn of the CLI's own under way: nobody would be told when it ends.
+    var unheld: Bool { locked { turn == nil && !closed && episode == nil && !selfTurn } }
 
-    /// A turn ended, with `background` = what the CLI still has running. Its reply is told; a run with work still
-    /// running, or whose card is still open, stays up (true). False: nothing keeps it, the caller closes it.
+    /// What two turns used, together (the counts and the cost; the rest as the first has it).
+    private static func together(_ a: [String: Any], _ b: [String: Any]) -> [String: Any] {
+        guard !a.isEmpty else { return b }
+        var sum = a
+        for key in ["input", "output", "cache_read", "cache_write"] { sum[key] = Int(number(a[key]) + number(b[key])) }
+        sum["cost_usd"] = round4(number(a["cost_usd"]) + number(b["cost_usd"]))
+        return sum
+    }
+
+    /// A turn ended, with `background` = what the CLI still has running. Its reply is told. A run whose work has a card
+    /// in the chat stays up (true): the work is still running, or a reply has just read its result (the caller then
+    /// ends the card quietly). False: nothing keeps the run. It is closed here, so no later reply takes it while its
+    /// CLI is on its way out.
     func turnEnded(_ end: End, session: String, background: [String]) -> Bool {
         cond.lock()
         if !session.isEmpty { self.session = session }
+        selfTurn = false
         var told = end
-        var stays = false
         if case .success(var answer) = end {
-            if !background.isEmpty, episode == nil {
-                let id = UUID().uuidString.lowercased()
-                episode = id
-                answer.background = BackgroundWork(id: id, tasks: background)
+            if waiter == nil {
+                owed = Self.together(owed, answer.usage)   // nobody heard this turn: the next reply carries what it used
+            } else {
+                if !owed.isEmpty {
+                    answer.usage = Self.together(answer.usage, owed)
+                    owed = [:]
+                }
+                if !background.isEmpty, episode == nil, !unwanted {
+                    let id = UUID().uuidString.lowercased()
+                    episode = id
+                    answer.background = BackgroundWork(id: id, tasks: background)
+                    if answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { answer.text = Self.silentStart }
+                }
                 told = .success(answer)
             }
-            stays = episode != nil
         }
+        // a turn that failed (a usage limit) keeps the run too while its work has a card: the work is not lost with the reply
+        let stays = episode != nil && !unwanted
         let tell = waiter
         waiter = nil
         turn = nil
+        if !stays { closed = true }
         let key = self.session
         cond.unlock()
         if stays, !key.isEmpty { runs.add(self, session: key) }
+        if !stays { runs.remove(self) }
         tell?(told)
         return stays
     }
@@ -99,25 +135,25 @@ final class LiveRun {
     /// chat's next reply, and that reply's job takes the turn. False: nobody took it within `timeout`.
     func woke(timeout: TimeInterval) -> Bool {
         cond.lock()
+        selfTurn = true
         let ended = episode
         episode = nil
-        wantsTaker = true
         cond.unlock()
-        if let ended { site.ended(ended, nil, false) }
+        if let ended { site.ended(ended, .done) }
         cond.lock()
         defer { cond.unlock() }
-        let deadline = Date().addingTimeInterval(ended == nil ? 0 : timeout)
+        let deadline = Date().addingTimeInterval(timeout)
         while turn == nil, !closed {
             if !cond.wait(until: deadline) { break }
         }
-        wantsTaker = false
         return turn != nil
     }
 
-    /// The chat's next reply for this run, from its own job's thread: it becomes the turn being written, its words go
-    /// to the CLI (unless the CLI already started the turn by itself), and this waits for the turn's end. Nil: the run
-    /// can't take it (it has ended, or a reply is being written), so the caller starts a run of its own.
-    func take(_ next: Turn, prompt: Data) -> End? {
+    /// The chat's next reply for this run, from its own job's thread: it becomes the turn being written and this waits
+    /// for the turn's end. Its words go to the CLI, except for the reply the server started because the work ended
+    /// (`wake`) while the CLI is already in the turn it started for that: nothing is written, the reply carries that
+    /// turn. Nil: the run can't take it (it has ended, or a reply is being written), so the caller starts a run of its own.
+    func take(_ next: Turn, prompt: Data, wake: Bool = false) -> End? {
         let done = DispatchSemaphore(value: 0)
         var end: End?
         cond.lock()
@@ -125,12 +161,13 @@ final class LiveRun {
             cond.unlock()
             return nil
         }
+        taken()   // the quiet of the wait is not this reply's silence
         turn = next
         waiter = {
             end = $0
             done.signal()
         }
-        let answering = wantsTaker
+        let answering = wake && selfTurn
         cond.broadcast()
         cond.unlock()
         if !answering { write(prompt) }
@@ -138,30 +175,38 @@ final class LiveRun {
         return end
     }
 
-    /// While parked: whether the server still wants the work (true with no card to ask about). A card the server gave
-    /// up is forgotten: the run stays for the reply that picks the work up, which gets a card of its own.
+    /// Whether the server still wants the work (true with no card to ask about). Asked while the card is open, with a
+    /// reply being written or not: a card nobody speaks for is taken for dead. Not wanted while a reply is being
+    /// written: that reply is let finish, and the run ends with it.
     func stillWanted() -> Bool {
-        guard let id = locked({ turn == nil ? episode : nil }) else { return true }
-        switch site.alive(id) {
-        case .yes: return true
-        case .no: return false
-        case .lost:
-            locked { if episode == id { episode = nil } }
+        cond.lock()
+        guard let id = episode else {
+            cond.unlock()
             return true
         }
+        let writing = turn != nil
+        cond.unlock()
+        if site.alive(id) { return true }
+        guard writing else { return false }
+        locked {
+            if episode == id { episode = nil }
+            unwanted = true
+        }
+        return true
     }
 
-    /// The work is over without the CLI starting a turn: the card ends. See `Site.ended`.
-    func endWork(failed: String? = nil, quiet: Bool = false) {
+    /// The work is over without the CLI starting a turn: the card ends. See `Ended`.
+    func endWork(_ how: Ended) {
         guard let id = locked({ () -> String? in
             let id = episode
             episode = nil
             return id
         }) else { return }
-        site.ended(id, failed, quiet)
+        site.ended(id, how)
     }
 
-    /// The run is over (its process ended): a reply still being written gets `end`, the card fails, and no later reply finds the run.
+    /// The run is over (its process ended): a reply still being written gets `end`, and no later reply finds the run.
+    /// A card still open ends with it: stopped when the person stopped the reply, else failed (the chat is started to pick the work up).
     func close(_ end: End) {
         cond.lock()
         closed = true
@@ -174,7 +219,10 @@ final class LiveRun {
         cond.unlock()
         runs.remove(self)
         tell?(end)
-        if let id { site.ended(id, "The run on this Mac ended", false) }
+        guard let id else { return }
+        var stopped = false
+        if case .failure(let error) = end, (error as? ClaudeFailure)?.stopped == true { stopped = true }
+        site.ended(id, stopped ? .stopped : .failed("The run on this Mac ended"))
     }
 }
 
@@ -199,5 +247,12 @@ final class LiveRuns {
         lock.lock()
         defer { lock.unlock() }
         return session.isEmpty ? nil : runs[session]
+    }
+
+    /// The kept run a reply goes to: Claude's, by the session the reply resumes. Whether the reply may ask permission
+    /// questions does not matter (a reply the app starts by itself may not, and is the one a run waits for); a branched
+    /// chat reopens the session as a new one, so it never takes the run.
+    func run(for request: RelayRequest, _ options: RelayOptions) -> LiveRun? {
+        options.driver == "claude" && !request.fork ? find(options.resume) : nil
     }
 }
