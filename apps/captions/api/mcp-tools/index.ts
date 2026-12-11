@@ -221,6 +221,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   media_folders: "library_admin",
   media_update: "library_admin",
   media_add_to_folder: "library_admin",
+  media_folder_change: "library_admin",
   media_smart_folder: "library_admin",
   media_share: "library_admin",
   folder_list: "library_admin",

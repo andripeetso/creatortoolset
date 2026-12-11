@@ -254,8 +254,14 @@ export const libraryTools: ToolModule = {
     {
       name: "media_add_to_folder",
       description:
-        "Make a plain Media Library folder (name) or put clips (their ids) in one: folder = a plain folder's id (media_folders, kind manual), or name = a new plain folder to make (clips optional). Folders go inside folders: parent = the id of the plain folder the new one is made in, or the one given moves into. A folder asked for \"here\" goes inside the folder the user has open (the f= of the page they are on). Sorting one thing two ways (horizontal or vertical, then long or short) is folders inside folders, never one folder per pair with both names in it; a new way to sort what you sorted before goes inside or in place of those folders, not beside them. Never Finals.",
+        "Make a plain Media Library folder (name) or put clips (their ids) in one: folder = a plain folder's id (media_folders, kind manual), or name = a new plain folder to make (clips optional). Folders go inside folders: with name, parent = the id of the plain folder the new one is made in (media_folder_change moves one there is). A folder asked for \"here\" goes inside the folder the user has open (the f= of the page they are on). Sorting one thing two ways (horizontal or vertical, then long or short) is folders inside folders, never one folder per pair with both names in it; a new way to sort what you sorted before goes inside or in place of those folders (media_folder_change moves, renames or deletes them), not beside them. Never Finals.",
       inputSchema: { type: "object", properties: { clips: { type: "array", items: str }, folder: str, name: str, parent: str } },
+    },
+    {
+      name: "media_folder_change",
+      description:
+        'Rename, move or delete a Media Library folder there is (folder = its id, media_folders): name = its new name; parent = the id of the plain folder it moves into, or "top" for the top level; delete: true = the folder goes, and only the folder: its clips stay in the library and in their other folders, and the folders in it move up one level. It never deletes a clip. Use it to tidy up: a folder the user no longer wants, or folders of yours that a new way of sorting replaces. Never Finals.',
+      inputSchema: { type: "object", properties: { folder: str, name: str, parent: str, delete: { type: "boolean" } }, required: ["folder"] },
     },
     {
       name: "media_smart_folder",
@@ -663,7 +669,8 @@ export const libraryTools: ToolModule = {
       if (!a.folder === !name) throw new ToolError("Give folder (the id of a folder there is: media_folders) or name (a new folder to make), one of the two.");
       if (/^finals$/i.test(name)) throw new ToolError(NOT_FINALS);
       const parent = typeof a.parent === "string" ? a.parent.trim() : "";
-      if (!clips.length && !name && !parent) throw new ToolError("Give clips: the ids of the clips to file (media_search lists them).");
+      if (parent && !name) throw new ToolError("parent goes with name (a new folder made inside it): media_folder_change moves a folder there is.");
+      if (!clips.length && !name) throw new ToolError("Give clips: the ids of the clips to file (media_search lists them).");
       const lib = await home(ctx);
       const at = `/api/library/${enc(lib)}/collections`;
       const all = parent || !name ? await foldersOf(ctx, lib) : [];
@@ -678,11 +685,9 @@ export const libraryTools: ToolModule = {
         if (isFinals(found)) throw new ToolError(NOT_FINALS);
         // a smart folder lists what its search finds; the A-roll one would file a clip as A-roll, and the app sorts that
         if (found.kind !== "manual") throw new ToolError(`"${found.name}" fills itself from a search: pick a plain folder (kind manual), or give name to make one.`);
-        // the server refuses a folder moved inside itself or one of its own
-        if (parent && found.parentId !== parent) await ctx.json(`${at}/${enc(found.id)}`, "PATCH", { parentId: parent });
         folder = found;
       }
-      if (!clips.length) return { folder: folder.id, name: folder.name, ...(name ? { made: true } : {}), ...inside, added: 0 };
+      if (!clips.length) return { folder: folder.id, name: folder.name, made: true, ...inside, added: 0 };
       const { added } = await ctx.json<{ added: number }>(`${at}/${enc(folder.id)}/items`, "POST", { assetIds: clips });
       return {
         folder: folder.id,
@@ -692,6 +697,27 @@ export const libraryTools: ToolModule = {
         added,
         ...(added < clips.length ? { note: `${clips.length - added} of the ${clips.length} were in it already, or are not clips of this library.` } : {}),
       };
+    },
+    media_folder_change: async (a, ctx) => {
+      const lib = await home(ctx);
+      const at = `/api/library/${enc(lib)}/collections`;
+      const all = await foldersOf(ctx, lib);
+      const found = all.find((c) => c.id === a.folder);
+      if (!found) throw new ToolError("No folder has that id: media_folders lists them.");
+      if (isFinals(found)) throw new ToolError(NOT_FINALS);
+      if (a.delete === true) {
+        await ctx.json(`${at}/${enc(found.id)}`, "DELETE");
+        return { folder: found.id, name: found.name, deleted: true, note: "Only the folder went: its clips are still in the library." };
+      }
+      const name = typeof a.name === "string" ? a.name.trim() : "";
+      const parent = typeof a.parent === "string" ? a.parent.trim() : "";
+      if (!name && !parent) throw new ToolError('Give name (its new name), parent (the folder it moves into, or "top") or delete: true.');
+      if (/^finals$/i.test(name)) throw new ToolError(NOT_FINALS);
+      const into = parent === "top" ? undefined : all.find((c) => c.id === parent);
+      if (parent && parent !== "top" && (!into || isFinals(into) || into.kind !== "manual")) throw new ToolError('parent is the id of a plain folder there is (media_folders, kind manual), or "top".');
+      // the server refuses a folder moved inside itself or one of its own
+      const d = await ctx.json<Collection>(`${at}/${enc(found.id)}`, "PATCH", { ...(name ? { name } : {}), ...(parent ? { parentId: into?.id ?? null } : {}) });
+      return { folder: d.id, name: d.name, ...(parent ? { inside: into?.name ?? "the top level" } : {}) };
     },
     media_smart_folder: async (a, ctx) => {
       const rule = typeof a.rule === "string" ? a.rule.trim() : "";
@@ -755,6 +781,7 @@ export const libraryTools: ToolModule = {
     media_look: "Looking at the footage",
     media_update: "Updating the clip",
     media_add_to_folder: "Filing clips in a folder",
+    media_folder_change: "Changing a folder",
     media_smart_folder: "Setting what goes in a folder",
     media_share: "Making a share link",
   },
