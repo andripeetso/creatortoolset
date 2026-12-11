@@ -1,12 +1,14 @@
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
 import { SFX_TYPES } from "../../contracts/sfx";
+import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { blobs, libraryDb } from "../library/db";
 import { runMediaBuffer } from "../library/media/run";
 import { FINISHED, KNOWN, parseProbeMeta, probeMetaForVersions, type ProbeMeta } from "../library/query";
 import { readerOf } from "../library/reader";
 import { mediaFile, serveGate } from "../library/routes";
+import { heldOn } from "../library/places";
 import { FILE_DATE } from "../library/shoots";
 import { assetRef, canSee } from "../library/sources";
 import { stretchesOf } from "../library/stretches";
@@ -44,6 +46,16 @@ const workspaceLibraries = async (ctx: ToolContext): Promise<string[]> => {
   if (!libs.length) throw new ToolError("This account has no Media Library yet.");
   return libs;
 };
+/**
+ * Where a clip's file is for an AI working on the user's computer: on This Mac its source path; on a server, its path on one
+ * of the user's own computers and that computer's name (the AI checks it is there), never a server path.
+ */
+export function fileOf(versionId: string, owner: string, sourcePath?: string | null): { local_path?: string; on_computer?: string } {
+  if (serverKind() === "mac") return sourcePath ? { local_path: sourcePath } : {};
+  const held = heldOn(versionId, owner);
+  return held ? { local_path: held.path, on_computer: deviceOf(held.device)?.name ?? "the user's computer" } : {};
+}
+
 /** The account's own Media Library (the first one), the one media_search reads. */
 const home = async (ctx: ToolContext): Promise<string> => (await workspaceLibraries(ctx))[0]!;
 const foldersOf = async (ctx: ToolContext, lib: string) => (await ctx.json<{ collections: Collection[] }>(`/api/library/${enc(lib)}/collections`)).collections;
@@ -253,7 +265,7 @@ export const libraryTools: ToolModule = {
     {
       name: "media_share",
       description:
-        "A share link to one clip or one folder (its id) for people without an account: they can watch, and with download: true also download the files. days = how long the link lasts (default 7, max 90). The user is asked first. Make one only when the user asks for a link to give other people, never to reach a file for your own work: tools take the clip's id or version_id, and on This Mac media_get gives its local_path.",
+        "A share link to one clip or one folder (its id) for people without an account: they can watch, and with download: true also download the files. days = how long the link lasts (default 7, max 90). The user is asked first. Make one only when the user asks for a link to give other people, never to reach a file for your own work: tools take the clip's id or version_id, and media_get gives local_path when the file is on the user's computer (on_computer names it on a server).",
       inputSchema: { type: "object", properties: { clip: str, folder: str, download: { type: "boolean" }, days: { type: "integer" } } },
     },
     {
@@ -310,17 +322,17 @@ export const libraryTools: ToolModule = {
 
       const resolvedAssetId = typeof d.id === "string" && d.id ? d.id : assetId;
       const probe = d.versionId && !fromSource(resolvedAssetId) ? probeMetaForVersions(libraryDb(), [d.versionId], lib).get(d.versionId) : undefined;
-      const localPath =
-        d.versionId && !fromSource(resolvedAssetId) && serverKind() === "mac"
-          ? ((libraryDb().prepare("SELECT source_path FROM asset_versions WHERE id = ?").get(d.versionId) as { source_path: string | null } | undefined)?.source_path ?? undefined)
-          : undefined;
+      const file =
+        d.versionId && !fromSource(resolvedAssetId)
+          ? fileOf(d.versionId, ctx.user.username, (libraryDb().prepare("SELECT source_path FROM asset_versions WHERE id = ?").get(d.versionId) as { source_path: string | null } | undefined)?.source_path)
+          : {};
       const page = formatTimestampedTranscript(d.transcript?.segments ?? [], offsetS, limitChars);
       const hearing = (d.jobs ?? []).find((j) => j.kind === "transcribe" && j.state !== "done");
       // a source's clip opens where its plug-in says (link in its answer), not on the library's page
       const link = fromSource(resolvedAssetId) ? (typeof d.link === "string" ? d.link : undefined) : appLink(lib, resolvedAssetId);
       return {
         ...pick(d, ["id", "versionId", "title", "kind", "state", "durationS", "roll", "finished", "tags"]),
-        ...(localPath ? { local_path: localPath } : {}),
+        ...file,
         ...(probe ? { probe } : {}),
         ...(d.capturedAt ? { captured: when(d.capturedAt) } : {}),
         ...shown(d),
@@ -418,7 +430,6 @@ export const libraryTools: ToolModule = {
         const roll = r.roll && !inReview(r.asset_id) ? r.roll : undefined;
         const captured = r.filmed_at ? when(r.filmed_at) : undefined;
         const tags = r.tags ? r.tags.split("\x1f").filter(Boolean) : [];
-        const allowLocalPath = serverKind() === "mac";
         clips.push({
           versionId: r.version_id,
           assetId: r.asset_id,
@@ -426,7 +437,7 @@ export const libraryTools: ToolModule = {
           kind: r.kind,
           ...(roll ? { roll } : {}),
           state: r.state,
-          ...(allowLocalPath && r.source_path ? { local_path: r.source_path } : {}),
+          ...fileOf(r.version_id, ctx.user.username, r.source_path),
           ...(captured ? { captured } : {}),
           ...(probe ? { probe } : {}),
           speechShare,

@@ -273,6 +273,25 @@ describe("media_get", () => {
     expect(await tool(key, "media_get")).toMatchObject({ error: true, text: "Give the clip's id (media_search lists them)." });
   });
 
+  it("on a server, a clip on the user's own computer comes with its path there and that computer's name, so the AI never needs a link to it", async () => {
+    const was = process.env.CT_SERVER;
+    process.env.CT_SERVER = "server";
+    const other = pairDevice("nico", "Nico's Mac");
+    const place = libraryDb().prepare("INSERT INTO version_places (version_id, device, path, confirmed_at, state) VALUES (?, ?, ?, 1, 'verified')");
+    try {
+      // only someone else's computer holds it: no path
+      place.run("clip-broll-v1", other.device.id, "/Users/nico/Beach waves.mp4");
+      expect((await tool(key, "media_get", { id: "clip-broll" })).value.local_path).toBeUndefined();
+      place.run("clip-broll-v1", mac.device.id, "/Users/ana/Source media/Beach waves.mp4");
+      expect((await tool(key, "media_get", { id: "clip-broll" })).value).toMatchObject({ local_path: "/Users/ana/Source media/Beach waves.mp4", on_computer: "Ana's Mac" });
+      expect((await tool(key, "media_inspect", { version_ids: ["clip-broll-v1"] })).value.clips[0]).toMatchObject({ local_path: "/Users/ana/Source media/Beach waves.mp4", on_computer: "Ana's Mac" });
+    } finally {
+      libraryDb().prepare("DELETE FROM version_places WHERE version_id = 'clip-broll-v1'").run();
+      if (was === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = was;
+    }
+  });
+
   it("a source's clip comes with what its plug-in answers, and no more; one it does not answer for is said plainly", async () => {
     const [first, second] = (await tool(key, "media_search", { q: "archive" })).value.files as Array<{ id: string }>;
     expect((await tool(key, "media_get", { id: first!.id })).value).toEqual({
