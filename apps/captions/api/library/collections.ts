@@ -1258,8 +1258,8 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
       }
       files.push({ path: file, name: `${String(n + 1).padStart(2, "0")}-${base}${ext}` });
     }
-    if (refused && !refused.ok) return c.json(refused.body, refused.status);
-    if (!files.length) return c.json({ error: "No versions to save", code: "conflict" }, 409);
+    // one refused version leaves the rest in the zip; only a zip with nothing in it answers the refusal
+    if (!files.length) return refused && !refused.ok ? c.json(refused.body, refused.status) : c.json({ error: "No versions to save", code: "conflict" }, 409);
     const zip = await storedZip(files);
     if (scratch) removeWhenDone(zip.body, scratch);
     streaming = true;

@@ -637,6 +637,11 @@ describe("A11: nothing streams an original under none (decision 5, R2)", () => {
     addVersion("vs_fin", "lib_none");
     d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_fin', 'a_vs_fin', 0, 'local')").run();
     expect((await serve("lib_none", "vs_fin", "original")).ok).toBe(true);
+    // a Review video's file is on the server whatever Upload says: given back, its proxy still not
+    addVersion("vs_rev", "lib_none");
+    d.prepare("UPDATE assets SET has_review = 1 WHERE id = 'a_vs_rev'").run();
+    expect((await serve("lib_none", "vs_rev", "original")).ok).toBe(true);
+    expect((await serve("lib_none", "vs_rev", "proxy")).ok).toBe(false);
   });
 
   // the play route itself needs a registered source policy (canSee); usage.test.ts covers the route end to end

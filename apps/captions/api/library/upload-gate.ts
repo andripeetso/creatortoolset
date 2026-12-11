@@ -167,6 +167,10 @@ export async function mayServe(
   if (serverKind() === "mac") return { ok: true };
   const upload = uploadFor(version);
   if (what === "original" ? hostsOriginals(upload) : hostsProxies(upload)) return { ok: true };
+  // a Review video's file is on the server for its reviewers whatever Upload says (review.ts toLibrary): it is given back, as Review's Download does
+  if (what === "original" && libraryDb().prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.has_review = 1").get(version.versionId)) {
+    return { ok: true };
+  }
   // held until a computer has it (PLAN-final decision 1): the server hands it to a computer of the owner, and only until then
   // only the iPhone app's own file (asset_versions.origin): any other original under none is refused, held or not
   if (what === "original" && opts.toComputer && libraryDb().prepare("SELECT 1 FROM asset_versions WHERE id = ? AND origin = 'phone'").get(version.versionId) && !libraryDb().prepare("SELECT 1 FROM version_places WHERE version_id = ? AND kind = 'original' AND state = 'verified'").get(version.versionId)) {

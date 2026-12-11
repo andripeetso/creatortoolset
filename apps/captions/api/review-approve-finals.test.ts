@@ -66,6 +66,20 @@ describe.skipIf(!hasFfmpeg)("Approve sends to Finals", () => {
     expect(items(label)).toBe(1);
   });
 
+  it("two videos in one folder go to Finals as two pieces, each named after its video", async () => {
+    await account("folders");
+    const send = async (url: string, method: string, body: unknown) =>
+      (await (await app.request(url, { method, headers: { cookie: cookies.folders!, "content-type": "application/json" }, body: JSON.stringify(body) })).json()) as { id: string };
+    const folder = await send("/api/review/projects", "POST", { name: "Tiny Acrobatics vlog" });
+    const ids = [await video("folders", "Tiny Acrobatics ep 1"), await video("folders", "Tiny Acrobatics ep 2")];
+    for (const id of ids) {
+      await send(`/api/review/assets/${id}`, "PATCH", { projectId: folder.id });
+      await approve("folders", id, "approved");
+    }
+    expect(items("Tiny Acrobatics vlog")).toBe(0);
+    for (const id of ids) expect(items((await readMeta(id))!.name)).toBe(1);
+  });
+
   it("a guard's refusal comes back with the approval, which stands; the guard sees the version", async () => {
     await account("held");
     const id = await video("held", "Tiny Acrobatics held");

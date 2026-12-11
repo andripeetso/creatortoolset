@@ -2445,18 +2445,18 @@ const ownLibrary = (assetId: string, owner: string): string =>
   (libraryDb().prepare("SELECT library_id FROM assets WHERE id = ?").get(assetId) as { library_id: string } | undefined)?.library_id ?? libraryFor(owner);
 
 /** Send a version to Finals: the library's version is linked, never copied. A ready version of 1080p or more. The piece is
- *  named after the Review project, its item after the version. Review's own route, and an owner's or admin's Approve. */
+ *  named after the video, never its folder (a folder of episodes is not one video's versions), its item after the version.
+ *  Review's own route, and an owner's or admin's Approve. */
 async function versionToFinals(meta: Meta, ver: Version): Promise<{ pieceId: string } | { error: string; code: number }> {
   if (ver.status !== "ready" || !ver.width) return { error: "Wait until this version is ready", code: 409 };
   const small = belowHd(ver.width, ver.height);
   if (small) return { error: small, code: 409 };
   if (!ver.versionId) return { error: "This version is not in the Media Library yet", code: 409 };
-  const project = meta.projectId ? (await readProjects()).find((p) => p.id === meta.projectId) : undefined;
   const out = await addToFinals(
     {
       owner: meta.owner,
       libraryId: ownLibrary(meta.id, meta.owner),
-      label: project?.name || meta.name,
+      label: meta.name,
       item: ver.name ? (ver.edit || ver.draft ? finalsItemName(ver.name) : ver.name) : null, // only AI Editor cuts carry a draft mark
       kind: "review",
       width: ver.width,
@@ -2480,7 +2480,7 @@ reviewApp.post("/assets/:id/v/:n/finals", async (c) => {
 });
 
 /** Save to Content, an older path kept for older clients. A captioned version and the version it
- *  was made from go to Finals as one piece named after the project, each as its own item, as two Send to Finals calls. Never
+ *  was made from go to Finals as one piece named after the video, each as its own item, as two Send to Finals calls. Never
  *  below 1080p; the library holds each file once. */
 reviewApp.post("/assets/:id/v/:n/content", async (c) => {
   const v = await viewer(c);
@@ -2495,11 +2495,10 @@ reviewApp.post("/assets/:id/v/:n/content", async (c) => {
     const small = belowHd(x.width, x.height);
     if (small) return c.json({ error: small }, 409);
   }
-  const project = v.meta.projectId ? (await readProjects()).find((p) => p.id === v.meta.projectId) : undefined;
   let pieceId: string | undefined;
   for (const x of [ver, master]) {
     const out = await addToFinals(
-      { owner: v.meta.owner, libraryId: ownLibrary(v.meta.id, v.meta.owner), label: project?.name || v.meta.name, item: x.name || null, kind: "review", width: x.width!, height: x.height! },
+      { owner: v.meta.owner, libraryId: ownLibrary(v.meta.id, v.meta.owner), label: v.meta.name, item: x.name || null, kind: "review", width: x.width!, height: x.height! },
       { versionId: x.versionId! },
     );
     if (!out.ok) return c.json({ error: out.error }, out.code === "no_access" || out.code === "not_found" ? 404 : 409);
