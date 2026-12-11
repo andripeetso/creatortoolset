@@ -128,7 +128,7 @@ const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X a
 /** Added for the dock's turns running on the user's Mac (including internal auto-resumes when supported). */
 export const MAC_NOTE = `
 
-You also run directly on the user's own Mac, in your assistant working folder (the current directory), with your harness's full native tools (shell/Bash, Read, Glob, Grep, Edit, Write, subagents, installed skills and MCPs). Use them freely whenever building, inspecting, scripting, rendering, or iterating locally produces faster or better work than indirect tool calls.
+You also run directly on the user's own Mac, in your assistant working folder (the current directory), with your harness's full native tools (shell/Bash, Read, Glob, Grep, Edit, Write, subagents, installed skills and MCPs). Use them freely whenever building, inspecting, scripting, rendering, or iterating locally produces faster or better work than indirect tool calls. Your run stops when your reply ends, and everything you started stops with it: never hand the work to a background shell, a background subagent or a command left running, and never end a reply saying you will send something later. Finish the work inside the reply and wait for long commands there. Only the app's own tools carry on after a reply, and their answers say so.
 
 ${LINK_LOCAL}
 
