@@ -290,7 +290,8 @@ final class Shell: NSObject, ObservableObject {
                     // the proxy cache is a server elsewhere's (no worker runs for This Mac)
                     let cache = !self.runsHere
                     // what the page may play: this server's folders allowed on this Mac too, not only the open-panel picks
-                    let granted = MediaFiles.granted(server: MediaFiles.serverKey(self.base), workspace: nil)
+                    // and the app's own folders for it, which its page plays too (ProjectScheme.extraGranted): one answer for both
+                    let granted = MediaFiles.granted(server: MediaFiles.serverKey(self.base), workspace: nil) + ProjectScheme.extraGranted(page: self.base)
                     Task { done(await Places.shared.answerCheck(library: library, versions: versions, site: await self.client(), device: device, cache: cache, granted: granted)) }
                 case .connect(let root)?:
                     // a share this Mac never had asks first, naming this window's server
@@ -934,6 +935,7 @@ final class Shell: NSObject, ObservableObject {
             if let project {
                 MediaFiles.grantPicked(project.mediaURLs, server: MediaFiles.serverKey(base))
                 Places.shared.dropAnswers()
+                pushRecordings()   // it is "sent" now
             }
         case "reveal": if let project { NSWorkspace.shared.activateFileViewerSelecting([project.screenURL]) }
         case "streams": if let project { recorder.saveStreams(project) }   // Save the streams…
@@ -1065,7 +1067,9 @@ final class Shell: NSObject, ObservableObject {
 
     /// The recordings on this Mac, for the /record page ('mac-recordings').
     private func pushRecordings() {
-        let items = recorder.recordings.map(\.listing)
+        // "sent": a library reads its video where it is (Send to Editor), so the page says what throwing it away takes along
+        let read = Set(MediaFiles.usedFolders)
+        let items = recorder.recordings.map { $0.listing.merging(["sent": read.contains($0.screenURL.path)]) { $1 } }
         guard let data = try? JSONSerialization.data(withJSONObject: ["items": items]), let json = String(data: data, encoding: .utf8) else { return }
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-recordings', {detail: \(json)}))")
     }

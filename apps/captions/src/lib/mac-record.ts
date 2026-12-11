@@ -210,7 +210,7 @@ export function tellRecorder(message: RecorderMessage) {
 
 /** Throws recordings on this Mac away (to the Trash), asking once first; true when they go. An app from before `trash:`
  *  (no <html data-mac-record-trash>) asks in its own alert instead, once for each, so the page leaves it to it. */
-export async function throwAwayRecordings(rs: { id: string; name: string }[]): Promise<boolean> {
+export async function throwAwayRecordings(rs: { id: string; name: string; sent?: boolean }[]): Promise<boolean> {
   if (!rs.length) return false;
   if (document.documentElement.dataset.macRecordTrash !== "1") {
     for (const r of rs) tellRecorder(`delete:${r.id}`);
@@ -218,13 +218,19 @@ export async function throwAwayRecordings(rs: { id: string; name: string }[]): P
   }
   const one = rs.length === 1;
   const title = one ? `Throw “${rs[0]!.name}” away?` : `Throw ${rs.length} recordings away?`;
-  if (!(await confirmDialog({ title, body: one ? "It goes to the Trash." : "They go to the Trash.", ok: "Throw away", danger: true, deleting: true })))
+  // sent to the Editor where it is: the library's clip is this very file, so it goes with it
+  const taken = !rs.some((r) => r.sent)
+    ? ""
+    : one
+      ? " The Media Library reads its video where it is, so its clip will be missing here."
+      : " The Media Library reads some of them where they are, so their clips will be missing here.";
+  if (!(await confirmDialog({ title, body: (one ? "It goes to the Trash." : "They go to the Trash.") + taken, ok: "Throw away", danger: true, deleting: true })))
     return false;
   for (const r of rs) tellRecorder(`trash:${r.id}`);
   if (rs.some((r) => useScreenExport.getState().job?.href === `/record/${r.id}`)) stopScreenExport();
   return true;
 }
-export const throwAwayRecording = (r: { id: string; name: string }) => throwAwayRecordings([r]);
+export const throwAwayRecording = (r: { id: string; name: string; sent?: boolean }) => throwAwayRecordings([r]);
 
 /** Opens the app's recording toolbar (nothing starts until the user picks a source and Start). */
 export const openRecorder = () => tellRecorder("toolbar");
@@ -263,6 +269,8 @@ export type LocalRecording = {
   /** where its screen and camera files are on this Mac (an app from 11-20 on) */
   screenPath?: string;
   cameraPath?: string | null;
+  /** a library reads its video where it is on this Mac (Send to Editor): throwing it away takes that clip along */
+  sent?: boolean;
 };
 
 /** The local recordings, newest first (null until the app answers). Refreshed after every stop and delete. */

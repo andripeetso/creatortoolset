@@ -374,7 +374,7 @@ final class LocalMediaServer: @unchecked Sendable {
         var headers: [String: String] = [
             "Content-Type": type,
             "Accept-Ranges": "bytes",
-        ]
+        ].merging(MediaFiles.served(type)) { $1 }
         if let rangeHeader {
             guard let r = Self.httpByteRange(header: rangeHeader, size: size) else {
                 sendStatus(fd, 416, extra: ["Content-Range": "bytes */\(size)"])

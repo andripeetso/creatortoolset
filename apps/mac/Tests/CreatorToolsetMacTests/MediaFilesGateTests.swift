@@ -115,6 +115,28 @@ final class MediaFilesGateTests: XCTestCase {
         XCTAssertEqual(MediaFiles.picks("s"), [])
     }
 
+    /// A kind only the editor's decoder reads (a camera's .MTS) is no file for a page, and one for the editor inside
+    /// the same granted folders, never outside them; a kind nobody named stays refused.
+    func testTheEditorsOwnKindsAreReadOnlyInsideWhatWasGranted() throws {
+        let clip = root.appendingPathComponent("Footage/00001.MTS").path, other = root.appendingPathComponent("Footage/notes.txt").path
+        let outside = root.appendingPathComponent("Elsewhere/00002.mts").path
+        try FileManager.default.createDirectory(atPath: root.appendingPathComponent("Elsewhere").path, withIntermediateDirectories: true)
+        for path in [clip, other, outside] { try Data("x".utf8).write(to: URL(fileURLWithPath: path)) }
+        let gate = { (path: String, also: [String: String]) in MediaFiles.gate(path, granted: [self.footage], roots: [], places: self.places, also: also) }
+        XCTAssertEqual(gate(clip, [:]), .status(415))
+        guard case .file(_, let type) = gate(clip, NativeEditorMedia.editorKinds) else { return XCTFail("the editor reads a granted .mts") }
+        XCTAssertEqual(type, "video/mp2t")
+        XCTAssertEqual(gate(outside, NativeEditorMedia.editorKinds), .status(403))
+        XCTAssertEqual(gate(other, NativeEditorMedia.editorKinds), .status(415))
+    }
+
+    /// An SVG is a picture the library lists, so this Mac serves it, with the header that keeps any script in it from running.
+    func testAnSvgIsServedAsAPictureThatRunsNoScript() {
+        XCTAssertTrue(MediaFiles.isMedia("/a/logo.SVG"))
+        XCTAssertEqual(MediaFiles.served("image/svg+xml")["Content-Security-Policy"]?.hasPrefix("sandbox"), true)
+        XCTAssertEqual(MediaFiles.served("video/mp4"), [:])
+    }
+
     func testUseWhereTheyAreReadsOnlyWhatThisMacWasGiven() {
         let card = root.appendingPathComponent("Card").path, loose = root.appendingPathComponent("Downloads/b.mov").path
         MediaFiles.grantDropped([["path": card, "folder": true]], server: "s")

@@ -738,23 +738,31 @@ extension AppWebView {
             reply["readGiven"] = true   // this app takes {read: paths}
             return replyHandler(reply, nil)
         }
-        guard !mediaPanelOpen, let window else { return replyHandler(["granted": [String]()], nil) }
+        allowFolder(at: ask, server: server) { ok in
+            replyHandler(["granted": ok ? MediaFiles.granted(server: server, workspace: nil) : [String]()], nil)
+        }
+    }
+
+    /// The panel that gives `server` a folder to read, opened at `start`: the page's ask (Show in Finder, a clip playing
+    /// its original) and the editor's, for a clip that is here and not allowed. `done` hears whether one was allowed.
+    func allowFolder(at start: String, server: String, done: @escaping (Bool) -> Void) {
+        guard !mediaPanelOpen, let window else { return done(false) }
         mediaPanelOpen = true
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: MediaFiles.nearestExisting(ask.hasPrefix("/") ? ask : "/"), isDirectory: true)
+        panel.directoryURL = URL(fileURLWithPath: MediaFiles.nearestExisting(start.hasPrefix("/") ? start : "/"), isDirectory: true)
         // one panel for every ask (Show in Finder, a clip or an edit playing its original), so it says what Allow does
         panel.title = "Original files"
         panel.message = "Choose the folder with your original videos. Asked once for each folder: after Allow, the videos in it play here and Show in Finder opens them. Creator Toolset only reads video and sound files in the folder you choose."
         panel.prompt = "Allow"
         panel.beginSheetModal(for: window) { [weak self] answer in
             self?.mediaPanelOpen = false
-            guard answer == .OK, let chosen = panel.url else { return replyHandler(["granted": [String]()], nil) }
+            guard answer == .OK, let chosen = panel.url else { return done(false) }
             MediaFiles.allowRead(chosen.path, server: server)
             Places.shared.dropAnswers()
-            replyHandler(["granted": MediaFiles.granted(server: server, workspace: nil)], nil)
+            done(true)
         }
     }
 

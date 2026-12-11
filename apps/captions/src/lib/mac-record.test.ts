@@ -138,4 +138,16 @@ describe("Throw away", () => {
     expect(await throwAwayRecordings(two)).toBe(false);
     expect(said).toHaveLength(2);
   });
+
+  it("says what goes with a recording the Media Library reads where it is", async () => {
+    app("");
+    document.documentElement.dataset.macRecordTrash = "1";
+    const ask = vi.spyOn(dialogs, "confirmDialog").mockResolvedValue(false);
+    await throwAwayRecordings([{ id: "a", name: "First" }]);
+    expect(ask.mock.lastCall![0].body).toBe("It goes to the Trash.");
+    await throwAwayRecordings([{ id: "a", name: "First", sent: true }]);
+    expect(ask.mock.lastCall![0].body).toContain("its clip will be missing here");
+    await throwAwayRecordings([{ id: "a", name: "First" }, { id: "b", name: "Second", sent: true }]);
+    expect(ask.mock.lastCall![0].body).toContain("their clips will be missing here");
+  });
 });

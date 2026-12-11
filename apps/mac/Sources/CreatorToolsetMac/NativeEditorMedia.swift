@@ -296,6 +296,13 @@ enum NativeEditorMedia {
         }
     }
 
+    /// Kinds the editor's own decoder reads and no page plays (src/lib/nle/local-media.ts takes them onto the timeline):
+    /// read by these names only for a file the person put there from this Mac, inside the same granted folders.
+    static let editorKinds = [
+        "mts": "video/mp2t", "m2ts": "video/mp2t", "ts": "video/mp2t", "mpg": "video/mpeg", "mpeg": "video/mpeg",
+        "wmv": "video/x-ms-wmv", "flv": "video/x-flv", "3gp": "video/3gpp", "avif": "image/avif", "bmp": "image/bmp",
+    ]
+
     /// Validates a local file path against MediaFiles security boundaries (per-server grants + gate).
     static func resolveLocalOriginal(
         _ path: String,
@@ -303,7 +310,8 @@ enum NativeEditorMedia {
         workspace: String? = nil,
         extraGranted: [String] = [],
         proxyCacheFolder: String? = nil,
-        places: Places = .shared
+        places: Places = .shared,
+        also: [String: String] = [:]
     ) -> String? {
         let serverKey = MediaFiles.serverKey(server)
         guard MediaFiles.isPlain(path) else { return nil }
@@ -313,7 +321,7 @@ enum NativeEditorMedia {
             }
         }
         let granted = MediaFiles.granted(server: serverKey, workspace: workspace) + extraGranted
-        guard case .file(let real, _) = MediaFiles.gate(path, granted: granted, cache: proxyCacheFolder, places: places, firstRead: true) else {
+        guard case .file(let real, _) = MediaFiles.gate(path, granted: granted, cache: proxyCacheFolder, places: places, firstRead: true, also: also) else {
             return nil
         }
         return real
@@ -354,7 +362,8 @@ enum NativeEditorMedia {
                 workspace: workspace,
                 extraGranted: extraGranted,
                 proxyCacheFolder: proxyFolder,
-                places: places
+                places: places,
+                also: editorKinds
             ) else { return nil }
             return ResolvedMedia(filePath: real, proxyPath: nil)
         }

@@ -28,7 +28,7 @@ enum MediaFiles {
         "wav": "audio/wav", "aif": "audio/aiff", "aiff": "audio/aiff", "m4a": "audio/mp4", "mp3": "audio/mpeg",
         "flac": "audio/flac", "caf": "audio/x-caf",
         "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "heic": "image/heic", "webp": "image/webp",
-        "gif": "image/gif", "tif": "image/tiff", "tiff": "image/tiff", "heif": "image/heif",
+        "gif": "image/gif", "tif": "image/tiff", "tiff": "image/tiff", "heif": "image/heif", "svg": "image/svg+xml",
         // camera RAW: macOS reads these (Import.thumb, MacIndex) where a web page can't
         "dng": "image/x-adobe-dng", "cr2": "image/x-canon-cr2", "cr3": "image/x-canon-cr3", "arw": "image/x-sony-arw",
         "nef": "image/x-nikon-nef", "raf": "image/x-fuji-raf", "rw2": "image/x-panasonic-rw2", "orf": "image/x-olympus-orf",
@@ -36,6 +36,10 @@ enum MediaFiles {
 
     /// A video, sound or picture file by its name.
     static func isMedia(_ path: String) -> Bool { type(of: path) != nil }
+    /// What goes with a served file of this type: an SVG can carry script, so it is handed over as a picture that runs none.
+    static func served(_ type: String) -> [String: String] {
+        type == "image/svg+xml" ? ["Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff"] : [:]
+    }
 
     /// A drop on the window: each dropped folder, and each loose file's folder, may be played and scanned from then on.
     static func grantDropped(_ items: [[String: Any]], server: String) {
@@ -383,13 +387,16 @@ enum MediaFiles {
     static func isPlainMedia(_ path: String) -> Bool { isPlain(path) && isMedia(path) }
 
     /// `cache`: the proxy cache folder this page may play from (ProxyCache.allowed), nil for none. `firstRead`: serving
-    /// the file (Places.guarded); `look` the file call, the tests give their own.
+    /// the file (Places.guarded); `look` the file call, the tests give their own. `also`: kinds only this reader takes,
+    /// by extension with their type (the editor's own decoder reads more than a page plays), inside the same folders.
     static func gate(_ path: String, granted: [String], roots: [RootGrant] = rootGrants, cache: String? = nil, places: Places = .shared,
-                     firstRead: Bool = false, look: @escaping (String, [String], [RootGrant], [PlaceDisk]) -> Gate = MediaFiles.look(_:granted:roots:disks:)) -> Gate {
+                     firstRead: Bool = false, also: [String: String] = [:],
+                     look: @escaping (String, [String], [RootGrant], [PlaceDisk]) -> Gate = MediaFiles.look(_:granted:roots:disks:)) -> Gate {
         guard isPlain(path) else { return .status(403) }
         let disks = places.diskList()
         let cachedOriginal = cache.map { isCachedOriginal(path, cache: $0, disks: disks) } ?? false
-        guard type(of: path) != nil || cachedOriginal else { return .status(415) }
+        let kind = { (p: String) in also[(p as NSString).pathExtension.lowercased()] }
+        guard type(of: path) != nil || cachedOriginal || kind(path) != nil else { return .status(415) }
         let allowed = granted + (cache.map { [$0] } ?? [])
         let roots = roots.filter { granted.contains($0.path) }   // a root counts only for a folder this server was given
         // a drive that is not connected: granted is told by the folder's name (nothing on it can be resolved)
@@ -399,7 +406,14 @@ enum MediaFiles {
         if cachedOriginal, let cache {
             return places.guarded(path, firstRead: firstRead) { lookCachedOriginal(path, cache: cache, disks: disks) } ?? .status(503)
         }
-        return places.guarded(path, firstRead: firstRead) { look(path, allowed, roots, disks) } ?? .status(503)
+        return places.guarded(path, firstRead: firstRead) {
+            let found = look(path, allowed, roots, disks)
+            // look refuses a name outside `types` only after it found the file inside the granted folders
+            var directory: ObjCBool = false
+            if case .status(415) = found, let real = realPath(path), let type = kind(real),
+               FileManager.default.fileExists(atPath: real, isDirectory: &directory), !directory.boolValue { return .file(real, type: type) }
+            return found
+        } ?? .status(503)
     }
 
     private static func isCachedOriginal(_ path: String, cache: String, disks: [PlaceDisk]) -> Bool {

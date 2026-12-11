@@ -387,7 +387,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         let size = Int64(info.st_size)
 
         var start: Int64 = 0, end = size - 1, status = 200
-        var headers = ["Content-Type": type, "Accept-Ranges": "bytes"]
+        var headers = ["Content-Type": type, "Accept-Ranges": "bytes"].merging(MediaFiles.served(type)) { $1 }
         if type == "application/json" { headers["Cache-Control"] = "no-store" }
         if let range {
             guard let r = Self.byteRange(header: range, size: size) else {

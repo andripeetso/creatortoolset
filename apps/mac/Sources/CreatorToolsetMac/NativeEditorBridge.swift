@@ -375,6 +375,8 @@ final class NativeEditorBridge {
     var onShowMainWindow: (() -> Void)?
     /// The window's web view: the editor is drawn under it, where the page says its slot is.
     weak var webView: AppWebView?
+    /// Folders the access panel was opened for already (askAccess).
+    private var askedAccess = Set<String>()
     /// Overrideable cache root for tests.
     var mediaCacheRoot: URL? = nil
     /// Local-first file resolution (Places.shared in production, isolated instance in tests).
@@ -1518,6 +1520,7 @@ final class NativeEditorBridge {
         var granted = MediaFiles.granted(server: serverKey, workspace: nil) + extraGranted
         var answered = Set<String>()
         var needsAccessByLib: [String: [String]] = [:]
+        var needsFolder: [String: String] = [:]   // a version here and not allowed: the folder its access panel opens at
         var unresolvedLog: [(ver: String, libId: String, state: String, needs: String?)] = []
 
         func queryLibrary(_ libId: String, versions batchAll: [String], grantedList: [String], recordNeedsAccess: Bool) async {
@@ -1548,6 +1551,7 @@ final class NativeEditorBridge {
                         hints[ver] = path
                     } else if recordNeedsAccess, state == "here", needs == "access" {
                         needsAccessByLib[libId, default: []].append(ver)
+                        needsFolder[ver] = entry["folder"] as? String
                     } else {
                         unresolvedLog.append((ver, libId, state, needs))
                     }
@@ -1573,23 +1577,20 @@ final class NativeEditorBridge {
             }
         }
 
-        // Auto-allow this Mac's own Settings → Folders folders (matching web allowOwnFolders) and retry once.
-        if !needsAccessByLib.isEmpty {
-            let newlyAllowed = await allowOwnFolders(site: site, device: device)
-            if newlyAllowed {
-                places.dropAnswers()
-                granted = MediaFiles.granted(server: serverKey, workspace: nil) + extraGranted
-                for (libId, vers) in needsAccessByLib {
-                    await queryLibrary(libId, versions: vers, grantedList: granted, recordNeedsAccess: false)
-                }
-            } else {
-                for (libId, vers) in needsAccessByLib {
-                    for ver in vers {
-                        unresolvedLog.append((ver, libId, "here", "access"))
-                    }
-                }
-            }
+        // Here and not allowed. First this Mac's own Settings → Folders folders, with no question (the web's
+        // allowOwnFolders); then the person is asked for what is left, in the panel the page's player opens, so a clip
+        // that is here is never only a MEDIA NOT FOUND slate. After each, what was refused is asked about again.
+        for step in 0..<2 where !needsAccessByLib.isEmpty {
+            let folders = Set(needsAccessByLib.values.joined().compactMap { needsFolder[$0] })
+            let allowed = step == 0 ? await allowOwnFolders(site: site, device: device) : await askAccess(folders, server: serverKey)
+            guard allowed else { continue }
+            places.dropAnswers()
+            granted = MediaFiles.granted(server: serverKey, workspace: nil) + extraGranted
+            let again = needsAccessByLib
+            needsAccessByLib = [:]
+            for (libId, vers) in again { await queryLibrary(libId, versions: vers, grantedList: granted, recordNeedsAccess: true) }
         }
+        for (libId, vers) in needsAccessByLib { for ver in vers { unresolvedLog.append((ver, libId, "here", "access")) } }
 
         for item in unresolvedLog {
             let needsTag = item.needs.map { " needs=\($0)" } ?? ""
@@ -1598,6 +1599,18 @@ final class NativeEditorBridge {
         }
 
         return (hints, localOnly)
+    }
+
+    /// Asks for each folder in the window's access panel (TitleBar.swift allowFolder), once a folder while the app runs:
+    /// a No is not asked again at every drop or take. Whether any was allowed.
+    private func askAccess(_ folders: Set<String>, server: String) async -> Bool {
+        var any = false
+        for folder in folders.sorted() where !askedAccess.contains(folder) {
+            guard let webView else { break }
+            askedAccess.insert(folder)
+            if await withCheckedContinuation({ answer in webView.allowFolder(at: folder, server: server) { answer.resume(returning: $0) } }) { any = true }
+        }
+        return any
     }
 
     /// Whether a storage folder's `origin.host` belongs to this Mac on `siteBase` ("this-computer" is only this Mac when
@@ -1641,7 +1654,8 @@ final class NativeEditorBridge {
         generation: UInt64
     ) async -> [String: NativeEditorMedia.ResolvedMedia] {
         guard !sources.isEmpty else { return [:] }
-        let extraGranted = extraAllowedPaths?() ?? []
+        // with the app's own folders for this server (its assistant's, This Mac's Review renders), as its page plays them
+        let extraGranted = (extraAllowedPaths?() ?? []) + ProjectScheme.extraGranted(page: site.base)
         let placesResult = await resolvePlacesHints(
             for: sources,
             existingHints: existingHints,
