@@ -8,6 +8,7 @@ final class LiveRunTests: XCTestCase {
     /// `wake`: the task then ends by itself and the CLI answers FINISHED in a turn nobody asked for. Every other mode
     /// stays until a second message and ends the task after answering it: `talk` answers PONG, `slow` takes a while
     /// to, `fail` answers with an error, `hang` writes a word and never ends its turn. `stay`: the task never ends.
+    /// `cut`: as `wake`, in a session reopened after its work was cut off: the CLI first notes that in a turn with no words.
     private func cli(_ mode: String, in dir: URL) throws -> (script: URL, heard: URL) {
         let heard = dir.appendingPathComponent("heard.txt")
         let script = dir.appendingPathComponent("cli.py")
@@ -31,10 +32,15 @@ final class LiveRunTests: XCTestCase {
             heard.write(line)
             heard.flush()
             out({"type": "system", "subtype": "init", "session_id": "s1"})
+            if n == 1 and MODE == "cut":
+                # as Claude Code 2.1 prints it: the notice, a result line that asked no model, then the turn that answers
+                out({"type": "system", "subtype": "task_notification", "task_id": "t0", "status": "stopped", "reason": "unfinished_at_resume"})
+                out({"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "result": "", "origin": {"kind": "task-notification"}, "session_id": "s1"})
+                out({"type": "system", "subtype": "init", "session_id": "s1"})
             if n == 1:
                 out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1", "description": "Render the cut"}]})
                 answer("" if MODE == "mute" else "STARTED")
-                if MODE == "wake":
+                if MODE in ("wake", "cut"):
                     threading.Thread(target=wake).start()
             elif MODE == "hang":
                 out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "working"}}})
@@ -227,6 +233,17 @@ final class LiveRunTests: XCTestCase {
         run.server.with { $0.wanted = false }
         wait(for: [run.exited], timeout: 10)
         wait(for: [run.server.wokeEnd], timeout: 0.1)
+    }
+
+    func testANoticeOfWorkCutOffBeforeTheRunIsNotTheReply() throws {
+        let run = try start("cut")
+        wait(for: [run.first], timeout: 10)
+        // read as the answer, the notice's line ended the reply with no words and the run with it
+        let first = try XCTUnwrap(run.firstEnd()).get()
+        XCTAssertEqual(first.text, "STARTED")
+        XCTAssertEqual(first.background?.tasks, ["Render the cut"], "the work the reply started again is kept")
+        wait(for: [run.server.wokeEnd, run.exited], timeout: 10)
+        XCTAssertEqual(try XCTUnwrap(run.server.with { $0.woke }).get().text, "FINISHED")
     }
 
     func testATurnNobodyHeardIsCountedWithTheNextReply() throws {

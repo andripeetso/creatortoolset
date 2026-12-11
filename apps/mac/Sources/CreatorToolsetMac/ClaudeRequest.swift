@@ -575,6 +575,11 @@ struct ClaudeStream: RunStream {
                 }
             }
         case "result":
+            // a session reopened after its background work was cut off: the CLI notes that in a turn of its own, which
+            // asks no model and says nothing, before the turn that answers. Read as the answer, it ended the reply
+            // with no words and the run with it
+            if obj["is_error"] as? Bool != true, number(obj["num_turns"]) == 0, (obj["result"] as? String ?? "").isEmpty,
+               (obj["origin"] as? [String: Any])?["kind"] as? String == "task-notification" { break }
             var res = obj
             if lastContextTokens > 0 { res["_context"] = lastContextTokens }
             if res["is_error"] as? Bool != true, let said = res["result"] as? String, !said.isEmpty {
