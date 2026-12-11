@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { withKeys, type NleTimeline } from "@/lib/nle/model";
 
@@ -29,7 +29,11 @@ const CLIP = { id: "c1", name: "Rolls", duration: 3, srcWidth: 1080, srcHeight: 
 const flush = () => act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
 const text = (el: Element) => el.textContent ?? "";
 const button = (label: string) => [...document.querySelectorAll("button")].find((b) => text(b) === label);
+// unmounted after each test: an editor left mounted still has work queued in React, which ran after the file's page
+// was gone ("window is not defined", failing the whole run now and then)
+const roots: Root[] = [];
 afterEach(() => {
+  act(() => roots.splice(0).forEach((r) => r.unmount()));
   document.body.innerHTML = "";
   vi.unstubAllGlobals();
 });
@@ -38,6 +42,7 @@ async function mount(initial: NleTimeline, captions?: { send: () => Promise<{ pr
   vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.startsWith("/api/projects/p1") ? { id: "p1", clips: [CLIP] } : {}), { status: 200 })));
   const changes: NleTimeline[] = [];
   const root = createRoot(document.body.appendChild(document.createElement("div")));
+  roots.push(root);
   await act(async () => root.render(<NleEditor initial={initial} resetKey={`k${Math.random()}`} urlOf={() => null} onSave={async () => {}} onChange={(now) => void changes.push(now)} captions={captions} />));
   await flush();
   return changes;

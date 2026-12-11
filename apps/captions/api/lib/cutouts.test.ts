@@ -27,7 +27,10 @@ describe("cut-outs with the plug-in off", () => {
     let status: number | undefined;
     try {
       void Promise.resolve(app.request("/api/devices/relay/wait", json({ blobs: true, editor: ["cards-draw", CUTOUT_KIND] }, as))).then((r) => (status = r.status));
-      for (let i = 0; i < 40 && status === undefined; i++) {
+      // the route reads the request and asks what waits before it starts its 25 s hold, and that is real work: a set
+      // number of turns ran out before the hold began on a slow machine, and then nothing ended it. The clock is real
+      // here (only the timers are faked), so the hold is advanced until the answer comes, for 4 s at the most
+      for (const until = Date.now() + 4000; status === undefined && Date.now() < until; ) {
         await new Promise((r) => setImmediate(r));
         await vi.advanceTimersByTimeAsync(1000);
       }
