@@ -310,7 +310,7 @@ export async function renderScreenVideo(opts: {
   const cut = trim?.start ?? 0;
   /** Where the recording's time `t` lands in the video: the cuts between the parts close up. */
   const outAt = (t: number) => (parts ? keptBefore(parts, t) : t - cut);
-  const kept = (t: number) => !parts || parts.some((p) => t >= p.start && t < p.end);
+  const isKept = (t: number) => !parts || parts.some((p) => t >= p.start && t < p.end);
   const fps = packing ? 60 : (opts.fps ?? 60);
   let lastMark = -1;
   const readers: { reader: TrackReader; close: () => void }[] = [];
@@ -349,13 +349,11 @@ export async function renderScreenVideo(opts: {
       sizeChangeBehavior: "passThrough",
       transform: {
         frameRate: fps,
-        processedWidth: canvas.width,
-        processedHeight: canvas.height,
         process: async (sample) => {
           // the browser may close a frame image in the next microtask, so both images are taken right before drawing
           // the frames come timed from the first part's start; the look and the camera go by the recording's time
           const t = sample.timestamp + cut;
-          if (!kept(t)) return null;
+          if (!isKept(t)) return null;
           // The file counts the video's time in frames (60 marks a second at 60): a frame stands on the mark nearest
           // its moment. The first frame after a cut can land on the mark the last one before it took (a frame of no
           // length in the file): it is left out.
@@ -431,11 +429,15 @@ export async function renderScreenVideo(opts: {
       await audio.add(mixed);
       mixed.close();
     };
-    for (const part of parts ?? [{ start: 0, end: Infinity }]) {
-      let heardHere = 0;
-      /** This part's sound up to the recording's `until`, mixed and placed where the part lands in the video. */
-      const soundTo = async (until: number) => {
-        for (let n; audio && (n = Math.min(BLOCK - filled, Math.round((until - part.start) * RATE) - heardHere)) > 0; heardHere += n) {
+    const kept = parts ?? [{ start: 0, end: Infinity }];
+    let sounding = 0; // the part whose sound is being written, and how many of its frames are
+    let heardHere = 0;
+    /** The kept parts' sound up to the recording's `until`, mixed, each part's placed where it lands in the video. */
+    const soundTo = async (until: number) => {
+      for (; audio && sounding < kept.length; sounding++, heardHere = 0) {
+        const part = kept[sounding];
+        const want = Math.round((Math.min(until, part.end) - part.start) * RATE);
+        for (let n; (n = Math.min(BLOCK - filled, want - heardHere)) > 0; heardHere += n) {
           const at = part.start + heardHere / RATE;
           const said = voiceReader ? voice.mix(await voiceReader.read(at, n, RATE)) : null;
           const played = soundReader ? await soundReader.read(at, n, RATE) : null;
@@ -445,14 +447,21 @@ export async function renderScreenVideo(opts: {
           filled += n;
           if (filled === BLOCK) await hand();
         }
-      };
-      let seen = part.start; // how far this part's picture has come, in the recording's time
-      for await (const sample of frames.samples(part.start, part.end)) {
+        if (until < part.end) break; // more of this part is to come
+      }
+    };
+    let seen = kept[0].start; // how far the picture has come, in the recording's time
+    // The frames are read part by part, but read on through what was taken out where that is short: a reader starts
+    // at a key frame (READ_ON apart in the Mac app's recordings), so after a short cut starting one again decodes
+    // more than reading on does (measured: eight cuts of 0.3 s made the export a tenth to a fifth slower).
+    for (let first = 0, last = 0; first < kept.length; first = last + 1) {
+      for (last = first; last + 1 < kept.length && kept[last + 1].start - kept[last].end < READ_ON; ) last++;
+      for await (const sample of frames.samples(kept[first].start, kept[last].end)) {
         try {
           stopped();
-          seen = Math.min(part.end, sample.timestamp + sample.duration);
-          // timed from the first part's start, as `process` reads it; the frame on show where the part begins begins there
-          sample.setTimestamp(Math.max(sample.timestamp, part.start) - cut);
+          seen = sample.timestamp + sample.duration;
+          // timed from the first part's start, as `process` reads it; the frame on show where the reading begins begins there
+          sample.setTimestamp(Math.max(sample.timestamp, kept[first].start) - cut);
           await video.add(sample);
         } finally {
           sample.close();
@@ -461,9 +470,10 @@ export async function renderScreenVideo(opts: {
         await soundTo(seen);
         opts.onProgress(Math.min(1, outAt(seen) / length));
       }
-      // before a part taken out the picture holds its last frame to the part's end: the sound runs that far too
-      await soundTo(part.end < Infinity && part !== parts?.[parts.length - 1] ? part.end : seen);
     }
+    // before a part taken out the picture holds its last frame to the part's end, and the sound runs that far too:
+    // the last part's sound ends with its picture
+    await soundTo(Math.min(seen, kept[kept.length - 1].end));
     await hand(); // what is left of the last block
     stopped();
     await output.finalize();
@@ -481,6 +491,9 @@ export async function renderScreenVideo(opts: {
   }
 }
 
+/** Seconds between key frames in the Mac app's recordings: a reader that starts again decodes up to this much first. */
+const READ_ON = 2;
+
 /**
  * The camera's frames by time, read forward: each call advances the decoder only as far as the requested time, and
  * starts it again there when that is far on. Holds the current and the next frame; each frame is closed when passed. Returns null when the file
@@ -497,7 +510,7 @@ async function cameraSource(input: Input) {
     /** The camera frame at t (or the last one before it); the caller takes its image right away. */
     async at(t: number): Promise<VideoSample | null> {
       // far on (a part taken out was passed): read from there, not through all that lies between
-      if (next && t - next.timestamp > 1) {
+      if (next && t - next.timestamp > READ_ON) {
         await it.return(undefined);
         current?.close();
         next.close();

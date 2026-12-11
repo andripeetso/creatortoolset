@@ -60,8 +60,10 @@ export function rulerMarks(pps: number, seconds: number, fromPx = 0, toPx = Infi
 
 /** m:ss (h:mm:ss from an hour), with tenths when `fine`. */
 export function clock(t: number, fine = false): string {
-  const s = Math.max(0, t);
+  // in tenths first: 1.2 s is twelve of them, though 1.2 % 1 * 10 is a hair under 2 and was written 0:01.1
+  const tenths = Math.floor(Math.max(0, t) * 10 + 1e-6);
+  const s = Math.floor(tenths / 10);
   const m = Math.floor(s / 60);
-  const whole = `${m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}` : m}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-  return fine ? `${whole}.${Math.floor((s % 1) * 10)}` : whole;
+  const whole = `${m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}` : m}:${String(s % 60).padStart(2, "0")}`;
+  return fine ? `${whole}.${tenths % 10}` : whole;
 }

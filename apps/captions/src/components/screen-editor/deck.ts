@@ -258,18 +258,20 @@ export class Deck {
 
   /**
    * The slot that played is loaded again, a little later: loading it at the moment the other one starts made that
-   * one stand still about 0.3 s in, one start in four (measured); a second later it does not.
+   * one stand still about 0.3 s in, one start in four (measured). A quarter second later it does not (measured in
+   * the Mac's own WebKit on a 3664×2262 recording: 112 turns, none stood), and it is ready again in time for a kept
+   * part of one second: with 1.2 s here, a part under 1.9 s had its picture stand a third of a second at its end.
    */
   private renew(slot: Slot) {
     window.clearTimeout(this.renewing);
     this.renewing = window.setTimeout(() => {
       this.renewing = 0;
-      // not the one that is on, nor one already loaded again and started for the next turn (a part under 1.2 s:
-      // loading it then stopped the turn, and the playing with it)
+      // not the one that is on, nor one already loaded again and started for the next turn (loading it then
+      // stopped the turn, and the playing with it)
       if (this.gone || this.showing === slot || !slot.played) return;
       this.load(slot);
       void this.settle();
-    }, 1200);
+    }, 250);
   }
 
   dispose() {

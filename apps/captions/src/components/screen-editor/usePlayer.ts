@@ -9,6 +9,8 @@ import { SoundPlayer } from "./sound";
 
 /** Seconds the spare video plays, unseen, before the place it takes over at (deck.beginTurn). */
 const RUN_UP = 0.5;
+/** Seconds past its time that the spare may still be started for a turn: the picture then stands that long at most. */
+const LATE = 0.1;
 /**
  * How far the frame taken from a playing video is behind the video's own clock, in seconds. Measured in the Mac's
  * own WebKit: 31 ms (17 to 48); in Chrome 16 ms. The picture changes parts this much after the clock and the sound do.
@@ -403,7 +405,10 @@ export function usePlayer(o: {
           const from = Math.max(0, to - RUN_UP);
           deck.park(from);
           cam?.park(from);
-          if (!deck.turning && !inCut && t >= at - 0.01 - deck.lead(to) && deck.canTurn()) {
+          // A spare that is not ready by then (a kept part under a second) is not started late: its run-up would
+          // end after this part does, the picture standing meanwhile. The jump is then made the other way, below.
+          const due = at - 0.01 - deck.lead(to);
+          if (!deck.turning && !inCut && t >= due && t < due + LATE && deck.canTurn()) {
             deck.beginTurn();
             if (cam?.canTurn()) cam.beginTurn();
             s.turn = { at, to };

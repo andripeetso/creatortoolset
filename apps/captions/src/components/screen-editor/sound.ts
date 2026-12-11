@@ -10,6 +10,43 @@ const SLIP = 0.2; // the sound and the picture this far apart: the sound starts 
 const SETTLED = 0.5; // this long after a start the picture is really moving: they are lined up once more, closer
 const CLOSE = 0.045; // apart by more than this then: the sound starts again (a voice early by 61 ms was measured)
 
+/** The picture's time `media` is heard at the sound clock's time `at`. */
+type Line = { media: number; at: number };
+/**
+ * Where the sound is, around a jump the player knows of ahead: what sounds `now`, what will from the jump's moment
+ * (`next`), and for a moment after it what did before (`was`, until the sound clock's `until`).
+ */
+export type Lines = { now: Line; next: Line | null; was: (Line & { until: number }) | null };
+
+/**
+ * How far the picture's time `t` is from the sound at the sound clock's `at`. Around a planned jump the two do not
+ * jump in the same instant (they may be up to CLOSE apart): the picture goes by the sound of whichever side of the
+ * jump it is on.
+ */
+export function apart(l: Lines, at: number, t: number): number {
+  const off = (m: Line | null) => (m ? Math.abs(m.media + (at - m.at) - t) : Infinity);
+  return Math.min(off(l.now), off(l.next), l.was && at < l.was.until ? off(l.was) : Infinity);
+}
+
+/** The lines at the sound clock's `at`: past a planned jump what followed it sounds now, and what sounded before is kept `slack` seconds more. */
+export function moved(l: Lines, at: number, slack: number): Lines {
+  if (l.next && at >= l.next.at) return { now: l.next, next: null, was: { ...l.now, until: at + slack } };
+  return l.was && at >= l.was.until ? { ...l, was: null } : l;
+}
+
+/**
+ * Told at the sound clock's `at` that the picture will go from `from` to `to`: the sound clock's time to plan the
+ * jump for. "kept": nothing to do: it is planned; or too near to make; or the sound has just made it and the picture
+ * not quite, so it is that jump told again (counted from where the sound now is, it would be planned a whole round
+ * ahead). "anew": another jump than the one planned.
+ */
+export function jumpPlan(l: Lines, at: number, from: number, to: number): number | "kept" | "anew" {
+  if (l.was && at < l.was.until) return "kept";
+  const when = l.now.at + (from - l.now.media);
+  if (l.next) return Math.abs(l.next.media - to) > 0.001 || Math.abs(l.next.at - when) > 0.02 ? "anew" : "kept";
+  return when - at < 0.05 ? "kept" : when;
+}
+
 /**
  * The recording's sound while it is edited: the same mix the export writes (lib/screen-sound.ts), the voice in both
  * ears and the sound the Mac or the device played, each with its own switch. The video elements play nothing: a
@@ -29,12 +66,8 @@ export class SoundPlayer {
   private out: GainNode | null = null;
   /** Each start counts up: an older one that is still making sound stops. */
   private run = 0;
-  /** Where the sound is: the picture's time `media` is heard at the context's time `at`. */
-  private started: { media: number; at: number } | null = null;
-  /** After a jump that is known ahead (`plan`): the same for what follows it, until the jump's moment has come. */
-  private next: { media: number; at: number } | null = null;
-  /** And for what was heard before the jump, for a moment after it (`until`, the context's time). */
-  private was: { media: number; at: number; until: number } | null = null;
+  /** Where the sound is (null: nothing sounds). */
+  private lines: Lines | null = null;
   /** The sound being made: it ends at `until` (the context's time) once a jump is planned. `then`: what follows it. */
   private now = { until: Infinity };
   private then: { until: number } | null = null;
@@ -102,25 +135,24 @@ export class SoundPlayer {
     const ctx = this.ctx;
     if (!this.ready || !ctx) return;
     if (!running) {
-      if (this.started) this.stop();
+      if (this.lines) this.stop();
       return;
     }
-    if (this.started) {
-      const off = (m: { media: number; at: number } | null) => (m ? Math.abs(m.media + (ctx.currentTime - m.at) - t) : Infinity);
-      // Around a planned jump the sound and the picture do not jump in the same instant (they may be up to CLOSE
-      // apart): the picture's time goes by the sound of whichever side of the jump it is on.
-      if (this.was && ctx.currentTime >= this.was.until) this.was = null;
-      const apart = Math.min(off(this.started), off(this.next), off(this.was));
-      if (this.next && ctx.currentTime >= this.next.at) {
-        this.was = { ...this.started, until: ctx.currentTime + SLIP };
-        this.started = this.next;
+    if (this.lines) {
+      const off = apart(this.lines, ctx.currentTime, t);
+      const lines = moved(this.lines, ctx.currentTime, SLIP);
+      if (lines.now !== this.lines.now) {
+        // the planned jump is made: what was made to follow it is what sounds, and it is lined up with the picture
+        // once more when that has had time to jump too (a second video that came late leaves the sound ahead)
         this.now = this.then ?? this.now;
-        this.next = this.then = null;
+        this.then = null;
+        this.recheck = ctx.currentTime + SETTLED;
       }
+      this.lines = lines;
       // a video that was just told to play takes a moment to move: once it does, the sound is lined up again
       const settled = this.recheck > 0 && ctx.currentTime >= this.recheck;
       if (settled) this.recheck = 0;
-      if (apart < (settled ? CLOSE : SLIP)) return;
+      if (off < (settled ? CLOSE : SLIP)) return;
       return this.start(t, !settled);
     }
     this.start(t, true);
@@ -133,18 +165,11 @@ export class SoundPlayer {
    */
   plan(at: number, to: number) {
     const ctx = this.ctx;
-    if (!this.ready || !ctx || !this.started) return;
-    // The sound has just made a jump and the picture has not quite yet: it is that jump being told again, which is
-    // done (counted from where the sound now is, it would be planned a whole round ahead).
-    if (this.was && ctx.currentTime < this.was.until) return;
-    const when = this.started.at + (at - this.started.media);
-    if (this.next) {
-      // planned already; another jump than the one planned: the sound starts anew at the picture, as for any jump
-      if (Math.abs(this.next.media - to) > 0.001 || Math.abs(this.next.at - when) > 0.02) this.stop();
-      return;
-    }
-    if (when - ctx.currentTime < 0.05) return; // too near to make: it is a new start
-    this.next = { media: to, at: when };
+    if (!this.ready || !ctx || !this.lines) return;
+    const when = jumpPlan(this.lines, ctx.currentTime, at, to);
+    if (when === "kept") return;
+    if (when === "anew") return this.stop(); // the sound starts anew at the picture, as for any jump
+    this.lines = { ...this.lines, next: { media: to, at: when } };
     this.now.until = when;
     for (const s of this.playing) {
       try {
@@ -166,7 +191,7 @@ export class SoundPlayer {
     void ctx.resume().catch(() => {});
     const media = t + LEAD;
     const at = ctx.currentTime + LEAD;
-    this.started = { media, at };
+    this.lines = { now: { media, at }, next: null, was: null };
     this.now = { until: Infinity };
     void this.make(run, media, at, this.now);
   }
@@ -182,7 +207,8 @@ export class SoundPlayer {
       sound?.close();
       return;
     }
-    this.readers.push(...[voice, sound].filter((r): r is NonNullable<typeof r> => !!r));
+    const mine: { close: () => void }[] = [voice, sound].filter((r): r is NonNullable<typeof r> => !!r);
+    this.readers.push(...mine);
     const mono = new VoiceMono();
     const n = Math.round(CHUNK * RATE);
     for (let i = 0; run === this.run; i++) {
@@ -211,11 +237,16 @@ export class SoundPlayer {
         source.onended = () => this.playing.delete(source);
       }
     }
+    // Made to its end (a planned jump's moment, the recording's end): its decoders are closed now, not at the next
+    // stop. Playing round over parts taken out never stops, and left one more open at every jump.
+    if (run !== this.run) return; // stopped: `stop` has closed them
+    mine.forEach((r) => r.close());
+    this.readers = this.readers.filter((r) => !mine.includes(r));
   }
 
   private stop() {
     this.run++;
-    this.started = this.next = this.then = this.was = null;
+    this.lines = this.then = null;
     this.recheck = 0;
     this.playing.forEach((s) => {
       try {

@@ -62,6 +62,8 @@ describe("the timelines' time axis", () => {
     expect(rulerStep(1200 / 86400)).toBe(7200); // a day in 1200 px: a mark each 2 h
     expect(rulerStep(0.1)).toBe(1200);
     expect(clock(3599)).toBe("59:59");
+    expect(clock(1.2, true)).toBe("0:01.2");
+    expect(clock(59.96, true)).toBe("0:59.9");
     expect(clock(3600 * 5 + 62)).toBe("5:01:02");
   });
 });

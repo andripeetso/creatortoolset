@@ -140,7 +140,7 @@ describe("screen recording", () => {
   });
 
   it("slices the recording, takes a part out and puts it back", () => {
-    const look = { trim: { start: 1, end: 10 }, splits: [3, 6, 12] };
+    const look: Pick<ScreenLook, "trim" | "splits" | "cuts"> = { trim: { start: 1, end: 10 }, splits: [3, 6, 12] };
     const pieces = piecesOf(look, 15);
     expect(pieces.map((p) => [p.start, p.end, p.cut])).toEqual([[1, 3, false], [3, 6, false], [6, 10, false]]);
     const cuts = togglePiece(look, pieces[1]);
