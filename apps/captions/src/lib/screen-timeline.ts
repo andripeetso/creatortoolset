@@ -1,7 +1,7 @@
 // The arithmetic of the screen recording editor's timeline (components/screen-editor/Timeline.tsx): dragging a zoom
 // or the ends of the kept part, where a new zoom fits, and the ruler's marks. Pure, so it is tested.
 import { dragSpan, type Grip } from "./clip-drag";
-import { MIN_ZOOM, type Zoom } from "./screen-recording";
+import { MIN_ZOOM, type Span, type Zoom } from "./screen-recording";
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 const ms = (v: number) => Math.round(v * 1000) / 1000;
@@ -47,6 +47,27 @@ export function dragTrim(trim: { start: number; end: number }, grip: "start" | "
   return grip === "start"
     ? { start: ms(clamp(t, 0, trim.end - 0.5)), end: trim.end }
     : { start: trim.start, end: ms(clamp(t, trim.start + 0.5, duration)) };
+}
+
+/**
+ * Where Play starts from `t`, given the kept parts (keptParts): null where it stands in one; else the start of the
+ * next one (a part taken out is never played), or of the first after the last one's end.
+ */
+export function playFrom(parts: Span[], t: number): number | null {
+  if (parts.some((p) => t >= p.start - 0.05 && t < p.end - 0.05)) return null;
+  return (parts.find((p) => p.start > t) ?? parts[0]).start;
+}
+
+/**
+ * While it plays at `t`: `at` is where it leaves the kept part it is in and `to` where it goes then: the next kept
+ * part (what was taken out between them is skipped), the first one when it loops at the last one's end, null when it
+ * stops there. `inCut`: it stands in a part taken out (or before the first kept one) and goes at once.
+ */
+export function jumpAt(parts: Span[], t: number, loop: boolean): { at: number; to: number | null; inCut: boolean } {
+  const i = parts.findIndex((p) => t < p.end - 0.04);
+  if (i >= 0 && t < parts[i].start - 0.05) return { at: t, to: parts[i].start, inCut: true };
+  const next = i >= 0 ? parts[i + 1] : undefined;
+  return { at: (parts[i] ?? parts[parts.length - 1]).end, to: next ? next.start : loop ? parts[0].start : null, inCut: false };
 }
 
 // the ruler's marks and the clock are the shared time axis's (lib/time-axis.ts)

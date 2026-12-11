@@ -3,6 +3,7 @@ import { drawFrame, keptParts, outputSize, type CameraImage, type CursorImages, 
 import { frameReader, type FrameReader } from "@/lib/frame-reader";
 import { soundTracks } from "@/lib/screen-sound";
 import { registerPlayer } from "@/lib/one-player";
+import { jumpAt, playFrom } from "@/lib/screen-timeline";
 import { Deck } from "./deck";
 import { SoundPlayer } from "./sound";
 
@@ -191,10 +192,8 @@ export function usePlayer(o: {
     const deck = screen.current;
     const look = live.current.look;
     if (!deck || !look) return;
-    const parts = keptParts(look, length());
-    const t = deck.el.currentTime;
-    if (!parts.some((p) => t >= p.start - 0.05 && t < p.end - 0.05)) {
-      const start = (parts.find((p) => p.start > t) ?? parts[0]).start;
+    const start = playFrom(keptParts(look, length()), deck.el.currentTime);
+    if (start !== null) {
       deck.seek(start);
       camera.current?.seek(start);
     }
@@ -380,19 +379,13 @@ export function usePlayer(o: {
       const now = performance.now();
       if (running && !s.held) {
         const cam = camera.current;
-        // where it jumps next: from the end of the part it is in over a cut to the next part, back to the first at
-        // the last one's end when it loops, or at once to the next part when it stands in a cut
-        const parts = keptParts(look, duration || v.duration || 0);
-        const i = parts.findIndex((p) => t < p.end - 0.04);
-        const inGap = i >= 0 && t < parts[i].start - 0.05;
-        const at = inGap ? t : (parts[i] ?? parts[parts.length - 1]).end;
-        const next = i >= 0 ? parts[i + 1] : undefined;
-        const to = inGap ? parts[i].start : next ? next.start : loopRef.current ? parts[0].start : null;
+        // where it jumps next: over a part taken out to the next kept one, or back to the first when it loops (jumpAt)
+        const { at, to, inCut } = jumpAt(keptParts(look, duration || v.duration || 0), t, loopRef.current);
         if (to !== null) {
           deck.park(to);
           cam?.park(to);
           // a video takes a moment to get going: the spare is started a little before the end, and takes over at it
-          if (!deck.turning && !inGap && t >= at - 0.25 && deck.canTurn()) {
+          if (!deck.turning && !inCut && t >= at - 0.25 && deck.canTurn()) {
             deck.beginTurn();
             if (cam?.canTurn()) cam.beginTurn();
           }

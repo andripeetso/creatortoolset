@@ -89,7 +89,8 @@ export function Timeline({
   const pieces = piecesOf(look, duration);
   /** The picked slice, by its start (slices keep their edges: a part taken out leaves splits at both). */
   const [sliceAt, setSliceAt] = useState<number | null>(null);
-  const slice = picked === null ? pieces.find((p) => p.start === sliceAt) : undefined;
+  const sliced = pieces.length > 1;
+  const slice = picked === null && sliced ? pieces.find((p) => p.start === sliceAt) : undefined;
   const [menuAt, setMenuAt] = useState(0);
   const menuPiece = pieces.find((p) => menuAt >= p.start && menuAt < p.end);
   /** The only part still kept is never taken out. */
@@ -111,10 +112,18 @@ export function Timeline({
   // = and - zoom, \ fits the recording again; a box being typed in keeps its keys
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+      const el = e.target as HTMLElement | null;
+      if (e.metaKey || e.ctrlKey || e.altKey || el?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+      // the Export dialog, a menu or a list open over the editor keeps its keys: Delete there takes no part out behind it
+      const over = el?.closest?.("[role=dialog], [role=alertdialog], [role=menu], [role=listbox]");
+      if (over && !over.contains(scroller.current)) return;
       if (e.key.toLowerCase() === "n") setSnapOn((v) => !v);
-      else if (e.key.toLowerCase() === "s") splitAt(player.time());
-      else if ((e.key === "Backspace" || e.key === "Delete") && slice) toggle(slice);
+      // a key held down acts once: Delete would take the part out and put it back in turn
+      else if (e.key.toLowerCase() === "s") {
+        if (!e.repeat) splitAt(player.time());
+      } else if ((e.key === "Backspace" || e.key === "Delete") && slice) {
+        if (!e.repeat) toggle(slice);
+      }
       else if (!axis.key(e)) return;
       e.preventDefault();
     };
@@ -306,8 +315,18 @@ export function Timeline({
               {pieces.map((p) => (
                 <div
                   key={p.start}
+                  role={sliced ? "button" : undefined}
+                  tabIndex={sliced ? 0 : undefined}
+                  aria-pressed={sliced ? p === slice : undefined}
+                  aria-label={sliced ? `Part ${clock(p.start, true)} to ${clock(p.end, true)}${p.cut ? ", taken out" : ""}` : undefined}
+                  onKeyDown={(e) => {
+                    if (!sliced || e.key !== "Enter") return;
+                    e.preventDefault();
+                    setSliceAt(p.start);
+                    onPick(null);
+                  }}
                   className={cn(
-                    "absolute inset-y-0 border",
+                    "absolute inset-y-0 border outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-zinc-100",
                     p.cut
                       ? "border-zinc-600/60 bg-[repeating-linear-gradient(135deg,rgba(113,113,122,0.25)_0_4px,transparent_4px_8px)]"
                       : "border-violet-400/40 bg-violet-500/25",

@@ -307,6 +307,8 @@ export async function renderScreenVideo(opts: {
   /** Where the recording's time `t` lands in the video: the cuts between the parts close up. */
   const outAt = (t: number) => (parts ? keptBefore(parts, t) : t - cut);
   const kept = (t: number) => !parts || parts.some((p) => t >= p.start && t < p.end);
+  const fps = packing ? 60 : (opts.fps ?? 60);
+  let lastMark = -1;
   const readers: { reader: TrackReader; close: () => void }[] = [];
   let completed = false;
   try {
@@ -337,7 +339,7 @@ export async function renderScreenVideo(opts: {
           bitrate: packing ? packing.width * packing.height * 8 : opts.bitrate ?? exportBitrate(width, height, opts.fps),
           bitrateMode: "variable",
         }),
-        frameRate: packing ? 60 : (opts.fps ?? 60),
+        frameRate: fps,
         forceTranscode: true,
         processedWidth: canvas.width,
         processedHeight: canvas.height,
@@ -346,6 +348,12 @@ export async function renderScreenVideo(opts: {
           // a trimmed conversion hands over frames timed from the cut; the look and the camera go by the recording's time
           const t = sample.timestamp + cut;
           if (!kept(t)) return null;
+          // The file counts the video's time in frames (60 marks a second at 60): a frame stands on the mark nearest
+          // its moment. The first frame after a cut can land on the mark the last one before it took (a frame of no
+          // length in the file): it is left out.
+          const mark = Math.round(outAt(t) * fps);
+          if (mark <= lastMark) return null;
+          lastMark = mark;
           const cam = camera ? await camera.at(t) : null;
           const frame = sample.toCanvasImageSource();
           const W = sample.displayWidth;
@@ -380,7 +388,7 @@ export async function renderScreenVideo(opts: {
             ctx.drawImage(clear.canvas, 0, 0);
             ctx.drawImage(matte.canvas, packing.layout === "beside" ? width : 0, packing.layout === "stacked" ? height : 0);
           }
-          return new VideoSample(canvas, { timestamp: outAt(t), duration: sample.duration });
+          return new VideoSample(canvas, { timestamp: mark / fps, duration: sample.duration });
         },
       },
       audio:

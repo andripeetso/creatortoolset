@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Zoom } from "./screen-recording";
-import { clock, dragTrim, dragZoom, rulerStep, zoomSlot } from "./screen-timeline";
+import { clock, dragTrim, dragZoom, jumpAt, playFrom, rulerStep, zoomSlot } from "./screen-timeline";
 
 const z = (start: number, end: number): Zoom => ({ start, end, x: 0.5, y: 0.5, scale: 2 });
 const spans = (zooms: Zoom[]) => zooms.map((o) => [o.start, o.end]);
@@ -40,6 +40,24 @@ describe("screen timeline", () => {
     expect(dragTrim({ start: 4, end: 15 }, "end", 2, 15)).toEqual({ start: 4, end: 4.5 });
     expect(dragTrim({ start: 4, end: 15 }, "start", 99, 15)).toEqual({ start: 14.5, end: 15 });
     expect(dragTrim({ start: 4, end: 9 }, "end", 99, 15)).toEqual({ start: 4, end: 15 });
+  });
+
+  it("plays the kept parts only: over a part taken out, and round to the first when it loops", () => {
+    const parts = [{ start: 1, end: 3 }, { start: 6, end: 10 }];
+    // Play: where it stands in a kept part, from the next one in a part taken out, from the first at the end
+    expect(playFrom(parts, 2)).toBeNull();
+    expect(playFrom(parts, 4)).toBe(6);
+    expect(playFrom(parts, 2.99)).toBe(6);
+    expect(playFrom(parts, 10)).toBe(1);
+    expect(playFrom(parts, 0)).toBe(1);
+    // playing: the first part runs to 3 and goes on at 6, looping or not
+    expect(jumpAt(parts, 2, false)).toEqual({ at: 3, to: 6, inCut: false });
+    // found past a kept part's end or before the first: on at once
+    expect(jumpAt(parts, 2.97, false)).toEqual({ at: 2.97, to: 6, inCut: true });
+    expect(jumpAt(parts, 0.5, true)).toEqual({ at: 0.5, to: 1, inCut: true });
+    // the last part stops at its end, or goes round to the first
+    expect(jumpAt(parts, 8, false)).toEqual({ at: 10, to: null, inCut: false });
+    expect(jumpAt(parts, 9.99, true)).toEqual({ at: 10, to: 1, inCut: false });
   });
 
   it("spaces the ruler's marks and writes the clock", () => {

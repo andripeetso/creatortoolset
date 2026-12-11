@@ -151,6 +151,10 @@ describe("screen recording", () => {
     expect(togglePiece({ cuts }, cut)).toEqual([]);
     // a part out from under one of two cut slices leaves the other out
     expect(togglePiece({ cuts: [{ start: 3, end: 10 }] }, { start: 6, end: 10, cut: true })).toEqual([{ start: 3, end: 6 }]);
+    // both ends dragged inside a part taken out: all between them plays, and the timeline shows it kept
+    const inside = { trim: { start: 3.5, end: 5.5 }, cuts: [{ start: 3, end: 6 }] };
+    expect(keptParts(inside, 15)).toEqual([{ start: 3.5, end: 5.5 }]);
+    expect(piecesOf(inside, 15)).toEqual([{ start: 3.5, end: 5.5, cut: false }]);
   });
 
   it("zooms in fully inside a zoom and not at all outside", () => {

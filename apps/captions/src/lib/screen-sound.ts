@@ -81,8 +81,9 @@ export class TrackReader {
     const until = (c: SoundChunk) => c.at + (c.planes[0]?.length ?? 0) / c.rate;
     while (!this.done && (this.chunks.length === 0 || until(this.chunks[this.chunks.length - 1]) < end)) {
       const chunk = await this.next();
-      if (chunk) this.chunks.push(chunk);
-      else this.done = true;
+      // what ends before `t` is never asked for again (a part taken out is read past): minutes of it are not held
+      if (!chunk) this.done = true;
+      else if (until(chunk) > t) this.chunks.push(chunk);
     }
     this.chunks = this.chunks.filter((c) => until(c) > t);
     const out = Array.from({ length: this.channels }, () => new Float32Array(n));

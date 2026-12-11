@@ -360,17 +360,20 @@ export function keptBefore(parts: Span[], t: number): number {
   return parts.reduce((sum, p) => sum + Math.max(0, Math.min(t, p.end) - p.start), 0);
 }
 
-/** The slices of the trim's kept part, between its ends, the splits and the cuts' edges; `cut` ones are taken out. */
+/**
+ * The slices of the trim's kept part, between its ends, the splits and the cuts' edges; `cut` ones are taken out:
+ * the ones keptParts leaves out, so the timeline shows what plays (ends dragged inside a cut keep it all, as it does).
+ */
 export function piecesOf(look: Pick<ScreenLook, "trim" | "cuts" | "splits">, duration: number): Piece[] {
   const trim = trimOf(look, duration);
-  const cuts = look.cuts ?? [];
-  const inner = [...(look.splits ?? []), ...cuts.flatMap((c) => [c.start, c.end])].filter((t) => t > trim.start + 0.01 && t < trim.end - 0.01);
+  const kept = keptParts(look, duration);
+  const inner = [...(look.splits ?? []), ...(look.cuts ?? []).flatMap((c) => [c.start, c.end])].filter((t) => t > trim.start + 0.01 && t < trim.end - 0.01);
   const edges = [trim.start];
   for (const t of [...inner.sort((a, b) => a - b), trim.end]) if (t - edges[edges.length - 1] > 0.01) edges.push(t);
   if (edges.length === 1) edges.push(trim.end);
   return edges.slice(1).map((end, i) => {
     const mid = (edges[i] + end) / 2;
-    return { start: edges[i], end, cut: cuts.some((c) => mid > c.start && mid < c.end) };
+    return { start: edges[i], end, cut: !kept.some((k) => mid > k.start && mid < k.end) };
   });
 }
 
