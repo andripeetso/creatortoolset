@@ -101,7 +101,7 @@ export function expandCollection(libraryId: string, query: SearchQuery): SearchQ
   return col.kind === "smart" ? { ...savedQuery(JSON.parse(col.query ?? "{}")), ...query, collectionId: undefined } : query;
 }
 
-const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string[], kinds?: AssetKind[]): Collection => ({
+const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string[], kinds?: Collection["kinds"]): Collection => ({
   id: r.id,
   name: r.name,
   parentId: r.parent_id,
@@ -113,7 +113,7 @@ const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string
   ...(count !== undefined ? { count } : {}),
   ...(covers?.length ? { covers } : {}),
   ...(sounds?.length ? { sounds } : {}),
-  ...(kinds?.length ? { kinds } : {}),
+  ...(kinds && Object.keys(kinds).length ? { kinds } : {}),
   ...(r.position != null && !r.parent_id ? { tab: true as const } : {}),
 });
 
@@ -229,14 +229,15 @@ collectionApp.get("/:id/collections", async (c) => {
     if (r.kind === "manual") {
       const subIds = descendantsOf(r.id);
       const assetIds = new Set<string>();
-      const kinds = new Set<AssetKind>();
+      const kinds: NonNullable<Collection["kinds"]> = {};
       const directThumbs: CollectionItemSummary[] = [];
       const subThumbs: CollectionItemSummary[] = [];
       for (const cid of subIds) {
         for (const item of itemsByCol.get(cid) ?? []) {
           if (item.is_finished) continue;
+          // each clip once, as the count has it: one in a folder and in a folder inside it is one
+          if (!assetIds.has(item.asset_id)) kinds[item.kind as AssetKind] = (kinds[item.kind as AssetKind] ?? 0) + 1;
           assetIds.add(item.asset_id);
-          kinds.add(item.kind as AssetKind);
           if (item.has_thumb && item.current_version_id) {
             if (cid === r.id) directThumbs.push(item);
             else subThumbs.push(item);
@@ -261,7 +262,7 @@ collectionApp.get("/:id/collections", async (c) => {
             .filter((x) => x.kind === "audio")
             .slice(0, 3)
             .map((x) => x.title);
-      collections.push(toCollection(r, assetIds.size, covers, sounds, [...kinds]));
+      collections.push(toCollection(r, assetIds.size, covers, sounds, kinds));
       continue;
     }
     const roll = rollOf(r.query);
@@ -397,10 +398,11 @@ collectionApp.patch("/:id/collections/:cid", async (c) => {
   return c.json(toCollection({ ...row, name, parent_id: parent, rule, blur }));
 });
 
-// PUT /api/library/:id/collections/order { ids } → the Gallery's tab row: these folders, in this order (New tab, a tab
+// PUT /api/library/:id/collections/tabs { ids } → the Gallery's tab row: these folders, in this order (New tab, a tab
 // dragged into place, Hide tab; owner only). A folder not named is no tab: it is a card under the tabs. Ids from another
-// library are left out
-collectionApp.put("/:id/collections/order", async (c) => {
+// library are left out. Not the older /collections/order, which only ordered: a page from before the tabs were chosen
+// sends every top-level folder there, and here that would make each of them a tab
+collectionApp.put("/:id/collections/tabs", async (c) => {
   const libraryId = c.req.param("id");
   if (!libraryRole(c.get("user").username, libraryId)) return notFound(c);
   const body = (await c.req.json().catch(() => null)) as { ids?: unknown } | null;

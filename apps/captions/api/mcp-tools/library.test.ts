@@ -372,6 +372,10 @@ describe("media_add_to_folder", () => {
     expect((await tool(key, "media_folder_change", { folder: loose.folder, delete: true })).value).toMatchObject({ deleted: true, name: "Short form" });
     expect((await folders()).some((f) => f.id === loose.folder)).toBe(false);
     expect((await tool(key, "media_search", { q: "" })).value.files.map((f: { id: string }) => f.id)).toContain("clip-broll");
+    // a wrong delete is taken back: the folder with its clip in it again, once
+    expect((await tool(key, "media_folder_change", { folder: loose.folder, restore: true })).value).toEqual({ folder: loose.folder, name: "Short form", restored: true });
+    expect((await folders()).find((f) => f.id === loose.folder)).toMatchObject({ name: "Short form", count: 1 });
+    expect((await tool(key, "media_folder_change", { folder: loose.folder, restore: true })).error).toBe(true);
     const { finalsCollectionId } = await import("../library/finals");
     expect((await tool(key, "media_folder_change", { folder: finalsCollectionId(LIB), delete: true })).error).toBe(true);
     expect((await tool(key, "media_folder_change", { folder: "col_nope", name: "X" })).error).toBe(true);

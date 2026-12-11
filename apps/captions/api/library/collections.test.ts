@@ -258,16 +258,19 @@ describe("folders and collections", () => {
     const [x, y, z] = [await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order X" })), await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order Y" })), await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order Z" }))];
     const row = async () => ((await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as { id: string; tab?: true }[]).filter((c) => c.tab).map((c) => c.id);
     expect(x.tab).toBeUndefined(); // a new folder is a card
-    expect((await call("stranger", "PUT", "/api/library/lib_a/collections/order", { ids: [z.id, x.id] })).status).toBe(404);
-    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: "nope" })).status).toBe(400);
-    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [z.id, x.id, y.id] })).status).toBe(200);
+    expect((await call("stranger", "PUT", "/api/library/lib_a/collections/tabs", { ids: [z.id, x.id] })).status).toBe(404);
+    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/tabs", { ids: "nope" })).status).toBe(400);
+    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/tabs", { ids: [z.id, x.id, y.id] })).status).toBe(200);
     expect(await row()).toEqual([z.id, x.id, y.id]);
-    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [y.id, z.id] })).status).toBe(200);
+    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/tabs", { ids: [y.id, z.id] })).status).toBe(200);
     expect(await row()).toEqual([y.id, z.id]); // X left the row
-    await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [] });
+    await call("owner-a", "PUT", "/api/library/lib_a/collections/tabs", { ids: [] });
+    // a page from before the tabs were chosen: its call finds no route, and makes no folder a tab
+    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [x.id, y.id, z.id] })).status).toBe(404);
+    expect(await row()).toEqual([]);
   });
 
-  it("a folder says which kinds of clips it holds, its folders' too; an empty one says none", async () => {
+  it("a folder says how many clips of each kind it holds, its folders' too, each clip once; an empty one says none", async () => {
     const d = libraryDb();
     seed("kv1", "A video", "owner-a");
     seed("ks1", "A song", "owner-a");
@@ -276,11 +279,11 @@ describe("folders and collections", () => {
     const inner = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Kinds inner", parentId: outer.id }));
     const empty = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Kinds empty" }));
     await call("owner-a", "POST", `/api/library/lib_a/collections/${outer.id}/items`, { assetIds: ["kv1"] });
-    await call("owner-a", "POST", `/api/library/lib_a/collections/${inner.id}/items`, { assetIds: ["ks1"] });
-    const listed = (await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as { id: string; kinds?: string[] }[];
+    await call("owner-a", "POST", `/api/library/lib_a/collections/${inner.id}/items`, { assetIds: ["ks1", "kv1"] });
+    const listed = (await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as { id: string; kinds?: Record<string, number> }[];
     const kinds = (id: string) => listed.find((c) => c.id === id)!.kinds;
-    expect([...kinds(outer.id)!].sort()).toEqual(["audio", "video"]);
-    expect(kinds(inner.id)).toEqual(["audio"]);
+    expect(kinds(outer.id)).toEqual({ video: 1, audio: 1 }); // the video is in both folders: one
+    expect(kinds(inner.id)).toEqual({ audio: 1, video: 1 });
     expect(kinds(empty.id)).toBeUndefined();
   });
 });

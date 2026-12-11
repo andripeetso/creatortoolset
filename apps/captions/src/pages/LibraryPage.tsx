@@ -290,14 +290,19 @@ export default function LibraryPage() {
   // filled the row). `tabRow`: their ids in the row's order
   const topFolders = collections.filter((c) => c.parentId === null && (holdsClips(c) || (c.kind === "smart" && !rollOfFolder(c))));
   const tabRow = topFolders.filter((c) => c.tab).map((c) => c.id);
-  const hasTab = (c: Collection) => !!rollOfFolder(c) || (!!c.tab && !hiddenTabs.includes(c.id));
+  // a folder whose tab is in the row now: a roll's unless hidden, a folder made a tab unless hidden in this browser
+  const hasTab = (c: Collection) => {
+    const r = rollOfFolder(c);
+    return r ? !hiddenTabs.includes(r) : !!c.tab && !hiddenTabs.includes(c.id);
+  };
   // the folders here, as cards: under Videos, Photos or Audio the folders that hold that kind and the empty ones, which
-  // may take any. A folder with its tab in the Gallery has no card at the top
+  // may take any, and every saved search (the kind narrows what it finds). A folder with its tab in the Gallery has no
+  // card at the top; one with neither would be out of reach there
   const shownFolders =
     trash || source
       ? []
       : foldersAt(collections, open, term).filter(
-          (c) => (kind === "all" || (holdsClips(c) && (!c.count || !!c.kinds?.includes(kind)))) && !(view === "gallery" && !open && hasTab(c)),
+          (c) => (kind === "all" || !holdsClips(c) || !c.count || !!c.kinds?.[kind]) && !(view === "gallery" && !open && hasTab(c)),
         );
 
   // an empty library says what it is for and the folder to choose in place of the grid: no clip in it (its folders,
@@ -746,7 +751,8 @@ export default function LibraryPage() {
     // an automatic folder (a rule, or a saved search: the A-roll and B-roll folders too) has its own sign and says what fills it
     icon: c.rule || c.kind === "smart" ? FolderCog : c.sounds?.length ? Music : undefined,
     note: automaticAbout(c),
-    meta: c.sorting ? "Sorting" : holdsClips(c) || rollOfFolder(c) ? c.count : undefined, // every clip inside, its folders' too
+    // every clip inside, its folders' too; under a kind's tab the ones of that kind, which is what opens
+    meta: c.sorting ? "Sorting" : holdsClips(c) ? (kind === "all" ? c.count : (c.kinds?.[kind] ?? 0)) : rollOfFolder(c) ? c.count : undefined,
     drop:
       !readOnly && (holdsClips(c) || rollOfFolder(c))
         ? { type: DRAG, onItems: (ids) => void move(ids, c.id), label: rollOfFolder(c) ? `File as ${c.name}` : "Move into this folder" }
@@ -794,10 +800,12 @@ export default function LibraryPage() {
     if (on) hideTab(id, false); // hidden in this browser before folders chose their tabs
     if (on !== tabRow.includes(id)) void setTabRow(on ? [...tabRow, id] : tabRow.filter((x) => x !== id));
   };
+  /** a folder whose tab this person may take out of the row or put in it; a viewer's hide is their own browser's */
+  const rowFolder = (id: string) => !readOnly && topFolders.some((c) => c.id === id);
   // the open tab hidden: the next tab still shown opens, so the click shows. All, a roll and a kind are hidden in this
   // browser; a folder leaves the row
   const hide = (id: string) => {
-    if (topFolders.some((c) => c.id === id)) showFolderTab(id, false);
+    if (rowFolder(id)) showFolderTab(id, false);
     else hideTab(id, true);
     if (allTabs.find((t) => t.id === id)?.active) allTabs.find((t) => t.id !== id && !hiddenTabs.includes(t.id))?.onOpen();
   };
@@ -840,7 +848,8 @@ export default function LibraryPage() {
                 ]
               : [];
           }),
-          // a kind's tab stays lit in a folder opened under it: the kind still narrows what the folder shows
+          // a kind's tab stays lit in a folder opened under it: the kind still narrows what the folder shows. A folder's
+          // tab already called Photos, Videos or Audio is that tab (owner, 2026-11-19: two Photos tabs)
           ...(
             [
               ["video", "videos", "Videos"],
@@ -849,7 +858,8 @@ export default function LibraryPage() {
             ] as const
           ).flatMap(([k, id, label]): Tab[] => {
             const count = counts.data?.[k] ?? 0;
-            return count > 0 ? [{ id, label, count, active: kind === k && !roll, onOpen: () => go(null, k), menu: hideItem(id) }] : [];
+            const named = topFolders.some((c) => hasTab(c) && c.name.trim().toLowerCase() === label.toLowerCase());
+            return count > 0 && !named ? [{ id, label, count, active: kind === k && !roll, onOpen: () => go(null, k), menu: hideItem(id) }] : [];
           }),
           // the folders made tabs, in the order they were dragged into
           ...topFolders
@@ -1154,7 +1164,16 @@ export default function LibraryPage() {
   const onPage = (id: string) => shown.some((a) => a.id === id);
   const folderUploads =
     trash || term || picked || source ? [] : uploads.filter((u) => (u.folderId ?? null) === (into ?? null) && (kind === "all" || kindOf(u.file.name) === kind));
-  const pending = folderUploads.filter((u) => placeholderShown(u, onPage));
+  // an added file's card waits for its clip's own card, and that one may never come here: a library that files clips
+  // by itself puts it in its shoot's folder, and a late date puts it on a later page. So the card stays until the list
+  // is next read, with the clip or without it
+  const [settled, setSettled] = useState<readonly number[]>([]);
+  useEffect(() => {
+    const now = uploads.filter((u) => u.status === "added" && !settled.includes(u.key)).map((u) => u.key);
+    if (now.length) setSettled((was) => [...was, ...now]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the list read again is the moment; the uploads are read as they are then
+  }, [first.data]);
+  const pending = folderUploads.filter((u) => placeholderShown(u, onPage) && !settled.includes(u.key));
   // the folders above the clips, where the clips are not in the same grid (the Gallery, photos)
   const folderCards = shownFolders.length > 0 && <FolderGrid size="small" columns={columns}>{shownFolders.map((c) => <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />)}</FolderGrid>;
   const placeholders = pending.map((u) => <PlaceholderTile key={`up-${u.key}`} upload={u} onRetry={() => retryImport(u.key)} onCancel={() => cancelImports([u.key])} onDismiss={() => dismissImports([u.key])} />);
@@ -1583,10 +1602,11 @@ export default function LibraryPage() {
       />
       <TabSettingsDialog
         open={tabSettings}
-        // All, the rolls and the kinds, then every top-level folder: its switch makes it a tab, or a card again
-        tabs={[...allTabs.filter((t) => !topFolders.some((c) => c.id === t.id)), ...(readOnly ? [] : topFolders.map((c) => ({ id: c.id, label: c.name })))]}
-        hidden={[...hiddenTabs, ...topFolders.filter((c) => !c.tab).map((c) => c.id)]}
-        onShow={(id, on) => (!on ? hide(id) : topFolders.some((c) => c.id === id) ? showFolderTab(id, true) : hideTab(id, false))}
+        // All, the rolls and the kinds, then every top-level folder: its switch makes it a tab, or a card again. A viewer
+        // has the tabs there are, each hidden or shown in their own browser
+        tabs={readOnly ? allTabs : [...allTabs.filter((t) => !rowFolder(t.id)), ...topFolders.map((c) => ({ id: c.id, label: c.name }))]}
+        hidden={[...hiddenTabs, ...(readOnly ? [] : topFolders.filter((c) => !c.tab).map((c) => c.id))]}
+        onShow={(id, on) => (!on ? hide(id) : rowFolder(id) ? showFolderTab(id, true) : hideTab(id, false))}
         onClose={() => setTabSettings(false)}
       />
       {libId && <NewFolderDialog libraryId={libId} parentId={creating} folders={collections} onClose={() => (setCreating(undefined), setTabbing(false))} onCreated={(made) => (tabbing ? void setTabRow([...tabRow, made.id]) : reloadFolders())} />}

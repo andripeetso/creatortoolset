@@ -9,7 +9,7 @@ import { stopQuickPlay, useQuickPlay } from "./quick-play";
 import { across, CardStateOverlay, Heard, cardTransferState, clock, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
 
 /**
- * The Gallery view (LibraryPage.tsx): only clips, big and edge to edge across the open tab. Tall clips stand in one
+ * The Gallery view's clips (LibraryPage.tsx draws the folders' cards above them): big and edge to edge across the open tab. Tall clips stand in one
  * column, wide ones take two at the same height; the length and the tags sit on the picture, the name shows on it under
  * the pointer (no hover text of its own: it would cover the frames), and a mouse across a video scrubs it. Only photos: in their own proportions, in columns.
  */

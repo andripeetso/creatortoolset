@@ -260,8 +260,8 @@ export const libraryTools: ToolModule = {
     {
       name: "media_folder_change",
       description:
-        'Rename, move or delete a Media Library folder there is (folder = its id, media_folders): name = its new name; parent = the id of the plain folder it moves into, or "top" for the top level; delete: true = the folder goes, and only the folder: its clips stay in the library and in their other folders, and the folders in it move up one level. It never deletes a clip. Use it to tidy up: a folder the user no longer wants, or folders of yours that a new way of sorting replaces. Never Finals.',
-      inputSchema: { type: "object", properties: { folder: str, name: str, parent: str, delete: { type: "boolean" } }, required: ["folder"] },
+        'Rename, move or delete a Media Library folder there is (folder = its id, media_folders): name = its new name; parent = the id of the plain folder it moves into, or "top" for the top level; delete: true = the folder goes, and only the folder: its clips stay in the library and in their other folders, and the folders in it move up one level; restore: true = a folder deleted in the last ten minutes comes back as it was, with its clips and its folders (folder = the id the delete answered). It never deletes a clip. Use it to tidy up: a folder the user no longer wants, or folders of yours that a new way of sorting replaces. Never Finals.',
+      inputSchema: { type: "object", properties: { folder: str, name: str, parent: str, delete: { type: "boolean" }, restore: { type: "boolean" } }, required: ["folder"] },
     },
     {
       name: "media_smart_folder",
@@ -701,13 +701,19 @@ export const libraryTools: ToolModule = {
     media_folder_change: async (a, ctx) => {
       const lib = await home(ctx);
       const at = `/api/library/${enc(lib)}/collections`;
+      if (a.restore === true) {
+        // the page's Undo: the server keeps a deleted folder ten minutes (api/library/collections.ts)
+        const back = await ctx.json<Collection>(`${at}/${enc(String(a.folder))}/restore`, "POST").catch(() => null);
+        if (!back) throw new ToolError("That folder can't be brought back: a deleted folder is kept for ten minutes, and comes back once.");
+        return { folder: back.id, name: back.name, restored: true };
+      }
       const all = await foldersOf(ctx, lib);
       const found = all.find((c) => c.id === a.folder);
       if (!found) throw new ToolError("No folder has that id: media_folders lists them.");
       if (isFinals(found)) throw new ToolError(NOT_FINALS);
       if (a.delete === true) {
         await ctx.json(`${at}/${enc(found.id)}`, "DELETE");
-        return { folder: found.id, name: found.name, deleted: true, note: "Only the folder went: its clips are still in the library." };
+        return { folder: found.id, name: found.name, deleted: true, note: "Only the folder went: its clips are still in the library. For ten minutes restore: true with this folder id brings it back as it was." };
       }
       const name = typeof a.name === "string" ? a.name.trim() : "";
       const parent = typeof a.parent === "string" ? a.parent.trim() : "";

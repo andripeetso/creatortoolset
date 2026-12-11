@@ -686,8 +686,8 @@ export interface Collection {
   covers?: string[];
   /** a folder with no pictures: up to three of the songs or sounds in it, for its card */
   sounds?: string[];
-  /** a folder's kinds of clips, its folders' too: the Gallery's Videos and Photos tabs show the folders that hold theirs */
-  kinds?: AssetKind[];
+  /** how many of a folder's clips are of each kind, its folders' too: the Gallery's Videos, Photos and Audio tabs show the folders that hold theirs, with that count */
+  kinds?: Partial<Record<AssetKind, number>>;
   /** a top-level folder the person made a tab of the Gallery (New tab, Tab settings); the others are cards under the tabs */
   tab?: true;
   /** a smart folder: what goes in it, in the person's own words; the AI files the library's clips by it (api/library/smart.ts) */

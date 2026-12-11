@@ -6,7 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 
 /**
  * The Media Library's three views, kept on this device under its own key: Folders (the folder cards, then the clips),
- * Gallery (only the clips, big and edge to edge) and List (rows). Before a pick here it opens as Settings → Appearance
+ * Gallery (the kinds' tabs, then the same folder cards and the clips big and edge to edge) and List (rows). Before a pick here it opens as Settings → Appearance
  * says for the Media Library (cards: Folders, rows: List), or as `first` where the page has a view of its own to open
  * on (a plain browser, which is for viewing: Gallery). The other tools' views (components/browse/views.ts) keep their two.
  */
