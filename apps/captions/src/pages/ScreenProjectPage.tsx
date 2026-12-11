@@ -62,15 +62,19 @@ export function targetLibrary(libs: LibrarySummary[]): LibrarySummary {
   return lib;
 }
 
-/** Uploads (or indexes in place) each video into `libraryId`, returning their asset ids in order. */
+/**
+ * Uploads (or indexes in place) each video into `libraryId`, returning their asset ids in order. `recording`: the parts
+ * are that recording's own files; indexed in place, the app is told, or nothing on this Mac may read them for the library.
+ */
 export async function uploadScreenParts(
   libraryId: string,
   parts: ScreenPart[],
   onPct: (pct: number) => void,
-  opts: { collectionId?: string; onMac?: boolean; workspace?: string; signal?: AbortSignal } = {},
+  opts: { collectionId?: string; onMac?: boolean; workspace?: string; signal?: AbortSignal; recording?: string } = {},
 ): Promise<string[]> {
   const total = parts.reduce((n, p) => n + p.blob.size, 0) || 1;
   const onMac = opts.onMac ?? (await macIndexOnly(libraryId, opts.workspace));
+  if (onMac && opts.recording) tellRecorder(`send:${opts.recording}`);
   const ids: string[] = [];
   let done = 0;
   for (const p of parts) {
@@ -329,7 +333,7 @@ export default function ScreenProjectPage() {
   const toEditorWith = async (
     parts: ScreenPart[],
     onPct: (pct: number) => void,
-    opts: { target?: FootageTarget; onMac?: boolean; workspace?: string; signal?: AbortSignal } = {},
+    opts: { target?: FootageTarget; onMac?: boolean; workspace?: string; signal?: AbortSignal; recording?: string } = {},
   ) => {
     const target = opts.target ?? (await footageTarget(opts.workspace));
     const ids = await uploadScreenParts(target.libraryId, parts, onPct, {
@@ -337,6 +341,7 @@ export default function ScreenProjectPage() {
       onMac: opts.onMac,
       workspace: opts.workspace,
       signal: opts.signal,
+      recording: opts.recording,
     });
     const pick: Picked[] = [];
     for (const assetId of ids) {
@@ -363,7 +368,7 @@ export default function ScreenProjectPage() {
       const read = (blob: Blob | undefined, url: string) => (blob ? Promise.resolve(blob) : fetch(url).then((r) => r.blob()));
       const parts = [{ blob: await read(source.file, source.url), name: `${rec.name} (screen).mp4`, path: rec.screenPath }];
       if (source.cameraUrl) parts.push({ blob: await read(source.cameraFile, source.cameraUrl), name: `${rec.name} (camera).mp4`, path: rec.cameraPath ?? undefined });
-      await toEditorWith(parts, setToEditor, { workspace });
+      await toEditorWith(parts, setToEditor, { workspace, recording: rec.id });
     } catch (e) {
       await alertDialog({ title: "Could not send to the Editor", body: e instanceof Error ? e.message : String(e) });
     } finally {

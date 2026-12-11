@@ -12,7 +12,9 @@ const {
   toastSuccessMock,
   openInWorkspaceMock,
   sourceRowsHereMock,
+  tellRecorderMock,
 } = vi.hoisted(() => ({
+  tellRecorderMock: vi.fn(),
   sourceRowsHereMock: vi.fn(),
   askSavePlaceMock: vi.fn(),
   canAskCompanionSaveMock: vi.fn(),
@@ -30,6 +32,7 @@ vi.mock("@/lib/mac-record", async (actual) => ({
   askSavePlace: askSavePlaceMock,
   canAskCompanionSave: canAskCompanionSaveMock,
   canAskSavePlace: canAskSavePlaceMock,
+  tellRecorder: tellRecorderMock,
 }));
 vi.mock("@/lib/dialogs", () => ({ alertDialog: alertDialogMock }));
 vi.mock("@/lib/library", async (actual) => ({
@@ -80,6 +83,19 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     askSavePlaceMock.mockResolvedValue(true);
     sourceRowsHereMock.mockResolvedValue([]);
     uploadFileMock.mockImplementation(async (_libId, file: File) => ({ assetId: `asset_${file.name}` }));
+  });
+
+  it("a recording's own files indexed in place: the app is told, so the library may read them; a copy tells it nothing", async () => {
+    const parts = [{ blob: video, name: "Demo (screen).mp4", path: "/rec/r1/screen.mp4" }];
+    macIndexOnlyMock.mockResolvedValue(false);
+    await uploadScreenParts("lib_1", parts, vi.fn(), { recording: "r1" });
+    expect(tellRecorderMock).not.toHaveBeenCalled();
+    macIndexOnlyMock.mockResolvedValue(true);
+    await uploadScreenParts("lib_1", parts, vi.fn());   // an export's file, saved in a Media folder
+    expect(tellRecorderMock).not.toHaveBeenCalled();
+    await uploadScreenParts("lib_1", parts, vi.fn(), { recording: "r1" });
+    expect(tellRecorderMock).toHaveBeenCalledWith("send:r1");
+    expect(uploadFileMock.mock.calls[2][4]).toBe("/rec/r1/screen.mp4");
   });
 
   it("save-first (onMac): asks once upfront with explanation + companion camera, writes both, and indexes from saved paths without re-checking macIndexOnly", async () => {

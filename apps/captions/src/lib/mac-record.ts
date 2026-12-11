@@ -186,6 +186,8 @@ export type RecorderMessage =
   | "save-drop"
   | `share:${string}:${ShareDest}`
   | `reveal:${string}`
+  /** Send to Editor lists this recording's own files in a library that reads them in place: this Mac lets it read them */
+  | `send:${string}`
   /** Move to workspace: `workspace:<id>:<workspace>`, "" for none */
   | `workspace:${string}:${string}`
   | `streams:${string}`

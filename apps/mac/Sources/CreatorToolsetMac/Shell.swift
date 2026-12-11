@@ -929,6 +929,12 @@ final class Shell: NSObject, ObservableObject {
                 do { try project.setWorkspace(parts[2].isEmpty ? nil : parts[2]) } catch { AppLog.write("recording workspace not saved: \(error.localizedDescription)") }
                 pushRecordings()
             }
+        // Send to Editor into a library that reads files in place: the press is the grant, as a pick is (MediaFiles.grantPicked)
+        case "send":
+            if let project {
+                MediaFiles.grantPicked([project.screenURL] + (project.camera ? [project.cameraURL] : []), server: MediaFiles.serverKey(base))
+                Places.shared.dropAnswers()
+            }
         case "reveal": if let project { NSWorkspace.shared.activateFileViewerSelecting([project.screenURL]) }
         case "streams": if let project { recorder.saveStreams(project) }   // Save the streams…
         case "faces": if let project { findFaces(project) }   // the editor's Follow my face
