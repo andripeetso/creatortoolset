@@ -139,6 +139,10 @@ export type ScreenLook = {
   shadowAmount?: number;
   /** The part of the recording that is kept (seconds); the rest is cut off the start and the end. */
   trim?: { start: number; end: number };
+  /** Where the recording is sliced (seconds): each part between slices can be taken out on its own. */
+  splits?: number[];
+  /** Parts taken out of the middle (seconds, the recording's own times): skipped when it plays and left out of the video. */
+  cuts?: Span[];
   shape: FrameShape;
   /** In a frame of another shape: fill it (crop, the view follows the pointer) instead of fitting the whole screen. */
   fill: boolean;
@@ -333,6 +337,54 @@ const PAUSE = 2; // a pointer still for this long has stopped working
 
 const inPicture = (p: [number, number, number]) => p[1] >= 0 && p[1] <= 1 && p[2] >= 0 && p[2] <= 1;
 
+export type Span = { start: number; end: number };
+export type Piece = Span & { cut: boolean };
+
+/** The parts that are played and exported, in order: the trim's kept part less the cuts. Never none. */
+export function keptParts(look: Pick<ScreenLook, "trim" | "cuts">, duration: number): Span[] {
+  const trim = trimOf(look, duration);
+  const parts: Span[] = [];
+  let at = trim.start;
+  for (const c of [...(look.cuts ?? [])].sort((a, b) => a.start - b.start)) {
+    if (c.end <= at) continue;
+    if (c.start >= trim.end) break;
+    if (c.start - at > 0.01) parts.push({ start: at, end: c.start });
+    at = Math.max(at, c.end);
+  }
+  if (trim.end - at > 0.01) parts.push({ start: at, end: trim.end });
+  return parts.length ? parts : [trim];
+}
+
+/** Seconds of the kept parts before the recording's time `t`: where `t` lands in the video made of them. */
+export function keptBefore(parts: Span[], t: number): number {
+  return parts.reduce((sum, p) => sum + Math.max(0, Math.min(t, p.end) - p.start), 0);
+}
+
+/** The slices of the trim's kept part, between its ends, the splits and the cuts' edges; `cut` ones are taken out. */
+export function piecesOf(look: Pick<ScreenLook, "trim" | "cuts" | "splits">, duration: number): Piece[] {
+  const trim = trimOf(look, duration);
+  const cuts = look.cuts ?? [];
+  const inner = [...(look.splits ?? []), ...cuts.flatMap((c) => [c.start, c.end])].filter((t) => t > trim.start + 0.01 && t < trim.end - 0.01);
+  const edges = [trim.start];
+  for (const t of [...inner.sort((a, b) => a - b), trim.end]) if (t - edges[edges.length - 1] > 0.01) edges.push(t);
+  if (edges.length === 1) edges.push(trim.end);
+  return edges.slice(1).map((end, i) => {
+    const mid = (edges[i] + end) / 2;
+    return { start: edges[i], end, cut: cuts.some((c) => mid > c.start && mid < c.end) };
+  });
+}
+
+/** The look with the piece taken out, or put back when it was. */
+export function togglePiece(look: Pick<ScreenLook, "cuts">, piece: Piece): Span[] {
+  const cuts = look.cuts ?? [];
+  if (!piece.cut) return [...cuts, { start: piece.start, end: piece.end }].sort((a, b) => a.start - b.start);
+  return cuts.flatMap((c) =>
+    c.end <= piece.start || c.start >= piece.end
+      ? [c]
+      : [{ start: c.start, end: piece.start }, { start: piece.end, end: c.end }].filter((s) => s.end - s.start > 0.01),
+  );
+}
+
 /**
  * The zooms a new recording opens with.
  * - Where you clicked: presses and releases less than 5 s apart share one zoom, from just before the first to 2.5 s
@@ -466,6 +518,13 @@ export function normalizeLook(saved: Partial<ScreenLook> | null | undefined, eve
   // a look saved before a zoom could make its window grow keeps the window as it was
   look.zoomFit = saved.zoomFit === "space" || saved.zoomFit === "frame" ? saved.zoomFit : "inside";
   if (saved.trim) look.trim = trimOf(saved, duration);
+  const inside = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && v < (duration || Infinity);
+  look.splits = Array.isArray(saved.splits) ? saved.splits.filter(inside) : undefined;
+  look.cuts = Array.isArray(saved.cuts)
+    ? saved.cuts
+        .map((c) => ({ start: Math.max(0, num(c?.start, 0, duration || Infinity, 0)), end: num(c?.end, 0, duration || Infinity, 0) }))
+        .filter((c) => c.end - c.start > 0.01)
+    : undefined;
   return look;
 }
 

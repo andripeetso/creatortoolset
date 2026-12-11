@@ -16,7 +16,7 @@ import {
   outputSize,
   pointerAt,
   pointerPath,
-  trimOf,
+  keptParts,
   zoomFloor,
   type CursorImages,
   type FaceTrack,
@@ -438,7 +438,7 @@ export function ScreenRecordingEditor({
       if (!go) return;
     }
     const out = a ? exportSize(settings, look.shape, width, height) : outputSize(look.shape, width, height, 1080);
-    const kept = trimOf(look, duration);
+    const parts = keptParts(look, duration);
     const cam = look.camera ?? defaultCamera();
     const curLook = look;
     const curEvents = events;
@@ -465,7 +465,7 @@ export function ScreenRecordingEditor({
             faces: curFaces,
             cursors: curCursors,
             ...size,
-            trim: curLook.trim ? kept : undefined,
+            parts: curLook.trim || curLook.cuts?.length ? parts : undefined,
             ...(a ? { fps: curSettings.fps, bitrate: exportBitrate(size.width, size.height, curSettings.fps, curSettings.quality, curSettings.mbps) } : {}),
             alpha: !a,
             signal,
@@ -514,7 +514,7 @@ export function ScreenRecordingEditor({
 
   // no background (only where the see-through video can be made): one way out, at 1080p
   const clear = look?.background === "none";
-  const kept = look ? trimOf(look, duration) : null;
+  const kept = look ? keptParts(look, duration).reduce((sum, p) => sum + p.end - p.start, 0) : null;
   // where zooms fill the whole frame, none is shallower than what covers it: the panel and the timeline say that depth
   const shape = (width && height ? width / height : player.ratio()) || 16 / 9;
   const floor = look ? Math.ceil(zoomFloor(look, shape, source.cameraUrl ? (look.camera ?? defaultCamera()) : null) * 10 - 1e-6) / 10 : 1;
@@ -550,7 +550,7 @@ export function ScreenRecordingEditor({
           >
             <Upload /> Export
           </Button>
-          {look && events && kept && (
+          {look && events && kept !== null && (
             <ExportDialog
               open={exporting}
               onOpenChange={setExporting}
@@ -569,7 +569,7 @@ export function ScreenRecordingEditor({
                   // kept for this visit only
                 }
               }}
-              length={kept.end - kept.start}
+              length={kept}
               whole={duration}
               clear={clear}
               destination={destination}

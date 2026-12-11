@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, shadowOf, smoothPointer, sideRects, trimOf, type ScreenEvents, type ScreenLook } from "./screen-recording";
+import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, shadowOf, smoothPointer, sideRects, trimOf, keptParts, keptBefore, piecesOf, togglePiece, type ScreenEvents, type ScreenLook } from "./screen-recording";
 
 const events: ScreenEvents = {
   v: 1,
@@ -137,6 +137,20 @@ describe("screen recording", () => {
     expect(trimOf({ trim: { start: 2, end: 9 } }, 15)).toEqual({ start: 2, end: 9 });
     expect(trimOf({ trim: { start: -3, end: 99 } }, 15)).toEqual({ start: 0, end: 15 });
     expect(trimOf({ trim: { start: 14.95, end: 15 } }, 15)).toEqual({ start: 14.8, end: 15 });
+  });
+
+  it("slices the recording, takes a part out and puts it back", () => {
+    const look = { trim: { start: 1, end: 10 }, splits: [3, 6, 12] };
+    const pieces = piecesOf(look, 15);
+    expect(pieces.map((p) => [p.start, p.end, p.cut])).toEqual([[1, 3, false], [3, 6, false], [6, 10, false]]);
+    const cuts = togglePiece(look, pieces[1]);
+    expect(keptParts({ ...look, cuts }, 15)).toEqual([{ start: 1, end: 3 }, { start: 6, end: 10 }]);
+    expect(keptBefore(keptParts({ ...look, cuts }, 15), 7)).toBe(3);
+    const cut = piecesOf({ ...look, cuts }, 15)[1];
+    expect(cut.cut).toBe(true);
+    expect(togglePiece({ cuts }, cut)).toEqual([]);
+    // a part out from under one of two cut slices leaves the other out
+    expect(togglePiece({ cuts: [{ start: 3, end: 10 }] }, { start: 6, end: 10, cut: true })).toEqual([{ start: 3, end: 6 }]);
   });
 
   it("zooms in fully inside a zoom and not at all outside", () => {

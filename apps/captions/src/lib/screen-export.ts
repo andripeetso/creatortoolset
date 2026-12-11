@@ -18,15 +18,15 @@ import {
 } from "mediabunny";
 import { VoiceMono, heardTracks, stereoMix, type TrackReader } from "./screen-sound";
 import { openTrackReader } from "./screen-sound-reader";
-import { alphaPacking, drawFrame, pointerPath, type CameraImage, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "./screen-recording";
+import { alphaPacking, drawFrame, keptBefore, pointerPath, type CameraImage, type Span, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "./screen-recording";
 import { allowHighH264 } from "./h264-level";
 import { frameReader } from "./frame-reader";
 
 /**
  * The recording with its look (zooms, pointer, background), made in this browser from the file as uploaded, at
  * `width`×`height`. The first sound track (the voice) comes along. `cameraUrl` is the camera file (same clock: its
- * t=0 is the screen's t=0); its frames are drawn over the picture. `trim` keeps only that part of the recording
- * (seconds); the look's times stay the recording's own. Returns the MP4.
+ * t=0 is the screen's t=0); its frames are drawn over the picture. `parts` keeps only those parts of the recording
+ * (seconds, in order), one after the other; the look's times stay the recording's own. Returns the MP4.
  * The sound is the editor's mix (lib/screen-sound.ts): the voice in both ears and the sound the Mac or the device
  * played, each as the look's switches say; none at all when both are off or none was recorded.
  * `alpha` (a look with no background) makes the file the Mac app turns into a see-through video instead: each frame
@@ -256,7 +256,7 @@ export async function renderScreenVideo(opts: {
   look: ScreenLook;
   width: number;
   height: number;
-  trim?: { start: number; end: number };
+  parts?: Span[];
   /** Frames a second (60 without) and bits a second (exportBitrate's High without); the see-through video keeps its own. */
   fps?: number;
   bitrate?: number;
@@ -301,7 +301,12 @@ export async function renderScreenVideo(opts: {
   } catch {
     reader = null;
   }
-  const cut = opts.trim?.start ?? 0;
+  const parts = opts.parts?.length ? opts.parts : null;
+  const trim = parts ? { start: parts[0].start, end: parts[parts.length - 1].end } : undefined;
+  const cut = trim?.start ?? 0;
+  /** Where the recording's time `t` lands in the video: the cuts between the parts close up. */
+  const outAt = (t: number) => (parts ? keptBefore(parts, t) : t - cut);
+  const kept = (t: number) => !parts || parts.some((p) => t >= p.start && t < p.end);
   const readers: { reader: TrackReader; close: () => void }[] = [];
   let completed = false;
   try {
@@ -324,7 +329,7 @@ export async function renderScreenVideo(opts: {
       output,
       tracks: "primary",
       showWarnings: false,
-      trim: opts.trim,
+      trim,
       video: {
         codec: "avc",
         // the packed picture is read once more by the app and thrown away: more bits, so its matte comes through clean
@@ -340,6 +345,7 @@ export async function renderScreenVideo(opts: {
           // the browser may close a frame image in the next microtask, so both images are taken right before drawing
           // a trimmed conversion hands over frames timed from the cut; the look and the camera go by the recording's time
           const t = sample.timestamp + cut;
+          if (!kept(t)) return null;
           const cam = camera ? await camera.at(t) : null;
           const frame = sample.toCanvasImageSource();
           const W = sample.displayWidth;
@@ -374,7 +380,7 @@ export async function renderScreenVideo(opts: {
             ctx.drawImage(clear.canvas, 0, 0);
             ctx.drawImage(matte.canvas, packing.layout === "beside" ? width : 0, packing.layout === "stacked" ? height : 0);
           }
-          return canvas;
+          return new VideoSample(canvas, { timestamp: outAt(t), duration: sample.duration });
         },
       },
       audio:
@@ -386,18 +392,25 @@ export async function renderScreenVideo(opts: {
               processedNumberOfChannels: 2,
               processedSampleRate: RATE,
               process: async (sample) => {
-                const n = sample.numberOfFrames;
                 // a trimmed conversion hands over sound timed from the cut, like its frames
-                const t = sample.timestamp + cut;
-                const said = voiceReader ? voice.mix(await voiceReader.read(t, n, RATE)) : null;
-                const played = soundReader ? await soundReader.read(t, n, RATE) : null;
-                const [left, right] = stereoMix(said, played, n);
-                const data = new Float32Array(n * 2);
-                data.set(left, 0);
-                data.set(right, n);
-                const timestamp = sample.timestamp;
+                const from = sample.timestamp + cut;
+                const to = from + sample.numberOfFrames / RATE;
                 sample.close();
-                return new AudioSample({ data, format: "f32-planar", numberOfChannels: 2, sampleRate: RATE, timestamp });
+                // the stretches of it in kept parts, each read and mixed on its own and placed where its part lands
+                const spans = parts ? parts.map((p) => ({ start: Math.max(from, p.start), end: Math.min(to, p.end) })).filter((p) => p.end > p.start) : [{ start: from, end: to }];
+                const out: AudioSample[] = [];
+                for (const span of spans) {
+                  const n = Math.round((span.end - span.start) * RATE);
+                  if (n <= 0) continue;
+                  const said = voiceReader ? voice.mix(await voiceReader.read(span.start, n, RATE)) : null;
+                  const played = soundReader ? await soundReader.read(span.start, n, RATE) : null;
+                  const [left, right] = stereoMix(said, played, n);
+                  const data = new Float32Array(n * 2);
+                  data.set(left, 0);
+                  data.set(right, n);
+                  out.push(new AudioSample({ data, format: "f32-planar", numberOfChannels: 2, sampleRate: RATE, timestamp: outAt(span.start) }));
+                }
+                return out.length ? out : null;
               },
             }
           : { discard: true },

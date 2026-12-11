@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Film, Magnet, MoveHorizontal, Pause, Play, Plus, Redo2, Repeat, SkipBack, SkipForward, Undo2, Volume2, VolumeX, ZoomIn } from "lucide-react";
+import { Film, Magnet, MoveHorizontal, Pause, Play, Plus, Redo2, Repeat, Scissors, SkipBack, SkipForward, Trash2, Undo2, Volume2, VolumeX, ZoomIn } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
-import { trimOf, type ScreenEvents, type ScreenLook, type Zoom } from "@/lib/screen-recording";
+import { piecesOf, togglePiece, trimOf, type Piece, type ScreenEvents, type ScreenLook, type Zoom } from "@/lib/screen-recording";
 import { TimelineFrame } from "@/components/timeline/TimelineFrame";
 import { clock, dragTrim, dragZoom, zoomSlot, type ZoomGrip } from "@/lib/screen-timeline";
 import { SNAP_PX, snapDelta } from "@/lib/clip-drag";
@@ -36,7 +36,9 @@ function drag(e: ReactPointerEvent<HTMLElement>, move: (dx: number, clientX: num
 
 /**
  * Under the picture: play, the clock, undo, and the recording as two tracks. The top one is the recording itself:
- * drag anywhere on it to move through it, drag its ends to cut the start and the end off. The lower one holds the
+ * drag anywhere on it to move through it, drag its ends to cut the start and the end off. Split (S) slices it at the
+ * playhead; a part pressed is picked, and Delete takes it out (it is skipped when it plays and left out of the video)
+ * or puts it back. The lower one holds the
  * zooms: press an empty stretch to add one, drag one to move it, drag its ends to make it longer or shorter.
  * The time axis is the one Review's timeline has (lib/use-time-axis.ts): the whole recording fits at first; the slider,
  * = and -, ⌥ + scroll and a pinch zoom about the playhead, ⌘ + scroll goes left and right, \ fits it again.
@@ -84,6 +86,23 @@ export function Timeline({
   /** The zoom the menu was opened on; null: the track between zooms. */
   const [menuFor, setMenuFor] = useState<number | null>(null);
   const trim = trimOf(look, duration);
+  const pieces = piecesOf(look, duration);
+  /** The picked slice, by its start (slices keep their edges: a part taken out leaves splits at both). */
+  const [sliceAt, setSliceAt] = useState<number | null>(null);
+  const slice = picked === null ? pieces.find((p) => p.start === sliceAt) : undefined;
+  const [menuAt, setMenuAt] = useState(0);
+  const menuPiece = pieces.find((p) => menuAt >= p.start && menuAt < p.end);
+  /** The only part still kept is never taken out. */
+  const canToggle = (p: Piece | undefined): p is Piece => !!p && (p.cut || pieces.some((o) => !o.cut && o !== p));
+  const splitAt = (t: number) => {
+    if (!pieces.some((p) => t > p.start + 0.05 && t < p.end - 0.05)) return;
+    change({ splits: [...(look.splits ?? []), Math.round(t * 1000) / 1000] });
+  };
+  const toggle = (p: Piece | undefined) => {
+    if (!canToggle(p)) return;
+    change({ cuts: togglePiece(look, p), splits: [...new Set([...(look.splits ?? []), p.start, p.end])] });
+    setSliceAt(p.start);
+  };
   // a second gets 240 px at most; zooming is only offered when it can get wider than it already is
   const axis = useTimeAxis({ scroller, seconds: duration, left: PAD, right: PAD, maxPps: 240, now: player.time });
   const perSecond = duration > 0 ? axis.pps : 0;
@@ -94,6 +113,8 @@ export function Timeline({
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable=true]")) return;
       if (e.key.toLowerCase() === "n") setSnapOn((v) => !v);
+      else if (e.key.toLowerCase() === "s") splitAt(player.time());
+      else if ((e.key === "Backspace" || e.key === "Delete") && slice) toggle(slice);
       else if (!axis.key(e)) return;
       e.preventDefault();
     };
@@ -121,6 +142,7 @@ export function Timeline({
   };
 
   const scrub = (e: ReactPointerEvent<HTMLElement>) => {
+    if (e.button !== 0 || e.ctrlKey) return;
     player.seek(timeAt(e.clientX));
     drag(e, (_dx, clientX) => player.seek(timeAt(clientX)));
   };
@@ -140,6 +162,7 @@ export function Timeline({
   const grabZoom = (e: ReactPointerEvent<HTMLElement>, index: number, grip: ZoomGrip) => {
     e.stopPropagation();
     if (e.ctrlKey) return;
+    setSliceAt(null);
     const before = look.zooms;
     const z = before[index];
     const edges = !z ? [] : grip === "body" ? [z.start, z.end] : [grip === "start" ? z.start : z.end];
@@ -168,6 +191,19 @@ export function Timeline({
           </button>
           <button type="button" className={icon} disabled={!redo} onClick={() => redo?.()} aria-label="Redo" title="Redo (⇧⌘Z)">
             <Redo2 />
+          </button>
+          <button type="button" className={icon} onClick={() => splitAt(player.time())} aria-label="Split" title="Split at the playhead (S)">
+            <Scissors />
+          </button>
+          <button
+            type="button"
+            className={icon}
+            disabled={!canToggle(slice)}
+            onClick={() => toggle(slice)}
+            aria-label={slice?.cut ? "Put the part back" : "Take the part out"}
+            title={slice?.cut ? "Put the picked part back (Delete)" : "Take the picked part out (Delete)"}
+          >
+            {slice?.cut ? <Plus /> : <Trash2 />}
           </button>
           <span ref={label} className="ml-2 text-xs tabular-nums text-zinc-400" />
         </div>
@@ -251,12 +287,38 @@ export function Timeline({
         <TimelineFrame scroller={scroller} inner={inner} seconds={duration} pps={perSecond} rulerHeight={20}
           className="min-w-0 flex-1 overflow-y-hidden px-1.5" ruler={{ className: "cursor-pointer", onPointerDown: scrub }}>
 
-            {/* the recording: the kept part is lit, its ends are handles */}
-            <div className="relative h-10 cursor-pointer overflow-hidden rounded-lg bg-zinc-900" onPointerDown={scrub}>
-              <div
-                className="absolute inset-y-0 rounded-lg border border-violet-400/40 bg-violet-500/25"
-                style={{ left: x(trim.start), width: Math.max(4, x(trim.end) - x(trim.start)) }}
-              />
+            {/* the recording: the kept parts are lit, the ones taken out striped, its ends are handles; a press picks
+                the part under it, a right click splits or takes a part out */}
+            <ContextMenu>
+            <ContextMenuTrigger asChild>
+            <div
+              className="relative h-10 cursor-pointer overflow-hidden rounded-lg bg-zinc-900"
+              onContextMenu={(e) => setMenuAt(timeAt(e.clientX))}
+              onPointerDown={(e) => {
+                if (e.button === 0 && !e.ctrlKey) {
+                  const t = timeAt(e.clientX);
+                  setSliceAt(pieces.find((p) => t >= p.start && t < p.end)?.start ?? null);
+                  onPick(null);
+                }
+                scrub(e);
+              }}
+            >
+              {pieces.map((p) => (
+                <div
+                  key={p.start}
+                  className={cn(
+                    "absolute inset-y-0 border",
+                    p.cut
+                      ? "border-zinc-600/60 bg-[repeating-linear-gradient(135deg,rgba(113,113,122,0.25)_0_4px,transparent_4px_8px)]"
+                      : "border-violet-400/40 bg-violet-500/25",
+                    p === slice && "ring-2 ring-inset ring-violet-200",
+                    p.start === trim.start && "rounded-l-lg",
+                    p.end === trim.end && "rounded-r-lg",
+                  )}
+                  style={{ left: x(p.start), width: Math.max(4, x(p.end) - x(p.start)) }}
+                  title={p.cut ? "Taken out: skipped when it plays and left out of the video" : undefined}
+                />
+              ))}
               {clicks.map(([t], i) => (
                 <span key={i} className="absolute bottom-1 h-1.5 w-0.5 rounded-full bg-zinc-100/70" style={{ left: x(t) }} title="A click" />
               ))}
@@ -283,6 +345,14 @@ export function Timeline({
                 </div>
               ))}
             </div>
+            </ContextMenuTrigger>
+            <ContextMenuContent className="w-48">
+              <ContextMenuItem onClick={() => splitAt(menuAt)}>Split here</ContextMenuItem>
+              <ContextMenuItem disabled={!canToggle(menuPiece)} onClick={() => toggle(menuPiece)}>
+                {menuPiece?.cut ? "Put this part back" : "Take this part out"}
+              </ContextMenuItem>
+            </ContextMenuContent>
+            </ContextMenu>
 
             {/* the zooms; a right click removes one or all of them */}
             <ContextMenu onOpenChange={(open) => open || setGhost(null)}>

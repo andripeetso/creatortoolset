@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { drawFrame, outputSize, trimOf, type CameraImage, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
+import { drawFrame, keptParts, outputSize, type CameraImage, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
 import { frameReader, type FrameReader } from "@/lib/frame-reader";
 import { soundTracks } from "@/lib/screen-sound";
 import { registerPlayer } from "@/lib/one-player";
@@ -186,14 +186,15 @@ export function usePlayer(o: {
     s.dirty = true;
   }, [o.look, o.events, o.path, s]);
 
-  /** Plays from where it stands (from the start of the kept part when it stands at its end or outside it). */
+  /** Plays from where it stands (from the next kept part when it stands in a cut, the first at the end or outside them). */
   const play = useCallback(() => {
     const deck = screen.current;
     const look = live.current.look;
     if (!deck || !look) return;
-    const { start, end } = trimOf(look, length());
+    const parts = keptParts(look, length());
     const t = deck.el.currentTime;
-    if (t >= end - 0.05 || t < start - 0.05) {
+    if (!parts.some((p) => t >= p.start - 0.05 && t < p.end - 0.05)) {
+      const start = (parts.find((p) => p.start > t) ?? parts[0]).start;
       deck.seek(start);
       camera.current?.seek(start);
     }
@@ -379,21 +380,28 @@ export function usePlayer(o: {
       const now = performance.now();
       if (running && !s.held) {
         const cam = camera.current;
-        const kept = trimOf(look, duration || v.duration || 0);
-        if (loopRef.current) {
-          deck.park(kept.start);
-          cam?.park(kept.start);
+        // where it jumps next: from the end of the part it is in over a cut to the next part, back to the first at
+        // the last one's end when it loops, or at once to the next part when it stands in a cut
+        const parts = keptParts(look, duration || v.duration || 0);
+        const i = parts.findIndex((p) => t < p.end - 0.04);
+        const inGap = i >= 0 && t < parts[i].start - 0.05;
+        const at = inGap ? t : (parts[i] ?? parts[parts.length - 1]).end;
+        const next = i >= 0 ? parts[i + 1] : undefined;
+        const to = inGap ? parts[i].start : next ? next.start : loopRef.current ? parts[0].start : null;
+        if (to !== null) {
+          deck.park(to);
+          cam?.park(to);
           // a video takes a moment to get going: the spare is started a little before the end, and takes over at it
-          if (!deck.turning && t >= kept.end - 0.25 && deck.canTurn()) {
+          if (!deck.turning && !inGap && t >= at - 0.25 && deck.canTurn()) {
             deck.beginTurn();
             if (cam?.canTurn()) cam.beginTurn();
           }
-          if (t >= kept.end - 0.04 || v.ended) {
+          if (t >= at - 0.04 || v.ended) {
             if (deck.turning) {
               deck.finishTurn();
               if (cam?.turning) cam.finishTurn();
               else if (cam) {
-                cam.seek(kept.start);
+                cam.seek(to);
                 void cam.play().catch(() => {});
               }
               v = deck.el;
@@ -404,12 +412,12 @@ export function usePlayer(o: {
               s.held = true;
               v.pause();
               cam?.el.pause();
-              deck.seek(kept.start);
-              cam?.seek(kept.start);
+              deck.seek(to);
+              cam?.seek(to);
               s.resume = window.setTimeout(play, 200);
             }
           }
-        } else if (t >= kept.end - 0.03) pause();
+        } else if (t >= at - 0.03) pause();
         if (t !== s.takenAt && now - s.takenWhen >= 12) s.fresh = true;
       }
       sound.current?.follow(running && !s.held, t);
