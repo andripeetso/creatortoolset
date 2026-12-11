@@ -35,6 +35,7 @@ describe("undo", () => {
   it("says one move by its name and several by their count", () => {
     expect(noticeText("cleared", 1)).toBe("Cleared");
     expect(noticeText("moved to trash", 3)).toBe("3 moved to trash");
+    expect(noticeText("folder deleted", 5)).toBe("5 folders deleted");
   });
 
   it("takes back the newest moves of one kind together, newest first, then the kind before them", async () => {

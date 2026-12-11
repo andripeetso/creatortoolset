@@ -254,16 +254,21 @@ describe("folders and collections", () => {
     expect(await data(call("owner-a", "POST", `/api/library/lib_a/collections/${mine.id}/items`, { assetIds: ["e2"] }))).toEqual({ added: 1 });
   });
 
-  it("the owner drags the folders into an order everyone then lists; a new folder goes after them; another account gets 404", async () => {
-    const [x, y, z] = [await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order X" })), await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order Y" })), await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order Z" }))];
-    const order = async () => ((await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as { id: string }[]).map((c) => c.id).filter((id) => [x.id, y.id, z.id].includes(id));
-    expect((await call("stranger", "PUT", "/api/library/lib_a/collections/order", { ids: [z.id, x.id] })).status).toBe(404);
-    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: "nope" })).status).toBe(400);
-    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [z.id, x.id, y.id] })).status).toBe(200);
-    const w = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order W" }));
-    expect(await order()).toEqual([z.id, x.id, y.id]);
-    const all = ((await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as { id: string }[]).map((c) => c.id);
-    expect(all.indexOf(w.id)).toBeGreaterThan(all.indexOf(y.id));
+  it("a folder says which kinds of clips it holds, its folders' too; an empty one says none", async () => {
+    const d = libraryDb();
+    seed("kv1", "A video", "owner-a");
+    seed("ks1", "A song", "owner-a");
+    d.prepare("UPDATE assets SET kind = 'audio' WHERE id = 'ks1'").run();
+    const outer = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Kinds outer" }));
+    const inner = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Kinds inner", parentId: outer.id }));
+    const empty = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Kinds empty" }));
+    await call("owner-a", "POST", `/api/library/lib_a/collections/${outer.id}/items`, { assetIds: ["kv1"] });
+    await call("owner-a", "POST", `/api/library/lib_a/collections/${inner.id}/items`, { assetIds: ["ks1"] });
+    const listed = (await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as { id: string; kinds?: string[] }[];
+    const kinds = (id: string) => listed.find((c) => c.id === id)!.kinds;
+    expect([...kinds(outer.id)!].sort()).toEqual(["audio", "video"]);
+    expect(kinds(inner.id)).toEqual(["audio"]);
+    expect(kinds(empty.id)).toBeUndefined();
   });
 });
 
@@ -574,6 +579,7 @@ describe("counts respect viewer policies", () => {
         b: baseline.b,
         image: baseline.image - 1,
         video: baseline.video - 1,
+        audio: baseline.audio,
       });
     } finally {
       resetLibrarySlots();

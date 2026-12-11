@@ -26,8 +26,9 @@ let claimed = false;
 /** A held key takes back once. */
 let held = false;
 
-/** "Cleared" for one, "3 cleared" for more. */
-export const noticeText = (what: string, count: number) => (count > 1 ? `${count} ${what}` : what.charAt(0).toUpperCase() + what.slice(1));
+/** "Cleared" for one, "3 cleared" for more; a thing named first is then many ("folder deleted": "3 folders deleted"). */
+export const noticeText = (what: string, count: number) =>
+  count > 1 ? `${count} ${what.replace(/^(\w+) (deleted|removed)$/, "$1s $2")}` : what.charAt(0).toUpperCase() + what.slice(1);
 
 /** The newest moves of one kind: what one Undo takes back. */
 function newest(): Move[] {

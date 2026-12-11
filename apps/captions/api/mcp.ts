@@ -177,7 +177,7 @@ Media Library: the user's footage, their raw material. media_import_folder bring
 reads the script files there), media_search finds files by what they show or say, media_folders lists the folders.
 media_search looks in the library and in every source a plug-in adds to it: a hit then names its source, and the answer
 says when a filter could not be applied to one. media_get reads one clip in full (its description, what is said in it),
-media_update changes its title, tags or description, media_add_to_folder makes a plain folder or files clips in one, media_smart_folder
+media_update changes its title, tags or description, media_add_to_folder makes a plain folder (inside another too) or files clips in one, media_smart_folder
 makes a folder sort itself by what the user says goes in it, media_share makes a link for other people. Each video sorts itself as A-roll (someone talks to the camera: the takes an edit is built on) or
 B-roll (the rest); nobody sets that by hand. After adding files, tell the user the answer's said line.
 

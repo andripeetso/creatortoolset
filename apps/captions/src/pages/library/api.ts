@@ -9,8 +9,8 @@ async function json<T>(r: Response): Promise<T> {
   return body;
 }
 
-/** The tabs' counts: clips sorted A-roll and B-roll, and photos. */
-export type TabCounts = { a: number; b: number; image: number; video: number };
+/** The tabs' counts: clips sorted A-roll and B-roll, photos, videos and sounds. */
+export type TabCounts = { a: number; b: number; image: number; video: number; audio: number };
 export const tabCounts = (libraryId: string) => fetch(`/api/library/${libraryId}/counts`).then((r) => json<TabCounts>(r));
 
 /** A folder deleted moments ago, back as it was (Undo). */

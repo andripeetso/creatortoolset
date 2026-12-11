@@ -253,8 +253,9 @@ export const libraryTools: ToolModule = {
     },
     {
       name: "media_add_to_folder",
-      description: "Make a plain Media Library folder (name) or put clips (their ids) in one: folder = a plain folder's id (media_folders, kind manual), or name = a new plain folder to make (clips optional). Never Finals.",
-      inputSchema: { type: "object", properties: { clips: { type: "array", items: str }, folder: str, name: str } },
+      description:
+        "Make a plain Media Library folder (name) or put clips (their ids) in one: folder = a plain folder's id (media_folders, kind manual), or name = a new plain folder to make (clips optional). Folders go inside folders: parent = the id of the plain folder the new one is made in, or the one given moves into. A folder asked for \"here\" goes inside the folder the user has open (the f= of the page they are on). Sorting one thing two ways (horizontal or vertical, then long or short) is folders inside folders, never one folder per pair with both names in it; a new way to sort what you sorted before goes inside or in place of those folders, not beside them. Never Finals.",
+      inputSchema: { type: "object", properties: { clips: { type: "array", items: str }, folder: str, name: str, parent: str } },
     },
     {
       name: "media_smart_folder",
@@ -661,25 +662,33 @@ export const libraryTools: ToolModule = {
       const name = typeof a.name === "string" ? a.name.trim() : "";
       if (!a.folder === !name) throw new ToolError("Give folder (the id of a folder there is: media_folders) or name (a new folder to make), one of the two.");
       if (/^finals$/i.test(name)) throw new ToolError(NOT_FINALS);
-      if (!clips.length && !name) throw new ToolError("Give clips: the ids of the clips to file (media_search lists them).");
+      const parent = typeof a.parent === "string" ? a.parent.trim() : "";
+      if (!clips.length && !name && !parent) throw new ToolError("Give clips: the ids of the clips to file (media_search lists them).");
       const lib = await home(ctx);
       const at = `/api/library/${enc(lib)}/collections`;
+      const all = parent || !name ? await foldersOf(ctx, lib) : [];
+      const into = all.find((c) => c.id === parent);
+      if (parent && (!into || isFinals(into) || into.kind !== "manual")) throw new ToolError("parent is the id of a plain folder there is (media_folders, kind manual).");
+      const inside = into ? { inside: into.name } : {};
       let folder: Pick<Collection, "id" | "name">;
-      if (name) folder = await ctx.json<Collection>(at, "POST", { name });
+      if (name) folder = await ctx.json<Collection>(at, "POST", { name, ...(parent ? { parentId: parent } : {}) });
       else {
-        const found = (await foldersOf(ctx, lib)).find((c) => c.id === a.folder);
+        const found = all.find((c) => c.id === a.folder);
         if (!found) throw new ToolError("No folder has that id: media_folders lists them.");
         if (isFinals(found)) throw new ToolError(NOT_FINALS);
         // a smart folder lists what its search finds; the A-roll one would file a clip as A-roll, and the app sorts that
         if (found.kind !== "manual") throw new ToolError(`"${found.name}" fills itself from a search: pick a plain folder (kind manual), or give name to make one.`);
+        // the server refuses a folder moved inside itself or one of its own
+        if (parent && found.parentId !== parent) await ctx.json(`${at}/${enc(found.id)}`, "PATCH", { parentId: parent });
         folder = found;
       }
-      if (!clips.length) return { folder: folder.id, name: folder.name, made: true, added: 0 };
+      if (!clips.length) return { folder: folder.id, name: folder.name, ...(name ? { made: true } : {}), ...inside, added: 0 };
       const { added } = await ctx.json<{ added: number }>(`${at}/${enc(folder.id)}/items`, "POST", { assetIds: clips });
       return {
         folder: folder.id,
         name: folder.name,
         ...(name ? { made: true } : {}),
+        ...inside,
         added,
         ...(added < clips.length ? { note: `${clips.length - added} of the ${clips.length} were in it already, or are not clips of this library.` } : {}),
       };

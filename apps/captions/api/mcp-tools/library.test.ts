@@ -349,6 +349,21 @@ describe("media_add_to_folder", () => {
     expect((await tool(key, "media_search", { folder: made.folder })).value.files.map((f: { id: string }) => f.id).sort()).toEqual(["clip-broll", "clip-long", "clip-talk"]);
   });
 
+  it("makes a folder inside another, and moves one there is into another; a parent that is no plain folder makes none", async () => {
+    const outer = (await tool(key, "media_add_to_folder", { name: "Horizontal" })).value;
+    const inner = (await tool(key, "media_add_to_folder", { name: "Long form", parent: outer.folder, clips: ["clip-long"] })).value;
+    expect(inner).toEqual({ folder: expect.stringMatching(/^col_/), name: "Long form", made: true, inside: "Horizontal", added: 1 });
+    const loose = (await tool(key, "media_add_to_folder", { name: "Short form" })).value;
+    expect((await tool(key, "media_add_to_folder", { folder: loose.folder, parent: outer.folder })).value).toEqual({ folder: loose.folder, name: "Short form", inside: "Horizontal", added: 0 });
+    const rows = await folders();
+    for (const id of [inner.folder, loose.folder]) expect(rows.find((f) => f.id === id)).toMatchObject({ parentId: outer.folder });
+    expect(rows.find((f) => f.id === outer.folder)).toMatchObject({ parentId: null, count: 1 }); // its folders' clips count
+    const before = rows.length;
+    expect(await tool(key, "media_add_to_folder", { name: "Nowhere", parent: "col_nope" })).toMatchObject({ error: true, text: "parent is the id of a plain folder there is (media_folders, kind manual)." });
+    expect((await tool(key, "media_add_to_folder", { folder: outer.folder, parent: inner.folder })).error).toBe(true); // inside its own folder
+    expect((await folders()).length).toBe(before);
+  });
+
   it("makes an empty plain folder by name with no clips, with no rule attached", async () => {
     const empty = (await tool(key, "media_add_to_folder", { name: "Waiting for footage" })).value;
     expect(empty).toEqual({ folder: expect.stringMatching(/^col_/), name: "Waiting for footage", made: true, added: 0 });

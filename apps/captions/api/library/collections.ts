@@ -101,7 +101,7 @@ export function expandCollection(libraryId: string, query: SearchQuery): SearchQ
   return col.kind === "smart" ? { ...savedQuery(JSON.parse(col.query ?? "{}")), ...query, collectionId: undefined } : query;
 }
 
-const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string[]): Collection => ({
+const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string[], kinds?: AssetKind[]): Collection => ({
   id: r.id,
   name: r.name,
   parentId: r.parent_id,
@@ -113,6 +113,7 @@ const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string
   ...(count !== undefined ? { count } : {}),
   ...(covers?.length ? { covers } : {}),
   ...(sounds?.length ? { sounds } : {}),
+  ...(kinds?.length ? { kinds } : {}),
 });
 
 /** The clips the A-roll or B-roll folder holds: filed/sorted as its roll (never inside the opposite roll's subfolders),
@@ -227,12 +228,14 @@ collectionApp.get("/:id/collections", async (c) => {
     if (r.kind === "manual") {
       const subIds = descendantsOf(r.id);
       const assetIds = new Set<string>();
+      const kinds = new Set<AssetKind>();
       const directThumbs: CollectionItemSummary[] = [];
       const subThumbs: CollectionItemSummary[] = [];
       for (const cid of subIds) {
         for (const item of itemsByCol.get(cid) ?? []) {
           if (item.is_finished) continue;
           assetIds.add(item.asset_id);
+          kinds.add(item.kind as AssetKind);
           if (item.has_thumb && item.current_version_id) {
             if (cid === r.id) directThumbs.push(item);
             else subThumbs.push(item);
@@ -257,7 +260,7 @@ collectionApp.get("/:id/collections", async (c) => {
             .filter((x) => x.kind === "audio")
             .slice(0, 3)
             .map((x) => x.title);
-      collections.push(toCollection(r, assetIds.size, covers, sounds));
+      collections.push(toCollection(r, assetIds.size, covers, sounds, [...kinds]));
       continue;
     }
     const roll = rollOf(r.query);
@@ -393,18 +396,6 @@ collectionApp.patch("/:id/collections/:cid", async (c) => {
   return c.json(toCollection({ ...row, name, parent_id: parent, rule, blur }));
 });
 
-// PUT /api/library/:id/collections/order { ids } → the folders in this order (the tabs dragged into place; owner only).
-// Ids from another library are left out; folders not named keep their place after these
-collectionApp.put("/:id/collections/order", async (c) => {
-  const libraryId = c.req.param("id");
-  if (!libraryRole(c.get("user").username, libraryId)) return notFound(c);
-  const body = (await c.req.json().catch(() => null)) as { ids?: unknown } | null;
-  if (!Array.isArray(body?.ids) || !body.ids.every((x) => typeof x === "string")) return c.json({ error: "ids are needed", code: "invalid" }, 400);
-  const set = db().prepare("UPDATE collections SET position = ? WHERE id = ? AND library_id = ?");
-  inTx(() => (body.ids as string[]).forEach((id, i) => set.run(i, id, libraryId)));
-  return c.json({ ok: true });
-});
-
 // DELETE /api/library/:id/collections/:cid → gone, its items kept in the library, its folders move up one level. What it
 // was is kept a little while for POST .../restore (the page's Undo).
 collectionApp.delete("/:id/collections/:cid", (c) => {
@@ -496,7 +487,7 @@ collectionApp.post("/:id/collections/:cid/restore", (c) => {
   return c.json(toCollection(rowIn(libraryId, String(kept.row.id))!));
 });
 
-// GET /api/library/:id/counts → { a, b, image, video }: the clips sorted A-roll and B-roll, the photos and the videos, for the tabs.
+// GET /api/library/:id/counts → { a, b, image, video, audio }: the clips sorted A-roll and B-roll, the photos, the videos and the sounds, for the tabs.
 collectionApp.get("/:id/counts", async (c) => {
   const libraryId = c.req.param("id");
   const viewer = await readerOf(c.get("user").username, libraryId);
@@ -506,11 +497,11 @@ collectionApp.get("/:id/counts", async (c) => {
     const r = db()
       .prepare(
         `SELECT SUM(${rollSql} AND NOT ${FINISHED}) AS a, SUM(${rollSql} AND NOT ${FINISHED}) AS b, SUM(a.kind = 'image' AND NOT ${FINISHED}) AS image,
-                SUM(a.kind = 'video' AND NOT ${FINISHED}) AS video
+                SUM(a.kind = 'video' AND NOT ${FINISHED}) AS video, SUM(a.kind = 'audio' AND NOT ${FINISHED}) AS audio
          FROM assets a WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
       )
-      .get("a", libraryId, "b", libraryId, "a", "b", libraryId, "a", libraryId, "b", libraryId) as { a: number | null; b: number | null; image: number | null; video: number | null };
-    return c.json({ a: r.a ?? 0, b: r.b ?? 0, image: r.image ?? 0, video: r.video ?? 0 });
+      .get("a", libraryId, "b", libraryId, "a", "b", libraryId, "a", libraryId, "b", libraryId) as Record<"a" | "b" | "image" | "video" | "audio", number | null>;
+    return c.json({ a: r.a ?? 0, b: r.b ?? 0, image: r.image ?? 0, video: r.video ?? 0, audio: r.audio ?? 0 });
   }
   const rows = db()
     .prepare(
@@ -530,14 +521,16 @@ collectionApp.get("/:id/counts", async (c) => {
   let b = 0;
   let image = 0;
   let video = 0;
+  let audio = 0;
   for (const row of rows) {
     if (!(await canSee(viewer, assetRef(libraryId, row.id, row.version_id ?? "")))) continue;
     if (row.is_a) a++;
     if (row.is_b) b++;
     if (row.kind === "image") image++;
     else if (row.kind === "video") video++;
+    else if (row.kind === "audio") audio++;
   }
-  return c.json({ a, b, image, video });
+  return c.json({ a, b, image, video, audio });
 });
 
 // POST / DELETE /api/library/:id/collections/:cid/items { assetIds } → add or remove (manual collections; on an A-roll or
