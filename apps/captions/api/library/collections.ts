@@ -1248,8 +1248,10 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
         refused ??= gate;
         continue;
       }
-      const base = (item.label || v.title).replace(/[^\w.-]+/g, "_").slice(0, 80) || "version";
       const ext = path.extname(v.source_path ?? "") || EXT_OF[v.mime ?? ""] || "";
+      const named = (item.label || v.title).replace(/[^\w.-]+/g, "_").slice(0, 80);
+      // a Review version's name already ends in its extension: never "cut.mp4.mp4"
+      const base = (ext && named.toLowerCase().endsWith(ext.toLowerCase()) ? named.slice(0, -ext.length) : named) || "version";
       const src = await blobs.localCopy(v.source_key);
       const file = scratch ? path.join(scratch, String(n)) : src;
       if (scratch) {

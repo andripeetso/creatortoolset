@@ -2452,11 +2452,20 @@ async function versionToFinals(meta: Meta, ver: Version): Promise<{ pieceId: str
   const small = belowHd(ver.width, ver.height);
   if (small) return { error: small, code: 409 };
   if (!ver.versionId) return { error: "This version is not in the Media Library yet", code: 409 };
+  const libraryId = ownLibrary(meta.id, meta.owner);
+  // a video's versions share one piece: the one an earlier version of it is in, whatever the video is called by now
+  const held = libraryDb()
+    .prepare(
+      `SELECT p.id FROM pieces p JOIN piece_items i ON i.piece_id = p.id JOIN asset_versions v ON v.id = i.version_id
+       WHERE v.asset_id = ? AND p.library_id = ? AND p.merged IS NULL AND p.trashed_at IS NULL ORDER BY p.created_at, p.id LIMIT 1`,
+    )
+    .get(meta.id, libraryId) as { id: string } | undefined;
   const out = await addToFinals(
     {
       owner: meta.owner,
-      libraryId: ownLibrary(meta.id, meta.owner),
+      libraryId,
       label: meta.name,
+      ...(held ? { pieceId: held.id } : {}),
       item: ver.name ? (ver.edit || ver.draft ? finalsItemName(ver.name) : ver.name) : null, // only AI Editor cuts carry a draft mark
       kind: "review",
       width: ver.width,

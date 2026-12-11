@@ -80,6 +80,34 @@ describe.skipIf(!hasFfmpeg)("Approve sends to Finals", () => {
     for (const id of ids) expect(items((await readMeta(id))!.name)).toBe(1);
   });
 
+  it("an approved video downloads from Finals as a zip on a server whose library takes no uploads, its file named once", async () => {
+    await account("zipper");
+    const id = await video("zipper", "Tiny Acrobatics zip");
+    const { pieceId } = (await approve("zipper", id, "approved")).finals as { pieceId: string };
+    const lib = (libraryDb().prepare("SELECT library_id AS l FROM pieces WHERE id = ?").get(pieceId) as { l: string }).l;
+    libraryDb().prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'none', '$.finalsUpload', 'none') WHERE id = ?").run(lib);
+    const res = await app.request(`/api/library/${lib}/pieces/${pieceId}/zip`, { headers: { cookie: cookies.zipper! } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/zip");
+    const zip = Buffer.from(await res.arrayBuffer()).toString("latin1");
+    expect(zip.startsWith("PK")).toBe(true);
+    expect(zip).toContain("01-Tiny_Acrobatics_zip.mp4");
+    expect(zip).not.toContain(".mp4.mp4");
+  });
+
+  it("a video's next version goes into the piece its earlier one is in, whatever the new file is called", async () => {
+    await account("again");
+    const id = await video("again", "Tiny Acrobatics cut v1");
+    const first = (await approve("again", id, "approved")).finals as { pieceId: string };
+    const clip = path.join(dir, "Tiny Acrobatics cut v1.mp4");
+    await addVersion(id, { owner: "again", name: "Tiny Acrobatics cut v2.mp4", mime: "video/mp4", bytes: statSync(clip).size }, async (dest) => copyFileSync(clip, dest));
+    await reviewJobsDone();
+    for (let i = 0; i < 200 && !(await readMeta(id))?.versions[1]?.versionId; i++) await new Promise((r) => setTimeout(r, 50));
+    const second = (await approve("again", id, "approved")).finals as { pieceId: string };
+    expect(second.pieceId).toBe(first.pieceId);
+    expect((libraryDb().prepare("SELECT COUNT(*) AS n FROM piece_items WHERE piece_id = ?").get(first.pieceId) as { n: number }).n).toBe(2);
+  });
+
   it("a guard's refusal comes back with the approval, which stands; the guard sees the version", async () => {
     await account("held");
     const id = await video("held", "Tiny Acrobatics held");
