@@ -235,6 +235,7 @@ final class RelayTests: XCTestCase {
         XCTAssertNil(env["ANTHROPIC_BASE_URL"])
         XCTAssertNil(env["CLAUDE_CONFIG_DIR"])
         XCTAssertEqual(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
+        XCTAssertEqual(env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
     }
 
     // MARK: stream

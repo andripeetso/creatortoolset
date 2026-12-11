@@ -319,6 +319,8 @@ func claudeEnv(base: [String: String], home: String, baseUrl: String = "", extra
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     }
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    // a run ends with its reply: work handed to a background shell or subagent would be cut off there, so it is not offered
+    env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
     env.removeValue(forKey: "CLAUDE_CONFIG_DIR")
     if !home.isEmpty {
         for (key, value) in homeEnv(home) where key != "ANTHROPIC_API_KEY" { env[key] = value }
