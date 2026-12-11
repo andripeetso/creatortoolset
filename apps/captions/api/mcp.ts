@@ -783,7 +783,11 @@ function apiOf(call: Call, auth: Headers) {
     for (const h of ["authorization", "cookie"]) if (auth.get(h)) headers.set(h, auth.get(h)!);
     if (body !== undefined) headers.set("content-type", "application/json");
     const r = await call(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    if (r.status === 404) throw new ToolError("Not found, or not this account's.");
+    if (r.status === 404) {
+      // a route that names the clip ids it did not find says so itself
+      const j = (await r.json().catch(() => null)) as { error?: string; code?: string } | null;
+      throw new ToolError(j?.code === "no_clip" && j.error ? j.error : "Not found, or not this account's.");
+    }
     if (!r.ok) {
       const j = (await r.json().catch(() => null)) as { error?: string } | null;
       throw new ToolError(j?.error || `${path} answered ${r.status}`);

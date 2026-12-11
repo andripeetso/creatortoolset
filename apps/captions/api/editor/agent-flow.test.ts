@@ -15,6 +15,7 @@ const app = (await import("../boot")).default;
 const { ffmpegCommand } = await import("../ffmpeg-runtime");
 const { ensureLibrary } = await import("../library/access");
 const { libraryDb } = await import("../library/db");
+const { pairDevice } = await import("../lib/devices");
 const { packDirOf } = await import("./pack");
 const { readEdit } = await import("./store");
 
@@ -163,5 +164,29 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     const srvMedia = await mcpCall("media_get", { version_id: "v_flow" });
     expect(srvMedia.isError).toBe(false);
     expect(srvMedia.parsed?.local_path).toBeUndefined();
+
+    // 8. there the pack's folder is on the server's disk, not the caller's: the answer holds its content, and a clip's
+    // path is the one on the caller's own computer, never the server's
+    const mac = pairDevice("alex", "Alex's Mac");
+    libraryDb().prepare("INSERT INTO version_places (version_id, device, path, confirmed_at, state) VALUES ('v_flow', ?, '/Users/alex/Footage/flow.mp4', 1, 'verified')").run(mac.device.id);
+    const srvPack = await mcpCall("editor_pack", { edit: editId });
+    expect(srvPack.isError, srvPack.text).toBe(false);
+    expect(srvPack.text).not.toContain(packDirOf(editId));
+    expect(srvPack.parsed).toMatchObject({ onServer: true, clipCount: 1, brief: { editId, brief: "Test agentic local render" }, rejected: expect.stringContaining("marked rejected") });
+    expect((srvPack.parsed?.footage as Array<Record<string, unknown>>)[0]).toMatchObject({ versionId: "v_flow", localPath: "/Users/alex/Footage/flow.mp4", onComputer: "Alex's Mac" });
+    expect((await mcpCall("editor_pack", { edit: editId, transcript: "v_flow" })).isError).toBe(true); // nothing is said in it
+
+    // 9. one wrong id among an edit's clips is named, in a new edit and in one more clip for this one
+    const NAMED = "Not found, or not this account's: v_typo. media_search gives each clip's versionId.";
+    expect(await mcpCall("editor_create", { sources: ["v_flow", "v_typo"], name: "Typo", start: false })).toMatchObject({ isError: true, text: NAMED });
+    expect(await mcpCall("editor_timeline", { sources: ["v_flow", "v_typo"] })).toMatchObject({ isError: true, text: NAMED });
+    expect(await mcpCall("editor_update", { edit: editId, add_sources: ["v_typo"] })).toMatchObject({ isError: true, text: NAMED });
+
+    // 10. a quick timeline takes the frame it is asked for, whatever its first clip's shape
+    const wide = await mcpCall("editor_timeline", { sources: ["v_flow"], shape: "wide" });
+    expect(wide.isError, wide.text).toBe(false);
+    const view = await mcpCall("editor_view", { edit: String(wide.parsed?.id) });
+    expect(view.text).toContain("1920×1080");
+    expect(await mcpCall("editor_timeline", { shape: "round" })).toMatchObject({ isError: true, text: "shape is wide, tall or square" });
   });
 });

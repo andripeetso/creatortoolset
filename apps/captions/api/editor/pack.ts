@@ -2,10 +2,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import path from "node:path";
 import type { EditFeedback, Timeline } from "../../contracts/editor";
 import { resolveEditPolicy } from "../../contracts/editor-policy";
+import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { libraryDb } from "../library/db";
 import { checkRender, probe, type ProbeSummary, type RenderCheck } from "../library/media/probe";
 import { runMediaBuffer } from "../library/media/run";
+import { heldOn } from "../library/places";
 import { parseProbeMeta } from "../library/query";
 import { segmentsOf, wordsOf } from "../library/transcribe";
 import { readCommentsSync, readMetaSync } from "../review";
@@ -59,6 +61,38 @@ export interface EditPackResult {
 
 export function packDirOf(editId: string): string {
   return path.join(editDir(editId), "pack");
+}
+
+/**
+ * The pack as an answer, for a server whose disk is not the caller's (a chat's AI runs on the person's own computer and
+ * cannot open the pack's folder): what its files hold, each clip with its path on one of `owner`'s own computers, or
+ * with `transcript` (a clip's versionId) that clip's full transcript. Null: the pack has no transcript for that clip.
+ */
+export function packContent(pack: EditPackResult, owner: string, transcript?: string): Record<string, unknown> | null {
+  const json = <T>(file: string) => JSON.parse(readFileSync(file, "utf-8")) as T;
+  const { clips } = json<{ clips: PackFootageEntry[] }>(pack.files.footage);
+  if (transcript) {
+    const file = clips.find((clip) => clip.versionId === transcript)?.transcriptFile;
+    return file ? json<Record<string, unknown>>(file) : null;
+  }
+  const { packDir: _dir, files, ...counts } = pack;
+  return {
+    ...counts,
+    onServer: true,
+    note: "This pack's folder is on the server, not on your computer: its content is in this answer. A clip's localPath is its file on the user's computer (onComputer names it); a clip with transcript: true gives its full word-level transcript when you call editor_pack again with transcript = its versionId.",
+    brief: json(files.brief),
+    footage: clips.map(({ transcriptFile, ...clip }) => {
+      const held = heldOn(clip.versionId, owner);
+      return {
+        ...clip,
+        ...(held ? { localPath: held.path, onComputer: deviceOf(held.device)?.name ?? "the user's computer" } : {}),
+        ...(transcriptFile ? { transcript: true } : {}),
+      };
+    }),
+    reviewNotes: json(files.reviewNotes),
+    progress: readFileSync(files.progress, "utf-8"),
+    rejected: readFileSync(files.rejected, "utf-8"),
+  };
 }
 
 function writeJsonSync(file: string, data: unknown): void {

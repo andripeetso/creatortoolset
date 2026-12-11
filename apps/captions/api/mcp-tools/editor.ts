@@ -169,8 +169,8 @@ export const editorTools: ToolModule = {
     {
       name: "editor_timeline",
       description:
-        "Make an edit with a timeline right away (no AI cut): sources (optional library version_ids, up to 50) are laid end to end on v1, ready to open and edit on the timeline. Leave sources out for an empty timeline.",
-      inputSchema: { type: "object", properties: { name: str, sources: { type: "array", items: str } } },
+        "Make an edit with a timeline right away (no AI cut): sources (optional library version_ids, up to 50) are laid end to end on v1, ready to open and edit on the timeline. Leave sources out for an empty timeline. shape = the frame: wide (16:9, 1920×1080: YouTube, documentaries), tall (9:16) or square; left out, the first picture's own shape, and tall when the sources are sound only.",
+      inputSchema: { type: "object", properties: { name: str, sources: { type: "array", items: str }, shape: { type: "string", enum: ["wide", "tall", "square"] } } },
     },
     // editing styles: make or change one, put one on an edit (editor-styles.ts)
     ...editorStyleTools.defs,
@@ -431,7 +431,7 @@ export const editorTools: ToolModule = {
     },
     editor_timeline: async (a, ctx) => {
       const sources = Array.isArray(a.sources) ? a.sources.map(String) : undefined;
-      const made = await ctx.json("/api/editor/empty", "POST", { ...(a.name ? { name: String(a.name) } : {}), ...(sources?.length ? { sources } : {}) });
+      const made = await ctx.json("/api/editor/empty", "POST", { ...(a.name ? { name: String(a.name) } : {}), ...(sources?.length ? { sources } : {}), ...(a.shape ? { shape: String(a.shape) } : {}) });
       const id = String(made.id);
       const draft = String(made.draft ?? "v1");
       return {

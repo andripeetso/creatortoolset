@@ -19,7 +19,7 @@ import { applyPostFiles, clampManifestTtlDays, mediaPaths, safeEditFile } from "
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, editWorkspacePerms, enrichPreview, filedAs, findEditByReviewAsset, HAND_NOTE, handCut, listDraftHistoryPage, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, parseHistoryCursor, purgeEdit, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, editWorkspacePerms, enrichPreview, filedAs, findEditByReviewAsset, HAND_NOTE, handCut, listDraftHistoryPage, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, parseHistoryCursor, purgeEdit, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, missingClips, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
@@ -72,7 +72,7 @@ import { critiqueVideoFile } from "./critique";
 import { BACKGROUND_KINDS } from "./ended";
 import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
 import { facesOf, fileInReview, keepUpright, previewFile, previewSize, rendersOf } from "./preview";
-import { buildEditPack, runRenderCheck } from "./pack";
+import { buildEditPack, packContent, runRenderCheck } from "./pack";
 import { evaluateRender } from "./evaluator";
 import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
@@ -295,6 +295,15 @@ function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]
 
 type C = Context<{ Variables: AuthVars }>;
 const notFound = (c: C) => c.json({ error: "Not found", code: "not_found" }, 404);
+/** What to say of clips an edit was refused: the ids that are no clip of this account's, so one mistyped id of many is found at once (null: all are clips). */
+const noClip = async (user: string, ids: string[]): Promise<string | null> => {
+  const missing = await missingClips(user, ids);
+  return missing.length ? `Not found, or not this account's: ${missing.join(", ")}. media_search gives each clip's versionId.` : null;
+};
+const clipsNotFound = async (c: C, user: string, ids: string[]) => {
+  const said = await noClip(user, ids);
+  return said ? c.json({ error: said, code: "no_clip" }, 404) : notFound(c);
+};
 const body = async (c: C): Promise<Record<string, unknown>> => {
   const b = (await c.req.json().catch(() => null)) as unknown;
   return b && typeof b === "object" && !Array.isArray(b) ? (b as Record<string, unknown>) : {};
@@ -428,12 +437,12 @@ editorApp.post("/", async (c) => {
       const owner = (projectId && (await getWorkspace(userObj)).projects.find((p) => p.id === projectId)?.owner) || user;
       e = await createEdit(user, b, viaTool(c), projectId, homeOf(owner));
     } else if (rawSources.length > STORE_MAX_SOURCES) {
-      if (!(await editSources(user, rawSources))) return notFound(c);
+      if (!(await editSources(user, rawSources))) return clipsNotFound(c, user, rawSources);
       e = await createEdit(user, { ...b, sources: rawSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId);
     } else {
       e = await createEdit(user, b, viaTool(c), projectId);
     }
-    if (!e) return notFound(c);
+    if (!e) return clipsNotFound(c, user, rawSources);
     const { perms: createdPerms } = await editWorkspacePerms(user, e);
     if (!mayUse(userObj, "editor", createdPerms)) {
       stopEdit(e.id);
@@ -542,6 +551,9 @@ function newestStill(id: string, names: string[]): { asset: string; n: number } 
   return best && { asset: best.asset, n: best.n };
 }
 
+/** The frame a quick timeline can be asked for by name; left out, its first picture's own shape (tall when it has none). */
+const TIMELINE_SHAPES = { wide: { w: 1920, h: 1080 }, tall: { w: 1080, h: 1920 }, square: { w: 1080, h: 1080 } } as const;
+
 /** A timeline with `ids` laid end to end in order: video and still images (4s default) on V1 (with linked A1 when
  *  video has sound), audio-only clips on A1. `unread`: how many of the skipped the Media Library has not read yet. */
 function clipsTimeline(name: string, ids: string[], size?: { w: number; h: number } | null): { timeline: Timeline; placed: number; skipped: number; unread: number } {
@@ -599,9 +611,11 @@ editorApp.post("/empty", async (c) => {
   if (sources.length > MAX_SOURCES) return c.json({ error: `An edit takes up to ${MAX_SOURCES} clips`, code: "invalid" }, 400);
   const mode = parseMode(b.mode);
   const policyPatch = parsePolicyPatch(b.policy);
+  const shape = b.shape === undefined ? null : TIMELINE_SHAPES[String(b.shape) as keyof typeof TIMELINE_SHAPES];
+  if (shape === undefined) return c.json({ error: "shape is wide, tall or square", code: "invalid" }, 400);
   let built: ReturnType<typeof clipsTimeline> | null = null;
   if (sources.length) {
-    if (!(await editSources(user.username, sources))) return notFound(c);
+    if (!(await editSources(user.username, sources))) return clipsNotFound(c, user.username, sources);
     built = clipsTimeline("", sources);
     // not read yet: a moment later it works; read, with nothing to lay (a broken/empty file): it never will
     if (!built.placed)
@@ -635,12 +649,13 @@ editorApp.post("/empty", async (c) => {
     };
     await saveEdit(e);
   }
+  const size = shape ?? e.size;
   if (built) {
     built.timeline.name = `${e.name} v1`;
-    if (e.size?.w) built.timeline.width = e.size.w;
-    if (e.size?.h) built.timeline.height = e.size.h;
+    if (size?.w) built.timeline.width = size.w;
+    if (size?.h) built.timeline.height = size.h;
   }
-  const timeline: Timeline = built?.timeline ?? { name: `${e.name} v1`, fps: 25, width: e.size?.w ?? 1080, height: e.size?.h ?? 1920, sources: {}, tracks: emptyTracks(), markers: [] };
+  const timeline: Timeline = built?.timeline ?? { name: `${e.name} v1`, fps: 25, width: size?.w ?? 1080, height: size?.h ?? 1920, sources: {}, tracks: emptyTracks(), markers: [] };
   await saveDraft(e.id, "v1", { timeline, notes: [] });
   await fileIntoProjects(user.username, () => listFor(user));
   return c.json({ id: e.id, draft: "v1", ...(built ? { placed: built.placed, ...(built.skipped ? { skipped: built.skipped } : {}) } : {}) }, 201);
@@ -953,7 +968,7 @@ editorApp.patch("/:id", async (c) => {
   // addSources: more footage for this edit (version ids), checked as a new edit's sources are (createEdit)
   const add = Array.isArray(b.addSources) ? [...new Set(b.addSources.filter((s): s is string => typeof s === "string"))].filter((s) => !r.e.sources.includes(s)) : [];
   if (add.length && r.e.sources.length + (r.e.uploads?.length ?? 0) + add.length > MAX_SOURCES) return c.json({ error: `An edit takes up to ${MAX_SOURCES} clips`, code: "invalid" }, 400);
-  if (add.length && (await editSources(r.user, add)) !== r.e.workspaceId) return c.json({ error: "A clip isn't in this edit's workspace's Media Library", code: "invalid" }, 400);
+  if (add.length && (await editSources(r.user, add)) !== r.e.workspaceId) return c.json({ error: (await noClip(r.user, add)) ?? "A clip isn't in this edit's workspace's Media Library", code: "invalid" }, 400);
   const removeSteps = new Set(
     Array.isArray(b.removeSteps)
       ? b.removeSteps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim().toLowerCase())
@@ -2027,7 +2042,7 @@ async function libraryClips(user: string, workspaceId: string, raw: unknown): Pr
   const ids = Array.isArray(raw) ? raw.map(String) : [];
   if (!ids.length) return {};
   if (ids.length > 20) return "A cut takes up to 20 new clips at once";
-  if ((await editSources(user, ids)) !== workspaceId) return "A clip isn't in this edit's workspace's Media Library";
+  if ((await editSources(user, ids)) !== workspaceId) return (await noClip(user, ids)) ?? "A clip isn't in this edit's workspace's Media Library";
   const db = libraryDb();
   const out: Record<string, TimelineSource> = {};
   for (const id of ids) {
@@ -2261,7 +2276,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       return !prev || isLocalSource(prev);
     });
     const localKeys = sourceKeys.filter((k) => isLocalSource(nle.sources[k]));
-    if (addedLib.length && (await editSources(r.user, addedLib)) !== r.e.workspaceId) return bad("A clip on the timeline isn't in this edit's workspace's Media Library");
+    if (addedLib.length && (await editSources(r.user, addedLib)) !== r.e.workspaceId) return bad((await noClip(r.user, addedLib)) ?? "A clip on the timeline isn't in this edit's workspace's Media Library");
     const db = libraryDb();
     const sources: NleTimeline["sources"] = {};
     for (const k of sourceKeys) {
@@ -2968,7 +2983,10 @@ editorApp.get("/:id/pack", async (c) => {
   const variant = c.req.query("variant") || undefined;
   const pack = buildEditPack(r.e.id, variant);
   if (!pack) return notFound(c);
-  return c.json(pack);
+  if (serverKind() === "mac") return c.json(pack);
+  // a server's disk is not the caller's: the pack's content is the answer, not the paths of its files
+  const content = packContent(pack, r.user, c.req.query("transcript") || undefined);
+  return content ? c.json(content) : notFound(c);
 });
 
 /** Independent fresh-context L2 Evaluator for a rendered cut (preview or local master path). */

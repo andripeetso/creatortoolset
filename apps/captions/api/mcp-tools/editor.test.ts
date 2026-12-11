@@ -366,7 +366,7 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     // not cut yet: it simply joins the edit's footage, with nothing to run again
     expect((await tool(anaKey, "editor_update", { edit: id, add_sources: ["ver_b", "ver_a"] })).value).toEqual({ id, name: "Tiny follow-up", changed: ["add_sources"], link: `http://localhost/editor/${id}` });
     expect((await editOf(id)).sources).toEqual(["ver_a", "ver_b"]);
-    expect(await tool(anaKey, "editor_update", { edit: id, add_sources: ["ver_n"] })).toMatchObject({ error: true, text: "A clip isn't in this edit's workspace's Media Library" });
+    expect(await tool(anaKey, "editor_update", { edit: id, add_sources: ["ver_n"] })).toMatchObject({ error: true, text: "Not found, or not this account's: ver_n. media_search gives each clip's versionId." });
     expect((await editOf(id)).sources).toEqual(["ver_a", "ver_b"]);
   });
 

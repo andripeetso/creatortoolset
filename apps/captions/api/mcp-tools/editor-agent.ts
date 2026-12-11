@@ -925,12 +925,13 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_pack",
       description:
-        "Materialize an inspectable Edit Workspace Pack on disk (<editDir>/pack/) containing brief.json, footage.json (real local paths, probes, LUFS, shot breakdowns), full word-level transcripts/*.json (untruncated), review-notes.json, progress.md, and rejected.md. Use this to work directly with local tools/scripts at zero context bloat.",
+        "Materialize an inspectable Edit Workspace Pack on disk (<editDir>/pack/) containing brief.json, footage.json (real local paths, probes, LUFS, shot breakdowns), full word-level transcripts/*.json (untruncated), review-notes.json, progress.md, and rejected.md. Use this to work directly with local tools/scripts at zero context bloat. Where the app's server is not on the user's computer, the pack's folder is not yours to open, so the answer holds its content instead: brief, footage (each clip's localPath is its file on the user's computer, onComputer names that computer), reviewNotes, progress and rejected; transcript = a clip's versionId answers that clip's full word-level transcript.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version: { type: "string", description: "Optional version name (e.g. v1) to include its timeline sources." },
+          transcript: { type: "string", description: "Where the answer holds the pack's content: a clip's versionId, to get that clip's full word-level transcript." },
         },
         required: ["edit"],
       },
@@ -1822,8 +1823,10 @@ export const editorAgentTools: ToolModule = {
 
     editor_pack: async (a, ctx) => {
       const ep = pathOf(a.edit);
-      const v = typeof a.version === "string" && a.version.trim() ? `?variant=${encodeURIComponent(a.version.trim())}` : "";
-      return ctx.json<Args>(`${ep}/pack${v}`);
+      const q = new URLSearchParams();
+      if (typeof a.version === "string" && a.version.trim()) q.set("variant", a.version.trim());
+      if (typeof a.transcript === "string" && a.transcript.trim()) q.set("transcript", a.transcript.trim());
+      return ctx.json<Args>(`${ep}/pack${q.size ? `?${q}` : ""}`);
     },
 
     render_check: async (a, ctx) => {

@@ -1123,6 +1123,17 @@ export async function editSources(username: string, versionIds: string[]): Promi
   return [...valid].sort()[0]!;
 }
 
+/** The ids among `versionIds` that are no Media Library clip this account can see: what a refusal of an edit's clips names. */
+export async function missingClips(username: string, versionIds: string[]): Promise<string[]> {
+  const seen = await Promise.all(
+    versionIds.map(async (id) => {
+      const row = libraryOf(id);
+      return !!row && (await seesClip(username, id, row));
+    }),
+  );
+  return versionIds.filter((_, i) => !seen[i]);
+}
+
 /** Every library clip the edit uses: its footage, its song, its intro and each draft's B-roll (a timeline's sources except edit-own cards and uningested local clips). */
 export function clipsOf(e: EditMeta): string[] {
   const out = new Set([...e.sources, ...(e.song ? [e.song] : []), ...(e.intro ? [e.intro.source, ...(e.intro.reaction ? [e.intro.reaction] : [])] : [])]);
