@@ -267,6 +267,23 @@ describe("WS-01: dock rate-limit failover, confirmation resume, and WorkCard rel
     await finish(resumed.id, "- [x] Run cleanup\n- [x] Publish final cut");
   });
 
+  it("a No leaves out that one step and the rest of a pending checklist goes on", async () => {
+    await newChat();
+    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Run multi-step workflow" }, { cookie }) })).status).toBe(202);
+    const job = await claim();
+    await callTool(job.mcp!.token, "ws01_confirm_step", { label: "skipped-step" });
+    await finish(job.id, "Waiting for confirmation:\n- [ ] Run cleanup\n- [ ] Publish final cut");
+
+    const card = (await viewOf()).messages.at(-1)!.confirms![0]!;
+    const resumeClaim = claim();
+    expect((await app.request(`/api/assistant/confirms/${card.id}`, { method: "POST", ...json({ yes: false }, { cookie }) })).status).toBe(200);
+    expect(confirmedCalls).not.toContain("skipped-step");
+
+    const resumed = await resumeClaim;
+    expect(resumed.user).toContain(`The user said no to: "${card.question}" Do not ask it again. Continue with the remaining steps without it.`);
+    await finish(resumed.id, "- [x] Publish final cut");
+  });
+
   it("matches exact WorkCard id before prefix fallback and recovers on error/skipped + sweepWork fast-job race", async () => {
     await newChat();
     expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Start scoped jobs" }, { cookie }) })).status).toBe(202);

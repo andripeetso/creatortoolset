@@ -4384,7 +4384,8 @@ assistantApp.post("/confirms/:id", async (c) => {
   }
   if (conv.calls) delete conv.calls[id];
   let woke = false;
-  if (succeeded && call) {
+  // a No leaves out that one step only: the rest of the work goes on, as it does after a Yes
+  if ((succeeded || !b.yes) && call) {
     const chat = findChat();
     const msg = chat?.messages.find((m) => m.confirms?.some((y) => y.id === id));
     const hasWaiting = !!msg?.confirms?.some((y) => y.status === "waiting");
@@ -4392,7 +4393,8 @@ assistantApp.post("/confirms/:id", async (c) => {
     const hasPendingMultiStep = !!(chat?.ledger?.activeChecklists?.length || chat?.pendingResume);
     if (chat && msg && !hasWaiting && !isThinking && hasPendingMultiStep && !unattended(u.username, msg.id) && resumesInRow(chat.messages) < resumeMax()) {
       const pending = chat.pendingResume;
-      const note = `Confirmed and completed: ${call.tool}${q.result ? ` → ${q.result}` : ""}. Continue with the remaining steps.${pending ? `\n\n${pending}` : ""}`;
+      const did = b.yes ? `Confirmed and completed: ${call.tool}${q.result ? ` → ${q.result}` : ""}. Continue with the remaining steps.` : `The user said no to: "${q.question}" Do not ask it again. Continue with the remaining steps without it.`;
+      const note = `${did}${pending ? `\n\n${pending}` : ""}`;
       if (resumeChat(u.username, load(u.username), chat.messages, note)) {
         chat.pendingResume = undefined;
         woke = true;
