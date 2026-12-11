@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type RefObject } from "react";
 import { ChevronLeft, ChevronRight, Download, Loader2, Volume2 } from "lucide-react";
 import { hostsOriginals, hostsProxies, type AssetCard, type AssetDetail, type LibraryUpload } from "@contracts/library";
 import { Button } from "@/components/ui/button";
@@ -422,13 +422,21 @@ const ORIGINAL_TRIES = 3;
 /**
  * A photo in the clip window: its original at full quality (its small picture under it until that is there, and in its
  * place where the window can't show the file). A click shows it on the whole screen; Escape or a click closes that.
+ * The original is read from this computer when the Mac app finds it here (a file read in place is never on the server).
+ * Right-click keeps the window's own menu (Copy Image), which the library otherwise hides (noBrowserMenu).
  */
 export function ClipImage({ asset: a, fill }: { asset: AssetCard; fill: boolean }) {
   const [big, setBig] = useState(false);
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const src = failed ? a.thumbUrl : `/api/library/media/${a.versionId}/source`;
-  if (!src) return null;
+  const places = macPlaces();
+  const [here] = useHere(places ? a.libraryId : null, [a.versionId]);
+  const check = here?.[a.versionId];
+  // until this computer answers, the small picture shows (the button's background) and nothing is asked of the server
+  const full = places && !here ? "" : check?.state === "here" && check.url ? check.url : `/api/library/media/${a.versionId}/source`;
+  const src = failed ? a.thumbUrl : full;
+  if (!src && !a.thumbUrl) return null;
+  const keepMenu = (e: MouseEvent) => e.stopPropagation();
   return (
     <>
       <button
@@ -438,13 +446,16 @@ export function ClipImage({ asset: a, fill }: { asset: AssetCard; fill: boolean 
         style={!loaded && a.thumbUrl ? { backgroundImage: `url("${a.thumbUrl}")` } : undefined}
         className={cn("cursor-zoom-in bg-contain bg-center bg-no-repeat", fill ? "h-full max-h-[45dvh] w-full md:max-h-none" : "w-full")}
       >
-        <img
-          src={src}
-          alt={a.title}
-          onLoad={() => setLoaded(true)}
-          onError={() => setFailed(true)}
-          className={fill ? "h-full w-full object-contain" : "w-full rounded-lg"}
-        />
+        {src && (
+          <img
+            src={src}
+            alt={a.title}
+            onLoad={() => setLoaded(true)}
+            onError={() => setFailed(true)}
+            onContextMenu={keepMenu}
+            className={fill ? "h-full w-full object-contain" : "w-full rounded-lg"}
+          />
+        )}
       </button>
       <Dialog open={big} onOpenChange={setBig}>
         <DialogContent
@@ -454,7 +465,7 @@ export function ClipImage({ asset: a, fill }: { asset: AssetCard; fill: boolean 
           className="flex h-dvh w-screen max-w-none cursor-zoom-out items-center justify-center rounded-none border-0 bg-black p-0 sm:max-w-none"
         >
           <DialogTitle className="sr-only">{a.title}</DialogTitle>
-          <img src={src} alt={a.title} className="max-h-full max-w-full object-contain" />
+          <img src={src || a.thumbUrl} alt={a.title} onContextMenu={keepMenu} className="max-h-full max-w-full object-contain" />
         </DialogContent>
       </Dialog>
     </>
