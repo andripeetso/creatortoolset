@@ -577,6 +577,7 @@ const ROUTES: Record<string, string> = {
   "apps/captions/api/lib/device-transcribe.ts": "OPEN P3f: the server speech model",
   "apps/captions/api/lib/device-embed.ts": "OPEN P3f: the server's search-by-meaning model",
   "apps/captions/api/assistant-files.ts": "OPEN decision 16: the chat dock sends on Send only; the upload link is reviewed in P2",
+  "apps/captions/api/picture-link.ts": "PASS: a still picture the account's own AI made for its chat or a design, as a person's own picture sent in a chat is kept; never footage",
   "apps/captions/api/devices.ts": "OPEN P3d-P3e: relay job outputs (cards, cutouts)",
   "apps/captions/api/enhance.ts": "OPEN P3d: enhancement runs on the computer",
   "apps/captions/api/work/library-package.ts": "P2: acceptLibraryFile asks mayReceive (an original under all; a proxy with its proof); /hear is P3f",

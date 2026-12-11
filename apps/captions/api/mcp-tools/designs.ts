@@ -1,5 +1,7 @@
 import { DESIGN_FORMATS, type Design, type DesignAnswer, type DesignListed } from "../../contracts/design";
 import { findLayer } from "../../src/lib/design/tree";
+import { FRAME_SOON } from "../lib/clip-frame";
+import { pictureAt, pictureBody } from "../picture-link";
 import { saveStyle } from "./editor-styles";
 import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, when } from "./types";
 
@@ -68,7 +70,7 @@ export const designTools: ToolModule = {
     },
     {
       name: "design_update",
-      description: "Change a design, as design_get says: frames replaces whole frames or adds new ones of any size, changes sets, adds, removes or reorders single layers (as names a new frame or layer for the changes after it; text layers may set role: meta|badge|counter|cta|brand for handles, slide counters, badges, or CTAs), sizes copies frames into other sizes, fill copies a frame once per row of words, picture copies a library photo ({ version }) or video moment ({ version, t }) in, styles makes or changes the design's colour, text and effect styles (its brand colours and type, which layers name), name renames it (one still Untitled gets a name in the call that designs it). A part that repeats on several frames (a handle, a slide number, a badge) is one main component placed as instances, with properties for what differs: design_get says how. The answer shows the changed frames as pictures and names each change left out (changes[2]) and why.",
+      description: "Change a design, as design_get says: frames replaces whole frames or adds new ones of any size, changes sets, adds, removes or reorders single layers (as names a new frame or layer for the changes after it; text layers may set role: meta|badge|counter|cta|brand for handles, slide counters, badges, or CTAs), sizes copies frames into other sizes, fill copies a frame once per row of words, picture copies a library photo ({ version }) or video moment ({ version, t }) in, or a picture file on the computer you run on ({ path }: one you made or cut yourself, a library photo by its local_path; JPEG, PNG or WebP under 5 MB), styles makes or changes the design's colour, text and effect styles (its brand colours and type, which layers name), name renames it (one still Untitled gets a name in the call that designs it). A part that repeats on several frames (a handle, a slide number, a badge) is one main component placed as instances, with properties for what differs: design_get says how. The answer shows the changed frames as pictures and names each change left out (changes[2]) and why.",
       inputSchema: { type: "object", properties: { id: str, frames: { type: "array", items: { type: "object" } }, changes: { type: "array", items: { type: "object" } }, sizes: { type: "object" }, fill: { type: "object" }, picture: { type: "object" }, styles: { type: "object" }, name: str }, required: ["id"] },
     },
     {
@@ -148,8 +150,22 @@ export const designTools: ToolModule = {
             ...(gen.interactionId ? { interaction_id: gen.interactionId } : {}),
             ...(svgSummary ? { svg: svgSummary } : {}),
           };
+        } else if (picArg.path !== undefined) {
+          // a file on the computer the AI runs on (one it made, or a library photo read where it is): read here when this
+          // server is on that computer, else sent by the AI's own shell, which answers the picture's id
+          const from = await pictureAt(picArg.path, ctx.origin, { user: ctx.user.username, name: "", design: String(a.id) }).catch((e: unknown) => {
+            throw new ToolError(e instanceof Error ? e.message : String(e));
+          });
+          if ("command" in from) return { id: a.id, run: from.command, then: "Run this command as it is in your shell: it answers picture_added, the picture's id in this design, for an image layer in your next change. Nothing else of this call was done. The link works for an hour." };
+          picture = (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", pictureBody(from.bytes))).id;
         } else {
-          picture = (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", picArg)).id;
+          // a video's moment is cut by the user's computer: the call waits for it, and says what to do when it did not come
+          picture = (
+            await ctx.json<{ id: string }>(`${at}/pictures`, "POST", { ...picArg, wait: true }).catch((e: unknown) => {
+              if (e instanceof Error && e.message.includes(FRAME_SOON)) throw new ToolError(`${e.message}, and it is not here yet: carry on with the rest and call this again in a little while (once made it is kept, and comes at once). Nothing was changed.`);
+              throw e;
+            })
+          ).id;
         }
       }
       const added = picture ? { picture_added: picture, ...pictureExtra } : {};

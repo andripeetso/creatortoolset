@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -134,6 +134,43 @@ describe("the Designer's tools", () => {
     expect(read.frames[0]).not.toHaveProperty("words");
     expect(read.frames[0]!.layers.map((l) => l.type)).toEqual(["image", "text"]);
     expect((await tool(nicoKey, "design_make", { version: "ver_t", t: 1 })).error).toBe(true);
+  });
+
+  it("a picture file the AI made on its own computer goes into the design by a link, as the account, and only a picture", async () => {
+    const made = await tool(anaKey, "design_make", { format: "thumbnail", name: "Tiny Acrobatics thumbnail" });
+    const asked = await tool<{ run: string; then: string }>(anaKey, "design_update", { id: made.out.id, picture: { path: "/Users/ana/Final exports/crop.png" } });
+    expect(asked.error).toBe(false);
+    expect(asked.out.run).toContain("--data-binary @'/Users/ana/Final exports/crop.png'");
+    const link = /'https?:\/\/[^/]+(\/api\/upload\/picture\/ctp_[^']+)'$/.exec(asked.out.run)![1]!;
+    const send = (body: Buffer) => app.request(link, { method: "POST", headers: { "content-type": "application/octet-stream", "content-length": String(body.length) }, body });
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+    const sent = (await (await send(png)).json()) as { picture_added: string };
+    expect(sent.picture_added).toMatch(/^[0-9a-f]{8}\.png$/);
+    expect((await tool<Read>(anaKey, "design_get", { id: made.out.id })).out.pictures.map((x) => x.id)).toEqual([sent.picture_added]);
+    const bad = await send(Buffer.from("not a picture"));
+    expect([bad.status, await bad.json()]).toEqual([400, { error: "That file isn't a PNG, JPEG or WebP picture." }]);
+    // the design's own route takes it as the account: an account whose Designer is switched off adds nothing by an old link
+    setOff(ana, ["design"]);
+    expect((await send(png)).status).toBe(400);
+    setOff(ana, []);
+    expect((await tool(anaKey, "design_update", { id: made.out.id, picture: { path: "crop.png" } })).text).toContain("full path");
+    // the command as a shell runs it, over a real connection: a path with a space and a quote in it is still one file
+    const { serve } = await import("@hono/node-server");
+    const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    try {
+      await new Promise((r) => server.once("listening", r));
+      const at = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const file = path.join(dataDir, "Ana's final crop.png");
+      writeFileSync(file, png);
+      const r = (await (await fetch(`${at}/api/mcp`, { method: "POST", headers: { "content-type": "application/json", authorization: anaKey }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "design_update", arguments: { id: made.out.id, picture: { path: file } } } }) })).json()) as { result: { content: Array<{ text: string }> } };
+      const { run } = JSON.parse(r.result.content[0]!.text) as { run: string };
+      expect(run).toContain(`'${at}/api/upload/picture/ctp_`);
+      // never the Sync one: it would stop this process, which is also the server the command calls
+      const said = await new Promise<string>((done, fail) => execFile("sh", ["-c", run], { timeout: 20_000 }, (e, out) => (e ? fail(e) : done(out))));
+      expect(JSON.parse(said).picture_added).toMatch(/^[0-9a-f]{8}\.png$/);
+    } finally {
+      server.close();
+    }
   });
 
   it("a canvas the user started untitled is named by the AI that designs in it", async () => {

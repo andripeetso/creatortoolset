@@ -64,6 +64,7 @@ import { grantsApp } from "./library/grants";
 import { bulkApp } from "./library/bulk";
 import { instagramAddApp } from "./library/instagram-add";
 import { assistantApp, resumeFromDisk } from "./assistant";
+import { pictureLinkApp } from "./picture-link";
 import { answersAtRisk, leave } from "./lib/mac-claude";
 import { captionJobsAtRisk } from "./captions-job";
 import { sweepAll, uploadLinkApp } from "./assistant-files";
@@ -442,6 +443,8 @@ if (hasTeam()) {
 mountPublicRoutes(app, serverPlugins);
 // a file the user's own AI sends with curl (MCP upload_file): the link in the path is its only credential
 app.route("/api/upload", uploadLinkApp);
+// a picture the user's own AI made on its computer, for the chat or a design (picture-link.ts): the same, one picture a link
+app.route("/api/upload/picture", pictureLinkApp((path, init) => Promise.resolve(app.request(path, init))));
 // a computer with no browser swaps its owner's one-time code for its token (devices.ts): the code is its only credential
 app.route("/api/devices/pair", devicePairApp);
 // a social sign-in's way back may land in the computer's browser, without the session: its state names the account

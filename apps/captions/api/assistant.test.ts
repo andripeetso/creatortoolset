@@ -499,6 +499,61 @@ describe("show_video", () => {
   });
 });
 
+describe("show_picture", () => {
+  // the smallest PNG there is: 1 × 1, see-through
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+
+  it("a picture the reply made goes under it: sent by its link from a computer the server is not on, and only a picture", async () => {
+    const cookie = await cookieOf("ana");
+    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Make me a Tiny Acrobatics thumbnail" }, { cookie }) })).status).toBe(202);
+    const job = (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as { id: string; mcp: { token: string } };
+    // a path with a quote in it stays one word of the shell
+    const asked = await toolOf(job.mcp.token, "show_picture", { path: "/Users/ana/Final exports/Ana's thumbnail.png", title: "Thumbnail 1: Tumbling" });
+    expect(asked.error).toBe(false);
+    const { run } = JSON.parse(asked.text) as { run: string };
+    expect(run).toContain(`--data-binary @'/Users/ana/Final exports/Ana'\\''s thumbnail.png'`);
+    const link = /'https?:\/\/[^/]+(\/api\/upload\/picture\/ctp_[^']+)'$/.exec(run)![1]!;
+    const send = (to: string, body: Buffer) => app.request(to, { method: "POST", headers: { "content-type": "application/octet-stream", "content-length": String(body.length) }, body });
+    // no account's cookie or key goes with it: the link is the credential, and one changed by a letter is nobody's
+    expect((await send(`${link.slice(0, -1)}${link.endsWith("A") ? "B" : "A"}`, png)).status).toBe(404);
+    const bad = await send(link, Buffer.from("<html>not a picture</html>"));
+    expect([bad.status, await bad.json()]).toEqual([400, { error: "That file isn't a PNG, JPEG, WebP or GIF picture." }]);
+    const sent = await send(link, png);
+    expect([sent.status, await sent.json()]).toEqual([200, { shown: "Thumbnail 1 Tumbling.png" }]);
+
+    const view = (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as { messages: Array<{ role: string; images?: Array<{ id: string; name: string }>; steps?: string[] }> };
+    const reply = view.messages.at(-1)!;
+    expect(reply.role).toBe("assistant");
+    expect(reply.images).toMatchObject([{ name: "Thumbnail 1 Tumbling.png" }]);
+    expect(reply.steps).toContain("Showing the picture");
+    // the chat shows it to its owner, as it was sent; nobody else reads it
+    const shown = await app.request(`/api/assistant/images/${reply.images![0]!.id}`, { headers: { cookie } });
+    expect([shown.status, shown.headers.get("content-type")]).toEqual([200, "image/png"]);
+    expect(Buffer.from(await shown.arrayBuffer()).equals(png)).toBe(true);
+    expect((await app.request(`/api/assistant/images/${reply.images![0]!.id}`, { headers: { cookie: await cookieOf("nico") } })).status).toBe(404);
+    // a relative path is no file of the computer's, and a reply takes no more than its most
+    expect(await toolOf(job.mcp.token, "show_picture", { path: "thumbnail.png" })).toMatchObject({ error: true, text: expect.stringContaining("full path") });
+    // where the server is on the computer the AI runs on, it reads the file itself: one call, no command
+    const file = path.join(process.env.DATA_DIR!, "thumbnail-2.png");
+    writeFileSync(file, png);
+    process.env.CT_SERVER = "mac";
+    try {
+      expect(JSON.parse((await toolOf(job.mcp.token, "show_picture", { path: file })).text)).toEqual({ shown: "thumbnail-2.png" });
+      expect(await toolOf(job.mcp.token, "show_picture", { path: `${file}.gone` })).toMatchObject({ error: true, text: expect.stringContaining("No file at") });
+    } finally {
+      delete process.env.CT_SERVER;
+    }
+    const { MAX_PICTURES_SHOWN, notePicture } = await import("./assistant");
+    const turn = (await import("./auth")).jobTurn(`Bearer ${job.mcp.token}`)!;
+    for (let i = 2; i < MAX_PICTURES_SHOWN; i++) notePicture("ana", turn, `More ${i}`, png);
+    expect(() => notePicture("ana", turn, "One too many", png)).toThrow(`This reply already shows ${MAX_PICTURES_SHOWN} pictures`);
+    await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Here it is." }, { authorization: `Bearer ${mac.token}` }) });
+    // the reply has ended: the link shows nothing more under it
+    expect((await send(link, png)).status).toBe(400);
+    expect(await toolOf(newApiKey(ana, "full"), "show_picture", { path: "/x.png" })).toEqual({ error: true, text: "show_picture is for the assistant only." });
+  });
+});
+
 describe("approvals: what the reply asks to do on the Mac", () => {
   const device = { authorization: `Bearer ${mac.token}` };
   type View = { messages: Array<{ status?: string; approvals?: Array<{ id: string; tool: string; summary: string; detail: string; status: string }> }> };

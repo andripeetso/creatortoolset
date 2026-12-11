@@ -19,10 +19,11 @@ import { drawnPictures } from "../../../src/lib/design/paint";
  * uploaded picture never reaches the browser as it was uploaded: a small copy is written first, and the browser reads that.
  */
 
-/** The picture's width in pixels (a page is never drawn bigger than it is). */
-const WIDTH = 560;
+/** The picture's width in pixels (a page is never drawn bigger than it is): wide enough to judge type, edges and small words by. */
+const WIDTH = 1024;
 /** An uploaded picture's small copy: its longer side at most. */
 const SMALL = 1024;
+// under the look's own wait (lib/design-picture.ts DRAW_WAIT_MS), so a drawing that is too slow says so in that answer
 const TIMEOUT_MS = 25_000;
 
 type RendererWindow = { designRenderer?: { draw(spec: PictureSpec): Promise<Omit<PagePicture, "page">> } };
@@ -109,9 +110,8 @@ taskKind<DesignPagesInput, Look>("design-pages", {
     line = mine.catch(() => {});
     return { result: await mine };
   },
-  // kept for the next look: a computer's drawing comes after the answer that asked for it
+  // kept for the look that waits for it, and the next: with no pictures, why (that look says it; the one after draws again)
   async apply(t, look) {
-    if (!look.pictures.length) return;
     await mkdir(path.dirname(t.input.to), { recursive: true });
     await writeFile(t.input.to, JSON.stringify({ key: t.input.key, look }));
   },

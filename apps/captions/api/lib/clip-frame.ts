@@ -71,15 +71,21 @@ export const FRAME_SOON = "Your computer is making it now";
 /**
  * The frame `input` asks for, as JPEG bytes, or `wait`: the line it waits with (it is queued for a computer, and the
  * tool's `then` gets it when it comes). `cached`: a JPEG already at `to` is the answer. A failure here throws.
+ * `waitMs`: how long to wait for a computer that is about to make it (a caller that needs it in this answer).
  */
-export async function frameAt(ref: string, actor: string, workspace: string | null, input: FrameInput, cached = false): Promise<{ jpeg: Buffer } | { wait: string }> {
+export async function frameAt(ref: string, actor: string, workspace: string | null, input: FrameInput, cached = false, waitMs = 0): Promise<{ jpeg: Buffer } | { wait: string }> {
   if (cached && existsSync(input.to) && (await stat(input.to)).size) return { jpeg: await readFile(input.to) };
   if (!(input.files.src && existsSync(input.files.src)) && !input.paths?.src) throw new ClipFrameError("NO_VIDEO", "Recording media is missing.");
   const r = await startTask("frame", ref, actor, workspace, input);
-  if (r.state === "queued") return { wait: r.line ?? FRAME_SOON };
+  if (r.state === "queued") {
+    // no computer can take it now (its line says so): nothing to wait for
+    if (r.line || !waitMs || (await awaitTask(r.id, waitMs)) !== "done" || !existsSync(input.to)) return { wait: r.line ?? FRAME_SOON };
+    return { jpeg: input.then ? Buffer.alloc(0) : await readFile(input.to) };
+  }
   // a frame with a `then` was taken by its tool's step already
   return { jpeg: input.then ? Buffer.alloc(0) : await readFile(input.to) };
 }
+
 
 /** How long a request waits for one of the person's computers to make a picture it needs now. */
 export const PICTURE_WAIT_MS = 60_000;

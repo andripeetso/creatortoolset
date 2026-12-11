@@ -26,7 +26,8 @@ import { dockSkills } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { myKeys } from "./my-keys";
 import { aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, noteMedia, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_PICTURES_SHOWN, MAX_SHOWN, noteChoices, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
 import { mimeOf, uploadLink } from "./assistant-files";
@@ -83,7 +84,7 @@ function setupView(v: SetupView) {
 }
 
 /** The tools only the assistant's job token may call (the dock, assistant.ts). */
-const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "offer_choices", "ask_folder", "report_bug", "chat_history"]);
+const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "show_picture", "offer_choices", "ask_folder", "report_bug", "chat_history"]);
 /** Assistant tools a Full key gets too: use_file takes a file its own AI sent with upload_file. */
 const KEY_TOO = new Set(["use_file"]);
 const isJob = (auth: Headers) => /^Bearer ctj_/.test(auth.get("authorization") ?? "");
@@ -450,6 +451,11 @@ const ASSISTANT_DEFS = [
     name: "show_video",
     description: `Show a video in the chat as a card that opens it: a Review video (link: its link or id, as get_review takes; version: its number, default the newest ready one), or an Editor draft's preview (edit and draft, as editor_get lists them). An edit's newest draft gets the card its ready line has: where it stands in Review (waiting, approved, rejected, a newer draft being made) with Open in Review, Open in Editor and Reject. One call a video, up to ${MAX_SHOWN} in a reply.`,
     inputSchema: { type: "object", properties: { link: str, version: { type: "integer" }, edit: str, draft: str } },
+  },
+  {
+    name: "show_picture",
+    description: `Show a finished picture you made in the chat, under your reply, where the user sees it at its full size and downloads it: a thumbnail, a cover, a post, any still you built yourself on the computer you run on. path = the PNG, JPEG or WebP file there, title = what it is ("Thumbnail 1: Classic in your browser"). One call a picture, up to ${MAX_PICTURES_SHOWN} in a reply. When the answer has a command, run it as it is in your shell: the picture is in the chat once it answers.`,
+    inputSchema: { type: "object", properties: { path: str, title: str }, required: ["path"] },
   },
   {
     name: "use_file",
@@ -1692,6 +1698,19 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       // the player is in the chat already: the reply needs only what it shows
       return { showing: card.title, page: card.href };
     },
+    show_picture: async (a) => {
+      const turn = jobTurn(auth.get("authorization") ?? undefined);
+      if (!turn) throw new ToolError("Only a chat's reply can show a picture in its chat.");
+      const name = (typeof a.title === "string" && a.title.trim() ? a.title : path.basename(String(a.path ?? ""))).trim();
+      try {
+        const from = await pictureAt(a.path, origin, { user: user.username, name, turn });
+        if ("command" in from) return { run: from.command, then: "Run this command as it is in your shell: the picture is under your reply once it answers \"shown\". The link works for an hour." };
+        // the picture is in the chat already: the reply needs only a line about it
+        return { shown: notePicture(user.username, turn, name, from.bytes).name };
+      } catch (e) {
+        throw new ToolError(e instanceof Error ? e.message : String(e));
+      }
+    },
   };
   return handlers;
 }
@@ -1700,6 +1719,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
 const STEPS: Record<string, string> = {
   setup_status: "Checking what's set up",
   show_video: "Showing the video",
+  show_picture: "Showing the picture",
   offer_choices: "Offering answers",
   chat_history: "Reading earlier messages",
   ask_folder: "Asking for a folder",
@@ -2365,7 +2385,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  */
 const READS = new Set("anim_inspect anim_preview editor_view editor_pack render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
 const REPLACES = new Set("media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
-const ADDS = new Set("anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
+const ADDS = new Set("show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);
 export const annotationsOf = (name: string) => ({

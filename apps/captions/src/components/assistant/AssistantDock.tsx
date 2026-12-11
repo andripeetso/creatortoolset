@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
-import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, Download, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
 import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
 import { isLimitLine, isLimitNotice, limitResetAt } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
@@ -115,6 +115,29 @@ export function usePopIn(n: number, go: boolean): number {
     return () => window.clearInterval(t);
   }, [go, n]);
   return up;
+}
+
+/** A reply's own finished pictures (show_picture): each as wide as the chat lets it be, a click shows it big, Download keeps the file. */
+function ShownPictures({ images }: { images?: Array<{ id: string; name: string }> }) {
+  if (!images?.length) return null;
+  return (
+    <div className="my-1.5 flex flex-col gap-2.5">
+      {images.map((im) => {
+        const src = `/api/assistant/images/${encodeURIComponent(im.id)}`;
+        return (
+          <figure key={im.id} className="w-fit max-w-full">
+            <ChatPicture src={src} name={im.name} className="h-auto max-h-80 w-auto max-w-full object-contain" />
+            <figcaption className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+              <span className="truncate">{im.name.replace(/\.(png|jpe?g|webp|gif)$/i, "")}</span>
+              <a href={src} download={im.name} className="flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-foreground transition-colors hover:bg-muted">
+                <Download className="size-3" aria-hidden /> Download
+              </a>
+            </figcaption>
+          </figure>
+        );
+      })}
+    </div>
+  );
 }
 
 function suggestionsFor(path: string): string[] {
@@ -1949,6 +1972,7 @@ export function Message({
         <Steps steps={steps.map((label) => ({ label }))} working={!m.wait && !(m.send && (sending || needsMacSend))} />
         <WorkCards work={m.work} hidden={served} />
         <VideoCards media={m.media} />
+        <ShownPictures images={m.images} />
         <ApprovalCards approvals={answered(m.approvals)} />
         <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
         <ActionCard action={m.action} />
@@ -1996,6 +2020,7 @@ export function Message({
       <div className="max-w-[94%]">
         <WorkCards work={m.work} hidden={served} />
         <VideoCards media={m.media} />
+        <ShownPictures images={m.images} />
         <ApprovalCards approvals={answered(m.approvals)} />
         <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
         <ErrorBox text="Reply failed" at={endedAt} providerReply={!!m.ai} className={enter} />
@@ -2012,6 +2037,7 @@ export function Message({
       <Steps steps={steps.map((label) => ({ label }))} working={working && !!steps.length} took={m.took} />
       <WorkCards work={m.work} hidden={served} />
       <VideoCards media={m.media} />
+      <ShownPictures images={m.images} />
       {/* a used-up plan is a wait, said by a card (the newest only in the bar over the message box: quiet); a real failure is boxed */}
       {m.status === "error" ? (
         <>

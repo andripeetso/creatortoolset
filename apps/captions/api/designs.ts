@@ -270,8 +270,11 @@ async function addPicture(d: Design, bytes: Buffer, ext: string, given?: unknown
   return id;
 }
 
+/** How long an AI's call waits for the computer that cuts a video's moment: with the look after it, under the minute a tool call has. */
+const FRAME_WAIT_MS = 15_000;
+
 /** A moment of a library video this account may read, as a JPEG, with the video's title. The frame is copied: a design keeps what it shows, whatever happens to the video. */
-export async function videoFrame(owner: string, version: string, t: number): Promise<{ frame: Buffer; title: string }> {
+export async function videoFrame(owner: string, version: string, t: number, waitMs = 0): Promise<{ frame: Buffer; title: string }> {
   const ws = sourcesWorkspace(owner, [version]);
   if (!ws) throw new DesignError("Not found", 404);
   const row = libraryDb().prepare("SELECT v.source_key, v.mac_path, v.mac_device, a.title, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(version) as { source_key: string; mac_path: string | null; mac_device: string | null; title: string; library_id: string } | undefined;
@@ -282,7 +285,7 @@ export async function videoFrame(owner: string, version: string, t: number): Pro
   try {
     // the server's copy when it has one; else the computer that holds the original makes it
     const src = await blobs.localCopy(row.source_key).catch(() => undefined);
-    got = await frameAt(`design:${owner}:${version}:${ms}`, owner, ws, { files: { src }, ...(row.mac_path ? { paths: { src: row.mac_path }, device: row.mac_device ?? undefined } : {}), atMs: ms, to: path.join(frames, `${version}-${ms}.jpg`), prune: frames }, true);
+    got = await frameAt(`design:${owner}:${version}:${ms}`, owner, ws, { files: { src }, ...(row.mac_path ? { paths: { src: row.mac_path }, device: row.mac_device ?? undefined } : {}), atMs: ms, to: path.join(frames, `${version}-${ms}.jpg`), prune: frames }, true, waitMs);
   } catch (e) {
     throw new DesignError(`That moment of the video could not be read (${e instanceof Error ? e.message : String(e)})`, 502);
   }
@@ -315,6 +318,8 @@ export async function libraryPhoto(owner: string, version: string): Promise<{ by
     const src = await blobs.localCopy(row.source_key);
     bytes = await readFile(src);
   } catch (e) {
+    // read where it is on the person's computer: this server has no copy of it (never the server's own path in the words)
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT" || /ENOENT/.test(String(e))) throw new DesignError("That photo is read where it is on the user's computer, and this server keeps no copy of it: add it by its file there (media_get gives its local_path; then picture with path)", 409);
     throw new DesignError(`That library photo could not be read (${e instanceof Error ? e.message : String(e)})`, 502);
   }
   if (bytes.length > DESIGN_LIMITS.pictureBytes) throw new DesignError(`That photo is larger than ${Math.round(DESIGN_LIMITS.pictureBytes / 1_000_000)} MB`);
@@ -416,7 +421,7 @@ To change a design, give either or both of:
 - A change {"frame":"<id>","layer":"<a picture layer's id>","edit":{"prompt":"…","hexColors":["#ff5500"],"transparent":false,"references":["<picture id>"]}} edits that picture in place with Nano Banana 3, and {"upscale":"2K|4K|8K"} upscales it.
 - "sizes": {"frames":["<frame id>",…],"to":["square","cover",{"name":"Feed","w":1080,"h":1350}]}: a copy of each frame (all of them without "frames") in each size, its layers placed by their pins and words set again to fit (a text with "fit":"shrink" fits itself). "to" takes ${DESIGN_FORMATS.map((f) => `"${f.id}" (${f.w} × ${f.h})`).join(", ")} or any {"w","h"}. The copies go under the frames, a row a size. One call turns a carousel into its feed, story and square sizes.
 - "fill": {"frame":"<frame id>","rows":[{"name":"02 Proof","Headline":"…","Badge":{"visible":false}},…],"sizes":[…as in "sizes"…]}: one copy of that frame a row, in a row to its right (with "sizes": one a size, under each other). Each key of a row names layers by their "name" and gives a text's words, or {"text":"…","visible":true|false,"color":"#rrggbb"}; "name" names the copy. Name the layers to fill first.
-- "picture": {"version":"<a library asset's version id, as media_search gives it>"} for a library photo, {"version":"<id>","t":<seconds>} for a video moment, or {"generate":{"prompt":"…","transparent":true,"aspectRatio":"4:5","size":"2K","references":["<picture id>"],"hexColors":["#ff5500"],"svg":false}} to generate a new picture (or transparent cutout / layered graphic) with Nano Banana 3: saved into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
+- "picture": {"version":"<a library asset's version id, as media_search gives it>"} for a library photo, {"version":"<id>","t":<seconds>} for a video moment, {"path":"<a JPEG, PNG or WebP file on the computer you run on>"} for a picture you made, cut or cropped yourself there (a frame at its full size, a crop, a composite, a library photo by its local_path), or {"generate":{"prompt":"…","transparent":true,"aspectRatio":"4:5","size":"2K","references":["<picture id>"],"hexColors":["#ff5500"],"svg":false}} to generate a new picture (or transparent cutout / layered graphic) with Nano Banana 3: saved into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
 
 Changes are made in the order given: "frames", then "changes", then "sizes" and "fill" (which may name a frame made in the same call by its "as"). One that cannot be made is left out and the rest are made: "notes" names each by where it was given ("changes[3]", "frames[0].layers[2]", "sizes.to[1]", "fill.rows"), its frame and layer, and why, so send that one again fixed, never the whole call.
 
@@ -1432,7 +1437,8 @@ designsApp.post("/:id/pictures", (c) =>
     let picture: { bytes: Buffer; ext: string; asked?: unknown };
     if (typeof b.version === "string" && typeof b.t === "number" && Number.isFinite(b.t) && b.t >= 0) {
       // a moment of a library video (an AI that designs has no file to send): copied in like any other picture
-      picture = { bytes: (await videoFrame(first.owner, b.version, b.t)).frame, ext: "jpg" };
+      // `wait` (the AI's call): a computer cuts it in a few seconds, and an answer of "being made" would only be asked again
+      picture = { bytes: (await videoFrame(first.owner, b.version, b.t, b.wait === true ? FRAME_WAIT_MS : 0)).frame, ext: "jpg" };
     } else if (typeof b.version === "string" && b.t === undefined) {
       // a library photo copied directly without video frame extraction
       const photo = await libraryPhoto(first.owner, b.version);

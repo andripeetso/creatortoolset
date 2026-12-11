@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Design, DesignPage } from "../../contracts/design";
 import { facesOf } from "../../src/lib/design/fonts";
 import { textFonts } from "../../src/lib/design/runs";
-import { startTask } from "../work/tasks";
+import { awaitTask, startTask } from "../work/tasks";
 import { paintPictures } from "../../src/lib/design/paint";
 import { everyLayer } from "../../src/lib/design/tree";
 
@@ -14,9 +14,17 @@ import { everyLayer } from "../../src/lib/design/tree";
  * as the designer's canvas (src/lib/design/picture.ts), so what the AI sees is what the person sees.
  *
  * Best effort. A drawing that takes too long or a crash give no pictures and one line saying why: the design is saved
- * either way. Drawn on the person's Mac, the answer has no pictures yet and says so; the next look has them (kept beside
- * the design's pictures in `.look.json` while the pages are the same).
+ * either way. Drawn on the person's Mac, the answer waits for it (DRAW_WAIT_MS): an AI that is told "look again in a
+ * minute" after every change designs without ever seeing a frame. Only a Mac that does not come in that time gives no
+ * pictures yet; the next look has them (kept beside the design's pictures in `.look.json` while the pages are the same).
  */
+
+/**
+ * How long a look waits for the person's computer to draw it, in all: over the drawing's own limit (design-pages.ts
+ * TIMEOUT_MS), so one that is too slow says so here, and with a frame cut before it (designs.ts FRAME_WAIT_MS) still
+ * under the minute an AI's tool call has.
+ */
+const DRAW_WAIT_MS = 30_000;
 
 export interface PagePicture {
   page: number;
@@ -49,7 +57,7 @@ export interface DesignPagesInput {
 
 export const NO_BROWSER = "No pictures of the pages: this server has no browser to draw them with yet";
 export const FETCHING = "No pictures of the pages yet: the browser that draws them is being fetched now (once, about 150 MB, from Playwright's download server; a captioned export uses the same one). Look again in a minute or two";
-const DRAWING = "No pictures of the pages yet: your computer is drawing them. Look again in a minute";
+const DRAWING = "No pictures of the pages yet: your computer is busy with other work and has not drawn them. Carry on designing, and look again (design_get with the frames' ids) before you say it is done";
 
 /**
  * Pictures of the pages numbered in `which` (1 = the first). `dir`: the design's pictures folder. `fonts`: the person's
@@ -80,8 +88,21 @@ export async function pagePictures(d: Design, pages: DesignPage[], which: number
   const key = createHash("sha256").update(JSON.stringify(input)).digest("hex");
   // a PNG is kept apart: the AI's next look still finds its own
   const kept = path.join(dir, png ? ".png-look.json" : ".look.json");
-  const was = (await readFile(kept, "utf8").then(JSON.parse, () => null)) as { key?: string; look?: Look } | null;
-  if (was?.key === key && was.look) return was.look;
-  const r = await startTask<DesignPagesInput, Look>("design-pages", d.id, d.owner, null, { ...input, key, to: kept });
-  return r.state === "done" ? r.result : { pictures: [], why: r.line ? `No pictures of the pages yet: ${r.line}` : DRAWING };
+  const drawn = async () => (await readFile(kept, "utf8").then(JSON.parse, () => null)) as { key?: string; look?: Look } | null;
+  const was = await drawn();
+  // a drawing that failed is tried again at the next look: only pictures are kept as the answer
+  if (was?.key === key && was.look?.pictures.length) return was.look;
+  const by = Date.now() + DRAW_WAIT_MS;
+  for (let again = false; ; again = true) {
+    const r = await startTask<DesignPagesInput, Look>("design-pages", d.id, d.owner, null, { ...input, key, to: kept });
+    if (r.state === "done") return r.result;
+    // no computer can take it now: its line says so, and there is nothing to wait for
+    if (r.line) return { pictures: [], why: `No pictures of the pages yet: ${r.line}` };
+    if ((await awaitTask(r.id, Math.max(0, by - Date.now()))) === "waiting") return { pictures: [], why: DRAWING };
+    // drawn, or tried and not drawn: the computer's own words for why (design-pages.ts apply keeps both)
+    const now = await drawn();
+    if (now?.key === key && now.look) return now.look;
+    // what ended was another look's drawing (one was running, or a look asked beside this one took its place): this one's turn, once
+    if (again) return { pictures: [], why: DRAWING };
+  }
 }

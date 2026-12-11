@@ -152,6 +152,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   // dock-only navigation/media helpers in core (only included when dock=true)
   navigate: "core",
   show_video: "core",
+  show_picture: "core",
   offer_choices: "core",
   ask_folder: "core",
   chat_history: "core",

@@ -84,7 +84,10 @@ export interface AssistantMessage {
   action?: ActionNeeded;
   /** Questions the reply put before deleting, publishing or sending something: a Yes / No card each. */
   confirms?: AssistantConfirm[];
-  /** A user message's attachments as shown in the chat: pictures by name (served by GET /api/assistant/images/:id), pastes by name. */
+  /**
+   * Pictures by name (served by GET /api/assistant/images/:id): a user message's attachments, shown small; a reply's own
+   * finished pictures (show_picture), shown at the chat's width with a Download each. `pasted`: a user message's pastes by name.
+   */
   images?: Array<{ id: string; name: string }>;
   pasted?: string[];
   /** Videos and recordings sent with a user message (api/assistant-files.ts), by name; `uploading` until the file is in. */
