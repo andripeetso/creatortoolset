@@ -3,7 +3,7 @@ import { Film, Magnet, MoveHorizontal, Pause, Play, Plus, Redo2, Repeat, Scissor
 import { Slider } from "@/components/ui/slider";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
-import { piecesOf, togglePiece, trimOf, type Piece, type ScreenEvents, type ScreenLook, type Zoom } from "@/lib/screen-recording";
+import { joinAt, piecesOf, togglePiece, trimOf, type Piece, type ScreenEvents, type ScreenLook, type Zoom } from "@/lib/screen-recording";
 import { TimelineFrame } from "@/components/timeline/TimelineFrame";
 import { clock, dragTrim, dragZoom, zoomSlot, type ZoomGrip } from "@/lib/screen-timeline";
 import { SNAP_PX, snapDelta } from "@/lib/clip-drag";
@@ -38,7 +38,7 @@ function drag(e: ReactPointerEvent<HTMLElement>, move: (dx: number, clientX: num
  * Under the picture: play, the clock, undo, and the recording as two tracks. The top one is the recording itself:
  * drag anywhere on it to move through it, drag its ends to cut the start and the end off. Split (S) slices it at the
  * playhead; a part pressed is picked, and Delete takes it out (it is skipped when it plays and left out of the video)
- * or puts it back. The lower one holds the
+ * or puts it back; a right click on a part joins it with a neighbour again. The lower one holds the
  * zooms: press an empty stretch to add one, drag one to move it, drag its ends to make it longer or shorter.
  * The time axis is the one Review's timeline has (lib/use-time-axis.ts): the whole recording fits at first; the slider,
  * = and -, ⌥ + scroll and a pinch zoom about the playhead, ⌘ + scroll goes left and right, \ fits it again.
@@ -92,7 +92,10 @@ export function Timeline({
   const sliced = pieces.length > 1;
   const slice = picked === null && sliced ? pieces.find((p) => p.start === sliceAt) : undefined;
   const [menuAt, setMenuAt] = useState(0);
-  const menuPiece = pieces.find((p) => menuAt >= p.start && menuAt < p.end);
+  const menuIndex = pieces.findIndex((p) => menuAt >= p.start && menuAt < p.end);
+  const menuPiece = pieces[menuIndex];
+  /** The neighbour a part can be joined with: the same as it (both kept, or both taken out), so only a split lies between. */
+  const joins = (i: number) => (menuPiece && pieces[i]?.cut === menuPiece.cut ? pieces[i] : undefined);
   /** The only part still kept is never taken out. */
   const canToggle = (p: Piece | undefined): p is Piece => !!p && (p.cut || pieces.some((o) => !o.cut && o !== p));
   const splitAt = (t: number) => {
@@ -370,6 +373,12 @@ export function Timeline({
               <ContextMenuItem disabled={!canToggle(menuPiece)} onClick={() => toggle(menuPiece)}>
                 {menuPiece?.cut ? "Put this part back" : "Take this part out"}
               </ContextMenuItem>
+              {menuPiece && joins(menuIndex - 1) && (
+                <ContextMenuItem onClick={() => change(joinAt(look, menuPiece.start))}>Join with the part before</ContextMenuItem>
+              )}
+              {menuPiece && joins(menuIndex + 1) && (
+                <ContextMenuItem onClick={() => change(joinAt(look, menuPiece.end))}>Join with the part after</ContextMenuItem>
+              )}
             </ContextMenuContent>
             </ContextMenu>
 

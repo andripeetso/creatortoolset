@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, shadowOf, smoothPointer, sideRects, trimOf, keptParts, keptBefore, piecesOf, togglePiece, type ScreenEvents, type ScreenLook } from "./screen-recording";
+import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, shadowOf, smoothPointer, sideRects, trimOf, keptParts, keptBefore, piecesOf, togglePiece, joinAt, type ScreenEvents, type ScreenLook } from "./screen-recording";
 
 const events: ScreenEvents = {
   v: 1,
@@ -151,6 +151,9 @@ describe("screen recording", () => {
     expect(togglePiece({ cuts }, cut)).toEqual([]);
     // a part out from under one of two cut slices leaves the other out
     expect(togglePiece({ cuts: [{ start: 3, end: 10 }] }, { start: 6, end: 10, cut: true })).toEqual([{ start: 3, end: 6 }]);
+    // a split taken away: two kept parts are one again, and two parts taken out that met there are one
+    expect(piecesOf({ ...look, ...joinAt(look, 3) }, 15).map((p) => [p.start, p.end])).toEqual([[1, 6], [6, 10]]);
+    expect(joinAt({ cuts: [{ start: 3, end: 6 }, { start: 6, end: 8 }], splits: [3, 6, 8] }, 6)).toEqual({ cuts: [{ start: 3, end: 8 }], splits: [3, 8] });
     // both ends dragged inside a part taken out: all between them plays, and the timeline shows it kept
     const inside = { trim: { start: 3.5, end: 5.5 }, cuts: [{ start: 3, end: 6 }] };
     expect(keptParts(inside, 15)).toEqual([{ start: 3.5, end: 5.5 }]);

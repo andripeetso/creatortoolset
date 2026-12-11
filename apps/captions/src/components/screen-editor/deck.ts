@@ -33,6 +33,13 @@ export class Deck {
   private handing = false;
   /** Where the spare waits (the start of the kept part while it plays; where the showing one stands while it does not). */
   private parkAt = 0;
+  /** When a spare that is late began to be waited for (arrived); 0: none is. */
+  private waited = 0;
+  /** When the spare was started for a turn, and where it stood then. */
+  private began = 0;
+  private from = 0;
+  /** Seconds a started spare took to get going, the last time (until one has: a small file's, in the Mac's own WebKit). */
+  private lag = 0.03;
   private follow = 0;
   private renewing = 0;
   private muted: boolean;
@@ -139,6 +146,8 @@ export class Deck {
   private async settle() {
     const s = this.spare;
     if (this.handing || this.gone) return;
+    // one that has just handed over is loaded again by `renew`, a little later: not here, at once
+    if (s.played && this.renewing) return;
     if (s.played) this.load(s);
     await s.loaded;
     if (this.gone || this.handing || this.spare !== s || s.played) return;
@@ -203,10 +212,30 @@ export class Deck {
     return true;
   }
 
-  /** Starts the spare a little before the showing video ends (a video takes 0.1 to 0.4 s to get going). */
+  /**
+   * Starts the spare for a turn. It waits a run-up before the place it takes over at (`park`), and is started
+   * `lead` seconds before the showing video ends its part: it then plays up to that place unseen and unheard, and
+   * stands at it, already running, when the showing one is at its end. Measured in the Mac's own WebKit: a spare
+   * that waited at the place itself came in 175 to 195 ms past it.
+   */
   beginTurn() {
     this.handing = true;
+    this.waited = 0;
+    this.began = performance.now();
+    this.from = this.spare.el.currentTime;
     void this.spare.el.play().catch(() => {});
+  }
+
+  /** How long before the place it takes over at a spare is started: the run-up to `to`, and what it took to get going the last time. */
+  lead(to: number): number {
+    return Math.max(0, to - this.parkAt) + this.lag;
+  }
+
+  /** The started spare has run up to `to` and may take over; one that is not there in half a second takes over as it is. */
+  arrived(to: number): boolean {
+    if (!this.handing || this.spare.el.currentTime >= to - 0.004) return true;
+    this.waited ||= performance.now();
+    return performance.now() - this.waited > 500;
   }
 
   get turning(): boolean {
@@ -218,6 +247,9 @@ export class Deck {
     if (!this.handing) return;
     this.handing = false;
     const old = this.showing;
+    // what it took to get going: the time since it was started, less how far it has played (0.03 to 0.4 s)
+    const ran = this.spare.el.currentTime - this.from;
+    if (ran > 0) this.lag = Math.min(0.5, Math.max(0, (performance.now() - this.began) / 1000 - ran));
     this.on = 1 - this.on;
     this.applySound();
     old.el.pause();
@@ -231,7 +263,10 @@ export class Deck {
   private renew(slot: Slot) {
     window.clearTimeout(this.renewing);
     this.renewing = window.setTimeout(() => {
-      if (this.gone || this.showing === slot) return;
+      this.renewing = 0;
+      // not the one that is on, nor one already loaded again and started for the next turn (a part under 1.2 s:
+      // loading it then stopped the turn, and the playing with it)
+      if (this.gone || this.showing === slot || !slot.played) return;
       this.load(slot);
       void this.settle();
     }, 1200);

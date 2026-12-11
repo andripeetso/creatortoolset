@@ -7,6 +7,14 @@ import { jumpAt, playFrom } from "@/lib/screen-timeline";
 import { Deck } from "./deck";
 import { SoundPlayer } from "./sound";
 
+/** Seconds the spare video plays, unseen, before the place it takes over at (deck.beginTurn). */
+const RUN_UP = 0.5;
+/**
+ * How far the frame taken from a playing video is behind the video's own clock, in seconds. Measured in the Mac's
+ * own WebKit: 31 ms (17 to 48); in Chrome 16 ms. The picture changes parts this much after the clock and the sound do.
+ */
+const SHOWN_BEHIND = 0.03;
+
 type Path = [number, number, number][];
 
 /** The preview of the screen recording editor: the video, its picture on the canvas, and where it is in time. */
@@ -147,6 +155,8 @@ export function usePlayer(o: {
     target: null as number | null,
     /** It is playing as far as the person is concerned, while the videos are held for a jump or a takeover. */
     held: false,
+    /** The jump the spare was started for: from the end of the part `at` to `to`. */
+    turn: null as { at: number; to: number } | null,
     resume: 0,
     started: false,
     box: { w: 0, h: 0 },
@@ -377,20 +387,38 @@ export function usePlayer(o: {
       const running = (!v.paused && !v.ended) || deck.turning;
       const moving = running || s.held;
       const now = performance.now();
+      /** The moment the sound is at, and whether the picture stays as it is. */
+      let heard = t;
+      let wait = false;
       if (running && !s.held) {
         const cam = camera.current;
-        // where it jumps next: over a part taken out to the next kept one, or back to the first when it loops (jumpAt)
-        const { at, to, inCut } = jumpAt(keptParts(look, duration || v.duration || 0), t, loopRef.current);
+        // where it jumps next: over a part taken out to the next kept one, or back to the first when it loops (jumpAt).
+        // With the spare started, the jump is made by what is on the screen, which is SHOWN_BEHIND the video's clock.
+        const shown = deck.turning ? t - SHOWN_BEHIND : t;
+        const { at, to, inCut } = jumpAt(keptParts(look, duration || v.duration || 0), shown, loopRef.current);
         if (to !== null) {
-          deck.park(to);
-          cam?.park(to);
-          // a video takes a moment to get going: the spare is started a little before the end, and takes over at it
-          if (!deck.turning && !inCut && t >= at - 0.25 && deck.canTurn()) {
+          // A video takes a moment to get going. The spare waits a run-up before the place it takes over at and
+          // is started that much, and what it takes to get going, before this one's part ends (deck.lead): it stands
+          // at that place, running, when this one is at its end.
+          const from = Math.max(0, to - RUN_UP);
+          deck.park(from);
+          cam?.park(from);
+          if (!deck.turning && !inCut && t >= at - 0.01 - deck.lead(to) && deck.canTurn()) {
             deck.beginTurn();
             if (cam?.canTurn()) cam.beginTurn();
+            s.turn = { at, to };
           }
-          if (t >= at - 0.04 || v.ended) {
-            if (deck.turning) {
+          // The sound goes on through the jump: what follows `to` is heard from the moment this part ends, by this
+          // video's clock. The picture, which is behind the clock, still shows this part's last frames then.
+          const turn = deck.turning ? s.turn : null;
+          if (turn && t < turn.at) sound.current?.plan(turn.at, turn.to);
+          else if (turn) heard = turn.to + (t - turn.at);
+          // at the end of the part, a frame before it (in a part taken out `at` is where it stands: at once)
+          if (shown >= at - 0.02 || v.ended) {
+            if (deck.turning && !deck.arrived(to + SHOWN_BEHIND)) {
+              // the spare is late: the picture stays on this part's last frame until it is there
+              wait = true;
+            } else if (deck.turning) {
               deck.finishTurn();
               if (cam?.turning) cam.finishTurn();
               else if (cam) {
@@ -399,6 +427,10 @@ export function usePlayer(o: {
               }
               v = deck.el;
               t = v.currentTime;
+              heard = t;
+              // A video nobody has drawn hands over a frame from a moment ago the first time it is (Chrome renews
+              // such a video's picture four times a second): its frame is taken once here, unseen, and again to draw.
+              s.reader?.take(v);
               s.fresh = true;
             } else {
               // no spare ready (a kept part shorter than a video takes to load): held, moved, played again
@@ -413,9 +445,12 @@ export function usePlayer(o: {
         } else if (t >= at - 0.03) pause();
         if (t !== s.takenAt && now - s.takenWhen >= 12) s.fresh = true;
       }
-      sound.current?.follow(running && !s.held, t);
+      // the sound goes with the video that is on, or past a planned jump with what follows it
+      sound.current?.follow(running && !s.held && !(heard === t && (v.paused || v.ended)), heard);
 
-      if (s.dirty || moving) {
+      if (wait) {
+        // nothing new is drawn and the time stands
+      } else if (s.dirty || moving) {
         if (paint(s.target ?? t, false)) {
           s.dirty = false;
           s.settle = moving ? 0 : now + 160;

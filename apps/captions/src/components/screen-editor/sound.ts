@@ -16,7 +16,7 @@ const CLOSE = 0.045; // apart by more than this then: the sound starts again (a 
  * video element plays only the file's first sound track (measured in the Mac's own WebKit: turning its tracks on and
  * off changes nothing that is heard), and a voice recorded on one channel of an audio interface in one ear.
  * It follows the picture's clock (`follow`, every screen refresh), so play, pause, a jump, the loop and the trim all
- * come to it the same way. `works` is false where the sound cannot be played like this (no Web Audio, a sound track
+ * come to it the same way; a jump the player knows of ahead is told to it (`plan`), and the sound goes on through it. `works` is false where the sound cannot be played like this (no Web Audio, a sound track
  * this browser cannot decode): the video then plays its own first track, as before.
  */
 export class SoundPlayer {
@@ -31,6 +31,13 @@ export class SoundPlayer {
   private run = 0;
   /** Where the sound is: the picture's time `media` is heard at the context's time `at`. */
   private started: { media: number; at: number } | null = null;
+  /** After a jump that is known ahead (`plan`): the same for what follows it, until the jump's moment has come. */
+  private next: { media: number; at: number } | null = null;
+  /** And for what was heard before the jump, for a moment after it (`until`, the context's time). */
+  private was: { media: number; at: number; until: number } | null = null;
+  /** The sound being made: it ends at `until` (the context's time) once a jump is planned. `then`: what follows it. */
+  private now = { until: Infinity };
+  private then: { until: number } | null = null;
   /** When to line the sound up with the picture once more (the context's time; 0: not to). */
   private recheck = 0;
   private playing = new Set<AudioBufferSourceNode>();
@@ -99,7 +106,17 @@ export class SoundPlayer {
       return;
     }
     if (this.started) {
-      const apart = Math.abs(this.started.media + (ctx.currentTime - this.started.at) - t);
+      const off = (m: { media: number; at: number } | null) => (m ? Math.abs(m.media + (ctx.currentTime - m.at) - t) : Infinity);
+      // Around a planned jump the sound and the picture do not jump in the same instant (they may be up to CLOSE
+      // apart): the picture's time goes by the sound of whichever side of the jump it is on.
+      if (this.was && ctx.currentTime >= this.was.until) this.was = null;
+      const apart = Math.min(off(this.started), off(this.next), off(this.was));
+      if (this.next && ctx.currentTime >= this.next.at) {
+        this.was = { ...this.started, until: ctx.currentTime + SLIP };
+        this.started = this.next;
+        this.now = this.then ?? this.now;
+        this.next = this.then = null;
+      }
       // a video that was just told to play takes a moment to move: once it does, the sound is lined up again
       const settled = this.recheck > 0 && ctx.currentTime >= this.recheck;
       if (settled) this.recheck = 0;
@@ -107,6 +124,37 @@ export class SoundPlayer {
       return this.start(t, !settled);
     }
     this.start(t, true);
+  }
+
+  /**
+   * The picture will go from `at` to `to` without stopping (a part taken out is passed, the loop turns): the sound
+   * made so far ends at `at`, and what follows `to` is made ready to be heard from that very moment. A jump that is
+   * not planned is a new start, heard LEAD later: the first 0.15 s after every cut was silent.
+   */
+  plan(at: number, to: number) {
+    const ctx = this.ctx;
+    if (!this.ready || !ctx || !this.started) return;
+    // The sound has just made a jump and the picture has not quite yet: it is that jump being told again, which is
+    // done (counted from where the sound now is, it would be planned a whole round ahead).
+    if (this.was && ctx.currentTime < this.was.until) return;
+    const when = this.started.at + (at - this.started.media);
+    if (this.next) {
+      // planned already; another jump than the one planned: the sound starts anew at the picture, as for any jump
+      if (Math.abs(this.next.media - to) > 0.001 || Math.abs(this.next.at - when) > 0.02) this.stop();
+      return;
+    }
+    if (when - ctx.currentTime < 0.05) return; // too near to make: it is a new start
+    this.next = { media: to, at: when };
+    this.now.until = when;
+    for (const s of this.playing) {
+      try {
+        s.stop(when);
+      } catch {
+        // ended already
+      }
+    }
+    this.then = { until: Infinity };
+    void this.make(this.run, to, when, this.then);
   }
 
   private start(t: number, recheck: boolean) {
@@ -119,10 +167,11 @@ export class SoundPlayer {
     const media = t + LEAD;
     const at = ctx.currentTime + LEAD;
     this.started = { media, at };
-    void this.make(run, media, at);
+    this.now = { until: Infinity };
+    void this.make(run, media, at, this.now);
   }
 
-  private async make(run: number, media: number, at: number) {
+  private async make(run: number, media: number, at: number, part: { until: number }) {
     const ctx = this.ctx;
     if (!ctx) return;
     const all = await this.tracks;
@@ -133,15 +182,15 @@ export class SoundPlayer {
       sound?.close();
       return;
     }
-    this.readers = [voice, sound].filter((r): r is NonNullable<typeof r> => !!r);
+    this.readers.push(...[voice, sound].filter((r): r is NonNullable<typeof r> => !!r));
     const mono = new VoiceMono();
     const n = Math.round(CHUNK * RATE);
     for (let i = 0; run === this.run; i++) {
       const from = media + i * CHUNK;
       if (from > this.length() + 0.5) break;
       const when = at + i * CHUNK;
-      while (run === this.run && when - ctx.currentTime > AHEAD) await new Promise((r) => setTimeout(r, 100));
-      if (run !== this.run) break;
+      while (run === this.run && when < part.until && when - ctx.currentTime > AHEAD) await new Promise((r) => setTimeout(r, 100));
+      if (run !== this.run || when >= part.until) break;
       const parts: [AudioNode | null, Float32Array[]][] = [];
       if (voice) parts.push([this.voiceGain, [mono.mix(await voice.reader.read(from, n, RATE))]]);
       if (sound) parts.push([this.soundGain, await sound.reader.read(from, n, RATE)]);
@@ -157,6 +206,7 @@ export class SoundPlayer {
         const late = ctx.currentTime - when;
         if (late >= CHUNK) continue;
         source.start(Math.max(when, ctx.currentTime), Math.max(0, late));
+        if (part.until < Infinity) source.stop(part.until);
         this.playing.add(source);
         source.onended = () => this.playing.delete(source);
       }
@@ -165,7 +215,7 @@ export class SoundPlayer {
 
   private stop() {
     this.run++;
-    this.started = null;
+    this.started = this.next = this.then = this.was = null;
     this.recheck = 0;
     this.playing.forEach((s) => {
       try {

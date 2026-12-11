@@ -389,6 +389,21 @@ export function togglePiece(look: Pick<ScreenLook, "cuts">, piece: Piece): Span[
 }
 
 /**
+ * The look without the slice at `edge`: its split goes, and two parts taken out that met there are one. For an edge
+ * with the same on both sides (kept and kept, out and out): where a kept part meets one taken out, that is the edge.
+ */
+export function joinAt(look: Pick<ScreenLook, "cuts" | "splits">, edge: number): { cuts: Span[]; splits: number[] } {
+  const here = (t: number) => Math.abs(t - edge) < 0.001;
+  const cuts: Span[] = [];
+  for (const c of [...(look.cuts ?? [])].sort((a, b) => a.start - b.start)) {
+    const last = cuts[cuts.length - 1];
+    if (last && here(last.end) && here(c.start)) last.end = c.end;
+    else cuts.push({ ...c });
+  }
+  return { cuts, splits: (look.splits ?? []).filter((t) => !here(t)) };
+}
+
+/**
  * The zooms a new recording opens with.
  * - Where you clicked: presses and releases less than 5 s apart share one zoom, from just before the first to 2.5 s
  *   after the last, aimed at the middle of the presses (with "follow the clicks" on, the view then moves on to a

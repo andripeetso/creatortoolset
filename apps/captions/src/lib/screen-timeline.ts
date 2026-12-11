@@ -64,7 +64,8 @@ export function playFrom(parts: Span[], t: number): number | null {
  * stops there. `inCut`: it stands in a part taken out (or before the first kept one) and goes at once.
  */
 export function jumpAt(parts: Span[], t: number, loop: boolean): { at: number; to: number | null; inCut: boolean } {
-  const i = parts.findIndex((p) => t < p.end - 0.04);
+  // a part is left a frame before its end: what the screen shows next is then the next part's first frame
+  const i = parts.findIndex((p) => t < p.end - 0.02);
   if (i >= 0 && t < parts[i].start - 0.05) return { at: t, to: parts[i].start, inCut: true };
   const next = i >= 0 ? parts[i + 1] : undefined;
   return { at: (parts[i] ?? parts[parts.length - 1]).end, to: next ? next.start : loop ? parts[0].start : null, inCut: false };

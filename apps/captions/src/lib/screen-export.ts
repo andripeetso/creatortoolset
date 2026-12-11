@@ -2,9 +2,9 @@ import {
   ALL_FORMATS,
   AppendOnlyStreamTarget,
   AudioSample,
+  AudioSampleSource,
   BlobSource,
   BufferTarget,
-  Conversion,
   Input,
   Mp4OutputFormat,
   Output,
@@ -13,6 +13,9 @@ import {
   UrlSource,
   VideoSample,
   VideoSampleSink,
+  VideoSampleSource,
+  canEncodeAudio,
+  canEncodeVideo,
   type StreamTargetChunk,
   type Target,
 } from "mediabunny";
@@ -26,7 +29,8 @@ import { frameReader } from "./frame-reader";
  * The recording with its look (zooms, pointer, background), made in this browser from the file as uploaded, at
  * `width`×`height`. The first sound track (the voice) comes along. `cameraUrl` is the camera file (same clock: its
  * t=0 is the screen's t=0); its frames are drawn over the picture. `parts` keeps only those parts of the recording
- * (seconds, in order), one after the other; the look's times stay the recording's own. Returns the MP4.
+ * (seconds, in order), one after the other; the look's times stay the recording's own. Only those parts are read:
+ * what was taken out between them is not decoded, so the video of half a recording takes half as long. Returns the MP4.
  * The sound is the editor's mix (lib/screen-sound.ts): the voice in both ears and the sound the Mac or the device
  * played, each as the look's switches say; none at all when both are off or none was recorded.
  * `alpha` (a look with no background) makes the file the Mac app turns into a see-through video instead: each frame
@@ -311,9 +315,10 @@ export async function renderScreenVideo(opts: {
   let lastMark = -1;
   const readers: { reader: TrackReader; close: () => void }[] = [];
   let completed = false;
+  let started = false;
   try {
     camera = cameraInput ? await cameraSource(cameraInput) : null;
-    // the sound: what is heard is read from its own track and mixed; the conversion's own sound track only times it
+    // the sound: what is heard is read from its own track and mixed
     const heard = heardTracks(look, events);
     const audioTracks = await input.getAudioTracks();
     const open = async (n: number | null) => {
@@ -326,26 +331,29 @@ export async function renderScreenVideo(opts: {
     const soundReader = await open(heard.sound);
     const voice = new VoiceMono();
     const RATE = 48_000;
-    const conversion = await Conversion.init({
-      input,
-      output,
-      tracks: "primary",
-      showWarnings: false,
-      trim,
-      video: {
-        codec: "avc",
-        // the packed picture is read once more by the app and thrown away: more bits, so its matte comes through clean
-        quality: new Quality({
-          bitrate: packing ? packing.width * packing.height * 8 : opts.bitrate ?? exportBitrate(width, height, opts.fps),
-          bitrateMode: "variable",
-        }),
+    const track = await input.getPrimaryVideoTrack();
+    // the packed picture is read once more by the app and thrown away: more bits, so its matte comes through clean
+    const quality = new Quality({
+      bitrate: packing ? packing.width * packing.height * 8 : opts.bitrate ?? exportBitrate(width, height, opts.fps),
+      bitrateMode: "variable",
+    });
+    const reason = !track || !(await track.canDecode())
+      ? "undecodable_source_codec"
+      : (await canEncodeVideo("avc", { width: canvas.width, height: canvas.height, quality })) ? null : "no H.264 encoder";
+    if (!track || reason) throw new Error(`This browser can't make the video (${reason})`);
+    // The frames go to the encoder on the frame rate's own marks: between two that are read (a screen that stood
+    // still, a part taken out) the one before is handed over again, so `process` sees every mark of the video.
+    const video = new VideoSampleSource({
+      codec: "avc",
+      quality,
+      sizeChangeBehavior: "passThrough",
+      transform: {
         frameRate: fps,
-        forceTranscode: true,
         processedWidth: canvas.width,
         processedHeight: canvas.height,
         process: async (sample) => {
           // the browser may close a frame image in the next microtask, so both images are taken right before drawing
-          // a trimmed conversion hands over frames timed from the cut; the look and the camera go by the recording's time
+          // the frames come timed from the first part's start; the look and the camera go by the recording's time
           const t = sample.timestamp + cut;
           if (!kept(t)) return null;
           // The file counts the video's time in frames (60 marks a second at 60): a frame stands on the mark nearest
@@ -391,55 +399,79 @@ export async function renderScreenVideo(opts: {
           return new VideoSample(canvas, { timestamp: mark / fps, duration: sample.duration });
         },
       },
-      audio:
-        voiceReader || soundReader
-          ? {
-              codec: "aac",
-              sampleRate: RATE,
-              forceTranscode: true,
-              processedNumberOfChannels: 2,
-              processedSampleRate: RATE,
-              process: async (sample) => {
-                // a trimmed conversion hands over sound timed from the cut, like its frames
-                const from = sample.timestamp + cut;
-                const to = from + sample.numberOfFrames / RATE;
-                sample.close();
-                // the stretches of it in kept parts, each read and mixed on its own and placed where its part lands
-                const spans = parts ? parts.map((p) => ({ start: Math.max(from, p.start), end: Math.min(to, p.end) })).filter((p) => p.end > p.start) : [{ start: from, end: to }];
-                const out: AudioSample[] = [];
-                for (const span of spans) {
-                  const n = Math.round((span.end - span.start) * RATE);
-                  if (n <= 0) continue;
-                  const said = voiceReader ? voice.mix(await voiceReader.read(span.start, n, RATE)) : null;
-                  const played = soundReader ? await soundReader.read(span.start, n, RATE) : null;
-                  const [left, right] = stereoMix(said, played, n);
-                  const data = new Float32Array(n * 2);
-                  data.set(left, 0);
-                  data.set(right, n);
-                  out.push(new AudioSample({ data, format: "f32-planar", numberOfChannels: 2, sampleRate: RATE, timestamp: outAt(span.start) }));
-                }
-                return out.length ? out : null;
-              },
-            }
-          : { discard: true },
     });
-    if (!conversion.isValid || !conversion.utilizedTracks.some((t) => t.isVideoTrack())) {
-      throw new Error(`This browser can't make the video (${conversion.discardedTracks.map((d) => d.reason).join(", ") || "no H.264 encoder"})`);
+    output.addVideoTrack(video, { frameRate: fps });
+    const audio =
+      (voiceReader || soundReader) && (await canEncodeAudio("aac", { numberOfChannels: 2, sampleRate: RATE }))
+        ? new AudioSampleSource({ codec: "aac", quality: new Quality("high") })
+        : null;
+    if (audio) output.addAudioTrack(audio);
+    const stopped = () => {
+      if (opts.signal?.aborted) throw new Error("The export was cancelled");
+    };
+    stopped();
+    await output.start();
+    started = true;
+    const frames = new VideoSampleSink(track);
+    const length = parts ? keptBefore(parts, Infinity) : await input.computeDuration();
+    // The sound is handed to the encoder in blocks of one AAC frame, filled across the parts: the Mac's WebKit times
+    // each packet of the file by the samples it was handed, so blocks of any other size made packets of uneven length.
+    const BLOCK = 1024;
+    const block = new Float32Array(BLOCK * 2); // the left ear's samples, then the right's
+    let filled = 0;
+    let handed = 0; // the video's sound so far, in its frames
+    const hand = async () => {
+      if (!audio || !filled) return;
+      const data = new Float32Array(filled * 2);
+      data.set(block.subarray(0, filled), 0);
+      data.set(block.subarray(BLOCK, BLOCK + filled), filled);
+      const mixed = new AudioSample({ data, format: "f32-planar", numberOfChannels: 2, sampleRate: RATE, timestamp: handed / RATE });
+      handed += filled;
+      filled = 0;
+      await audio.add(mixed);
+      mixed.close();
+    };
+    for (const part of parts ?? [{ start: 0, end: Infinity }]) {
+      let heardHere = 0;
+      /** This part's sound up to the recording's `until`, mixed and placed where the part lands in the video. */
+      const soundTo = async (until: number) => {
+        for (let n; audio && (n = Math.min(BLOCK - filled, Math.round((until - part.start) * RATE) - heardHere)) > 0; heardHere += n) {
+          const at = part.start + heardHere / RATE;
+          const said = voiceReader ? voice.mix(await voiceReader.read(at, n, RATE)) : null;
+          const played = soundReader ? await soundReader.read(at, n, RATE) : null;
+          const [left, right] = stereoMix(said, played, n);
+          block.set(left, filled);
+          block.set(right, BLOCK + filled);
+          filled += n;
+          if (filled === BLOCK) await hand();
+        }
+      };
+      let seen = part.start; // how far this part's picture has come, in the recording's time
+      for await (const sample of frames.samples(part.start, part.end)) {
+        try {
+          stopped();
+          seen = Math.min(part.end, sample.timestamp + sample.duration);
+          // timed from the first part's start, as `process` reads it; the frame on show where the part begins begins there
+          sample.setTimestamp(Math.max(sample.timestamp, part.start) - cut);
+          await video.add(sample);
+        } finally {
+          sample.close();
+        }
+        // the sound keeps up with the picture, so neither waits in memory for the other
+        await soundTo(seen);
+        opts.onProgress(Math.min(1, outAt(seen) / length));
+      }
+      // before a part taken out the picture holds its last frame to the part's end: the sound runs that far too
+      await soundTo(part.end < Infinity && part !== parts?.[parts.length - 1] ? part.end : seen);
     }
-    if (opts.signal?.aborted) throw new Error("The export was cancelled");
-    const onAbort = () => void conversion.cancel();
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      conversion.onProgress = opts.onProgress;
-      await conversion.execute();
-    } finally {
-      opts.signal?.removeEventListener("abort", onAbort);
-    }
-    if (opts.signal?.aborted) throw new Error("The export was cancelled");
+    await hand(); // what is left of the last block
+    stopped();
+    await output.finalize();
     const blob = await exportTarget.result();
     completed = true;
     return blob;
   } finally {
+    if (!completed && started) await output.cancel().catch(() => {});
     if (!completed) await exportTarget.cleanup();
     readers.forEach((r) => r.close());
     reader?.dispose();
@@ -450,20 +482,29 @@ export async function renderScreenVideo(opts: {
 }
 
 /**
- * The camera's frames by time, read forward once: each call advances the decoder only as far as the requested time
- * (no seeking). Holds the current and the next frame; each frame is closed when passed. Returns null when the file
+ * The camera's frames by time, read forward: each call advances the decoder only as far as the requested time, and
+ * starts it again there when that is far on. Holds the current and the next frame; each frame is closed when passed. Returns null when the file
  * has no video track or the browser can't decode it.
  */
 async function cameraSource(input: Input) {
   const track = await input.getPrimaryVideoTrack();
   if (!track || !(await track.canDecode())) return null;
   const sink = new VideoSampleSink(track);
-  const it = sink.samples();
+  let it = sink.samples();
   let current: VideoSample | null = null;
   let next: VideoSample | null = (await it.next()).value ?? null;
   return {
     /** The camera frame at t (or the last one before it); the caller takes its image right away. */
     async at(t: number): Promise<VideoSample | null> {
+      // far on (a part taken out was passed): read from there, not through all that lies between
+      if (next && t - next.timestamp > 1) {
+        await it.return(undefined);
+        current?.close();
+        next.close();
+        current = null;
+        it = sink.samples(t);
+        next = (await it.next()).value ?? null;
+      }
       while (next && next.timestamp <= t) {
         current?.close();
         current = next;

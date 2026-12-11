@@ -53,7 +53,8 @@ describe("screen timeline", () => {
     // playing: the first part runs to 3 and goes on at 6, looping or not
     expect(jumpAt(parts, 2, false)).toEqual({ at: 3, to: 6, inCut: false });
     // found past a kept part's end or before the first: on at once
-    expect(jumpAt(parts, 2.97, false)).toEqual({ at: 2.97, to: 6, inCut: true });
+    expect(jumpAt(parts, 2.97, false)).toEqual({ at: 3, to: 6, inCut: false });
+    expect(jumpAt(parts, 2.99, false)).toEqual({ at: 2.99, to: 6, inCut: true });
     expect(jumpAt(parts, 0.5, true)).toEqual({ at: 0.5, to: 1, inCut: true });
     // the last part stops at its end, or goes round to the first
     expect(jumpAt(parts, 8, false)).toEqual({ at: 10, to: null, inCut: false });
