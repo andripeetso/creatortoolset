@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { createPortal } from "react-dom";
 import { Loader2, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { openActivity } from "@/components/HomeActivity";
 import { cn } from "@/lib/utils";
 import {
   alphaFileName,
@@ -510,6 +511,7 @@ export function ScreenRecordingEditor({
       }
     });
     if (!started && a?.before) tellRecorder("save-drop");
+    if (started && embedded) openActivity();   // the one place it is followed and stopped from now on
   };
 
   // no background (only where the see-through video can be made): one way out, at 1080p
@@ -530,7 +532,9 @@ export function ScreenRecordingEditor({
         </span>
       )}
       {extra}
-      {making ? (
+      {/* covering the window (Review), the top bar's Activity is behind it: how far the export is stands here. In a
+          page's own bar Activity beside it says so, and Export waits */}
+      {making && !embedded ? (
         <>
           <span className="flex items-center gap-1.5 text-sm text-zinc-300" title="Keeps exporting in the background if you leave this page">
             <Loader2 className="size-4 animate-spin" /> {making.step} {making.pct}%
@@ -543,8 +547,8 @@ export function ScreenRecordingEditor({
         <>
           <Button
             size="sm"
-            disabled={!look || !!otherExport}
-            title={otherExport ? `Wait for “${otherExport.title}” to finish exporting` : undefined}
+            disabled={!look || !!activeJob}
+            title={otherExport ? `Wait for “${otherExport.title}” to finish exporting` : making ? "Exporting: it is in Activity, and goes on if you leave this page" : undefined}
             onClick={() => setExporting(true)}
             className="bg-violet-600 text-white hover:bg-violet-500"
           >

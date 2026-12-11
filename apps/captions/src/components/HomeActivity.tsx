@@ -1,5 +1,5 @@
 import { useCachedLoad } from "@/lib/local-cache";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Link, useLocation, useNavigate } from "react-router";
 import { Check, CircleAlert, Download, Eye, Hourglass, Inbox, KeyRound, Library, Loader2, MessageSquare, Monitor, Pause, X, type LucideIcon } from "lucide-react";
@@ -383,6 +383,23 @@ export function useRunning(me: Me | null): Record<string, Chip> {
   return runningByTile(server, canUse(me, "workshop") ? writing : 0, screenExport, ws);
 }
 
+/**
+ * What the Activity button says while something exports (it is then a pill): a screen recording's own step and how far
+ * it is, the AI Editor's and Caption Studio's exports as one figure, both counted together. Null: nothing exports. Pure.
+ */
+export function exportPillText(jobs: Pick<ExportJob, "status" | "progress">[], screen?: Pick<ScreenExportJob, "step" | "pct"> | null): string | null {
+  const parts = [...jobs.map((j) => j.progress), ...(screen ? [screen.pct / 100] : [])];
+  if (!parts.length) return null;
+  if (screen && parts.length === 1) return `${screen.step} ${screen.pct}%`;
+  const many = parts.length > 1 ? ` · ${parts.length}` : "";
+  if (!screen && !jobs.some((j) => j.status === "running")) return many ? `Exporting${many}` : "Exporting…";
+  return `Exporting ${Math.round((parts.reduce((a, p) => a + p, 0) / parts.length) * 100)}%${many}`;
+}
+
+const OPEN_ACTIVITY = "activity:open";
+/** Opens the Activity list in the top bar, so work just started (an export) is seen where it is followed and stopped. */
+export const openActivity = () => window.dispatchEvent(new Event(OPEN_ACTIVITY));
+
 /** Top bar Activity list: an icon (or pill while exporting) that turns while something runs and counts what waits on you. */
 export function HomeActivity({ compact = false }: { compact?: boolean } = {}) {
   const me = useMe();
@@ -413,6 +430,15 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
   const dismissedExports = useExports((s) => s.dismissed);
   const [savedLibrary, setSavedLibrary] = useState<Record<string, "saving" | "saved" | "already">>({});
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  // openActivity: only the button on screen answers (chat mode hides the page's own and shows one under the chats)
+  useEffect(() => {
+    const on = () => {
+      if (trigger.current?.getClientRects().length) setOpen(true);
+    };
+    window.addEventListener(OPEN_ACTIVITY, on);
+    return () => window.removeEventListener(OPEN_ACTIVITY, on);
+  }, []);
 
   // this Mac's switch, read while the list is open (its last answer is kept for the badge)
   const bridge = useThisMac(open && hasThisMac());
@@ -458,14 +484,9 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
     },
   );
   const moving = running.some((l) => !l.reason);
-  const exportProgress = activeExports.length ? activeExports.reduce((a, j) => a + j.progress, 0) / activeExports.length : 0;
-  const hasRunningExport = activeExports.some((j) => j.status === "running");
-  const showExportPill = !compact && activeExports.length > 0;
-  const exportPillText = hasRunningExport
-    ? `Exporting ${Math.round(exportProgress * 100)}%${activeExports.length > 1 ? ` · ${activeExports.length}` : ""}`
-    : activeExports.length > 1
-      ? `Exporting · ${activeExports.length}`
-      : "Exporting…";
+  // one mark for an export, this button itself: never a pill of its own beside it
+  const pillText = compact ? null : exportPillText(activeExports, screenExport);
+  const showExportPill = pillText !== null;
 
   const label = [
     "Activity",
@@ -498,6 +519,7 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
     >
       <PopoverTrigger asChild>
         <button
+          ref={trigger}
           // in chat mode it stands under the chats, so the page's own bar leaves it out (index.css)
           data-activity
           title="Activity"
@@ -511,7 +533,7 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
           {showExportPill ? (
             <>
               <Loader2 className="h-3.5 w-3.5 shrink-0 motion-safe:animate-spin" />
-              <span className="hidden text-xs font-medium text-foreground sm:inline">{exportPillText}</span>
+              <span className="hidden max-w-56 truncate text-xs font-medium text-foreground sm:inline">{pillText}</span>
               {waiting.length > 0 && (
                 <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-semibold text-white">
                   {waiting.length > 9 ? "9+" : waiting.length}

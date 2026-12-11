@@ -1,7 +1,7 @@
 import { ImportIndicator } from "./ImportIndicator";
 import { Fragment, type ReactNode } from "react";
-import { Link, useLocation, useNavigate } from "react-router";
-import { Check, ChevronDown, ChevronRight, House, Loader2 } from "lucide-react";
+import { Link, useLocation } from "react-router";
+import { Check, ChevronDown, ChevronRight, House } from "lucide-react";
 import { HistoryArrows, HomeLink } from "@/components/HomeLink";
 import { ChatModeButton } from "@/components/assistant/ChatModeButton";
 import { ConnectionPill } from "@/components/ConnectionPill";
@@ -18,11 +18,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useMe } from "@/lib/auth";
 import { isPhoneHub, toolsetHomePath } from "@/lib/mobile";
-import { openInWorkspace } from "@/lib/page-workspace";
-import { useScreenExport } from "@/lib/screen-export-jobs";
 import { toolLayout, useOpenTool } from "@/lib/tools";
 import { cn } from "@/lib/utils";
-import { PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
 
 /**
  * The bar on top of every tool and Home: the logo home, the tool (a menu of every tool; its own entry goes back to its
@@ -89,7 +86,6 @@ export function AppBar({
         {/* the pill sits on the account button's corner on a phone, so it never takes the bar's room (PlanLimitPill) */}
         {account && (
           <span className="relative flex items-center gap-1.5 sm:gap-2">
-            <ScreenExportIndicator />
             <ImportIndicator />
             <ConnectionPill />
             <DefaultAiButton />
@@ -103,37 +99,6 @@ export function AppBar({
     {/* the page fades out directly under the bar once it has scrolled (index.css); below anything else that sticks */}
     <div aria-hidden data-appbar-fade className="fixed inset-x-0 top-[var(--bar-h)] z-[5] hidden sm:block" />
     </>
-  );
-}
-
-/** A screen recording export going on while the person is on another tool page (Home shows it in Activity, its own page in the editor bar). */
-function ScreenExportIndicator() {
-  const job = useScreenExport((s) => s.job);
-  const currentWs = useWorkspace((s) => s.currentProjectId);
-  const projects = useWorkspace((s) => s.projects);
-  const { pathname } = useLocation();
-  const navigate = useNavigate();
-  if (!job || pathname === "/" || pathname === job.href) return null;
-  const sameWorkspace = !job.workspace || job.workspace === currentWs;
-  const ws = job.workspace ? projects.find((p) => p.id === job.workspace) : undefined;
-  return (
-    <button
-      type="button"
-      role="status"
-      onClick={() => openInWorkspace(navigate, job.href, job.workspace)}
-      className="hidden max-w-[18rem] items-center gap-1.5 truncate rounded-full border px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground sm:inline-flex"
-      title={`${job.title}${ws ? ` (${ws.name})` : ""} — ${job.step} ${job.pct}%`}
-    >
-      <Loader2 className="size-3 shrink-0 animate-spin" />
-      {ws && !sameWorkspace && (
-        <>
-          <span className={`size-1.5 shrink-0 rounded-full ${PROJECT_COLORS[projectColor(ws, projects)].dot}`} />
-          <span className="max-w-[6rem] truncate">{ws.name}</span>
-          <span aria-hidden>·</span>
-        </>
-      )}
-      <span className="truncate">{job.step} {job.pct}%</span>
-    </button>
   );
 }
 

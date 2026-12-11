@@ -4,7 +4,7 @@ import type { ReviewAsset } from "@/lib/review";
 import type { ActivityRow } from "@contracts/activity";
 import type { ExportJob } from "@/lib/exports";
 import type { SessionSummary } from "@/lib/workshop-summary";
-import { activityLines, runningByTile, todoRows, withStatus } from "./HomeActivity";
+import { activityLines, exportPillText, runningByTile, todoRows, withStatus } from "./HomeActivity";
 
 const edit = (id: string, state: EditSummary["last"]): EditSummary => ({
   id,
@@ -170,6 +170,20 @@ describe("activityLines", () => {
     // zip exports skip Send to Media Library
     expect(exports[1]!.choices?.map((c) => c.label)).toEqual(["Download"]);
     expect(exports[0]!.dismiss?.label).toBe("Hide");
+  });
+});
+
+describe("exportPillText", () => {
+  const job = (status: ExportJob["status"], progress: number) => ({ status, progress });
+  const screen = { step: "Sending to the Media Library", pct: 40 };
+
+  it("says nothing with no export, a screen recording's own step alone, and one figure for several", () => {
+    expect(exportPillText([], null)).toBeNull();
+    expect(exportPillText([], screen)).toBe("Sending to the Media Library 40%");
+    expect(exportPillText([job("running", 0.2)], screen)).toBe("Exporting 30% · 2");
+    expect(exportPillText([job("running", 0.5)])).toBe("Exporting 50%");
+    expect(exportPillText([job("queued", 0)])).toBe("Exporting…");
+    expect(exportPillText([job("queued", 0), job("queued", 0)])).toBe("Exporting · 2");
   });
 });
 
