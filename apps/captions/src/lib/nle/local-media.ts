@@ -7,6 +7,7 @@ export type LocalMediaKind = "video" | "audio" | "image";
 
 export const LOCAL_PREFIX = "local_";
 
+// both lists are the Mac app's too (NativeEditorMedia.swift editorKinds): a kind added here and not there is MEDIA NOT FOUND in its editor
 const EXTRA_IMAGE_EXT = /\.(avif|bmp)$/i;
 const EXTRA_VIDEO_EXT = /\.(mts|m2ts|ts|mpe?g|wmv|flv|3gp)$/i;
 

@@ -1676,6 +1676,90 @@ final class NativeEditorBridgeTests: XCTestCase {
         bridge.terminateSynchronously()
     }
 
+    /// Two clips here and not allowed: the person is asked for the folder of the one nothing else plays (no server
+    /// copy), never for the one the server holds a copy of. A No leaves it unread; an Allow has it read where it is.
+    @MainActor
+    func testAsksForAFolderOnlyForAClipNothingElsePlays() async throws {
+        let dir = testFolder("native-editor-ask-access")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "native-editor-ask-access-\(UUID().uuidString)"
+        let savedDefaults = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        defer {
+            MediaFiles.defaults = savedDefaults
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        let only = dir.appendingPathComponent("Only/local.mp4"), held = dir.appendingPathComponent("Held/held.mp4")
+        for (url, bytes) in [(only, 512), (held, 256)] {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0x44, count: bytes).write(to: url)
+        }
+        let fake = FakeSite()
+        fake.answer = { req in
+            if req.method == "GET", req.path.hasPrefix("/api/library/media/"), req.path.hasSuffix("/play") { return (409, #"{"error":"Not ready"}"#) }
+            if req.method == "GET", req.path == "/api/editor/ed_ask/drafts/v1/native-bundle" {
+                return (200, #"""
+                {
+                  "editId": "ed_ask", "editName": "Tiny Acrobatics Edit", "draftName": "v1", "title": "Draft 1",
+                  "workspaceId": "tenant_1", "projectId": "proj_current", "readOnly": false,
+                  "draft": { "timeline": { "version": 1, "tracks": [], "sources": {
+                    "ver_only": { "versionId": "ver_only", "mediaKind": "video", "name": "local.mp4" },
+                    "ver_held": { "versionId": "ver_held", "mediaKind": "video", "name": "held.mp4" }
+                  } } },
+                  "versions": [{ "name": "v1", "title": "Draft 1", "active": true }],
+                  "takesIndex": [], "chatId": null, "libraries": [{ "id": "lib_1", "name": "Main Library" }]
+                }
+                """#)
+            }
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_1/places?") {
+                let versions: [String: Any] = [
+                    "ver_only": ["tries": [only.path], "bytes": 512, "proxy": NSNull()],
+                    "ver_held": ["tries": [held.path], "bytes": 256, "proxy": ["bytes": 10]],
+                ]
+                return (200, String(decoding: (try? JSONSerialization.data(withJSONObject: ["versions": versions])) ?? Data("{}".utf8), as: UTF8.self))
+            }
+            return (200, "{}")
+        }
+        // the system disk and, for a test folder on an external drive, that drive (its access panel opens at the drive)
+        let parts = dir.path.split(separator: "/")
+        let drive = parts.first == "Volumes" && parts.count > 1 ? [PlaceDisk(path: "/Volumes/\(parts[1])", key: "drive", name: String(parts[1]))] : []
+
+        /// Opens the edit in an editor of its own; the media it was handed, and what the person was asked for.
+        func opened(allow: Bool) async throws -> (media: [String: [String: Any]], asked: [String]) {
+            let token = try NativeEditorRPC.generateToken()
+            let control = MockControlServer(token: token) { _ in ["ok": true, "result": [:]] }
+            let bridge = NativeEditorBridge()
+            bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+            bridge.places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] + drive }, lookup: { _ in true })
+            bridge.deviceIdForServer = { _ in "dev_test_mac" }
+            let site = Site(base: fake.url, cookies: [])
+            bridge.getSite = { site }
+            bridge.getBaseURL = { fake.url }
+            var asked: [String] = []
+            bridge.askFolder = { folder, server in
+                asked.append(folder)
+                if allow { MediaFiles.allowRead(folder, server: server) }
+                return allow
+            }
+            bridge.attachForTesting(port: control.port, token: token)
+            let reply = await bridge.handleAsk(
+                #"native-editor:open:{"editId":"ed_ask","draftName":"v1","rect":{"visible":true,"x":0,"y":96,"width":1200,"height":700,"interactive":true,"holes":[]}}"#
+            )
+            XCTAssertEqual(reply["ok"] as? Bool, true)
+            bridge.stopPolling()
+            defer { bridge.terminateSynchronously() }
+            let call = try XCTUnwrap(control.calls.first { $0.method == "ct.session.open" })
+            return (call.params["mediaMap"] as? [String: [String: Any]] ?? [:], asked)   // none is handed over when nothing was read
+        }
+
+        let no = try await opened(allow: false)
+        XCTAssertEqual(no.asked.count, 1, "asked for the one clip nothing else plays, not for the one the server holds")
+        XCTAssertNil(no.media["ver_only"])
+        let yes = try await opened(allow: true)
+        XCTAssertEqual(yes.asked.count, 1)
+        XCTAssertNotNil(yes.media["ver_only"]?["file_path"])
+    }
+
     @MainActor
     func testProvidedBundleEnforcesWorkspaceIsolationAndLocalStagedWakesAwayShare() async throws {
         let dir = testFolder("native-editor-ws-iso")

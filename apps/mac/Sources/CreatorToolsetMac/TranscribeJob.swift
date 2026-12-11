@@ -95,8 +95,10 @@ struct TranscribeJob {
                 let audio = try api.get(base, tries: 2, timeout: 600)
                 if audio.status == 401 { return (.gone, false) }
                 guard audio.status == 200 else {
-                    // here and not allowed: the server has no file to hand over either, so say what stands in the way
-                    if let path = step.options["path"], FileManager.default.fileExists(atPath: path), case .status(403) = MediaFiles.gate(path, granted: granted) {
+                    // here and not allowed: the server has no file to hand over either, so say what stands in the way. Only
+                    // for a file of the size the server names, as the place check answers: a path alone is told nothing
+                    if let path = step.options["path"], let bytes = Int64(step.options["bytes"] ?? ""), Self.size(path) == bytes,
+                       case .status(403) = MediaFiles.gate(path, granted: granted) {
                         throw TranscribeRefused(why: "\(path) is not in a folder Creator Toolset was given on this Mac (dropped on its window or chosen).")
                     }
                     throw TranscribeRefused(why: "The recording could not be read from the server (HTTP \(audio.status)).")

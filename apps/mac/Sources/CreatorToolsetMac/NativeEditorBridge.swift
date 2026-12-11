@@ -375,6 +375,8 @@ final class NativeEditorBridge {
     var onShowMainWindow: (() -> Void)?
     /// The window's web view: the editor is drawn under it, where the page says its slot is.
     weak var webView: AppWebView?
+    /// Opens the window's access panel at a folder, for a server (TitleBar.swift allowFolder): whether one was allowed.
+    var askFolder: (@MainActor (_ folder: String, _ server: String) async -> Bool)?
     /// Folders the access panel was opened for already (askAccess).
     private var askedAccess = Set<String>()
     /// Overrideable cache root for tests.
@@ -1581,7 +1583,8 @@ final class NativeEditorBridge {
         // allowOwnFolders); then the person is asked for what is left, in the panel the page's player opens, so a clip
         // that is here is never only a MEDIA NOT FOUND slate. After each, what was refused is asked about again.
         for step in 0..<2 where !needsAccessByLib.isEmpty {
-            let folders = Set(needsAccessByLib.values.joined().compactMap { needsFolder[$0] })
+            // asked only for a clip nothing else plays: one the server holds a copy of opens with that, and no question
+            let folders = Set(needsAccessByLib.values.joined().compactMap { localOnly.contains($0) ? needsFolder[$0] : nil })
             let allowed = step == 0 ? await allowOwnFolders(site: site, device: device) : await askAccess(folders, server: serverKey)
             guard allowed else { continue }
             places.dropAnswers()
@@ -1601,14 +1604,14 @@ final class NativeEditorBridge {
         return (hints, localOnly)
     }
 
-    /// Asks for each folder in the window's access panel (TitleBar.swift allowFolder), once a folder while the app runs:
+    /// Asks for each folder in the window's access panel (`askFolder`), once a folder while the app runs:
     /// a No is not asked again at every drop or take. Whether any was allowed.
     private func askAccess(_ folders: Set<String>, server: String) async -> Bool {
         var any = false
         for folder in folders.sorted() where !askedAccess.contains(folder) {
-            guard let webView else { break }
+            guard let askFolder else { break }
             askedAccess.insert(folder)
-            if await withCheckedContinuation({ answer in webView.allowFolder(at: folder, server: server) { answer.resume(returning: $0) } }) { any = true }
+            if await askFolder(folder, server) { any = true }
         }
         return any
     }

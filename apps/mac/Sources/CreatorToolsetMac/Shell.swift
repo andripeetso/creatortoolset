@@ -229,6 +229,10 @@ final class Shell: NSObject, ObservableObject {
         nativeEditor.extraAllowedPaths = { [weak self, weak view] in
             ((self?.pickedFiles ?? []) + (view?.droppedPlaces ?? [])).map(\.path)
         }
+        nativeEditor.askFolder = { [weak view] folder, server in
+            guard let view else { return false }
+            return await withCheckedContinuation { answer in view.allowFolder(at: folder, server: server) { answer.resume(returning: $0) } }
+        }
         nativeEditor.dispatchEvent = { [weak self] detail in self?.pushNativeEditorEvent(detail) }
         nativeEditor.onShowMainWindow = { [weak self] in self?.showWindow() }
         nativeEditor.webView = view
