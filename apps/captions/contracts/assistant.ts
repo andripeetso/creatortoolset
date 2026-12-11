@@ -125,7 +125,8 @@ export interface AssistantMessage {
  */
 export interface AssistantWork {
   id: string;
-  kind: "workshop" | "edit" | "review" | "automation" | "link" | "notes" | "captions";
+  /** background: work the chat's AI left running on the user's computer when its reply ended (no page of its own: `href` is ""). */
+  kind: "workshop" | "edit" | "review" | "automation" | "link" | "notes" | "captions" | "background";
   title: string;
   href: string;
   /** stopped: it ended before it finished (a Stop, a cancel, a delete, a server restart), so nothing runs any more. */

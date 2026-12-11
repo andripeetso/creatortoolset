@@ -193,6 +193,16 @@ export function touchJobTokens(turn: string): void {
   for (const [k, v] of allJobs()) if (v.turn === turn) setJob(k, { ...v, expires: now + JOB_TOKEN_MS });
 }
 
+/**
+ * A chat's run that a Mac keeps past its reply (for work its AI left running) goes on using that reply's token. The
+ * tokens of `from` (the chat's earlier replies) become `to`'s, the reply being written now, and last as long as a new
+ * one: the tools the run calls then act for the reply that is open, not one that has ended.
+ */
+export function moveJobTokens(from: Set<string>, to: string): void {
+  const now = Date.now();
+  for (const [k, v] of allJobs()) if (from.has(v.turn) && v.expires > now) setJob(k, { ...v, turn: to, expires: now + JOB_TOKEN_MS });
+}
+
 /** The turn a job token was made for: the assistant's reply id (a scheduled run's reply too). */
 export const jobTurn = (authorization: string | undefined): string | null => jobOf(authorization)?.turn ?? null;
 

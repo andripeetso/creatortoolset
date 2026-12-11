@@ -1022,7 +1022,7 @@ final class RelayTests: XCTestCase {
             #"{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":0,"duration_api_ms":0,"num_turns":0,"total_cost_usd":0.0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{},"errors":["Not signed in. To authenticate without a browser, run:\n  grok login --device-code"],"session_id":""}"#,
         ]
         var stream = ClaudeStream(cwd: "/tmp/none")
-        for line in lines { XCTAssertEqual(stream.feed(line), line.contains(#""type":"result""#) ? [.result] : []) }
+        for line in lines { XCTAssertEqual(stream.feed(line), line.contains(#""type":"result""#) ? [.result] : [.turnStarted]) }
         let result = stream.result
         XCTAssertEqual(result?["is_error"] as? Bool, true)
         XCTAssertEqual(resultText(result ?? [:]), "Not signed in. To authenticate without a browser, run:\n  grok login --device-code")
@@ -1468,6 +1468,8 @@ final class RelayTests: XCTestCase {
         let askEnv = claudeEnv(base: ["PATH": "/usr/bin"], home: "", asks: true)
         XCTAssertNil(askEnv["CLAUDE_CODE_DISABLE_CLAUDE_MDS"])
         XCTAssertNil(askEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"])
+        // a chat's run is kept for work its AI leaves running, so that work is not switched off there
+        XCTAssertNil(askEnv["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"])
 
         // Un-caged asking arguments for non-Claude drivers too
         XCTAssertEqual(acpRules(driver: "opencode", web: true, asks: true), [:])

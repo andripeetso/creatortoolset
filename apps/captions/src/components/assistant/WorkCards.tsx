@@ -124,6 +124,47 @@ function RunningEditCard({ w, editId, open }: { w: AssistantWork; editId: string
   );
 }
 
+/** Work the chat's AI left running on the user's computer: it has no page to open, and a Stop while it runs. */
+function BackgroundCard({ w }: { w: AssistantWork }) {
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState("");
+  const Icon = WORK_ICONS[w.kind];
+  const stop = async () => {
+    setStopping(true);
+    setError("");
+    const r = await fetch(`/api/assistant/background/${encodeURIComponent(w.id.slice("background:".length))}/stop`, { method: "POST" }).catch(() => null);
+    if (r?.ok) return;
+    setStopping(false);
+    setError(((await r?.json().catch(() => null)) as { error?: string } | null)?.error || "Could not stop it");
+  };
+  return (
+    <li className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">
+      <div className="flex items-center gap-2.5 rounded-xl border border-border bg-background/60 px-3 py-2">
+        <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+          <Icon className="size-3.5" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-foreground">{w.title}</span>
+          {w.detail && <span className="block truncate text-xs text-muted-foreground">{w.detail}</span>}
+        </span>
+        {w.status === "running" && (
+          <button
+            type="button"
+            disabled={stopping}
+            onClick={() => void stop()}
+            className="shrink-0 rounded-full border border-border bg-background px-2.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] disabled:opacity-60"
+            title="Stop this work"
+          >
+            {stopping ? "Stopping" : "Stop"}
+          </button>
+        )}
+        <Status status={w.status} />
+      </div>
+      {error && <p className="mt-1 px-1 text-xs text-destructive">{error}</p>}
+    </li>
+  );
+}
+
 function WorkCardRow({ w }: { w: AssistantWork }) {
   const navigate = useNavigate();
   const Icon = WORK_ICONS[w.kind] ?? Link2;
@@ -138,6 +179,7 @@ function WorkCardRow({ w }: { w: AssistantWork }) {
   };
 
   if (editId) return <RunningEditCard w={w} editId={editId} open={open} />;
+  if (w.kind === "background") return <BackgroundCard w={w} />;
 
   return (
     <li className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">

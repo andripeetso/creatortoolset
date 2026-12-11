@@ -11,6 +11,8 @@ struct ClaudeAnswer {
     let session: String
     /// "new" (a Workshop session kept for next time), "resumed", or "" (no session)
     let state: String
+    /// work the AI left running when this reply ended: the run is kept for it (LiveRun)
+    var background: BackgroundWork? = nil
 }
 
 /// A failed or stopped run: the message the site shows, the usage it had used, and the flags the site reads.
@@ -42,6 +44,15 @@ protocol RunStream {
     var text: String { get }
     var seen: [String: [String: Any]] { get }
     mutating func feed(_ line: String) -> [StreamUpdate]
+    /// what the CLI has running in the background, by task id (none for a CLI that does not say)
+    var background: [String: String] { get }
+    /// the next reply of a run kept past its last one (LiveRun)
+    mutating func newTurn()
+}
+
+extension RunStream {
+    var background: [String: String] { [:] }
+    mutating func newTurn() {}
 }
 
 /// The stream's state while it runs; read and written by the output reader, keep-alive thread, and watchdog timer.
@@ -61,6 +72,12 @@ private final class RunState<S: RunStream> {
     var timeoutFailure: ClaudeFailure?
     /// questions Claude Code took back
     var cancelled: Set<String> = []
+    /// a parked run (LiveRun) whose work has ended without the CLI starting a turn: when its card is ended for it, and
+    /// whether quietly (a reply already read the result, so the run closes) or with the chat started again
+    var settleAt: Date?
+    var settleQuiet = false
+    /// a parked run: when the server was last asked whether the work is still wanted
+    var askedAlive = Date()
 
     init(stream: S) { self.stream = stream }
 
@@ -99,14 +116,15 @@ func watchdogFor(_ req: RelayRequest, base: RunWatchdog = RunWatchdog()) -> RunW
 
 /// the Mac relay answer() for the request's driver: Gemini, Codex, Grok, or Claude (the default).
 func runAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
-               send: @escaping (String) -> Bool, step: @escaping (String) -> Void, ask: AskSite? = nil) throws -> ClaudeAnswer {
+               send: @escaping (String) -> Bool, step: @escaping (String) -> Void, ask: AskSite? = nil,
+               live: LiveRun? = nil) throws -> ClaudeAnswer {
     switch opts.driver {
     case "gemini": return try geminiAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "codex": return try codexAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "grok": return try grokAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "musecode": return try museAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "cursor", "opencode", "antigravity", "pi", "acp": return try acpAnswer(req, opts, work: work, send: send, step: step, ask: ask)
-    default: return try claudeAnswer(req, opts, cli: cli, work: work, send: send, step: step, ask: ask)
+    default: return try claudeAnswer(req, opts, cli: cli, work: work, send: send, step: step, ask: ask, live: live)
     }
 }
 
@@ -276,7 +294,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
 /// would ask a person goes to `ask` (no `ask` = every question is a no).
 func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                   send: @escaping (String) -> Bool, step: @escaping (String) -> Void, ask: AskSite? = nil,
-                  watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
+                  watchdog: RunWatchdog = RunWatchdog(), live: LiveRun? = nil) throws -> ClaudeAnswer {
     let fm = FileManager.default
     let folder = !req.files.isEmpty || !req.session.isEmpty
     let tmp = fm.temporaryDirectory.appendingPathComponent("relay-\(UUID().uuidString)")
@@ -301,41 +319,67 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
                                tools: tools, session: !req.session.isEmpty, resume: resume, fork: req.fork, mcpConfigFile: mcpFile,
                                asks: req.asks, permissionMode: req.permissionMode)
     let home = claudeConfigDir(home: opts.home)
-    // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
-    let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env, asks: req.asks),
-                                prompt: requestText(req.user, folder: folder), folder: folder && !req.asks && req.mcp == nil, send: send, step: step, tmp: tmp,
-                                stream: ClaudeStream(cwd: cwd.path), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
-                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
-    let stream = outcome.stream
-
-    var state = req.session.isEmpty ? "" : "new"
-    if !req.session.isEmpty && !resume.isEmpty {
-        state = "resumed"
-        if !outcome.killed && isGone(text: stream.text, result: stream.result, err: outcome.err) {
-            throw ClaudeFailure(message: "the Claude session this turn resumes is gone", gone: true)
+    let live = req.asks ? live : nil   // only a turn whose stdin stays open can take the chat's next message
+    // One reply's answer, from the stream as its result line left it. A run kept past its reply (`live`) answers
+    // several turns, and the CLI counts its usage over the whole run: each turn's is what it counted since the one before.
+    var counted: [String: Double] = [:]
+    var turns = 0
+    func answerOf(_ stream: ClaudeStream, killed: Bool = false, err: String = "") throws -> ClaudeAnswer {
+        var state = req.session.isEmpty ? "" : "new"
+        if !req.session.isEmpty && (!resume.isEmpty || turns > 0) {
+            state = "resumed"
+            if turns == 0 && !killed && isGone(text: stream.text, result: stream.result, err: err) {
+                throw ClaudeFailure(message: "the Claude session this turn resumes is gone", gone: true)
+            }
+        }
+        if killed {
+            throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(stream.seen), stopped: true)
+        }
+        guard let result = stream.result else {
+            throw ClaudeFailure(message: "Claude gave no result: \(String(err.suffix(500)))")
+        }
+        if result["is_error"] as? Bool == true {
+            let said = resultText(result)
+            // signed in in Terminal, not for this folder: the folder's login is a keychain item of its own
+            let message = !home.isEmpty && said.range(of: "not logged in", options: .caseInsensitive) != nil
+                ? "Claude is not signed in for the settings folder \(home): press Sign in in Settings → Providers, or clear the folder"
+                : "Claude: \(said)"
+            throw ClaudeFailure(message: message, usage: failedRow(result, model: opts.model))
+        }
+        do {
+            var usage = try usageRow(result, model: opts.model)
+            if live != nil {
+                for key in ["input", "output", "cache_read", "cache_write", "cost_usd"] {
+                    let total = number(usage[key])
+                    let part = max(0, total - (counted[key] ?? 0))
+                    counted[key] = total
+                    usage[key] = key == "cost_usd" ? round4(part) as Any : Int(part) as Any
+                }
+            }
+            turns += 1
+            let text = (result["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? stream.text
+            return ClaudeAnswer(text: text, usage: usage, session: result["session_id"] as? String ?? "", state: state)
+        } catch let error as RelayError {
+            throw ClaudeFailure(message: error.message)
         }
     }
-    if outcome.killed {
-        throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(stream.seen), stopped: true)
-    }
-    guard let result = stream.result else {
-        throw ClaudeFailure(message: "Claude gave no result: \(String(outcome.err.suffix(500)))")
-    }
-    if result["is_error"] as? Bool == true {
-        let said = resultText(result)
-        // signed in in Terminal, not for this folder: the folder's login is a keychain item of its own
-        let message = !home.isEmpty && said.range(of: "not logged in", options: .caseInsensitive) != nil
-            ? "Claude is not signed in for the settings folder \(home): press Sign in in Settings → Providers, or clear the folder"
-            : "Claude: \(said)"
-        throw ClaudeFailure(message: message, usage: failedRow(result, model: opts.model))
-    }
+    // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
+    let outcome: StreamOutcome<ClaudeStream>
     do {
-        let usage = try usageRow(result, model: opts.model)
-        let text = (result["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? stream.text
-        return ClaudeAnswer(text: text, usage: usage, session: result["session_id"] as? String ?? "", state: state)
-    } catch let error as RelayError {
-        throw ClaudeFailure(message: error.message)
+        outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env, asks: req.asks),
+                                prompt: requestText(req.user, folder: folder), folder: folder && !req.asks && req.mcp == nil, send: send, step: step, tmp: tmp,
+                                stream: ClaudeStream(cwd: cwd.path), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
+                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver),
+                                live: live, turnAnswer: live == nil ? nil : { try answerOf($0) })
+    } catch {
+        live?.close(.failure(error))
+        throw error
     }
+    // the run is over. A reply it was still writing gets this end; one that already ended (the run was kept for work
+    // its AI left running) was told then, and its job reports nothing twice.
+    let end = LiveRun.End { try answerOf(outcome.stream, killed: outcome.killed, err: outcome.err) }
+    live?.close(end)
+    return try end.get()
 }
 
 /// the Mac relay answer() for Gemini: one `gemini` run in plan mode (its read tools only) in a fresh folder, or the
@@ -654,7 +698,8 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                              send: @escaping (String) -> Bool, step: @escaping (String) -> Void, tmp: URL,
                              stream: S, ask: AskSite? = nil, held: Bool = false,
                              isSingleShot: Bool = false, watchdog: RunWatchdog = RunWatchdog(),
-                             label: String = "The AI CLI") throws -> StreamOutcome<S> {
+                             label: String = "The AI CLI",
+                             live: LiveRun? = nil, turnAnswer: ((S) throws -> ClaudeAnswer)? = nil) throws -> StreamOutcome<S> {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: cli)
     process.arguments = args
@@ -678,6 +723,7 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
     }
     // stdin: the prompt, then (asks) the answers; one writer at a time, nothing after it's closed
     let stdin = StdinWriter(input.fileHandleForWriting)
+    live?.write = { stdin.write($0) }   // the chat's next message, for a run kept past this reply
     // The prompt goes in on its own thread: a long one must not hold the reader back.
     DispatchQueue.global(qos: .utility).async {
         if ask == nil {
@@ -690,6 +736,18 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
 
     let state = RunState(stream: stream)
     let terminateGroup = DispatchGroup()
+    // a run kept past its reply (`live`) delivers to whichever reply is being written, and to nobody while parked
+    let sendNow: (String) -> Bool = { text in
+        guard let live else { return send(text) }
+        return live.current?.send(text) ?? true
+    }
+    let stepNow: (String) -> Void = { label in
+        if let live { live.current?.step(label) } else { step(label) }
+    }
+    let askNow: AskSite? = live == nil ? ask : { question in
+        guard let asked = live?.current?.ask else { return "denied" }   // nobody to ask while parked
+        return asked(question)
+    }
 
     let closePipesOnce = {
         let shouldClose = state.with { s -> Bool in
@@ -773,6 +831,29 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
         }
         guard !snap.done else { return }
         let now = Date()
+        if let live, live.parked {
+            // parked: no reply is being written, so silence is no fault. The server is asked now and then whether the
+            // work is still wanted, and a run that nothing holds any longer is closed.
+            let (askAlive, settle, quiet) = state.with { s -> (Bool, Bool, Bool) in
+                let ask = now.timeIntervalSince(s.askedAlive) >= watchdog.aliveEvery
+                if ask { s.askedAlive = now }
+                let due = s.settleAt.map { now >= $0 } ?? false
+                if due { s.settleAt = nil }
+                return (ask, due, s.settleQuiet)
+            }
+            if settle {
+                live.endWork(quiet: quiet)
+                if quiet { stdin.close() }   // a reply read the result already: nothing more is coming
+            } else if now.timeIntervalSince(snap.lastActivityAt) >= watchdog.parkTimeout {
+                live.endWork(failed: "Nothing happened for \(watchdogDurationText(watchdog.parkTimeout))")
+                stopProcess(nil, false)
+            } else if live.unheld, now.timeIntervalSince(snap.lastActivityAt) >= watchdog.wakeTimeout {
+                stdin.close()   // no card and no reply came for it: the CLI ends
+            } else if askAlive, !live.stillWanted() {
+                stopProcess(nil, false)
+            }
+            return
+        }
         if !snap.hasTools && !snap.hasAsks && now.timeIntervalSince(snap.lastActivityAt) >= watchdog.silenceTimeout {
             let msg = "\(label) timed out (no response for \(watchdogDurationText(watchdog.silenceTimeout)))"
             stopProcess(ClaudeFailure(message: msg, timedOut: true), false)
@@ -796,7 +877,7 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
             }
             guard due else { continue }
             let shown = state.with { s in folder && !looksLikeJSON(s.stream.text) ? "" : s.stream.text }
-            if !send(shown) { stopProcess(nil, false) }
+            if !sendNow(shown) { stopProcess(nil, false) }
         }
     }
     alive.start()
@@ -836,16 +917,46 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                 for update in updates {
                     switch update {
                     case .step(let label):
-                        step(label)
+                        stepNow(label)
                     case .ask(let question):
-                        if let ask { answer(question, ask) }
+                        if let askNow { answer(question, askNow) }
                     case .cancelAsk(let id):
                         state.with {
                             _ = $0.cancelled.insert(id)
                             $0.pendingAsks.remove(id)
                         }
+                    case .turnStarted:
+                        // a turn nobody asked for: work the AI left running has ended, and the CLI goes on by itself.
+                        // The server starts the chat's next reply for it; until that reply's job is here, nothing is read.
+                        guard let live, live.parked else { break }
+                        state.with { $0.settleAt = nil }
+                        if !live.woke(timeout: watchdog.wakeTimeout) {
+                            AppLog.write("relay: a turn the AI started by itself found no reply to carry it")
+                        }
+                        state.with {
+                            $0.lastActivityAt = Date()
+                            $0.lastSend = Date()
+                        }
                     case .result:
-                        if ask != nil || held { stdin.close() }   // nothing more to answer: the CLI ends
+                        guard let live, let turnAnswer else {
+                            if ask != nil || held { stdin.close() }   // nothing more to answer: the CLI ends
+                            break
+                        }
+                        // work still running in the background keeps the run: the reply ends, the CLI does not
+                        let (ended, running) = state.with { s in (s.stream, Array(s.stream.background.values)) }
+                        let end = LiveRun.End { try turnAnswer(ended) }
+                        if live.turnEnded(end, session: (try? end.get())?.session ?? "", background: running) {
+                            state.with { s in
+                                s.stream.newTurn()
+                                s.inFlightTools.removeAll()
+                                s.askedAlive = Date()
+                                // nothing runs any more though its card is open: this reply read the result itself
+                                s.settleAt = running.isEmpty ? Date().addingTimeInterval(min(5, watchdog.settleTime)) : nil
+                                s.settleQuiet = running.isEmpty
+                            }
+                        } else {
+                            stdin.close()
+                        }
                     case .write(let line):
                         stdin.write(line)
                     case .text(let text):
@@ -854,9 +965,20 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                             s.lastSend = Date()
                             return true
                         }
-                        if go, !send(text) {
+                        if go, !sendNow(text) {
                             stopProcess(nil, false)
                             break reading
+                        }
+                    }
+                }
+                if let live, live.parked {
+                    // work that ended while no reply was being written: the CLI gets a moment to start its own turn
+                    state.with { s in
+                        if !s.stream.background.isEmpty {
+                            s.settleAt = nil
+                        } else if s.settleAt == nil {
+                            s.settleAt = Date().addingTimeInterval(watchdog.settleTime)
+                            s.settleQuiet = false
                         }
                     }
                 }

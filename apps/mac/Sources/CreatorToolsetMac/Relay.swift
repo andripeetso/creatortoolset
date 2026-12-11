@@ -455,7 +455,8 @@ final class RelayRunner {
         // `work`: the work package version this app's worker runs (contracts/work.ts WORK_V), so the server tells this Mac
         // when one of its steps waits, before the worker ever claimed (Worker.swift)
         // `sessions`: this app keeps an assistant chat's session for every CLI it runs, not Claude's alone
-        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion, "sessions": true]
+        // `background`: this app keeps a chat's run past its reply for work the AI left running (LiveRun)
+        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion, "sessions": true, "background": true]
         if let kinds { body["editor"] = kinds }
         return body
     }
@@ -621,11 +622,42 @@ final class RelayRunner {
 
     /// the Mac relay run(): one request, answered through the four routes.
     private func job(_ request: RelayRequest) {
-        defer { slots.signal() }
         publish { $0.running += 1 }
         limitsOnFirstRun(driver: request.driver)   // connected: Settings → Usage shows how much of the plan is left
         var req = request
         let base = "/api/devices/relay/\(req.id)"
+        // The reply's end goes to the server once, and frees its slot. A run kept for work its AI left running
+        // (LiveRun) tells it when the reply ends, long before the run itself does.
+        let told = NSLock()
+        var reported = false
+        var options: RelayOptions?
+        let report: (LiveRun.End) -> Void = { [self] end in
+            told.lock()
+            let first = !reported
+            reported = true
+            told.unlock()
+            guard first else { return }
+            defer { slots.signal() }
+            switch end {
+            case .success(let answer):
+                var body: [String: Any] = ["text": answer.text, "usage": answer.usage, "session_id": answer.session, "session_state": answer.state]
+                if let work = answer.background { body["background"] = ["id": work.id, "tasks": work.tasks] }
+                _ = try? api.call("POST", "\(base)/done", body, tries: 4)
+                publish { $0.running -= 1; $0.lastDone = options.map { self.doneLine($0, answer) } ?? $0.lastDone; $0.lastError = nil }
+            case .failure(let error):
+                let failure = error as? ClaudeFailure
+                let message = failure?.message ?? (error as? RelayError)?.message ?? error.localizedDescription
+                var body: [String: Any] = [
+                    "error": String(message.prefix(2000)),
+                    "limit": limitFlag(req.driver, message),
+                    "gone": failure?.gone ?? false,
+                ]
+                if failure?.timedOut == true { body["timeout"] = true }
+                if let usage = failure?.usage { body["usage"] = usage }
+                _ = try? api.call("POST", "\(base)/fail", body, tries: 4)
+                publish { $0.running -= 1; $0.lastError = message }
+            }
+        }
         do {
             req.files = try resolveBlobs(req.files, cache: work.appendingPathComponent("blobs")) { [self] sha in
                 let reply = try api.call("POST", "/api/devices/relay/blob/\(sha)", tries: 2)
@@ -633,6 +665,7 @@ final class RelayRunner {
                 return obj["text"] as? String
             }
             let opts = try requestOptions(req, root: home)
+            options = opts
             // a program, its arguments or a settings folder the server names: this Mac's own yes, asked once
             try consent.check(launchNeeds(req, opts))
             // the assistant works in a folder of its own on this Mac, one per server; every asking driver gets it
@@ -644,7 +677,7 @@ final class RelayRunner {
                 if req.asks { req.permissionMode = effectivePermissionMode(req) { consent.hasChatConsent } }
             }
             let cli = binary(opts.driver, home: home) ?? opts.driver
-            let answer = try runAnswer(req, opts, cli: cli, work: work, send: { [self] text in
+            let turn = LiveRun.Turn(send: { [self] text in
                 // a blip is not a stop: the next post carries the whole text anyway
                 guard let reply = try? api.call("POST", "\(base)/text", ["text": text]) else { return true }
                 return reply.status != 404
@@ -665,24 +698,33 @@ final class RelayRunner {
                 guard reply.status == 200, let obj = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any] else { return nil }
                 return obj["status"] as? String
             })
-            _ = try? api.call("POST", "\(base)/done", [
-                "text": answer.text, "usage": answer.usage, "session_id": answer.session, "session_state": answer.state,
-            ], tries: 4)
-            publish { $0.running -= 1; $0.lastDone = doneLine(opts, answer); $0.lastError = nil }
+            // the chat's run is still up, kept for work its AI left running: this reply goes to that same CLI
+            let keeps = opts.driver == "claude" && req.asks
+            if keeps, !req.fork, let kept = liveRuns.find(opts.resume) {
+                _ = try prepareFolder(req, work: work, tmp: FileManager.default.temporaryDirectory)   // this message's files, into the run's folder
+                if let end = kept.take(turn, prompt: userMessageLine(requestText(req.user, folder: !req.files.isEmpty || !req.session.isEmpty))) {
+                    report(end)
+                    return
+                }
+            }
+            let live = keeps ? LiveRun(runs: liveRuns, site: LiveRun.Site(alive: { [self] id in
+                // a blip is not a no: only the server saying so stops the work (404) or forgets its card (410)
+                if isStopped { return .no }
+                guard let reply = try? api.call("POST", "/api/devices/relay/background/\(id)/alive", tries: 1, timeout: 20) else { return .yes }
+                return reply.status == 404 ? .no : reply.status == 410 ? .lost : .yes
+            }, ended: { [self] id, failed, quiet in
+                var body: [String: Any] = ["quiet": quiet]
+                if let failed { body["error"] = failed }
+                _ = try? api.call("POST", "/api/devices/relay/background/\(id)/ended", body, tries: 4)
+            }), first: turn, report: report) : nil
+            report(.success(try runAnswer(req, opts, cli: cli, work: work, send: turn.send, step: turn.step, ask: turn.ask, live: live)))
         } catch {
-            let failure = error as? ClaudeFailure
-            let message = failure?.message ?? (error as? RelayError)?.message ?? error.localizedDescription
-            var body: [String: Any] = [
-                "error": String(message.prefix(2000)),
-                "limit": limitFlag(req.driver, message),
-                "gone": failure?.gone ?? false,
-            ]
-            if failure?.timedOut == true { body["timeout"] = true }
-            if let usage = failure?.usage { body["usage"] = usage }
-            _ = try? api.call("POST", "\(base)/fail", body, tries: 4)
-            publish { $0.running -= 1; $0.lastError = message }
+            report(.failure(error))
         }
     }
+
+    /// The chats' runs kept past their replies for work their AI left running, by CLI session (LiveRun).
+    private let liveRuns = LiveRuns()
 
     private func doneLine(_ opts: RelayOptions, _ answer: ClaudeAnswer) -> String {
         let cost = number(answer.usage["cost_usd"])

@@ -91,6 +91,8 @@ export interface MacOpts {
   session?: { key: string; resume?: string; fork?: boolean; chat?: boolean };
   /** The Claude session the answer ran in (only when `session` is given). */
   onSession?: (s: MacSession) => void;
+  /** The answer ended with work its AI left running on the Mac, which keeps the run for it (`onBackgroundWork`). Called before the answer resolves. */
+  onBackground?: (work: MacBackground) => void;
   /**
    * Creator Toolset's own MCP server for this run (the assistant): `url` is this server's /api/mcp, `token` a job token
    * (auth.ts, ctj_…, 30 min, one turn). The job body carries both as `mcp`. What the Mac must do with it (not built yet):
@@ -333,7 +335,7 @@ interface Req {
   /** deltas run one after another, like a stream's */
   chain: Promise<void>;
   onDelta: (text: string) => Promise<void> | void;
-  done: (text: string, usage?: MacUsage, session?: MacSession) => void;
+  done: (text: string, usage?: MacUsage, session?: MacSession, background?: MacBackground) => void;
   fail: (e: Error) => void;
 }
 
@@ -557,7 +559,7 @@ export function streamMacClaude(
 }
 
 type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "permissionMode" | "keep" | "timeoutMs" | "skipFailOutcome">;
-type Hooks = Pick<MacOpts, "onStep" | "onAsk" | "onSession">;
+type Hooks = Pick<MacOpts, "onStep" | "onAsk" | "onSession" | "onBackground">;
 
 /** The promise of one request's answer: a new one waits for its Mac, one taken up after a restart (`claimed`) is already with it. */
 function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, onDelta: (text: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, hooks: Hooks): Promise<string> {
@@ -574,7 +576,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       seen: started,
       chain: Promise.resolve(),
       onDelta,
-      done: (text, usage, session) => {
+      done: (text, usage, session, background) => {
         end();
         if (usage) {
           console.log(`[mac-claude] ${r.label}${r.provider ? ` (${r.provider.instance})` : ""}: ${usage.tokens} tokens, $${usage.costUsd.toFixed(2)} API-equivalent`);
@@ -582,6 +584,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
           onUsage?.(usage);
         }
         if (session) hooks.onSession?.(session);
+        if (background && text.trim()) hooks.onBackground?.(background);
         if (text.trim()) {
           noteOutcome(true);
           resolve(text);
@@ -666,6 +669,8 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const keeps = b.blobs === true;
     if (b.sessions === true) sessionMacs.add(device);
     else sessionMacs.delete(device);
+    if (b.background === true) workMacs.add(device);
+    else workMacs.delete(device);
     // a poll that lists editor step kinds (contracts/devices.ts): when one waits that this device could claim now, the
     // poll is answered with the hint, after any AI request. A poll that lists none is never answered with it.
     const step = "editor" in b || "work" in b ? await editorWaits?.(device, b.editor, b.work) : null;
@@ -793,7 +798,24 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
       r.fail(err);
       return c.json({ ok: true });
     }
-    r.done(text, usageOf(b.usage, askedModel(r)) ?? { tokens: 0, costUsd: 0 }, r.session ? sessionOf(b) : undefined);
+    r.done(text, usageOf(b.usage, askedModel(r)) ?? { tokens: 0, costUsd: 0 }, r.session ? sessionOf(b) : undefined, backgroundOf(b));
+    return c.json({ ok: true });
+  });
+
+  /**
+   * A run a Mac keeps for work its AI left running: is the work still wanted? 404 stops it (its card was stopped, or is
+   * gone). 410: this server gave the work up while the Mac was silent (asleep) and has started the chat to pick it up,
+   * so the Mac keeps the run for that reply and forgets the card.
+   */
+  app.post("/background/:id/alive", (c) => {
+    const state = backgroundSite?.alive(c.get("device"), c.req.param("id")) ?? "gone";
+    return state === "wanted" ? c.json({ ok: true }) : c.json({ error: state === "lost" ? "Gone" : "Not found" }, state === "lost" ? 410 : 404);
+  });
+
+  /** That work is over: `error` when it did not finish, `quiet` when a reply has read its result already (the chat is not started for it). */
+  app.post("/background/:id/ended", async (c) => {
+    const b = await body(c);
+    backgroundSite?.ended(c.get("device"), c.req.param("id"), { ...(typeof b.error === "string" && b.error ? { error: b.error.slice(0, 300) } : {}), quiet: b.quiet === true });
     return c.json({ ok: true });
   });
 
@@ -980,6 +1002,31 @@ export function usageOf(raw: unknown, asked: string): MacUsage | undefined {
 /** The computers whose app keeps an assistant chat's session for every CLI (their last poll said so); an older app keeps Claude's only. */
 const sessionMacs = new Set<string>();
 export const keepsSessions = (device: string): boolean => sessionMacs.has(device);
+
+/** The computers whose app keeps a chat's run past its reply for work the AI left running (their last poll said so); an older app ends the run with the reply. */
+const workMacs = new Set<string>();
+export const keepsWork = (device: string): boolean => workMacs.has(device);
+
+/** Work an answer's AI left running on the Mac when the answer ended: the id the Mac names it by from then on, and what the tasks are. */
+export interface MacBackground {
+  id: string;
+  tasks: string[];
+}
+function backgroundOf(b: Record<string, unknown>): MacBackground | undefined {
+  const w = b.background as { id?: unknown; tasks?: unknown } | null | undefined;
+  if (!w || typeof w.id !== "string" || !/^[a-z0-9-]{8,64}$/.test(w.id)) return undefined;
+  return { id: w.id, tasks: (Array.isArray(w.tasks) ? w.tasks : []).filter((t): t is string => typeof t === "string" && !!t.trim()).slice(0, 8).map((t) => t.slice(0, 120)) };
+}
+
+/** Who answers a Mac about the work it keeps a run for (the assistant, which holds its card): set once at start. */
+interface BackgroundSite {
+  alive: (device: string, id: string) => "wanted" | "lost" | "gone";
+  ended: (device: string, id: string, end: { error?: string; quiet: boolean }) => void;
+}
+let backgroundSite: BackgroundSite | undefined;
+export function onBackgroundWork(site: BackgroundSite): void {
+  backgroundSite = site;
+}
 
 /** The Claude session a done post names (the Mac relay): its id, and whether it was new, resumed or lost. */
 function sessionOf(b: Record<string, unknown>): MacSession | undefined {

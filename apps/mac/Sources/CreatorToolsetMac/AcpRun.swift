@@ -14,6 +14,13 @@ struct RunWatchdog {
     var singleShotNoOutputTimeout: TimeInterval = 7 * 60
     var promptTimeout: TimeInterval = 21 * 60
     var checkInterval: TimeInterval = 5
+    /// A run kept past its reply for work its AI left running (LiveRun): how often the server is asked whether the
+    /// work is still wanted, how long a turn the CLI started by itself waits for the reply that carries it, how long
+    /// work that ended is given to start that turn, and how long a run may stay with nothing happening at all.
+    var aliveEvery: TimeInterval = 30
+    var wakeTimeout: TimeInterval = 5 * 60
+    var settleTime: TimeInterval = 15
+    var parkTimeout: TimeInterval = 4 * 3600
 }
 
 /// Formats a watchdog duration in plain words ("5 minutes", or milliseconds for sub-second test thresholds).

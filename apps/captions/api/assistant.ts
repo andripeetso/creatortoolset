@@ -9,14 +9,14 @@ import type { SessionUser } from "./users";
 import { aiFor, aiScope, completeWithFallback } from "./ai-complete";
 import { cleanTitle, sourceOf, TITLE_SYSTEM, titlePrompt, type TitleSource } from "./lib/chat-title";
 import { findUser } from "./users";
-import { jobTurn, mintJobToken, revokeJobTokens, touchJobTokens } from "./auth";
+import { jobTurn, mintJobToken, moveJobTokens, revokeJobTokens, touchJobTokens } from "./auth";
 import { announceSoon } from "./lib/announce-soon";
 import { noteFailure } from "./lib/failures";
 import { env, hasTeam, serverKind } from "./lib/env";
 import { instanceIn, limitFallbacks, MODE_RE, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
-import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keptOpen, MacClaudeError, onAdopt, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
+import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
 import { dockSkills, skillLines } from "./lib/skills";
 import { slug } from "./lib/workshop/folder";
@@ -125,14 +125,20 @@ ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;
  */
 const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file (or media_import_folder on that Imports folder) takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
 
+/** What a reply is told of work it would leave running, on a Mac whose app ends the run with the reply. */
+const ENDS_WITH_REPLY = ` Your run stops when your reply ends, and everything you started stops with it: never hand the work to a background shell, a background subagent or a command left running, and never end a reply saying you will send something later. Finish the work inside the reply and wait for long commands there. Only the app's own tools carry on after a reply, and their answers say so.`;
+/** The same, on a Mac whose app keeps the run for that work (keepsWork) and starts the chat again when it ends. */
+const KEEPS_WORK = ` Work you leave running in the background (a command run in the background, a helper agent) goes on after your reply ends, and you are started again by yourself when it ends, in this same run. So for long work (a render, a batch, a long script): start it in the background, say in one or two lines what is running, and end your reply; the chat shows it as running and carries on when it is done. Never write that something is running, or that you will send it later, unless you started that work in the background in this reply.`;
 /** Added for the dock's turns running on the user's Mac (including internal auto-resumes when supported). */
 export const MAC_NOTE = `
 
-You also run directly on the user's own Mac, in your assistant working folder (the current directory), with your harness's full native tools (shell/Bash, Read, Glob, Grep, Edit, Write, subagents, installed skills and MCPs). Use them freely whenever building, inspecting, scripting, rendering, or iterating locally produces faster or better work than indirect tool calls. Your run stops when your reply ends, and everything you started stops with it: never hand the work to a background shell, a background subagent or a command left running, and never end a reply saying you will send something later. Finish the work inside the reply and wait for long commands there. Only the app's own tools carry on after a reply, and their answers say so.
+You also run directly on the user's own Mac, in your assistant working folder (the current directory), with your harness's full native tools (shell/Bash, Read, Glob, Grep, Edit, Write, subagents, installed skills and MCPs). Use them freely whenever building, inspecting, scripting, rendering, or iterating locally produces faster or better work than indirect tool calls.${ENDS_WITH_REPLY}
 
 ${LINK_LOCAL}
 
 Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Never modify or overwrite original footage files — read them in place and write scripts, intermediates, and renders in your working folder, the edit's workspace folder, or the workspace's ${FOLDER_LABELS.library} folder (never /tmp). A file you made (a render, an export) is sent with use_file only from your working folder or one of this workspace's ${FOLDER_LABELS.footage} or ${FOLDER_LABELS.library} folders, never from a Connected drive or a scratch folder elsewhere: copy it into the ${FOLDER_LABELS.library} folder first. A file the user dropped or named is sent from where it is. Use folder_list or media_inspect/editor_pack to quickly discover indexed footage, transcripts, LUFS, and real local paths without hunting across drives. For editor sound effects, use sfx_add or media_search — never procedurally synthesize local sound effects with Python, Node, SoX, or FFmpeg (synthetic waveforms sound crude); if sfx_add has no match or ElevenLabs is unavailable, tell the user plainly. When you build or render a video locally, verify it with render_check (or inspect extracted frames) and file the finished cut into Review via timeline_map_emit or use_file so it shows up in the app.`;
+/** MAC_NOTE for a Mac that keeps the run for work a reply leaves running. */
+export const MAC_NOTE_KEEPS = MAC_NOTE.replace(ENDS_WITH_REPLY, KEEPS_WORK);
 
 /**
  * The dock's line on this workspace's folders (Settings → Storage, devices-storage.ts), a folder a line with the
@@ -1295,11 +1301,99 @@ function workNameOf(prefix: string): string {
     case "cut": return "AI Editor";
     case "workshop": return "Content Workshop writer";
     case "library-save": return "Media Library save";
+    case "background": return "Background work";
     default: return prefix;
   }
 }
 
 export { checkWork, type WorkCheck, type WorkEnd };
+
+/**
+ * Work a chat's AI left running on the user's computer when its reply ended (a background command, a helper agent).
+ * The Mac app keeps that run and says so with the reply's last post: the reply gets a card for the work. When the work
+ * ends the Mac says so, the card ends, and the chat goes on by itself (the card's resume) in the same run. A Mac that
+ * stops saying it is alive (it quit, it slept) fails the card, and the chat is started to pick the work up again.
+ */
+const BACKGROUND = "background";
+const BACKGROUND_ENDED = "The work you left running in the background has ended. Read its result and carry on with what the user asked: finish it, or say plainly what is left.";
+const BACKGROUND_SILENT_MS = 3 * 60_000;
+const backgroundCard = (id: string): string => `${BACKGROUND}:${id}`;
+/** Each kept run's card: whose chat it is in, and when its Mac last said it is alive. One not heard of since this server started counts from its start. */
+const backgroundRuns = new Map<string, { username: string; seen: number; kept: number }>();
+const backgroundSince = Date.now();
+/** The replies that ended with such work: their tool token outlives them (ended). */
+const backgroundKept = new Set<string>();
+
+function backgroundStarted(username: string, turn: string, work: MacBackground): void {
+  backgroundRuns.set(backgroundCard(work.id), { username, seen: Date.now(), kept: 0 });
+  backgroundKept.add(turn);
+  noteWork(
+    username,
+    turn,
+    { id: backgroundCard(work.id), kind: "background", title: "Working in the background", href: "", status: "running", ...(work.tasks.length ? { detail: work.tasks.join(" · ").slice(0, 200) } : {}) },
+    false,
+    BACKGROUND_ENDED,
+    { resumeOnError: true },
+  );
+}
+
+/** Whose chat holds the running card `card`: as this server noted it, else (after a restart) found in the saved chats. */
+function backgroundOwner(card: string): string | undefined {
+  const known = backgroundRuns.get(card)?.username;
+  if (known) return known;
+  let names: string[] = [];
+  try {
+    names = readdirSync(dirOf()).filter((f) => f.endsWith(".json"));
+  } catch {
+    return undefined;
+  }
+  for (const f of names) {
+    try {
+      if (!readFileSync(path.join(dirOf(), f), "utf-8").includes(`"${card}"`)) continue;
+    } catch {
+      continue;
+    }
+    const username = f.slice(0, -5);
+    if (backgroundChat(username, card)) return username;
+  }
+  return undefined;
+}
+/** The chat whose reply holds the running card `card`. */
+const backgroundChat = (username: string, card: string): AssistantMessage[] | undefined =>
+  everyChat(load(username)).find((list) => list.some((m) => m.work?.some((w) => w.id === card && w.status === "running")));
+
+checkWork(BACKGROUND, (id) => (Date.now() - (backgroundRuns.get(id)?.seen ?? backgroundSince) < BACKGROUND_SILENT_MS ? null : { status: "failed", detail: "The computer stopped running it" }));
+
+onBackgroundWork({
+  alive: (_device, id) => {
+    const card = backgroundCard(id);
+    const username = backgroundOwner(card);
+    const chat = username && backgroundChat(username, card);
+    // a card this server failed for the Mac's silence: the chat was started to pick the work up, and the run is still there for it
+    if (!username || !chat) return username && everyChat(load(username)).some((list) => list.some((m) => m.work?.some((w) => w.id === card && w.status === "failed"))) ? "lost" : "gone";
+    const now = Date.now();
+    const run = backgroundRuns.get(card) ?? { username, seen: now, kept: 0 };
+    run.seen = now;
+    // the run goes on using a reply's tool token for as long as it is kept: the token lasts with it
+    if (now - run.kept > 60_000) {
+      run.kept = now;
+      const last = [...chat].reverse().find((m) => m.role === "assistant");
+      if (last) moveJobTokens(new Set(chat.filter((m) => m.role === "assistant").map((m) => m.id)), last.id);
+    }
+    backgroundRuns.set(card, run);
+    return "wanted";
+  },
+  ended: (_device, id, end) => {
+    const card = backgroundCard(id);
+    const username = backgroundOwner(card);
+    backgroundRuns.delete(card);
+    if (!username) return;
+    // quiet: a reply has read the result already, so the card ends and the chat is not started for it
+    if (end.quiet) workEnded(username, card, { status: "done", detail: "Finished", resume: "" });
+    else if (end.error) workEnded(username, card, { status: "failed", detail: end.error, resumeOnError: true });
+    else workEnded(username, card, { status: "done", detail: "Finished" });
+  },
+});
 /** Cards whose work was not running at the last sweep: one more miss ends them. */
 const suspects = new Set<string>();
 
@@ -2279,9 +2373,16 @@ export async function answerWithTools(
     const canAsk = hasTools(r);
     let kept: MacSession | undefined;
     const rToken = canAsk ? (token ??= mintJobToken(username, opts.turn)) : undefined;
+    // a run the Mac keeps for work this chat's AI left running goes on using an earlier reply's tool token: its tools act for this reply now
+    if (rToken) {
+      const earlier = chatWith(load(username), opts.turn)?.messages ?? [];
+      if (earlier.some((m) => m.work?.some((w) => w.kind === "background"))) moveJobTokens(new Set(earlier.filter((m) => m.role === "assistant" && m.id !== opts.turn).map((m) => m.id)), opts.turn);
+    }
     const includeMac = canAsk && (opts.macNote ?? !opts.background);
     // Keep system prompt static for prompt caching; dynamic memory/workspace/skills ride in a <system-reminder> on the user turn.
-    const system = !rToken ? NO_TOOLS_SYSTEM + NO_TOOLS_NOTE : includeMac ? fullGuide + MAC_NOTE : fullGuide;
+    // a Mac whose app keeps Claude's run for work the reply leaves running says so (keepsWork): the note then says to use it
+    const macNote = r.instance.driver === "claude" && keepsWork(r.device) ? MAC_NOTE_KEEPS : MAC_NOTE;
+    const system = !rToken ? NO_TOOLS_SYSTEM + NO_TOOLS_NOTE : includeMac ? fullGuide + macNote : fullGuide;
     const reminderParts = [
       rToken && opts.skills ? opts.skills.trim() : "",
       opts.memory?.trim() ?? "",
@@ -2317,6 +2418,7 @@ export async function answerWithTools(
           hadStep = true;
           hooks.onStep(label);
         },
+        onBackground: (work: MacBackground) => backgroundStarted(username, opts.turn, work),
       }));
       if (kept) keepSession(username, opts.turn, r, kept.id);
       return answer;
@@ -2432,7 +2534,11 @@ const hooksFor = (username: string, turn: string, onAsk?: (ask: MacAsk) => MacAs
   },
 });
 
-/** An answer's end, either way: its token stops working, and never goes into a stored reply. */
+/**
+ * An answer's end, either way: its token stops working, and never goes into a stored reply. Except a reply whose run
+ * the Mac keeps for work its AI left running (backgroundStarted): that run goes on calling tools with the same token,
+ * which becomes the next reply's when one starts, and ends with it.
+ */
 async function ended(turn: string, answer: Promise<string>): Promise<string> {
   try {
     return await answer;
@@ -2440,7 +2546,7 @@ async function ended(turn: string, answer: Promise<string>): Promise<string> {
     const limited = (e as { limited?: unknown } | null)?.limited;
     throw Object.assign(new Error((e instanceof Error ? e.message : String(e)).replace(/ctj_[a-f0-9]{48}/g, "")), limited ? { limited } : {});
   } finally {
-    revokeJobTokens(turn);
+    if (!backgroundKept.delete(turn)) revokeJobTokens(turn);
     turnWorkspace.delete(turn);
   }
 }
@@ -4404,6 +4510,13 @@ assistantApp.post("/confirms/:id", async (c) => {
   save(u.username);
   tell(u.username);
   if (woke) void pump(u.username);
+  return c.json(view(u.username, u.role === "admin"));
+});
+
+/** Stop work the chat's AI left running on the user's computer: its card ends, and the Mac that keeps the run for it stops it when it next asks. */
+assistantApp.post("/background/:id/stop", (c) => {
+  const u = c.get("user");
+  if (!workEnded(u.username, backgroundCard(c.req.param("id")), { status: "stopped", detail: "Stopped" })) return c.json({ error: "Not found" }, 404);
   return c.json(view(u.username, u.role === "admin"));
 });
 

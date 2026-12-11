@@ -317,10 +317,11 @@ func claudeEnv(base: [String: String], home: String, baseUrl: String = "", extra
     if !asks {
         env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        // a run that is not a chat's ends with its answer: work handed to a background shell or helper agent would be
+        // cut off there, so it is not offered. A chat's run is kept for such work instead (LiveRun).
+        env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
     }
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-    // a run ends with its reply: work handed to a background shell or subagent would be cut off there, so it is not offered
-    env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
     env.removeValue(forKey: "CLAUDE_CONFIG_DIR")
     if !home.isEmpty {
         for (key, value) in homeEnv(home) where key != "ANTHROPIC_API_KEY" { env[key] = value }
@@ -492,6 +493,8 @@ enum StreamUpdate: Equatable {
     case result
     /// a line for the CLI's stdin (Muse Code's protocol answers as it goes)
     case write(Data)
+    /// the CLI began a turn: the one it was asked for, or one of its own once work it left running has ended
+    case turnStarted
 }
 
 /// the Mac relay stream() reading: `claude -p --output-format stream-json --include-partial-messages`, one line at a time.
@@ -507,8 +510,20 @@ struct ClaudeStream: RunStream {
     /// What this run answered so far. A run carries on after an answer when a background task it started ends, and each
     /// answer comes on a result line of its own: the last line alone would drop everything it said before.
     private var answers: [String] = []
+    /// What the CLI has running in the background right now, by task id (its own list: each background_tasks_changed
+    /// line gives the whole of it). A run with work here is kept past its reply (LiveRun).
+    private(set) var background: [String: String] = [:]
 
     init(cwd: String) { self.cwd = cwd }
+
+    /// The next reply of the same run: what the last one said and used is not this one's.
+    mutating func newTurn() {
+        text = ""
+        result = nil
+        seen = [:]
+        answers = []
+        afterTool = false
+    }
 
     private static func contextTokens(_ usage: [String: Any]?) -> Int {
         guard let usage else { return 0 }
@@ -565,6 +580,21 @@ struct ClaudeStream: RunStream {
             }
             result = res
             updates.append(.result)
+        case "system":
+            guard isTopLevel else { break }
+            switch obj["subtype"] as? String {
+            case "init":
+                updates.append(.turnStarted)
+            case "background_tasks_changed":
+                var running: [String: String] = [:]
+                for task in obj["tasks"] as? [[String: Any]] ?? [] {
+                    guard let id = task["task_id"] as? String, !id.isEmpty else { continue }
+                    running[id] = task["description"] as? String ?? ""
+                }
+                background = running
+            default:
+                break
+            }
         case "control_request":
             if let ask = permissionAsk(obj) { updates.append(.ask(ask)) }
         case "control_cancel_request":
