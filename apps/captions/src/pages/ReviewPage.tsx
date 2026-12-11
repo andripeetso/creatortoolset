@@ -172,6 +172,7 @@ export function reviewListing(
   const inside = (p: ReviewProject) => assets?.filter((a) => folderOf(a) === p.id) ?? [];
   const finished = (p: ReviewProject) => inside(p).length > 0 && inside(p).every(putAway);
   const projectAt = (p: ReviewProject) => Math.max(p.createdAt, ...inside(p).map(activeAt));
+  const rank = (a: ReviewAsset) => (isRejected(a) ? 2 : isFinished(a) ? 1 : 0);
   const tab = (a: ReviewAsset) => (at.rejected ? isRejected(a) : !isRejected(a) && (at.q ? true : !folderOf(a)) && isFinished(a) === at.done);
   return {
     projects:
@@ -182,7 +183,8 @@ export function reviewListing(
       assets
         ?.filter((a) => (at.project ? folderOf(a) === at.project : tab(a)) && (hit(a.name) || hit(assetTitle(a.name))))
         .sort((x, y) => (at.sort === "name" ? byName(x, y) : 0))
-        .sort((x, y) => (at.project ? +putAway(x) - +putAway(y) : 0)) ?? null,
+        // the order on screen, which a shift-click's range goes by: a rejected one, folded away, is never between two cards
+        .sort((x, y) => (at.project ? rank(x) - rank(y) : 0)) ?? null,
   };
 }
 

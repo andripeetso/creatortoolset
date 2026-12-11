@@ -1443,6 +1443,7 @@ export function AssistantDock() {
             <VolumeX className="size-4" />
           </button>
         )}
+        {!activeDraft && <ChatVideos messages={view?.messages} />}
         {canNew && (
           <button type="button" className={headBtn} onClick={() => void newChat()} aria-label="New chat" title="New chat">
             <SquarePen className="size-4" />

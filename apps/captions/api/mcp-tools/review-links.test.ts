@@ -71,6 +71,11 @@ describe("the old Review tools on a reviewer's link", () => {
     expect((await tool(nicoKey, "resolve_comment", { link: id, comment_id: his.id, did: "Cut the first two seconds." })).value).toMatchObject({ id: his.id, resolved: true });
     const after = (await site(nicoCookie, `/api/review/assets/${id}`)).comments as Array<Record<string, unknown>>;
     expect(after.filter((c) => c.parentId === his.id).map((c) => c.text)).toEqual(["Cut the first two seconds."]);
+    // closed again with the same line (a close that failed half way is tried again): the line is there once
+    await tool(nicoKey, "resolve_comment", { link: id, comment_id: his.id, resolved: false });
+    await tool(nicoKey, "resolve_comment", { link: id, comment_id: his.id, did: "Cut the first two seconds." });
+    const again = (await site(nicoCookie, `/api/review/assets/${id}`)).comments as Array<Record<string, unknown>>;
+    expect(again.filter((c) => c.parentId === his.id)).toHaveLength(1);
 
     // the owner, given the share link of their own video, keeps every right (as before the change)
     expect((await tool(nicoKey, "resolve_comment", { link, comment_id: hers.id, resolved: false })).value.resolved).toBe(false);

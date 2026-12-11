@@ -266,11 +266,12 @@ export function updateLedgerChecklists(chat: Pick<Chat, "ledger"> | undefined, t
       sawChecklist = under = true;
       continue;
     }
-    if (under && /^[-*]\s+\S/.test(line)) {
+    const box = /^[-*]\s*\[[ xX]\]\s+/.test(line);
+    if (under && !box && /^[-*]\s+\S/.test(line)) {
       openItems.push(line.replace(/^[-*]\s*/, "").slice(0, 140));
       continue;
     }
-    under = false;
+    if (!box) under = false;
     if (/^[-*]\s*\[\s\]\s+/.test(line)) {
       sawChecklist = true;
       openItems.push(line.replace(/^[-*]\s*\[\s\]\s+/, "").slice(0, 140));

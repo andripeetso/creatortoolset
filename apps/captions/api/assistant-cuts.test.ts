@@ -230,6 +230,10 @@ describe("enrichMessages and promptFor live cut state", () => {
     updateLedgerChecklists(chat, "**Done:**\n- Ep 2 is in Review\n\n**Not done:**\n- Ep 7: the blur is still running\n- Ep 8: waiting for the new copy\n\nMore soon.");
     expect(ledgerBlock(chat!.ledger)).toContain("Active checklist:\n- Ep 7: the blur is still running\n- Ep 8: waiting for the new copy");
     expect(ledgerBlock(chat!.ledger)).not.toContain("Not done");
+    // a ticked box under that heading is done, and the plain bullets after it still count
+    updateLedgerChecklists(chat, "**Not done:**\n- [x] Ep 2 is fixed\n- Ep 7: the blur is still running");
+    expect(ledgerBlock(chat!.ledger)).toContain("Active checklist:\n- Ep 7: the blur is still running");
+    expect(ledgerBlock(chat!.ledger)).not.toContain("Ep 2");
   });
 
   it("keeps the user's own earlier words in a prompt whose window no longer shows them", () => {

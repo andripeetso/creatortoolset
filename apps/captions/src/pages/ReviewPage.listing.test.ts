@@ -30,6 +30,9 @@ describe("Review's folders view listing", () => {
     expect(all({ done: true })).toEqual(["[Rolling practice]"]);
     expect(all({ rejected: true })).toEqual(["Crawl loose", "Roll B", "Done loose"]);
     expect(all({ project: "new" })).toEqual(["Roll A", "Roll B"]);
+    // a rejected one comes after the finished ones whatever its place in the list, so a range of cards on screen never takes it
+    const swapped = assets.map((a) => (a.id === "v3" ? out({ ...a, done: undefined } as A) : a.id === "v4" ? ({ ...a, done: { finished: true, at: 1 } } as A) : a));
+    expect(names(reviewListing(swapped, projects, { project: "new", done: false, q: "", sort: "recent" }))).toEqual(["Roll B", "Roll A"]);
     // a search of In progress does not bring one back
     expect(all({ q: "loose" })).toEqual(["Zebra loose"]);
   });

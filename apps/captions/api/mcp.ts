@@ -1152,7 +1152,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const did = typeof a.did === "string" ? a.did.trim().slice(0, 500) : "";
       const closing = a.resolved !== false && !had.resolved;
       if (closing && r.manage && !had.parentId && !did) throw new ToolError("Say what was done for it (did), in one plain line the user will read under their comment. If it was not done, leave it open and say why in your reply.");
-      if (closing && did && !had.parentId) await json(`${r.path}/comments`, "POST", { version: had.version, text: did, parentId: had.id });
+      // not twice: a close that failed after the line was posted is tried again with the same line
+      const said = r.comments.filter((c) => c.parentId === had.id).at(-1)?.text === did;
+      if (closing && did && !had.parentId && !said) await json(`${r.path}/comments`, "POST", { version: had.version, text: did, parentId: had.id });
       const cm = await json(`${r.path}/comments/${encodeURIComponent(String(a.comment_id))}`, "PATCH", { resolved: a.resolved !== false });
       return { id: cm.id, resolved: !!cm.resolved, text: cm.text };
     },

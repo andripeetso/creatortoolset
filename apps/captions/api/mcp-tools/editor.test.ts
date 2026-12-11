@@ -266,8 +266,13 @@ describe.skipIf(rootReplaced)("an edit the assistant started ends in the chat", 
     await t2.end();
     const from2 = (await chat()).length;
     await saveDraft(id, "v1", { ...readDraft(id, "v1")!, critique: { ok: false, round: 1, fails: [{ n: 0, why: "Audio QC (DEAD_AIR): No sound at all for 7.9 s from 0:20 while the picture runs." }] } });
+    // and the draft before it had a sound effect this one has no more: said too, by its name
+    const asset = "11111111-2222-4333-8444-555555555555";
+    const cut = (sfx: string[]) => ({ name: "", fps: 30, width: 1, height: 1, markers: [], sources: { ding: { name: "Ding" } }, tracks: { V1: { items: [] }, A1: { items: [] }, A3: { items: sfx.map((src) => ({ src, in: 0, len: 10, rec: 0 })) } } }) as never;
+    await saveFiled(id, asset, 2, { variant: "v1", timeline: cut(["ding"]) });
+    await saveFiled(id, asset, 3, { variant: "v1", timeline: cut([]) });
     await drain();
-    expect(await saidSince(from2)).toEqual(["Draft 3 of “Tiny cartwheel” is in Review. No sound at all for 7.9 s from 0:20 while the picture runs."]);
+    expect(await saidSince(from2)).toEqual(["Draft 3 of “Tiny cartwheel” is in Review. No sound at all for 7.9 s from 0:20 while the picture runs. Not in this draft any more: Ding (in Draft 2)."]);
   });
 });
 

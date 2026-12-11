@@ -61,7 +61,7 @@ export function cutMedia(edit: EditMeta, variant: string): AssistantMedia | null
 export function goneSince(before: Timeline, now: Timeline): string[] {
   const names = (tl: Timeline) =>
     new Set(
-      Object.entries(tl.tracks)
+      Object.entries(tl.tracks ?? {})
         .filter(([track]) => track !== "V1" && track !== "A1")
         .flatMap(([, tr]) => (tr?.items ?? []).flatMap((i) => (i.enabled !== false && tl.sources[i.src]?.name ? [tl.sources[i.src]!.name] : []))),
     );
