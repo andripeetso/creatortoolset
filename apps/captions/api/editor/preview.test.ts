@@ -31,7 +31,7 @@ const { readMeta, setApproval } = await import("../review");
 const { emptyTracks } = await import("./timeline");
 const { AI_NOTE, clipsOf, createEdit, cutByHand, HAND_NOTE, handCut, readDraft, readEdit, readFiled, readStep, saveDraft, saveEdit } = await import("./store");
 const { applyEdits } = await import("./edits");
-const { keepUpright, piecesOf, previewSeconds, previewSize, previewStep, renderPreview, shotFilter } = await import("./preview");
+const { keepUpright, piecesOf, previewSeconds, previewSize, previewStep, renderPreview, reviewFileName, shotFilter } = await import("./preview");
 const { checkRender } = await import("../library/media/probe");
 const { tick } = await import("./worker");
 
@@ -300,6 +300,8 @@ describe("AI Editor preview", () => {
     const m = (await readMeta(filed.assetId))!;
     // an edit with one version: the video is named for the edit, with no "v1" to read as a version number
     expect(m).toMatchObject({ owner: "mem-a", name: "Hook" });
+    // any other version keeps its tag, so two videos of one edit never share a name
+    expect([reviewFileName({ name: "Hook", versions: 1 }, "v2"), reviewFileName({ name: "Hook", versions: 2 }, "v1"), reviewFileName({ name: "Hook", versions: 1 }, "m3", "Flip")]).toEqual(["Hook v2.mp4", "Hook v1.mp4", "Hook Flip.mp4"]);
     expect(m.versions.map((v) => [v.n, v.status])).toEqual([[1, "ready"]]);
     expect(d.prepare("SELECT source_version_id, note FROM derived_from WHERE version_id = ?").all(m.versions[0]!.versionId!)).toEqual([
       { source_version_id: "ver_a", note: "editor" },

@@ -1665,6 +1665,11 @@ const markOf = (editId: string, variant: string): { blurred?: true; asFilmed?: t
 /** Prefix for deterministic pre-file Audio QC notes recorded on a draft (`previewStep`). */
 export const AUDIO_QC_NOTE = "Audio QC: ";
 const AUDIO_QC_FAIL_PREFIX = "Audio QC (";
+/** The sound check's "no sound at all for … from …" on a draft, in plain words ("" when it found none): said with the draft, since nothing else plays one back before the user does. */
+export const deadAirSaid = (d: Pick<DraftFile, "critique"> | null | undefined): string => {
+  const head = `${AUDIO_QC_FAIL_PREFIX}DEAD_AIR): `;
+  return d?.critique?.fails.find((f) => f.why.startsWith(head))?.why.slice(head.length) ?? "";
+};
 
 const timelineHasAudio = (tl: Timeline): boolean =>
   Boolean(tl.plan) ||
@@ -1880,6 +1885,16 @@ export async function resolveSourceKeyLocalFile(sourceKey: string): Promise<stri
  * made). It is filed in the Review of the edit's workspace (ownerOf), so its owner sees and comments on a teammate's
  * edit as on their own; `by`: who asked for this version, kept on it.
  */
+/**
+ * A draft's file name in Review: the edit's name, then its version's own title or tag where that tells it from another.
+ * An edit's one version is named for the edit alone: its "v1" read as a version number beside "Draft 5". Any other
+ * keeps its tag: an edit asked for one version has filed a "v2" too, and two videos must not share a name.
+ */
+export const reviewFileName = (edit: Pick<EditMeta, "name" | "versions">, variant: string, title?: string): string => {
+  const tag = title || (edit.versions > 1 || variant !== "v1" ? variant : "");
+  return `${edit.name}${tag ? ` ${tag}` : ""}.mp4`;
+};
+
 export async function fileInReview(edit: EditMeta, variant: string, timeline: Timeline, fails: Critique["fails"] = [], by?: string | null, given: { thumb?: string; wave?: string; sprite?: string; local?: string; localDeviceId?: string } = {}): Promise<void> {
   const out = previewFile(edit.id, variant);
   // on a computer: the server files it (work/result.ts), with Review's thumbnail, sprite strip and the library's waveform made here
@@ -1910,9 +1925,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   const title = edit.moments ? readStep(edit.id, "plan")?.plans.find((p) => p.name === variant)?.title.replace(/[/\\]/g, " ") : undefined;
   const local: string | true | undefined = given.local ?? (serverKind() === "mac" ? true : undefined);
   // a new Review video is in the edit's workspace (a step runs outside the window's request)
-  // an edit with one version is named for the edit alone: its "v1" read as a version number beside "Draft 5"
-  const tag = title || (edit.versions > 1 ? variant : "");
-  const v = { owner: ownerOf(edit), name: `${edit.name}${tag ? ` ${tag}` : ""}.mp4`, mime: "video/mp4", bytes: (await stat(out)).size, draft: { edit: edit.id, name: variant, ...(by ? { by } : {}), ...(fails.length ? { fails } : {}) }, workspace: edit.projectId, ...(pass ? { next: PASS_WORD[pass] } : {}),
+  const v = { owner: ownerOf(edit), name: reviewFileName(edit, variant, title), mime: "video/mp4", bytes: (await stat(out)).size, draft: { edit: edit.id, name: variant, ...(by ? { by } : {}), ...(fails.length ? { fails } : {}) }, workspace: edit.projectId, ...(pass ? { next: PASS_WORD[pass] } : {}),
     ...(local ? { local } : {}),
     ...(given.localDeviceId ? { localDeviceId: given.localDeviceId } : {}),
     // honest marks (SPEC), computed here, never a computer's word: blurred only when every picture is a blurred render;

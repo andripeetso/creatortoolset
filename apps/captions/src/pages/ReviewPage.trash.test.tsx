@@ -145,6 +145,19 @@ async function mount(route = "/review") {
 const cardOf = (el: HTMLElement, id: string) => el.querySelector(`a[href="/review/${id}"]`)!.closest("[draggable]") as HTMLElement;
 
 describe("ReviewPage bulk trash and drag-to-trash", () => {
+  it("inside a folder the rejected videos sit in a folded section under the ones being worked on, and Review's top level keeps them under Rejected", async () => {
+    state.projects = [{ id: "p1", name: "Tiny Acrobatics series", createdAt: 1 } as ReviewProject];
+    state.assets = [asset("live", "Episode one", "p1"), { ...asset("out", "Episode two", "p1"), approval: { status: "rejected" } }];
+    await mount("/review?p=p1");
+    const folded = host!.querySelector("details")!;
+    expect(folded.querySelector("summary")!.textContent).toBe("Rejected 1");
+    expect(folded.textContent).toContain("Episode two");
+    expect(folded.textContent).not.toContain("Episode one");
+    // the one being worked on is in the list above, not in the folded section
+    expect(host!.textContent).toContain("Episode one");
+    expect(folded.open).toBe(false);
+  });
+
   it("shows the Trash drop target inside a project and trashes dropped videos", async () => {
     state.projects = [{ id: "p1", name: "Launch", createdAt: 1 }];
     state.assets = [asset("a", "Cut A", "p1"), asset("b", "Cut B", "p1")];

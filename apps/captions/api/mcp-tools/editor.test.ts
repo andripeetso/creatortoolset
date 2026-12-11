@@ -259,6 +259,15 @@ describe.skipIf(rootReplaced)("an edit the assistant started ends in the chat", 
     expect(await cardOf(`edit:${id}:review:v1`)).toMatchObject({ status: "done", detail: "In Review" });
     expect(await saidSince(from)).toEqual(["Draft 2 of “Tiny cartwheel” is in Review."]);
     expect((await chat()).at(-1)!.media?.map((m) => [m.title, m.cut])).toMatchObject([["Tiny cartwheel · Draft 2", { asset: "11111111-2222-4333-8444-555555555555", n: 2, editor: `/editor/${id}/v1` }]]);
+
+    // the sound check found a stretch with no sound at all in the next draft: the chat says it with the draft
+    const t2 = await turn("Send v1 to Review again");
+    await tool(t2.token, "editor_run", { edit: id, kind: "send_to_review", draft: "v1" });
+    await t2.end();
+    const from2 = (await chat()).length;
+    await saveDraft(id, "v1", { ...readDraft(id, "v1")!, critique: { ok: false, round: 1, fails: [{ n: 0, why: "Audio QC (DEAD_AIR): No sound at all for 7.9 s from 0:20 while the picture runs." }] } });
+    await drain();
+    expect(await saidSince(from2)).toEqual(["Draft 3 of “Tiny cartwheel” is in Review. No sound at all for 7.9 s from 0:20 while the picture runs."]);
   });
 });
 

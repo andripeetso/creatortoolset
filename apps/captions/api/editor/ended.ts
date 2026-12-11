@@ -8,7 +8,7 @@ import { checkWork } from "../lib/work-checks";
 import type { JobRow } from "../library/jobs";
 import { cardsMissNote } from "./chat";
 import { nextPass, PASS_WORD } from "./passes";
-import { saidOf, saidWords } from "./preview";
+import { deadAirSaid, saidOf, saidWords } from "./preview";
 import { plainWhy, readDraft, readEdit, readStep, type EditMeta } from "./store";
 
 /**
@@ -105,14 +105,17 @@ export function runEnded(job: JobRow): void {
     // else still runs. The line is said once per user: an older edit:<id>:review card of this version says it only when
     // that same user had no cut card do so.
     const variantCardsNote = variant ? cardsMissNote(edit, variant, cutName(edit, variant)) : undefined;
+    // a stretch with no sound at all in the draft is said with it (a draft went to Review twice with 8 s of silence)
+    const deadAir = variant ? deadAirSaid(readDraft(edit.id, variant)) : "";
+    const withIt = [deadAir, variantCardsNote].filter(Boolean).join(" ");
     const filedEnd = {
       status: "done" as const,
       detail: willDirect ? "Director's pass" : "In Review",
       say:
         (willDirect
           ? `${cutName(edit, variant)} of “${edit.name}” is in Review — running Director's pass now to polish it against your brief.`
-          : `${cutName(edit, variant)} of “${edit.name}” is in Review.`) + (variantCardsNote ? ` ${variantCardsNote}` : ""),
-      ...(variantCardsNote ? { resumeNote: `IMPORTANT — ${variantCardsNote}` } : {}),
+          : `${cutName(edit, variant)} of “${edit.name}” is in Review.`) + (withIt ? ` ${withIt}` : ""),
+      ...(withIt ? { resumeNote: `IMPORTANT — ${withIt}` } : {}),
       media: cutsOf(edit, [variant]),
     };
     const filedBy = new Set<string>();

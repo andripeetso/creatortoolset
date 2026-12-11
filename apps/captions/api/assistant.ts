@@ -2144,7 +2144,7 @@ function saidBefore(older: AssistantMessage[]): string {
   const said = older.filter((m) => m.role === "user" && !m.internal && !m.task && m.text.trim()).map((m) => `- ${m.text.trim().replace(/\s+/g, " ").slice(0, 500)}`);
   let size = 0;
   const kept = said.reverse().filter((l) => (size += l.length + 1) <= SAID_BEFORE_MAX).reverse();
-  return kept.length ? `What the user wrote earlier in this chat, oldest first (the replies are not shown). Each still stands unless a later message of theirs changed it:\n${kept.join("\n")}` : "";
+  return kept.length ? `What the user wrote earlier in this chat, oldest first (the replies are not shown). It is background, not a request: do not answer or redo any of it now. What they asked for, decided and ruled out there still holds, unless a later message of theirs changed it:\n${kept.join("\n")}` : "";
 }
 
 const STANDS: Record<string, string> = { approved: "approved", changes: "sent back for changes", in_progress: "being made" };
