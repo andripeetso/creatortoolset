@@ -71,9 +71,7 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
                   <Check className="size-3.5 shrink-0 text-emerald-500" /> Done
                 </>
               ) : q.status === "no" ? (
-                <>
-                  <X className="size-3.5 shrink-0" /> Not done
-                </>
+                <>Skipped</>
               ) : (
                 <>
                   <X className="size-3.5 shrink-0 text-destructive" /> <span className="text-destructive">{q.result || "Failed"}</span>
