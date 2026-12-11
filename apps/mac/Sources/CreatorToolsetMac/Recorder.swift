@@ -1205,6 +1205,7 @@ final class Recorder: ObservableObject {
         }
         do {
             try project.delete()
+            MediaFiles.forget(project.mediaURLs.map(\.path))
             RecordingPreview.close()
             onRecordingsChanged?()
         } catch {

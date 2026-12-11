@@ -66,6 +66,11 @@ enum MediaFiles {
         for url in urls { add(url.path, server: server) }
     }
 
+    /// A recording thrown away: the read of its own files, given when it was sent to the Editor, goes for every server.
+    static func forget(_ paths: [String]) {
+        for server in byServer(key).keys { paths.forEach { remove($0, server: server) } }
+    }
+
     /// What `server`'s page was given here: its picks in an open panel and its drops on the window, and nothing another
     /// server's page was given.
     static func picks(_ server: String) -> [String] { picked(server, in: key) }

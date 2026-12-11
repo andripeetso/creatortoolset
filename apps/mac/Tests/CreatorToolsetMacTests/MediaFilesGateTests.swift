@@ -93,6 +93,28 @@ final class MediaFilesGateTests: XCTestCase {
         XCTAssertFalse(MediaFiles.isAllowed(footage, server: "s"))   // its pick no longer OKs the rows under it
     }
 
+    /// Send to Editor of a recording where it is: that server reads its own video files, nothing beside them, and no
+    /// other server does; thrown away, nothing of it is read any more.
+    func testARecordingSentIsReadByThatServerUntilItIsThrownAway() throws {
+        var project = try LocalProject.create(in: root, at: Date())
+        project.camera = true
+        let beside = project.folder.appendingPathComponent("other.mp4")
+        for url in project.mediaURLs + [beside] { try Data("x".utf8).write(to: url) }
+        let read = { (url: URL, server: String) -> Bool in
+            if case .file = MediaFiles.gate(url.path, granted: MediaFiles.granted(server: server, workspace: nil), roots: [], places: self.places) { return true }
+            return false
+        }
+        XCTAssertFalse(read(project.screenURL, "s"))   // listed where it is and never granted: the editor's MEDIA NOT FOUND
+        MediaFiles.grantPicked(project.mediaURLs, server: "s")
+        XCTAssertTrue(read(project.screenURL, "s"))
+        XCTAssertTrue(read(project.cameraURL, "s"))
+        XCTAssertFalse(read(beside, "s"))
+        XCTAssertFalse(read(project.screenURL, "t"))
+        MediaFiles.forget(project.mediaURLs.map(\.path))
+        XCTAssertFalse(read(project.screenURL, "s"))
+        XCTAssertEqual(MediaFiles.picks("s"), [])
+    }
+
     func testUseWhereTheyAreReadsOnlyWhatThisMacWasGiven() {
         let card = root.appendingPathComponent("Card").path, loose = root.appendingPathComponent("Downloads/b.mov").path
         MediaFiles.grantDropped([["path": card, "folder": true]], server: "s")

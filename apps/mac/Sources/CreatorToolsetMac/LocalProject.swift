@@ -52,6 +52,8 @@ struct LocalProject {
     var screenURL: URL { folder.appendingPathComponent("screen.mp4") }
     var eventsURL: URL { folder.appendingPathComponent("screen-events.json") }
     var cameraURL: URL { folder.appendingPathComponent("camera.mp4") }
+    /// Its video files: what a library lists when it is sent to the Editor where it is, so what that library may read.
+    var mediaURLs: [URL] { [screenURL] + (camera ? [cameraURL] : []) }
     /// Where the face is in the camera file, for the editor's Follow my face (CameraFaces.swift).
     var facesURL: URL { folder.appendingPathComponent("camera-faces.json") }
     var thumbURL: URL { folder.appendingPathComponent("thumb.jpg") }

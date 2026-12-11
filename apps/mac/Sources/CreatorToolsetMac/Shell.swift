@@ -932,7 +932,7 @@ final class Shell: NSObject, ObservableObject {
         // Send to Editor into a library that reads files in place: the press is the grant, as a pick is (MediaFiles.grantPicked)
         case "send":
             if let project {
-                MediaFiles.grantPicked([project.screenURL] + (project.camera ? [project.cameraURL] : []), server: MediaFiles.serverKey(base))
+                MediaFiles.grantPicked(project.mediaURLs, server: MediaFiles.serverKey(base))
                 Places.shared.dropAnswers()
             }
         case "reveal": if let project { NSWorkspace.shared.activateFileViewerSelecting([project.screenURL]) }
@@ -967,6 +967,8 @@ final class Shell: NSObject, ObservableObject {
             guard let self else { return }
             let place = response == .OK ? panel.url : nil
             self.exportPlaces = place.map { exportSaveQueue(screenName: name, url: $0, reveal: reveal, cameraName: cameraName) } ?? []
+            // not shown in Finder: the page goes on with it, into a library that reads the file where it is. The pick is the grant
+            if !reveal { MediaFiles.grantPicked(self.exportPlaces.map(\.url), server: MediaFiles.serverKey(self.base)) }
             self.webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: {ok: \(place != nil)}}))")
         }
         if let window = webView.window { panel.beginSheetModal(for: window, completionHandler: chosen) } else { panel.begin(completionHandler: chosen) }
