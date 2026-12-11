@@ -312,7 +312,8 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
     var onThisMacAsk: ((String, @escaping ([String: Any]) -> Void) -> Void)?
     /// Publish a pack (the "publishPack" message): the pack's JSON text; the reply is { state, message }.
     var onPublishPack: ((String, @escaping (AccountReply) -> Void) -> Void)?
-    /// Chunked export writer (Shell sets it): writes only to destinations already approved in NSSavePanel.
+    /// Chunked export writer (Shell sets it): writes only to a queued place, one approved in NSSavePanel or the page's
+    /// own server's Imports/ folder (Shell saveExportInFolder).
     var onExportSave: (([String: Any], @escaping @MainActor @Sendable ([String: Any]) -> Void) -> Void)?
     /// The site the window shows (Shell sets it): only its own pages may ask for a screenshot.
     var site: (() -> URL)?

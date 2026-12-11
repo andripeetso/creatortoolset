@@ -130,19 +130,28 @@ final class LogicTests: XCTestCase {
         XCTAssertEqual(req.message, "Saves both")
         XCTAssertNil(req.dir)
 
-        // Send to Media Library: only a folder this app copies into takes an export with no panel, and nothing there is replaced
+        // Send to Media Library: only the server's own Imports/ takes an .mp4 with no panel, and nothing there is replaced
         let imports = dir.appendingPathComponent("Source media/Imports").path
+        let waiting = dir.appendingPathComponent("Footage/Imports").path
         try FileManager.default.createDirectory(atPath: imports, withIntermediateDirectories: true)
         let places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] }, lookup: { _ in true })
-        let into = try XCTUnwrap(Imports.exportFolder("\(imports)/Demo", name: "Demo.mp4", destinations: [imports], places: places))
+        let ask = { (at: String, name: String) in Imports.exportFolder(at, name: name, destinations: [imports], waiting: [waiting], places: places) }
+        let into = try XCTUnwrap(ask("\(imports)/Demo", "Demo.mp4"))
         XCTAssertNil(into.error)
-        XCTAssertEqual(into.root, imports)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: into.folder.path))
-        XCTAssertNil(Imports.exportFolder(dir.path, name: "Demo.mp4", destinations: [imports], places: places))
-        XCTAssertNil(Imports.exportFolder("\(imports)/../Other", name: "Demo.mp4", destinations: [imports], places: places))
-        XCTAssertNil(Imports.exportFolder("\(imports)/Demo", name: "../../Demo.mp4", destinations: [imports], places: places))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: into.folder.path), "asking makes nothing: a stopped export leaves no folder")
+        XCTAssertNil(ask(dir.path, "Demo.mp4"))
+        XCTAssertNil(ask("\(imports)/../Other", "Demo.mp4"))
+        XCTAssertNil(ask("\(imports)/Demo", "../../Demo.mp4"))
+        XCTAssertNil(ask("\(imports)/Demo", "Demo.command"), "the panel took only .mp4, so does this")
+        // a Media folder not allowed on this Mac yet says so, as a copy into it does: no panel pointing somewhere else
+        XCTAssertEqual(ask("\(waiting)/Demo", "Demo.mp4")?.error, "Allow Footage on this Mac in Settings → Folders first.")
         let kept = exportSaveQueue(screenName: "Demo.mp4", url: into.folder.appendingPathComponent("Demo.mp4"), reveal: false, cameraName: nil, replace: false)
         XCTAssertEqual(kept.map(\.replace), [false])
+        // the folder is made with the file
+        let store = ExportFileStore()
+        let id = try store.open(place: kept[0])
+        try store.write(id: id, data: Data("video".utf8))
+        XCTAssertEqual(try String(contentsOf: store.close(id: id).url, encoding: .utf8), "video")
     }
 
     func testExportFileStoreWritesAtomicallyReplacesAndCleansUpOnAbort() throws {

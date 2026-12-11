@@ -967,18 +967,19 @@ final class Shell: NSObject, ObservableObject {
     }
 
     /// Send to Media Library's export, with no panel: queued into the folder the page names (`dir`, the workspace's Source
-    /// media Imports/) under a name no file there has. False: not a folder this app copies into, so the panel asks.
-    /// The page hears 'mac-save-as' {ok}, with `error` when the folder can't be written into (its drive isn't connected).
+    /// media Imports/) under a name no file there has. Only this server's own Media folders allowed on this Mac take it,
+    /// which its page reads already: nothing is granted. False: not such a folder, so the panel asks. The page hears
+    /// 'mac-save-as' {ok}, with `error` when the folder can't be written into (not allowed yet, its drive isn't connected).
     private func saveExportInFolder(_ req: ExportSaveRequest) -> Bool {
         let server = MediaFiles.serverKey(base)
-        guard let dir = req.dir, req.cameraName?.contains("/") != true,
-              let place = Imports.exportFolder(dir, name: req.name, destinations: Imports.copyDestinations(server: server)) else { return false }
+        guard let dir = req.dir,
+              let place = Imports.exportFolder(dir, name: req.name, destinations: MediaFiles.importsFolders(server: server),
+                                               waiting: MediaFiles.importsFolders(server: server, allowed: false)) else { return false }
         var detail: [String: Any] = ["ok": place.error == nil]
         if let error = place.error {
             detail["error"] = error
         } else {
             exportPlaces = exportSaveQueue(screenName: req.name, url: uniqueURL(in: place.folder, named: req.name), reveal: false, cameraName: req.cameraName, replace: false)
-            MediaFiles.add(place.root, server: server)   // read from there, as after a copy into it (Imports.copy grant)
         }
         if let data = try? JSONSerialization.data(withJSONObject: detail), let json = String(data: data, encoding: .utf8) {
             webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: \(json)}))")
@@ -986,7 +987,8 @@ final class Shell: NSObject, ObservableObject {
         return true
     }
 
-    /// Streams an export directly to the queued `NSSavePanel` destination (`exportSave` handler, macExportSave),
+    /// Streams an export directly to its queued destination: one confirmed in `NSSavePanel`, or this server's own
+    /// Imports/ folder (saveExportInFolder) (`exportSave` handler, macExportSave),
     /// bypassing WKDownload's >4 GiB blob URL limit and 60s URL revocation timeout.
     private func handleExportSave(_ body: [String: Any], done: @escaping @MainActor @Sendable ([String: Any]) -> Void) {
         let store = exportFiles

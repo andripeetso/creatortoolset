@@ -184,6 +184,10 @@ describe("exportPillText", () => {
     expect(exportPillText([job("running", 0.5)])).toBe("Exporting 50%");
     expect(exportPillText([job("queued", 0)])).toBe("Exporting…");
     expect(exportPillText([job("queued", 0), job("queued", 0)])).toBe("Exporting · 2");
+    // the small button under the chats: only how far, and nothing before an export has started
+    expect(exportPillText([], screen, true)).toBe("40%");
+    expect(exportPillText([job("running", 0.2)], screen, true)).toBe("30%");
+    expect(exportPillText([job("queued", 0)], null, true)).toBeNull();
   });
 });
 

@@ -132,7 +132,8 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
           ? `${where} keeps its Media Library files on this Mac. Choose where to save this video — the camera will be saved beside it with "(camera)" added, and both will be added to the library.`
           : `${where} keeps its Media Library files on this Mac. Choose where to save this video so it can be added to the library.`;
         // the import rule (contracts/storage.ts importTarget): it goes to the workspace's first Source media folder here,
-        // with no panel. The panel asks only with no such folder on this Mac, or in a Mac app from before `dir`
+        // with no panel. The panel asks only with no such folder on this Mac, or in a Mac app from before `dir`; a
+        // folder not allowed on this Mac yet, or on a drive that isn't connected, stops with the app's line
         const dir = importTarget(await sourceRowsHere(workspace).catch(() => []), cfg.recName ?? name) ?? undefined;
         return askSavePlace(`${name}.mp4`, {
           reveal: false,

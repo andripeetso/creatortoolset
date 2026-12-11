@@ -271,8 +271,7 @@ final class Imports: @unchecked Sendable {
                 failed.append(["from": f.from, "error": "\(f.from) is in the Media folder \(inMedia): drop the folder with the footage itself"]); continue
             }
             guard let root = Self.destination(f.to, destinations) else {
-                let away = Self.inside(f.to, waiting).map { (($0 as NSString).deletingLastPathComponent as NSString).lastPathComponent }
-                failed.append(["from": f.from, "error": away.map { "Allow \($0) on this Mac in Settings → Folders first." } ?? "Not a folder this app copies into."]); continue
+                failed.append(["from": f.from, "error": Self.allowFirst(f.to, waiting: waiting) ?? "Not a folder this app copies into."]); continue
             }
             let holder = (root as NSString).deletingLastPathComponent
             if let err = Self.copyHolderError(holder, places: places) {
@@ -319,17 +318,23 @@ final class Imports: @unchecked Sendable {
         return nil
     }
 
+    /// The line for a place under the Imports/ of a Media folder not allowed on this Mac yet (`waiting`), or nil.
+    static func allowFirst(_ to: String, waiting: [String]) -> String? {
+        inside(to, waiting).map { "Allow \((($0 as NSString).deletingLastPathComponent as NSString).lastPathComponent) on this Mac in Settings → Folders first." }
+    }
+
     /// Where an export sent to the Media Library is written with no Save panel: `dir` (the page's importTarget; "~/" as a
-    /// copy's `to`) when `name` in it is a place this app copies into, checked as a copy's is, and made when missing.
-    /// `error`: the line the page shows (the Media folder's drive isn't connected: never onto the internal disk instead).
-    /// nil: not a folder of this app's, so the panel asks.
-    static func exportFolder(_ dir: String, name: String, destinations: [String], places: Places = .shared) -> (folder: URL, root: String, error: String?)? {
+    /// copy's `to`) when an .mp4 called `name` in it lies in one of `destinations`: the asking server's own Media folders'
+    /// Imports/, never another server's folder or one only picked for copies. Nothing is made or granted here: the page
+    /// has only asked. `error`: the line the page shows (the Media folder isn't allowed on this Mac yet, or its drive
+    /// isn't connected: never onto the internal disk instead). nil: not such a place, so the panel asks.
+    static func exportFolder(_ dir: String, name: String, destinations: [String], waiting: [String] = [], places: Places = .shared) -> (folder: URL, error: String?)? {
         let path = (dir as NSString).expandingTildeInPath
-        guard !name.contains("/"), let root = destination((path as NSString).appendingPathComponent(name), destinations) else { return nil }
+        let to = (path as NSString).appendingPathComponent(name)
+        guard !name.contains("/"), name.lowercased().hasSuffix(".mp4") else { return nil }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
-        if let error = copyHolderError((root as NSString).deletingLastPathComponent, places: places) { return (folder, root, error) }
-        do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) } catch { return (folder, root, error.localizedDescription) }
-        return (folder, root, nil)
+        guard let root = destination(to, destinations) else { return allowFirst(to, waiting: waiting).map { (folder, $0) } }
+        return (folder, copyHolderError((root as NSString).deletingLastPathComponent, places: places))
     }
 
     /// Where a copy is written until it is whole: a hidden file beside `to`, which a folder scan skips (LocationAgent.list),

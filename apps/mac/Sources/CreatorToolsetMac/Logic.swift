@@ -136,7 +136,7 @@ struct ExportSaveRequest: Decodable {
     let reveal: Bool?
     let cameraName: String?
     let message: String?
-    /// Send to Media Library: the folder the files go into with no panel, when this app copies into it (Imports.exportFolder).
+    /// Send to Media Library: the folder the files go into with no panel, when it is this server's own (Imports.exportFolder).
     let dir: String?
 }
 
@@ -197,6 +197,8 @@ final class ExportFileStore: @unchecked Sendable {
 
     func open(place: ExportPlace) throws -> String {
         let fm = FileManager.default
+        // a place no panel showed (Imports.exportFolder) may be in a folder not made yet: made now, so a stopped export leaves none
+        try fm.createDirectory(at: place.url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tempURL = alphaWorkFile(beside: place.url, ext: "part")
         guard fm.createFile(atPath: tempURL.path, contents: nil) else {
             throw WriteError.createFailed(tempURL.path)

@@ -385,15 +385,17 @@ export function useRunning(me: Me | null): Record<string, Chip> {
 
 /**
  * What the Activity button says while something exports (it is then a pill): a screen recording's own step and how far
- * it is, the AI Editor's and Caption Studio's exports as one figure, both counted together. Null: nothing exports. Pure.
+ * it is, the AI Editor's and Caption Studio's exports as one figure, both counted together. `short` (the small button
+ * under the chats, where the words don't fit): only how far. Null: nothing exports, or `short` and none has started. Pure.
  */
-export function exportPillText(jobs: Pick<ExportJob, "status" | "progress">[], screen?: Pick<ScreenExportJob, "step" | "pct"> | null): string | null {
+export function exportPillText(jobs: Pick<ExportJob, "status" | "progress">[], screen?: Pick<ScreenExportJob, "step" | "pct"> | null, short = false): string | null {
   const parts = [...jobs.map((j) => j.progress), ...(screen ? [screen.pct / 100] : [])];
   if (!parts.length) return null;
-  if (screen && parts.length === 1) return `${screen.step} ${screen.pct}%`;
   const many = parts.length > 1 ? ` · ${parts.length}` : "";
-  if (!screen && !jobs.some((j) => j.status === "running")) return many ? `Exporting${many}` : "Exporting…";
-  return `Exporting ${Math.round((parts.reduce((a, p) => a + p, 0) / parts.length) * 100)}%${many}`;
+  if (!screen && !jobs.some((j) => j.status === "running")) return short ? null : many ? `Exporting${many}` : "Exporting…";
+  const pct = `${Math.round((parts.reduce((a, p) => a + p, 0) / parts.length) * 100)}%`;
+  if (short) return pct;
+  return screen && parts.length === 1 ? `${screen.step} ${pct}` : `Exporting ${pct}${many}`;
 }
 
 const OPEN_ACTIVITY = "activity:open";
@@ -431,10 +433,12 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
   const [savedLibrary, setSavedLibrary] = useState<Record<string, "saving" | "saved" | "already">>({});
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  // openActivity: only the button on screen answers (chat mode hides the page's own and shows one under the chats)
+  // openActivity: only the button on screen answers (chat mode hides the page's own and shows one under the chats),
+  // with its own click, so the lists are read again as when a person opens it
   useEffect(() => {
     const on = () => {
-      if (trigger.current?.getClientRects().length) setOpen(true);
+      const button = trigger.current;
+      if (button?.getClientRects().length && button.dataset.state !== "open") button.click();
     };
     window.addEventListener(OPEN_ACTIVITY, on);
     return () => window.removeEventListener(OPEN_ACTIVITY, on);
@@ -485,7 +489,7 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
   );
   const moving = running.some((l) => !l.reason);
   // one mark for an export, this button itself: never a pill of its own beside it
-  const pillText = compact ? null : exportPillText(activeExports, screenExport);
+  const pillText = exportPillText(activeExports, screenExport, compact);
   const showExportPill = pillText !== null;
 
   const label = [
