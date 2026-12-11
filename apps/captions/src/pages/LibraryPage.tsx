@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
 import type { AssetCard, AssetKind, AssetPage, Collection, LibrarySort, LibrarySummary, SearchHit, WatchStatus } from "@contracts/library";
-import { hostsNone, hostsOriginals, hostsProxies, LIBRARY_WORDS, uploadSent } from "@contracts/library";
+import { hostsNone, hostsOriginals, hostsProxies, kindOf, LIBRARY_WORDS, uploadSent } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
 import { CtMark } from "@/components/CtMark";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
@@ -1084,9 +1084,12 @@ export default function LibraryPage() {
   const trail = trailOf(collections, open, trash);
   // an open A-roll or B-roll folder has its tab, so no trail
   const tabbed = view === "gallery" && tabs.some((t) => t.active && (t.id === "a" || t.id === "b"));
-  // a drop's files as cards (./library/Placeholders.tsx), first in the folder they were dropped in, until each clip's own card is here
+  // a drop's files as cards (./library/Placeholders.tsx), first in the folder they were dropped in, until each clip's own card is here.
+  // Under a kind's tab the files of that kind (with All hidden a drop showed no card at all, so no copy was seen to
+  // run); none while a search, a roll or a filter narrows the list
   const onPage = (id: string) => shown.some((a) => a.id === id);
-  const folderUploads = trash || narrowed ? [] : uploads.filter((u) => (u.folderId ?? null) === (into ?? null));
+  const folderUploads =
+    trash || term || picked || source ? [] : uploads.filter((u) => (u.folderId ?? null) === (into ?? null) && (kind === "all" || kindOf(u.file.name) === kind));
   const pending = folderUploads.filter((u) => placeholderShown(u, onPage));
   // the folders above the clips, where the clips are not in the same grid (the Gallery, photos)
   const folderCards = shownFolders.length > 0 && <FolderGrid size="small" columns={columns}>{shownFolders.map((c) => <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />)}</FolderGrid>;

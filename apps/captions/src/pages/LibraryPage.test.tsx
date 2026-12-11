@@ -735,6 +735,25 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     expect(host.textContent).not.toContain("Adding 2 clips");
   });
 
+  it("under the Gallery's Videos tab a dropped video has its card while it goes in, a photo dropped with it has none there", async () => {
+    server.settings = { organize: "own" };
+    localStorage.setItem("library:view", "gallery");
+    server.items = [clip("one")];
+    const host = await mount();
+    await act(async () => host.querySelector<HTMLElement>('[data-tab="videos"]')!.click());
+    server.uploading = new Promise(() => {});
+    const files = [new File(["x"], "Tiny one.mp4", { type: "video/mp4" }), new File(["x"], "Tiny pic.jpg", { type: "image/jpeg" })];
+    const e = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "dataTransfer", { value: { types: ["Files"], files, items: files.map(() => ({ webkitGetAsEntry: () => ({ isFile: true, isDirectory: false }) })) } });
+    await act(async () => void host.querySelector("main")!.dispatchEvent(e));
+    await pressAdd();
+    await settle();
+    await settle();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Adding 2 clips");
+    expect(host.querySelectorAll("[data-placeholder]").length).toBe(1);
+    expect(host.querySelector("[data-placeholder]")?.textContent).toContain("Tiny one.mp4");
+  });
+
   // CEO 11-19 import-queue: the import is the app's, not the page's
   it("leaving the Library and coming back keeps the drop going: its cards, the count and Cancel all", async () => {
     server.settings = { organize: "own" };
