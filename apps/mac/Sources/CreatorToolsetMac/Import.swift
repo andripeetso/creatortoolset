@@ -319,6 +319,19 @@ final class Imports: @unchecked Sendable {
         return nil
     }
 
+    /// Where an export sent to the Media Library is written with no Save panel: `dir` (the page's importTarget; "~/" as a
+    /// copy's `to`) when `name` in it is a place this app copies into, checked as a copy's is, and made when missing.
+    /// `error`: the line the page shows (the Media folder's drive isn't connected: never onto the internal disk instead).
+    /// nil: not a folder of this app's, so the panel asks.
+    static func exportFolder(_ dir: String, name: String, destinations: [String], places: Places = .shared) -> (folder: URL, root: String, error: String?)? {
+        let path = (dir as NSString).expandingTildeInPath
+        guard !name.contains("/"), let root = destination((path as NSString).appendingPathComponent(name), destinations) else { return nil }
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        if let error = copyHolderError((root as NSString).deletingLastPathComponent, places: places) { return (folder, root, error) }
+        do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) } catch { return (folder, root, error.localizedDescription) }
+        return (folder, root, nil)
+    }
+
     /// Where a copy is written until it is whole: a hidden file beside `to`, which a folder scan skips (LocationAgent.list),
     /// so a half-written clip is never indexed under its real name.
     static func partPath(_ to: String) -> String {

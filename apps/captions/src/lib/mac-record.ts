@@ -40,20 +40,25 @@ export type SavePlaceOptions = {
   cameraName?: string;
   /** Explanatory text shown on the macOS Save panel. */
   message?: string;
+  /** The folder the file(s) go into with no panel, when the app copies into it (a Source media folder's Imports/). An app from before it asks in the panel. */
+  dir?: string;
 };
 
 /**
  * Asks the app where an export of this file name goes, before it is made: the download(s) are then written there.
  * False when the person cancels. An app from before `save-as:` (no <html data-mac-save-as>) puts it in Downloads.
+ * Rejects with the app's reason when `dir` can't be written into (its drive isn't connected).
  */
 export function askSavePlace(fileName: string, optionsOrReveal: boolean | SavePlaceOptions = true): Promise<boolean> {
   if (!canAskSavePlace()) return Promise.resolve(true);
   const opts: SavePlaceOptions = typeof optionsOrReveal === "boolean" ? { reveal: optionsOrReveal } : optionsOrReveal;
   const reveal = opts.reveal ?? true;
-  return new Promise((done) => {
+  return new Promise((done, fail) => {
     const on = (e: Event) => {
       window.removeEventListener("mac-save-as", on);
-      done(!!(e as CustomEvent<{ ok: boolean }>).detail?.ok);
+      const { ok, error } = (e as CustomEvent<{ ok: boolean; error?: string }>).detail ?? {};
+      if (error) fail(new Error(error));
+      else done(!!ok);
     };
     window.addEventListener("mac-save-as", on);
     if (canAskCompanionSave()) {
@@ -63,6 +68,7 @@ export function askSavePlace(fileName: string, optionsOrReveal: boolean | SavePl
           reveal,
           ...(opts.cameraName ? { cameraName: opts.cameraName } : {}),
           ...(opts.message ? { message: opts.message } : {}),
+          ...(opts.dir ? { dir: opts.dir } : {}),
         })}`,
       );
     } else {

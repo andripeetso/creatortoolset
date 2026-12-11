@@ -59,6 +59,12 @@ describe("Export asks where the video goes before it is made", () => {
     });
     fire("mac-save-as", { ok: true });
     expect(await chosen).toBe(true);
+
+    // Send to Media Library names the folder; one the app can't write into is its reason, not a Cancel
+    const refused = askSavePlace("Take (zoomed).mp4", { reveal: false, dir: "/Volumes/MEDIA/Footage/Imports/Take" });
+    expect(JSON.parse(said[1]!.slice("record-save-place:".length)).dir).toBe("/Volumes/MEDIA/Footage/Imports/Take");
+    fire("mac-save-as", { ok: false, error: "MEDIA isn't connected." });
+    await expect(refused).rejects.toThrow("MEDIA isn't connected.");
   });
 
   it("hears where its own export was written, a failed one as an error, and stops on Stop", async () => {

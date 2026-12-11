@@ -136,6 +136,8 @@ struct ExportSaveRequest: Decodable {
     let reveal: Bool?
     let cameraName: String?
     let message: String?
+    /// Send to Media Library: the folder the files go into with no panel, when this app copies into it (Imports.exportFolder).
+    let dir: String?
 }
 
 /// One queued export destination waiting for the page's next blob MP4 download.
@@ -150,12 +152,13 @@ struct ExportPlace: Equatable {
 }
 
 /// Queue of save destinations for one export (screen alone, or screen + collision-free companion camera beside it).
-func exportSaveQueue(screenName: String, url: URL, reveal: Bool, cameraName: String?) -> [ExportPlace] {
-    guard let cameraName else { return [ExportPlace(name: screenName, url: url, reveal: reveal, revealURLs: [url], replace: true)] }
+/// `replace`: false for a place no Save panel confirmed (Imports.exportFolder).
+func exportSaveQueue(screenName: String, url: URL, reveal: Bool, cameraName: String?, replace: Bool = true) -> [ExportPlace] {
+    guard let cameraName else { return [ExportPlace(name: screenName, url: url, reveal: reveal, revealURLs: [url], replace: replace)] }
     let rawCam = companionCameraURL(for: url)
     let camURL = uniqueURL(in: rawCam.deletingLastPathComponent(), named: rawCam.lastPathComponent)
     return [
-        ExportPlace(name: screenName, url: url, reveal: false, revealURLs: [], replace: true),
+        ExportPlace(name: screenName, url: url, reveal: false, revealURLs: [], replace: replace),
         ExportPlace(name: cameraName, url: camURL, reveal: reveal, revealURLs: [url, camURL], replace: false),
     ]
 }

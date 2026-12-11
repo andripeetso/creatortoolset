@@ -11,7 +11,9 @@ const {
   uploadReviewFileMock,
   toastSuccessMock,
   openInWorkspaceMock,
+  sourceRowsHereMock,
 } = vi.hoisted(() => ({
+  sourceRowsHereMock: vi.fn(),
   askSavePlaceMock: vi.fn(),
   canAskCompanionSaveMock: vi.fn(),
   canAskSavePlaceMock: vi.fn(),
@@ -36,6 +38,10 @@ vi.mock("@/lib/library", async (actual) => ({
   uploadFile: uploadFileMock,
 }));
 vi.mock("@/lib/review", () => ({ uploadReviewFile: uploadReviewFileMock }));
+vi.mock("@/pages/library/Import", async (actual) => ({
+  ...(await actual<typeof import("@/pages/library/Import")>()),
+  sourceRowsHere: sourceRowsHereMock,
+}));
 vi.mock("sonner", () => ({ toast: { success: toastSuccessMock } }));
 vi.mock("@/lib/page-workspace", async (actual) => ({
   ...(await actual<typeof import("@/lib/page-workspace")>()),
@@ -72,6 +78,7 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     setCurrentWorkspace("ws_start");
     canAskSavePlaceMock.mockReturnValue(true);
     askSavePlaceMock.mockResolvedValue(true);
+    sourceRowsHereMock.mockResolvedValue([]);
     uploadFileMock.mockImplementation(async (_libId, file: File) => ({ assetId: `asset_${file.name}` }));
   });
 
@@ -106,6 +113,7 @@ describe("makeLibraryAction + uploadScreenParts", () => {
       message: expect.stringContaining("Tiny Homes"),
     });
     expect(askSavePlaceMock.mock.calls[0][1].message).toContain("(camera)");
+    expect(askSavePlaceMock.mock.calls[0][1].dir).toBeUndefined();   // no Source media folder on this Mac: the panel asks
 
     // Switching workspace while rendering must not affect the export's workspace or macIndexOnly choice
     setCurrentWorkspace("ws_other");
@@ -120,6 +128,31 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     expect(uploadFileMock.mock.calls[1][4]).toBe("/Users/a/Movies/Renamed (camera).mp4");
     expect(uploadFileMock.mock.calls[1][5]).toEqual({ onMac: true, workspace: "ws_start", signal });
     expect(uploaded).toEqual(["asset_Renamed.mp4", "asset_Renamed (camera).mp4"]);
+  });
+
+  it("save-first with a Source media folder on this Mac: goes to its Imports/<recording>/ with nothing asked, and a folder that can't be written into stops with the app's line", async () => {
+    const library = lib("lib_mac", "none");
+    macIndexOnlyMock.mockResolvedValue(true);
+    sourceRowsHereMock.mockResolvedValue(["/Users/a/Movies/Creator Toolset/Tiny Homes/Source media"]);
+    const action = makeLibraryAction({
+      label: "Send to Media Library",
+      title: "",
+      errorTitle: "Err",
+      step: "Sending",
+      recName: "Demo",
+      saveMade: vi.fn(),
+      saveCamera: vi.fn(),
+      resolve: async () => ({ libraryId: library.id, library }),
+      finish: vi.fn(),
+    });
+
+    expect(await action.before!("Demo (zoomed)", false)).toBe(true);
+    expect(sourceRowsHereMock).toHaveBeenCalledWith("ws_start");
+    expect(askSavePlaceMock.mock.calls[0][1].dir).toBe("/Users/a/Movies/Creator Toolset/Tiny Homes/Source media/Imports/Demo");
+
+    askSavePlaceMock.mockRejectedValueOnce(new Error("MEDIA isn't connected."));
+    expect(await action.before!("Demo (zoomed)", false)).toBe(false);
+    expect(alertDialogMock).toHaveBeenCalledWith({ title: "Err", body: "MEDIA isn't connected." });
   });
 
   it("direct upload (non-onMac): skips save dialogs and pins the originating workspace if switched mid-render", async () => {

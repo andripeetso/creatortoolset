@@ -940,7 +940,7 @@ final class Shell: NSObject, ObservableObject {
         case "save-place":
             let raw = parts.dropFirst().joined(separator: ":")
             if let req = try? JSONDecoder().decode(ExportSaveRequest.self, from: Data(raw.utf8)) {
-                askExportPlace(req.name, reveal: req.reveal ?? true, cameraName: req.cameraName, message: req.message)
+                if !saveExportInFolder(req) { askExportPlace(req.name, reveal: req.reveal ?? true, cameraName: req.cameraName, message: req.message) }
             } else {
                 webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: {ok: false}}))")
             }
@@ -964,6 +964,26 @@ final class Shell: NSObject, ObservableObject {
             self.webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: {ok: \(place != nil)}}))")
         }
         if let window = webView.window { panel.beginSheetModal(for: window, completionHandler: chosen) } else { panel.begin(completionHandler: chosen) }
+    }
+
+    /// Send to Media Library's export, with no panel: queued into the folder the page names (`dir`, the workspace's Source
+    /// media Imports/) under a name no file there has. False: not a folder this app copies into, so the panel asks.
+    /// The page hears 'mac-save-as' {ok}, with `error` when the folder can't be written into (its drive isn't connected).
+    private func saveExportInFolder(_ req: ExportSaveRequest) -> Bool {
+        let server = MediaFiles.serverKey(base)
+        guard let dir = req.dir, req.cameraName?.contains("/") != true,
+              let place = Imports.exportFolder(dir, name: req.name, destinations: Imports.copyDestinations(server: server)) else { return false }
+        var detail: [String: Any] = ["ok": place.error == nil]
+        if let error = place.error {
+            detail["error"] = error
+        } else {
+            exportPlaces = exportSaveQueue(screenName: req.name, url: uniqueURL(in: place.folder, named: req.name), reveal: false, cameraName: req.cameraName, replace: false)
+            MediaFiles.add(place.root, server: server)   // read from there, as after a copy into it (Imports.copy grant)
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: detail), let json = String(data: data, encoding: .utf8) {
+            webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: \(json)}))")
+        }
+        return true
     }
 
     /// Streams an export directly to the queued `NSSavePanel` destination (`exportSave` handler, macExportSave),

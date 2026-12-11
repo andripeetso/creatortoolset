@@ -128,6 +128,21 @@ final class LogicTests: XCTestCase {
         XCTAssertEqual(req.reveal, false)
         XCTAssertEqual(req.cameraName, "Demo (camera).mp4")
         XCTAssertEqual(req.message, "Saves both")
+        XCTAssertNil(req.dir)
+
+        // Send to Media Library: only a folder this app copies into takes an export with no panel, and nothing there is replaced
+        let imports = dir.appendingPathComponent("Source media/Imports").path
+        try FileManager.default.createDirectory(atPath: imports, withIntermediateDirectories: true)
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] }, lookup: { _ in true })
+        let into = try XCTUnwrap(Imports.exportFolder("\(imports)/Demo", name: "Demo.mp4", destinations: [imports], places: places))
+        XCTAssertNil(into.error)
+        XCTAssertEqual(into.root, imports)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: into.folder.path))
+        XCTAssertNil(Imports.exportFolder(dir.path, name: "Demo.mp4", destinations: [imports], places: places))
+        XCTAssertNil(Imports.exportFolder("\(imports)/../Other", name: "Demo.mp4", destinations: [imports], places: places))
+        XCTAssertNil(Imports.exportFolder("\(imports)/Demo", name: "../../Demo.mp4", destinations: [imports], places: places))
+        let kept = exportSaveQueue(screenName: "Demo.mp4", url: into.folder.appendingPathComponent("Demo.mp4"), reveal: false, cameraName: nil, replace: false)
+        XCTAssertEqual(kept.map(\.replace), [false])
     }
 
     func testExportFileStoreWritesAtomicallyReplacesAndCleansUpOnAbort() throws {
