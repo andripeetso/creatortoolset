@@ -419,7 +419,7 @@ describe("media_share", () => {
 
     const asked = await tool(t.token, "media_share", { clip: "clip-talk" });
     expect(asked.error).toBe(false);
-    expect(asked.text).toContain('Asked the user: "Share the clip "Beach talk to the camera"? Anyone with the link can watch, no account needed, for 7 days." Nothing has been changed.');
+    expect(asked.text).toContain('Asked the user: "Make a public link to the clip "Beach talk to the camera"? Anyone with the link can watch, no account needed, for 7 days." Nothing has been changed.');
     await tool(t.token, "media_share", { folder: (await folders()).find((f) => f.name === "Tiny tumbles")!.id, download: true });
     // what it checks before it asks still answers at once
     expect(await tool(t.token, "media_share", { clip: "clip-nico" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
@@ -429,8 +429,8 @@ describe("media_share", () => {
     const reply = (await viewOf(cookie)).messages.at(-1)!;
     expect(reply.steps).toEqual(["Searching the Media Library", "Making a share link"]);
     expect(reply.confirms!.map((q) => [q.question, q.status])).toEqual([
-      ['Share the clip "Beach talk to the camera"? Anyone with the link can watch, no account needed, for 7 days.', "waiting"],
-      ['Share the folder "Tiny tumbles" (3 files)? Anyone with the link can watch and download the files, no account needed, for 7 days.', "waiting"],
+      ['Make a public link to the clip "Beach talk to the camera"? Anyone with the link can watch, no account needed, for 7 days.', "waiting"],
+      ['Make a public link to the folder "Tiny tumbles" (3 files)? Anyone with the link can watch and download the files, no account needed, for 7 days.', "waiting"],
     ]);
 
     expect((await answer(cookie, reply.confirms![1]!.id, false)).status).toBe(200);
@@ -445,7 +445,7 @@ describe("media_share", () => {
 
     const next = await turn(cookie, "And?");
     expect(next.job.user).toContain(`yes, done: { "share_link": "${link}"`);
-    expect(next.job.user).toContain('"Share the folder "Tiny tumbles" (3 files)? Anyone with the link can watch and download the files, no account needed, for 7 days." → the user said no]');
+    expect(next.job.user).toContain('"Make a public link to the folder "Tiny tumbles" (3 files)? Anyone with the link can watch and download the files, no account needed, for 7 days." → the user said no]');
     await next.end();
   });
 
@@ -457,7 +457,7 @@ describe("media_share", () => {
       await tool(t.token, "media_share", { clip: "clip-broll" });
       await t.end();
       const card = (await viewOf(cookie)).messages.at(-1)!.confirms![0]!;
-      expect(card.question).toBe('Share the clip "Beach waves at dusk"? Anyone with the link can watch, no account needed, for 7 days. The link opens only on this computer and its network.');
+      expect(card.question).toBe('Make a public link to the clip "Beach waves at dusk"? Anyone with the link can watch, no account needed, for 7 days. The link opens only on this computer and its network.');
       expect((await answer(cookie, card.id, true)).status).toBe(200);
       const done = (await viewOf(cookie)).messages.at(-1)!.confirms![0]!;
       expect(done.status).toBe("done");

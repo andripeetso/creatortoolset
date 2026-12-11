@@ -253,7 +253,7 @@ export const libraryTools: ToolModule = {
     {
       name: "media_share",
       description:
-        "A share link to one clip or one folder (its id) for people without an account: they can watch, and with download: true also download the files. days = how long the link lasts (default 7, max 90). The user is asked first. Make one only when the user asks for a link to share.",
+        "A share link to one clip or one folder (its id) for people without an account: they can watch, and with download: true also download the files. days = how long the link lasts (default 7, max 90). The user is asked first. Make one only when the user asks for a link to give other people, never to reach a file for your own work: tools take the clip's id or version_id, and on This Mac media_get gives its local_path.",
       inputSchema: { type: "object", properties: { clip: str, folder: str, download: { type: "boolean" }, days: { type: "integer" } } },
     },
     {
@@ -719,7 +719,7 @@ export const libraryTools: ToolModule = {
       // a server on this computer with no address on the internet: the link opens here only
       const here = serverKind() === "mac" && !process.env.PUBLIC_ORIGIN;
       const can = `Anyone with the link can watch${download ? " and download the files" : ""}, no account needed, for ${days} ${days === 1 ? "day" : "days"}`;
-      await ctx.sure(`Share ${what}? ${can}.${here ? " The link opens only on this computer and its network." : ""}`);
+      await ctx.sure(`Make a public link to ${what}? ${can}.${here ? " The link opens only on this computer and its network." : ""}`);
       const made = await ctx.json<ShareCreated>(`/api/library/${enc(lib)}/shares`, "POST", {
         target,
         scope: download ? "download" : "view",
