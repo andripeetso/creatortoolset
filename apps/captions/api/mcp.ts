@@ -276,8 +276,8 @@ export const TOOLS = [
   },
   {
     name: "resolve_comment",
-    description: "Mark a Review comment done once the change it asks for is made (resolved: false reopens it).",
-    inputSchema: { type: "object", properties: { link: str, comment_id: str, resolved: { type: "boolean" } }, required: ["link", "comment_id"] },
+    description: "Mark a Review comment done once the change it asks for is made, with did = what was done for it, in one plain line: the user reads it under their comment, so a comment on your own video is never closed in silence. resolved: false reopens it.",
+    inputSchema: { type: "object", properties: { link: str, comment_id: str, did: str, resolved: { type: "boolean" } }, required: ["link", "comment_id"] },
   },
   {
     name: "review_set_approval",
@@ -1147,6 +1147,12 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const had = r.comments.find((c) => c.id === a.comment_id);
       if (!had) throw new ToolError("No comment with that id on this video: get_review lists them.");
       if (!r.manage && !had.mine) throw new ToolError("That video is someone else's: on its share link you can resolve only the comments you wrote.");
+      // closing a comment on one's own video says what was done for it, under the comment: closed in silence, the user
+      // cannot tell a comment that was done from one that was waved through (a reviewer closing their own owes no account)
+      const did = typeof a.did === "string" ? a.did.trim().slice(0, 500) : "";
+      const closing = a.resolved !== false && !had.resolved;
+      if (closing && r.manage && !had.parentId && !did) throw new ToolError("Say what was done for it (did), in one plain line the user will read under their comment. If it was not done, leave it open and say why in your reply.");
+      if (closing && did && !had.parentId) await json(`${r.path}/comments`, "POST", { version: had.version, text: did, parentId: had.id });
       const cm = await json(`${r.path}/comments/${encodeURIComponent(String(a.comment_id))}`, "PATCH", { resolved: a.resolved !== false });
       return { id: cm.id, resolved: !!cm.resolved, text: cm.text };
     },

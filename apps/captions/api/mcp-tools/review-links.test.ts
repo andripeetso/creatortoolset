@@ -66,6 +66,12 @@ describe("the old Review tools on a reviewer's link", () => {
     expect((seen.comments as Array<Record<string, unknown>>).map((c) => [c.text, !!c.resolved])).toEqual([["Trim the start", true], ["Note to self", false]]);
     expect(((await site(nicoCookie, "/api/review/notifications")).items as Array<Record<string, unknown>>).map((x) => [x.kind, x.by])).toEqual([["changes", "ana"], ["comment", "ana"]]);
 
+    // the owner closes a comment on their own video only with what was done for it, which lands under the comment
+    expect(await tool(nicoKey, "resolve_comment", { link: id, comment_id: his.id })).toMatchObject({ error: true, text: expect.stringContaining("Say what was done for it (did)") });
+    expect((await tool(nicoKey, "resolve_comment", { link: id, comment_id: his.id, did: "Cut the first two seconds." })).value).toMatchObject({ id: his.id, resolved: true });
+    const after = (await site(nicoCookie, `/api/review/assets/${id}`)).comments as Array<Record<string, unknown>>;
+    expect(after.filter((c) => c.parentId === his.id).map((c) => c.text)).toEqual(["Cut the first two seconds."]);
+
     // the owner, given the share link of their own video, keeps every right (as before the change)
     expect((await tool(nicoKey, "resolve_comment", { link, comment_id: hers.id, resolved: false })).value.resolved).toBe(false);
     expect((await tool(nicoKey, "review_set_approval", { link, status: "in_progress" })).value.approval).toBe("in_progress");

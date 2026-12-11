@@ -495,3 +495,22 @@ describe("a version's cut card ends by its own version's work", () => {
     ]);
   });
 });
+
+describe("what a new draft no longer has", () => {
+  it("names what the draft before had over or under the speaker that this one has no more", async () => {
+    const { goneSince } = await import("./ended");
+    const tl = (tracks: Record<string, string[]>) =>
+      ({
+        name: "",
+        fps: 30,
+        width: 1,
+        height: 1,
+        markers: [],
+        sources: Object.fromEntries(Object.values(tracks).flat().map((s) => [s, { name: `the ${s}` }])),
+        tracks: Object.fromEntries(Object.entries(tracks).map(([t, srcs]) => [t, { items: srcs.map((src, i) => ({ src, in: 0, len: 10, rec: i * 10 })) }])),
+      }) as never;
+    expect(goneSince(tl({ V1: ["talk", "old-take"], A1: ["talk"], V2: ["receipt", "sticker"], A3: ["ding"] }), tl({ V1: ["talk"], A1: ["talk"], V2: ["sticker"], A3: [] }))).toEqual(["the receipt", "the ding"]);
+    // a speaker take that left the cut is an edit, not a loss
+    expect(goneSince(tl({ V1: ["a", "b"], A1: ["a"] }), tl({ V1: ["a"], A1: ["a"] }))).toEqual([]);
+  });
+});

@@ -67,6 +67,7 @@ import { ApprovalCards } from "./ApprovalCards";
 import { LimitBanner, LimitNotice } from "./LimitBanner";
 import { ErrorBox, ModelSwapDivider, PendingModelSwap, modelSwapsOf } from "./ChatNotices";
 import { useProviders } from "@/lib/providers";
+import { ChatVideos } from "./ChatVideos";
 import { FeedbackBar, FeedbackSlot } from "./FeedbackBar";
 import { useFeedback } from "@/lib/review-feedback";
 import { ActionCard } from "./ActionCard";
@@ -1404,6 +1405,7 @@ export function AssistantDock() {
             </span>
           )}
           <NoToolsNote view={view} />
+          {!activeDraft && <ChatVideos messages={view?.messages} />}
           {readAloud.speaking && (
             <button type="button" onClick={stopSpeaking} className={cn(headBtn, "text-[var(--tint)] motion-safe:animate-pulse")} aria-label="Stop reading aloud" title="Stop reading">
               <VolumeX className="size-4" />

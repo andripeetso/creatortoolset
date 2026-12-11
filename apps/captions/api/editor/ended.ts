@@ -1,4 +1,5 @@
 import type { AssistantMedia } from "../../contracts/assistant";
+import type { Timeline } from "../../contracts/editor";
 import { CARDS_DRAW_KIND } from "../../contracts/devices";
 import { draftName } from "../../contracts/editor";
 import { canStartEditTurn, isAdminHere, workEnded } from "../assistant";
@@ -9,7 +10,7 @@ import type { JobRow } from "../library/jobs";
 import { cardsMissNote } from "./chat";
 import { nextPass, PASS_WORD } from "./passes";
 import { deadAirSaid, saidOf, saidWords } from "./preview";
-import { plainWhy, readDraft, readEdit, readStep, type EditMeta } from "./store";
+import { plainWhy, readDraft, readEdit, readFiled, readStep, type EditMeta } from "./store";
 
 /**
  * An edit's run has ended, for the chat it was started from. The worker calls runEnded each time a step moves
@@ -52,6 +53,22 @@ export function cutMedia(edit: EditMeta, variant: string): AssistantMedia | null
  * A version's newest cut by its name (draftName): its Review version is the draft, and with several planned its letter
  * is the Version (a moment of a long recording goes by its title instead).
  */
+/**
+ * What the draft before had laid over or under the speaker (cards, cutaways, music, sound effects: every track but V1
+ * and A1) that this one has no more, by name. Said with the new draft: a cut rebuilt from scratch dropped a whole
+ * receipt animation and nobody was told until the user watched it.
+ */
+export function goneSince(before: Timeline, now: Timeline): string[] {
+  const names = (tl: Timeline) =>
+    new Set(
+      Object.entries(tl.tracks)
+        .filter(([track]) => track !== "V1" && track !== "A1")
+        .flatMap(([, tr]) => (tr?.items ?? []).flatMap((i) => (i.enabled !== false && tl.sources[i.src]?.name ? [tl.sources[i.src]!.name] : []))),
+    );
+  const have = names(now);
+  return [...names(before)].filter((n) => !have.has(n));
+}
+
 export function cutName(edit: EditMeta, variant: string): string {
   const review = readStep(edit.id, "review") ?? {};
   const n = review[variant]?.n ?? 1;
@@ -107,7 +124,14 @@ export function runEnded(job: JobRow): void {
     const variantCardsNote = variant ? cardsMissNote(edit, variant, cutName(edit, variant)) : undefined;
     // a stretch with no sound at all in the draft is said with it (a draft went to Review twice with 8 s of silence)
     const deadAir = variant ? deadAirSaid(readDraft(edit.id, variant)) : "";
-    const withIt = [deadAir, variantCardsNote].filter(Boolean).join(" ");
+    // and what the draft before it had that this one has no more (a rebuilt cut dropped a whole animation, unsaid)
+    const at = variant ? readStep(edit.id, "review")?.[variant] : undefined;
+    const [was, now] = at && at.n > 1 ? [readFiled(edit.id, at.assetId, at.n - 1), readFiled(edit.id, at.assetId, at.n)] : [null, null];
+    const gone = was && now ? goneSince(was.timeline, now.timeline) : [];
+    const goneNote = gone.length
+      ? `Not in this draft any more: ${gone.slice(0, 6).join(", ")}${gone.length > 6 ? ` and ${gone.length - 6} more` : ""} (in Draft ${at!.n - 1}).`
+      : "";
+    const withIt = [deadAir, goneNote, variantCardsNote].filter(Boolean).join(" ");
     const filedEnd = {
       status: "done" as const,
       detail: willDirect ? "Director's pass" : "In Review",
