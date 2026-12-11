@@ -427,14 +427,15 @@ const ORIGINAL_TRIES = 3;
  */
 export function ClipImage({ asset: a, fill }: { asset: AssetCard; fill: boolean }) {
   const [big, setBig] = useState(false);
-  const [failed, setFailed] = useState(false);
+  // the addresses that failed to load: the next one is tried (this computer's file, the server's, then the small picture)
+  const [failed, setFailed] = useState<string[]>([]);
   const [loaded, setLoaded] = useState(false);
   const places = macPlaces();
   const [here] = useHere(places ? a.libraryId : null, [a.versionId]);
   const check = here?.[a.versionId];
+  const local = check?.state === "here" && check.url ? check.url : "";
   // until this computer answers, the small picture shows (the button's background) and nothing is asked of the server
-  const full = places && !here ? "" : check?.state === "here" && check.url ? check.url : `/api/library/media/${a.versionId}/source`;
-  const src = failed ? a.thumbUrl : full;
+  const src = places && !here ? "" : ([local, `/api/library/media/${a.versionId}/source`].find((s) => s && !failed.includes(s)) ?? a.thumbUrl ?? "");
   if (!src && !a.thumbUrl) return null;
   const keepMenu = (e: MouseEvent) => e.stopPropagation();
   return (
@@ -451,7 +452,7 @@ export function ClipImage({ asset: a, fill }: { asset: AssetCard; fill: boolean 
             src={src}
             alt={a.title}
             onLoad={() => setLoaded(true)}
-            onError={() => setFailed(true)}
+            onError={() => setFailed((f) => [...f, src])}
             onContextMenu={keepMenu}
             className={fill ? "h-full w-full object-contain" : "w-full rounded-lg"}
           />

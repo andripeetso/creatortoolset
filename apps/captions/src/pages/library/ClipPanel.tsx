@@ -671,7 +671,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       media={media}
       startAt={swapAt ?? startAt} onPrev={onPrev} onNext={onNext} onTime={setNow} fill={win} serverPlays={showOriginal ? false : serverPlays} actions={playerButtons} />
   ) : a.kind === "image" ? (
-    <ClipImage asset={a} fill={win} />
+    <ClipImage key={a.versionId} asset={a} fill={win} />
   ) : (
     win && (
       <div className="flex h-40 w-full items-center justify-center text-zinc-600 md:h-full">

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AssetCard, AssetDetail } from "@contracts/library";
 import type { PlaceCheck } from "@contracts/places";
 import { useAuth } from "@/lib/auth";
-import { ClipPlayer } from "./ClipPlayer";
+import { ClipImage, ClipPlayer } from "./ClipPlayer";
 
 // What the clip window plays when the original is on a computer: here, the original; away, the proxy (lib/here.ts).
 
@@ -332,5 +332,34 @@ describe("the clip's keys", () => {
     document.body.append(outside);
     expect(ownKeys(outside)).toBe(false);
     outside.remove();
+  });
+});
+
+describe("a photo", () => {
+  const photo: AssetCard = { ...card, kind: "image", thumbUrl: "/thumb.jpg" };
+  const img = () => host.querySelector("button img")!;
+  const show = () => act(async () => r.render(<ClipImage asset={photo} fill />));
+
+  it("shows this computer's original at full size; failing that, the server's; then the small picture", async () => {
+    await show();
+    expect(img().getAttribute("src")).toBe("ctlocal://media/a");
+    await act(async () => void img().dispatchEvent(new Event("error")));
+    expect(img().getAttribute("src")).toBe("/api/library/media/v1/source");
+    await act(async () => void img().dispatchEvent(new Event("error")));
+    expect(img().getAttribute("src")).toBe("/thumb.jpg");
+  });
+
+  it("asks the server for nothing until this computer answers", async () => {
+    post.mockImplementation(() => new Promise(() => {}));
+    await show();
+    expect(host.querySelector("button img")).toBeNull();
+  });
+
+  it("right-click on the photo keeps the window's own menu (Copy Image)", async () => {
+    let blocked = false;
+    host.addEventListener("contextmenu", (e) => void (blocked = e.defaultPrevented));
+    await act(async () => r.render(<div onContextMenu={(e) => e.preventDefault()}><ClipImage asset={photo} fill /></div>));
+    await act(async () => void img().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+    expect(blocked).toBe(false);
   });
 });
