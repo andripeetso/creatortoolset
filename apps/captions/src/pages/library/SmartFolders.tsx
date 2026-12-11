@@ -106,7 +106,7 @@ export function NewFolderDialog({
   parentId: string | null | undefined;
   folders: Collection[];
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (made: Collection) => void;
 }) {
   const [name, setName] = useState("");
   const [auto, setAuto] = useState(false);
@@ -142,8 +142,7 @@ export function NewFolderDialog({
     const parent = parentId ? { parentId } : {};
     setBusy(true);
     try {
-      await createCollection(libraryId, query ? { name: n, kind: "smart", query, ...parent } : { name: n, ...(r ? { rule: r } : {}), ...parent });
-      onCreated();
+      onCreated(await createCollection(libraryId, query ? { name: n, kind: "smart", query, ...parent } : { name: n, ...(r ? { rule: r } : {}), ...parent }));
       onClose();
     } catch (err) {
       setError(message(err));

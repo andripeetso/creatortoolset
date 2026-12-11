@@ -254,6 +254,19 @@ describe("folders and collections", () => {
     expect(await data(call("owner-a", "POST", `/api/library/lib_a/collections/${mine.id}/items`, { assetIds: ["e2"] }))).toEqual({ added: 1 });
   });
 
+  it("the folders named are the Gallery's tab row, in that order; a folder not named is no tab; another account gets 404", async () => {
+    const [x, y, z] = [await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order X" })), await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order Y" })), await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Order Z" }))];
+    const row = async () => ((await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as { id: string; tab?: true }[]).filter((c) => c.tab).map((c) => c.id);
+    expect(x.tab).toBeUndefined(); // a new folder is a card
+    expect((await call("stranger", "PUT", "/api/library/lib_a/collections/order", { ids: [z.id, x.id] })).status).toBe(404);
+    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: "nope" })).status).toBe(400);
+    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [z.id, x.id, y.id] })).status).toBe(200);
+    expect(await row()).toEqual([z.id, x.id, y.id]);
+    expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [y.id, z.id] })).status).toBe(200);
+    expect(await row()).toEqual([y.id, z.id]); // X left the row
+    await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [] });
+  });
+
   it("a folder says which kinds of clips it holds, its folders' too; an empty one says none", async () => {
     const d = libraryDb();
     seed("kv1", "A video", "owner-a");

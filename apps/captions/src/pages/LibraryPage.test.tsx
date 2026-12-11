@@ -139,6 +139,10 @@ vi.mock("@/lib/library", async (importOriginal) => ({
   listTags: async () => [{ tag: "beach", count: 2 }],
   listPlaces: async () => [],
   renameCollection: async (_: string, id: string, name: string) => void server.changed.push(["rename", id, name]),
+  orderCollections: async (_: string, ids: string[]) => {
+    server.changed.push(["order", ids]);
+    server.folders = (server.folders as { id: string }[]).map((f) => ({ ...f, tab: ids.includes(f.id) || undefined }));
+  },
   folderBlur: async (_: string, id: string, blur: string | null) => void server.changed.push(["blur", id, blur]),
   deleteCollection: async (_: string, id: string) => {
     server.changed.push(["delete", id]);
@@ -509,7 +513,7 @@ describe("Media Library folders", () => {
     el.dispatchEvent(e);
   };
 
-  it("a folder opens from the address with the trail back up, in the Gallery too (no folder is a tab); a clip dropped on one moves there", async () => {
+  it("a folder opens from the address with the trail back up, in the Gallery too (it was never made a tab); a clip dropped on one moves there", async () => {
     server.folders = folders;
     localStorage.setItem("library:view", "gallery");
     const nested = await mount("/library?f=col_b");
@@ -833,8 +837,9 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
       await act(async () => menuItem("Hide tab")!.click());
       expect(tab(host, id)).toBeNull();
     }
-    // a tab's own menu has the row's item too: Tab settings, where the hidden ones come back
+    // a tab's own menu has the row's items too: New tab, and Tab settings where the hidden ones come back
     await act(async () => void rightClick(tab(host, "b")!));
+    expect(menuItem("New tab")).toBeDefined();
     await act(async () => menuItem("Tab settings")!.click());
     const photos = document.querySelector<HTMLElement>('[role="switch"][aria-label="Photos"]')!;
     expect(photos.getAttribute("aria-checked")).toBe("false");
@@ -863,7 +868,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.asked.at(-1)?.kind).toBeUndefined();
   });
 
-  it("the Gallery's tabs are the kinds of clip, and a folder is a card under them: Photos shows the folders that hold photos and the empty ones", async () => {
+  it("a folder nobody made a tab is a card under the Gallery's tabs: Photos shows the folders that hold photos and the empty ones", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = [
       ...folders,
@@ -880,6 +885,32 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(card(host, "Holiday")).toBeDefined();
     expect(card(host, "Music")).toBeDefined(); // empty: it may take photos
     expect(card(host, "Takes")).toBeUndefined();
+  });
+
+  it("a folder is a tab only when it was made one: it then has no card and no trail, Hide tab makes it a card again, and Tab settings makes a card a tab", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = [
+      ...folders,
+      { id: "col_p", name: "Holiday", parentId: null, kind: "manual", count: 1, kinds: ["image"], tab: true, createdBy: "admin" },
+      { id: "col_v", name: "Takes", parentId: null, kind: "manual", count: 2, kinds: ["video"], createdBy: "admin" },
+    ];
+    const host = await mount("/library?f=col_p");
+    expect(tab(host, "col_p")?.getAttribute("aria-current")).toBe("page");
+    expect(tab(host, "col_v")).toBeNull();
+    expect(host.querySelector('nav[aria-label="Folder"]')).toBeNull(); // its tab says where
+    await act(async () => tab(host, "all")!.click());
+    expect(card(host, "Takes")).toBeDefined();
+    expect([...host.querySelectorAll<HTMLElement>("main a")].some((a) => a.textContent?.includes("Holiday"))).toBe(false); // it has its tab
+    await act(async () => void rightClick(tab(host, "col_p")!));
+    await act(async () => menuItem("Hide tab")!.click());
+    expect(tab(host, "col_p")).toBeNull();
+    expect(card(host, "Holiday")).toBeDefined();
+    expect(server.changed).toContainEqual(["order", []]);
+    await act(async () => void rightClick(tab(host, "all")!));
+    await act(async () => menuItem("Tab settings")!.click());
+    await act(async () => document.querySelector<HTMLElement>('[role="switch"][aria-label="Takes"]')!.click());
+    expect(tab(host, "col_v")).not.toBeNull();
+    expect(server.changed.at(-1)).toEqual(["order", ["col_v"]]);
   });
 
   it("a clip dropped on a folder's card in the Gallery leaves the top level; Undo puts it back, then asks the server", async () => {

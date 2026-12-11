@@ -114,6 +114,7 @@ const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string
   ...(covers?.length ? { covers } : {}),
   ...(sounds?.length ? { sounds } : {}),
   ...(kinds?.length ? { kinds } : {}),
+  ...(r.position != null && !r.parent_id ? { tab: true as const } : {}),
 });
 
 /** The clips the A-roll or B-roll folder holds: filed/sorted as its roll (never inside the opposite roll's subfolders),
@@ -394,6 +395,22 @@ collectionApp.patch("/:id/collections/:cid", async (c) => {
   }
   if (body?.rule !== undefined && rule !== (row.rule ?? null)) startSort(libraryId, row.id, user);
   return c.json(toCollection({ ...row, name, parent_id: parent, rule, blur }));
+});
+
+// PUT /api/library/:id/collections/order { ids } → the Gallery's tab row: these folders, in this order (New tab, a tab
+// dragged into place, Hide tab; owner only). A folder not named is no tab: it is a card under the tabs. Ids from another
+// library are left out
+collectionApp.put("/:id/collections/order", async (c) => {
+  const libraryId = c.req.param("id");
+  if (!libraryRole(c.get("user").username, libraryId)) return notFound(c);
+  const body = (await c.req.json().catch(() => null)) as { ids?: unknown } | null;
+  if (!Array.isArray(body?.ids) || !body.ids.every((x) => typeof x === "string")) return c.json({ error: "ids are needed", code: "invalid" }, 400);
+  const set = db().prepare("UPDATE collections SET position = ? WHERE id = ? AND library_id = ?");
+  inTx(() => {
+    db().prepare("UPDATE collections SET position = NULL WHERE library_id = ?").run(libraryId);
+    (body.ids as string[]).forEach((id, i) => set.run(i, id, libraryId));
+  });
+  return c.json({ ok: true });
 });
 
 // DELETE /api/library/:id/collections/:cid → gone, its items kept in the library, its folders move up one level. What it

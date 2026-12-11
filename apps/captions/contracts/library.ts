@@ -688,6 +688,8 @@ export interface Collection {
   sounds?: string[];
   /** a folder's kinds of clips, its folders' too: the Gallery's Videos and Photos tabs show the folders that hold theirs */
   kinds?: AssetKind[];
+  /** a top-level folder the person made a tab of the Gallery (New tab, Tab settings); the others are cards under the tabs */
+  tab?: true;
   /** a smart folder: what goes in it, in the person's own words; the AI files the library's clips by it (api/library/smart.ts) */
   rule?: string;
   /** a smart folder sorting the library into itself right now */

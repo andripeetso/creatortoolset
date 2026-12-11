@@ -235,6 +235,9 @@ export const moveCollection = (libraryId: string, collectionId: string, parentId
 export const folderBlur = (libraryId: string, collectionId: string, blur: "no" | null) =>
   send<Collection>(`/api/library/${libraryId}/collections/${collectionId}`, "PATCH", { blur });
 
+/** The Gallery's tab row: these folders, in this order; a folder left out is a card. The server keeps it for everyone who opens the library */
+export const orderCollections = (libraryId: string, ids: string[]) => send<{ ok: true }>(`/api/library/${libraryId}/collections/order`, "PUT", { ids });
+
 /** The folder goes (api/library/collections.ts): its folders move up one level, its clips stay in the library. */
 export const deleteCollection = (libraryId: string, collectionId: string) =>
   send<{ ok: true }>(`/api/library/${libraryId}/collections/${collectionId}`, "DELETE");
