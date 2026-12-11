@@ -20,8 +20,8 @@ describe("saveChecked", () => {
 
   it("saves a zip, asked with ?check, and says what it leaves out", async () => {
     const click = clicked();
-    answer(json({ files: 3, leftOut: 2 }));
-    expect(await saveChecked("/api/library/lib/zip?ids=a,b")).toBe("2 files were left out: they aren't on this server");
+    answer(json({ files: 3, leftOut: 2, over: 1 }));
+    expect(await saveChecked("/api/library/lib/zip?ids=a,b")).toBe("2 files left out: not on this server. 1 file left out: one zip holds no more");
     expect(vi.mocked(fetch).mock.calls[0]![0]).toBe("/api/library/lib/zip?ids=a,b&check=1");
     expect(click).toHaveBeenCalledOnce();
   });
@@ -35,9 +35,10 @@ describe("saveChecked", () => {
 });
 
 describe("pieceSaveUrl", () => {
-  const piece = (versions: (string | null)[]) => ({ id: "p", items: versions.map((versionId) => ({ versionId })) }) as unknown as Piece;
-  it("one version is the file itself, several (or an item from another source) the zip", () => {
+  const piece = (versions: (string | null)[], label: string | null = null) => ({ id: "p", items: versions.map((versionId) => ({ versionId, label })) }) as unknown as Piece;
+  it("one version is the file itself under its name in the piece, several (or an item from another source) the zip", () => {
     expect(pieceSaveUrl("lib", piece(["v1"]))).toBe("/api/library/media/v1/source");
+    expect(pieceSaveUrl("lib", piece(["v1"], "Take A & B.mp4"))).toBe("/api/library/media/v1/source?name=Take%20A%20%26%20B.mp4");
     expect(pieceSaveUrl("lib", piece(["v1", "v2"]))).toBe("/api/library/lib/pieces/p/zip");
     expect(pieceSaveUrl("lib", piece([null]))).toBe("/api/library/lib/pieces/p/zip");
   });

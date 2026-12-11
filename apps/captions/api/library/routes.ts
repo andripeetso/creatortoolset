@@ -1748,7 +1748,8 @@ export async function libraryMedia(c: Context, username: string, versionId: stri
   }
   // a picture or strip asked for by its version (query.ts toCard `v`): a new one gets a new address, so this copy is kept for good
   const kept = (kind === "thumb" || kind === "sprite") && c.req.query("v") ? "private, max-age=31536000, immutable" : kind === "wave" ? "private, max-age=300" : undefined;
-  return serveBlob(c, file.key, file.type, kind === "source" ? downloadName(versionId) : undefined, kept);
+  // ?name: the name a Finals version has there (src/lib/library.ts pieceSaveUrl), so its file saves under it
+  return serveBlob(c, file.key, file.type, kind === "source" ? downloadName(versionId, c.req.query("name")) : undefined, kept);
 }
 
 // GET /api/library/versions/:versionId/similar → the videos in the caller's libraries of this workspace that share its pictures

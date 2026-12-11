@@ -677,9 +677,12 @@ const pieceUrl = (libraryId: string, pieceId: string) => `/api/library/${library
 const itemUrl = (libraryId: string, pieceId: string, itemId: string) => `${pieceUrl(libraryId, pieceId)}/items/${itemId}`;
 /** Save all: the piece's visible versions as one ZIP, in drag order (a download link, not a call). */
 export const pieceZipUrl = (libraryId: string, pieceId: string) => `${pieceUrl(libraryId, pieceId)}/zip`;
-/** What a piece's Download saves: its one version as the file itself, several as one zip. */
-export const pieceSaveUrl = (libraryId: string, piece: Piece) =>
-  piece.items.length === 1 && piece.items[0]!.versionId ? `/api/library/media/${piece.items[0]!.versionId}/source` : pieceZipUrl(libraryId, piece.id);
+/** What a piece's Download saves: its one version as the file itself, under the name it has in the piece, several as one zip. */
+export const pieceSaveUrl = (libraryId: string, piece: Piece) => {
+  const only = piece.items.length === 1 ? piece.items[0]! : undefined;
+  if (!only?.versionId) return pieceZipUrl(libraryId, piece.id);
+  return `/api/library/media/${only.versionId}/source${only.label ? `?name=${encodeURIComponent(only.label)}` : ""}`;
+};
 
 /** A file to save, as a link with `download` does it. */
 export function saveFile(href: string) {
@@ -698,18 +701,22 @@ export function saveFile(href: string) {
 export async function saveChecked(href: string): Promise<string | null> {
   const ask = new AbortController();
   try {
-    // a zip says what it would hold without being built (?check); a file is asked for its first byte, and a redirect
-    // to where it is kept (a bucket's signed link) is the server agreeing
-    const res = await fetch(`${href}${href.includes("?") ? "&" : "?"}check=1`, { headers: { Range: "bytes=0-0" }, redirect: "manual", signal: ask.signal });
-    const said = res.headers.get("content-type")?.includes("json") ? ((await res.json().catch(() => null)) as { error?: string; leftOut?: number } | null) : null;
+    // a zip says what it would hold without being built (?check); a file starts to come and is cut off below, and a
+    // redirect to where it is kept (a bucket's signed link) is the server agreeing
+    const res = await fetch(`${href}${href.includes("?") ? "&" : "?"}check=1`, { redirect: "manual", signal: ask.signal });
+    const said = res.headers.get("content-type")?.includes("json") ? ((await res.json().catch(() => null)) as { error?: string; leftOut?: number; over?: number } | null) : null;
     if (!res.ok && res.type !== "opaqueredirect") return said?.error || "This can't be downloaded";
     saveFile(href);
-    if (!said?.leftOut) return null;
-    return said.leftOut === 1 ? "1 file was left out: it isn't on this server" : `${said.leftOut} files were left out: they aren't on this server`;
+    const files = (n: number) => (n === 1 ? "1 file" : `${n} files`);
+    const notes = [
+      said?.leftOut ? `${files(said.leftOut)} left out: not on this server` : "",
+      said?.over ? `${files(said.over)} left out: one zip holds no more` : "",
+    ].filter(Boolean);
+    return notes.length ? notes.join(". ") : null;
   } catch {
     return "The download didn't start. Try again.";
   } finally {
-    ask.abort(); // a file's own answer is its bytes, and only the first was wanted
+    ask.abort(); // a file's own answer is the file: only whether it comes was asked
   }
 }
 

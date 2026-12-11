@@ -88,6 +88,26 @@ afterEach(() => {
 });
 
 describe("PieceEditor interactions", () => {
+  it("Download asks the server for the one version's file first, and says its refusal in place of saving it", async () => {
+    const piece: Piece = { id: "pce_dl", label: "Promo", collectionId: "col_f", createdBy: "owner", items: [item("i1", "v1", 1, "Promo cut.mp4")] };
+    const refusal = "Upload is off for this workspace.";
+    const asked = vi.fn(async (_url: string) => new Response(JSON.stringify({ error: refusal }), { status: 409, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", asked);
+    const saved = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      activeRoot = createRoot(host);
+      await act(async () => activeRoot!.render(<PieceEditor libraryId="lib_tiny" piece={piece} cards={[card("v1", "Promo")]} onPiece={() => {}} onGone={() => {}} />));
+      const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Download")!;
+      await act(async () => button.click());
+      expect(asked.mock.calls[0]![0]).toBe("/api/library/media/v1/source?name=Promo%20cut.mp4&check=1");
+      expect(host.textContent).toContain(refusal);
+      expect(saved).not.toHaveBeenCalled();
+    } finally {
+      saved.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("visibly drags and optimistically reorders versions via pointer capture on the drag handle", async () => {
     const initial: Piece = {
       id: "pce_1",

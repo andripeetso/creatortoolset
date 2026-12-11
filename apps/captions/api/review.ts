@@ -2453,13 +2453,16 @@ async function versionToFinals(meta: Meta, ver: Version): Promise<{ pieceId: str
   if (small) return { error: small, code: 409 };
   if (!ver.versionId) return { error: "This version is not in the Media Library yet", code: 409 };
   const libraryId = ownLibrary(meta.id, meta.owner);
-  // a video's versions share one piece: the one an earlier version of it is in, whatever the video is called by now
+  // a video's versions share one piece: the one an earlier version of it is in, whatever the video is called by now.
+  // Only a piece addToFinals takes by id (in Finals, this account's own): any other would make a new piece at every send
   const held = libraryDb()
     .prepare(
       `SELECT p.id FROM pieces p JOIN piece_items i ON i.piece_id = p.id JOIN asset_versions v ON v.id = i.version_id
-       WHERE v.asset_id = ? AND p.library_id = ? AND p.merged IS NULL AND p.trashed_at IS NULL ORDER BY p.created_at, p.id LIMIT 1`,
+       WHERE v.asset_id = ? AND p.library_id = ? AND p.created_by = ? AND p.merged IS NULL AND p.trashed_at IS NULL
+         AND p.collection_id = (SELECT id FROM collections WHERE library_id = p.library_id AND parent_id IS NULL AND kind = 'manual' AND name = 'Finals' ORDER BY created_at, id LIMIT 1)
+       ORDER BY p.created_at, p.id LIMIT 1`,
     )
-    .get(meta.id, libraryId) as { id: string } | undefined;
+    .get(meta.id, libraryId, meta.owner) as { id: string } | undefined;
   const out = await addToFinals(
     {
       owner: meta.owner,

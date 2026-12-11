@@ -45,7 +45,8 @@ bulkApp.get("/:id/zip", async (c) => {
   const libraryId = c.req.param("id");
   const viewer = await readerOf(user.username, libraryId);
   if (!viewer) return notFound(c);
-  const ids = [...new Set((c.req.query("ids") ?? "").split(",").filter(Boolean))].slice(0, MAX_IDS);
+  const asked = [...new Set((c.req.query("ids") ?? "").split(",").filter(Boolean))];
+  const ids = asked.slice(0, MAX_IDS);
   const files: { path: string; name: string }[] = [];
   const taken = new Set<string>();
   for (const id of ids) {
@@ -63,7 +64,8 @@ bulkApp.get("/:id/zip", async (c) => {
   }
   if (!files.length) return c.json({ error: NOT_HERE, code: "not_found" }, 404);
   // asked first by the page (saveChecked): what the zip would hold, with nothing zipped
-  if (c.req.query("check") !== undefined) return c.json({ files: files.length, leftOut: ids.length - files.length });
+  // (`over`: the clips past the most one zip holds, which it leaves out too)
+  if (c.req.query("check") !== undefined) return c.json({ files: files.length, leftOut: ids.length - files.length, over: asked.length - ids.length });
   const zip = new ZipFile();
   // stored, not compressed: video does not shrink, and the zip starts at once
   for (const f of files) zip.addFile(f.path, f.name, { compress: false });

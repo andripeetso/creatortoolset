@@ -63,13 +63,20 @@ const EXT: Record<string, string> = {
 /** A download none of whose files this server holds (they are on a computer, or their drive is away). */
 export const NOT_HERE = "These files aren't on this server";
 
-/** The name an original downloads as: the file's own name when it is read where it is, else its title with its type's extension. */
-export function downloadName(versionId: string): string {
+/** The name an original downloads as: the file's own name when it is read where it is, else its title with its type's
+ *  extension. `as`: a name given to it (a Finals version's own), which keeps the file's extension, once. */
+export function downloadName(versionId: string, as?: string): string {
   const v = db().prepare("SELECT a.title, v.source_path, v.mime FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
     | { title: string; source_path: string | null; mime: string | null }
     | undefined;
   if (!v) return "download";
-  const name = v.source_path ? path.basename(v.source_path) : `${v.title}${EXT[v.mime ?? ""] ?? ""}`;
+  const ext = v.source_path ? path.extname(v.source_path) : (EXT[v.mime ?? ""] ?? "");
+  const given = as?.trim().slice(0, 120);
+  const name = given
+    ? `${ext && given.toLowerCase().endsWith(ext.toLowerCase()) ? given.slice(0, -ext.length) : given}${ext}`
+    : v.source_path
+      ? path.basename(v.source_path)
+      : `${v.title}${ext}`;
   return name.replace(/[\\/:\x00-\x1f]/g, "_") || "download";
 }
 

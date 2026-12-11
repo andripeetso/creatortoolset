@@ -94,6 +94,11 @@ describe.skipIf(!hasFfmpeg)("Approve sends to Finals", () => {
     expect(zip).toContain("01-Tiny_Acrobatics_zip.mp4");
     expect(zip).not.toContain(".mp4.mp4");
     // asked first by the page: what the zip would hold; once the file is gone, why there is nothing to save
+    // the one file itself, saved under the name it has in Finals with its extension once
+    const vid = (await readMeta(id))!.versions[0]!.versionId!;
+    const named = async (name: string) => (await app.request(`/api/library/media/${vid}/source?name=${encodeURIComponent(name)}`, { headers: { cookie: cookies.zipper! } })).headers.get("content-disposition");
+    expect(await named("Take A")).toContain('filename="Take A.mp4"');
+    expect(await named("Take A.mp4")).toContain('filename="Take A.mp4"');
     const check = () => app.request(`/api/library/${lib}/pieces/${pieceId}/zip?check=1`, { headers: { cookie: cookies.zipper! } });
     expect(await (await check()).json()).toEqual({ files: 1, leftOut: 0 });
     const key = (libraryDb().prepare("SELECT source_key AS k FROM asset_versions WHERE asset_id = ?").get(id) as { k: string }).k;
@@ -114,6 +119,19 @@ describe.skipIf(!hasFfmpeg)("Approve sends to Finals", () => {
     const second = (await approve("again", id, "approved")).finals as { pieceId: string };
     expect(second.pieceId).toBe(first.pieceId);
     expect((libraryDb().prepare("SELECT COUNT(*) AS n FROM piece_items WHERE piece_id = ?").get(first.pieceId) as { n: number }).n).toBe(2);
+  });
+
+  it("a video whose piece left Finals gets one new piece there, however often it is approved again", async () => {
+    await account("mover");
+    const id = await video("mover", "Tiny Acrobatics moved");
+    const first = (await approve("mover", id, "approved")).finals as { pieceId: string };
+    const lib = (libraryDb().prepare("SELECT library_id AS l FROM pieces WHERE id = ?").get(first.pieceId) as { l: string }).l;
+    const moved = await app.request(`/api/library/${lib}/pieces/${first.pieceId}`, { method: "PATCH", headers: { cookie: cookies.mover!, "content-type": "application/json" }, body: JSON.stringify({ collectionId: null }) });
+    expect(moved.status).toBe(200);
+    const again = [];
+    for (let i = 0; i < 3; i++) again.push(((await approve("mover", id, "approved")).finals as { pieceId: string }).pieceId);
+    expect(new Set(again).size).toBe(1);
+    expect(again[0]).not.toBe(first.pieceId);
   });
 
   it("a guard's refusal comes back with the approval, which stands; the guard sees the version", async () => {
