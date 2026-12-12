@@ -3,7 +3,7 @@ import AppKit
 import Foundation
 
 // One screen recording kept on disk as a folder, `<yyyy-MM-dd HH.mm.ss>.ctrec/`, holding project.json, screen.mp4,
-// screen-events.json, thumb.jpg and, once the editor saves, screen-look.json. The folder is the only copy until the
+// screen-events.json, optional screen-keys.json, thumb.jpg and, once the editor saves, screen-look.json. The folder is the only copy until the
 // user saves or shares the video, so nothing here deletes anything except through `delete()` (Trash).
 
 enum LocalProjectError: Error, Equatable {
@@ -51,6 +51,7 @@ struct LocalProject {
 
     var screenURL: URL { folder.appendingPathComponent("screen.mp4") }
     var eventsURL: URL { folder.appendingPathComponent("screen-events.json") }
+    var keysURL: URL { folder.appendingPathComponent("screen-keys.json") }
     var cameraURL: URL { folder.appendingPathComponent("camera.mp4") }
     /// Its video files: what a library lists when it is sent to the Editor where it is, so what that library may read.
     var mediaURLs: [URL] { [screenURL] + (camera ? [cameraURL] : []) }
@@ -87,6 +88,17 @@ struct LocalProject {
 
     func writeEvents(_ data: Data) throws {
         try data.write(to: eventsURL, options: .atomic)
+    }
+
+    /// The original recording sent to Review and Save the streams both use eventsURL. Keycaps stay in
+    /// this local project. Only exporting the edited picture shows them elsewhere.
+    func writeEvents(_ events: ScreenEvents) throws {
+        var pointer = events
+        pointer.keys = nil
+        try writeEvents(JSONEncoder().encode(pointer))
+        if let keys = events.keys, !keys.isEmpty {
+            try JSONEncoder().encode(keys).write(to: keysURL, options: .atomic)
+        }
     }
 
     /// Saves the editor's look. Must be JSON and at most 256 KB.
@@ -140,6 +152,7 @@ struct LocalProject {
     var listing: [String: Any] {
         ["id": id, "name": name, "createdAt": Int(createdAt.timeIntervalSince1970 * 1000), "durationMs": durationMs,
          "width": width, "height": height, "camera": camera,
+         "keys": FileManager.default.fileExists(atPath: keysURL.path),
          "workspace": workspace as Any? ?? NSNull(),
          // where its files are, so the page can add them to a library that reads files in place (Send to Editor)
          "screenPath": screenURL.path, "cameraPath": camera ? cameraURL.path : NSNull()]

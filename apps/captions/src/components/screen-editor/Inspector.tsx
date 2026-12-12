@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, type PointerEvent as ReactPointerEvent } from "react";
-import { AudioLines, Crosshair, Image as ImageIcon, MousePointer2, Plus, Trash2, Video, X, ZoomIn } from "lucide-react";
+import { AudioLines, Crosshair, Image as ImageIcon, Keyboard, MousePointer2, Plus, Trash2, Video, X, ZoomIn } from "lucide-react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { cn } from "@/lib/utils";
 import {
@@ -72,11 +72,13 @@ export function Inspector({
 }) {
   // a recording of an iPhone or iPad has no pointer log: nothing of the pointer's is offered for it
   const hasPointer = events.moves.length > 0 || events.clicks.length > 0;
+  const hasKeys = !!events.keys?.length;
+  const hasTyping = useMemo(() => !!events.keys?.some((key) => key.typing), [events.keys]);
   const recorded = soundTracks(events);
   const hasSound = recorded.voice !== null || recorded.sound !== null;
   const tabs: { id: InspectorTab; label: string; icon: typeof ImageIcon }[] = [
     { id: "background", label: "Background", icon: ImageIcon },
-    ...(hasPointer ? [{ id: "pointer" as const, label: "Pointer", icon: MousePointer2 }] : []),
+    ...(hasPointer || hasKeys ? [{ id: "pointer" as const, label: hasKeys ? "Inputs" : "Pointer", icon: hasKeys ? Keyboard : MousePointer2 }] : []),
     { id: "zoom", label: "Zoom", icon: ZoomIn },
     ...(hasSound ? [{ id: "sound" as const, label: "Sound", icon: AudioLines }] : []),
     ...(hasCamera ? [{ id: "camera" as const, label: "Camera", icon: Video }] : []),
@@ -109,7 +111,8 @@ export function Inspector({
           ) : (
             <BackgroundTab look={look} initial={initial} change={change} canClear={canClear} sideCamera={hasCamera && look.camera?.layout === "side"} />
           ))}
-        {shown === "pointer" && <PointerTab look={look} initial={initial} change={change} hasCursors={!!events.cursors?.length} />}
+        {shown === "pointer" && hasKeys && <KeyboardGroup look={look} change={change} hasTyping={hasTyping} />}
+        {shown === "pointer" && hasPointer && <PointerTab look={look} initial={initial} change={change} hasCursors={!!events.cursors?.length} />}
         {shown === "zoom" && (
           <ZoomTab look={look} change={change} events={events} duration={duration} picked={picked} onPick={onPick} player={player} aim={aim} floor={floor} />
         )}
@@ -220,6 +223,39 @@ function BackgroundTab({ look, initial, change, canClear, sideCamera }: TabProps
         </Group>
       )}
     </>
+  );
+}
+
+function KeyboardGroup({ look, change, hasTyping }: Omit<TabProps, "initial"> & { hasTyping: boolean }) {
+  return (
+    <Group title="Keyboard">
+      {hasTyping ? (
+        <Segmented<NonNullable<ScreenLook["keyboard"]>>
+          label="Keys to show"
+          value={look.keyboard ?? "all"}
+          options={[
+            { id: "off", label: "Off" },
+            { id: "shortcuts", label: "Shortcuts", title: "Hide ordinary typing" },
+            { id: "all", label: "All keys", title: "Include ordinary typing" },
+          ]}
+          onChange={(keyboard) => change({ keyboard })}
+        />
+      ) : (
+        <SwitchRow label="Show shortcuts" checked={look.keyboard !== "off"} onChange={(on) => change({ keyboard: on ? "shortcuts" : "off" })} />
+      )}
+      {look.keyboard !== "off" && (
+        <>
+          <Segmented<NonNullable<ScreenLook["keyPosition"]>>
+            label="Key position"
+            value={look.keyPosition ?? "bottom"}
+            options={[{ id: "top", label: "Top" }, { id: "bottom", label: "Bottom" }]}
+            onChange={(keyPosition) => change({ keyPosition })}
+          />
+          <SliderRow label="Key size" value={look.keySize ?? 1} min={0.6} max={2} step={0.1} format={pct} initial={1} onChange={(keySize) => change({ keySize })} />
+          <SliderRow label="Show for" value={look.keyDuration ?? 1.4} min={0.5} max={4} step={0.1} format={(s) => `${s} s`} initial={1.4} onChange={(keyDuration) => change({ keyDuration })} />
+        </>
+      )}
+    </Group>
   );
 }
 

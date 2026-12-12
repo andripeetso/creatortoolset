@@ -11,6 +11,8 @@ import SwiftUI
     @AppStorage("recordCameraID") var cameraID: String = "none"
     /// Record Mac sound: on unless switched off (the owner, 11-13: "have it on by default"); a choice made stays.
     @AppStorage("recordSystemAudio") var systemAudio: Bool = true
+    /// Chosen for this take. Ordinary typing is off whenever a new toolbar opens.
+    @Published var keys: RecordKeys = .off
     /// Mic level 0...1, fed by the meter while the toolbar is open: its own object, never this one's change. It
     /// changes 20 times a second, and what follows the choices here (the camera bubble) reopened the camera on every
     /// one of those, asking macOS for the camera each time: the camera never showed and the app hung.
@@ -219,6 +221,7 @@ struct ToolbarView: View {
             cameraMenu
             micMenu
             soundButton
+            keysMenu
             gearMenu
         }
         .padding(.horizontal, 12)
@@ -328,6 +331,34 @@ struct ToolbarView: View {
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
+    }
+
+    private var keysMenu: some View {
+        Menu {
+            Text("Show keys in this Mac recording")
+            ForEach(RecordKeys.allCases, id: \.self) { mode in
+                Button {
+                    setup.keys = mode
+                    if mode != .off { RecordKeys.requestAccess() }
+                } label: {
+                    if setup.keys == mode { Label(mode.rawValue, systemImage: "checkmark") }
+                    else { Text(mode.rawValue) }
+                }
+            }
+            Divider()
+            Text("“All keys” saves typing with this recording.")
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "keyboard")
+                Text(setup.keys == .off ? "Keys off" : setup.keys.rawValue).font(.system(size: 11))
+            }
+            .frame(width: 68, height: 40)
+            .background(RoundedRectangle(cornerRadius: 7).fill(setup.keys == .off ? Color.clear : .accentColor))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Show keyboard shortcuts or all key presses in the edited video")
     }
 
     private var gearMenu: some View {

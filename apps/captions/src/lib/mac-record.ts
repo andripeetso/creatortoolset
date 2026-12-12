@@ -264,6 +264,8 @@ export type LocalRecording = {
   width: number;
   height: number;
   camera: boolean;
+  /** This recording has local key badges. */
+  keys?: boolean;
   /** workspace picked in the recorder toolbar/preview for this recording, if any */
   workspace?: string | null;
   /** where its screen and camera files are on this Mac (an app from 11-20 on) */

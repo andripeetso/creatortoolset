@@ -3,6 +3,8 @@
 // rounded corners and a shadow, in any frame shape. One drawFrame for the live preview and for the export, so what
 // you see is what you get.
 
+import { drawKeys, type KeyBadge, type KeyStyle } from "./screen-keys";
+
 /** The pointer log beside the video: seconds from the first frame, positions 0–1 of the recorded display. */
 export type ScreenEvents = {
   v: number;
@@ -10,6 +12,8 @@ export type ScreenEvents = {
   height: number;
   moves: [number, number, number][];
   clicks: [number, number, number][];
+  /** Only the local editor loads the optional key overlay, separately from the pointer log. */
+  keys?: KeyBadge[];
   /** Where a button came up again (a drag lasts from its press to here). Logged from Mac app 0.14.2 on. */
   releases?: [number, number, number][];
   /** The sound tracks in file order ("mic", "system"); the export keeps the first. */
@@ -110,7 +114,7 @@ export type Zoom = { start: number; end: number; x: number; y: number; scale: nu
 
 export type FrameShape = "source" | "16:9" | "9:16" | "1:1" | "4:5";
 
-export type ScreenLook = {
+export type ScreenLook = KeyStyle & {
   zooms: Zoom[];
   /** Default for zooms without an override. Older edits used true for click groups and false for fixed framing. */
   follow: boolean | "pointer";
@@ -535,6 +539,12 @@ export function normalizeLook(saved: Partial<ScreenLook> | null | undefined, eve
   look.follow = saved.follow === "pointer" || saved.follow === false ? saved.follow : true;
   look.zoomDuration = num(saved.zoomDuration, 0.25, 1.5, RAMP);
   look.idleDelay = num(saved.idleDelay, 0.5, 8, IDLE);
+  if (events.keys?.length) {
+    look.keyboard = saved.keyboard === "off" || saved.keyboard === "shortcuts" ? saved.keyboard : "all";
+    look.keySize = num(saved.keySize, 0.6, 2, 1);
+    look.keyDuration = num(saved.keyDuration, 0.5, 4, 1.4);
+    look.keyPosition = saved.keyPosition === "top" ? "top" : "bottom";
+  }
   if (saved.camera?.zoomSize !== undefined) look.camera = { ...saved.camera, zoomSize: num(saved.camera.zoomSize, 0, 1, 1) };
   look.pointer = num(saved.pointer, 0.8, 3, base.pointer);
   look.smooth = num(saved.smooth, 0, 0.8, base.smooth);
@@ -1387,7 +1397,7 @@ export function drawFrame(
     /** The part `src` of the recording's frame already drawn `w`×`h` at the top left of an image (the preview's graphics-card reader); null = draw `source`. */
     picture?: (src: Rect, w: number, h: number) => CanvasImageSource | null;
     /** The recording's own pointer: where buttons came up, its pixels per point, its cursors and their images. */
-    pointer?: { events: Pick<ScreenEvents, "releases" | "scale" | "cursors" | "cursorAt" | "dead">; images?: CursorImages };
+    pointer?: { events: Pick<ScreenEvents, "releases" | "scale" | "cursors" | "cursorAt" | "dead" | "keys">; images?: CursorImages };
   } = {},
 ) {
   const { width: outW, height: outH } = ctx.canvas;
@@ -1521,4 +1531,5 @@ export function drawFrame(
     const at = cameraPlace(look, cam, outW, outH, srcW / srcH, t);
     if (at) drawCamera(ctx, camera, at.r, { radius: at.radius, mirror: cam.mirror, short, shadow: !clean, border: !clean, cam });
   }
+  if (real?.keys?.length) drawKeys(ctx, real.keys, look, t);
 }

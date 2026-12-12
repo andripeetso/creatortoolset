@@ -20,6 +20,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     static let types: [String: String] = [
         "project.json": "application/json",
         "screen-events.json": "application/json",
+        "screen-keys.json": "application/json",
         "screen-look.json": "application/json",
         "screen.mp4": "video/mp4",
         "camera.mp4": "video/mp4",

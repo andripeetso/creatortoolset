@@ -9,6 +9,8 @@
 // An iPhone or iPad on a cable is recorded into the same files from a capture session (Phone.swift): its screen, its
 // sound where the Mac's would be, no pointer log.
 import AVFoundation
+import ApplicationServices
+import Carbon.HIToolbox
 import Combine
 import AppKit
 import ScreenCaptureKit
@@ -28,6 +30,7 @@ struct ScreenEvents: Codable {
     var scale: Double?            // the recording's pixels per point: the real pointer's size in the picture
     var cursors: [[Double]]?      // each system cursor seen, saved as cursor-<i>.png: [width, height, hot x, hot y] in points
     var cursorAt: [[Double]]?     // [t, i]: from t on the pointer looked like cursors[i]
+    var keys: [KeyBadge]?         // saved separately by LocalProject, never sent with the original pointer log
 
     /// Keep the last location in each 60 Hz frame. A mouse can send hundreds of events a second,
     /// including its final position just after another move. Never coalesce a press or release.
@@ -454,6 +457,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
         }
     }
 
+    func showKey(_ badge: KeyBadge, at time: TimeInterval) {
+        let now = CMTime(seconds: time, preferredTimescale: 1_000_000_000)
+        queue.async {
+            guard self.pausedAt == nil, let offset = self.offset, now >= offset else { return }
+            var key = badge
+            key.t = ((now - offset).seconds * 1000).rounded() / 1000
+            if self.events.keys == nil { self.events.keys = [] }
+            self.events.keys?.append(key)
+        }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
         switch type {
         case .screen:
@@ -564,6 +578,10 @@ final class Recorder: ObservableObject {
     }
     /// The toolbar's choices (source kind, microphone, camera, Mac sound), remembered between recordings.
     let setup = RecordSetup()
+    @Published private(set) var keyMode: RecordKeys = .off
+    @Published private(set) var lastKey: (label: String, until: Date)?
+    private(set) var hasKeyControl = false
+    private var modifiers = ModifierBadge()
     @AppStorage("recordingsFolder") private var folderPath = ""
     /// Uploads a recording's original file and returns the page to open (Shell → Site.uploadRecording).
     /// The workspace argument: where it goes (nil: the window's).
@@ -649,6 +667,7 @@ final class Recorder: ObservableObject {
         guard ScreenPermission.check() else { return }
         RecordingPreview.close()
         let screen = screenUnderPointer()
+        setup.keys = .off
         phase = .toolbar
         RecordToolbar.show(on: screen, setup: setup,
                            onPick: { [weak self] kind in self?.pick(kind) },
@@ -746,6 +765,17 @@ final class Recorder: ObservableObject {
     @available(macOS 15.0, *)
     func begin(_ source: RecordSource) async {
         guard phase == .toolbar else { return }   // one start at a time (a second pick while a prompt is open)
+        keyMode = source.isDevice ? .off : setup.keys
+        if keyMode != .off, !AXIsProcessTrusted() {
+            let ask = NSAlert()
+            ask.messageText = "Allow keyboard display in Accessibility"
+            ask.informativeText = "In System Settings → Privacy & Security → Accessibility, turn on Creator Toolset to show keys from other apps."
+            ask.addButton(withTitle: "Record without keys")
+            ask.addButton(withTitle: "Back to toolbar")
+            let answer = ask.runModal()
+            keyMode = .off
+            guard phase == .toolbar, answer == .alertFirstButtonReturn else { return }
+        }
         phase = .countdown(3)
         let attempt = UUID()
         starting = attempt
@@ -830,7 +860,7 @@ final class Recorder: ObservableObject {
             phone = nil   // the recording has its session now, and stops it
             if let feed { watchPointer(capture, rect: feed.rect, windowID: feed.windowID, folder: project.folder) }   // a device has no pointer
             saver = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
-                capture.eventsSoFar { events in try? project.writeEvents(JSONEncoder().encode(events)) }
+                capture.eventsSoFar { events in try? project.writeEvents(events) }
             }
             banked = 0
             runFrom = Date()
@@ -935,7 +965,7 @@ final class Recorder: ObservableObject {
                          release: logsRelease(event.type, on: event.window, own: own), at: event.timestamp)
             if let seen = cursors.look(at: event.timestamp) { capture.noteCursor(seen.index, shape: seen.shape, at: event.timestamp) }
         }
-        // pointer events need no permission (key presses would: not logged)
+        // Pointer events need no keyboard permission.
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .rightMouseDown,
                                            .leftMouseUp, .rightMouseUp]
         if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handle) { monitors.append(global) }
@@ -944,12 +974,58 @@ final class Recorder: ObservableObject {
         capture.note(x: start.x, y: start.y, click: false)   // where it starts
         let now = hostNow().seconds
         if let seen = cursors.look(at: now) { capture.noteCursor(seen.index, shape: seen.shape, at: now) }
+        if keyMode != .off { watchKeys(capture, rect: rect, windowID: windowID) }
+    }
+
+    /// Only the current take can produce keycaps. The bar shows each one immediately, outside the recorded pixels.
+    @available(macOS 15.0, *)
+    private func watchKeys(_ capture: Capture, rect: CGRect, windowID: CGWindowID?) {
+        let focus = RecordedFocus(rect: rect, windowID: windowID)
+        let show = { [weak self, weak capture] (event: NSEvent) in
+            guard let self, let capture, self.capture === capture, self.phase == .recording, self.keyMode != .off else { return }
+            let secure = IsSecureEventInputEnabled()
+            guard !secure, !self.ownWindows().contains(where: { $0 === event.window }),
+                  focus.containsFrontWindow() else {
+                self.modifiers = ModifierBadge()
+                return
+            }
+            let shown: KeyBadge?
+            if event.type == .flagsChanged {
+                shown = self.modifiers.change(event.modifierFlags, code: event.keyCode)
+            } else {
+                self.modifiers.used()
+                shown = self.keyMode.badge(code: event.keyCode, flags: event.modifierFlags,
+                    character: event.characters(byApplyingModifiers: []), repeated: event.isARepeat,
+                    secure: secure, stop: RecordShortcut.shared.shortcut)
+            }
+            guard let badge = shown else { return }
+            self.lastKey = (badge.label, Date().addingTimeInterval(1.2))
+            capture.showKey(badge, at: event.timestamp)
+        }
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
+        guard let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: show) else {
+            keyMode = .off
+            alert("Couldn't show keys", "Check Accessibility in System Settings. The screen recording will continue without keys.")
+            return
+        }
+        monitors.append(global)
+        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { show($0); return $0 }) { monitors.append(local) }
+        hasKeyControl = true
+    }
+
+    func toggleKeys() {
+        guard hasKeyControl, phase == .recording || phase == .paused else { return }
+        keyMode = keyMode == .off ? setup.keys : .off
+        lastKey = nil
+        modifiers = ModifierBadge()
     }
 
     func togglePause() {
         guard #available(macOS 15.0, *), let capture = capture as? Capture else { return }
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         if phase == .recording {
+            lastKey = nil
+            modifiers = ModifierBadge()
             capture.pause()
             camera?.pause(atHost: now)
             banked = elapsed
@@ -1006,7 +1082,7 @@ final class Recorder: ObservableObject {
                         hasCamera = false
                     }
                 }
-                try project.writeEvents(JSONEncoder().encode(events))
+                try project.writeEvents(events)
                 let duration = try await AVURLAsset(url: project.screenURL).load(.duration)
                 if project.workspace == nil { project.workspace = setup.workspace }
                 try project.markReady(durationMs: Int(duration.seconds * 1000), width: events.width, height: events.height,
@@ -1230,6 +1306,10 @@ final class Recorder: ObservableObject {
     private func endWatching() {
         monitors.forEach(NSEvent.removeMonitor)
         monitors = []
+        keyMode = .off
+        lastKey = nil
+        hasKeyControl = false
+        modifiers = ModifierBadge()
         saver?.invalidate()
         saver = nil
         banked = elapsed
@@ -1293,7 +1373,7 @@ final class Recorder: ObservableObject {
 
     private func showBar(on screen: NSScreen) {
         closeBar()
-        let size = NSSize(width: 290, height: 44)
+        let size = NSSize(width: keyMode == .off ? 290 : 402, height: 44)
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isFloatingPanel = true
@@ -1353,6 +1433,21 @@ struct RecorderBar: View {
                 Circle().fill(recorder.phase == .paused ? Color.orange : Color.red).frame(width: 9, height: 9)
                 TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                     Text(clockText(recorder.elapsed)).monospacedDigit().frame(width: 44, alignment: .leading)
+                }
+                if recorder.hasKeyControl {
+                    Button { recorder.toggleKeys() } label: {
+                        TimelineView(.periodic(from: .now, by: 0.2)) { time in
+                            HStack(spacing: 4) {
+                                Image(systemName: "keyboard")
+                                if let key = recorder.lastKey, key.until > time.date {
+                                    Text(key.label).fontWeight(.bold)
+                                } else { Text(recorder.keyMode.rawValue) }
+                            }
+                            .font(.system(size: 12)).lineLimit(1).minimumScaleFactor(0.7)
+                            .frame(width: 100, height: 28)
+                            .background(recorder.keyMode == .off ? Color.clear : .accentColor, in: Capsule())
+                        }
+                    }.help(recorder.keyMode == .off ? "Resume showing keys" : "Stop showing keys")
                 }
                 // Stop first, right after the time and named: it is the button a take ends with
                 Button { recorder.stop() } label: {

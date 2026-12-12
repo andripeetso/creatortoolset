@@ -286,6 +286,27 @@ final class RecorderTests: XCTestCase {
         XCTAssertTrue(FirstClickHostingView(rootView: Text("Stop")).acceptsFirstMouse(for: nil))
     }
 
+    func testKeyBadgesFollowTheFirstPictureAndSkipPausedTime() async throws {
+        guard #available(macOS 15.0, *) else { throw XCTSkip("the recorder needs macOS 15") }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let capture = try Capture(file: file, width: 320, height: 180, mic: false, system: false)
+        try capture.open()
+        let host = CMClockGetTime(CMClockGetHostTimeClock())
+        let first = try frame(width: 320, height: 180, at: host)
+        let key = KeyBadge(label: "⌘K", typing: false)
+        capture.showKey(key, at: host.seconds - 1)
+        capture.queue.sync { capture.take(first, .picture) }
+        capture.showKey(key, at: host.seconds + 0.125)
+        capture.pause()
+        capture.showKey(key, at: host.seconds + 0.25)
+        capture.resume()
+        let events = await withCheckedContinuation { done in capture.eventsSoFar { done.resume(returning: $0) } }
+        XCTAssertEqual(events.keys, [KeyBadge(t: 0.125, label: "⌘K", typing: false)])
+        capture.cancel()
+        capture.queue.sync {}
+    }
+
     func testPointerKeepsEachVideoFrameAndTheEndOfAFastDrag() {
         var events = ScreenEvents()
         for i in 0..<60 {

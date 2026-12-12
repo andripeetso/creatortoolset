@@ -2,6 +2,7 @@ import { getScreenRecording, reviewApi, saveScreenLook, type ReviewVersion } fro
 import { postToApp, type LocalRecording } from "./mac-record";
 import { localFileUrl, localFilesOverlap, readLocalFile } from "./local-files";
 import type { FaceTrack, ScreenEvents, ScreenLook } from "./screen-recording";
+import { readKeyBadges } from "./screen-keys";
 
 /** Where the screen recorder editor gets its recording: a Review video version, or a local recording on this Mac. */
 export type ScreenSource = {
@@ -52,6 +53,7 @@ export function localSource(rec: LocalRecording): ScreenSource {
         if (!r.ok) throw new Error("This recording's pointer log is missing");
         return r.json() as Promise<ScreenEvents>;
       });
+      if (rec.keys) events.keys = await fetch(file("screen-keys.json")).then((r) => r.json()).then(readKeyBadges).catch(() => []);
       const look = await fetch(file("screen-look.json"))
         .then((r) => (r.ok ? (r.json() as Promise<ScreenLook>) : null))
         .catch(() => null);
@@ -100,6 +102,7 @@ export async function openLocalRecording(rec: LocalRecording): Promise<ScreenSou
         throw new Error("This recording's pointer log is missing");
       });
       const events = JSON.parse(await log.text()) as ScreenEvents;
+      if (rec.keys) events.keys = await readLocalFile(file("screen-keys.json")).then((b) => b.text()).then(JSON.parse).then(readKeyBadges).catch(() => []);
       const look = await readLocalFile(file("screen-look.json")).then(
         async (b) => JSON.parse(await b.text()) as ScreenLook,
         () => null,
