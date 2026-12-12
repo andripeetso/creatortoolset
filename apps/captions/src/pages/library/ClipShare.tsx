@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { Check, Copy } from "lucide-react";
-import type { LibrarySummary, ShareRow } from "@contracts/library";
+import type { LibrarySummary, ShareFile, ShareRow } from "@contracts/library";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { createShare, listLibraries } from "@/lib/library";
+import { canChange, useMe } from "@/lib/auth";
+import { createShare, listLibraries, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { clipHref, daysLeft, knownLink, LINK_DAYS, linksOf, rememberLink } from "./clip";
 
@@ -53,6 +54,59 @@ function newLink(libraryId: string, target: Target): Promise<Link> {
 const ends = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 const days = (n: number) => (n === 1 ? "1 day" : `${n} days`);
 
+/** A working link needs both permission and an available file. The owner can provide just this version. */
+function LinkFile({ row }: { row: ShareRow }) {
+  const canEdit = canChange(useMe(), "media");
+  const [file, setFile] = useState<ShareFile>();
+  const [refresh, setRefresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const path = `/api/library/shares/${row.id}/file`;
+  useLibraryChanges(() => {
+    if (file?.original === "sending") setRefresh((n) => n + 1);
+  });
+  useEffect(() => {
+    let live = true;
+    call<ShareFile>(path)
+      .then((v) => { if (live) { setFile(v); setError(""); } })
+      .catch(() => { if (live) setError("Could not check this file. Reopen Share to try again."); });
+    return () => void (live = false);
+  }, [path, refresh]);
+  const enable = async () => {
+    if (!file || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await call(path, "POST", { versionId: file.versionId });
+      setFile(undefined);
+      setRefresh((n) => n + 1);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!file) return <p role="status" className="px-3 py-2 text-xs">{error || "Checking the file…"}</p>;
+  if (file.downloadable || (file.playable && row.scope === "view")) return null;
+  const sending = file.original === "sending";
+  const available = file.original === "available";
+  const offer = row.scope === "download" && !sending && file.original !== "unavailable" && canEdit;
+  return (
+    <div className="flex flex-col items-start gap-2 px-3 py-2.5 text-xs" role="status">
+      <p>{sending ? "Upload pending. Keep the app open on the computer with the original."
+        : file.original === "unavailable" ? "The original isn’t available to share."
+        : row.scope === "view" ? "This link has no preview. Turn on Allow download to share the original."
+        : available ? "Downloads are off for this file. You can allow them on this link only."
+        : file.original === "failed" ? "The upload failed. Check that the computer with the original is connected."
+        : "The original is on your computer. Upload it to the server for this link only."}</p>
+      {offer && <Button size="sm" variant="outline" disabled={busy} onClick={() => void enable()}>
+        {available ? "Make available on this link" : file.original === "failed" ? "Retry upload" : "Upload this original"}
+      </Button>}
+      {error && <p className="text-red-400">{error}</p>}
+    </div>
+  );
+}
+
 export function ClipShare({
   libraryId,
   assetId,
@@ -76,6 +130,7 @@ export function ClipShare({
   const [link, setLink] = useState<Link | null>(null); // the public link this device knows; null: off
   const [loaded, setLoaded] = useState(false);
   const [turning, setTurning] = useState(false);
+  const [changing, setChanging] = useState(false);
   const libs = useCachedLoad<LibrarySummary[]>("/api/library", listLibraries).data;
   const appUrl = `${location.origin}${href ?? clipHref(libs?.[0]?.id === libraryId ? null : libraryId, assetId)}`;
   const own: Target = target ?? { kind: "asset", id: assetId };
@@ -105,11 +160,13 @@ export function ClipShare({
   }, [open, libraryId, assetId, versionId, target?.kind, target?.id]);
 
   const change = (patch: { scope?: "view" | "download"; expiresInDays?: number; password?: string | null }) => {
-    if (!link) return;
+    if (!link || changing) return;
+    setChanging(true);
     setFailed(null);
     call<ShareRow>(`/api/library/shares/${link.row.id}`, "PATCH", patch)
       .then((row) => setLink((l) => (l && l.row.id === row.id ? { ...l, row } : l)))
-      .catch((e) => setFailed(message(e)));
+      .catch((e) => setFailed(message(e)))
+      .finally(() => setChanging(false));
   };
 
   const copy = (url: string) =>
@@ -150,7 +207,7 @@ export function ClipShare({
 
         <div className="flex items-center gap-2">
           <Input readOnly value={shown} aria-label="Link address" onFocus={(e) => e.currentTarget.select()} className="h-9 text-xs" />
-          <Button size="sm" disabled={turning} onClick={() => copy(shown)} className="w-24 shrink-0">
+          <Button size="sm" disabled={!loaded || turning || changing} onClick={() => copy(shown)} className="w-24 shrink-0">
             {copied === shown ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
             {copied === shown ? "Copied" : "Copy"}
           </Button>
@@ -159,20 +216,21 @@ export function ClipShare({
         <div className="flex flex-col divide-y divide-zinc-500/15 rounded-lg border border-zinc-500/20 text-sm">
           <label className="flex items-center justify-between gap-3 px-3 py-2.5">
             Anyone with the link
-            <Switch checked={!!link} disabled={!loaded || turning} onCheckedChange={turn} />
+            <Switch checked={!!link} disabled={!loaded || turning || changing} onCheckedChange={turn} />
           </label>
           {row && (
             <>
               <label className="flex items-center justify-between gap-3 px-3 py-2.5">
                 Allow download
-                <Switch checked={row?.scope === "download"} disabled={!row} onCheckedChange={(on) => change({ scope: on ? "download" : "view" })} />
+                <Switch checked={row.scope === "download"} disabled={changing || turning} onCheckedChange={(on) => change({ scope: on ? "download" : "view" })} />
               </label>
+              {open && (row.target.kind === "asset" || row.target.kind === "version") && <LinkFile key={row.id + row.scope} row={row} />}
               <div className="flex flex-col gap-2 px-3 py-2.5">
                 <label className="flex items-center justify-between gap-3">
                   Password
                   <Switch
                     checked={lock}
-                    disabled={!row}
+                    disabled={changing || turning}
                     onCheckedChange={(on) => {
                       setLock(on);
                       setPassword("");
@@ -199,7 +257,7 @@ export function ClipShare({
                       autoComplete="new-password"
                       className="h-8"
                     />
-                    <Button type="submit" size="sm" variant="outline" disabled={!password}>
+                    <Button type="submit" size="sm" variant="outline" disabled={!password || changing || turning}>
                       Save
                     </Button>
                   </form>
@@ -209,7 +267,7 @@ export function ClipShare({
                 Expires in
                 <select
                   value={left}
-                  disabled={!row}
+                  disabled={changing || turning}
                   onChange={(e) => change({ expiresInDays: Number(e.target.value) })}
                   className="h-8 rounded-md border border-zinc-500/30 bg-transparent px-2"
                 >
@@ -230,7 +288,7 @@ export function ClipShare({
             {others.map((s) => {
               const url = knownLink(s.id);
               return (
-                <div key={s.id} className="flex items-center gap-1 text-sm">
+                <div key={s.id} className="flex flex-wrap items-center gap-1 text-sm">
                   <span className="min-w-0 flex-1 truncate">
                     {s.scope === "download" ? "Download allowed" : "Watch only"}
                     <span className="text-zinc-500">
@@ -246,6 +304,9 @@ export function ClipShare({
                   <Button size="sm" variant="ghost" className="h-7 text-xs text-zinc-500 hover:text-red-400" onClick={() => void stop(s.id)}>
                     Turn off
                   </Button>
+                  {open && s.scope === "download" && (s.target.kind === "asset" || s.target.kind === "version") && (
+                    <div className="basis-full empty:hidden"><LinkFile row={s} /></div>
+                  )}
                 </div>
               );
             })}

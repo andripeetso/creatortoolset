@@ -60,9 +60,9 @@ export default function LibrarySharePage() {
       {view.items.length === 0 && <p className="text-sm text-zinc-500">No files on this link</p>}
       {view.items.map((item) => (
         <figure key={item.id} className="flex flex-col gap-2">
-          {item.kind === "audio" && <audio controls preload="metadata" src={item.playUrl} className="w-full" />}
-          {item.kind === "image" && <img src={item.playUrl} alt={item.title} className="w-full rounded-lg" />}
-          {item.kind === "video" && (
+          {item.playUrl && item.kind === "audio" && <audio controls preload="metadata" src={item.playUrl} className="w-full" />}
+          {item.playUrl && item.kind === "image" && <img src={item.playUrl} alt={item.title} className="w-full rounded-lg" />}
+          {item.playUrl && item.kind === "video" && (
             <video controls playsInline preload="metadata" src={item.playUrl} poster={item.thumbUrl} className="w-full rounded-lg bg-black" />
           )}
           <figcaption className="flex items-center justify-between gap-3 text-sm">
@@ -74,6 +74,11 @@ export default function LibrarySharePage() {
               </a>
             )}
           </figcaption>
+          {!item.playUrl && !item.sourceUrl ? (
+            <p className="text-sm text-zinc-500">This file isn’t available yet. Ask the sender to check the link.</p>
+          ) : view.scope === "download" && !item.sourceUrl ? (
+            <p className="text-sm text-zinc-500">You can preview this file. The original isn’t available to download yet.</p>
+          ) : null}
         </figure>
       ))}
     </main>

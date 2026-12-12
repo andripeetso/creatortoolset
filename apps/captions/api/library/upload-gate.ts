@@ -1,15 +1,15 @@
 /**
  * Whether this server takes a file's bytes into a library: the one rule, asked by every upload route (the route table is
  * upload-gate.test.ts). A library's Hosted media (hostsOriginals / hostsProxies, UNIFIED-PRD §4.2) says what the server
- * keeps. A computer's original is taken only under originals or all: under proxies and none it is refused, with or without
- * the computer's proof. A person's own file (browser) is taken under originals or all only; the iPhone app's own file is taken
+ * keeps. A computer's original is taken under originals or all, or for the exact version its owner explicitly sends
+ * for a download link. A person's own file (browser) is taken under originals or all only; the iPhone app's own file is taken
  * under any setting, held until a computer has it. A proxy is taken only under proxies or all, except the iPhone app's own
  * 720p copy, which every library takes; a computer's proxy must hash to the SHA-256 it declared, and from every sender a proxy
  * no smaller than its original is refused. On This Mac the server and the computer are one, so its own files are always taken.
  * A file to blur (Blur faces) from a phone or a browser is taken under every setting and held for the main computer, which
  * blurs it (holdsOriginal, held.ts).
  */
-import { blursFaces, finalsUpload, isFinalsCollection, libraryDb, libraryUpload, versionUpload } from "./db";
+import { blursFaces, finalsUpload, isFinalsCollection, libraryDb, libraryUpload, linkOriginal, versionUpload } from "./db";
 import { hostsOriginals, hostsProxies, type LibraryUpload } from "../../contracts/library";
 import type { Device } from "../../contracts/providers";
 import { accountOf, librariesHere } from "./access";
@@ -138,6 +138,7 @@ export function mayReceive(
   if (kind === "original") {
     // a person's own file (browser or phone) is theirs to send under proxies too: the server keeps its proxy (UNIFIED-PRD §4.2)
     if (hostsOriginals(upload) || origin === "phone" || (origin === "person" && upload === "proxies")) return { ok: true };
+    if (origin === "computer" && library.versionId && linkOriginal(library.versionId)) return { ok: true };
     return refuse(upload === "proxies" ? REFUSED_PROXIES : REFUSED_NONE);
   }
   // the iPhone app's 720p copy is the one proxy every library takes (held as its original is); any other needs Hosted proxies
@@ -162,11 +163,12 @@ export async function mayServe(
   version: { id: string; versionId: string },
   what: "original" | "proxy",
   /** the owner's computer asks (its edit's media, the worker's files): an original no computer holds yet is its to take */
-  opts: { toComputer?: boolean } = {},
+  opts: { toComputer?: boolean; shareHash?: string } = {},
 ): Promise<Received> {
   if (serverKind() === "mac") return { ok: true };
   const upload = uploadFor(version);
   if (what === "original" ? hostsOriginals(upload) : hostsProxies(upload)) return { ok: true };
+  if (what === "original" && opts.shareHash && linkOriginal(version.versionId, opts.shareHash)) return { ok: true };
   // a Review video's file is on the server for its reviewers whatever Upload says (review.ts toLibrary): it is given back, as Review's Download does
   if (what === "original" && libraryDb().prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.has_review = 1").get(version.versionId)) {
     return { ok: true };

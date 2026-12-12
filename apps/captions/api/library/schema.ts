@@ -917,4 +917,7 @@ export const MIGRATIONS: string[] = [
   // 45: the tags a description gave its clip (a JSON list), so the next description takes back those and no others: a
   // clip brought in with tags of its own (an archive's, kept as the AI's) keeps them. NULL: written before this
   `ALTER TABLE descriptions ADD COLUMN tags TEXT;`,
+  // An owner can put one exact original on the server for one download link. Existing links keep their settings.
+  `ALTER TABLE shares ADD COLUMN original_version TEXT;
+   CREATE INDEX shares_original_version ON shares(original_version) WHERE original_version IS NOT NULL;`,
 ];

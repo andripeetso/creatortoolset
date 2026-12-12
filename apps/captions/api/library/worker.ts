@@ -5,7 +5,7 @@ import { env, serverKind } from "../lib/env";
 import { libraryChanged } from "./access";
 import { emitEvent } from "../lib/events";
 import { ON_ORIGINAL } from "./blur-mirror";
-import { blobs, fileProxy, isBlurred, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, makesProxyOf, proxiesInCloud, versionUpload } from "./db";
+import { blobs, fileProxy, isBlurred, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, makesProxyOf, proxiesInCloud, sendUpload, versionUpload } from "./db";
 import { DESCRIBE_LABEL, describeFromLines, describeSlot, describeVersion, workspaceIdOf } from "./describe";
 import { canEmbed, embedRoute, embedVersion, startEmbedCatchUp } from "./embed";
 import { paceMetricKey, recordEstimateSample } from "./estimate";
@@ -795,7 +795,7 @@ export async function dropOriginal(versionId: string): Promise<boolean> {
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind IN (${marks(READS_ORIGINAL)}) AND j.state IN ('queued', 'running'))`,
     )
     .get(versionId, ...READS_ORIGINAL) as { source_key: string; library_id: string; proxy: string } | undefined;
-  const upload = versionUpload(versionId);
+  const upload = sendUpload(versionId);
   if (!v || v.source_key === v.proxy || !hostsProxies(upload) || hostsOriginals(upload)) return false;
   // the rows first: a delete that fails leaves an unread file behind, never a version pointing at nothing
   db.prepare("UPDATE asset_versions SET source_key = ?, mac_path = from_path, mac_device = from_device WHERE id = ?").run(v.proxy, versionId);

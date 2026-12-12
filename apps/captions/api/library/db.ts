@@ -363,6 +363,26 @@ export function versionUpload(versionId: string): LibraryUpload {
   return !r ? "none" : r.fin ? finalsUpload(r.lib) : libraryUpload(r.lib);
 }
 
+/** Explicitly sending an original for a link authorizes that version only. A new current version needs its own
+ * decision. The sender checks for any such link, the viewer must have the particular link that requested it. */
+export function linkOriginal(versionId: string, hash?: string): boolean {
+  const live = libraryDb().prepare(
+    `SELECT 1 FROM shares s JOIN asset_versions v ON v.id = s.original_version JOIN assets a ON a.id = v.asset_id
+     WHERE s.original_version = ? AND s.scope = 'download' AND s.expires_at > ? AND (? IS NULL OR s.token_hash = ?)
+       AND a.library_id = s.library_id AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+       AND ((s.target_kind = 'asset' AND s.target_id = a.id AND a.current_version_id = v.id)
+         OR (s.target_kind = 'version' AND s.target_id = v.id)) LIMIT 1`,
+  ).get(versionId, Date.now(), hash ?? null, hash ?? null);
+  return !!live && (fileBlur(versionId)?.blur === "no" || isBlurred(versionId));
+}
+
+/** Only the job sending the file and the decision to keep it need this exception. Library access stays unchanged. */
+export function sendUpload(versionId: string): LibraryUpload {
+  const mode = versionUpload(versionId);
+  if (hostsOriginals(mode) || !linkOriginal(versionId)) return mode;
+  return hostsProxies(mode) ? "all" : "originals";
+}
+
 /** Originals only: the server keeps no proxy of a library's clips (UNIFIED-PRD §4.2); a computer's proxy is refused there. */
 export const keepsOnlyOriginals = (libraryId: string): boolean => {
   const u = libraryUpload(libraryId);

@@ -1632,13 +1632,13 @@ export function mediaFile(versionId: string, kind: string): { key?: string; type
  * mayServe as its original or its proxy (`what`, never a key comparison: a proxies library's proxy can share its key
  * with the source). Pictures pass. Review, Finals and team proxies are mayServe's own exceptions.
  */
-export async function serveGate(versionId: string, kind: string, file: { key?: string; what?: "original" | "proxy" }): Promise<Received> {
+export async function serveGate(versionId: string, kind: string, file: { key?: string; what?: "original" | "proxy" }, shareHash?: string): Promise<Received> {
   const v = db().prepare("SELECT a.id AS asset_id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
     | { asset_id: string; library_id: string }
     | undefined;
   if (!["play", "proxy", "source"].includes(kind) || !file.key) return { ok: true };
   if (!v || inReview(v.asset_id)) return { ok: true }; // a Review video is Review's, served by it (R2)
-  return mayServe({ id: v.library_id, versionId }, file.what ?? (kind === "proxy" ? "proxy" : "original"));
+  return mayServe({ id: v.library_id, versionId }, file.what ?? (kind === "proxy" ? "proxy" : "original"), { shareHash });
 }
 
 /** Whether the library made a playable copy of this version (its proxy). A card's video link is signed only for that copy, never for the original (api/mcp-cards.ts). */

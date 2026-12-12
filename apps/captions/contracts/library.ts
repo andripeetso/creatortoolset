@@ -723,6 +723,14 @@ export interface ShareCreated {
   expiresAt: number;
 }
 
+/** What the owner can do for a single clip's link, without changing uploads for the whole workspace. */
+export interface ShareFile {
+  versionId: string;
+  playable: boolean;
+  downloadable: boolean;
+  original: "available" | "onComputer" | "sending" | "failed" | "unavailable";
+}
+
 /** What a share link shows: one video (or a collection's videos), with media URLs on the share route. */
 export interface SharedItem {
   id: string;
@@ -733,7 +741,7 @@ export interface SharedItem {
   width?: number;
   height?: number;
   thumbUrl?: string;
-  playUrl: string;
+  playUrl?: string;
   sourceUrl?: string; // scope download only
 }
 

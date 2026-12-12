@@ -10,9 +10,11 @@ import {
   setShareUnlockCookie,
   verifySharePassword,
 } from "../lib/share-auth";
-import type { AssetCard, ShareCreated, ShareInput, ShareRow, SharedItem, SharedView } from "../../contracts/library";
-import { libraryRole } from "./access";
-import { libraryDb } from "./db";
+import type { AssetCard, ShareCreated, ShareFile, ShareInput, ShareRow, SharedItem, SharedView } from "../../contracts/library";
+import { libraryChanged, libraryRole } from "./access";
+import { blobs, fileBlur, isBlurred, libraryDb, linkOriginal } from "./db";
+import { downloadName } from "./helpers";
+import { enqueueJob } from "./jobs";
 import { savedQuery } from "./collections";
 import { mediaFile, serveBlob, serveGate, viewerOf, visibleCards } from "./routes";
 import { buildAssetQuery, CARD, MAX_LIMIT, pageOf, toCard, type CardRow } from "./query";
@@ -179,9 +181,30 @@ async function shareContainsVersion(s: ShareDb, versionId: string): Promise<bool
   return canSee(viewer, assetRef(s.library_id, row.asset_id, versionId));
 }
 
-/** A card as a link's visitor sees it: media URLs on the share route, the original only with scope download. */
-function sharedItem(c: AssetCard, token: string, download: boolean): SharedItem {
+/** Use the same choice of file and the same gate for the link, its owner and the media response. A proxy
+ * may be unavailable even after an owner supplied an original specifically for this download link. */
+async function sharedFile(s: ShareDb, versionId: string, kind: string): Promise<ReturnType<typeof mediaFile>> {
+  if (kind === "source" && s.scope !== "download") return null;
+  const file = mediaFile(versionId, kind);
+  if (file?.key && !file.key.startsWith("mac:") && (await serveGate(versionId, kind, file, s.token_hash)).ok) return file;
+  if (kind === "play" && s.scope === "download" && linkOriginal(versionId, s.token_hash)) return sharedFile(s, versionId, "source");
+  return null;
+}
+
+const stored = async (key?: string) => !!key && !!(await blobs.stat(key).catch(() => null))?.bytes;
+
+async function availability(s: ShareDb, versionId: string) {
+  const [play, source] = await Promise.all([sharedFile(s, versionId, "play"), sharedFile(s, versionId, "source")]);
+  // For a single clip, verify the stored file too. Avoid a bucket request per item on a folder or piece.
+  if (s.target_kind !== "asset" && s.target_kind !== "version") return { playable: !!play, downloadable: !!source };
+  const playable = await stored(play?.key);
+  return { playable, downloadable: source?.key === play?.key ? playable : await stored(source?.key) };
+}
+
+/** A card as a link's visitor sees it: only URLs the server can serve under this link's permissions. */
+async function sharedItem(c: AssetCard, token: string, s: ShareDb): Promise<SharedItem> {
   const base = `/api/library/s/${token}/media/${c.versionId}`;
+  const { playable, downloadable } = await availability(s, c.versionId);
   return {
     id: c.id,
     title: c.title,
@@ -190,8 +213,8 @@ function sharedItem(c: AssetCard, token: string, download: boolean): SharedItem 
     ...(c.durationS ? { durationS: c.durationS } : {}),
     ...(c.width ? { width: c.width, height: c.height } : {}),
     ...(c.thumbUrl ? { thumbUrl: `${base}/thumb` } : {}),
-    playUrl: `${base}/play`,
-    ...(download ? { sourceUrl: `${base}/source` } : {}),
+    ...(playable ? { playUrl: `${base}/play` } : {}),
+    ...(downloadable ? { sourceUrl: `${base}/source` } : {}),
   };
 }
 
@@ -290,9 +313,59 @@ shareApp.patch("/shares/:tokenHash", async (c) => {
   const password = b.password === undefined ? s.password_hash : b.password ? await hashSharePassword(b.password as string) : null;
   const scope = (b.scope as ShareDb["scope"] | undefined) ?? s.scope;
   const expiresAt = days === undefined ? s.expires_at : Date.now() + (days as number) * DAY;
-  db().prepare("UPDATE shares SET scope = ?, expires_at = ?, password_hash = ? WHERE token_hash = ?").run(scope, expiresAt, password, hash);
+  db().prepare("UPDATE shares SET scope = ?, expires_at = ?, password_hash = ?, original_version = CASE WHEN ? = 'download' THEN original_version END WHERE token_hash = ?").run(scope, expiresAt, password, scope, hash);
   const row: ShareRow = { id: hash, target: { kind: s.target_kind, id: s.target_id }, scope, locked: !!password, createdBy: s.created_by, expiresAt, views: s.views };
   return c.json(row);
+});
+
+/** Only the owner can offer an original, and only the exact version shown when they choose it. */
+async function singleClip(username: string, hash: string) {
+  const s = db().prepare("SELECT * FROM shares WHERE token_hash = ? AND expires_at > ?").get(hash, Date.now()) as ShareDb | undefined;
+  if (!s || !libraryRole(username, s.library_id) || (s.target_kind !== "asset" && s.target_kind !== "version")) return null;
+  const [card] = await sharedCards(s);
+  return card ? { s, versionId: card.versionId } : null;
+}
+
+function originalState(versionId: string): ShareFile["original"] {
+  if (fileBlur(versionId)?.blur !== "no" && !isBlurred(versionId)) return "unavailable";
+  const source = mediaFile(versionId, "source");
+  if (source?.key && !source.key.startsWith("mac:")) return "available";
+  if (!source?.onMac) return "unavailable";
+  const job = db().prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'send'").get(versionId) as { state: string } | undefined;
+  if (job?.state === "queued" || job?.state === "running") return "sending";
+  return job?.state === "failed" ? "failed" : "onComputer";
+}
+
+shareApp.get("/shares/:tokenHash/file", async (c) => {
+  const clip = await singleClip(c.get("user").username, c.req.param("tokenHash"));
+  if (!clip) return notFound(c);
+  const { s, versionId } = clip;
+  const ready = await availability(s, versionId);
+  const original = originalState(versionId);
+  const missing = original === "available" && !ready.downloadable && !(await stored(mediaFile(versionId, "source")?.key));
+  return c.json({ versionId, ...ready, original: missing ? "unavailable" : original } satisfies ShareFile);
+});
+
+shareApp.post("/shares/:tokenHash/file", async (c) => {
+  const body = await c.req.json<{ versionId?: string }>().catch(() => null);
+  const clip = await singleClip(c.get("user").username, c.req.param("tokenHash"));
+  if (!clip || clip.versionId !== body?.versionId) return notFound(c);
+  const { s, versionId } = clip;
+  const state = originalState(versionId);
+  if (state === "unavailable") return c.json({ error: "This original isn't available for sharing." }, 409);
+  const d = db();
+  const set = d.prepare(
+    `UPDATE shares SET original_version = ? WHERE token_hash = ? AND scope = 'download' AND expires_at > ?
+       AND ((target_kind = 'version' AND target_id = ?) OR (target_kind = 'asset' AND EXISTS
+         (SELECT 1 FROM assets WHERE id = shares.target_id AND current_version_id = ? AND trashed_at IS NULL AND left_hidden_at IS NULL)))`,
+  ).run(versionId, s.token_hash, Date.now(), versionId, versionId);
+  if (!set.changes) return notFound(c);
+  if (state !== "available") {
+    d.prepare("UPDATE asset_versions SET from_path = mac_path, from_device = mac_device WHERE id = ? AND mac_path IS NOT NULL").run(versionId);
+    enqueueJob(d, s.library_id, versionId, "send", s.created_by, true);
+    libraryChanged(s.library_id);
+  }
+  return c.json({ ok: true });
 });
 
 // ---------- the link holder (no account) ----------
@@ -308,7 +381,7 @@ publicShareApp.get("/s/:token", async (c) => {
     locked: false,
     name: shareName(s),
     scope: s.scope,
-    items: (await sharedCards(s)).map((card) => sharedItem(card, token, s.scope === "download")),
+    items: await Promise.all((await sharedCards(s)).map((card) => sharedItem(card, token, s))),
   };
   return c.json(view);
 });
@@ -351,12 +424,8 @@ publicShareApp.get("/s/:token/media/:versionId/:kind", async (c) => {
   const kind = c.req.param("kind");
   if (kind === "source" && s.scope !== "download") return notFound(c);
   if (!(await shareContainsVersion(s, versionId))) return notFound(c);
-  const file = mediaFile(versionId, kind);
-  if (!file) return notFound(c);
-  if (!file.key) return c.json({ error: "Not ready", code: "conflict" }, 409);
-  // a shared link streams what the library's Upload lets the server hold (decision 5): never an original under none
-  const gate = await serveGate(versionId, kind, file);
-  if (!gate.ok) return c.json(gate.body, gate.status);
-  const name = kind === "source" ? `${shareName(s).replace(/[^\w .-]/g, "_").slice(0, 120) || "download"}` : undefined;
+  const file = await sharedFile(s, versionId, kind);
+  if (!file?.key) return c.json({ error: "This file isn't available on the link yet." }, 409);
+  const name = kind === "source" ? downloadName(versionId, shareName({ ...s, target_kind: "version", target_id: versionId })) : undefined;
   return serveBlob(c, file.key, file.type, name);
 });

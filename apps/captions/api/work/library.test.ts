@@ -46,6 +46,7 @@ const { writeServerWork } = await import("./server-work");
 const { WAITS_FOR_COMPUTER, enqueueJob, requeueExpired } = await import("../library/jobs");
 const { cutStills } = await import("../library/describe");
 const { blobs } = await import("../library/db");
+const { publicShareApp, shareApp } = await import("../library/shares");
 const { quickPrint } = await import("./files");
 const { proxyPath, setCacheAccount } = await import("./cache");
 
@@ -57,6 +58,8 @@ app.use("/api/library/*", async (c, next) => {
   return next();
 });
 app.route("/api/library", libraryApp);
+app.route("/api/library", shareApp);
+app.route("/api/library", publicShareApp);
 app.route("/api/devices/relay/work", workApp);
 
 const d = libraryDb();
@@ -139,6 +142,29 @@ afterAll(async () => {
 });
 
 describe("library work on the computer that has the file", () => {
+  it("sends the exact original for a clip link with library uploads off, then serves the bytes until revoked", async () => {
+    const file = camera("shared-clip.mp4", "320x240");
+    const v = "single-share-v1";
+    const quick = await quickPrint(file);
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('single-share', 'lib_none', 'video', 'Shared clip', ?, 'tiny', 0)").run(v);
+    d.prepare(`INSERT INTO asset_versions (id, asset_id, n, source_key, mime, bytes, sha256, mac_path, mac_device, quick, created_by, created_at, state)
+      VALUES (?, 'single-share', 1, ?, 'video/mp4', ?, ?, ?, ?, ?, 'tiny', 0, 'ready')`).run(v, `mac:${v}`, statSync(file).size, `mac:${quick}`, file, mac.device.id, quick);
+    const link = await (await post("/api/library/lib_none/shares", { target: { kind: "asset", id: "single-share" }, scope: "download" })).json() as { token: string; id: string };
+    const url = `/api/library/s/${link.token}/media/${v}/source`;
+    expect((await app.request(url)).status).toBe(409);
+    expect((await post(`/api/library/shares/${link.id}/file`, { versionId: v })).status).toBe(200);
+    const { lib } = await claim();
+    expect(lib?.job).toMatchObject({ kind: "send", versionId: v });
+    expect(await runLibraryJob(lib!, o())).toBe("done");
+    const download = await app.request(url);
+    expect(download.status).toBe(200);
+    expect(Buffer.from(await download.arrayBuffer()).equals(readFileSync(file))).toBe(true);
+    expect((await app.request(`/api/library/media/${v}/source`)).status).toBe(409);
+    await app.request(`/api/library/shares/${link.id}`, { method: "DELETE" });
+    expect((await app.request(url)).status).toBe(404);
+    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+  });
+
   it("PRD test 5: a proxies-only library gets about the proxy's bytes, never the original", async () => {
     puts = [];
     const file = camera("tiny-flip.mp4");

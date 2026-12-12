@@ -10,7 +10,8 @@ const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "library-shares-"));
 process.env.DATA_DIR = dir;
-const { libraryDb, blobs } = await import("./db");
+const { libraryDb, blobs, sendUpload, versionUpload } = await import("./db");
+const { mayReceive, mayServe } = await import("./upload-gate");
 const { libraryApp } = await import("./routes");
 const { collectionApp } = await import("./collections");
 const { publicShareApp, shareApp } = await import("./shares");
@@ -67,6 +68,67 @@ beforeAll(async () => {
 });
 
 describe("library share links", () => {
+  it("lets the owner offer one stored original on one link while workspace uploads stay off", async () => {
+    const v = seed("stored", "Shared clip", "owner-b", "lib_b");
+    await putSource(v, "lib_b");
+    const make = () => data(call("owner-b", "POST", "/api/library/lib_b/shares", { target: { kind: "asset", id: "stored" }, scope: "download" }));
+    const link = await make();
+    const other = await make();
+    const control = `/api/library/shares/${link.id}/file`;
+    const view = (token: string) => data(call("", "GET", `/api/library/s/${token}`));
+    const url = (token: string) => `/api/library/s/${token}/media/${v}/source`;
+    expect(await data(call("owner-b", "GET", control))).toMatchObject({ original: "available", playable: false, downloadable: false });
+    expect((await view(link.token)).items[0].sourceUrl).toBeUndefined();
+    expect((await view(link.token)).items[0].playUrl).toBeUndefined();
+    expect((await call("owner-a", "POST", control, { versionId: v })).status).toBe(404);
+    expect((await call("owner-b", "POST", control, { versionId: "another" })).status).toBe(404);
+    expect((await call("owner-b", "POST", control, { versionId: v })).status).toBe(200);
+    expect((await view(link.token)).items[0]).toMatchObject({ sourceUrl: url(link.token), playUrl: expect.stringMatching(/\/play$/) });
+    const response = await call("", "GET", url(link.token));
+    expect(response.headers.get("Content-Disposition")).toContain("Shared clip.mp4");
+    expect(await response.text()).toBe("fake-video-bytes");
+    expect((await call("", "GET", url(other.token))).status).toBe(409);
+    expect(versionUpload(v)).toBe("none");
+    expect((await mayServe({ id: "lib_b", versionId: v }, "original")).ok).toBe(false);
+    for (const scope of ["view", "download"]) {
+      await call("owner-b", "PATCH", `/api/library/shares/${link.id}`, { scope });
+      if (scope === "view") expect((await call("owner-b", "POST", control, { versionId: v })).status).toBe(404);
+    }
+    expect((await call("", "GET", url(link.token))).status).toBe(409);
+  });
+
+  it("queues just the selected computer file, never on a read, and stops authorizing it when the link expires", async () => {
+    const d = libraryDb();
+    const v = seed("local", "Clip here", "owner-b", "lib_b");
+    d.prepare("UPDATE asset_versions SET source_key = ?, mac_path = '/media/clip.mp4', mac_device = 'computer' WHERE id = ?").run(`mac:${v}`, v);
+    const link = await data(call("owner-b", "POST", "/api/library/lib_b/shares", { target: { kind: "asset", id: "local" }, scope: "download" }));
+    const control = `/api/library/shares/${link.id}/file`;
+    const status = () => data(call("owner-b", "GET", control));
+    const offer = () => call("owner-b", "POST", control, { versionId: v });
+    const receive = () => mayReceive("original", { id: "lib_b", versionId: v }, "computer").ok;
+    expect(await status()).toMatchObject({ original: "onComputer", downloadable: false });
+    expect((await data(call("", "GET", `/api/library/s/${link.token}`))).items[0].sourceUrl).toBeUndefined();
+    expect(sendUpload(v)).toBe("none");
+    expect(receive()).toBe(false);
+    expect(d.prepare("SELECT id FROM jobs WHERE version_id = ?").get(v)).toBeUndefined();
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE id = 'local'").run();
+    expect((await offer()).status).toBe(409);
+    d.prepare("UPDATE assets SET blur = 'no' WHERE id = 'local'").run();
+    expect((await offer()).status).toBe(200);
+    expect((await offer()).status).toBe(200);
+    expect(await status()).toMatchObject({ original: "sending", downloadable: false });
+    expect(d.prepare("SELECT kind, state FROM jobs WHERE version_id = ?").all(v)).toEqual([{ kind: "send", state: "queued" }]);
+    expect(sendUpload(v)).toBe("originals");
+    expect(receive()).toBe(true);
+    expect(mayReceive("original", { id: "lib_b" }, "person").ok).toBe(false);
+    d.prepare("UPDATE assets SET current_version_id = NULL WHERE id = 'local'").run();
+    expect(receive()).toBe(false);
+    d.prepare("UPDATE assets SET current_version_id = ? WHERE id = 'local'").run(v);
+    d.prepare("UPDATE shares SET expires_at = 1 WHERE token_hash = ?").run(link.id);
+    expect(receive()).toBe(false);
+    expect(sendUpload(v)).toBe("none");
+  });
+
   it("stores the token and the password only as hashes", async () => {
     seed("a1", "Alpha", "owner-a");
     const made = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "asset", id: "a1" }, scope: "view", password: "open-sesame-1" }));

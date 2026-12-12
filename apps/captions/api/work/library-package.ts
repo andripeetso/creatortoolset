@@ -32,7 +32,7 @@ import { canClaimFor, deviceForToken, deviceOf, devicesForActor, isOnline, isSha
 import { env } from "../lib/env";
 import { tallyInto, usageIn, type Tally } from "../lib/mac-claude";
 import { libraryChanged } from "../library/access";
-import { fileProxy, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, versionUpload } from "../library/db";
+import { fileProxy, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, sendUpload, versionUpload } from "../library/db";
 import { mayReceive, provesProxies, proxyTooBig, refuse, REFUSED_PROOF, type Received } from "../library/upload-gate";
 import { recordDerived, type DerivedFile } from "../library/derived";
 import { canEmbed } from "../library/embed";
@@ -509,7 +509,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
     ...(localPaths?.length ? { paths: localPaths } : {}),
     ...(r.proxy && !["proxy", "probe", "send"].includes(job.kind) ? { proxy: { bytes: r.proxy_bytes ?? 0 } } : {}),
   };
-  const upload = versionUpload(r.id);
+  const upload = job.kind === "send" ? sendUpload(r.id) : versionUpload(r.id);
   const send = job.kind === "send" && (hostsOriginals(upload) || hostsProxies(upload));
   const asked = fileProxy(r.id);
   const proxyOn = asked !== "no" && (asked === "yes" || (!keepsOnlyOriginals(r.library_id) && librarySetting(r.library_id, "proxy")));
