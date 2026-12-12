@@ -171,18 +171,7 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     expect(puts[1]!.map((i) => i.driver)).toEqual(["codex", "antigravity"]);
   });
 
-  it("edits the selected login independently of the default and only shows a check for its tested model", async () => {
-    const primary = { id: "personal", driver: "codex", name: "Personal", enabled: true, device: mac.id };
-    const work = { ...primary, id: "work", name: "Work", home: "/Users/me/.codex-work", model: "first", effort: "high" };
-    const settings = { instances: [primary, work], default: { instance: "personal", model: "other", effort: "medium" }, jobs: {} };
-    const view = {
-      workspace: { settings, editable: true }, own: null, using: "workspace",
-      devices: [{ ...mac, report: { at: 1, drivers: [{ driver: "codex", installed: true, signedIn: false }], homes: [] } }],
-      checks: { "workspace:work": { ok: false, at: 2, ms: 0, model: "first", error: "First model failed" } },
-      models: { "workspace:work": ["first", "second"] },
-      modelInfo: { "workspace:work": [{ id: "second", name: "Second model", efforts: ["low"] }] },
-      usage: [], limits: [],
-    };
+  async function renderWork(view: { workspace: { settings: unknown } }) {
     useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
     putCached("sam", "/api/providers", view);
     putCached("sam", "/api/setup/ai", { local: false, rows: [] });
@@ -197,6 +186,40 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     await act(async () => {
       root!.render(createElement(MemoryRouter, {}, createElement(ProvidersSection, { sub: "work" })));
     });
+  }
+
+  it("clears the provider's mode when the default picker returns to Default", async () => {
+    const work = { id: "work", driver: "opencode", name: "Work", enabled: true, device: mac.id, mode: "plan" };
+    const settings = { instances: [work], default: { instance: "work", model: "first", effort: "high", mode: "plan" }, jobs: {} };
+    const view = {
+      workspace: { settings, editable: true }, own: null, using: "workspace",
+      devices: [{ ...mac, report: { at: 1, drivers: [{ driver: work.driver, installed: true }], homes: [] } }],
+      checks: { "workspace:work": { ok: true, at: 2, ms: 1, model: "first" } },
+      models: { "workspace:work": ["first"] },
+      modelInfo: { "workspace:work": [{ id: "first", modes: [{ id: "plan", label: "Plan" }] }] },
+      usage: [], limits: [],
+    };
+    await renderWork(view);
+    await act(async () => { document.querySelector<HTMLButtonElement>('button[aria-label="Default: AI provider"]')!.click(); });
+    const reset = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Default" && b.parentElement?.textContent?.includes("Mode"))!;
+    await act(async () => { reset.click(); });
+    expect(view.workspace.settings.default.mode).toBeUndefined();
+    expect(view.workspace.settings.instances[0]!.mode).toBeUndefined();
+  });
+
+  it("edits the selected login independently of the default and only shows a check for its tested model", async () => {
+    const primary = { id: "personal", driver: "codex", name: "Personal", enabled: true, device: mac.id };
+    const work = { ...primary, id: "work", name: "Work", home: "/Users/me/.codex-work", model: "first", effort: "high" };
+    const settings = { instances: [primary, work], default: { instance: "personal", model: "other", effort: "medium" }, jobs: {} };
+    const view = {
+      workspace: { settings, editable: true }, own: null, using: "workspace",
+      devices: [{ ...mac, report: { at: 1, drivers: [{ driver: "codex", installed: true, signedIn: false }], homes: [] } }],
+      checks: { "workspace:work": { ok: false, at: 2, ms: 0, model: "first", error: "First model failed" } },
+      models: { "workspace:work": ["first", "second"] },
+      modelInfo: { "workspace:work": [{ id: "second", name: "Second model", efforts: ["low"] }] },
+      usage: [], limits: [],
+    };
+    await renderWork(view);
     const editor = document.querySelector(".provider-editor")!;
     expect(document.querySelector('a[aria-current="page"]')?.getAttribute("aria-label")).toBe("Select Work");
     expect(editor.textContent).toContain("First model failed");

@@ -2,9 +2,9 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
-import type { MacReport, ProviderInstance } from "@contracts/providers";
+import type { ProviderInstance } from "@contracts/providers";
 import { ProviderDetail } from "./ProviderDetail";
-import { hasCustomEndpoint, ProviderInstanceCard, providerStatus } from "./ProviderInstanceCard";
+import { ProviderInstanceCard, providerStatus } from "./ProviderInstanceCard";
 
 const signedIn = { driver: "claude" as const, installed: true, version: "2.1.319", signedIn: true, plan: "max" };
 const base = { enabled: true, runs: true, online: true, report: true };
@@ -49,19 +49,6 @@ describe("providerStatus", () => {
     expect(providerStatus({ ...base, found: { driver: "claude", installed: true, signedIn: true, plan: "max default_claude_max_20x" } }).text).toBe("Claude Max 20x plan");
     expect(providerStatus({ ...base, found: { driver: "claude", installed: true, signedIn: true } }).text).toBe("");
     expect(providerStatus({ ...base, report: false, check: { ok: true, ms: 900, at: 1 } }).text).toBe("");
-  });
-});
-
-describe("hasCustomEndpoint", () => {
-  const report: MacReport = {
-    at: 1,
-    drivers: [],
-    homes: [{ driver: "claude", home: "/Users/me/.claude-hub", customEndpoint: true }],
-  };
-  const inst: ProviderInstance = { id: "claude_hub", driver: "claude", name: "Claude (hub)", enabled: true, device: "mac1", home: "/Users/me/.claude-hub" };
-  it("matches the Claude folder by its last name", () => {
-    expect(hasCustomEndpoint(report, inst)).toBe(true);
-    expect(hasCustomEndpoint(report, { ...inst, home: "/Users/me/.claude-work" })).toBe(false);
   });
 });
 

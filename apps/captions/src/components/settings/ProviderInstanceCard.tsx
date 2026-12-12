@@ -63,17 +63,6 @@ export function withInstance(set: ProviderSettings, id: string, patch: Partial<P
   return { ...set, instances: set.instances.map((i) => (i.id === id ? { ...i, ...patch } : i)) };
 }
 
-/**
- * Whether the Mac reports a custom API endpoint for this provider's Claude folder. The folder is matched by its last
- * name, since an instance keeps the path as it was picked; an empty home is the default ~/.claude.
- */
-export function hasCustomEndpoint(report: MacReport | null, inst: ProviderInstance): boolean {
-  if (inst.driver !== "claude" || !report) return false;
-  const folderName = (p: string) => p.replace(/\/+$/, "").split("/").pop() ?? "";
-  const want = inst.home ? folderName(inst.home) : ".claude";
-  return report.homes.some((h) => h.driver === "claude" && h.customEndpoint === true && folderName(h.home) === want);
-}
-
 /** A tool's mark: its logo; the Local command gets a terminal glyph; only a tool no one drew falls back to two letters. */
 export function DriverMark({ driver, className }: { driver: Driver; className?: string }) {
   if (driver === "acp") return <Terminal aria-hidden className={cn("size-4 text-muted-foreground", className)} />;

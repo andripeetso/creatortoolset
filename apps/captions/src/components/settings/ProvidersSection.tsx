@@ -616,8 +616,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const makeDefault = (selection: Selection) => {
     const base = editingRef.current;
     if (!base) return;
-    // Keep the current provider's model when another provider becomes the default.
-    const { instance, model, effort, mode } = base.default;
+    // Remember the departing provider's choices. For edits to the same provider, also clear its old mode.
+    const { instance, model, effort, mode } = selection.instance === base.default.instance ? selection : base.default;
     const next = withInstance(base, instance, { model, effort, mode });
     void save({ ...next, default: selection });
   };
