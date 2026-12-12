@@ -1,3 +1,4 @@
+import { SERVER_PROXY_SQL } from "./availability";
 import { hostsProxies, MADE_KINDS, SOUNDS, WATCH_MODELS, type LibraryMade, type LibraryUnreadable, type MadeKind } from "../../contracts/library";
 import { DRIVERS } from "../../contracts/providers";
 import { aiFor, anthropicParams } from "../ai-complete";
@@ -75,7 +76,13 @@ const SPEC: Record<MadeKind, { job?: string; of: string; have: string; can?: str
         AND NOT EXISTS (SELECT 1 FROM collection_items fi JOIN collections fc ON fc.id = fi.collection_id WHERE fi.asset_id = a.id AND fc.blur = 'no'))))`,
     open: `${BLUR_SQL} = 'yes'`,
   },
-  proxy: { job: "proxy", of: "a.kind IN ('video', 'audio')", have: derived("proxy") },
+  proxy: {
+    job: "proxy",
+    of: "a.kind IN ('video', 'audio')",
+    have: `(${SERVER_PROXY_SQL} OR EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.kind = 'proxy' AND p.state IN ('verified','found')))`,
+    can: `(a.proxy IS NOT 'no' AND (v.blurred_of IS NOT NULL OR ${BLUR_SQL} = 'no'))`,
+    open: `(${open("proxy")} OR ${open("send")})`,
+  },
   // a video indexed on a Mac: its probe has no sound codec (on-mac.ts), and it gets a transcript all the same
   transcribe: {
     job: "transcribe",

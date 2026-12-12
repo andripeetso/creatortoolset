@@ -1,3 +1,4 @@
+import { storedObjects } from "./availability";
 import { readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { Hono } from "hono";
@@ -46,12 +47,12 @@ function made(libraryId: string, kinds: string[]): { bytes: number; files: numbe
 function videosOf(libraryId: string): LibrarySpace["videos"] {
   const r = libraryDb()
     .prepare(
-      `SELECT COALESCE(SUM(v.mac_path IS NOT NULL), 0) AS on_mac, COALESCE(SUM(v.mac_path IS NULL AND v.source_path IS NOT NULL), 0) AS in_place,
-         COALESCE(SUM(v.mac_path IS NULL AND v.source_path IS NULL), 0) AS stored, COALESCE(SUM(CASE WHEN v.mac_path IS NULL AND v.source_path IS NULL THEN v.bytes END), 0) AS bytes
-       FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.library_id = ? AND a.kind = 'video' AND a.trashed_at IS NULL`,
+      `SELECT COUNT(v.mac_path) AS on_mac, COUNT(v.source_path) AS in_place
+       FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.library_id = ? AND a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
     )
-    .get(libraryId) as { on_mac: number; in_place: number; stored: number; bytes: number };
-  return { onMac: r.on_mac, inPlace: r.in_place, stored: { files: r.stored, bytes: r.bytes } };
+    .get(libraryId) as { on_mac: number; in_place: number };
+  const { files, bytes } = storedObjects(libraryId, "original", true);
+  return { onMac: r.on_mac, inPlace: r.in_place, stored: { files, bytes } };
 }
 
 /**
@@ -89,9 +90,10 @@ const mayClearModels = () => deviceTranscribes();
 spaceApp.get("/:id/space", async (c) => {
   const libraryId = c.req.param("id");
   if (!libraryRole(c.get("user").username, libraryId)) return c.json({ error: "Not found", code: "not_found" }, 404);
+  const { files, bytes } = storedObjects(libraryId, "proxy");
   const space: LibrarySpace = {
     videos: videosOf(libraryId),
-    proxies: made(libraryId, ["proxy"]),
+    proxies: { files, bytes },
     pictures: made(libraryId, ["thumb", "wave", "sprite"]),
     models: mayClearModels() ? { bytes: await folderBytes(modelsDir()) } : null,
   };

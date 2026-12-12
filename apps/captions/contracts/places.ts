@@ -359,8 +359,17 @@ export interface WhereIs {
   versionId: string;
   library: string;
   computers: PlaceOn[];
-  /** the server holds the original (an upload) or a proxy */
-  server: { original: boolean; proxy: boolean };
+  /** Existing readers can try recorded keys. The extra flags distinguish a temporary iPhone
+   * receipt and unchecked legacy keys from confirmed hosted files, without a store request. */
+  server: {
+    original: boolean;
+    proxy: boolean;
+    temporary?: true;
+    uncheckedOriginal?: true;
+    uncheckedProxy?: true;
+    missingOriginal?: true;
+    missingProxy?: true;
+  };
 }
 
 /** What a screen says for a version on one computer (wording.ts placeLine turns it into words). */

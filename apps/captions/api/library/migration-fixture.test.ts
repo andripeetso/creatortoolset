@@ -61,6 +61,11 @@ const { storageOf, updateFolder } = await import("../devices-storage");
 const { useOf } = await import("./report");
 
 describe("T4: a data dir from before the place states", () => {
+  it("leaves older objects unchecked and never schedules historical uploads", () => {
+    expect(libraryDb().prepare("SELECT * FROM library_object_checks").all()).toHaveLength(0);
+    expect(libraryDb().prepare("SELECT * FROM library_upload_work").all()).toHaveLength(0);
+  });
+
   it("the migrations keep every version and place row; rows from before are not checked yet, gone times kept", () => {
     const d = libraryDb();
     const n = (t: string) => (d.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n;
@@ -94,8 +99,9 @@ describe("T4: a data dir from before the place states", () => {
       ["f-here", here, "/Users/tiny/Footage", "media"],
       ["f-library:footage", "mac_live", "/Users/tiny/Movies/Creator Toolset/Footage", "media"],
     ]);
-    // written back in the account's queue: the next read is the file itself
-    await updateFolder(USER, "none", () => null);
+    // Reading the migration is side-effect free. The next actual folder write persists it.
+    expect(JSON.parse(readFileSync(storage, "utf-8")).schemaVersion).toBeUndefined();
+    await updateFolder(USER, "f-footage", (f) => ({ ...f, name: "Tiny Footage" }));
     const saved = JSON.parse(readFileSync(storage, "utf-8")) as { schemaVersion: number; folders: { id: string; origin: { host: string } }[] };
     expect(saved.schemaVersion).toBe(3);
     expect(saved.folders.map((f) => f.id)).toEqual([...folders.map((f) => f.id), "f-library:footage"]);

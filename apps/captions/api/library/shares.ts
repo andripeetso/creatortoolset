@@ -1,3 +1,4 @@
+import { storedOriginal } from "./availability";
 import { Hono, type Context } from "hono";
 import { createHash, randomBytes } from "node:crypto";
 import type { AuthVars } from "../auth";
@@ -184,7 +185,7 @@ async function shareContainsVersion(s: ShareDb, versionId: string): Promise<bool
 /** Use the same choice of file and the same gate for the link, its owner and the media response. A proxy
  * may be unavailable even after an owner supplied an original specifically for this download link. */
 async function sharedFile(s: ShareDb, versionId: string, kind: string): Promise<ReturnType<typeof mediaFile>> {
-  if (kind === "source" && s.scope !== "download") return null;
+  if (kind === "source" && (s.scope !== "download" || !storedOriginal(versionId))) return null;
   const file = mediaFile(versionId, kind);
   if (file?.key && !file.key.startsWith("mac:") && (await serveGate(versionId, kind, file, s.token_hash)).ok) return file;
   if (kind === "play" && s.scope === "download" && linkOriginal(versionId, s.token_hash)) return sharedFile(s, versionId, "source");
@@ -329,7 +330,7 @@ async function singleClip(username: string, hash: string) {
 function originalState(versionId: string): ShareFile["original"] {
   if (fileBlur(versionId)?.blur !== "no" && !isBlurred(versionId)) return "unavailable";
   const source = mediaFile(versionId, "source");
-  if (source?.key && !source.key.startsWith("mac:")) return "available";
+  if (source?.key && storedOriginal(versionId)) return "available";
   if (!source?.onMac) return "unavailable";
   const job = db().prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'send'").get(versionId) as { state: string } | undefined;
   if (job?.state === "queued" || job?.state === "running") return "sending";
@@ -362,6 +363,8 @@ shareApp.post("/shares/:tokenHash/file", async (c) => {
   if (!set.changes) return notFound(c);
   if (state !== "available") {
     d.prepare("UPDATE asset_versions SET from_path = mac_path, from_device = mac_device WHERE id = ? AND mac_path IS NOT NULL").run(versionId);
+    // A new link is its own request. A stopped/failed catch-up must not override its scope.
+    d.prepare("DELETE FROM library_upload_work WHERE job_id IN (SELECT id FROM jobs WHERE version_id = ? AND kind = 'send' AND state NOT IN ('queued','running'))").run(versionId);
     enqueueJob(d, s.library_id, versionId, "send", s.created_by, true);
     libraryChanged(s.library_id);
   }

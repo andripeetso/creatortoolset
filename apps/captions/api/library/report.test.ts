@@ -194,3 +194,40 @@ describe("location agents: the computers report, the server records", () => {
     expect(d.prepare("SELECT COUNT(*) AS n FROM version_places WHERE device = ? AND state = 'verified'").get(device.id)).toEqual({ n: 3 });
   });
 });
+
+describe("a new folder video follows the same hosting choices as a direct add", () => {
+  it.each(["none", "originals", "proxies", "all"])("%s only schedules the chosen upload once", async (upload) => {
+    const { device, token } = await pair(`machine-hosting-${upload}-0000`);
+    const auth = { ...json, authorization: `Bearer ${token}` };
+    const { libraries } = await (await app.request("/api/library", { headers: { cookie } })).json() as { libraries: { id: string }[] };
+    const id = libraries[0]!.id;
+    const settings = { upload, proxy: upload === "proxies" || upload === "all", setupAt: new Date().toISOString() };
+    expect((await app.request(`/api/library/${id}`, { method: "PATCH", headers: { ...json, cookie }, body: JSON.stringify({ settings }) })).status).toBe(200);
+    const root = `/Volumes/Tiny Footage/Hosting-${upload}`;
+    const add = await app.request("/api/devices/storage/folders", { method: "POST", headers: { ...json, cookie }, body: JSON.stringify({ role: "footage", host: device.id, path: root }) });
+    expect(add.status).toBe(200);
+    const { folders } = await (await app.request("/api/devices/relay/folders", { headers: auth })).json() as { folders: { path: string; id: string }[] };
+    const folder = folders.find((f) => f.path === root)!.id;
+    const n = ["none", "originals", "proxies", "all"].indexOf(upload);
+    const file = { path: root + "/new.mp4", bytes: 100050, mtime: 1700000000000, quick: quick(n + 970) };
+    const report = async (scan: string) => (await (await app.request("/api/devices/relay/report", {
+      method: "POST", headers: auth, body: JSON.stringify({ reportVersion: 2, folders: [{ id: folder, state: "ok", scan, complete: true, files: [file] }] }),
+    })).json()) as { index: unknown[] };
+    expect((await report("one")).index).toHaveLength(1);
+    const ix = await app.request("/api/devices/relay/index", { method: "POST", headers: auth, body: JSON.stringify({ folder, name: "new.mp4", path: file.path, size: file.bytes, quick: file.quick, width: 3840, height: 2160, duration: 30, frames: [], hasAudio: true }) });
+    expect(ix.status).toBe(200);
+    const { versions } = await ix.json() as { versions: { library: string; versionId: string }[] };
+    expect(versions[0]!.library).toBe(id);
+    expect((await report("two")).index).toHaveLength(0);
+    const db = libraryDb();
+    const jobs = db.prepare("SELECT kind, state FROM jobs WHERE version_id = ? AND kind IN ('proxy','send')");
+    const expected = upload === "none" ? [] : [{ kind: "send", state: "queued" }];
+    expect(jobs.all(versions[0]!.versionId)).toEqual(expected);
+    const { sendsFromComputer, sendLater } = await import("./derived");
+    expect(sendsFromComputer(id, "control.mp4")).toBe(upload !== "none");
+    if (upload !== "none") {
+      const control = sendLater(id, "ana", { filename: "control.mp4", size: 100051, fromPath: root + "/control.mp4", device: device.id, quick: quick(2000 + n) });
+      expect("versionId" in control && jobs.all(control.versionId)).toEqual(expected);
+    }
+  });
+});

@@ -1,3 +1,4 @@
+import { SERVER_PROXY_SQL } from "./availability";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { move, type Moves } from "../../contracts/transition";
@@ -65,7 +66,8 @@ export interface JobRow {
 
 /** SQL (one `?`: the version): the version has what job `kind` makes. Only kinds whose output is whole once there. */
 const HAVE: Record<string, string> = {
-  ...Object.fromEntries(["thumb", "sprite", "wave", "fingerprint", "proxy"].map((k) => [k, `SELECT 1 FROM derivatives WHERE version_id = ? AND kind = '${k}'`])),
+  ...Object.fromEntries(["thumb", "sprite", "wave", "fingerprint"].map((k) => [k, `SELECT 1 FROM derivatives WHERE version_id = ? AND kind = '${k}'`])),
+  proxy: `SELECT 1 FROM asset_versions v WHERE v.id = ? AND ${SERVER_PROXY_SQL}`,
   transcribe: "SELECT 1 FROM transcripts WHERE version_id = ?",
   describe: "SELECT 1 FROM descriptions WHERE version_id = ?",
 };
@@ -137,7 +139,7 @@ const ownClaim = (table: JobTable, claim: string | null | undefined): { sql: str
 export const takingClips = new Set<string>();
 
 /** What the last walk of each watch folder found, by `${libraryId}\0${folder}` (watch.ts writes it): its media files and how many are still to be taken in. */
-export const folderWalks = new Map<string, { files: number; adding: number }>();
+export const folderWalks = new Map<string, { files: number; adding: number; failed?: number }>();
 
 /**
  * The folders each library's watch walks, by library id: its Source media rows on this computer and its Finals folders

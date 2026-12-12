@@ -250,21 +250,25 @@ const storeOf = (key: string): BlobStore => {
  * its proxy place for a proxy. Shared by the routes and the worker. Whatever is in a bucket is metered: each put and
  * delete moves usage_daily by its bytes (a put over an existing key by the difference). This disk writes no usage.
  */
+export function rememberObject(key: string, bytes: number | null): void {
+  libraryDb().prepare("INSERT OR REPLACE INTO library_object_checks (storage_key, bytes, checked_at) VALUES (?, ?, ?)").run(key, bytes, Date.now());
+}
+
 export const blobs: Omit<BlobStore, "kind" | "caps"> = {
   async put(key, file, opts) {
     const store = storeOf(key);
-    if (store.kind === "local") return store.put(key, file, opts);
-    const before = (await store.stat(key))?.bytes ?? 0;
+    const before = store.kind === "local" ? 0 : (await store.stat(key))?.bytes ?? 0;
     const r = await store.put(key, file, opts);
-    meter(libraryOf(key), r.bytes - before);
+    if (storeOf(key) === store) rememberObject(key, r.bytes);
+    if (store.kind !== "local") meter(libraryOf(key), r.bytes - before);
     return r;
   },
   async delete(key) {
     const store = storeOf(key);
-    if (store.kind === "local") return store.delete(key);
-    const before = (await store.stat(key))?.bytes ?? 0;
+    const before = store.kind === "local" ? 0 : (await store.stat(key))?.bytes ?? 0;
     await store.delete(key);
-    meter(libraryOf(key), -before);
+    if (storeOf(key) === store) rememberObject(key, null);
+    if (store.kind !== "local") meter(libraryOf(key), -before);
   },
   stat: (key) => storeOf(key).stat(key),
   localCopy: (key) => storeOf(key).localCopy(key),

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { libraryChanged } from "./access";
-import { blobs, fileBlur, fileProxy, keepsOnlyOriginals, libraryDb, libraryStore, makesProxyOf, versionUpload, type ProxyAnswer } from "./db";
+import { blobs, fileBlur, keepsOnlyOriginals, libraryDb, libraryStore, versionUpload, type ProxyAnswer } from "./db";
 import { originalKeyWithExt } from "./storage/bunny";
-import { hostsNone, hostsOriginals, hostsProxies, type Blur } from "../../contracts/library";
-import { wantsProxy } from "./media/proxy";
+import { hostsOriginals, hostsProxies, type Blur } from "../../contracts/library";
+import { followUpload } from "./upload-work";
+import { storedOriginal } from "./availability";
+export { followUpload };
 import { uploadFor } from "./upload-gate";
 import { enqueueJob } from "./jobs";
 import { emitEvent } from "../lib/events";
@@ -38,6 +40,8 @@ export interface Derived {
   keepSource?: boolean;
   /** the proxy failed to upload on a send job that will retry it: do not enqueue a separate proxy job */
   skipProxy?: boolean;
+  /** Recheck the claim, access and policy after every file operation, before publishing its key. */
+  current?: () => Promise<boolean>;
 }
 
 const NAMES: Record<Exclude<DerivedFile, "original">, string> = { proxy: "proxy.mp4", thumb: "thumb.jpg", wave: "wave.json", sprite: "sprite.jpg" };
@@ -59,23 +63,32 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
   if (!v) throw new Error("Version not found");
   const base = `libraries/${v.library_id}/v/${v.id}`;
   // an Originals only library keeps no proxy, whatever a computer sent (UNIFIED-PRD §4.2)
-  const noProxy = keepsOnlyOriginals(v.library_id);
+  const noProxy = keepsOnlyOriginals(v.library_id) && !hostsProxies(versionUpload(v.id));
+  const guard = async () => {
+    if (x.current && !(await x.current())) throw new Error("This upload is no longer requested");
+  };
   for (const [name, file] of Object.entries(x.files) as [DerivedFile, string][]) {
+    await guard();
     if (name === "proxy" && noProxy) continue;
     if (name === "original") {
-      if (!v.source_key.startsWith("mac:") && v.source_key !== `${base}/${NAMES.proxy}`) continue; // the server has its original already
+      if (storedOriginal(v.id)) continue;
+      // The phone may have used /source for a proxy. Never overwrite that copy with the original.
+      const source = v.source_key.startsWith(`${base}/source`) ? `${base}/original` : `${base}/source`;
       const key =
         libraryStore(v.library_id).kind === "bunny"
-          ? originalKeyWithExt(`${base}/source`, v.source_path ?? v.from_path ?? v.title)
-          : `${base}/source`;
+          ? originalKeyWithExt(source, v.source_path ?? v.from_path ?? v.title)
+          : source;
       await blobs.put(key, file);
+      await guard();
       db.prepare("UPDATE asset_versions SET source_key = ?, mac_path = NULL, mac_device = NULL WHERE id = ?").run(key, v.id);
       v.source_key = key;
       continue;
     }
     const key = `${base}/${NAMES[name]}`;
     const strip = name === "sprite" ? await readFile(file) : null; // read before the put, which may move the file
+    if (strip) await guard();
     const { bytes } = await blobs.put(key, file);
+    await guard();
     db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, name, key, bytes);
     if (strip) noteStrip(db, v.id, strip);
   }
@@ -97,37 +110,10 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
     db.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(JSON.stringify(p), v.id);
     if (!hadRealProbe) await afterProbe(db, v, p, actor, undefined, x.skipProxy);
   }
+  await guard();
   if (p) markReady(db, v.id, p);
   await dropOriginal(v.id).catch((e: unknown) => console.error("[library] dropping an original:", e));
   libraryChanged(v.library_id);
-}
-
-/**
- * A file on a computer whose blur answer became no after it came in (Face Blur found no face in it, or a person kept it as
- * filmed): from here it follows Upload and Generate proxies as a file added now does (docs/media-library-proxies-prd.md
- * D3). Its computer sends what Upload asks for (job "send", which makes the proxy Upload sends too); where the server
- * keeps no proxy of it and one is wanted, that computer makes it and keeps it (on-mac.ts). When it came in it waited for
- * its blur, so neither was asked for then. A file that has either job already keeps it: nothing is asked for twice.
- */
-export function followUpload(versionId: string): void {
-  const d = libraryDb();
-  const v = d
-    .prepare(
-      `SELECT a.library_id AS lib, a.kind, v.probe, v.created_by AS by FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-       WHERE v.id = ? AND v.source_key LIKE 'mac:%' AND v.mac_path IS NOT NULL AND v.blurred_of IS NULL AND a.trashed_at IS NULL`,
-    )
-    .get(versionId) as { lib: string; kind: string; probe: string | null; by: string | null } | undefined;
-  if (!v || fileBlur(versionId)?.blur !== "no") return;
-  const has = (kind: string) => !!d.prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = ?").get(versionId, kind);
-  const upload = versionUpload(versionId);
-  if (!hostsNone(upload) && (v.kind !== "image" || hostsOriginals(upload)) && !has("send")) {
-    d.prepare("UPDATE asset_versions SET from_path = mac_path, from_device = mac_device WHERE id = ?").run(versionId);
-    enqueueJob(d, v.lib, versionId, "send", v.by);
-  }
-  const asked = fileProxy(versionId);
-  const on = asked === "yes" || makesProxyOf(v.lib, versionId);
-  if (v.kind === "video" && v.probe && !hostsProxies(upload) && asked !== "no" && !has("proxy") && wantsProxy(JSON.parse(v.probe) as ProbeSummary, { cloud: false, on }))
-    enqueueJob(d, v.lib, versionId, "proxy", v.by);
 }
 
 /**
@@ -177,12 +163,12 @@ export function sendLater(
       `INSERT OR IGNORE INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source)
        VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, 'verified', 'drop')`,
     ).run(versionId, x.device, x.fromPath, x.size, x.quick, now, now, now);
-    enqueueJob(d, libraryId, versionId, "send", by);
     d.exec("COMMIT");
   } catch (e) {
     d.exec("ROLLBACK");
     throw e;
   }
+  followUpload(versionId);
   if (fileBlur(versionId)?.blur === "yes") emitEvent("library.version.blur", { libraryId, versionId, owner: by });
   libraryChanged(libraryId);
   return { assetId, versionId };

@@ -31,8 +31,10 @@ import { allowsLibrary, claimsFresh, mayClaim, offOf, readBalanceSync, takesOrig
 import { canClaimFor, deviceForToken, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine, setDeviceWork, touchDevice } from "../lib/devices";
 import { env } from "../lib/env";
 import { tallyInto, usageIn, type Tally } from "../lib/mac-claude";
-import { libraryChanged } from "../library/access";
-import { fileProxy, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, sendUpload, versionUpload } from "../library/db";
+import { libraryChanged, mayWrite } from "../library/access";
+import { serverProxy, storedOriginal } from "../library/availability";
+import { sendingOriginal, uploadWorkCurrent } from "../library/upload-work";
+import { fileProxy, libraryDb, libraryProxyQuality, librarySetting, sendUpload, versionUpload } from "../library/db";
 import { mayReceive, provesProxies, proxyTooBig, refuse, REFUSED_PROOF, type Received } from "../library/upload-gate";
 import { recordDerived, type DerivedFile } from "../library/derived";
 import { canEmbed } from "../library/embed";
@@ -300,6 +302,20 @@ async function heldSeen(id: number, device: string, claim?: string): Promise<Job
   return undefined;
 }
 
+/** A send can outlive its selection, permissions or settings. Keep the old claim bound to its
+ * incoming files even for a worker that did not echo the claim header. */
+async function currentUpload(job: JobRow, device: string): Promise<boolean> {
+  if (job.kind !== "send" && job.kind !== "proxy") return true;
+  const row = job.version_id && rowOf(job.version_id);
+  const tracked = libraryDb().prepare("SELECT requested_by FROM library_upload_work WHERE job_id = ?").get(job.id) as { requested_by: string } | undefined;
+  const allowed = !!row && (!tracked || await mayWrite(tracked.requested_by, row.library_id, row.asset_id, row.id));
+  if (!heldBy(job.id, device, job.claim_id ?? undefined)) return false;
+  if (allowed && uploadWorkCurrent(job)) return true;
+  finishJob(libraryDb(), job.id, false, allowed ? "The files or hosting settings changed. Preview the uploads again." : UNSEEN, Date.now(), "jobs", job.claim_id, true);
+  libraryChanged(job.library_id);
+  return false;
+}
+
 export type LibraryDecision = { take: true } | { skip: "rank" | "balance"; by?: Device };
 
 /** The claim's per-job placement and load-balancing decision, with no claim and no database write. */
@@ -398,6 +414,7 @@ export async function claimLibraryForComputer(d: Device, now = Date.now()): Prom
     if (!got) continue;
     const claim = randomUUID();
     db.prepare("UPDATE jobs SET held_by = ?, claim_id = ? WHERE id = ?").run(me.id, claim, got.id);
+    if (!(await currentUpload({ ...got, claim_id: claim }, me.id))) continue;
     libraryChanged(got.library_id); // its card says it is being worked on
     return packageOf({ ...got, claim_id: claim }, r, me, folders, balance);
   }
@@ -512,13 +529,14 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
   const upload = job.kind === "send" ? sendUpload(r.id) : versionUpload(r.id);
   const send = job.kind === "send" && (hostsOriginals(upload) || hostsProxies(upload));
   const asked = fileProxy(r.id);
-  const proxyOn = asked !== "no" && (asked === "yes" || (!keepsOnlyOriginals(r.library_id) && librarySetting(r.library_id, "proxy")));
+  const proxyOn = hostsProxies(upload) && asked !== "no" && (asked === "yes" || librarySetting(r.library_id, "proxy"));
   const parsedProbe = r.probe ? (JSON.parse(r.probe) as Record<string, unknown>) : undefined;
   const realProbe = parsedProbe && parsedProbe.vcodec !== "mac" && Boolean(parsedProbe.format || parsedProbe.vcodec || parsedProbe.acodec) ? parsedProbe : undefined;
   const have: NonNullable<LibraryPackage["have"]> = send
     ? [
         ...(libraryDb().prepare("SELECT kind FROM derivatives WHERE version_id = ?").all(r.id) as { kind: string }[])
           .map((x) => x.kind)
+          .filter((k) => k !== "proxy" || serverProxy(r.id))
           .filter((k): k is NonNullable<LibraryPackage["have"]>[number] => ["proxy", "thumb", "wave", "sprite", "fingerprint"].includes(k)),
         ...(r.sha256 && !r.sha256.startsWith("mac:") ? (["sha256"] as const) : []),
       ]
@@ -531,7 +549,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
       const p = f.reach[d.id]?.path ?? (f.origin.host === d.id ? f.origin.path : undefined);
       return p ? [p] : [];
     }),
-    ...(takesOriginals(balance, d) && READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
+    ...(takesOriginals(balance, d) && READS_ORIGINAL.includes(job.kind) && storedOriginal(r.id) && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
     ...(job.kind !== "send" ? (parsedProbe ? { probe: parsedProbe } : {}) : realProbe ? { probe: realProbe } : {}),
     ...(job.kind === "transcribe" ? { audio: keySound(job.actor, r.id) ?? "wav" } : {}),
     ...(send
@@ -539,7 +557,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
           partBytes: PART_BYTES,
           ...(have.length ? { have } : {}),
           // older workers read only "proxies" | "all": Originals only is sent as "all" with no proxy (UNIFIED-PRD §4.2, E9)
-          upload: hostsProxies(upload) && !hostsOriginals(upload) ? "proxies" : "all",
+          upload: sendingOriginal(r.id) ? "all" : "proxies",
           // the add's own answer (db.ts fileProxy): Skip processing makes none, Generate proxies one; else the switch.
           // Hosted proxies with it on: every video is made here and sent (UNIFIED-PRD §4.1, §4.2); hosting alone makes
           // none (owner, 2026-11-25), and with no proxy nothing is sent (upload-gate.ts refuses the original)
@@ -654,6 +672,7 @@ export async function libraryWaits(d: Device, now = Date.now()): Promise<boolean
 }
 
 const incoming = (jobId: number) => path.join(env.dataDir, "library", "incoming", String(jobId));
+const incomingFor = (job: JobRow) => job.kind === "send" && job.claim_id ? path.join(incoming(job.id), job.claim_id) : incoming(job.id);
 /** What a computer sent for a job it no longer holds (it went away mid-job, its lease ran out): a description's stills
  *  among them, which are kept only for that job's call. Gone before work is handed out again. */
 export async function sweepIncoming(): Promise<void> {
@@ -707,10 +726,11 @@ export async function acceptLibraryFile(
   const job = heldBy(jobId, deviceId, claim);
   if (!job) return "gone";
   if (!NAME.test(name) || !SENDS[job.kind]?.includes(name as DerivedFile) || !job.version_id) return false;
+  if (!(await currentUpload(job, deviceId))) return "gone";
   const r = rowOf(job.version_id);
   // a proxy of a file only a computer has (`mac:`) is that computer's upload; one of the server's own original is made from it
   // a still is held for its description's call only, a waveform is numbers; a card picture or strip is kept for every clip (Blur faces asks none)
-  const kind = name === "original" ? "original" : name === "proxy" && r?.source_key.startsWith("mac:") ? "proxy" : name.startsWith("still") ? "held" : name === "wave" || name === "thumb" || name === "sprite" ? "data" : "derivative";
+  const kind = name === "original" ? "original" : name === "proxy" && (job.kind === "send" || !storedOriginal(job.version_id)) ? "proxy" : name.startsWith("still") ? "held" : name === "wave" || name === "thumb" || name === "sprite" ? "data" : "derivative";
   const sender = deviceOf(deviceId);
   const into = { id: job.library_id, versionId: job.version_id };
   const must = provesProxies(sender) && kind === "proxy";
@@ -718,8 +738,8 @@ export async function acceptLibraryFile(
   if (!before.ok) return before;
   const cap = name === "original" ? (r?.bytes ?? 0) : name === "proxy" ? FILE_MAX : SMALL_MAX;
   if (part && part.size > cap) return false;
-  await mkdir(incoming(jobId), { recursive: true });
-  const out = path.join(incoming(jobId), name);
+  await mkdir(incomingFor(job), { recursive: true });
+  const out = path.join(incomingFor(job), name);
   // a part goes on the end of what came before it, and only there: a part out of order fails the send, which tries again
   const at = part?.at ?? 0;
   if (at > 0 && (await stat(out).then((s) => s.size, () => -1)) !== at) return false;
@@ -738,6 +758,10 @@ export async function acceptLibraryFile(
     await rm(out, { force: true });
     return false;
   }
+  if (!(await currentUpload(job, deviceId))) {
+    await rm(out, { force: true });
+    return "gone";
+  }
   if (part) {
     if (bytes === 0 || at + bytes > part.size) {
       await rm(out, { force: true });
@@ -748,7 +772,13 @@ export async function acceptLibraryFile(
   const got = at > 0 ? await sha256File(out) : hash.digest("hex");
   bytes += at;
   const allowLarger = name === "proxy" && mayBeLargerProxy(r);
-  if (kind === "proxy") {
+  if (kind === "original") {
+    const after = mayReceive("original", into, "computer", { sender });
+    if (!after.ok) {
+      await rm(out, { force: true });
+      return after;
+    }
+  } else if (kind === "proxy") {
     const after = mayReceive("proxy", into, "computer", { sender, proof: { ...(declared ? { sha256: declared } : {}), got, bytes, original: r?.bytes, allowLarger } });
     if (!after.ok) {
       await rm(out, { force: true }); // not the proxy it said: nothing of it is kept
@@ -815,8 +845,9 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
       if (isMissingLocalError(r.outcome.error) && handoffMissingLocal(job, deviceId)) return "failed";
       return failed(r.outcome.error);
     }
-    const there = new Set(await readdir(incoming(jobId)).catch(() => [] as string[]));
-    const sent = Object.fromEntries((r.files as string[]).filter((f) => there.has(f) && SENDS[job.kind]?.includes(f)).map((f) => [f, path.join(incoming(jobId), f)]));
+    const there = new Set(await readdir(incomingFor(job)).catch(() => [] as string[]));
+    if (!(await currentUpload(job, deviceId))) return "gone";
+    const sent = Object.fromEntries((r.files as string[]).filter((f) => there.has(f) && SENDS[job.kind]?.includes(f)).map((f) => [f, path.join(incomingFor(job), f)]));
     // the kind's own file, or the job is not done: a refused upload is a failed try, never a finished job with nothing
     const need = REQUIRED[job.kind];
     if (need && !sent[need]) return failed(`Your computer's ${need} did not arrive`);
@@ -853,9 +884,21 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
          ON CONFLICT (version_id, device, kind, folder_id) DO UPDATE SET state = 'verified', checked_at = excluded.checked_at`,
       ).run(job.version_id!, deviceId, now, now);
     }
+    if (job.kind === "send") {
+      const into = { id: job.library_id, versionId: job.version_id! };
+      if (files.original) {
+        const source = rowOf(job.version_id!);
+        const bytes = (await stat(files.original).catch(() => null))?.size;
+        if (!(await currentUpload(job, deviceId))) return "gone";
+        if (!source || bytes !== source.bytes) return failed("The original was not sent in full");
+      }
+      if (files.original && !mayReceive("original", into, "computer").ok) return failed("The library no longer takes this original");
+      if (files.proxy && !mayReceive("proxy", into, "computer").ok) return failed("The library no longer takes this proxy");
+      if (!files.original && !r.unsent && sendingOriginal(job.version_id!)) return failed("The original did not arrive");
+    }
     const keepSource = job.kind === "send" && r.unsent?.file === "original";
     const skipProxy = job.kind === "send" && r.unsent?.file === "proxy";
-    await recordDerived(job.version_id!, { files, ...(keepSource ? { keepSource } : {}), ...(skipProxy ? { skipProxy } : {}), ...(probe ? { probe } : {}), ...(fingerprint ? { fingerprint } : {}), ...(sha256 ? { sha256 } : {}), ...(quick ? { quick } : {}) }, job.actor);
+    await recordDerived(job.version_id!, { files, current: () => currentUpload(job, deviceId), ...(keepSource ? { keepSource } : {}), ...(skipProxy ? { skipProxy } : {}), ...(probe ? { probe } : {}), ...(fingerprint ? { fingerprint } : {}), ...(sha256 ? { sha256 } : {}), ...(quick ? { quick } : {}) }, job.actor);
     if (files.thumb) wakePictures();
     sortAfter(job);
     // what was made is filed and the clip is ready; only its upload failed: the send is tried again after its wait, and
@@ -879,7 +922,7 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
     if (job.kind === "describe" && aiWaits(db, job, e)) return "failed";
     return failed(e instanceof Error ? e.message : String(e));
   } finally {
-    await rm(incoming(jobId), { recursive: true, force: true });
+    await rm(incomingFor(job), { recursive: true, force: true });
   }
 }
 
@@ -898,7 +941,7 @@ function transcriptOf(x: unknown): LibraryTranscript | null {
 /** A failed try (retried after its backoff); the last one of a step the card is shown with fails the version, as on the server. */
 function failLibrary(job: JobRow, error: string): true {
   const db = libraryDb();
-  void rm(incoming(job.id), { recursive: true, force: true }); // what it sent (a description's stills): not kept past the try
+  void rm(incomingFor(job), { recursive: true, force: true }); // what it sent (a description's stills): not kept past the try
   finishJob(db, job.id, false, error, Date.now(), "jobs", job.claim_id);
   const after = db.prepare("SELECT state FROM jobs WHERE id = ?").get(job.id) as { state: string } | undefined; // gone when the clip was removed meanwhile
   if (!after || after.state === "failed") missedLocal.delete(job.id);

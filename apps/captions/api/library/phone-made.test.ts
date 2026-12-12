@@ -31,6 +31,7 @@ app.use(async (c, next) => {
   return next();
 });
 app.route("/api/library", libraryApp);
+app.route("/api/library", (await import("./bulk")).bulkApp);
 
 const d = libraryDb();
 for (const [id, upload] of [["lib_p", "proxies"], ["lib_all", "all"]] as const) {
@@ -125,4 +126,22 @@ describe("an upload with what the phone made", () => {
     expect(jobs(plain.json.versionId)).toEqual(["probe"]);
     expect(derivative(plain.json.versionId, "thumb")).toBeUndefined();
   });
+});
+
+it("counts a phone proxy once at its physical size and never offers it as a full original", async () => {
+  const { whereIs } = await import("./whereis");
+  const { storedOriginal } = await import("./availability");
+  d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_copy', 'owner-a', 'Copies', 'local', ?, 0)")
+    .run(JSON.stringify({ upload: "proxies", proxy: false, describe: false }));
+  const r = await upload("lib_copy", "Proxy.mov", { quick: quick(99), proxy: { size: 900_000_000, probe: PHONE_PROBE } }, "synthetic proxy");
+  expect(r.status).toBe(200);
+  const v = r.json.versionId!;
+  expect(derivative(v, "proxy")).toEqual({ storage_key: version(v).source_key, bytes: 15 });
+  expect(whereIs(v)?.server).toEqual({ original: false, proxy: true });
+  expect(await (await app.request("/api/library/lib_copy/space")).json()).toMatchObject({
+    videos: { stored: { files: 0, bytes: 0 } }, proxies: { files: 1, bytes: 15 },
+  });
+  d.prepare("UPDATE libraries SET settings = ? WHERE id = 'lib_copy'").run(JSON.stringify({ upload: "originals" }));
+  expect(storedOriginal(v)).toBe(false);
+  expect((await app.request(`/api/library/lib_copy/zip?ids=${r.json.assetId}`)).status).toBe(404);
 });

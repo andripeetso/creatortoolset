@@ -18,7 +18,7 @@ import { MadeSwitches } from "./settings/Made";
 import { Models } from "./settings/Models";
 import { OwnerFolders } from "./settings/OwnerFolders";
 import { RadioList } from "./settings/RadioList";
-import { HostedSwitches } from "./settings/Hosted";
+import { HostedInventory, HostedSwitches } from "./settings/Hosted";
 
 /**
  * The Media Library's settings, the owner's (UNIFIED-PRD §3.1), behind one button beside its search (the sheet) and as
@@ -116,7 +116,7 @@ export function LibrarySettingsBody({ library, onChange, onError, workspace }: B
       </Section>
       {!isMac && (
         <Section title={LIBRARY_WORDS.hostedTitle}>
-          <Hosted library={library} save={save} />
+          <Hosted library={library} save={save} workspace={workspace} />
         </Section>
       )}
       <OwnerDownloads library={library} />
@@ -190,7 +190,7 @@ function Proxies({ library, save, faceBlur, isMac, setBlur, setProxy }: { librar
  * Hosted media: the Upload to server master and Final exports, Proxies (while they are made) and Originals under it in any mix, the same
  * component as setup's last step (./settings/Hosted.tsx). Not rendered on This Mac, where there is no server to upload to.
  */
-function Hosted({ library, save }: { library: LibrarySummary; save: (s: Partial<Settings>) => Promise<unknown> }) {
+function Hosted({ library, save, workspace }: { library: LibrarySummary; workspace?: string | null; save: (s: Partial<Settings>) => Promise<unknown> }) {
   return (
     <Card>
       <HostedSwitches
@@ -200,6 +200,7 @@ function Hosted({ library, save }: { library: LibrarySummary; save: (s: Partial<
         blurFaces={!!library.settings.blurFaces}
         proxies={makesProxies(library.settings)}
       />
+      <HostedInventory library={library} workspace={workspace} />
     </Card>
   );
 }

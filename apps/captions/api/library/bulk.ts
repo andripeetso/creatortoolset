@@ -1,3 +1,5 @@
+import { storedOriginal } from "./availability";
+import { hostingApp } from "./hosting";
 import { Hono } from "hono";
 import { stat } from "node:fs/promises";
 import path from "node:path";
@@ -22,6 +24,7 @@ import { lookable } from "./shots";
 
 export const bulkApp = new Hono<{ Variables: AuthVars }>();
 bulkApp.use("*", notifyLibraryChanges);
+bulkApp.route("/", hostingApp);
 
 const db = () => libraryDb();
 const notFound = (c: { json: (b: unknown, s: 404) => Response }) => c.json({ error: "Not found", code: "not_found" }, 404);
@@ -51,10 +54,10 @@ bulkApp.get("/:id/zip", async (c) => {
   const taken = new Set<string>();
   for (const id of ids) {
     const a = db()
-      .prepare("SELECT a.current_version_id AS v, s.source_key AS key, s.mac_path FROM assets a JOIN asset_versions s ON s.id = a.current_version_id WHERE a.id = ? AND a.library_id = ? AND a.left_hidden_at IS NULL")
-      .get(id, libraryId) as { v: string; key: string; mac_path: string | null } | undefined;
+      .prepare("SELECT a.current_version_id AS v, s.source_key AS key FROM assets a JOIN asset_versions s ON s.id = a.current_version_id WHERE a.id = ? AND a.library_id = ? AND a.left_hidden_at IS NULL")
+      .get(id, libraryId) as { v: string; key: string } | undefined;
     // an original kept on a Mac is not here (its source may be its proxy): the zip holds originals only
-    if (!a || a.mac_path || !(await canSee(viewer, assetRef(libraryId, id, a.v)))) continue;
+    if (!a || !storedOriginal(a.v) || !(await canSee(viewer, assetRef(libraryId, id, a.v)))) continue;
     // under Upload none the server gives no original (decision 6): the zip skips it
     if (!(await mayServe({ id: libraryId, versionId: a.v }, "original")).ok) continue;
     // a file read where it is may be on a drive that is away: stat first, so one gone file never breaks the zip midway

@@ -282,6 +282,14 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
     src ??= (await resolveFiles({ files: [lib.file] }, { folders: [], get: light, signal: ctl.signal, progress }))[lib.file.id]!;
     if (!(await mayReadHere(src, own))) throw new Error(`${lib.file.title} is not a media file on a share this computer reads`);
     still();
+    // The file can change after resolution, while we encode or transfer its parts.
+    const sending = lib.job.kind === "send" ? statSync(src) : null;
+    const checkSource = () => {
+      if (!sending) return;
+      const after = statSync(src!);
+      if (after.ino !== sending.ino || after.mtimeMs !== sending.mtimeMs || after.size !== sending.size)
+        throw new Error("The source changed during upload. Scan its folder again.");
+    };
     const made = await makeDerived(lib, src, dir, async (sound) => {
       // once: a 502 is the key's provider failing, and each try is heard (and paid) again
       const res = heardFrom(await c.raw(`${base}/hear`, {
@@ -298,6 +306,7 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
       return said;
     }, ctl.signal, isOriginal);
     ctl.signal.throwIfAborted();
+    checkSource();
     // Upload off: the proxy stays in this computer's cache (kept.json) and nothing of it is sent
     let keptProxy: boolean | undefined;
     if (lib.keepProxy) {
@@ -363,6 +372,7 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
       sent.push(name);
     }
     still();
+    checkSource();
     const { files: _, ...rest } = made;
     const result: LibraryResult = { v: WORK_V, outcome: { done: true }, files: sent, ...(unsent ? { unsent } : {}), ...(keptProxy !== undefined ? { keptProxy } : {}), ...rest };
     closing = true;

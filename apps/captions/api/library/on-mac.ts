@@ -3,11 +3,11 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
-import { blobs, fileBlur, fileProxy, libraryDb, librarySetting, makesProxyOf, versionUpload, type ProxyAnswer } from "./db";
+import { blobs, fileBlur, libraryDb, librarySetting, type ProxyAnswer } from "./db";
 import { emitEvent } from "../lib/events";
 import { enqueueJob } from "./jobs";
 import { FRAMES } from "./describe";
-import { wantsProxy } from "./media/proxy";
+import { followUpload } from "./upload-work";
 import { countryOf, looksLikeSong, type ProbeSummary } from "./media/probe";
 import { readHere } from "./shoots";
 import { organizeOnProbe } from "./organize";
@@ -20,7 +20,7 @@ import { confirmPlaces, OWN } from "./places";
 import { noteStrip, strayStrip, watchedAspect, OLD_CELL } from "./media/sprite";
 import { readerOf } from "./reader";
 import { assetRef, canSee } from "./sources";
-import { hostsProxies, type Blur } from "../../contracts/library";
+import { type Blur } from "../../contracts/library";
 import { showHidden, UNUSABLE_TRASH_SQL } from "./trash";
 
 /**
@@ -295,11 +295,7 @@ export async function indexOnMac(
   const hasAudioMeta = !!acodec || x.hasAudio === true || x.mediaKind === "audio";
   const shouldTranscribeAudio = kind === "audio" && hasAudioMeta && x.hasAudio !== false && sound === null;
   if ((shouldTranscribeVideo || shouldTranscribeAudio) && librarySetting(libraryId, "transcribe")) enqueueJob(d, libraryId, versionId, "transcribe", by);
-  // Generate proxies on and the server keeping no proxy of this file (Upload off, Originals alone): the
-  // computer holding the file makes its proxy and keeps it (library-package keepProxy). Where Upload sends proxies its
-  // send makes it.
-  if (kind === "video" && mine && !hostsProxies(versionUpload(versionId)) && fileProxy(versionId) !== "no" && wantsProxy(probe as ProbeSummary, { cloud: false, on: fileProxy(versionId) === "yes" || makesProxyOf(libraryId, versionId) }))
-    enqueueJob(d, libraryId, versionId, "proxy", by);
+  if (mine) followUpload(versionId);
   if (kind === "video" && x.frames.length && librarySetting(libraryId, "describe")) {
     const dir = framesDir(versionId);
     await mkdir(dir, { recursive: true });

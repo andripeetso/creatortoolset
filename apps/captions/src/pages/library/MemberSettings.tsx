@@ -1,3 +1,4 @@
+import { HostedInventory } from "./settings/Hosted";
 import { useEffect, useState } from "react";
 import { hostedOf, hostsOriginals, hostsProxies, LIBRARY_WORDS, type LibrarySummary } from "@contracts/library";
 import { FOLDER_LABELS, type StorageView } from "@contracts/storage";
@@ -122,6 +123,7 @@ export function MemberSettings({ library }: { library: LibrarySummary }) {
         <Card className="border-primary/30 bg-primary/5">
           {view?.serverName && <Row title="Server" control={view.serverName} />}
           <Row title="Hosted media" control={hostedWords(library.settings)} />
+          <HostedInventory library={library} />
           {library.settings.blurFaces && <Row title={LIBRARY_WORDS.blurFaces.label} tip={LIBRARY_WORDS.blurFaces.tip} control="On" />}
           {view?.workspace && (
             <Row

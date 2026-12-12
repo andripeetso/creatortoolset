@@ -1,3 +1,4 @@
+import { PROXY_SOURCE_SQL, SERVER_PROXY_SQL, STORED_ORIGINAL_SQL } from "./availability";
 import type { PlaceKind, PlaceOn, PlaceState, WhereIs } from "../../contracts/places";
 import type { Disk } from "../../contracts/storage";
 import { deviceOf, isOnline } from "../lib/devices";
@@ -76,7 +77,10 @@ type Row = {
 };
 
 /** Each version's library and whether the server holds its original or a proxy. */
-type VRow = { id: string; library_id: string; source_key: string; proxy: number };
+type VRow = {
+  id: string; library_id: string; original: number; proxy: number; temporary: number;
+  source: number; source_checked: number | null; copy: string | null; copy_checked: number | null;
+};
 
 /**
  * whereIs for many versions at once (at most a page's worth): every computer with a place row for it, best first
@@ -87,9 +91,15 @@ export function whereIsMany(versionIds: string[], folderStateOf?: (device: strin
   const ids = JSON.stringify([...new Set(versionIds)]);
   const versions = db()
     .prepare(
-      `SELECT v.id, a.library_id, v.source_key,
-         EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy' AND x.storage_key IS NOT NULL) AS proxy
-       FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?))`,
+      `SELECT v.id, a.library_id, ${STORED_ORIGINAL_SQL} AS original, ${SERVER_PROXY_SQL} AS proxy,
+         (v.source_key NOT LIKE 'mac:%' AND v.source_path IS NULL AND NOT ${PROXY_SOURCE_SQL}) AS source,
+         oc.checked_at AS source_checked, d.storage_key AS copy, pc.checked_at AS copy_checked,
+         EXISTS (SELECT 1 FROM phone_receipts r WHERE r.version_id = v.id AND r.source_key = v.source_key AND r.removed_at IS NULL) AS temporary
+       FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+       LEFT JOIN library_object_checks oc ON oc.storage_key = v.source_key
+       LEFT JOIN derivatives d ON d.version_id = v.id AND d.kind = 'proxy'
+       LEFT JOIN library_object_checks pc ON pc.storage_key = d.storage_key
+       WHERE v.id IN (SELECT value FROM json_each(?))`,
     )
     .all(ids) as VRow[];
   const rows = db()
@@ -119,7 +129,15 @@ export function whereIsMany(versionIds: string[], folderStateOf?: (device: strin
       versionId: v.id,
       library: v.library_id,
       computers: [...byDevice.values()],
-      server: { original: !v.source_key.startsWith("mac:"), proxy: !!v.proxy },
+      server: {
+        original: !!v.original && !v.temporary,
+        proxy: !!v.proxy,
+        ...(v.temporary ? { temporary: true } : {}),
+        ...(v.source && !v.temporary && v.source_checked === null ? { uncheckedOriginal: true } : {}),
+        ...(v.copy && v.copy_checked === null ? { uncheckedProxy: true } : {}),
+        ...(v.source && !v.original ? { missingOriginal: true } : {}),
+        ...(v.copy && !v.proxy ? { missingProxy: true } : {}),
+      },
     });
   }
   return out;

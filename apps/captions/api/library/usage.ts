@@ -230,6 +230,8 @@ export async function moveProxies(libraryId: string, next: ProxyPlace | null): P
   const moved = where(proxyPlace(libraryId)) !== where(next);
   if (moved) {
     await clearProxies(libraryId, true);
+    // A proxy kept as the source still names the old store. Recheck at the new destination.
+    db().prepare("DELETE FROM library_object_checks WHERE storage_key GLOB ?").run(`libraries/${libraryId}/*/proxy.mp4`);
     // the ones still to make were wanted by the old rule (every video, or only what the window can't play)
     db().prepare("DELETE FROM jobs WHERE library_id = ? AND kind = 'proxy' AND state IN ('queued', 'failed', 'stopped')").run(libraryId);
   }
