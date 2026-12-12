@@ -370,7 +370,10 @@ final class RelayRunner {
             if reply.status == 200, Self.refreshReportWanted(reply.data) {
                 slots.signal()
                 DispatchQueue.global(qos: .utility).async { [api, home] in
-                    _ = try? api.call("POST", "/api/devices/relay/report", macReport(home: home, probeModels: true, fresh: true), tries: 2)
+                    var report = macReport(home: home, probeModels: true, fresh: true)
+                    let hint = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any]
+                    report["refreshId"] = hint?["refreshId"] as? String
+                    _ = try? api.call("POST", "/api/devices/relay/report", report, tries: 2)
                 }
                 continue
             }

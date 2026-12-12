@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { ModelInfo, ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope } from "../contracts/providers";
+import { effectiveSelection } from "../contracts/providers";
 import type { AuthVars } from "./auth";
 import { limitLine } from "../contracts/plans";
 import { TEAM_AI_TOOLS } from "../contracts/workspaces";
@@ -151,15 +152,18 @@ providersApp.put("/own", async (c) => {
  */
 export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null): Promise<ProviderCheck> {
   const device = inst.device ?? "";
-  const pickedModel = (s?.default.instance === inst.id ? s.default.model : inst.model) || undefined;
-  const model = pickedModel ?? (await liveModelsFor(inst, { force: true, allowServerLocal: scope === "workspace" || findAdmin(scope) }))[0] ?? "";
+  const models = inst.model === undefined && s?.default.instance !== inst.id
+    ? await liveModelsFor(inst, { allowServerLocal: scope === "workspace" || findAdmin(scope) })
+    : [];
+  const selection = effectiveSelection(s, inst, models);
+  const { model, effort } = selection;
   const started = Date.now();
   // note: the plan's limit is reached (the sentence with its reset time); the AI is signed in and reachable, so the check passes
   let check: ProviderCheck;
   try {
     const text = await streamMacClaude("Answer with one word.", "Reply with just: ready", undefined, () => {}, undefined, {
       label: "Provider check",
-      provider: { instance: inst.id, driver: inst.driver, home: inst.home, model, effort: "low", device, scope, ...runFields(inst) },
+      provider: { instance: inst.id, driver: inst.driver, home: inst.home, model, effort, device, scope, ...runFields(inst, selection) },
     });
     check = { ok: true, ms: Date.now() - started, model, text: text.trim().slice(0, 80), at: Date.now() };
   } catch (e) {
@@ -191,7 +195,11 @@ providersApp.post("/:scope/:id/models/refresh", async (c) => {
   const inst = instanceIn(scope, c.req.param("id"));
   if (!inst) return c.json({ error: "Provider not found" }, 404);
   const device = deviceIdOf(inst);
-  const requestedRemote = !!device && requestDeviceReport(device);
-  const info = await liveModelInfoFor(inst, { force: true, allowServerLocal: scope === "workspace" || findAdmin(scope) });
-  return c.json({ models: info.map((m) => m.id), modelInfo: info, requestedRemote });
+  const freshReport = !!device && (await requestDeviceReport(device));
+  const current = instanceIn(scope, inst.id);
+  if (!current || current.driver !== inst.driver || current.device !== inst.device || current.home !== inst.home) {
+    return c.json({ error: "The provider changed. Refresh its models again." }, 409);
+  }
+  const info = await liveModelInfoFor(current, { force: true, freshReport, allowServerLocal: scope === "workspace" || findAdmin(scope) });
+  return c.json({ models: info.map((m) => m.id), modelInfo: info, requestedRemote: freshReport });
 });

@@ -247,18 +247,7 @@ export function autoTestDue(o: {
  */
 export const modelChoices = (models: string[], current: string): string[] => [...new Set([...models, current].filter(Boolean))];
 
-/**
- * The model and thinking level an AI really runs with, the one source for its detail page and the Default row. The
- * Default's own pick is the Default's (routing uses it); any other AI runs on its own model and effort, falling back to
- * the tool's first model and the Default's effort (server pick(), api/lib/providers.ts).
- */
-export function effectiveSelection(set: ProviderSettings, inst: ProviderInstance, models: string[]): { model: string; effort: Effort; mode?: string } {
-  if (set.default.instance === inst.id) {
-    const mode = set.default.mode ?? inst.mode;
-    return { model: set.default.model, effort: set.default.effort, ...(mode ? { mode } : {}) };
-  }
-  return { model: inst.model ?? models[0] ?? "", effort: inst.effort ?? set.default.effort, ...(inst.mode ? { mode: inst.mode } : {}) };
-}
+export { effectiveSelection } from "@contracts/providers";
 
 /** The device an instance runs on. Missing = none picked: it runs nowhere. */
 export const deviceOf = (inst: ProviderInstance) => inst.device ?? "";

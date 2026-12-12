@@ -7,7 +7,7 @@ import { DRIVER_MODELS, type ProviderInstance } from "../../contracts/providers"
 process.env.DATA_DIR = mkdtempSync(path.join(os.tmpdir(), "codex-models-data-"));
 const { pairDevice, reportOf, saveReport } = await import("./devices");
 const { claudeLoginModels, clearClaudeModelsCache, clearOpencodeModelsCache, opencodeLoginModels, parseAcpCatalogFromSession, parseClaudeInitModelInfo, parseClaudeInitModels } = await import("./local-ai");
-const { codexLoginModelInfo, codexLoginModels, liveModelsFor, modelsFor, parseSettings, reportModelInfoFor, reportModelsFor } = await import("./providers");
+const { codexLoginModelInfo, codexLoginModels, liveModelInfoFor, liveModelsFor, modelsFor, parseSettings, reportModelInfoFor, reportModelsFor } = await import("./providers");
 
 const codex: ProviderInstance = { id: "codex", driver: "codex", name: "Codex", enabled: true };
 let home: string;
@@ -26,6 +26,18 @@ afterEach(() => {
 });
 
 describe("Codex's model list follows the login on this Mac", () => {
+  it("uses a just-requested account catalog ahead of the old cache on the same Mac", async () => {
+    writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "cached", visibility: "list" }] }));
+    const { device } = pairDevice("alex", "Studio");
+    saveReport(device.id, {
+      at: Date.now(), drivers: [{ driver: "codex", installed: true, models: ["live"] }], homes: [],
+      machine: { cpus: 8, memGb: 16, host: os.hostname() },
+    });
+    const inst = { ...codex, device: device.id };
+    expect(await liveModelInfoFor(inst, { freshReport: true })).toEqual([{ id: "live" }]);
+    expect(await liveModelInfoFor({ ...inst, home }, { freshReport: true })).toEqual([{ id: "cached" }]);
+  });
+
   it("offers the listed slugs by priority, skipping hidden ones, and never the fallback", () => {
     writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [
       { slug: "gpt-hidden", visibility: "hide", priority: 1 },

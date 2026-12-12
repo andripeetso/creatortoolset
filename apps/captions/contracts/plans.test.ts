@@ -37,6 +37,7 @@ describe("no plan for this AI", () => {
     expect(noPlanLine("Codex: To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.")).toBe("Codex needs ChatGPT Plus or higher, which this account doesn't have.");
     expect(noPlanLine("Gemini: This client is no longer supported for Gemini Code Assist for individuals.")).toMatch(/^Google turned this account away/);
     expect(noPlanLine("Claude on the Mac: Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted")).toBe("Claude put this account on hold, so it can't use Claude Code.");
+    expect(noPlanLine("Claude Code can't use your Claude subscription, usually because a payment is past due")).toBe("Claude Code can't use this subscription. Check billing in Claude.");
     expect(noPlanLine("Grok gave no result: Grok Build is not yet available for this account.")).toBe("Grok Build isn't available for this Grok account yet.");
   });
 

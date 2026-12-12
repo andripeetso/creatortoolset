@@ -111,7 +111,7 @@ private final class AcpPending {
 /// The agent process and its JSON-RPC connection. Requests block until the agent answers; the reader thread
 /// delivers notifications and agent requests in the order the agent wrote them. `onPermission` runs on the reader
 /// thread, so it must return quickly and must not call `request`.
-private final class AcpConnection {
+final class AcpConnection {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()

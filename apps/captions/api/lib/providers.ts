@@ -7,6 +7,7 @@ import {
   DRIVER_MODELS,
   DRIVERS,
   EFFORTS,
+  effectiveSelection,
   JOBS,
   isAcpDriver,
   isDefaultHome,
@@ -407,8 +408,12 @@ export function modelsFor(inst: ProviderInstance, opts: { allowServerLocal?: boo
  * Rich live models an instance offers (async): for a remote paired Mac, what its report sent; on this Mac's server,
  * probes the CLI/ACP agent directly (5-min cached, zero tokens) so pickers get real names, sub-providers, efforts & modes.
  */
-export async function liveModelInfoFor(inst: ProviderInstance, opts: { force?: boolean; allowServerLocal?: boolean } = {}): Promise<ModelInfo[]> {
+export async function liveModelInfoFor(inst: ProviderInstance, opts: { force?: boolean; freshReport?: boolean; allowServerLocal?: boolean } = {}): Promise<ModelInfo[]> {
   const reported = reportModelInfoFor(inst);
+  // The Mac just asked the default Codex login directly. A shared disk cache can still describe an older catalog.
+  if (opts.freshReport && inst.driver === "codex" && (!inst.home || isDefaultHome(inst.driver, inst.home)) && reported.length) {
+    return withCustomModelInfo(reported, inst);
+  }
   if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
     let own: ModelInfo[] = [];
     if (inst.driver === "codex") own = codexLoginModelInfo(inst.home);
@@ -674,11 +679,8 @@ function pickFrom(scope: Scope, s: ProviderSettings, runnable: ProviderInstance[
   // nothing picked for it: the AI's own model and thinking level (the Default's when it is the Default)
   const instance = runnable[0]!;
   const device = deviceIdOf(instance);
-  const isDefault = s.default.instance === instance.id;
-  const model = isDefault ? s.default.model : (instance.model ?? modelsFor(instance)[0] ?? "");
-  const effort = isDefault ? s.default.effort : (instance.effort ?? s.default.effort);
-  const mode = isDefault ? (s.default.mode ?? instance.mode) : instance.mode;
-  return { scope, selection: { instance: instance.id, model, effort, ...(mode ? { mode } : {}) }, instance, device, source: "fallback" };
+  const models = instance.model === undefined && s.default.instance !== instance.id ? modelsFor(instance) : [];
+  return { scope, selection: { instance: instance.id, ...effectiveSelection(s, instance, models) }, instance, device, source: "fallback" };
 }
 
 function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, owner?: string): Route | null {

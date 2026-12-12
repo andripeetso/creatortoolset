@@ -613,7 +613,13 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
                 if let plan = status.plan { row["plan"] = plan }
             }
             if driver.id == "codex" {
-                let info = codexModelInfo(home: home.appendingPathComponent(".codex"))
+                let folder = home.appendingPathComponent(".codex")
+                var info = codexModelInfo(home: folder)
+                if probeModels, fresh || (info.isEmpty && row["signedIn"] as? Bool == true),
+                   row["signedIn"] as? Bool != false,
+                   let live = try? liveCodexModels(binary: path, home: folder), !live.isEmpty {
+                    info = live
+                }
                 let models = info.compactMap { $0["id"] as? String }
                 if !models.isEmpty {
                     row["models"] = models
@@ -657,7 +663,7 @@ func claudeHome(_ dir: URL, models: [String] = [], modelInfo: [[String: Any]] = 
 }
 
 /// the Mac relay homes(): ~/.claude, every ~/.claude-* with a settings.json or .credentials.json, and ~/.codex.
-func homeReport(home: URL, probeModels: Bool = false) -> [[String: Any]] {
+func homeReport(home: URL, probeModels: Bool = false, codexInfo: [[String: Any]]? = nil) -> [[String: Any]] {
     let fm = FileManager.default
     func isDir(_ url: URL) -> Bool {
         var dir: ObjCBool = false
@@ -686,7 +692,7 @@ func homeReport(home: URL, probeModels: Bool = false) -> [[String: Any]] {
             row = claudeHome(t.dir, models: info.compactMap { $0["id"] as? String }, modelInfo: info)
         } else {
             var r: [String: Any] = ["driver": "codex", "home": t.dir.path]
-            let info = codexModelInfo(home: t.dir)
+            let info = codexInfo ?? codexModelInfo(home: t.dir)
             let models = info.compactMap { $0["id"] as? String }
             if !models.isEmpty {
                 r["models"] = models
@@ -707,10 +713,13 @@ func jsonObject(_ url: URL) -> [String: Any]? {
 
 /// The whole MacReport body (`POST /api/devices/relay/report`).
 func macReport(home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(), signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot, fresh: Bool = false) -> [String: Any] {
-    [
+    let drivers = driverReport(home: home, signIn: signIn, probeModels: probeModels, antigravity: antigravity, fresh: fresh)
+    // Account rows take precedence on the server. Don't shadow the just-refreshed catalog with an older disk copy.
+    let codexInfo = drivers.first { $0["driver"] as? String == "codex" }?["modelInfo"] as? [[String: Any]]
+    return [
         "at": Int(now.timeIntervalSince1970 * 1000),
-        "drivers": driverReport(home: home, signIn: signIn, probeModels: probeModels, antigravity: antigravity, fresh: fresh),
-        "homes": homeReport(home: home, probeModels: probeModels && signIn),
+        "drivers": drivers,
+        "homes": homeReport(home: home, probeModels: probeModels && signIn, codexInfo: codexInfo),
         "machine": machineReport(),
     ]
 }

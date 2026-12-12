@@ -178,6 +178,14 @@ export interface Selection {
   mode?: string;
 }
 
+/** The provider detail, Test, and a job without its own pick all use the same model, effort and mode.
+ * An explicit empty model means the tool's default. Only an unset model takes the first catalog entry. */
+export function effectiveSelection(set: ProviderSettings | null, inst: ProviderInstance, models: string[]): Omit<Selection, "instance"> {
+  const selected = set?.default.instance === inst.id ? set.default : inst;
+  const mode = selected.mode ?? inst.mode;
+  return { model: selected.model ?? models[0] ?? "", effort: selected.effort ?? set?.default.effort ?? DEFAULT_EFFORT, ...(mode ? { mode } : {}) };
+}
+
 /**
  * What a job is, for its default and the usage page. Every AI call names one. `recommend`: an engine that does the job
  * better than a provider, with its one-line reason (Settings → AI by job shows it under the job). "library" with no pick

@@ -342,18 +342,30 @@ interface Req {
 const reqs = new Map<string, Req>();
 /** the polls waiting for a request, each for its device; `step` asks again whether the hint is due (a poll that listed editor kinds) */
 let waiters: Array<{ device: string; fn: (r: Req | DeviceHint | null) => void; step?: () => Promise<DeviceHint | null> }> = [];
-const pendingReportRefresh = new Set<string>();
+const reportRefreshes = new Map<string, { id: string; queued: boolean; done: Promise<boolean>; finish: (received: boolean) => void }>();
 
-/** Wakes a paired Mac's long poll (or queues for its next poll) so it re-probes CLIs and posts a fresh MacReport. */
-export function requestDeviceReport(device: string): boolean {
+/** One probe per computer. A regular background report or a previous refresh can't finish this request. */
+export function requestDeviceReport(device: string): Promise<boolean> {
+  const current = reportRefreshes.get(device);
+  if (current) return current.done;
   const idx = waiters.findIndex((w) => w.device === device);
+  if (idx < 0 && !isOnline(device)) return Promise.resolve(false);
+  const id = randomUUID();
+  let resolve!: (received: boolean) => void;
+  const done = new Promise<boolean>((r) => { resolve = r; });
+  const finish = (received: boolean) => {
+    clearTimeout(timer);
+    reportRefreshes.delete(device);
+    resolve(received);
+  };
+  // Older apps don't echo the id. Bound the wait and let the caller use the latest report available.
+  const timer = setTimeout(() => finish(false), 15_000);
+  reportRefreshes.set(device, { id, queued: idx < 0, done, finish });
   if (idx >= 0) {
     const [w] = waiters.splice(idx, 1);
-    w!.fn({ refreshReport: true });
-    return true;
+    w!.fn({ refreshReport: true, refreshId: id });
   }
-  pendingReportRefresh.add(device);
-  return false;
+  return done;
 }
 
 /** A step a device may claim was queued (a cut-out, lib/cutouts.ts): each held poll that listed editor kinds is asked again and answered with the hint when it is due. */
@@ -510,6 +522,7 @@ let leaving = false;
  */
 onLeave(() => {
   leaving = true;
+  for (const refresh of reportRefreshes.values()) refresh.finish(false);
   for (const w of waiters.splice(0)) w.fn(null);
 });
 export { leave };
@@ -676,7 +689,11 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const step = "editor" in b || "work" in b ? await editorWaits?.(device, b.editor, b.work) : null;
     const queued = next(device);
     if (queued) return c.json(packFor(claim(queued), keeps));
-    if (pendingReportRefresh.delete(device)) return c.json({ refreshReport: true } satisfies DeviceHint);
+    const refresh = reportRefreshes.get(device);
+    if (refresh?.queued) {
+      refresh.queued = false;
+      return c.json({ refreshReport: true, refreshId: refresh.id } satisfies DeviceHint);
+    }
     if (step) return c.json(step);
     const got = await new Promise<Req | DeviceHint | null>((resolve) => {
       const signal = c.req.raw?.signal;
@@ -919,6 +936,8 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const machine = parseMachine(b.machine);
     const r: MacReport = { at: Date.now(), drivers: withModels(list(b.drivers)), homes: withModels(list(b.homes)), ...(machine ? { machine } : {}) };
     saveReport(device, r, typeof b.version === "string" ? b.version.slice(0, 40) : undefined);
+    const refresh = reportRefreshes.get(device);
+    if (refresh && b.refreshId === refresh.id) refresh.finish(true);
     // reportVersion 2 (contracts/places.ts ReportV2): the computer's folders too, matched to its place rows
     if (b.reportVersion !== 2) return c.json({ ok: true });
     noteMachineId(device, b.machineId);

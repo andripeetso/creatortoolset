@@ -13,6 +13,49 @@ final class MacReportTests: XCTestCase {
         super.tearDown()
     }
 
+    func testCodexRefreshReadsAllPagesForTheAccountWithoutStartingATurn() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let home = dir.appendingPathComponent(".codex")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let cli = dir.appendingPathComponent("codex")
+        let script = #"""
+        #!/bin/sh
+        [ "$1" = app-server ] && [ "$CODEX_HOME" = "\#(home.path)" ] || exit 1
+        while IFS= read -r message; do
+            case "$message" in
+            *initialized*) ;;
+            *initialize*) echo '{"id":1,"result":{}}' ;;
+            *account*read*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}' ;;
+            *model*list*|*cursor*)
+                case "$message" in
+                *cursor*) echo '{"id":4,"result":{"data":[{"id":"new"},{"id":"old"}]}}' ;;
+                *) echo '{"id":3,"result":{"data":[{"id":"internal","model":"new","displayName":"New","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"id":"secret","hidden":true}],"nextCursor":"next"}}' ;;
+                esac ;;
+            *) exit 1 ;;
+            esac
+        done
+        """#
+        try script.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let info = try liveCodexModels(binary: cli.path, home: home, timeout: 2)
+        XCTAssertEqual(info.first?["name"] as? String, "New")
+        XCTAssertEqual(info.first?["efforts"] as? [String], ["high"])
+        try Data(#"{"models":[{"slug":"old","visibility":"list"}]}"#.utf8).write(to: home.appendingPathComponent("models_cache.json"))
+        XCTAssertEqual(homeReport(home: dir, codexInfo: info).first?["models"] as? [String], ["new", "old"])
+        XCTAssertEqual(homeReport(home: dir).first?["models"] as? [String], ["old"])
+    }
+
+    func testRealCodexCatalog() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["CT_REAL_CODEX"] == "1" else { throw XCTSkip("set CT_REAL_CODEX=1 to query the signed-in Codex catalog") }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let cli = try XCTUnwrap(env["CT_REAL_CODEX_BIN"] ?? binary("codex", home: home))
+        let models = try liveCodexModels(binary: cli, home: home.appendingPathComponent(".codex"))
+        XCTAssertFalse(models.isEmpty)
+        if let model = env["CT_REAL_CODEX_MODEL"] { XCTAssertTrue(models.contains { $0["id"] as? String == model }) }
+    }
+
     func testLoginShellPathCachesForOneMinuteAndFreshBypassesCache() {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         var calls = 0

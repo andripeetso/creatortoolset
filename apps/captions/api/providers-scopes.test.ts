@@ -312,21 +312,59 @@ describe("the check: admins any scope, others their own", () => {
   });
 
   it("models/refresh enforces scope permissions and wakes a waiting paired Mac", async () => {
+    await saveSettings(workspace());
     as({ username: "casey", role: "team" });
     expect((await app.request("/api/providers/workspace/claude_work/models/refresh", { method: "POST" })).status).toBe(403);
 
     as({ username: "alex", role: "admin" });
     const waitPromise = relay(alex.token, "/wait", { blobs: true });
     await new Promise((r) => setTimeout(r, 20));
-    const res = await app.request("/api/providers/workspace/claude_work/models/refresh", { method: "POST" });
+    const pending = app.request("/api/providers/workspace/claude_work/models/refresh", { method: "POST" });
+    const waitRes = await waitPromise;
+    expect(waitRes.status).toBe(200);
+    const hint = await waitRes.json() as { refreshId: string };
+    expect(hint).toMatchObject({ refreshReport: true, refreshId: expect.any(String) });
+    const report = (refreshId: string, model: string) => relay(alex.token, "/report", {
+      refreshId, drivers: [{ driver: "claude", installed: true }], homes: [{ driver: "claude", home: hub.home, models: [model] }],
+    });
+    await report("previous", "old");
+    await report(hint.refreshId, "new");
+    const res = await pending;
     expect(res.status).toBe(200);
     const body = (await res.json()) as { requestedRemote: boolean; models: string[]; modelInfo: unknown[] };
     expect(body.requestedRemote).toBe(true);
-    expect(Array.isArray(body.models)).toBe(true);
-    expect(Array.isArray(body.modelInfo)).toBe(true);
-    const waitRes = await waitPromise;
-    expect(waitRes.status).toBe(200);
-    expect(await waitRes.json()).toEqual({ refreshReport: true });
+    expect(body.models).toEqual(["new"]);
+    expect(body.modelInfo).toEqual([{ id: "new" }]);
+  });
+
+  it("a missing refresh reply expires and the next request gets its own id", async () => {
+    const { requestDeviceReport } = await import("./lib/mac-claude");
+    vi.useFakeTimers();
+    await relay(alex.token, "/report", {});
+    const first = requestDeviceReport(alex.device.id);
+    const old = await (await relay(alex.token, "/wait")).json() as { refreshId: string };
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await first).toBe(false);
+    const next = requestDeviceReport(alex.device.id);
+    const hint = await (await relay(alex.token, "/wait")).json() as { refreshId: string };
+    expect(hint.refreshId).not.toBe(old.refreshId);
+    await relay(alex.token, "/report", { refreshId: hint.refreshId });
+    expect(await next).toBe(true);
+  });
+
+  it("coalesces refreshes queued between polls and returns the new Codex catalog with custom models", async () => {
+    as({ username: "alex", role: "admin" });
+    const codex = { id: "codex", driver: "codex" as const, name: "Codex", device: alex.device.id, enabled: true, customModels: ["custom"] };
+    await saveSettings(workspace({ instances: [codex], default: { instance: "codex", model: "", effort: "high" } }));
+    await relay(alex.token, "/report", { drivers: [{ driver: "codex", installed: true, models: ["old"] }] });
+    const refresh = () => app.request("/api/providers/workspace/codex/models/refresh", { method: "POST" });
+    const both = [refresh(), refresh()];
+    const hint = await (await relay(alex.token, "/wait")).json() as { refreshId: string };
+    const info = { id: "new", name: "New", efforts: ["high"] };
+    await relay(alex.token, "/report", { refreshId: hint.refreshId, drivers: [{ driver: "codex", installed: true, modelInfo: [info] }] });
+    for (const response of await Promise.all(both)) {
+      expect(await response.json()).toMatchObject({ requestedRemote: true, models: ["new", "custom"], modelInfo: [info, { id: "custom" }] });
+    }
   });
 });
 

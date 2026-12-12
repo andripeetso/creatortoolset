@@ -126,6 +126,19 @@ describe("Claude on the Mac", () => {
     await expect(answer).rejects.toThrow(/usage limit/);
   });
 
+  it("Test sends the selected model and thinking level, including the tool's own defaults", async () => {
+    const { checkInstance } = await import("../providers");
+    const inst = { id: "probe", driver: "codex" as const, name: "Codex", enabled: true, device: mac.id, model: "prior", effort: "low" as const };
+    for (const pick of [{ model: "gpt-new", effort: "high" }, { model: "", effort: "recommended" }] as const) {
+      const check = checkInstance("alex", inst, { instances: [inst], default: { instance: inst.id, ...pick }, jobs: {} });
+      const req = await (await post("/wait")).json() as { id: string; model: string; effort?: string };
+      expect(req.model).toBe(pick.model);
+      expect(req.effort).toBe(pick.effort === "recommended" ? undefined : pick.effort);
+      await post(`/${req.id}/done`, { text: "ready" });
+      expect(await check).toMatchObject({ ok: true, model: pick.model });
+    }
+  });
+
   it("a provider check on a plan at its limit passes, with the one sentence a row shows; any other failure still fails it", async () => {
     const { checkInstance } = await import("../providers");
     const inst = { id: "local-claude", driver: "claude" as const, name: "Claude Code", enabled: true, device: mac.id };

@@ -218,7 +218,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     }
   }, [setView]);
   useEffect(() => {
-    if (!read || !view || !me || checking) return;
+    if (!read || !view || !me || checking || pending) return;
     const ownSet = !isAdmin || !!view.own;
     const set = ownSet ? view.own : (view.workspace?.settings ?? null);
     const scopeKey = ownSet ? me.username : "workspace";
@@ -242,7 +242,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       void testOne(scopeKey, i.id);
       return; // one at a time: the next one starts when this one ends
     }
-  }, [read, view, checking, isAdmin, me, testOne]);
+  }, [read, view, checking, pending, isAdmin, me, testOne]);
 
   if (!view && providers.error)
     return (
@@ -361,14 +361,10 @@ export function ProvidersSection({ sub }: { sub?: string }) {
             }
           : v,
       );
-      if (res.requestedRemote) {
-        // Remote Mac wakes up to re-probe and post a fresh report; re-read shortly after.
-        window.setTimeout(() => void refreshProviders().catch(() => {}), 2500);
-      }
     } catch (e) {
       saveFailed(msg(e));
     } finally {
-      setRefreshingModels(null);
+      setRefreshingModels((current) => current === key ? null : current);
     }
   };
 
@@ -507,7 +503,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       return undefined; // the detail beside the list says how
     }
     if (st.action === "install") return canInstall(inst.driver, deviceOf(inst)) ? installButton(inst) : undefined; // else the detail says how
-    if (st.action === "test") return <Button size="sm" variant="outline" disabled={checking !== null} onClick={() => void runCheck(inst)}>Test</Button>;
+    if (st.action === "test") return <Button size="sm" variant="outline" disabled={checking !== null || !!pending} onClick={() => void runCheck(inst)}>Test</Button>;
     return undefined;
   };
 
@@ -643,7 +639,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   status={statusOf(detailInst)}
                   check={view.checks[`${scope}:${detailInst.id}`]}
                   checking={checking === `${scope}:${detailInst.id}`}
-                  canTest={(devices.find((d) => d.id === deviceOf(detailInst))?.online ?? true) && checking === null}
+                  canTest={(devices.find((d) => d.id === deviceOf(detailInst))?.online ?? true) && checking === null && !pending}
                   models={modelsOf(view, detailInst)}
                   modelInfo={modelInfoOf(view, detailInst)}
                   selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
