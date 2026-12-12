@@ -1864,7 +1864,10 @@ function Header({
   const [timelineError, setTimelineError] = useState("");
   const addTimeline = (file: File) => {
     setTimelineError("");
-    attachTimeline(asset.id, n, file).then(reload, (e: Error) => setTimelineError(e.message));
+    attachTimeline(asset.id, n, file).then(reload, (e: Error) => {
+      if (desktop) toast.error("Could not upload timeline file", { description: e.message });
+      else setTimelineError(e.message);
+    });
   };
   const version = asset.versions.find((v) => v.n === n)!;
   const desktop = manage && hasThisMac();
@@ -2052,18 +2055,21 @@ function Header({
         </button>
       )}
       {/* an AI Editor version has its own timeline (the editor's), so no file is added here */}
-      {/* not beside the chats (chat mode): there the video and its comments are what the page is for */}
       {canAttachTimeline && (
-        <span className="contents chat:hidden">
-          {!desktop && version.timelineFile && <span className="truncate text-xs text-zinc-500">Timeline from {version.timelineFile}</span>}
-          {!desktop && <button
-            onClick={() => timelineInput.current?.click()}
-            title={timelineHint}
-            className="rounded px-1 text-xs text-violet-300 hover:bg-zinc-900 hover:text-violet-200"
-          >
-            {timelineAction}
-          </button>}
-          {timelineError && <span className="text-xs text-red-400">{timelineError}</span>}
+        <>
+          {!desktop && (
+            <span className="contents chat:hidden">
+              {version.timelineFile && <span className="truncate text-xs text-zinc-500">Timeline from {version.timelineFile}</span>}
+              <button
+                onClick={() => timelineInput.current?.click()}
+                title={timelineHint}
+                className="rounded px-1 text-xs text-violet-300 hover:bg-zinc-900 hover:text-violet-200"
+              >
+                {timelineAction}
+              </button>
+              {timelineError && <span className="text-xs text-red-400">{timelineError}</span>}
+            </span>
+          )}
           <input
             ref={timelineInput}
             type="file"
@@ -2075,7 +2081,7 @@ function Header({
               if (f) addTimeline(f);
             }}
           />
-        </span>
+        </>
       )}
       <input
         ref={fileInput}

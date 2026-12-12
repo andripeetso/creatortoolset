@@ -477,7 +477,7 @@ export default function ScreenProjectPage() {
                 <Button size="sm" variant="outline" disabled={toEditor !== null}>
                   {toEditor !== null ? (
                     <>
-                      <Loader2 className="animate-spin" /> Sending to the Editor {toEditor}%
+                      <Loader2 className="animate-spin" /> Sending <span className="sr-only">to the Editor</span> {toEditor}%
                     </>
                   ) : (
                     <>

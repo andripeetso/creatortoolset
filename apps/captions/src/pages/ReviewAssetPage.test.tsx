@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import type { ReviewView } from "@/lib/review";
 import { useAuth, type Me } from "@/lib/auth";
 import { useChatMode } from "@/lib/chat-mode";
@@ -326,7 +327,7 @@ describe("isLocalOnThisMac and stable window keydown listener", () => {
   });
 });
 
-describe("Open in Editor for symbolic vs materialized versions", () => {
+describe("Review version actions", () => {
   const mount = async (v: ReviewView) => {
     useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
     h.view = v;
@@ -345,6 +346,34 @@ describe("Open in Editor for symbolic vs materialized versions", () => {
     });
     await act(async () => {});
   };
+
+  it("reports a failed timeline upload from More while chat is open on the Mac", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue("error");
+    const { dataset } = document.documentElement;
+    dataset.macThisMac = "1";
+    dataset.chatMode = "1";
+    useChatMode.setState({ on: true, shown: true });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => String(url).includes("/timeline?")
+      ? Response.json({ error: "Could not read this XML file" }, { status: 400 })
+      : Response.json({})));
+    try {
+      await mount(view);
+      const more = host!.querySelector('button[aria-label="More"]')!;
+      await act(async () => void more.dispatchEvent(new PointerEvent("pointerdown", { button: 0, bubbles: true })));
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Add timeline file"));
+      const input = host!.querySelector<HTMLInputElement>('input[accept*=".edl"]')!;
+      const pick = vi.spyOn(input, "click").mockImplementation(() => {});
+      await act(async () => item!.click());
+      expect(pick).toHaveBeenCalledOnce();
+      Object.defineProperty(input, "files", { value: [new File(["invalid"], "cut.xml")] });
+      await act(async () => void input.dispatchEvent(new Event("change", { bubbles: true })));
+      expect(notify).toHaveBeenCalledWith("Could not upload timeline file", { description: "Could not read this XML file" });
+    } finally {
+      notify.mockRestore();
+      delete dataset.macThisMac;
+      delete dataset.chatMode;
+    }
+  });
 
   it("shows Open in Editor for a standalone symbolic version and opens the confirm dialog on click", async () => {
     const calls: Array<{ url: string; method?: string }> = [];

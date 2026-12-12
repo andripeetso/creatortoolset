@@ -522,15 +522,11 @@ export function ScreenRecordingEditor({
   const floor = look ? Math.ceil(zoomFloor(look, shape, source.cameraUrl ? (look.camera ?? defaultCamera()) : null) * 10 - 1e-6) / 10 : 1;
   const initial = useMemo(() => (events ? defaultLook(events, duration) : null), [events, duration]);
   const h = history.current;
+  const playbackError = (!look && error) || (player.failed ? "Could not play this recording" : "");
   const shownError = error || (exportError?.href === href ? exportError.message : "");
 
   const buttons = (
     <>
-      {shownError && look && (
-        <span className="max-w-md truncate text-xs text-red-400" title={shownError}>
-          {shownError}
-        </span>
-      )}
       {extra}
       {/* covering the window (Review), the top bar's Activity is behind it: how far the export is stands here. In a
           page's own bar Activity beside it says so, and Export waits */}
@@ -616,6 +612,21 @@ export function ScreenRecordingEditor({
         </div>
       )}
 
+      {shownError && look && (
+        <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-border bg-background px-4 py-2 text-xs">
+          <p className="max-h-24 min-w-0 flex-1 overflow-y-auto text-red-600 [overflow-wrap:anywhere] dark:text-red-400">{shownError}</p>
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-6 shrink-0 text-muted-foreground"
+            aria-label="Dismiss error"
+            onClick={() => error ? setError("") : clearScreenExportError(href)}
+          >
+            <X />
+          </Button>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
           {/* the frame's shape, over the picture it changes, whichever tab is open */}
@@ -648,8 +659,8 @@ export function ScreenRecordingEditor({
             </div>
             {(!player.ready || !look) && (
               <div className="absolute inset-0 flex items-center justify-center">
-                {error || player.failed ? (
-                  <p className="text-sm text-red-400">{error || "Could not play this recording"}</p>
+                {playbackError ? (
+                  <p className="text-sm text-red-400">{playbackError}</p>
                 ) : (
                   <Loader2 className="h-6 w-6 animate-spin text-zinc-600" />
                 )}
