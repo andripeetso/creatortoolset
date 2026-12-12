@@ -734,6 +734,8 @@ describe("the look's parts", () => {
     expect(critiqueSystem(doc)).toMatch(/moody|low-light/i);
     expect(critiqueSystem(doc)).toContain("during each narration pause");
     expect(critiqueSystem(doc)).toContain("interrupt reading");
+    expect(critiqueSystem(doc)).toContain("same visible action across different takes");
+    expect(critiqueSystem(doc)).toContain("audio evidence");
     expect(critiqueSystem(vlog)).not.toContain("during each narration pause");
     expect(critiqueSystem(vlog)).toMatch(/handheld|POV/i);
     expect(critiqueSystem(vlog)).toMatch(/ambient/i);

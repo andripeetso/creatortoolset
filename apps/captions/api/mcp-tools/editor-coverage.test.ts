@@ -9,6 +9,23 @@ const check = (target_s: number, shots: unknown[], pauses?: unknown) =>
 const video = (in_s: number, duration_s: number) => ({ kind: "video", source: "river", in_s, duration_s });
 
 describe("planning pictures before a render", () => {
+  it("spots the same visible action across fresh takes and reports unlabeled shots separately", async () => {
+    const action = "Walking through town";
+    const shots = [
+      { ...video(0, 2), action },
+      { ...video(2, 3), action: "Paying a vendor" },
+      { ...video(5, 2.3), action: " walking  through TOWN " },
+      { ...video(0, 1.8), source: "square", source_s: 1, action },
+      { kind: "gap", duration_s: 1, source: "arrival", action },
+      { ...video(9, 2), action: " " },
+    ];
+    expect(await check(12.1, shots)).toMatchObject({
+      replay_s: 0, unlabeled_at: [10.1],
+      repeated_actions: [{ action, at: [0, 5, 7.3], duration_s: 6.1 }],
+    });
+    expect(await check(2, [video(0, 2)])).not.toHaveProperty("repeated_actions");
+  });
+
   it("finds neglected pauses even on a full timeline and accepts earlier holds and timed reveals", async () => {
     const shots = [video(0, 45)];
     const pause = { at: 30, duration_s: 2, focus: "Read the question" };
