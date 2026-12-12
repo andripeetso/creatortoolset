@@ -56,7 +56,7 @@ function unpack(m: string) {
   const prefix = "native-designer:session:";
   return m.startsWith(prefix) ? "native-designer:" + JSON.parse(m.slice(prefix.length)).action : m;
 }
-function macApp(designer: boolean, supportsScope = true) {
+function macApp(designer: boolean, supportsScope = true, answer?: (action: string) => object | undefined) {
   if (!designer) return;
   document.documentElement.dataset.macNativeDesigner = "1";
   (window as unknown as { webkit?: unknown }).webkit = {
@@ -65,7 +65,8 @@ function macApp(designer: boolean, supportsScope = true) {
         postMessage: async (m: string) => {
           if (m.startsWith("native-designer:session:")) scoped.push(JSON.parse(m.slice("native-designer:session:".length)));
           asks.push(unpack(m));
-          return m === "native-designer:status" ? { available: true, scoped: supportsScope, open: false, designId: null, dirty: false } : { ok: true };
+          if (m === "native-designer:status") return { available: true, scoped: supportsScope, open: false, designId: null, dirty: false };
+          return answer?.(unpack(m)) ?? { ok: true };
         },
       },
     },
@@ -176,6 +177,66 @@ describe("where a design opens", () => {
     await act(async () => root!.unmount());
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(asks.at(-1)).toBe("native-designer:close");
+  });
+
+  it.each(["rename", "autosave", "close"])("waits for the first native save before renaming during %s", async (action) => {
+    let confirm!: (result: object) => void;
+    const firstSave = new Promise<object>((resolve) => { confirm = resolve; });
+    macApp(true, true, (m) => m === "native-designer:save-quick" ? firstSave : undefined);
+    await show(plain);
+    await press("Convert and open");
+    await says({ type: "dirty", designId: plain.id, dirty: true });
+    if (action === "autosave") await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
+    const put = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ ...kept, name: "Cover" }));
+    try {
+      const field = host!.querySelector<HTMLInputElement>('[aria-label="Design name"]')!;
+      await act(async () => {
+        field.focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "Cover");
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        field.blur();
+      });
+      expect(asks.filter((m) => m === "native-designer:save-quick")).toHaveLength(1);
+      expect(put).not.toHaveBeenCalled();
+      if (action === "close") {
+        await act(async () => root!.unmount());
+        expect(put).toHaveBeenCalledOnce();
+      }
+      await act(async () => confirm({ ok: true, at: 1700 }));
+      expect(put).toHaveBeenCalledOnce();
+      expect(put).toHaveBeenCalledWith(`/api/designs/${plain.id}`, expect.objectContaining({ method: "PUT", body: JSON.stringify({ name: "Cover" }) }));
+      if (action !== "close") expect(field.value).toBe("Cover");
+    } finally { put.mockRestore(); }
+  });
+
+  it("only replaces changed original pages after Keep mine and checks the version shown", async () => {
+    macApp(true, true, (m) => m === "native-designer:save-original" ? { ok: true, at: 1800 } : undefined);
+    await show(plain);
+    await press("Convert and open");
+    served = { ...plain, updatedAt: 1500, name: "Renamed" };
+    await says({ type: "save_error", designId: plain.id, changed: true });
+    expect(host!.textContent).toContain("original design changed");
+    expect(host!.textContent).not.toContain("Take that version");
+    await act(async () => void (await vi.advanceTimersByTimeAsync(16000)));
+    expect(scoped.some((m) => m.action.startsWith("save"))).toBe(false);
+    await press("Keep mine");
+    expect(scoped.find((m) => m.action === "save-original")?.expected).toBe(1500);
+    expect(host!.textContent).not.toContain("original design changed");
+  });
+
+  it.each([false, true])("checks a save made while the file opens (local edits: %s)", async (dirty) => {
+    macApp(true, true, (m) => {
+      if (!m.startsWith("native-designer:open:")) return;
+      served = { ...kept, native: { ...kept.native!, at: 2000 } };
+      designsChanged();
+      return { ok: true, at: 1700, dirty };
+    });
+    await show(kept);
+    const reload = scoped.find((call) => call.action === "reload");
+    if (dirty) {
+      expect(reload).toBeUndefined();
+      expect(host!.textContent).toContain("Keep mine");
+    } else expect(reload).toMatchObject({ expected: 2000, discard: false });
   });
 
   it("a save made somewhere else while it is open: taken at once when nothing changed here, and the person's pick when something did", async () => {

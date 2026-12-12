@@ -118,6 +118,8 @@ function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () =
 function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; onOld: () => void; onDone?: () => void }) {
   const [design, setDesign] = useState(first);
   const [naming, setNaming] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const queuedName = useRef<string | null>(null);
   const [phase, setPhase] = useState<"opening" | "open" | "error">("opening");
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -128,7 +130,7 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
   const [exporting, setExporting] = useState(false);
   /** Someone else saved this design since it was opened here (the assistant, another computer): the person picks. */
   const [other, setOther] = useState<Design>();
-  const otherAt = other?.native?.at;
+  const otherAt = other?.native?.at ?? other?.updatedAt;
   const [busy, setBusy] = useState(false);
   const [selection, setSelection] = useState<number[]>([]);
   // Re-arm even when a quick save ends dirty and React batches both busy updates.
@@ -162,8 +164,22 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
   const conflict = useCallback(async (key: string) => {
     const d = await getDesign(first.id).catch(() => null);
     if (key !== scope.current) return;
-    if (d?.native) setOther(d);
-    else setError("The original design changed. Open it again to see the latest version.");
+    if (d) setOther(d);
+    else setError("Could not check the latest design. Try again.");
+  }, [first.id]);
+
+  const saveName = useCallback(async (name: string, key: string) => {
+    setRenaming(true);
+    try {
+      const renamed = await saveDesign(first.id, { name });
+      if (scope.current !== key) return;
+      setDesign((d) => ({ ...d, name: renamed.name }));
+      setNaming(null);
+    } catch (e) {
+      if (scope.current === key) setError(message(e));
+    } finally {
+      if (scope.current === key) setRenaming(false);
+    }
   }, [first.id]);
 
   const save = useCallback(async (frames: boolean | "over"): Promise<number | undefined> => {
@@ -173,7 +189,8 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
     setBusy(true);
     if (frames !== false) setSaved("saving");
     try {
-      const r = await saveNativeDesigner(key, frames, frames === "over" ? otherAt : undefined);
+      const target = frames === "over" && !other?.native ? "original" : frames;
+      const r = await saveNativeDesigner(key, target, frames === "over" ? otherAt : undefined);
       if (scope.current !== key) return;
       if (!r.ok) {
         setSaved("unsaved");
@@ -185,11 +202,16 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
       setSaved(dirty.current ? "unsaved" : "saved");
       setError(null);
       setOther(undefined);
+      if (r.at && queuedName.current) {
+        const name = queuedName.current;
+        queuedName.current = null;
+        await saveName(name, key);
+      }
       return r.at ?? knownAt.current;
     } finally {
       settled(key);
     }
-  }, [conflict, otherAt, settled]);
+  }, [conflict, other, otherAt, saveName, settled]);
 
   const refresh = useCallback(async (d: Design, discard: boolean) => {
     const key = scope.current;
@@ -207,6 +229,10 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
       }
       knownAt.current = d.native.at;
       dirty.current = false;
+      if (discard) {
+        queuedName.current = null;
+        setNaming(null);
+      }
       setOther(undefined);
       setSaved("saved");
       setError(null);
@@ -234,7 +260,8 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
       }, () => undefined);
     };
     const off = onTopic("designs", readLatest);
-    if (check) readLatest();
+    // The assistant may have saved between the Mac fetching the file and this listener attaching.
+    readLatest();
     return () => { gone = true; off(); };
   }, [first.id, phase, refresh, check]);
 
@@ -273,7 +300,7 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
         setPhase("error");
         return;
       }
-      if (opened.at) knownAt.current = opened.at;
+      knownAt.current = opened.at ?? first.native?.at ?? 0;
       dirty.current = !!opened.dirty;
       setSaved(opened.dirty ? "unsaved" : "saved");
       setPending(!!opened.pending);
@@ -283,7 +310,12 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
     return () => {
       scope.current = "";
       // The bridge checks the live tab and completes any outstanding render before closing it.
+      // A quick save still in flight will ignore its reply after unmount. Only a confirmed
+      // close can finish that rename now, and only for the design this view belonged to.
+      const name = queuedName.current;
+      queuedName.current = null;
       if (sent) void closeNativeDesigner(key).then((r) => {
+        if (r.ok && name) void saveDesign(first.id, { name }, true).catch((e) => toast.error(message(e)));
         if (!r.ok && !r.changed && r.error !== "This Designer view is no longer open.") toast.error(r.error);
       });
     };
@@ -323,15 +355,19 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
   }), [first.id, conflict]);
 
   const rename = (typed: string) => {
-    setNaming(null);
+    if (renaming || phase !== "open") return;
     const name = typed.trim().slice(0, DESIGN_LIMITS.name);
-    const old = design.name;
-    if (!name || name === old) return;
-    setDesign((d) => ({ ...d, name }));
-    saveDesign(design.id, { name }).catch((e) => {
-      setDesign((d) => ({ ...d, name: old }));
-      setError(message(e));
-    });
+    if (!name || name === design.name) {
+      queuedName.current = null;
+      setNaming(null);
+      return;
+    }
+    // A name change advances the original pages' timestamp. Commit the conversion first,
+    // including when its first autosave is already in flight.
+    if (!knownAt.current) {
+      queuedName.current = name;
+      void save(false);
+    } else void saveName(name, scope.current);
   };
 
   const exportFrames = async () => {
@@ -361,6 +397,7 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
             <span aria-hidden className="invisible col-start-1 row-start-1 truncate whitespace-pre border border-transparent px-2 py-1 text-sm">{naming ?? design.name}</span>
             <input
               value={naming ?? design.name}
+              readOnly={phase !== "open" || renaming}
               aria-label="Design name"
               title="Rename"
               maxLength={DESIGN_LIMITS.name}
@@ -384,7 +421,7 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
           void save(true).then((at) => { if (at && scope.current) onDone(); });
         }}>Done</Button>}
         <span className="text-xs text-zinc-500" aria-live="polite">
-          {saved === "unsaved" ? "Not saved" : saved === "saving" ? "Saving" : pending ? "Preparing previews…" : ""}
+          {renaming || saved === "saving" ? "Saving" : saved === "unsaved" ? "Not saved" : pending ? "Preparing previews…" : ""}
         </span>
         <Button size="sm" disabled={phase !== "open" || busy || exporting || otherAt !== undefined || (!frames && saved === "saved")} onClick={() => void exportFrames()}>
           <Download className="h-4 w-4" />
@@ -396,10 +433,14 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
       </h3>
       {other && phase === "open" && (
         <div className="flex items-center gap-3 border-b bg-background px-4 py-2 text-xs">
-          <p className="min-w-0 flex-1">This design was changed somewhere else since you opened it here (by the assistant, or on another computer).</p>
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void refresh(other, true)}>
-            Take that version
-          </Button>
+          <p className="min-w-0 flex-1">{other.native
+            ? "This design changed somewhere else while it was open here."
+            : "The original design changed before this Mac saved its copy. Keep mine replaces the original with your local edits."}</p>
+          {other.native && (
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => void refresh(other, true)}>
+              Take that version
+            </Button>
+          )}
           <Button size="sm" disabled={busy} onClick={() => void save("over")}>
             Keep mine
           </Button>

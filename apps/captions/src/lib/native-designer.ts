@@ -67,8 +67,8 @@ export const openNativeDesigner = (scope: string, opts: { designId: string; rect
 
 export const setNativeDesignerViewport = (scope: string, viewport: NativeViewport) => scoped(scope, "viewport:" + JSON.stringify(viewport));
 
-export const saveNativeDesigner = (scope: string, frames: boolean | "over", expected?: number) =>
-  scoped(scope, frames === "over" ? "save-over" : frames ? "save" : "save-quick", expected);
+export const saveNativeDesigner = (scope: string, frames: boolean | "over" | "original", expected?: number) =>
+  scoped(scope, typeof frames === "string" ? "save-" + frames : frames ? "save" : "save-quick", expected);
 
 export const reloadNativeDesigner = (scope: string, expected: number, discard: boolean) => scoped(scope, "reload", expected, discard);
 

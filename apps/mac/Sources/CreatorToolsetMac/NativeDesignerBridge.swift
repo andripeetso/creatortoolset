@@ -24,6 +24,8 @@ enum NativeDesignerAsk {
     /// `frames`: each frame is also drawn and sent as a picture (slower: when the page leaves, and before an export).
     /// `over`: also over a document saved on the server by someone else since this one was opened ("Keep mine").
     case save(frames: Bool, over: Bool)
+    /// Keep a recovered working copy over the original pages the person just reviewed.
+    case saveOriginal
     /// Takes the server's document in place of the one open here, whose unsaved changes go.
     case reload
     case close
@@ -32,7 +34,7 @@ enum NativeDesignerAsk {
 func isNativeDesignerAsk(_ ask: String) -> Bool {
     switch ask {
     case "native-designer:status", "native-designer:save", "native-designer:save-quick", "native-designer:save-over",
-         "native-designer:reload", "native-designer:close": return true
+         "native-designer:save-original", "native-designer:reload", "native-designer:close": return true
     default: return ["open", "viewport", "session"].contains { ask.hasPrefix("native-designer:\($0):") }
     }
 }
@@ -74,6 +76,7 @@ func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
     case "native-designer:save": return .save(frames: true, over: false)
     case "native-designer:save-quick": return .save(frames: false, over: false)
     case "native-designer:save-over": return .save(frames: true, over: true)
+    case "native-designer:save-original": return .saveOriginal
     case "native-designer:reload": return .reload
     case "native-designer:close": return .close
     default: break
@@ -195,9 +198,9 @@ final class NativeDesignerBridge {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         guard let copy = files.first(where: { $0.pathExtension == "figcraft" }) else { return nil }
         let sent = (try? Data(contentsOf: sentFile(in: folder))).flatMap { try? JSONDecoder().decode(Sent.self, from: $0) }
-        // a copy whose time cannot be read is kept: never thrown away on a guess
-        let written = modified(copy)
-        if written == nil || unsent(copyModified: written, sentModified: sent.map { Date(timeIntervalSince1970: $0.modified) }) { return (copy, sent) }
+        // Compare in the stored time base. Converting the saved seconds back to Date can round
+        // down and make an unchanged copy look like a newer edit on the next open.
+        guard let written = modified(copy), let sent, written.timeIntervalSince1970 <= sent.modified else { return (copy, sent) }
         try? FileManager.default.removeItem(at: copy)
         try? FileManager.default.removeItem(at: sentFile(in: folder))
         return nil
@@ -264,8 +267,14 @@ final class NativeDesignerBridge {
         guard scope == activeScope else { return invalid }
         switch ask {
         case .save(let frames, let over):
-            if over && expected == nil { return ["ok": false, "changed": true, "error": "Check the other version first."] }
-            return await saveNow(frames: frames, replacing: over ? expected : nil)
+            guard over else { return await saveNow(frames: frames) }
+            guard let expected, expected > 0 else { return ["ok": false, "changed": true, "error": "Check the other version first."] }
+            return await saveNow(frames: frames, replacing: (at: expected, source: nil))
+        case .saveOriginal:
+            guard let expected, expected > 0, (activeAt ?? 0) == 0 else {
+                return ["ok": false, "changed": true, "error": "Check the original design first."]
+            }
+            return await saveNow(frames: true, replacing: (at: 0, source: expected))
         case .reload:
             return await reload(discard: discard, expected: expected)
         case .close:
@@ -490,7 +499,7 @@ final class NativeDesignerBridge {
         return bytes <= 5_000_000 || sinceLast >= 60
     }
 
-    private func saveNow(frames: Bool, replacing: Double? = nil) async -> [String: Any] {
+    private func saveNow(frames: Bool, replacing: (at: Double, source: Double?)? = nil) async -> [String: Any] {
         guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
             return ["ok": false, "error": "No design is open in the Designer."]
         }
@@ -522,8 +531,8 @@ final class NativeDesignerBridge {
                 lastSendFailed = true
                 let bytes = try await Task.detached { try Data(contentsOf: doc) }.value
                 guard Self.modified(doc) == written else { throw NativeEditorRPCError.remoteError("The design changed while saving. Trying again.") }
-                let since = Int64(replacing ?? activeAt ?? 0)
-                let source = since == 0 ? "&source=\(Int64(sourceAt ?? 0))" : ""
+                let since = Int64(replacing?.at ?? activeAt ?? 0)
+                let source = since == 0 ? "&source=\(Int64(replacing?.source ?? sourceAt ?? 0))" : ""
                 let saved = try await site.putBytes("/api/designs/\(designId)/native?since=\(since)\(source)", bytes)
                 guard let info = try JSONSerialization.jsonObject(with: saved) as? [String: Any],
                       let kept = info["native"] as? [String: Any], let at = kept["at"] as? Double, generation == gen else {

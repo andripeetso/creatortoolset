@@ -310,6 +310,49 @@ final class NativeDesignerBridgeTests: XCTestCase {
     }
 
     @MainActor
+    func testRecoveredConversionOnlyReplacesTheConfirmedOriginal() async throws {
+        let root = testFolder("designer-recovery")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = FakeSite()
+        fake.answer = { request in
+            if request.method == "GET" { return (200, #"{"id":"\#(self.design)","name":"Renamed","updatedAt":1100}"#) }
+            // The assistant changed the original again after the first warning.
+            guard request.path.hasSuffix("/native?since=0&source=1200") else { return (409, "{}") }
+            return (200, #"{"native":{"at":1300,"revision":"00000000-0000-4000-8000-000000000009","frames":[]}}"#)
+        }
+        let folder = NativeDesignerBridge.workFolder(base: fake.url, designId: design, root: root)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("local edits".utf8).write(to: folder.appendingPathComponent("Slide.figcraft"))
+        NativeDesignerBridge.writeSent(.init(modified: 0, at: nil, source: 1000), in: folder)
+        let designer = Designer()
+        let control = MockControlServer(token: "test") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "test")
+        func request(_ action: String, _ expected: Int? = nil) async -> [String: Any] {
+            var body: [String: Any] = ["scope": "current", "action": action]
+            body["expected"] = expected
+            let data = try! JSONSerialization.data(withJSONObject: body)
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        let opened = await request(#"open:{"designId":"\#(design)","rect":\#(rect)}"#, 1100)
+        XCTAssertEqual(opened["dirty"] as? Bool, true, "\(opened)")
+        let automatic = await request("save-quick")
+        XCTAssertEqual(automatic["changed"] as? Bool, true)
+        XCTAssertTrue(fake.requests.contains { $0.path.hasSuffix("/native?since=0&source=1000") })
+        let stale = await request("save-original", 1100)
+        XCTAssertEqual(stale["changed"] as? Bool, true)
+        XCTAssertEqual(NativeDesignerBridge.unsentCopy(in: folder)?.sent?.source, 1000)
+        let recovered = await request("save-original", 1200)
+        XCTAssertEqual(recovered["at"] as? Double, 1300)
+        XCTAssertFalse(bridge.isDirty)
+        let closed = await request("close")
+        XCTAssertEqual(closed["ok"] as? Bool, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    @MainActor
     func testCloseAndReloadCheckTheLiveTabAndKeepItOnFailure() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
