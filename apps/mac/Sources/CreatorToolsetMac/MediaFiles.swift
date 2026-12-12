@@ -68,6 +68,8 @@ enum MediaFiles {
     /// playing its original), so the pick is the grant. Only that server's page may read it (`picks`).
     static func grantPicked(_ urls: [URL], server: String) {
         for url in urls { add(url.path, server: server) }
+        // The viewer may have just asked for access. Retire its cached denial before the page checks again.
+        if !urls.isEmpty { Places.shared.dropAnswers() }
     }
 
     /// A recording thrown away: the read of its own files, given when it was sent to the Editor, goes for every server.

@@ -71,6 +71,11 @@ final class RevealTests: XCTestCase {
         XCTAssertNil(Reveal.check("Footage/Day 1/A001.MOV", anyFile: false))   // relative
     }
 
+    func testUnresolvedLocationDoesNotReportTheFileMissing() async {
+        let answer = await Reveal.answer(nil, anyFile: false)
+        XCTAssertTrue((answer["problem"] as? String)?.contains("try again") == true)
+    }
+
     func testTheServerOnThisMacNamesAnyExistingFile() {
         XCTAssertNotNil(Reveal.check(path("secret.txt"), anyFile: true))
         XCTAssertNil(Reveal.check(path("gone.MOV"), anyFile: true))

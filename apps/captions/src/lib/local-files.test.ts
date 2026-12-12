@@ -78,7 +78,10 @@ describe("what the Mac app says of a file", () => {
     let ok = false;
     vi.stubGlobal("document", { documentElement: { dataset: { macDevice: "mac1" } } });
     vi.stubGlobal("fetch", async (url: string) => ({ ok: url === "/api/devices/storage?all=1", json: async () => ({ folders: [
-      { id: "f1", origin: { host: "mac1", path: "/Volumes/X/FOOTAGE" } }, { id: "f2", origin: { host: "pc2", path: "/Volumes/X/OTHER" } }] }) }));
+      { id: "f1", origin: { host: "mac1", path: "/Volumes/X/FOOTAGE" } },
+      { id: "f2", origin: { host: "pc2", path: "/Volumes/X/FOOTAGE" } },
+      { id: "f3", origin: { host: "mac1", path: "/Volumes/X/FOO" } },
+    ] }) }));
     vi.stubGlobal("window", { webkit: { messageHandlers: { mediaAccess: { postMessage: async (b: Record<string, unknown>) => {
       asked.push(b);
       if (b.folderGrant) return { granted: (ok = true) };

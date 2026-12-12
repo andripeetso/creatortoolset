@@ -157,8 +157,10 @@ enum Reveal {
 
     /// Shows the file selected in Finder; the reply is { ok } or { problem }. The file is looked at off the main thread.
     @MainActor static func answer(_ path: String?, anyFile: Bool) async -> [String: Any] {
+        // A server lookup can time out before it names the file. Its absence on disk hasn't been established.
+        guard let path else { return ["problem": "Could not locate the file. Check your connection and try again."] }
         let real = await withCheckedContinuation { c in
-            DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: path.flatMap { check($0, anyFile: anyFile) }) }
+            DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: check(path, anyFile: anyFile)) }
         }
         guard let real else { return ["problem": problem] }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: real)])

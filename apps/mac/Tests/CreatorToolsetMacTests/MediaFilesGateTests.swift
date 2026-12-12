@@ -73,6 +73,16 @@ final class MediaFilesGateTests: XCTestCase {
         XCTAssertEqual(MediaFiles.placeState(root.appendingPathComponent("Footage/b.mov").path, server: s, places: places).state, "not_here")
     }
 
+    func testPickingOnePhotoAllowsThatFileOnlyOnTheCurrentServer() throws {
+        let photo = root.appendingPathComponent("Footage/photo.jpg")
+        try Data("x".utf8).write(to: photo)
+        XCTAssertEqual(MediaFiles.placeState(photo.path, server: "a.test", places: places).state, "not_granted")
+        MediaFiles.grantPicked([photo], server: "a.test")
+        XCTAssertEqual(MediaFiles.placeState(photo.path, server: "a.test", places: places).state, "here")
+        XCTAssertEqual(MediaFiles.placeState(photo.path, server: "b.test", places: places).state, "not_granted")
+        XCTAssertEqual(MediaFiles.placeState(file, server: "a.test", places: places).state, "not_granted")
+    }
+
     func testPickedFolderNeedsNoOK() {
         MediaFiles.add(root.path, server: "s")   // an open panel or a drop on this Mac
         MediaFiles.setServerFolders([.init(id: "f1", path: footage, workspaces: ["*"], use: "media")], server: "s")

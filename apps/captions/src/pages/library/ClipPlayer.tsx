@@ -4,11 +4,11 @@ import { ChevronLeft, ChevronRight, Download, Loader2, Volume2 } from "lucide-re
 import { hostsOriginals, hostsProxies, type AssetCard, type AssetDetail, type LibraryUpload } from "@contracts/library";
 import type { PlaceCheck } from "@contracts/places";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useAuth } from "@/lib/auth";
 import { awayLine, pickSource, proxySource, useHere, type Source } from "@/lib/here";
 import { listLibraries } from "@/lib/library";
-import { askMediaFolder } from "@/lib/local-files";
+import { askMediaFolder, commonFolder } from "@/lib/local-files";
 import { localThumb } from "@/lib/local-thumbs";
 import { macPlaces, placesConnect } from "@/lib/thisMac";
 import { placeLine } from "@/lib/wording";
@@ -388,23 +388,65 @@ export function ClipPlayer({
 /** How often an original on this computer is tried again before the player says it didn't open (with no proxy to play). */
 const ORIGINAL_TRIES = 3;
 
-export function FileAccess({ check, refresh }: { check?: PlaceCheck; refresh: () => Promise<unknown> }) {
-  // the original is here in a folder the page may not play from yet, or on a share that needs its login: one button
+export function FileAccess({ check, refresh, checkPhoto }: { check?: PlaceCheck; refresh: () => Promise<unknown>; checkPhoto?: (path: string) => Promise<boolean> }) {
+  // Only prompt for the photo the person opened, never another version being checked in the background.
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
-  const press = (run: () => Promise<string | null>) => async () => {
+  const [dismissed, setDismissed] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const access = check?.state === "here" && check.needs === "access" ? check : null;
+  const share = check?.state === "away" && check.needs === "connect" ? check.root : undefined;
+  const press = async (run: () => Promise<void>) => {
     setBusy(true);
     setProblem("");
     try {
-      const failed = await run();
-      if (failed) return setProblem(failed);
-      await refresh();
+      await run();
     } finally {
       setBusy(false);
     }
   };
-  const access = check?.state === "here" && check.needs === "access" ? check : null;
-  const share = check?.state === "away" && check.needs === "connect" ? check.root : undefined;
+  const picked = async () => {
+    if (access && checkPhoto) {
+      if (!(await checkPhoto(access.path))) setProblem("This photo still needs access. Choose the file shown above or a folder that contains it.");
+    } else await refresh();
+  };
+  const chooseFolder = () => press(async () => {
+    if (!access) return;
+    const start = checkPhoto ? commonFolder([access.path]) : access.folder;
+    if ((await askMediaFolder(start)).length) await picked();
+  });
+  if (access && checkPhoto) {
+    return (
+      <>
+        <Button size="sm" variant="outline" className="h-7" onClick={() => setDismissed(false)}>Allow access</Button>
+        <Dialog open={!dismissed} onOpenChange={(open) => setDismissed(!open)}>
+          <DialogContent data-player>
+            <DialogHeader>
+              <DialogTitle>Allow access to this photo?</DialogTitle>
+              <DialogDescription>
+                Choose this file to let the library open just this photo on your Mac, or allow access to all media in a folder, including future files.
+              </DialogDescription>
+            </DialogHeader>
+            <p className="max-h-32 select-text overflow-auto break-all rounded-md bg-muted p-3 text-sm">{access.path}</p>
+            {problem && <p role="alert" className="text-sm text-destructive">{problem}</p>}
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => setDismissed(true)}>Not now</Button>
+              <Button variant="outline" disabled={busy} onClick={chooseFolder}>
+                Allow folder
+              </Button>
+              {/* The Mac grants the exact file in its open panel. The page never reads or uploads the selection. */}
+              <input ref={input} type="file" accept="image/*" hidden onChange={(e) => {
+                if (!e.currentTarget.files?.length) return;
+                e.currentTarget.value = "";
+                void press(picked);
+              }} />
+              <Button disabled={busy} onClick={() => input.current?.click()}>Choose photo</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </>
+    );
+  }
   // in the side panel by where the clip is, never over the picture (owner, 2026-11-23)
   return (access || share) && (
     <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
@@ -415,13 +457,17 @@ export function FileAccess({ check, refresh }: { check?: PlaceCheck; refresh: ()
           className="h-7"
           disabled={busy}
           title={`Allow access to ${access.root?.name ?? access.folder.split("/").filter(Boolean).pop() ?? access.folder}`}
-          onClick={press(() => askMediaFolder(access.folder).then(() => null))}
+          onClick={chooseFolder}
         >
           Allow folder
         </Button>
       )}
       {share && (
-        <Button size="sm" variant="outline" className="h-7" disabled={busy} onClick={press(() => placesConnect(share.key).then((r) => ("ok" in r ? null : `Could not connect ${share.name}`), () => `Could not connect ${share.name}`))}>
+        <Button size="sm" variant="outline" className="h-7" disabled={busy} onClick={() => press(async () => {
+          const result = await placesConnect(share.key).catch(() => null);
+          if (result && "ok" in result) await refresh();
+          else setProblem(`Could not connect ${share.name}`);
+        })}>
           Connect
         </Button>
       )}

@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AssetCard } from "@contracts/library";
 import { PLACES_MAX, type PlaceCheck, type RootLabel } from "@contracts/places";
-import { allowOwnFolders } from "@/lib/local-files";
+import { allowOwnFolders, localMediaUrl, placesState } from "@/lib/local-files";
 import { macPlaces, placesCheck } from "@/lib/thisMac";
 
 /** Each version's answer from this computer; a version it said nothing about is left out. */
@@ -79,10 +79,20 @@ async function check(libraries: string[], ids: string[]): Promise<Here> {
     return out;
   };
   const out = await askAll(libraries, ids);
-  const blocked = Object.entries(out).filter(([, c]) => c.state === "here" && "needs" in c && c.needs === "access").map(([id]) => id);
-  if (blocked.length && (await allowOwnFolders())) {
-    const retried = await askAll(libraries, blocked);
-    for (const [id, c] of Object.entries(retried)) out[id] = c;
+  const blocked = Object.entries(out).flatMap(([id, c]) => c.state === "here" && c.needs === "access" ? [{ id, path: c.path }] : []);
+  if (blocked.length) {
+    // A location check can still have the answer from before the person chose a file.
+    // Ask the Mac about those exact paths, including copies outside the configured folders.
+    const paths = blocked.map((b) => b.path);
+    const live = await placesState(paths);
+    if (live) {
+      for (const { id, path } of blocked) {
+        if (live.states[path] === "here") out[id] = { state: "here", path, url: localMediaUrl(path), cached: out[id]?.cached, proxyPath: out[id]?.proxyPath };
+      }
+    } else if (await allowOwnFolders(paths)) {
+      const retried = await askAll(libraries, blocked.map((b) => b.id));
+      for (const [id, c] of Object.entries(retried)) out[id] = c;
+    }
   }
   return out;
 }

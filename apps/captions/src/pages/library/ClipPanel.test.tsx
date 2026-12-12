@@ -136,9 +136,10 @@ describe("the Location menu", () => {
     const path = "/Volumes/footage/Blurred/photo.jpg";
     server.detail = { ...detail, ...photo, sourcePath: path };
     mac.v2 = { state: "here", path, needs: "access", folder: "/Volumes/footage" };
-    const access = vi.fn(async () => {
+    const access = vi.fn(async (m: unknown) => {
+      if (!(m as { ask?: string }).ask) return { states: { [path]: "not_granted" } };
       mac.v2 = { state: "here", path, url: "ctlocal://media/photo" };
-      return { granted: ["/Volumes/footage"] };
+      return { granted: ["/Volumes/footage/Blurred"] };
     });
     handlers.mediaAccess = { postMessage: access };
     await open(false, false, photo);
@@ -148,7 +149,7 @@ describe("the Location menu", () => {
     expect(row("Location")?.textContent).toContain("Needs your OK");
     const allow = [...document.querySelectorAll("button")].find((b) => b.textContent === "Allow folder")!;
     await act(async () => allow.click());
-    expect(access).toHaveBeenCalledWith({ ask: "/Volumes/footage" });
+    expect(access).toHaveBeenCalledWith({ ask: "/Volumes/footage/Blurred" });
     expect(source()).toBe("ctlocal://media/photo");
     expect(row("Location")?.textContent).toContain("On this computer");
     await press("Show blurred in Finder");
@@ -238,11 +239,11 @@ describe("Show in Finder and action bar", () => {
     expect(asks.map((m) => JSON.parse(m))).toEqual([{ library: "lib", asset: "a1", version: "v2" }]);
   });
 
-  it.each(["here", "not_granted"])("checks this Mac's verified photo path when the slower lookup has no answer (%s)", async (state) => {
+  it.each(["here", "not_granted", "needs_ok"])("checks this Mac's verified photo path when the slower lookup has no answer (%s)", async (state) => {
     const path = "/Volumes/footage/Blurred/photo.jpg";
     server.detail = new Promise(() => {});
     server.where.v2 = {
-      versionId: "v2", word: { word: "here" },
+      versionId: "v2", word: { word: state === "needs_ok" ? "needs_ok" : "here" },
       computers: [
         { device: "another", original: { path: "/other/photo.jpg", state: "verified" } },
         { device: "dev_mine", original: { path, state: "verified" } },
@@ -256,7 +257,7 @@ describe("Show in Finder and action bar", () => {
     expect(access).toHaveBeenCalledWith({ placesState: { paths: [path] } });
     const img = document.querySelector('[aria-label="Show on the whole screen"] img')!;
     expect(img.getAttribute("src")).toBe(state === "here" ? localMediaUrl(path) : photo.thumbUrl);
-    expect(!!button("Allow folder")).toBe(state === "not_granted");
+    expect(!!button("Allow folder")).toBe(state !== "here");
     expect(button("Show in Finder")).toBeDefined();
     const menu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
     const blockMenu = (e: MouseEvent) => e.preventDefault();
@@ -264,6 +265,41 @@ describe("Show in Finder and action bar", () => {
     img.dispatchEvent(menu);
     document.removeEventListener("contextmenu", blockMenu);
     expect(menu.defaultPrevented).toBe(false);
+    if (state !== "here") {
+      access.mockResolvedValue({ states: { [path]: "here" } });
+      await choosePhoto();
+      expect(button("Choose photo")).toBeUndefined();
+      expect(row("Location")?.textContent).toContain("On this computer");
+      expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe(localMediaUrl(path));
+    }
+  });
+
+  async function choosePhoto() {
+    const input = document.querySelector<HTMLInputElement>('input[type="file"][accept="image/*"]')!;
+    Object.defineProperty(input, "files", { configurable: true, value: [new File([], "photo.jpg")] });
+    await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+  }
+
+  it("asks for the open photo only, respects Not now and rechecks a file pick despite a cached denial", async () => {
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = { ...detail, ...photo };
+    mac.v2 = { state: "here", path, needs: "access", folder: "/Volumes/footage" };
+    const access = vi.fn(async () => ({ states: { [path]: "not_granted" } }));
+    handlers.mediaAccess = { postMessage: access };
+    await open(false, false, photo);
+    expect(button("Choose photo")!.closest('[role="dialog"]')?.textContent).toContain(path);
+    await act(async () => button("Not now")!.click());
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(button("Choose photo")).toBeUndefined();
+    await act(async () => button("Allow access")!.click());
+    await choosePhoto();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("still needs access");
+    access.mockResolvedValue({ states: { [path]: "here" } });
+    await choosePhoto();
+    expect(button("Allow access")).toBeUndefined();
+    expect(row("Location")?.textContent).toContain("On this computer");
+    expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe(localMediaUrl(path));
+    for (const call of access.mock.calls) expect(call).toEqual([{ placesState: { paths: [path] } }]);
   });
 
   it("drops the Finder action when the live check finds the photo gone", async () => {

@@ -117,7 +117,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       setLocation({ versionId, word });
       // The location response already names this Mac's copy. Check it locally while the full
       // lookup (account, mounted drives, other versions and offline files) is still in flight.
-      if (a.kind !== "image" || !device || !localMediaFiles() || word.word !== "here") return;
+      if (a.kind !== "image" || !device || !localMediaFiles() || (word.word !== "here" && word.word !== "needs_ok")) return;
       const file = row.computers.find((c) => c.device === device)?.original;
       if (file?.state !== "verified") return;
       const { path } = file;
@@ -271,6 +271,19 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const showOriginal = !!filmed && shown === "original";
   const selectedId = showOriginal ? filmed.id : a.versionId;
   const selectedCheck = showOriginal ? here?.[selectedId] : check;
+  const checkPhoto = async (path: string) => {
+    if (here?.[selectedId]) {
+      const fresh = (await again())[selectedId];
+      if (fresh) return fresh.state === "here" && !!fresh.url;
+    }
+    // A verified location can be the only answer, even after a pick. Check it again on
+    // this Mac without waiting for another server lookup or opening a different version.
+    if (selectedId !== a.versionId || (await placesState([path]))?.states[path] !== "here") return false;
+    setLocation((old) => old?.versionId === selectedId
+      ? { ...old, photo: { state: "here", path, url: localMediaUrl(path) } }
+      : old);
+    return true;
+  };
   const showProxy = !!proxy && shown === "proxy";
   const own = detail?.sourcePath ?? (check?.state === "here" && check.url ? check.path : undefined);
   const path = showOriginal ? filmed.path : own;
@@ -366,9 +379,11 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // This Mac's server is this computer: what it holds is here
   const server = kind === "mac" ? placeLine({ word: "here" }) : WORDS.server;
   // where the shown file is: the proxy on this computer or on the server, else the original's place
-  const effectivePlace = selectedCheck?.state === "here" && selectedCheck.needs === "access" && !showProxy
-    ? ({ word: "needs_ok" } as const)
-    : !showProxy && currentHere && placeWord?.word !== "needs_ok" ? ({ word: "here" } as const) : placeWord;
+  let effectivePlace = placeWord;
+  if (!showProxy && selectedCheck?.state === "here") {
+    if (selectedCheck.needs === "access") effectivePlace = { word: "needs_ok" };
+    else if (a.kind === "image" || placeWord?.word !== "needs_ok") effectivePlace = { word: "here" };
+  }
   const whereLine = showProxy
     ? (proxy.url.startsWith("/api/") ? server : placeLine({ word: "here" }))
     : away ?? (effectivePlace ? placeLine(effectivePlace) : (filesHere[0]?.path ?? server));
@@ -525,7 +540,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
           The file was moved or renamed, or its drive isn't connected.
         </p>
       )}
-      {a.kind === "image" ? <FileAccess key={selectedId} check={selectedCheck} refresh={again} /> : <div ref={setPlayerButtons} className="empty:hidden" />}
+      {a.kind === "image" ? <FileAccess key={selectedId} check={selectedCheck} refresh={again} checkPhoto={checkPhoto} /> : <div ref={setPlayerButtons} className="empty:hidden" />}
       <Locate libraryId={libraryId} versionId={a.versionId} missing={a.state === "missing"} onMac={!!a.onMac} />
     </div>
   );

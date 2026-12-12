@@ -757,7 +757,7 @@ extension AppWebView {
         panel.directoryURL = URL(fileURLWithPath: MediaFiles.nearestExisting(start.hasPrefix("/") ? start : "/"), isDirectory: true)
         // one panel for every ask (Show in Finder, a clip or an edit playing its original), so it says what Allow does
         panel.title = "Original files"
-        panel.message = "Choose the folder with your original videos. Asked once for each folder: after Allow, the videos in it play here and Show in Finder opens them. Creator Toolset only reads video and sound files in the folder you choose."
+        panel.message = "Choose the folder containing your files. Creator Toolset will be able to read photos, videos and audio in this folder and its subfolders, including files you add later."
         panel.prompt = "Allow"
         panel.beginSheetModal(for: window) { [weak self] answer in
             self?.mediaPanelOpen = false

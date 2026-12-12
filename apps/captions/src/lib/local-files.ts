@@ -142,7 +142,8 @@ export async function placesState(paths: string[]): Promise<PathStates | null> {
     return { states: a.states as PathStates["states"], disks: (a.disks && typeof a.disks === "object" ? a.disks : {}) as PathStates["disks"] };
   };
   const said = await ask();
-  return said && Object.values(said.states).includes("needs_ok") && (await allowOwnFolders()) ? ask() : said;
+  const blocked = said && paths.filter((p) => said.states[p] === "needs_ok");
+  return blocked?.length && (await allowOwnFolders(blocked)) ? ask() : said;
 }
 
 export type ReviewCacheAnswer =
@@ -177,24 +178,29 @@ export async function requestReviewCache(
   return null;
 }
 
-let own: { at: number; p: Promise<boolean> } | null = null;
+let own: { key: string; at: number; p: Promise<boolean> } | null = null;
 /**
  * The Settings → Folders folders his account set for this Mac are his own: they play here with no second OK (owner,
  * 2026-11-21: "local files on my Mac should always be played locally"). Calls at once share one ask; one that allowed
- * nothing (the Mac hasn't read the folder list yet) is asked again on the next call, one that allowed some not for 30 s.
+ * nothing (the Mac hasn't read the folder list yet) is asked again on the next call. Only ask for folders covering
+ * the files in question. A linked copy can be outside every folder in setup.
  */
-export function allowOwnFolders(): Promise<boolean> {
+export function allowOwnFolders(paths: string[]): Promise<boolean> {
   const me = typeof document === "undefined" ? undefined : document.documentElement.dataset.macDevice;
   if (!me) return Promise.resolve(false);
-  if (own && Date.now() - own.at < 30_000) return own.p;
+  const key = JSON.stringify([me, paths]);
+  if (own?.key === key && Date.now() - own.at < 30_000) return own.p;
   const p = (async () => {
     const r = await fetch("/api/devices/storage?all=1").catch(() => null);
     const view = r?.ok ? ((await r.json().catch(() => null)) as { folders?: { id: string; origin: { host: string; path: string } }[] } | null) : null;
     let any = false;
-    for (const f of view?.folders ?? []) if (f.origin?.host === me && (await folderGrant(f.origin.path, f.id))) any = true;
+    for (const f of view?.folders ?? []) {
+      if (f.origin?.host !== me || !paths.some((path) => allGranted([path], [f.origin.path]))) continue;
+      if (await folderGrant(f.origin.path, f.id)) any = true;
+    }
     return any;
   })();
-  const mine = (own = { at: Date.now(), p });
+  const mine = (own = { key, at: Date.now(), p });
   void p.then((any) => { if (!any && own === mine) own = null; });
   return p;
 }
