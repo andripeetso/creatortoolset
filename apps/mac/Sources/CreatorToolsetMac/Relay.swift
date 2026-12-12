@@ -199,6 +199,7 @@ final class RelayRunner {
     private let work: URL
     private let completions: BackgroundCompletions
     private let replies: PendingReplies
+    private var stoppedReplies: [String] = [] // owned by the poll loop
     private let slots = DispatchSemaphore(value: RelayRunner.slotCount)
     private let lock = NSLock()
     private var stopped = false
@@ -372,6 +373,23 @@ final class RelayRunner {
                 slots.signal()
                 return
             }
+            if (200..<300).contains(reply.status) { stoppedReplies.removeAll() }
+            if reply.status == 200,
+               let data = try? JSONSerialization.jsonObject(with: reply.data) as? [String: Any],
+               let stops = data["stopJobs"] as? [[String: String]] {
+                for item in stops {
+                    guard let id = item["id"], let key = item["jobKey"] else { continue }
+                    do {
+                        try AssistantJobs(work: work, base: api.base, token: api.token, key: key, request: id).stop()
+                        stoppedReplies.append(id)
+                    } catch {
+                        publish { $0.lastError = "Could not stop the command. Retrying." }
+                    }
+                }
+                slots.signal()
+                if stoppedReplies.count != stops.count { sleepUnlessStopped(2) }
+                continue
+            }
             if reply.status == 200, let req = RelayRequest(json: reply.data) {
                 if req.timeoutMs == 0 { replies.start(req.id) }
                 DispatchQueue.global(qos: .utility).async { [self] in job(req) }   // job() releases the slot
@@ -476,7 +494,9 @@ final class RelayRunner {
         // when one of its steps waits, before the worker ever claimed (Worker.swift)
         // `sessions`: this app keeps an assistant chat's session for every CLI it runs, not Claude's alone
         // `background`: this app keeps a chat's run past its reply for work the AI left running (LiveRun)
-        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion, "sessions": true, "background": true, "activeReplies": replies.active]
+        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion, "sessions": true, "background": true, "activeReplies": replies.active, "stoppedReplies": stoppedReplies]
+        let refused = replies.refused
+        if !refused.isEmpty { body["refusedReplies"] = refused }
         if let kinds { body["editor"] = kinds }
         return body
     }
@@ -666,7 +686,14 @@ final class RelayRunner {
     }
 
     private func postReply(_ id: String, _ route: String, _ body: [String: Any]) -> Int? {
-        let status = try? api.call("POST", "/api/devices/relay/\(id)/\(route)", body, timeout: 15).status
+        let path = "/api/devices/relay/\(id)/\(route)"
+        var status = try? api.call("POST", path, body, timeout: 15).status
+        if status == 413, route == "done", let text = body["text"] as? String,
+           let file = replies.saveOversizedAnswer(id, text: text) {
+            var short = body
+            short["text"] = "The full answer was too large to send. I saved it on your computer at \(file.path)"
+            status = try? api.call("POST", path, short, timeout: 15).status
+        }
         replies.acknowledge(id, status)
         return status
     }
@@ -748,7 +775,7 @@ final class RelayRunner {
                 req.workdir = URL(fileURLWithPath: realPath(folder.path))
                 if req.asks { req.permissionMode = effectivePermissionMode(req) { consent.hasChatConsent } }
             }
-            let jobs = AssistantJobs(work: work, base: api.base, token: api.token, key: req.jobKey)
+            let jobs = AssistantJobs(work: work, base: api.base, token: api.token, key: req.jobKey, request: req.id)
             if req.asks, let script = Bundle.main.url(forResource: "assistant-job", withExtension: "py") {
                 req.user = jobs.instructions(script: script) + "\n\n" + req.user
             }
@@ -756,7 +783,7 @@ final class RelayRunner {
             let turn = LiveRun.Turn(send: { [self] text in
                 // a blip is not a stop: the next post carries the whole text anyway
                 guard let reply = try? api.call("POST", "\(base)/text", ["text": text]) else { return true }
-                if reply.status == 404 { jobs.stop(); return false }
+                if reply.status == 404 { try? jobs.stop(); return false }
                 return true
             }, step: { [self] label in
                 _ = try? api.call("POST", "\(base)/step", ["label": Self.progressLabel(label)])
@@ -771,7 +798,7 @@ final class RelayRunner {
                     "ask_id": question.id, "tool": question.tool, "description": String(question.description.prefix(300)),
                     "reason": String(question.reason.prefix(300)), "detail": question.detail,
                 ], timeout: 30) else { return nil }
-                if reply.status == 404 { jobs.stop(); return "gone" }
+                if reply.status == 404 { try? jobs.stop(); return "gone" }
                 guard reply.status == 200, let obj = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any] else { return nil }
                 return obj["status"] as? String
             })

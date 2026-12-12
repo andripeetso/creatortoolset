@@ -1225,6 +1225,8 @@ struct CodexStream: RunStream {
     // Only the current event format has turn boundaries. Older streams have no such marker.
     private enum Turn { case legacy, running, completed, failed }
     private var turn: Turn = .legacy
+    private var commands: Set<String> = []
+    private var commandFailed = false
     private var error = ""
     private var total: [String: Any] = [:]
     /// the thread the run is in (thread.started), kept by Codex for a chat's next turn
@@ -1247,15 +1249,22 @@ struct CodexStream: RunStream {
                 // Send only fixed activity names. Commands, arguments, searches and results stay local.
                 if type == "item.started" {
                     switch kind {
-                    case "command_execution": return [.step("Running a command")]
+                    case "command_execution":
+                        if let id = item["id"] as? String { commands.insert(id) }
+                        return [.step("Running a command")]
                     case "web_search": return [.step("Searching the web")]
                     case "file_change": return [.step("Editing files")]
                     case "mcp_tool_call" where item["server"] as? String != "creator-toolset": return [.step("Using a tool")]
                     default: break  // the app already reports its own tools
                     }
                 }
-                if type == "item.completed", kind == "command_execution", let code = item["exit_code"] as? Int {
-                    return [.step(code == 0 ? "Command finished" : "Command failed")]
+                if type == "item.completed", kind == "command_execution" {
+                    if let id = item["id"] as? String { commands.remove(id) }
+                    guard let code = item["exit_code"] as? Int else { return [] }
+                    commandFailed = commandFailed || code != 0
+                    guard commands.isEmpty else { return [] }
+                    defer { commandFailed = false }
+                    return [.step(commandFailed ? "Command failed" : "Command finished")]
                 }
                 guard kind == "agent_message", let said = nonEmpty(item["text"] as? String) else { return [] }
                 text = said

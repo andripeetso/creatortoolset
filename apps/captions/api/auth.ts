@@ -170,9 +170,14 @@ function jobOf(authorization: string | undefined): Job | undefined {
   return job && job.expires > Date.now() ? job : undefined;
 }
 
+// Expired credentials cannot authorize a call. Keep the hash of a recoverable
+// turn so only its authenticated relay can renew it when it reconnects.
+let recoverable: ((job: Job) => boolean) | undefined;
+export function onRecoverableJob(check: (job: Job) => boolean): void { recoverable = check; }
+
 export function mintJobToken(username: string, turn: string): string {
   const now = Date.now();
-  for (const [k, v] of allJobs()) if (v.expires <= now) dropJob(k);
+  for (const [k, v] of allJobs()) if (v.expires <= now && !recoverable?.(v)) dropJob(k);
   const token = `ctj_${randomBytes(24).toString("hex")}`;
   setJob(jobKey(`Bearer ${token}`)!, { username, turn, expires: now + JOB_TOKEN_MS });
   return token;

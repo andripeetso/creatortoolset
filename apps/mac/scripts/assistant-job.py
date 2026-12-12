@@ -21,6 +21,23 @@ def stamp(path):
     return [info.st_ino, info.st_size, info.st_mtime_ns] if path.is_file() and info.st_size else None
 
 
+def stop_group(proc):
+    # The leader can exit immediately while an encoder it started is still
+    # writing. Keep the output lock until every member of this group is gone.
+    deadline = time.monotonic() + 5
+    sig = signal.SIGTERM
+    while True:
+        proc.poll()  # reap the leader so it cannot keep an empty group alive
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return proc.wait()
+        if sig == signal.SIGKILL:
+            deadline = float("inf")
+        sig = signal.SIGKILL if time.monotonic() >= deadline else 0
+        time.sleep(0.05)
+
+
 def main(args):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
@@ -78,7 +95,11 @@ def main(args):
             for fd in (0, 1, 2):
                 os.dup2(null.fileno(), fd)
         stop = stop_file(record["run"])
-        cancel = tracking / (record["run"] + ".stop") if tracking else None
+        cancel = tracking / ".stopped" if tracking else None
+        joined = stop.with_suffix(".joined")
+        if cancel and cancel.exists():
+            save("stopped", ended=time.time())
+            return 1
         try:
             with log.open("ab") as stream:
                 proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
@@ -93,24 +114,28 @@ def main(args):
                 code = proc.wait(timeout=0.5)
                 break
             except subprocess.TimeoutExpired:
-                if not (stop.exists() or (cancel and cancel.exists())):
+                cancelled = stop.exists() or (cancel and cancel.exists())
+                # A resumed pass can be stopped even after its observer goes
+                # away. Only accept an attempt in this same brief.
+                if not cancelled and tracking and joined.exists():
+                    try:
+                        attempt = joined.read_text()
+                        if attempt and Path(attempt).name == attempt and attempt != "..":
+                            cancelled = (tracking.parent / attempt / ".stopped").exists()
+                    except OSError:
+                        pass
+                if not cancelled:
                     continue
                 # Signal only our own unreaped child group, never a PID from a file.
                 stopped = True
-                os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    code = proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    code = proc.wait()
+                code = stop_group(proc)
                 break
         files = {p: stamp(Path(p)) for p in outputs}
         missing = [p for p in outputs if files[p] is None or files[p] == before[p]]
         state = "stopped" if stopped else "failed" if code else "outputs missing or unchanged" if missing else "completed"
         save(state, exitCode=code, ended=time.time(), files=files, unverified=missing)
         stop.unlink(missing_ok=True)
-        if cancel:
-            cancel.unlink(missing_ok=True)
+        joined.unlink(missing_ok=True)
         return 0 if state == "completed" else 1
 
     # All three processes hold the same file description. If even the supervisor
@@ -123,6 +148,12 @@ def main(args):
             record = json.loads(job.read_text()) if job.exists() else {}
             if options.stop and record.get("state") == "running" and record.get("run"):
                 stop_file(record["run"]).touch()
+            elif options.wait and tracking and record.get("state") == "running" and record.get("run"):
+                # The new observer can attach without repeating the command.
+                joined = stop_file(record["run"]).with_suffix(".joined")
+                tmp = joined.with_suffix(".joining-" + str(os.getpid()))
+                tmp.write_text(tracking.name)
+                tmp.replace(joined)
             elif not options.wait:
                 report(record, "running")
                 return 1 if command or options.stop else 0

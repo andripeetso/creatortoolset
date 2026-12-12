@@ -86,6 +86,52 @@ class CommandTests(unittest.TestCase):
         self.assertNotEqual(retry["run"], live["run"])
         self.assertEqual(retry["state"], "completed")
 
+    def test_relaunch_can_stop_a_detached_worker_and_a_later_attempt_is_independent(self):
+        os.mkfifo(self.cwd / "ready")
+        args = self.args("open('ready','w').close();import time;time.sleep(30)")
+        args[3:3] = ["--track", "brief/first"]
+        with subprocess.Popen(args, cwd=self.cwd, stdout=subprocess.DEVNULL) as proc:
+            with (self.cwd / "ready").open():
+                pass
+            proc.kill()
+            proc.wait(timeout=5)
+        (self.cwd / "brief/first/.stopped").touch()
+        self.assertEqual(self.call(self.cli + ["--wait"], False)["state"], "stopped")
+        later = self.args(self.write, True)
+        later[3:3] = ["--track", "brief/first"]
+        self.assertEqual(self.call(later, False)["state"], "stopped")
+        self.assertFalse((self.cwd / "output").exists())
+        later[4] = "brief/second"
+        self.assertEqual(self.call(later)["state"], "completed")
+
+    def test_resumed_pass_can_stop_its_original_render(self):
+        os.mkfifo(self.cwd / "ready")
+        args = self.args("open('ready','w').close();import time;time.sleep(15)")
+        args[3:3] = ["--track", "brief/first"]
+        with subprocess.Popen(args, cwd=self.cwd, stdout=subprocess.DEVNULL) as proc:
+            with (self.cwd / "ready").open():
+                pass
+            later = self.cwd / "brief/second"
+            later.mkdir()
+            (later / ".stopped").touch()
+            result = self.call(self.cli + ["--wait", "--track", "brief/second"], False)
+            self.assertEqual(result["state"], "stopped")
+            self.assertNotEqual(proc.wait(timeout=5), 0)
+
+    def test_stop_waits_for_descendants_before_releasing_the_output(self):
+        os.mkfifo(self.cwd / "ready")
+        child = ("import signal,time;signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+                 "open('ready','w').close();time.sleep(1.4);open('output','w').write('old')")
+        leader = f"import subprocess,sys;subprocess.run([sys.executable,'-c',{child!r}])"
+        with subprocess.Popen(self.args(leader), cwd=self.cwd, stdout=subprocess.DEVNULL) as proc:
+            with (self.cwd / "ready").open():
+                pass
+            self.assertEqual(self.call(self.cli + ["--stop"])["state"], "stopped")
+            self.assertNotEqual(proc.wait(timeout=5), 0)
+        self.assertEqual((self.cwd / "output").read_text(), "old")
+        self.assertEqual(self.call(self.args("open('output','w').write('new')", True))["state"], "completed")
+        self.assertEqual((self.cwd / "output").read_text(), "new")
+
     def test_wait_after_failure_reports_the_exit_status(self):
         self.call(self.args("raise SystemExit(12)"), False)
         self.assertEqual(self.call(self.cli + ["--wait"], False)["exitCode"], 12)

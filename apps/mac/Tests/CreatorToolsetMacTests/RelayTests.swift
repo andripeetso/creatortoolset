@@ -24,7 +24,7 @@ final class RelayTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let base = URL(string: "https://one.invalid")!
         func jobs(_ key: String, _ token: String = "login") -> AssistantJobs {
-            AssistantJobs(work: root, base: base, token: token, key: key)
+            AssistantJobs(work: root, base: base, token: token, key: key, request: "attempt")
         }
         let req = request(#"{"id":"new-turn","jobKey":"original"}"#)
         let dir = jobs(req.jobKey).directory
@@ -40,12 +40,14 @@ final class RelayTests: XCTestCase {
         XCTAssertTrue(hint.contains("--wait"))
         XCTAssertFalse(hint.contains("private name"))
         XCTAssertFalse(jobs("other").instructions(script: script).contains("local job records"))
-        jobs("original", "other login").stop()
-        let marker = dir.appendingPathComponent(running + ".stop")
+        try jobs("original", "other login").stop()
+        let marker = dir.appendingPathComponent(".stopped")
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
-        jobs("original").stop()
+        try jobs("original").stop()
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(done + ".stop").path))
+        let retry = AssistantJobs(work: root, base: base, token: "login", key: "original", request: "retry")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: retry.directory.appendingPathComponent(".stopped").path))
+        XCTAssertTrue(retry.instructions(script: script).contains("2 local job records"))
     }
 
     func testPendingRepliesSurviveRestartOnlyForTheSameServerAndLogin() throws {
@@ -736,6 +738,16 @@ final class RelayTests: XCTestCase {
         }
         var stopped = false
         XCTAssertFalse(RelayRunner.deliverReply(stopped: { stopped }, pause: { _ in stopped = true }, post: { nil }))
+    }
+
+    func testOverlappingCommandsReportTheirCombinedResultAfterTheLastOne() {
+        var stream = CodexStream()
+        _ = stream.feed(#"{"type":"item.started","item":{"type":"command_execution","id":"one"}}"#)
+        _ = stream.feed(#"{"type":"item.started","item":{"type":"command_execution","id":"two"}}"#)
+        XCTAssertTrue(stream.feed(#"{"type":"item.completed","item":{"type":"command_execution","id":"one","exit_code":1}}"#).isEmpty)
+        XCTAssertEqual(stream.feed(#"{"type":"item.completed","item":{"type":"command_execution","id":"two","exit_code":0}}"#), [.step("Command failed")])
+        _ = stream.feed(#"{"type":"item.started","item":{"type":"command_execution","id":"three"}}"#)
+        XCTAssertEqual(stream.feed(#"{"type":"item.completed","item":{"type":"command_execution","id":"three","exit_code":0}}"#), [.step("Command finished")])
     }
 
     func testCodexTerminalFailureOverridesEarlierCommentary() {

@@ -287,6 +287,7 @@ final class PendingReplies {
     private let directory: URL
     private let lock = NSLock()
     private var ids: Set<String> = []
+    private var failures: [String: Int] = [:]
 
     init(work: URL, base: URL, token: String) {
         directory = work.appendingPathComponent("replies").appendingPathComponent(sha256Hex(base.absoluteString + "\n" + token))
@@ -296,6 +297,12 @@ final class PendingReplies {
         lock.lock()
         defer { lock.unlock() }
         return Array(ids)
+    }
+
+    var refused: [String: Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return failures
     }
 
     func start(_ id: String) {
@@ -321,11 +328,27 @@ final class PendingReplies {
         }
     }
 
+    /// When the service cannot accept the full answer, keep a readable copy on
+    /// this computer. The short delivery notice can safely be retried.
+    func saveOversizedAnswer(_ id: String, text: String) -> URL? {
+        guard UUID(uuidString: id) != nil, !text.isEmpty else { return nil }
+        let file = directory.appendingPathComponent(id + ".txt")
+        do {
+            try Data(text.utf8).write(to: file, options: .atomic)
+            return file
+        } catch { return nil }
+    }
+
     func acknowledge(_ id: String, _ status: Int?) {
-        guard let status, (200..<300).contains(status) || status == 404 else { return }
+        guard let status else { return }
+        let retired = (200..<300).contains(status) || status == 404
+        let refused = (400..<500).contains(status) && ![401, 408, 429].contains(status)
+        guard retired || refused else { return }
         lock.lock()
         ids.remove(id)
+        failures[id] = retired ? nil : status
         lock.unlock()
+        guard retired else { return }
         if UUID(uuidString: id) != nil { try? FileManager.default.removeItem(at: directory.appendingPathComponent(id)) }
     }
 

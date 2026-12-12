@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,7 @@ afterEach(async () => {
 
 type View = import("../contracts/assistant").AssistantView;
 type Automation = import("../contracts/automations").Automation;
-type Job = { id: string; jobKey: string; user: string; asks?: boolean; mcp: { token: string } };
+type Job = { id: string; files?: Record<string, string>; jobKey: string; user: string; asks?: boolean; mcp: { token: string } };
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ method: "POST", headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
@@ -44,7 +44,8 @@ async function person(s: Server, name: string, driver: "claude" | "codex" = "cla
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   const device = { authorization: `Bearer ${mac.token}` };
   return (on: Server) => ({
-    send: (text: string) => on.app.request("/api/assistant/turn", json({ text }, { cookie })),
+    send: (text: string, pasted?: { name: string; text: string }[]) => on.app.request("/api/assistant/turn", json({ text, pasted }, { cookie })),
+    poll: (body: unknown, signal?: AbortSignal) => on.app.request("/api/devices/relay/wait", { ...json(body, device), signal }),
     stop: () => on.app.request("/api/assistant/stop", json({}, { cookie })),
     claim: async (background = false, activeReplies?: string[]) => (await (await on.app.request("/api/devices/relay/wait", json({ background, activeReplies }, device))).json()) as Job,
     relay: (id: string, what: string, body: unknown) => on.app.request(`/api/devices/relay/${id}/${what}`, json(body, device)),
@@ -265,6 +266,137 @@ describe("a restart of the server while the Mac writes a reply", () => {
     await editor.relay(next.id, "done", { text: "Audio checked." });
     await tick();
     expect(await editor.reply()).toMatchObject({ status: "done", text: "Audio checked." });
+  });
+
+  it("retries only the failed chat write, even if a second write also fails", async () => {
+    const s = await boot();
+    const editor = await person(s, "saveagain", "codex");
+    await editor(s).send("Check the mix");
+    const job = await editor(s).claim(false, []);
+    const blocked = path.join(DATA, "assistant", `saveagain.json.tmp-${process.pid}`);
+    const done = () => editor(s).relay(job.id, "done", { text: "Mix verified.", usage: { input: 4, output: 1 } });
+    mkdirSync(blocked);
+    try {
+      expect((await done()).status).toBe(503);
+      expect((await done()).status).toBe(503);
+    } finally { rmSync(blocked, { recursive: true }); }
+    expect((await done()).status).toBe(200);
+    expect((await done()).status).toBe(200);
+    await s.devicesSaved();
+    const after = await boot();
+    expect(await editor(after).reply()).toMatchObject({ status: "done", text: "Mix verified." });
+    expect((await editor(after).relay(job.id, "done", {})).status).toBe(200);
+  });
+
+  it("keeps the original pasted script for the next pass across a restart without exposing it in chat", async () => {
+    const s = await boot();
+    const editor = await person(s, "scriptpass", "codex");
+    const script = { name: "story.md", text: "Chapter one starts with a close-up." };
+    await editor(s).send("Cut the pasted script", [script]);
+    const job = await editor(s).claim(false, []);
+    expect(Object.values(job.files ?? {})).toContain(script.text);
+    await editor(s).checkpoint(job.mcp.token, true);
+    await s.devicesSaved();
+    const next = await boot();
+    await editor(next).relay(job.id, "done", { text: "First pass done." });
+    const pass = await editor(next).claim(false, []);
+    expect(Object.values(pass.files ?? {})).toContain(script.text);
+    expect(pass.user).toContain("story.md");
+    await editor(next).relay(pass.id, "done", { text: "Done." });
+    await editor(next).send("Another brief");
+    const fresh = await editor(next).claim(false, []);
+    expect(Object.values(fresh.files ?? {})).not.toContain(script.text);
+    await editor(next).relay(fresh.id, "done", { text: "OK" });
+  });
+
+  it("distinguishes a new command from the end of the previous command", async () => {
+    const s = await boot();
+    const editor = (await person(s, "commands", "codex"))(s);
+    await editor.send("Check the export");
+    const job = await editor.claim(false, []);
+    for (const label of ["Running a command", "Command finished", "Running a command"])
+      await editor.relay(job.id, "step", { label });
+    expect((await editor.reply()).progress?.result).toBeUndefined();
+    await editor.send("status?");
+    expect((await editor.reply()).text).not.toContain("Command finished");
+    await editor.relay(job.id, "done", { text: "Verified." });
+  });
+
+  it("keeps a refused delivery available for relaunch without reporting active work", async () => {
+    const s = await boot();
+    const e = (await person(s, "delivery", "codex"))(s);
+    await e.send("Check the film");
+    const job = await e.claim(false, []);
+    const controller = new AbortController();
+    const request = e.poll({ activeReplies: [], refusedReplies: { [job.id]: 413 } }, controller.signal);
+    await tick();
+    controller.abort();
+    await request;
+    expect((await e.reply()).wait?.text).toContain("413");
+    expect((await e.relay(job.id, "done", { text: "Recovered." })).status).toBe(200);
+    expect(await e.reply()).toMatchObject({ status: "done", text: "Recovered." });
+  });
+
+  it("redelivers a stop after restart until the owning computer acknowledges it", async () => {
+    const s = await boot();
+    const editor = await person(s, "stoppedjobs", "codex");
+    await editor(s).send("Render the clip");
+    const job = await editor(s).claim(false, []);
+    await editor(s).stop();
+    await s.devicesSaved();
+    const after = await boot();
+    const poll = (stoppedReplies: string[]) => editor(after).poll({ activeReplies: [], stoppedReplies });
+    for (let i = 0; i < 2; i++)
+      expect(await (await poll([])).json()).toEqual({ stopJobs: [{ id: job.id, jobKey: job.jobKey }] });
+    await editor(after).send("Start a new edit");
+    expect(await (await poll([job.id])).json()).not.toHaveProperty("stopJobs");
+    await editor(after).stop();
+  });
+
+  it("only renews the open request's credentials when its computer returns after expiry", async () => {
+    const s = await boot();
+    const e = (await person(s, "toolsagain", "codex"))(s);
+    const { mintJobToken, revokeJobTokens, JOB_TOKEN_MS } = await import("./auth");
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    try {
+      for (const delta of [-1, 0, 1]) {
+        await e.send("Review a chapter");
+        const job = await e.claim(false, []);
+        await vi.advanceTimersByTimeAsync(JOB_TOKEN_MS + delta);
+        mintJobToken("toolsagain", "another");
+        revokeJobTokens("another");
+        expect((await e.tools(job.mcp.token)).status).toBe(delta < 0 ? 200 : 401);
+        await e.relay(job.id, "text", { text: "Reconnected" });
+        expect((await e.tools(job.mcp.token)).status).toBe(200);
+        await e.relay(job.id, "done", { text: "Finished." });
+        expect((await e.tools(job.mcp.token)).status).toBe(401);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("frees the three offline slots for a different available computer", async () => {
+    const s = await boot();
+    const e = (await person(s, "otherslots", "codex"))(s);
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    try {
+      const jobs: Job[] = [];
+      for (let i = 0; i < 3; i++) {
+        await e.sendTo(await e.make(), "Chapter " + i);
+        jobs.push(await e.claim(false, []));
+      }
+      await vi.advanceTimersByTimeAsync(75_000);
+      const other = s.pairDevice("otherslots", "Second computer");
+      const headers = { authorization: `Bearer ${other.token}` };
+      await s.saveSettings({ ...structuredClone(s.DEFAULT_SETTINGS), instances: [{ id: "codex", driver: "codex", name: "Codex", enabled: true, device: other.device.id }] }, "otherslots");
+      const chat = await e.make();
+      await e.sendTo(chat, "Edit on the second computer");
+      expect((await e.replyIn(chat)).wait).toBeUndefined();
+      const fresh = await s.app.request("/api/devices/relay/wait", json({ activeReplies: [] }, headers));
+      const job = await fresh.json() as Job;
+      await s.app.request(`/api/devices/relay/${job.id}/done`, json({ text: "Ready." }, headers));
+      for (const old of jobs) await e.relay(old.id, "done", { text: "Recovered." });
+      expect((await e.replyIn(chat)).text).toBe("Ready.");
+    } finally { vi.useRealTimers(); }
   });
 
   it("accepts an offline answer after a restart and remembers the receipt after another restart", async () => {

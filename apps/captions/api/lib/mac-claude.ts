@@ -348,21 +348,22 @@ interface Req {
 
 const reqs = new Map<string, Req>();
 type ReplyDelivery = {
-  begin: (keep: Kept, receipt: Receipt) => Promise<void>;
+  begin: (keep: Kept, receipt: Receipt) => Promise<(() => void) | undefined>;
   received: (device: string, id: string) => Receipt["outcome"] | undefined;
   changed: (keep: Kept) => void;
 };
 let delivery: ReplyDelivery | undefined;
 export const onReplyDelivery = (site: ReplyDelivery): void => void (delivery = site);
 const finishing = new Set<string>();
-const awaitingComputer = new Set<string>();
+const awaitingComputer = new Map<string, number>();
 export const waitingForRelay = (turn: string): boolean => awaitingComputer.has(turn);
 
-function waiting(r: Req, value: boolean) {
+export const refusedDelivery = (turn: string) => awaitingComputer.get(turn);
+function waiting(r: Req, value: boolean, refused = 0) {
   if (!r.durable || !r.keep) return;
   const turn = String(r.keep.turn);
-  if (awaitingComputer.has(turn) === value) return;
-  if (value) awaitingComputer.add(turn);
+  if (awaitingComputer.get(turn) === (value ? refused : undefined)) return;
+  if (value) awaitingComputer.set(turn, refused);
   else awaitingComputer.delete(turn);
   delivery?.changed(r.keep);
 }
@@ -438,7 +439,8 @@ export const backgroundRoom = (device: string, now = Date.now()): number =>
 export const SILENT_MS = 60_000;
 const TOTAL_MS = 20 * 60_000;
 
-const macFull = (device: string) => [...reqs.values()].filter((r) => r.claimed && r.device === device).length >= MAC_SLOTS;
+const occupying = (r: Req, device: string) => r.claimed && r.device === device && !waitingForRelay(String(r.keep?.turn));
+const macFull = (device: string) => [...reqs.values()].filter((r) => occupying(r, device)).length >= MAC_SLOTS;
 
 /** How long a request waits: the Mac on but full is working, so a person waits longer for it than for a silent Mac. */
 export function patienceMs(background: boolean, busy: boolean, sinceStart = Infinity): number {
@@ -449,7 +451,7 @@ export function patienceMs(background: boolean, busy: boolean, sinceStart = Infi
 /** The next request for a device: what a person waits on first, background only while one of its slots is free. */
 function next(device: string): Req | undefined {
   const open = [...reqs.values()].filter((r) => !r.claimed && r.device === device);
-  const busy = [...reqs.values()].filter((r) => r.claimed && r.background && r.device === device).length;
+  const busy = [...reqs.values()].filter((r) => r.background && occupying(r, device)).length;
   return open.find((r) => !r.background) ?? (busy < backgroundRoom(device) ? open.find((r) => r.background) : undefined);
 }
 
@@ -465,6 +467,34 @@ function claim(r: Req, durable: boolean): Req {
 
 /** What the file holds: who runs it and for whom. The Mac already has the prompt, the files and the token. */
 type Saved = Pick<Req, "id" | "device" | "web" | "background" | "label" | "model" | "provider" | "workspace" | "session" | "timeoutMs" | "durable"> & { keep: Kept };
+// A stopped supervisor can outlive the app. Keep the cancellation for the
+// owning computer until it has written the request-specific stop marker.
+const stopDir = (device: string) => path.join(env.dataDir, "assistant-stops", createHash("sha256").update(device).digest("hex"));
+function queueStop(r: Req) {
+  if (!r.durable || !r.claimed || typeof r.keep?.jobKey !== "string") return;
+  const dir = stopDir(r.device);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, r.id);
+  writeFileSync(file + ".writing", r.keep.jobKey, { mode: 0o600 });
+  renameSync(file + ".writing", file);
+}
+function stopsFor(device: string, acknowledged: unknown[]) {
+  const dir = stopDir(device);
+  try {
+    const ids = readdirSync(dir).filter(id => /^[a-f0-9-]{36}$/.test(id));
+    const done = new Set(acknowledged);
+    return ids.flatMap(id => {
+      const file = path.join(dir, id);
+      if (!done.has(id)) return [{ id, jobKey: readFileSync(file, "utf8") }];
+      rmSync(file, { force: true });
+      return [];
+    });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    return [];
+  }
+}
+
 const openDir = () => path.join(env.dataDir, "mac-claude-open");
 const openFile = (id: string) => path.join(openDir(), `${id}.json`);
 
@@ -665,7 +695,11 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       const p = r.provider;
       if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note, { ...p, model: askedModel(r) }).catch(() => {});
     };
-    const onAbort = () => r.fail(new MacClaudeError("Stopped", "stopped"));
+    const onAbort = () => {
+      try { queueStop(r); }
+      catch { console.warn("[mac-claude] Could not save the command cancellation"); }
+      r.fail(new MacClaudeError("Stopped", "stopped"));
+    };
     let availableSince = started;
     const tickMs = timeoutMs > 0 ? Math.min(5_000, Math.max(50, Math.floor(timeoutMs / 2))) : 5_000;
     const check = setInterval(() => {
@@ -685,7 +719,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       } else if (now - r.seen > SILENT_MS) {
         // A saved answer may come back hours later. Only a poll from this computer
         // can tell us the app no longer has the request. Stop still aborts it now.
-        if (r.durable && deviceRecord(r.device)) waiting(r, true);
+        if (r.durable && deviceRecord(r.device)) waiting(r, true, refusedDelivery(String(r.keep?.turn)));
         else r.fail(new MacClaudeError("The Mac stopped answering", "disconnected"));
       } else if (timeoutMs > 0 && now - r.claimedAt >= timeoutMs) {
         const mins = Math.max(1, Math.round(timeoutMs / 60_000));
@@ -741,9 +775,15 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     else workMacs.delete(device);
     const durable = Array.isArray(b.activeReplies);
     const active = new Set(Array.isArray(b.activeReplies) ? b.activeReplies : []);
+    const refused = (b.refusedReplies ?? {}) as Record<string, unknown>;
+    const stops = Array.isArray(b.stoppedReplies) ? stopsFor(device, b.stoppedReplies) : [];
+    if (stops.length) return c.json({ stopJobs: stops });
     for (const r of reqs.values()) {
       if (r.device !== device || !r.durable || !r.claimed) continue;
-      if (active.has(r.id)) {
+      const status = refused[r.id];
+      if (typeof status === "number" && status >= 400 && status < 500) {
+        waiting(r, true, status);
+      } else if (active.has(r.id)) {
         r.seen = Date.now();
         waiting(r, false);
         r.onHeartbeat?.();
@@ -872,13 +912,31 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
   // Retrying a lost acknowledgement must not count usage or run a handoff twice.
   // A newer app can retry even after a restart, so the chat commits its receipt
   // together with the answer before we retire the open request or return success.
-  const receipts = new Map<string, Receipt & { saved?: Promise<void> }>();
+  type Delivery = Receipt & { saved?: ReturnType<ReplyDelivery["begin"]>; retry?: () => void };
+  const receipts = new Map<string, Delivery>();
+  function committed(c: Context, receipt: Delivery) {
+    try {
+      receipt.retry?.();
+      delete receipt.retry;
+      if (finishing.has(receipt.id)) {
+        // A cleanup failure must not reapply a committed result.
+        try { dropOpen(`${receipt.id}.json`); }
+        catch { console.warn("[mac-claude] Saved the reply but could not remove its open request"); }
+      }
+    } catch {
+      return c.json({ error: "Could not save reply" }, 503);
+    }
+    finishing.delete(receipt.id);
+    setTimeout(() => receipts.delete(receipt.id), SILENT_MS).unref();
+    return c.json({ ok: true });
+  }
   function acceptEnd(c: Context, r: Req | undefined, b: Record<string, unknown>, outcome: Receipt["outcome"]) {
     const id = c.req.param("id") ?? "";
     const device = c.get("device");
     const receipt = receipts.get(id);
     if (receipt) {
       if (receipt.device !== device || receipt.outcome !== outcome) return c.json({ error: "Not found" }, 404);
+      if (receipt.retry) return committed(c, receipt);
       return receipt.saved ? c.json({ error: "Saving reply" }, 503) : c.json({ ok: true });
     }
     // Stop can land while reading the body or waiting for an earlier delta to finish.
@@ -899,19 +957,11 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
   async function acknowledge(c: Context, r: Req) {
     const receipt = receipts.get(r.id)!;
     if (receipt.saved) {
-      try {
-        await receipt.saved;
-        dropOpen(`${r.id}.json`);
-        delete receipt.saved;
-      } catch {
-        receipts.delete(r.id);
-        return c.json({ error: "Could not save reply" }, 503);
-      } finally {
-        finishing.delete(r.id);
-      }
+      receipt.retry = await receipt.saved;
+      delete receipt.saved;
+      if (receipt.retry) return c.json({ error: "Could not save reply" }, 503);
     }
-    setTimeout(() => receipts.delete(r.id), SILENT_MS).unref();
-    return c.json({ ok: true });
+    return committed(c, receipt);
   }
 
   app.post("/:id/done", async (c) => {

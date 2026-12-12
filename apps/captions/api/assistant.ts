@@ -9,14 +9,14 @@ import type { SessionUser } from "./users";
 import { aiFor, aiScope, completeWithFallback } from "./ai-complete";
 import { cleanTitle, sourceOf, TITLE_SYSTEM, titlePrompt, type TitleSource } from "./lib/chat-title";
 import { findUser } from "./users";
-import { jobTurn, mintJobToken, moveJobTokens, revokeJobTokens, touchJobTokens } from "./auth";
+import { jobTurn, mintJobToken, moveJobTokens, onRecoverableJob, revokeJobTokens, touchJobTokens } from "./auth";
 import { announceSoon } from "./lib/announce-soon";
 import { noteFailure } from "./lib/failures";
 import { env, hasTeam, serverKind } from "./lib/env";
 import { instanceIn, limitFallbacks, MODE_RE, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
-import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, onRelayReady, onReplyDelivery, waitingForRelay, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
+import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, onRelayReady, onReplyDelivery, waitingForRelay, refusedDelivery, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
 import { dockSkills, skillLines } from "./lib/skills";
 import { slug } from "./lib/workshop/folder";
@@ -512,7 +512,7 @@ function keepPast(username: string, conv: Conv, all: Chat[]): void {
       over--;
     }
   conv.past = all.filter((c) => !out.includes(c));
-  for (const p of out) dropImages(username, p.messages);
+  for (const p of out) dropAttachments(username, p.messages);
 }
 
 var _cache: Map<string, Conv> | undefined;
@@ -576,8 +576,19 @@ function copyImage(username: string, im: { id: string; name: string }): { id: st
   return { id, name: im.name };
 }
 
-/** The pictures of messages that are gone for good. */
-function dropImages(username: string, messages: AssistantMessage[]): void {
+// Keep long pasted scripts beside the private attachments. The public chat
+// contains names only. Branches get independent copies, like pictures.
+const pasteFile = (username: string, id: string) => path.join(imagesDir(username), `${id}.pastes.json`);
+function keepPastes(username: string, id: string, pastes: AssistantPaste[]) {
+  const file = pasteFile(username, id);
+  mkdirSync(imagesDir(username), { recursive: true, mode: 0o700 });
+  writeFileSync(file + ".writing", JSON.stringify(pastes), { mode: 0o600 });
+  renameSync(file + ".writing", file);
+}
+
+/** The attachments of messages that are gone for good. */
+function dropAttachments(username: string, messages: AssistantMessage[]): void {
+  for (const m of messages) if (m.pasted?.length && UUID.test(m.id)) rmSync(pasteFile(username, m.id), { force: true });
   for (const m of messages) for (const im of m.images ?? []) {
     const found = imageFile(username, im.id);
     if (found) rmSync(found.file, { force: true });
@@ -787,6 +798,8 @@ function keptTurns(): Set<string> {
   return new Set(keptOpen().filter((o) => o.keep.kind === "assistant").map((o) => String(o.keep.turn)));
 }
 
+onRecoverableJob(({ username, turn }) => runsOf(username).has(turn) || keptTurns().has(turn));
+
 function save(username: string): void {
   const conv = getCache().get(username);
   if (!conv) return;
@@ -840,7 +853,9 @@ export function noteStep(username: string, turn: string, label: string, tool?: s
   const step = stepLabel(label);
   const previous = m.progress;
   const now = Date.now();
-  const repeated = steps.at(-1) === step;
+  // A second command can have the same display name as the previous one.
+  const newCommand = step === "Running a command" && !tool && !!previous?.result;
+  const repeated = steps.at(-1) === step && !newCommand;
   const progress: NonNullable<AssistantMessage["progress"]> = m.progress = repeated && previous ? { ...previous } : {
     started: now, changed: now, count: (previous?.count ?? steps.length) + 1, completed: previous?.completed,
   };
@@ -1172,10 +1187,12 @@ function getLater(): Map<string, LaterItem[]> {
 function cardOf(id: string, idStart: string): boolean {
   return id === idStart || id.startsWith(`${idStart}:`);
 }
+const lastInstruction = (list: AssistantMessage[]) => [...list].reverse().find((m) => m.role === "user" && !statusQuestion(m));
+
 /** If the same job fails the same way again, surface it instead of starting an identical retry. */
 function failureFollowUp(list: AssistantMessage[], id: string, why?: string, original?: string): string | undefined {
   const head = `Work ${id} failed${why ? `: ${why}` : ""}. Inspect the error with your tools and recover if possible, or report what happened.`;
-  const last = [...list].reverse().find((m) => m.role === "user");
+  const last = lastInstruction(list);
   if (last?.woke && last.text.includes(head)) return;
   return original ? `${head}\n\nOriginal follow-up:\n${original}` : head;
 }
@@ -1334,7 +1351,7 @@ export const WAKE = wakeText();
  * can't wake the chat in a loop. False when it didn't (no AI or no address for the tools: the line stays as it is).
  */
 function wake(username: string, conv: Conv, list: AssistantMessage[]): boolean {
-  if ([...list].reverse().find((m) => m.role === "user")?.woke) return false;
+  if (lastInstruction(list)?.woke) return false;
   return carryFor(username, conv, list, { text: wakeText(), woke: true });
 }
 
@@ -1614,7 +1631,7 @@ function sayLater(username: string, replyId: string): void {
   if (!chat) return;
   const list = chat.messages;
   const replyIdx = list.findIndex((x) => x.id === replyId);
-  const userAfter = replyIdx >= 0 && list.slice(replyIdx + 1).some((x) => x.role === "user");
+  const userAfter = replyIdx >= 0 && list.slice(replyIdx + 1).some((x) => x.role === "user" && !statusQuestion(x));
   // Stop also withdraws continuations already queued behind this reply. Keep the result cards.
   if (!userAfter && list[replyIdx]?.text.endsWith("*Stopped.*")) {
     chat.pendingResume = chat.pendingWake = undefined;
@@ -1663,7 +1680,7 @@ function sayLater(username: string, replyId: string): void {
     if (wake(username, conv, list)) {
       chat.pendingWake = undefined;
       void pump(username);
-    } else if ([...list].reverse().find((m) => m.role === "user")?.woke) {
+    } else if (lastInstruction(list)?.woke) {
       // already woke once without a user message in between: don't keep a stale pendingWake loop
       chat.pendingWake = undefined;
     } else {
@@ -1882,7 +1899,10 @@ export function enrichMessages(stored: AssistantMessage[], latestByAsset?: Reado
   const messages = stored.map(({ checkpoint: _checkpoint, runner: _runner, ...m }) =>
     m.work?.some((w) => w.resume !== undefined) ? { ...m, work: m.work.map(({ resume: _resume, ...w }) => w) } : m);
   for (const m of messages) if (m.status === "thinking" && waitingForRelay(m.id)) {
-    m.wait = { for: "computer", text: "Waiting for your computer to reconnect" };
+    const refusal = refusedDelivery(m.id);
+    m.wait = { for: "computer", text: refusal
+      ? `Your computer saved the answer. Delivery failed (HTTP ${refusal}). Reopen Creator Toolset on that computer to retry.`
+      : "Waiting for your computer to reconnect" };
   }
   if (!messages.some((m) => m.media?.some((v) => v.cut))) return messages;
   const metas = new Map<string, ReturnType<typeof readMetaSync>>();
@@ -2489,18 +2509,15 @@ export async function answerWithTools(
   const here = await (workspace ? workspaceScope.run({ id: workspace }, () => guideHere(username)) : guideHere(username));
   const fullGuide = SYSTEM + installGuide + (here ? `\n\n${here}` : "");
 
-  const setReplyAi = (r: Route) => {
+  const setReplyAi = async (r: Route) => {
     const replyMsg = messageOf(username, opts.turn);
     if (!replyMsg) return;
-    // A provider retry uses the same turn. Settle the previous attempt before
-    // waiting for another slot on the same computer.
-    if (savingAnswers.has(opts.turn)) saveReply(username, opts.turn);
     replyMsg.runner = { ...replyMsg.runner, computer: r.device, url };
     const nextAi = aiOf(r);
     if (replyMsg.ai?.instance !== nextAi.instance || replyMsg.ai?.model !== nextAi.model || replyMsg.ai?.driver !== nextAi.driver) {
       replyMsg.ai = nextAi;
     }
-    save(username); // keep the runner with the turn even before the first delta
+    await saveReply(username, opts.turn); // commit the prior receipt and new runner together
   };
 
   // A tool can change files before any text arrives. App tools report directly to the chat,
@@ -2512,7 +2529,7 @@ export async function answerWithTools(
   };
 
   const runOn = async (r: Route, text = prompt, session?: { key: string; resume?: string; fork?: true }): Promise<string> => {
-    setReplyAi(r);
+    await setReplyAi(r);
     const canAsk = hasTools(r);
     let kept: MacSession | undefined;
     const rToken = canAsk ? (token ??= mintJobToken(username, opts.turn)) : undefined;
@@ -2613,7 +2630,7 @@ export async function answerWithTools(
             }
           }
           // Every fallback also hit a limit before streaming: restore the original route so the rethrown error matches reply.ai.
-          if (fallbacks.length) setReplyAi(route);
+          if (fallbacks.length) await setReplyAi(route);
         }
         throw e;
       }
@@ -2654,7 +2671,7 @@ function keepSession(username: string, turn: string, r: { device: string; instan
   const chat = chatWithTurn(username, turn);
   if (!chat) return;
   chat.session = SESSION_ID.test(id) ? { id, instance: r.instance.id, driver: r.instance.driver, device: r.device, seen: turn } : undefined;
-  save(username);
+  if (!savingAnswers.has(turn)) save(username);
 }
 
 /** A turn that reopened its chat's session failed (not gone, not a usage limit): counted toward letting it go (reopen). */
@@ -2677,7 +2694,7 @@ const hooksFor = (username: string, turn: string, onAsk?: (ask: MacAsk) => MacAs
     touchJobTokens(turn);
     if (label === "Thinking" || label.startsWith("mcp__")) return;
     if (label === "Command finished" || label === "Command failed") {
-      noteStep(username, turn, "Running a command")?.(label, label === "Command finished");
+      noteStep(username, turn, "Running a command", "command")?.(label, label === "Command finished");
     } else noteStep(username, turn, label);
   },
 });
@@ -2773,11 +2790,12 @@ function restartedText(): string {
 
 // A terminal POST stays unacknowledged until the chat file contains the result
 // and its receipt. Keep the private receipt only as long as its conversation.
-const savingAnswers = new Map<string, { receipt: AssistantReceipt; resolve: () => void; reject: (error: unknown) => void }>();
+type RetrySave = () => void;
+const savingAnswers = new Map<string, { receipt: AssistantReceipt; resolve: (retry?: RetrySave) => void }>();
 onReplyDelivery({
   begin(keep, receipt) {
     const turn = String(keep.turn);
-    return new Promise<void>((resolve, reject) => savingAnswers.set(turn, { receipt, resolve, reject }));
+    return new Promise<RetrySave | undefined>((resolve) => savingAnswers.set(turn, { receipt, resolve }));
   },
   received(device, id) {
     const owner = deviceOf(device)?.owner;
@@ -2787,22 +2805,29 @@ onReplyDelivery({
       if (receipt) return receipt.outcome;
     }
   },
-  changed: (keep) => tell(String(keep.username), String(keep.turn)),
+  changed(keep) {
+    const username = String(keep.username);
+    tell(username, String(keep.turn));
+    if (waitingForRelay(String(keep.turn))) void pump(username);
+  },
 });
 
-function saveReply(username: string, turn: string): void {
+function saveReply(username: string, turn: string): void | Promise<void> {
   const pending = savingAnswers.get(turn);
-  const runner = pending && messageOf(username, turn)?.runner;
+  if (!pending) return save(username);
+  const runner = messageOf(username, turn)?.runner;
+  if (runner) (runner.receipts ??= []).push(pending.receipt);
+  savingAnswers.delete(turn);
   try {
-    if (pending && runner) (runner.receipts ??= []).push(pending.receipt);
     save(username);
-    pending?.resolve();
-  } catch (error) {
-    runner?.receipts?.pop();
-    pending?.reject(error);
-    throw error;
-  } finally {
-    savingAnswers.delete(turn);
+    pending.resolve();
+  } catch {
+    // Return 503, keeping the completed result and its receipt together. Retry
+    // only the write on the next POST. No second tool call, charge or handoff.
+    return new Promise<void>((resume) => pending.resolve(() => {
+      save(username);
+      resume();
+    }));
   }
 }
 
@@ -2949,7 +2974,7 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
     pendingSave.delete(username);
-    saveReply(username, replyId);
+    await saveReply(username, replyId);
     tell(username, replyId);
     nameIfUnnamed(username, chatWith(load(username), replyId));
     // the person hears it ended (a Stop is their own doing), and the next message's turn starts
@@ -3287,7 +3312,7 @@ async function pumpOnce(username: string): Promise<void> {
       if (wake(username, conv, chat.messages)) {
         chat.pendingWake = undefined;
         changed = true;
-      } else if ([...chat.messages].reverse().find((m) => m.role === "user")?.woke) {
+      } else if (lastInstruction(chat.messages)?.woke) {
         chat.pendingWake = undefined;
         changed = true;
       }
@@ -3296,7 +3321,7 @@ async function pumpOnce(username: string): Promise<void> {
   const held = conv.held ?? {};
   const starting: Promise<unknown>[] = [];
   // replies being written now, in every chat: up to MAX_RUNNING at once
-  let busy = runsOf(username).size;
+  let busy = [...runsOf(username).keys()].filter((turn) => !waitingForRelay(turn)).length;
   // a chat with a reply that waits (for its videos, the reply before it, or a free place) holds the messages after it there: another chat goes on
   waitingForComputer.delete(username);
   const stalled = new Set<AssistantMessage[]>();
@@ -3526,7 +3551,21 @@ function startHeld(
   if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}${fix}`);
   const sent = sentLines.length ? sentLines.join("\n") : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
-  const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
+  let pasted = h.pasted;
+  try {
+    if (pasted.length) keepPastes(username, asked.id, pasted);
+    else if (asked.resumeOf || asked.woke) {
+      const original = latestJob(list.slice(0, i + 1))?.original;
+      if (original?.pasted?.length && UUID.test(original.id)) {
+        const file = pasteFile(username, original.id);
+        if (existsSync(file)) pasted = JSON.parse(readFileSync(file, "utf8")) as AssistantPaste[];
+      }
+    }
+  } catch {
+    markError(reply, "Could not save or read the pasted text. Check the storage folder and try again.");
+    return false;
+  }
+  const input: TurnInput = { text: asked.text, images, pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
   if (h.context?.mac) fromMac.add(reply.id);
   if (h.context) pages.set(reply.id, h.context);
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
@@ -3813,7 +3852,7 @@ export async function runInChat(
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
     pendingSave.delete(username);
-    saveReply(username, reply.id);
+    await saveReply(username, reply.id);
     tell(username, reply.id);
     // a message sent while it ran, in its chat, waited for it
     void pump(username);
@@ -4450,6 +4489,8 @@ assistantApp.post("/chats/:id/branch", async (c) => {
       );
     }
     if (m.images) m.images = m.images.map((im) => copyImage(u.username, im));
+    if (from.pasted?.length && UUID.test(from.id) && existsSync(pasteFile(u.username, from.id)))
+      copyFileSync(pasteFile(u.username, from.id), pasteFile(u.username, m.id));
     return m;
   });
   // the branch reopens the chat's session as a new one where its CLI can, and when the session holds no more than the branch
@@ -4708,7 +4749,7 @@ function dropChats(username: string, ids: ReadonlySet<string>): void {
   const keptFiles = new Set(everyChat(conv).flatMap((l) => l.flatMap((m) => (m.files ?? []).map((f) => f.id))));
   const dropFiles = new Set<string>();
   for (const c of gone) {
-    dropImages(username, c.messages);
+    dropAttachments(username, c.messages);
     for (const m of c.messages) {
       for (const f of m.files ?? []) if (!keptFiles.has(f.id)) dropFiles.add(f.id);
       // a reply being written there stops; one waiting there is dropped by pump, and the next in line carries on

@@ -164,22 +164,24 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     expect(appAsks(messages)).toHaveLength(before + chapters);
   });
 
-  it("Stop cancels queued follow-ups and a late completion cannot restart the chat", async () => {
+  it.each([false, true])("Stop cancels queued follow-ups, including after a status check (%s)", async (check) => {
     const cookie = await cookieOf("rita");
     const t = await sent(cookie, "Stop after the first chapter");
     await work(t.token, "tiny_resume", "already");
     await work(t.token, "tiny_resume", "later");
     const count = appAsks(await messagesOf(cookie)).length;
     workEnded("rita", "edit:already", { status: "done" });
+    if (check) await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "status?" }, { cookie }) });
     expect((await app.request("/api/assistant/stop", { method: "POST", ...json({}, { cookie }) })).status).toBe(200);
     workEnded("rita", "edit:later", { status: "done", resume: "Continue to the next chapter" });
     const messages = await messagesOf(cookie);
     expect(appAsks(messages)).toHaveLength(count);
-    expect(messages.at(-1)?.text).toContain("*Stopped.*");
-    expect(messages.at(-1)?.work?.map(w => w.status)).toEqual(["done", "done"]);
+    const stopped = messages.at(check ? -3 : -1);
+    expect(stopped?.text).toContain("*Stopped.*");
+    expect(stopped?.work?.map(w => w.status)).toEqual(["done", "done"]);
   });
 
-  it("reports a repeated identical failure without retrying forever", async () => {
+  it.each([false, true])("reports the same failure once, including after a status check (%s)", async (check) => {
     const cookie = await cookieOf("rita");
     const t = await sent(cookie, "Try to repair the audio");
     await work(t.token, "tiny_resume", "retry");
@@ -190,10 +192,11 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     expect(next.user).toContain("No audio source");
     await work(`Bearer ${next.mcp.token}`, "tiny_resume", "retry");
     await finish(next.id);
+    if (check) await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "status?" }, { cookie }) });
     expect(workEnded("rita", "edit:retry", failure)).toBe(true);
     const messages = await messagesOf(cookie);
     expect(messages.at(-1)?.status).toBe("done");
-    expect(messages.at(-1)?.work?.[0]).toMatchObject({ status: "failed", detail: "No audio source" });
+    expect(messages.at(check ? -3 : -1)?.work?.[0]).toMatchObject({ status: "failed", detail: "No audio source" });
   });
 
   it("a version's cut card ends only by its own id: the edit's end leaves it, the cut's end takes every version", async () => {
