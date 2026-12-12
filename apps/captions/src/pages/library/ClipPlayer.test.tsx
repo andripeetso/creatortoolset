@@ -354,6 +354,20 @@ describe("a photo", () => {
     expect(img().getAttribute("src")).toBe("/thumb.jpg");
   });
 
+  it("tries the Mac's media server and then its file URL before settling for a preview", async () => {
+    document.documentElement.dataset.macLocalHttp = "http://127.0.0.1:3000/test";
+    try {
+      await show(original, { ...photo, onMac: "Studio" });
+      expect(img().getAttribute("src")).toBe("http://127.0.0.1:3000/test/media/a");
+      await act(async () => void img().dispatchEvent(new Event("error")));
+      expect(img().getAttribute("src")).toBe("ctlocal://media/a");
+      await act(async () => void img().dispatchEvent(new Event("load")));
+      expect(host.querySelectorAll("img")).toHaveLength(1);
+    } finally {
+      delete document.documentElement.dataset.macLocalHttp;
+    }
+  });
+
   it("keeps the grid's cached preview while waiting for the Mac, including in full screen, until the original loads", async () => {
     document.documentElement.dataset.macLocalThumbs = "1";
     const asset = { ...photo, thumbUrl: "/api/library/media/v1/thumb?v=2" };

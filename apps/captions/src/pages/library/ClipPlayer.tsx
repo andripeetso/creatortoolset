@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { useAuth } from "@/lib/auth";
 import { awayLine, pickSource, proxySource, useHere, type Source } from "@/lib/here";
 import { listLibraries } from "@/lib/library";
-import { askMediaFolder, commonFolder } from "@/lib/local-files";
+import { askMediaFolder, commonFolder, fastLocalUrl } from "@/lib/local-files";
 import { localThumb } from "@/lib/local-thumbs";
 import { macPlaces, placesConnect } from "@/lib/thisMac";
 import { placeLine } from "@/lib/wording";
@@ -491,7 +491,7 @@ export function ClipImage({ asset: a, fill, check, retry }: { asset: AssetCard; 
   const cached = check?.state === "cached" ? check.url : check?.cached;
   // An indexed file has no server source. Asking for it would always return "on_mac".
   const server = a.onMac ? undefined : `/api/library/media/${a.versionId}/source`;
-  const src = check === null ? undefined : [local, cached, server].find(available);
+  const src = check === null ? undefined : [local && fastLocalUrl(local), local, cached, server].find(available);
   const preview = [localThumb(a.thumbUrl), a.thumbUrl].find(available);
   const shown = src && loaded === src ? src : preview;
   const failedAt = (url: string) => setFailed((f) => [...f, url]);
@@ -506,7 +506,7 @@ export function ClipImage({ asset: a, fill, check, retry }: { asset: AssetCard; 
       setBusy(false);
     }
   };
-  const retryButton = <Button size="sm" variant="outline" disabled={busy} onClick={tryAgain}>Retry</Button>;
+  const retryButton = <Button size="sm" variant="outline" className="text-foreground" disabled={busy} onClick={tryAgain}>Retry</Button>;
   if (!src && !preview && check !== null)
     return <div className="flex items-center gap-2 text-sm text-zinc-400">Could not open photo {retryButton}</div>;
   return (

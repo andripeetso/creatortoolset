@@ -95,6 +95,8 @@ export interface AssetCard {
   onMac?: string;
   /** on the computer that asked (`?device=`): its proxy in that computer's cache, or its original verified or found there (place rows) */
   here?: true;
+  /** The current photo's file on the asking computer. Check access there before displaying it. */
+  photoPath?: string;
   /** where its original is, seen from the computer that asked (`?device=`; none: any of the person's), from the place rows
    *  (api/library/whereis.ts, contracts/places.ts placeWordOf; src/lib/wording.ts placeLine says it). None: no computer has
    *  a place row for it (the server's own copy, or not reported by any computer yet). `place` is the filming country */

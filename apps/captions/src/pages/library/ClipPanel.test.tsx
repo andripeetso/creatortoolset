@@ -36,7 +36,7 @@ const detail = {
   sourcePath: BLURRED,
 } as unknown as AssetDetail;
 
-const server = vi.hoisted(() => ({ detail: null as unknown, where: {} as Record<string, unknown>, retryUpload: vi.fn(async () => ({ ok: true as const })) }));
+const server = vi.hoisted(() => ({ detail: null as unknown, where: {} as Record<string, unknown>, changed: () => {}, retryUpload: vi.fn(async () => ({ ok: true as const })) }));
 vi.mock("@/lib/library", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/library")>()),
   getAsset: async () => server.detail,
@@ -46,7 +46,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
   relatedAssets: async () => [],
   alikeShots: async () => [],
   retryUpload: server.retryUpload,
-  useLibraryChanges: () => {},
+  useLibraryChanges: (changed: () => void) => { server.changed = changed; },
 }));
 
 /** what the Mac app says of each version: the blurred copy and its original here, and the proxy it keeps */
@@ -113,6 +113,11 @@ async function open(inTrash = false, readOnly = false, asset = card) {
   // the player's skin is its own chunk, and the detail and the Mac app's answer arrive after the first draw
   await act(async () => void (await import("./SkinPlayer")));
   await act(async () => {});
+}
+function deferred() {
+  let resolve!: (value: unknown) => void;
+  const promise = new Promise<unknown>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 const row = (label: string) => [...document.querySelectorAll("dt")].find((d) => d.textContent === label)?.nextElementSibling as HTMLElement | undefined;
 const fileRow = () => [...(row("File")?.querySelectorAll("button") ?? [])].map((b) => b.textContent);
@@ -228,6 +233,83 @@ describe("the File row", () => {
 describe("Show in Finder and action bar", () => {
   const button = (label: string) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
   const photo: AssetCard = { ...card, kind: "image", thumbUrl: "/thumb.jpg", onMac: "Studio", proxy: undefined };
+
+  it("keeps one description and the open editor through library changes", async () => {
+    server.detail = { ...detail, ...photo, description: { source: "ai", text: "On the beach" } };
+    await open(false, false, photo);
+    const descriptions = () => document.querySelectorAll('section[aria-label="Description"]');
+    expect(descriptions()).toHaveLength(1);
+    await act(async () => button("Edit")!.click());
+    const editor = document.querySelector('textarea[aria-label="Description"]');
+    expect(editor).toBeTruthy();
+    for (let i = 0; i < 5; i++) {
+      server.detail = structuredClone(server.detail);
+      await act(async () => server.changed());
+    }
+    expect(descriptions()).toHaveLength(1);
+    expect(document.querySelector('textarea[aria-label="Description"]')).toBe(editor);
+  });
+
+  it("accepts a slow detail during a burst of changes and never falls back to the uncovered version", async () => {
+    const first = deferred();
+    server.detail = first.promise;
+    mac = { v1: mac.v1! };
+    await open(false, false, photo);
+    server.detail = new Promise(() => {});
+    for (let i = 0; i < 4; i++) await act(async () => server.changed());
+    await act(async () => first.resolve({ ...detail, ...photo, description: { source: "ai", text: "A beach" } }));
+    expect(document.querySelector('section[aria-label="Description"]')?.textContent).toContain("A beach");
+    expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe(photo.thumbUrl);
+    expect(document.querySelector('img[src="ctlocal://media/original"]')).toBeNull();
+  });
+
+  it("opens the full photo from the grid before the server answers and rechecks the file on Retry", async () => {
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = new Promise(() => {});
+    mac = {};
+    document.documentElement.dataset.macLocalFiles = "3";
+    const access = vi.fn(async () => ({ states: { [path]: "here" } }));
+    handlers.mediaAccess = { postMessage: access };
+    await open(false, false, { ...photo, photoPath: path });
+    const img = () => document.querySelector('[aria-label="Show on the whole screen"] img')!;
+    expect(img().getAttribute("src")).toBe(localMediaUrl(path));
+    await act(async () => void img().dispatchEvent(new Event("error")));
+    expect(img().getAttribute("src")).toBe(photo.thumbUrl);
+    access.mockClear();
+    await act(async () => button("Retry")!.click());
+    expect(access).toHaveBeenCalledWith({ placesState: { paths: [path] } });
+    expect(img().getAttribute("src")).toBe(localMediaUrl(path));
+    await act(async () => void img().dispatchEvent(new Event("load")));
+    expect(document.querySelectorAll('[aria-label="Show on the whole screen"] img')).toHaveLength(1);
+  });
+
+  it("tries the found path on this Mac even when the full location lookup returns nothing", async () => {
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = new Promise(() => {});
+    server.where.v2 = { word: { word: "here" }, computers: [{ device: "dev_mine", original: { path, state: "found" } }] };
+    mac = {};
+    document.documentElement.dataset.macLocalFiles = "3";
+    handlers.mediaAccess = { postMessage: async () => ({ states: { [path]: "here" } }) };
+    await open(false, false, photo);
+    expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe(localMediaUrl(path));
+  });
+
+  it("upgrades a preview when the Mac answers after the five-second fallback", async () => {
+    server.detail = new Promise(() => {});
+    const reply = deferred();
+    handlers.thisMac.postMessage = () => reply.promise;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await open(false, false, photo);
+      await act(async () => { vi.advanceTimersByTime(5100); });
+      expect(button("Retry")).toBeDefined();
+      await act(async () => reply.resolve({ versions: mac }));
+      expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe("ctlocal://media/blurred");
+      expect(button("Retry")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("offers Finder for a photo recorded here while the detail and Mac checks are still pending", async () => {
     server.detail = new Promise(() => {});

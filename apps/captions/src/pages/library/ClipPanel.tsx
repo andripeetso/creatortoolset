@@ -84,6 +84,9 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const media = useRef<(HTMLVideoElement & HTMLAudioElement) | null>(null);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
   const [reread, setReread] = useState(0);
+  const reading = useRef(false);
+  const pending = useRef(false);
+  const edits = useRef(0);
   const [sharing, setSharing] = useState(false);
   const [now, setNow] = useState(-1);
   const [same, setSame] = useState<SimilarMatch[]>([]);
@@ -105,50 +108,73 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const blur = faceBlur ? blurState(a.versionId, !!a.notBlurred, auto) : null;
   const win = useClipView() === "window";
   // where its original is, asked when the clip opens (the card's word until then)
-  const [location, setLocation] = useState<{ versionId: string; word: PlaceWord; photo?: PlaceCheck }>();
+  const [location, setLocation] = useState<{ versionId: string; word: PlaceWord; path?: string }>();
+  const [photo, setPhoto] = useState<{ versionId: string; check: PlaceCheck }>();
+  const [lookup, setLookup] = useState(0);
   useEffect(() => {
     let live = true;
     const versionId = a.versionId;
     const device = thisMacDevice();
-    getWhere(libraryId, [versionId]).then(async ({ versions }) => {
+    getWhere(libraryId, [versionId]).then(({ versions }) => {
       const row = versions[versionId];
       if (!live || !row) return;
       const { word } = row;
-      setLocation({ versionId, word });
-      // The location response already names this Mac's copy. Check it locally while the full
-      // lookup (account, mounted drives, other versions and offline files) is still in flight.
-      if (a.kind !== "image" || !device || !localMediaFiles() || (word.word !== "here" && word.word !== "needs_ok")) return;
-      const file = row.computers.find((c) => c.device === device)?.original;
-      if (file?.state !== "verified") return;
-      const { path } = file;
-      const state = (await placesState([path]))?.states[path];
-      if (!live) return;
-      if (state === "here") {
-        setLocation({ versionId, word, photo: { state: "here", path, url: localMediaUrl(path) } });
-      } else if (state === "needs_ok" || state === "not_granted") {
-        const folder = path.slice(0, path.lastIndexOf("/")) || "/";
-        setLocation({ versionId, word, photo: { state: "here", path, needs: "access", folder } });
-      }
+      const file = device && a.kind === "image" ? row.computers.find((c) => c.device === device)?.original : undefined;
+      setLocation({ versionId, word, path: file?.state === "verified" || file?.state === "found" ? file.path : undefined });
     }).catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [libraryId, a.versionId, a.kind]);
+    return () => void (live = false);
+  }, [libraryId, a.versionId, a.kind, lookup]);
   const where = location?.versionId === a.versionId ? location : undefined;
   const placeWord = where?.word ?? a.placeWord;
+  // The grid, Location and the detail can arrive in any order. Only open this version's file,
+  // and only after this Mac checks it. Never substitute the unblurred original for a missing copy.
+  const photoPath = a.kind === "image" && thisMacDevice() && localMediaFiles()
+    ? where?.path ?? a.photoPath ?? (asset.versionId === a.versionId ? asset.photoPath : undefined) ?? (placeWord?.word === "here" ? detail?.sourcePath : undefined)
+    : undefined;
+  useEffect(() => {
+    if (!photoPath) return;
+    const versionId = a.versionId;
+    let live = true;
+    void placesState([photoPath]).then((answer) => {
+      if (!live) return;
+      const state = answer?.states[photoPath];
+      if (state === "here") {
+        setPhoto({ versionId, check: { state, path: photoPath, url: localMediaUrl(photoPath) } });
+      } else if (state === "needs_ok" || state === "not_granted") {
+        const folder = photoPath.slice(0, photoPath.lastIndexOf("/")) || "/";
+        setPhoto({ versionId, check: { state: "here", path: photoPath, needs: "access", folder } });
+      } else if (state) {
+        setPhoto({ versionId, check: { state: state === "disk_away" ? "away" : "gone" } });
+      }
+    });
+    return () => void (live = false);
+  }, [a.versionId, photoPath, lookup]);
   // the player's Allow folder and Connect buttons, drawn under where the clip is
   const [playerButtons, setPlayerButtons] = useState<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let live = true;
+    reading.current = true;
+    pending.current = false;
+    const before = edits.current;
     getAsset(libraryId, asset.id)
-      .then((d) => live && setDetail(d))
-      .catch(() => live && setDetail(null));
+      .then((d) => {
+        if (live && before === edits.current) setDetail(d);
+      })
+      .catch(() => {}) // keep the last good detail during a server interruption
+      .finally(() => {
+        if (!live) return;
+        reading.current = false;
+        if (pending.current) setReread((n) => n + 1);
+      });
     return () => void (live = false);
   }, [libraryId, asset.id, reread]);
 
-  // the server's work on this clip (its lighter copy, a transcript, a description) arrives through the change stream
-  useLibraryChanges(() => setReread((n) => n + 1));
+  // Changes cover the whole library. A busy import must not continually supersede this photo's lookup.
+  useLibraryChanges(() => {
+    if (reading.current) pending.current = true;
+    else setReread((n) => n + 1);
+  });
 
   // a transcript still being made: look again in three seconds (its progress line is not a change)
   const job = detail?.jobs.find((j) => j.kind === "transcribe");
@@ -222,6 +248,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   }, [sharing, onPrev, onNext]);
 
   const saved = (x: AssetCard) => {
+    edits.current++;
     // the PATCH answers with the whole detail, but for its proxy, which only the read says: kept, so the File row and a
     // playing proxy stay as they are
     setDetail((d) => ({ ...(x as AssetDetail), ...(d?.proxy ? { proxy: d.proxy } : {}) }));
@@ -256,8 +283,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const maybeFilmed = madeFrom && revealsVersion() ? detail?.versions?.find((v) => v.id === madeFrom && v.path) : undefined;
   // what this computer has of the clip now (the Mac app's places check): its file, its kept proxy, and the original of
   // a blurred copy (only on the computer that made the blur)
-  const [here, again] = useHere(libraryId, [a.versionId, ...(maybeFilmed ? [maybeFilmed.id] : [])]);
-  const check = here?.[a.versionId] ?? where?.photo;
+  const [here, again] = useHere(libraryId, [a.versionId, ...(maybeFilmed ? [maybeFilmed.id] : [])], a.kind === "image");
+  const check = here?.[a.versionId] ?? (photo?.versionId === a.versionId ? photo.check : undefined);
   const filmed = maybeFilmed && here?.[maybeFilmed.id]?.state === "here" ? maybeFilmed : undefined;
   // the clip's proxy where it plays here (this computer's kept one, else the server's) and its size; null: it has none
   const proxy = playable ? editorProxy(a, check, serverPlays) : null;
@@ -279,9 +306,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     // A verified location can be the only answer, even after a pick. Check it again on
     // this Mac without waiting for another server lookup or opening a different version.
     if (selectedId !== a.versionId || (await placesState([path]))?.states[path] !== "here") return false;
-    setLocation((old) => old?.versionId === selectedId
-      ? { ...old, photo: { state: "here", path, url: localMediaUrl(path) } }
-      : old);
+    setPhoto({ versionId: selectedId, check: { state: "here", path, url: localMediaUrl(path) } });
     return true;
   };
   const showProxy = !!proxy && shown === "proxy";
@@ -540,7 +565,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
           The file was moved or renamed, or its drive isn't connected.
         </p>
       )}
-      {a.kind === "image" ? <FileAccess key={selectedId} check={selectedCheck} refresh={again} checkPhoto={checkPhoto} /> : <div ref={setPlayerButtons} className="empty:hidden" />}
+      {a.kind === "image" ? <FileAccess key={`access-${selectedId}`} check={selectedCheck} refresh={again} checkPhoto={checkPhoto} /> : <div ref={setPlayerButtons} className="empty:hidden" />}
       <Locate libraryId={libraryId} versionId={a.versionId} missing={a.state === "missing"} onMac={!!a.onMac} />
     </div>
   );
@@ -724,7 +749,11 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       asset={showOriginal ? { ...a, versionId: selectedId, thumbUrl: undefined } : a}
       fill={win}
       check={selectedCheck ?? (macPlaces() && !here ? null : undefined)}
-      retry={again}
+      retry={() => {
+        setLookup((n) => n + 1);
+        setReread((n) => n + 1);
+        return again();
+      }}
     />
   ) : (
     win && (

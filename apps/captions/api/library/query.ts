@@ -434,8 +434,11 @@ export async function markHere(db: DatabaseSync, cards: AssetCard[], device?: st
   return cards.map((c) => {
     const w = where.get(c.versionId);
     const placed = w?.computers.some((x) => x.original) ? { placeWord: placeWordOf(w, device) } : {};
+    // The Mac can open a photo from the grid even while the full clip and location requests are still in flight.
+    const local = device && c.kind === "image" ? w?.computers.find((x) => x.device === device)?.original : undefined;
+    const photoPath = local?.state === "verified" || local?.state === "found" ? local.path : undefined;
     const proxy = proxies.get(c.versionId);
-    return { ...c, ...placed, ...(here.has(c.versionId) ? { here: true as const } : {}), ...(proxy ? { proxy } : {}) };
+    return { ...c, ...placed, ...(photoPath ? { photoPath } : {}), ...(here.has(c.versionId) ? { here: true as const } : {}), ...(proxy ? { proxy } : {}) };
   });
 }
 

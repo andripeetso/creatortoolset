@@ -66,13 +66,13 @@ export function awayLine(check: PlaceCheck | undefined): string | null {
 const WAIT_MS = 5000;
 
 /** Every version's answer, from each library in turn (the first that knows it), PLACES_MAX at a time. */
-async function check(libraries: string[], ids: string[]): Promise<Here> {
+async function check(libraries: string[], ids: string[], waitForMac = false): Promise<Here> {
   const askAll = async (libs: string[], versions: string[]): Promise<Here> => {
     const asks: Promise<Here>[] = [];
     for (const library of libs)
       for (let i = 0; i < versions.length; i += PLACES_MAX) {
         const ask = placesCheck({ library, versions: versions.slice(i, i + PLACES_MAX) }).catch(() => ({}));
-        asks.push(Promise.race([ask, new Promise<Here>((r) => setTimeout(() => r({}), WAIT_MS))]));
+        asks.push(waitForMac ? ask : Promise.race([ask, new Promise<Here>((r) => setTimeout(() => r({}), WAIT_MS))]));
       }
     const out: Here = {};
     for (const got of await Promise.all(asks)) for (const [id, c] of Object.entries(got)) out[id] ??= c;
@@ -114,7 +114,7 @@ export async function localOf(library: string | string[], versionId: string, ori
  * answer for ids or a library asked before is dropped.
  * ponytail: the clip window and Review only; the grid keeps the server's mark (a live check per card would be one ask per 200 cards)
  */
-export function useHere(library: string | string[] | null, ids: string[]): [Here | null, () => Promise<Here>] {
+export function useHere(library: string | string[] | null, ids: string[], keepLateAnswer = false): [Here | null, () => Promise<Here>] {
   const libraries = library === null ? [] : [library].flat();
   const key = macPlaces() && libraries.length && ids.length ? JSON.stringify([libraries, ids]) : "";
   const [got, setGot] = useState<{ key: string; here: Here } | null>(null);
@@ -123,10 +123,18 @@ export function useHere(library: string | string[] | null, ids: string[]): [Here
     if (!key) return {};
     const n = ++turn.current;
     const [libs, versions] = JSON.parse(key) as [string[], string[]];
-    const here = await check(libs, versions);
-    if (n === turn.current) setGot({ key, here });
-    return here;
-  }, [key]);
+    const show = (here: Here) => {
+      if (n === turn.current) setGot({ key, here });
+      return here;
+    };
+    const answer = check(libs, versions, keepLateAnswer).then(show);
+    // Photos can upgrade a preview in place. Let the server copy start after the usual wait,
+    // but still use the Mac's answer when a drive or the server takes longer to respond.
+    if (!keepLateAnswer) return answer;
+    let timer: ReturnType<typeof setTimeout>;
+    const fallback = new Promise<Here>((resolve) => { timer = setTimeout(() => resolve(show({})), WAIT_MS); });
+    return Promise.race([answer, fallback]).finally(() => clearTimeout(timer));
+  }, [key, keepLateAnswer]);
   useEffect(() => {
     if (!key) return;
     const ask = () => void again();

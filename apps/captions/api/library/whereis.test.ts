@@ -75,6 +75,14 @@ const ids = (query: Parameters<typeof buildAssetQuery>[1]) => {
 };
 
 describe("the Library's filters and card words read the place rows", () => {
+  it("gives photo cards only this computer's found or verified file, never a proxy or another computer's path", async () => {
+    const cards = ["verified", "elsewhere", "proxy", "unchecked", "gone"].map((versionId) => ({ versionId, kind: "image" }) as AssetCard);
+    const paths = async (device?: string) => (await markHere(d(), cards, device)).flatMap((c) => c.photoPath ?? []);
+    expect(await paths(mac)).toEqual(["/Volumes/Tiny Footage/verified.mov"]);
+    expect(await paths(other)).toEqual(["/Volumes/Tiny Footage/elsewhere.mov"]);
+    expect(await paths()).toEqual([]);
+  });
+
   it("On this computer: verified or found there, or its proxy cached there; Missing: gone there; no row or not checked is neither", () => {
     expect(ids({ location: "here", device: mac })).toEqual(["proxy", "verified"]);
     expect(ids({ missing: true, device: mac })).toEqual(["gone"]);
