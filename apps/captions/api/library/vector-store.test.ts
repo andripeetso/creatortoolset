@@ -61,6 +61,30 @@ afterEach(() => {
 });
 
 describe("vector-store", () => {
+  it("looks up the matching version for each recommendation instead of scanning the whole library per vector", () => {
+    const db = setupDb();
+    const prepare = db.prepare.bind(db);
+    const plans: string[] = [];
+    db.prepare = (sql) => {
+      if (sql.includes("JOIN assets a")) {
+        const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all("lib_a", "model");
+        plans.push(rows.map((r) => r.detail).join(" | "));
+      }
+      return prepare(sql);
+    };
+    try {
+      const vec = new Float32Array([1, 0]);
+      const store = vectorStore(db);
+      store.searchClosestVersions(db, "embeddings", "lib_a", [vec], { model: "model", floor: 0 });
+      store.searchTop(db, "pictures", "lib_a", vec, { model: "model", top: 8 });
+      expect(plans).toHaveLength(2);
+      // Either join order is fine if the inner table is indexed by version.
+      for (const plan of plans) expect(plan).toMatch(/SEARCH [aep] USING [^|]*(?:current_)?version_id=\?/);
+    } finally {
+      db.close();
+    }
+  });
+
   it("matches brute-force cosine search with 100% exact recall on pictures (with where, floor, exclude)", () => {
     const db = setupDb();
     const rand = prng(42);

@@ -71,6 +71,10 @@ export function ensureLibraryIndexes(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_assets_lib_trashed_created ON assets(library_id, trashed_at, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_assets_lib_kind_trashed ON assets(library_id, kind, trashed_at);
     CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+    -- Both recommendation searches join each vector to its current asset. A library-only
+    -- lookup here can revisit every live asset for every vector, blocking other requests.
+    CREATE INDEX IF NOT EXISTS idx_assets_live_version ON assets(library_id, current_version_id)
+      WHERE trashed_at IS NULL AND left_hidden_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_assets_has_review ON assets(library_id, has_review) WHERE has_review = 1;
     CREATE INDEX IF NOT EXISTS idx_versions_state ON asset_versions(state);
     CREATE INDEX IF NOT EXISTS idx_versions_full_sha ON asset_versions(full_sha256) WHERE full_sha256 IS NOT NULL;
