@@ -2,6 +2,7 @@
 export type KeyBadge = { t: number; label: string; typing: boolean };
 export type KeyStyle = {
   keyboard?: "off" | "shortcuts" | "all";
+  hiddenKeys?: number[];
   keySize?: number;
   keyDuration?: number;
   keyPosition?: "top" | "bottom";
@@ -31,6 +32,7 @@ export function visibleKeys(keys: KeyBadge[], look: Edit, t: number) {
   }
   const shown: KeyBadge[] = [];
   for (let i = lo - 1; i >= 0 && keys[i].t >= start; i--) {
+    if (look.hiddenKeys?.includes(i)) continue;
     if (look.keyboard === "shortcuts" && keys[i].typing) continue;
     // A rapid sequence reads left to right. After a pause a new key starts its own group.
     if (shown.length && shown[0].t - keys[i].t > 0.6) break;

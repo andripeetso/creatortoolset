@@ -19,9 +19,10 @@ import {
   type StreamTargetChunk,
   type Target,
 } from "mediabunny";
-import { VoiceMono, heardTracks, stereoMix, type TrackReader } from "./screen-sound";
+import { cameraFor, rateAt, timing } from "./screen-edit";
+import { VoiceMono, polishVoice, heardTracks, stereoMix, type TrackReader } from "./screen-sound";
 import { openTrackReader } from "./screen-sound-reader";
-import { alphaPacking, drawFrame, keptBefore, pointerPath, type CameraImage, type Span, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "./screen-recording";
+import { alphaPacking, drawFrame, pointerPath, type CameraImage, type Span, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "./screen-recording";
 import { allowHighH264 } from "./h264-level";
 import { frameReader } from "./frame-reader";
 
@@ -309,7 +310,7 @@ export async function renderScreenVideo(opts: {
   const trim = parts ? { start: parts[0].start, end: parts[parts.length - 1].end } : undefined;
   const cut = trim?.start ?? 0;
   /** Where the recording's time `t` lands in the video: the cuts between the parts close up. */
-  const outAt = (t: number) => (parts ? keptBefore(parts, t) : t - cut);
+  const { slices: kept, outAt } = timing(parts ?? [{ start: 0, end: Infinity }], look.speeds);
   const isKept = (t: number) => !parts || parts.some((p) => t >= p.start && t < p.end);
   const fps = packing ? 60 : (opts.fps ?? 60);
   let lastMark = -1;
@@ -324,6 +325,7 @@ export async function renderScreenVideo(opts: {
     const open = async (n: number | null) => {
       const track = n === null ? undefined : audioTracks[n];
       const made = track ? await openTrackReader(track, cut) : null;
+      if (track && !made) throw new Error("Could not decode the recording’s audio on this computer.");
       if (made) readers.push(made);
       return made?.reader ?? null;
     };
@@ -368,7 +370,7 @@ export async function renderScreenVideo(opts: {
           // whole frame then (no zoom, a squeezed camera). The reader cuts the part; without one, and for the camera
           // (small), a bitmap of the frame is cut instead.
           // the camera alone draws no screen: its frame is not read or copied
-          const alone = look.camera?.layout === "only" && !!cam;
+          const alone = cameraFor(look,t)?.layout === "only" && !!cam;
           const read = !alone && reader !== null && frame instanceof VideoFrame && reader.take(frame);
           const whole = alone || read || !(frame instanceof VideoFrame) ? null : await createImageBitmap(frame);
           const camFrame = cam?.toCanvasImageSource();
@@ -394,15 +396,22 @@ export async function renderScreenVideo(opts: {
             ctx.drawImage(clear.canvas, 0, 0);
             ctx.drawImage(matte.canvas, packing.layout === "beside" ? width : 0, packing.layout === "stacked" ? height : 0);
           }
-          return new VideoSample(canvas, { timestamp: mark / fps, duration: sample.duration });
+          return new VideoSample(canvas, { timestamp: mark / fps, duration: sample.duration / rateAt(look.speeds,t) });
         },
       },
     });
     output.addVideoTrack(video, { frameRate: fps });
-    const audio =
-      (voiceReader || soundReader) && (await canEncodeAudio("aac", { numberOfChannels: 2, sampleRate: RATE }))
-        ? new AudioSampleSource({ codec: "aac", quality: new Quality("high") })
-        : null;
+    // Some computers decode AAC but cannot encode it. Keep the mix in the MP4 on those computers too.
+    let audio: AudioSampleSource | null = null;
+    if (voiceReader || soundReader) {
+      for (const codec of ["aac", "opus"] as const) {
+        if (await canEncodeAudio(codec, { numberOfChannels: 2, sampleRate: RATE })) {
+          audio = new AudioSampleSource({ codec, quality: new Quality("high") });
+          break;
+        }
+      }
+      if (!audio) throw new Error("Could not encode the recording’s audio on this computer.");
+    }
     if (audio) output.addAudioTrack(audio);
     const stopped = () => {
       if (opts.signal?.aborted) throw new Error("The export was cancelled");
@@ -411,7 +420,7 @@ export async function renderScreenVideo(opts: {
     await output.start();
     started = true;
     const frames = new VideoSampleSink(track);
-    const length = parts ? keptBefore(parts, Infinity) : await input.computeDuration();
+    const length = outAt(parts ? parts[parts.length-1].end : await input.computeDuration());
     // The sound is handed to the encoder in blocks of one AAC frame, filled across the parts: the Mac's WebKit times
     // each packet of the file by the samples it was handed, so blocks of any other size made packets of uneven length.
     const BLOCK = 1024;
@@ -429,18 +438,18 @@ export async function renderScreenVideo(opts: {
       await audio.add(mixed);
       mixed.close();
     };
-    const kept = parts ?? [{ start: 0, end: Infinity }];
     let sounding = 0; // the part whose sound is being written, and how many of its frames are
     let heardHere = 0;
     /** The kept parts' sound up to the recording's `until`, mixed, each part's placed where it lands in the video. */
     const soundTo = async (until: number) => {
       for (; audio && sounding < kept.length; sounding++, heardHere = 0) {
         const part = kept[sounding];
-        const want = Math.round((Math.min(until, part.end) - part.start) * RATE);
+        const rate = RATE / part.rate;
+        const want = Math.round((part.at + (Math.min(until, part.end)-part.start)/part.rate)*RATE) - Math.round(part.at*RATE);
         for (let n; (n = Math.min(BLOCK - filled, want - heardHere)) > 0; heardHere += n) {
-          const at = part.start + heardHere / RATE;
-          const said = voiceReader ? voice.mix(await voiceReader.read(at, n, RATE)) : null;
-          const played = soundReader ? await soundReader.read(at, n, RATE) : null;
+          const at = part.start + heardHere / rate;
+          const said = voiceReader ? polishVoice(voice.mix(await voiceReader.read(at, n, rate)), look.voicePolish) : null;
+          const played = soundReader ? await soundReader.read(at, n, rate) : null;
           const [left, right] = stereoMix(said, played, n);
           block.set(left, filled);
           block.set(right, BLOCK + filled);

@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, type PointerEvent as ReactPointerEvent } from "react";
-import { AudioLines, Crosshair, Image as ImageIcon, Keyboard, MousePointer2, Plus, Trash2, Video, X, ZoomIn } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { AudioLines, Crosshair, Image as ImageIcon, Keyboard, MousePointer2, Plus, Scissors, Trash2, Video, X, ZoomIn } from "lucide-react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { cn } from "@/lib/utils";
 import {
   BACKGROUNDS,
-  autoZooms,
+  planZooms,
   backgroundStops,
   defaultCamera,
   naturalSplit,
@@ -18,12 +18,15 @@ import {
   type Tracking,
   type Zoom,
 } from "@/lib/screen-recording";
+import { cameraFor, editCamera } from "@/lib/screen-edit";
+import { motions } from "@/lib/screen-motion";
+import { CameraScenes, KeyHistory, ZoomPoints } from "./Details";
 import { clock, zoomSlot } from "@/lib/screen-timeline";
 import { soundTracks } from "@/lib/screen-sound";
 import { ColorField, Group, PanelButton, Segmented, SliderRow, SwitchRow, Swatches } from "./controls";
 import type { Player } from "./usePlayer";
 
-export type InspectorTab = "background" | "pointer" | "zoom" | "sound" | "camera";
+export type InspectorTab = "background" | "pointer" | "zoom" | "sound" | "camera" | "edit";
 
 const COLORS = ["#000000", "#18181b", "#3f3f46", "#f4f4f5", "#ffffff", "#1e1b4b"];
 
@@ -34,6 +37,7 @@ const pct = (v: number) => `${Math.round(v * 100)}`;
  * shadow), Pointer, Zoom (the picked zoom, or adding them) and Camera when the recording has one.
  */
 export function Inspector({
+  tools,
   tab,
   onTab,
   look,
@@ -50,6 +54,7 @@ export function Inspector({
   canClear,
   floor,
 }: {
+  tools: React.ReactNode;
   tab: InspectorTab;
   onTab: (tab: InspectorTab) => void;
   look: ScreenLook;
@@ -74,12 +79,19 @@ export function Inspector({
   const hasPointer = events.moves.length > 0 || events.clicks.length > 0;
   const hasKeys = !!events.keys?.length;
   const hasTyping = useMemo(() => !!events.keys?.some((key) => key.typing), [events.keys]);
+  const [currentCam, setCam] = useState(() => cameraFor(look, player.time()));
+  useEffect(() => {
+    const refresh = (t: number) => setCam(cameraFor(look, t));
+    refresh(player.time());
+    if (look.scenes?.length) return player.onTime(refresh);
+  }, [player, look.camera, look.scenes]);
   const recorded = soundTracks(events);
   const hasSound = recorded.voice !== null || recorded.sound !== null;
   const tabs: { id: InspectorTab; label: string; icon: typeof ImageIcon }[] = [
     { id: "background", label: "Background", icon: ImageIcon },
     ...(hasPointer || hasKeys ? [{ id: "pointer" as const, label: hasKeys ? "Inputs" : "Pointer", icon: hasKeys ? Keyboard : MousePointer2 }] : []),
     { id: "zoom", label: "Zoom", icon: ZoomIn },
+    { id: "edit", label: "Edit", icon: Scissors },
     ...(hasSound ? [{ id: "sound" as const, label: "Sound", icon: AudioLines }] : []),
     ...(hasCamera ? [{ id: "camera" as const, label: "Camera", icon: Video }] : []),
   ];
@@ -90,7 +102,7 @@ export function Inspector({
 
   return (
     <Tabs.Root value={shown} onValueChange={(id) => onTab(id as InspectorTab)} data-recording-options className="flex w-80 shrink-0 flex-col border-l border-zinc-800">
-      <Tabs.List aria-label="Look" className="flex gap-1 border-b border-zinc-800 p-2">
+      <Tabs.List aria-label="Look" className={cn("gap-1 border-b border-zinc-800 p-2", tabs.length > 5 ? "grid grid-cols-3" : "flex")}>
         {tabs.map((t) => (
           <Tabs.Trigger key={t.id} value={t.id}
             className={cn(
@@ -105,6 +117,7 @@ export function Inspector({
         ))}
       </Tabs.List>
       <Tabs.Content key={shown} value={shown} className="min-h-0 flex-1 space-y-6 overflow-y-scroll p-4 bars:pr-2">
+        {shown === "edit" && tools}
         {shown === "background" &&
           (hasCamera && look.camera?.layout === "split" ? (
             <p className="text-xs text-zinc-400">Split fills the frame edge to edge, with no background, padding, corners or shadow.</p>
@@ -112,12 +125,14 @@ export function Inspector({
             <BackgroundTab look={look} initial={initial} change={change} canClear={canClear} sideCamera={hasCamera && look.camera?.layout === "side"} />
           ))}
         {shown === "pointer" && hasKeys && <KeyboardGroup look={look} change={change} hasTyping={hasTyping} />}
+        {shown === "pointer" && hasKeys && <KeyHistory look={look} change={change} player={player} keys={events.keys!} />}
         {shown === "pointer" && hasPointer && <PointerTab look={look} initial={initial} change={change} hasCursors={!!events.cursors?.length} />}
         {shown === "zoom" && (
           <ZoomTab look={look} change={change} events={events} duration={duration} picked={picked} onPick={onPick} player={player} aim={aim} floor={floor} />
         )}
         {shown === "sound" && <SoundTab look={look} change={change} events={events} />}
-        {shown === "camera" && <CameraTab look={look} change={change} faces={faces} ratio={player.ratio() || 16 / 9} back={camBack.current} />}
+        {shown === "camera" && <CameraScenes look={look} change={change} player={player} />}
+        {shown === "camera" && <CameraTab look={{...look,camera:currentCam}} change={patch=>change(editCamera(look,player.time(),patch))} faces={faces} ratio={player.ratio() || 16 / 9} back={camBack.current} />}
       </Tabs.Content>
     </Tabs.Root>
   );
@@ -267,11 +282,17 @@ function PointerTab({ look, initial, change, hasCursors }: TabProps & { hasCurso
         <>
           <SliderRow label="Size" value={look.pointer} min={0.8} max={3} step={0.1} format={(v) => `${v.toFixed(1)}×`} initial={initial.pointer} onChange={(pointer) => change({ pointer })} />
           <SliderRow label="Smooth movement" value={look.smooth} min={0} max={0.8} step={0.01} format={pct} initial={initial.smooth} onChange={(smooth) => change({ smooth })} />
+          <SwitchRow label="Remove small shakes" checked={!!look.stabilize} onChange={stabilize=>change({stabilize})} />
+          <SwitchRow label="Tilt while moving" checked={!!look.tilt} onChange={tilt=>change({tilt})} />
+          {hasCursors && !look.arrowOnly && <SwitchRow label="Reduce cursor flicker" checked={!!look.stableShape} onChange={stableShape=>change({stableShape})} />}
+          <p className="text-xs text-zinc-400">End of recording</p>
+          <Segmented<NonNullable<ScreenLook["ending"]>> label="End of recording" options={[{id:"natural",label:"Natural"},{id:"hold",label:"Hold still"},{id:"loop",label:"Loop"}]} value={look.ending ?? "natural"} onChange={ending=>change({ending})}/>
           {hasCursors && <SwitchRow label="Always use the arrow" checked={!!look.arrowOnly} onChange={(arrowOnly) => change({ arrowOnly })} />}
           <SwitchRow label="Hide when it stays still" checked={look.hideIdle} onChange={(hideIdle) => change({ hideIdle })} />
           {look.hideIdle && <SliderRow label="Hide after" value={look.idleDelay ?? 2} min={0.5} max={8} step={0.5} format={(s) => `${s} s`} initial={initial.idleDelay} onChange={(idleDelay) => change({ idleDelay })} />}
         </>
       )}
+      <SwitchRow label="Show right clicks, double clicks and scrolls" checked={!!look.inputLabels} onChange={inputLabels=>change({inputLabels})} />
       <SwitchRow label="Ring on clicks" checked={look.clickRings} onChange={(clickRings) => change({ clickRings })} />
     </Group>
   );
@@ -303,10 +324,9 @@ function ZoomTab({
   // depths shown are the ones seen
   const least = Math.max(1.2, floor);
   const depth = (z: Zoom) => Math.max(z.scale, least);
-  const setZoom = (patch: Partial<Zoom>) => change({ zooms: look.zooms.map((z, i) => (i === picked ? { ...z, ...patch } : z)) });
+  const setZoom = (patch: Partial<Zoom>) => change({ zooms: look.zooms.map((z, i) => (i === picked ? { ...z, ...patch, generated:false } : z)) });
   // where the clicks were or, with none, where the pointer was at work (lib/screen-recording.ts autoZooms)
-  const scale = look.zooms[0]?.scale;
-  const laidOut = useMemo(() => autoZooms(events, duration, scale), [events, duration, scale]);
+  const laidOut = useMemo(() => planZooms(events,duration,{trim:look.trim,cuts:look.cuts,shape:look.shape,fill:look.fill}), [events,duration,look.trim,look.cuts,look.shape,look.fill]);
   const hasPointer = !!(events.moves.length || events.clicks.length);
   const tracking = (value: Tracking, onChange: (mode: Tracking) => void) => hasPointer && (
     <div className="space-y-2">
@@ -315,6 +335,7 @@ function ZoomTab({
         label="Tracking"
         value={value === "clicks" && !events.clicks.length ? "fixed" : value}
         options={[
+          { id: "auto", label: "Auto", title: "Follow the action and hold steady when the pointer wanders back" },
           { id: "pointer", label: "Pointer", title: "Pan as the pointer approaches the edge, including during drags" },
           ...(events.clicks.length ? [{ id: "clicks" as const, label: "Clicks", title: "Hold the view until a click would fall outside it" }] : []),
           { id: "fixed", label: "Fixed", title: "Stay where you aim the zoom" },
@@ -324,7 +345,7 @@ function ZoomTab({
     </div>
   );
   const trackAll = (mode: Tracking) => change({
-    follow: mode === "pointer" ? "pointer" : mode === "clicks",
+    follow: mode === "auto" || mode === "pointer" ? mode : mode === "clicks",
     zooms: look.zooms.map((z) => ({ ...z, tracking: undefined })),
   });
   const add = () => {
@@ -352,7 +373,8 @@ function ZoomTab({
           {least < 4 && (
             <SliderRow label="Depth" value={depth(zoom)} min={least} max={4} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(scale) => setZoom({ scale })} />
           )}
-          {tracking(trackingOf(look, zoom), (mode) => setZoom({ tracking: mode }))}
+          {tracking(trackingOf(look, zoom), (mode) => setZoom({ tracking: mode, points: undefined }))}
+          <ZoomPoints key={picked} zoom={zoom} player={player} change={setZoom} aim={aim} />
           <AimPad look={look} zoom={zoom} player={player} fixed={!hasPointer || trackingOf(look, zoom) === "fixed"} onAim={(x, y) => setZoom({ x, y, tracking: "fixed" })} />
           {(events.moves.length > 0 || events.clicks.length > 0) && (
             <PanelButton
@@ -373,14 +395,14 @@ function ZoomTab({
         </EveryZoom>
         <Group>
           {look.zooms.length > 1 && (
-            <PanelButton onClick={() => change({ zooms: look.zooms.map((z) => ({ ...z, scale: zoom.scale })) })}>
+            <PanelButton onClick={() => change({ zooms: look.zooms.map((z) => ({ ...z, scale: zoom.scale, generated:false })) })}>
               Use {depth(zoom).toFixed(1)}× for every zoom
             </PanelButton>
           )}
           <PanelButton
             tone="danger"
             onClick={() => {
-              change({ zooms: look.zooms.filter((_, i) => i !== picked) });
+              change({ zooms: look.zooms.filter((_, i) => i !== picked), autoFrame:false });
               onPick(null);
             }}
           >
@@ -400,7 +422,7 @@ function ZoomTab({
         {laidOut.length > 0 && (
           <PanelButton
             onClick={() => {
-              change({ zooms: laidOut });
+              change({ zooms: laidOut, autoFrame:true });
               onPick(null);
             }}
             title="One zoom around each run of clicks (with no clicks, where the pointer was at work); replaces the zooms there are"
@@ -457,6 +479,12 @@ function EveryZoom({ look, change, children }: { look: ScreenLook; change: (patc
   return (
     <Group title="Every zoom">
       {children}
+      <p className="text-xs text-zinc-400">Movement</p>
+      <Segmented<keyof typeof motions> label="Movement" options={Object.keys(motions).map(k=>({id:k as keyof typeof motions,label:k}))}
+        value={Object.keys(motions).find(k=>Object.entries(motions[k as keyof typeof motions]).every(([name,v])=>look[name as keyof ScreenLook]===v)) as keyof typeof motions}
+        onChange={preset=>change(motions[preset])} />
+      <SliderRow label="Pan time" value={look.panDuration ?? 0.42} min={0.15} max={0.95} step={0.01} format={s=>s.toFixed(2)+" s"} initial={0.42} onChange={panDuration=>change({panDuration})}/>
+      <SliderRow label="Motion blur" value={look.motionBlur ?? 0} min={0} max={1} step={0.05} format={pct} initial={0} onChange={motionBlur=>change({motionBlur})}/>
       <SliderRow label="Zoom in and out" value={look.zoomDuration ?? 1} min={0.25} max={1.5} step={0.05} format={(s) => `${s.toFixed(2)} s`} initial={1} onChange={(zoomDuration) => change({ zoomDuration })} />
       {!filled && (
         <div className="space-y-2">
@@ -554,6 +582,7 @@ function SoundTab({ look, change, events }: { look: ScreenLook; change: (patch: 
   const device = (events.audio ?? []).includes("device");
   return (
     <Group>
+      {recorded.voice !== null && <SwitchRow label="Enhance voice" checked={!!look.voicePolish} onChange={voicePolish=>change({voicePolish})}/>}
       {recorded.voice !== null && <SwitchRow label="Voice" checked={look.voice !== false} onChange={(voice) => change({ voice })} />}
       {recorded.sound !== null ? (
         <SwitchRow label={device ? "Device sound" : "Mac sound"} checked={look.sound !== false} onChange={(sound) => change({ sound })} />
@@ -651,6 +680,7 @@ function CameraTab({
         {cam.layout === "bubble" && (
           <>
             <SliderRow label="Size" value={cam.size} min={0.12} max={0.4} step={0.01} format={pct} initial={defaultCamera().size} onChange={(size) => set({ size })} />
+            <SwitchRow label="Move away from clicks" checked={!!look.avoidCamera} onChange={avoidCamera=>change({avoidCamera})} />
             <SliderRow label="Size while zoomed" value={cam.zoomSize ?? 1} min={0} max={1} step={0.05} format={(v) => v === 0 ? "Hidden" : `${pct(v)}%`} initial={1} onChange={(zoomSize) => set({ zoomSize })} />
             <div className="flex items-center justify-between text-xs text-zinc-400">
               Corner

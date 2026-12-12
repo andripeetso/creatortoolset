@@ -30,7 +30,18 @@ struct ScreenEvents: Codable {
     var scale: Double?            // the recording's pixels per point: the real pointer's size in the picture
     var cursors: [[Double]]?      // each system cursor seen, saved as cursor-<i>.png: [width, height, hot x, hot y] in points
     var cursorAt: [[Double]]?     // [t, i]: from t on the pointer looked like cursors[i]
+    var rightClicks: [[Double]]?
+    var scrolls: [[Double]]?      // time, position and accumulated scroll distance in each axis
+    var markers: [Double]?
     var keys: [KeyBadge]?         // saved separately by LocalProject, never sent with the original pointer log
+
+    mutating func scroll(at time: Double, x: Double, y: Double, dx: Double, dy: Double) {
+        guard (0...1).contains(x), (0...1).contains(y), dx != 0 || dy != 0 else { return }
+        if scrolls == nil { scrolls = [] }
+        if let i = scrolls?.indices.last, let last = scrolls?[i], time - last[0] < 0.12 {
+            scrolls?[i] = [last[0], x, y, last[3] + dx, last[4] + dy]
+        } else { scrolls?.append([time, x, y, dx, dy]) }
+    }
 
     /// Keep the last location in each 60 Hz frame. A mouse can send hundreds of events a second,
     /// including its final position just after another move. Never coalesce a press or release.
@@ -446,14 +457,30 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
 
     /// The pointer moved (`click` = a button went down, `release` = it came up again), as 0–1 of the display. `time` is the
     /// event's own timestamp (the host clock in seconds): when it happened, not when this app got to it.
-    func note(x: Double, y: Double, click: Bool, release: Bool = false, at time: TimeInterval? = nil) {
+    func note(x: Double, y: Double, click: Bool, release: Bool = false, at time: TimeInterval? = nil, right: Bool = false, scroll: CGPoint? = nil) {
         let now = time.map { CMTime(seconds: $0, preferredTimescale: 1_000_000_000) } ?? hostNow()
         queue.async {
             guard self.pausedAt == nil else { return }
             // The initial sample can arrive before the first picture. Keep it even if the mouse never moves.
             let t = self.offset.map { ((now - $0).seconds * 1000).rounded() / 1000 } ?? 0
             guard time == nil || (self.offset != nil && t >= 0) else { return }
+            if let scroll {
+                self.events.scroll(at: t, x: x, y: y, dx: scroll.x, dy: scroll.y)
+                return
+            }
+            if click && right {
+                if self.events.rightClicks == nil { self.events.rightClicks = [] }
+                self.events.rightClicks?.append([t, x, y])
+            }
             self.events.notePointer(at: max(0, t), x: x, y: y, click: click, release: release)
+        }
+    }
+
+    func mark(at time: CMTime) {
+        queue.async {
+            guard self.pausedAt == nil, let offset = self.offset, time >= offset else { return }
+            if self.events.markers == nil { self.events.markers = [] }
+            self.events.markers?.append((time - offset).seconds)
         }
     }
 
@@ -668,6 +695,7 @@ final class Recorder: ObservableObject {
         guard ScreenPermission.check() else { return }
         RecordingPreview.close()
         let screen = screenUnderPointer()
+        markerCount = 0
         setup.keys = .off
         phase = .toolbar
         RecordToolbar.show(on: screen, setup: setup,
@@ -962,13 +990,16 @@ final class Recorder: ObservableObject {
             let location = event.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation
             let p = sample(location, event.timestamp, event.type != .mouseMoved)
             let own = self?.ownWindows() ?? []
+            if event.type == .scrollWheel && own.contains(where: { $0 === event.window }) { return }
+            let scroll = event.type == .scrollWheel ? CGPoint(x: event.scrollingDeltaX, y: event.scrollingDeltaY) : nil
             capture.note(x: p.x, y: p.y, click: logsClick(event.type, on: event.window, own: own),
-                         release: logsRelease(event.type, on: event.window, own: own), at: event.timestamp)
+                         release: logsRelease(event.type, on: event.window, own: own), at: event.timestamp,
+                         right: event.type == .rightMouseDown, scroll: scroll)
             if let seen = cursors.look(at: event.timestamp) { capture.noteCursor(seen.index, shape: seen.shape, at: event.timestamp) }
         }
         // Pointer events need no keyboard permission.
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .rightMouseDown,
-                                           .leftMouseUp, .rightMouseUp]
+                                           .leftMouseUp, .rightMouseUp, .scrollWheel]
         if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handle) { monitors.append(global) }
         if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { handle($0); return $0 }) { monitors.append(local) }
         let start = normalizedPointer(NSEvent.mouseLocation, display: rect, mainHeight: CGDisplayBounds(CGMainDisplayID()).height)
@@ -1021,6 +1052,14 @@ final class Recorder: ObservableObject {
         keyMode = keyMode == .off ? setup.keys : .off
         lastKey = nil
         modifiers = ModifierBadge()
+    }
+
+    @Published private(set) var markerCount = 0
+
+    func addMarker() {
+        guard #available(macOS 15.0, *), phase == .recording, let capture = capture as? Capture else { return }
+        capture.mark(at: hostNow())
+        markerCount += 1
     }
 
     func togglePause() {
@@ -1379,7 +1418,7 @@ final class Recorder: ObservableObject {
 
     private func showBar(on screen: NSScreen) {
         closeBar()
-        let size = NSSize(width: keyMode == .off ? 290 : 402, height: 44)
+        let size = NSSize(width: keyMode == .off ? 348 : 460, height: 44)
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isFloatingPanel = true
@@ -1455,7 +1494,11 @@ struct RecorderBar: View {
                         }
                     }.help(recorder.keyMode == .off ? "Resume showing keys" : "Stop showing keys")
                 }
-                // Stop first, right after the time and named: it is the button a take ends with
+                Button { recorder.addMarker() } label: {
+                    Label(String(recorder.markerCount), systemImage: "flag.fill").monospacedDigit()
+                }
+                .disabled(recorder.phase != .recording)
+                .help("Add a marker (⌃⌥⌘F)")
                 Button { recorder.stop() } label: {
                     Label("Stop", systemImage: "stop.fill")
                         .padding(.horizontal, 10).frame(height: 28)

@@ -1,5 +1,5 @@
 import { ALL_FORMATS, Input, UrlSource, type InputAudioTrack } from "mediabunny";
-import { VoiceMono } from "@/lib/screen-sound";
+import { VoiceMono, polishVoice } from "@/lib/screen-sound";
 import { openTrackReader } from "@/lib/screen-sound-reader";
 
 const RATE = 48_000;
@@ -23,8 +23,8 @@ export type Lines = { now: Line; next: Line | null; was: (Line & { until: number
  * jump in the same instant (they may be up to CLOSE apart): the picture goes by the sound of whichever side of the
  * jump it is on.
  */
-export function apart(l: Lines, at: number, t: number): number {
-  const off = (m: Line | null) => (m ? Math.abs(m.media + (at - m.at) - t) : Infinity);
+export function apart(l: Lines, at: number, t: number, rate = 1): number {
+  const off = (m: Line | null) => (m ? Math.abs(m.media + (at - m.at) * rate - t) : Infinity);
   return Math.min(off(l.now), off(l.next), l.was && at < l.was.until ? off(l.was) : Infinity);
 }
 
@@ -40,9 +40,9 @@ export function moved(l: Lines, at: number, slack: number): Lines {
  * not quite, so it is that jump told again (counted from where the sound now is, it would be planned a whole round
  * ahead). "anew": another jump than the one planned.
  */
-export function jumpPlan(l: Lines, at: number, from: number, to: number): number | "kept" | "anew" {
+export function jumpPlan(l: Lines, at: number, from: number, to: number, rate = 1): number | "kept" | "anew" {
   if (l.was && at < l.was.until) return "kept";
-  const when = l.now.at + (from - l.now.media);
+  const when = l.now.at + (from - l.now.media) / rate;
   if (l.next) return Math.abs(l.next.media - to) > 0.001 || Math.abs(l.next.at - when) > 0.02 ? "anew" : "kept";
   return when - at < 0.05 ? "kept" : when;
 }
@@ -126,6 +126,15 @@ export class SoundPlayer {
     if (this.soundGain) this.soundGain.gain.value = sound ? 1 : 0;
   }
 
+  private speed = 1;
+  private polish = false;
+  setPlayback(speed: number, polish: boolean) {
+    if (speed === this.speed && polish === this.polish) return;
+    this.stop();
+    this.speed = speed;
+    this.polish = polish;
+  }
+
   setMuted(muted: boolean) {
     if (this.out) this.out.gain.value = muted ? 0 : 1;
   }
@@ -139,7 +148,7 @@ export class SoundPlayer {
       return;
     }
     if (this.lines) {
-      const off = apart(this.lines, ctx.currentTime, t);
+      const off = apart(this.lines, ctx.currentTime, t, this.speed);
       const lines = moved(this.lines, ctx.currentTime, SLIP);
       if (lines.now !== this.lines.now) {
         // the planned jump is made: what was made to follow it is what sounds, and it is lined up with the picture
@@ -166,7 +175,7 @@ export class SoundPlayer {
   plan(at: number, to: number) {
     const ctx = this.ctx;
     if (!this.ready || !ctx || !this.lines) return;
-    const when = jumpPlan(this.lines, ctx.currentTime, at, to);
+    const when = jumpPlan(this.lines, ctx.currentTime, at, to, this.speed);
     if (when === "kept") return;
     if (when === "anew") return this.stop(); // the sound starts anew at the picture, as for any jump
     this.lines = { ...this.lines, next: { media: to, at: when } };
@@ -189,7 +198,7 @@ export class SoundPlayer {
     this.recheck = recheck ? ctx.currentTime + LEAD + SETTLED : 0;
     const run = ++this.run;
     void ctx.resume().catch(() => {});
-    const media = t + LEAD;
+    const media = t + LEAD*this.speed;
     const at = ctx.currentTime + LEAD;
     this.lines = { now: { media, at }, next: null, was: null };
     this.now = { until: Infinity };
@@ -212,14 +221,14 @@ export class SoundPlayer {
     const mono = new VoiceMono();
     const n = Math.round(CHUNK * RATE);
     for (let i = 0; run === this.run; i++) {
-      const from = media + i * CHUNK;
+      const from = media + i * CHUNK * this.speed;
       if (from > this.length() + 0.5) break;
       const when = at + i * CHUNK;
       while (run === this.run && when < part.until && when - ctx.currentTime > AHEAD) await new Promise((r) => setTimeout(r, 100));
       if (run !== this.run || when >= part.until) break;
       const parts: [AudioNode | null, Float32Array[]][] = [];
-      if (voice) parts.push([this.voiceGain, [mono.mix(await voice.reader.read(from, n, RATE))]]);
-      if (sound) parts.push([this.soundGain, await sound.reader.read(from, n, RATE)]);
+      if (voice) parts.push([this.voiceGain, [polishVoice(mono.mix(await voice.reader.read(from, n, RATE / this.speed)), this.polish)]]);
+      if (sound) parts.push([this.soundGain, await sound.reader.read(from, n, RATE / this.speed)]);
       if (run !== this.run) break;
       for (const [into, planes] of parts) {
         if (!into) continue;

@@ -21,6 +21,8 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         "project.json": "application/json",
         "screen-events.json": "application/json",
         "screen-keys.json": "application/json",
+        "screen-words.json": "application/json",
+        "screen-covers.json": "application/json",
         "screen-look.json": "application/json",
         "screen.mp4": "video/mp4",
         "camera.mp4": "video/mp4",

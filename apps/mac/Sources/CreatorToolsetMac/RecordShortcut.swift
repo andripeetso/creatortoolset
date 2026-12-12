@@ -58,6 +58,7 @@ final class RecordShortcut: ObservableObject {
     nonisolated static let signature = OSType(0x4354_5243)   // "CTRC"
     private weak var recorder: Recorder?
     private var hotKey: EventHotKeyRef?
+    private var marker: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private var item: NSStatusItem?
     private var watch: AnyCancellable?
@@ -87,7 +88,11 @@ final class RecordShortcut: ObservableObject {
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &id)
             guard id.signature == RecordShortcut.signature else { return OSStatus(eventNotHandledErr) }
-            DispatchQueue.main.async { MainActor.assumeIsolated { RecordShortcut.shared.recorder?.toggle() } }
+            let flag = id.id == 2
+            DispatchQueue.main.async {
+                if flag { RecordShortcut.shared.recorder?.addMarker() }
+                else { RecordShortcut.shared.recorder?.toggle() }
+            }
             return noErr
         }, 1, &spec, nil, &handler)
         register()
@@ -135,7 +140,15 @@ final class RecordShortcut: ObservableObject {
     @objc private func clicked() { recorder?.toggle() }
 
     private func drawButton() {
-        guard let button = item?.button, let recorder else { return }
+        guard let recorder else { return }
+        if recorder.phase == .recording, marker == nil {
+            let id = EventHotKeyID(signature: Self.signature, id: 2)
+            RegisterEventHotKey(UInt32(kVK_ANSI_F), UInt32(controlKey | optionKey | cmdKey), id, GetApplicationEventTarget(), 0, &marker)
+        } else if recorder.phase != .recording, let marker {
+            UnregisterEventHotKey(marker)
+            self.marker = nil
+        }
+        guard let button = item?.button else { return }
         let live = recorder.phase == .recording || recorder.phase == .paused
         let symbol = live ? "stop.circle.fill" : "record.circle"
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: live ? "Stop recording" : "Record screen")

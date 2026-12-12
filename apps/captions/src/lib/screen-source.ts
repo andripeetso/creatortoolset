@@ -14,6 +14,8 @@ export type ScreenSource = {
   file?: Blob;
   cameraFile?: Blob;
   name: string;
+  workspace?: string | null;
+  study?: (job: "words" | "covers", signal: AbortSignal, progress: (part: number) => void) => Promise<Pick<ScreenEvents, "covers" | "words">>;
   /** The pointer log and the saved look (null until the look is first saved). */
   load(): Promise<{ events: ScreenEvents | null; look: Partial<ScreenLook> | null; warning?: string }>;
   /** Keeps the look. The caller debounces. */
@@ -40,6 +42,13 @@ export function reviewSource(assetId: string, version: ReviewVersion, playUrl?: 
 /** A local recording on this Mac, read from the app's ctlocal:// scheme; the look goes back to the app. */
 export function localSource(rec: LocalRecording): ScreenSource {
   const file = (name: string) => `ctlocal://${rec.id}/${name}`;
+  const analysis = async (job: "words" | "covers", signal?: AbortSignal) => {
+    const r = await fetch(file(`screen-${job}.json`), { signal, cache: "no-store" });
+    if (!r.ok) throw new Error("Could not open the analysis");
+    const data = await r.json();
+    if (!Array.isArray(data?.[job])) throw new Error("Could not read the analysis");
+    return { [job]: data[job] };
+  };
   const faces = () =>
     fetch(file("camera-faces.json"))
       .then((r) => (r.ok ? (r.json() as Promise<FaceTrack>) : null))
@@ -48,6 +57,42 @@ export function localSource(rec: LocalRecording): ScreenSource {
     url: file("screen.mp4"),
     cameraUrl: rec.camera ? file("camera.mp4") : null,
     name: rec.name,
+    workspace: rec.workspace,
+    study(job, signal, progress) {
+      const run = crypto.randomUUID();
+      return new Promise((resolve, reject) => {
+        const clean = () => {
+          window.removeEventListener("mac-record-study", receive);
+          signal.removeEventListener("abort", stop);
+        };
+        const stop = () => {
+          clean();
+          postToApp(`record-study:${rec.id}:stop:${run}`);
+          reject(new DOMException("Stopped", "AbortError"));
+        };
+        const receive = (event: Event) => {
+          const d = (event as CustomEvent).detail;
+          if (d?.run !== run) return;
+          if (d.state === "working") return progress(d.part);
+          clean();
+          if (d.state === "done") resolve(analysis(job, signal));
+          else
+            reject(
+              new Error(
+                d.state === "model"
+                  ? "Download a speech model in Settings to transcribe on this Mac."
+                  : job === "words"
+                    ? "Could not transcribe this recording"
+                    : "Could not scan this recording",
+              ),
+            );
+        };
+        if (signal.aborted) return stop();
+        window.addEventListener("mac-record-study", receive);
+        signal.addEventListener("abort", stop);
+        postToApp(`record-study:${rec.id}:${job}:${run}`);
+      });
+    },
     async load() {
       const events = await fetch(file("screen-events.json")).then((r) => {
         if (!r.ok) throw new Error("This recording's pointer log is missing");
@@ -69,13 +114,37 @@ export function localSource(rec: LocalRecording): ScreenSource {
         const response = await fetch(file("screen-look.json"));
         if (response.status === 404) return { events, look: null, warning };
         if (!response.ok) throw new Error();
-        const look = await response.json() as Partial<ScreenLook> | null;
-        if (!look || typeof look !== "object" || Array.isArray(look) ||
-            (look.keyboard !== undefined && !["off", "shortcuts", "all"].includes(look.keyboard))) throw new Error();
+        const look = (await response.json()) as Partial<ScreenLook> | null;
+        if (
+          !look ||
+          typeof look !== "object" ||
+          Array.isArray(look) ||
+          (look.keyboard !== undefined && !["off", "shortcuts", "all"].includes(look.keyboard))
+        )
+          throw new Error();
+        if (look.transcriptReady) {
+          try {
+            Object.assign(events, await analysis("words"));
+          } catch {
+            warning = "Could not load the transcript. Transcribe again to restore captions.";
+          }
+        }
+        if (look.coverSensitive !== undefined) {
+          try {
+            Object.assign(events, await analysis("covers"));
+          } catch {
+            if (look.coverSensitive) warning = "Could not load the automatic covers. Scan again before sharing.";
+          }
+        }
         return { events, look, warning };
       } catch {
         // A saved edit can hide typing. Only a new recording should get the original display by default.
-        if (rec.keys) return { events, look: { keyboard: "off" }, warning: "Could not load the saved edits. Key presses are hidden. Reopen the recording to try again." };
+        if (rec.keys)
+          return {
+            events,
+            look: { keyboard: "off" },
+            warning: "Could not load the saved edits. Key presses are hidden. Reopen the recording to try again.",
+          };
         return { events, look: null };
       }
     },

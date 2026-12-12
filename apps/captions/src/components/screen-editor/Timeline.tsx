@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Film, Magnet, MoveHorizontal, Pause, Play, Plus, Redo2, Repeat, Scissors, SkipBack, SkipForward, Trash2, Undo2, Volume2, VolumeX, ZoomIn } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -52,6 +52,8 @@ export function Timeline({
   duration,
   look,
   clicks,
+  markers,
+  wave,
   picked,
   onPick,
   change,
@@ -65,6 +67,8 @@ export function Timeline({
   duration: number;
   look: ScreenLook;
   clicks: ScreenEvents["clicks"];
+  wave: number[];
+  markers: number[];
   picked: number | null;
   onPick: (index: number | null) => void;
   change: (patch: Partial<ScreenLook>) => void;
@@ -77,6 +81,16 @@ export function Timeline({
   undo: (() => void) | null;
   redo: (() => void) | null;
 }) {
+  const waveform = useMemo(() => {
+    const stride = Math.max(1, Math.ceil(wave.length / 4000));
+    const bars = [];
+    for (let i = 0; i < wave.length; i += stride) {
+      const peak = Math.max(...wave.slice(i, i + stride));
+      const height = Math.min(14, Math.sqrt(peak) * 25);
+      bars.push(`M${i} ${(16 - height).toFixed(1)}v${(height * 2).toFixed(1)}`);
+    }
+    return bars.join("");
+  }, [wave]);
   const scroller = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const head = useRef<HTMLDivElement>(null);
@@ -160,7 +174,7 @@ export function Timeline({
   };
 
   /** What a dragged edge lands on, in seconds: the playhead, the clicks, the zooms' ends (not `but`'s own) and the kept part's. */
-  const landings = (but?: number) => [player.time(), ...clicks.map(([t]) => t), ...look.zooms.flatMap((z, i) => (i === but ? [] : [z.start, z.end])), trim.start, trim.end];
+  const landings = (but?: number) => [player.time(), ...markers, ...clicks.map(([t]) => t), ...look.zooms.flatMap((z, i) => (i === but ? [] : [z.start, z.end])), trim.start, trim.end];
   const near = perSecond > 0 && snapOn ? SNAP_PX / perSecond : 0;
 
   const setTrim = (grip: "start" | "end", at: number) => {
@@ -341,6 +355,15 @@ export function Timeline({
                   title={p.cut ? "Taken out: skipped when it plays and left out of the video" : undefined}
                 />
               ))}
+              {!!wave.length && <svg className="pointer-events-none absolute inset-x-0 top-1 h-7 w-full text-violet-300/60" viewBox={`0 0 ${wave.length} 32`} preserveAspectRatio="none" aria-label="Audio waveform">
+                <path d={waveform} stroke="currentColor" strokeWidth={Math.max(1,Math.ceil(wave.length/4000))*0.8}/>
+              </svg>}
+              {look.speeds?.map((p,i)=><span key={i} className="pointer-events-none absolute inset-y-0 overflow-hidden border-t-2 border-teal-400 bg-teal-400/15 px-1 text-[10px] text-teal-200" style={{left:x(p.start),width:x(p.end)-x(p.start)}}>{p.rate}×</span>)}
+              {look.areas?.map((p,i)=><span key={i} className="pointer-events-none absolute bottom-0 h-0.5 bg-amber-300" style={{left:x(p.start),width:x(p.end)-x(p.start)}}/>)}
+              {look.scenes?.map((p,i)=><span key={i} className="pointer-events-none absolute inset-y-0 border-l border-sky-400" style={{left:x(p.t)}}/>)}
+              {markers.map((t,i)=><button type="button" key={i} aria-label={"Marker "+(i+1)} title={"Marker "+(i+1)+" · "+clock(t,true)}
+                style={{left:x(t)}} className="absolute top-0 z-10 h-full w-2 border-l-2 border-amber-400 text-amber-400"
+                onPointerDown={e=>e.stopPropagation()} onClick={()=>player.seek(t)}><span className="absolute left-0 top-0 h-2 w-2 rounded-r-sm bg-amber-400"/></button>)}
               {clicks.map(([t], i) => (
                 <span key={i} className="absolute bottom-1 h-1.5 w-0.5 rounded-full bg-zinc-100/70" style={{ left: x(t) }} title="A click" />
               ))}
@@ -423,6 +446,7 @@ export function Timeline({
                   style={{ left: x(z.start), width: Math.max(10, x(z.end) - x(z.start)) }}
                 >
                   <span onPointerDown={(e) => grabZoom(e, i, "start")} className="absolute inset-y-0 left-0 w-2 cursor-ew-resize" />
+                  {z.points?.map(p=><span key={p.t} className="pointer-events-none absolute bottom-1 h-1.5 w-1.5 -translate-x-1/2 rotate-45 bg-white" style={{left:100*(p.t-z.start)/(z.end-z.start)+"%"}}/>)}
                   <span className="pointer-events-none truncate px-2">{Math.max(z.scale, floor).toFixed(1)}×</span>
                   <span onPointerDown={(e) => grabZoom(e, i, "end")} className="absolute inset-y-0 right-0 w-2 cursor-ew-resize" />
                 </div>

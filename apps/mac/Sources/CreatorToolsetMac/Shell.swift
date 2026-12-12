@@ -122,6 +122,7 @@ final class Shell: NSObject, ObservableObject {
     private var alphaTask: Task<Void, Never>?
     /// Recordings whose camera file is being searched for the face (findFaces).
     private var facesRunning = Set<String>()
+    private var recordingAnalyses: [String: Task<Void, Never>] = [:]
 
     override init() {
         AppLog.trim()
@@ -956,6 +957,8 @@ final class Shell: NSObject, ObservableObject {
             }
         case "reveal": if let project { NSWorkspace.shared.activateFileViewerSelecting([project.screenURL]) }
         case "streams": if let project { recorder.saveStreams(project) }   // Save the streams…
+        case "study":
+            if let project, parts.count == 3 { analyzeRecording(project, request: parts[2]) }
         case "faces": if let project { findFaces(project) }   // the editor's Follow my face
         case "trash": if let project { recorder.delete(project) }   // the page has asked
         case "delete": if let project { recorder.delete(project, asking: true) }   // a page from before "trash"
@@ -1128,6 +1131,36 @@ final class Shell: NSObject, ObservableObject {
                 push("failed", 0)
             }
             facesRunning.remove(id)
+        }
+    }
+
+    private func analyzeRecording(_ project: LocalProject, request: String) {
+        let args = request.split(separator: ":").map(String.init)
+        guard args.count == 2, UUID(uuidString: args[1]) != nil else { return }
+        let key = project.id + ":" + args[1]
+        if args[0] == "stop" { recordingAnalyses.removeValue(forKey: key)?.cancel(); return }
+        guard let job = RecordingAnalysis.Job(rawValue: args[0]), recordingAnalyses[key] == nil else { return }
+        let page = base, server = current
+        let model = job == .words ? SpeechModels.held().first : nil
+        let push: @MainActor @Sendable (String, Double) -> Void = { [weak self] state, part in
+            guard let self, self.base == page, self.current == server, self.recordingAnalyses[key] != nil,
+                  let data = try? JSONSerialization.data(withJSONObject: ["run": args[1], "state": state, "part": part]),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            self.webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-record-study', {detail: \(json)}))")
+        }
+        recordingAnalyses[key] = Task { [weak self] in
+            defer { self?.recordingAnalyses[key] = nil }
+            do {
+                let data = try await RecordingAnalysis.analyze(job, file: project.screenURL, duration: Double(project.durationMs)/1000, model: model) { part in
+                    Task { @MainActor in push("working", part) }
+                }
+                try Task.checkCancellation()
+                guard let self, self.base == page, self.current == server,
+                      ProjectStore.project(id: project.id, root: self.recorder.folder)?.folder == project.folder else { return }
+                try data.write(to: project.folder.appendingPathComponent("screen-\(job.rawValue).json"), options: .atomic)
+                push("done", 1)
+            } catch RecordingAnalysis.Failure.model { push("model", 0) }
+            catch { push("failed", 0) }
         }
     }
 

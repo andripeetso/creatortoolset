@@ -67,7 +67,7 @@ enum RecordPrefs {
 
     static func bridgeState() -> [String: Any] {
         // faces: this app finds the face in a camera file for the editor's Follow my face (record-faces:<id>)
-        ["keep": keepStreams, "screen": screenLongSide, "camera": cameraHeight, "faces": true]
+        ["keep": keepStreams, "screen": screenLongSide, "camera": cameraHeight, "faces": true, "study": true]
     }
 }
 

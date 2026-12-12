@@ -11,12 +11,13 @@ import { cn } from "@/lib/utils";
 import {
   alphaFileName,
   cameraCut,
-  cameraPlace,
+  drawnCamera,
   deadEdges,
   defaultCamera,
   defaultLook,
   faceFollower,
   normalizeLook,
+  reframe,
   opaqueLook,
   outputSize,
   pointerAt,
@@ -31,7 +32,10 @@ import {
 } from "@/lib/screen-recording";
 import { exportBitrate, releaseExportBlob, renderScreenVideo } from "@/lib/screen-export";
 import { clearScreenExportError, startScreenExport, stopScreenExport, useScreenExport } from "@/lib/screen-export-jobs";
-import { splitSound } from "@/lib/screen-sound";
+import { cameraFor, editCamera, timing } from "@/lib/screen-edit";
+import { EditingTools, useRecordingJob, workspaceStyle } from "./screen-editor/EditingTools";
+import { useWaveform } from "./screen-editor/useWaveform";
+import { soundTracks, splitSound } from "@/lib/screen-sound";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { canSaveTransparent, tellRecorder, transparentVideoMade } from "@/lib/mac-record";
 import type { ScreenSource } from "@/lib/screen-source";
@@ -224,20 +228,27 @@ export function ScreenRecordingEditor({
   const player = usePlayer({ url: source.url, cameraUrl: source.cameraUrl, look, events, path, duration: meta.duration, width, height, faces: follower, cursors: cursorImages });
   // a recording filed without its length (one that stopped early) takes it from the file
   const duration = meta.duration > 0 ? meta.duration : player.mediaDuration;
+  const tracks = events && soundTracks(events);
+  const audioTrack = tracks?.voice ?? tracks?.sound ?? null;
+  const audioWave = useWaveform(source,duration,audioTrack);
+  const workspaceId = source.workspace ?? currentWorkspace() ?? "local";
   const loaded = useRef<{ events: ScreenEvents; look: Partial<ScreenLook> | null } | null>(null);
 
   useEffect(() => {
+    let active=true;
     sourceRef.current
       .load()
       .then(({ events, look, warning }) => {
+        if (!active) return;
         if (!events) throw new Error("This recording has no pointer log");
         if (warning) setError(warning);
         loaded.current = { events, look };
         setEvents(events);
         // a window's recording has black corners: read them from a frame, so they are drawn see-through
-        if (!events.dead) void readDead(sourceRef.current.url).then((dead) => dead && setEvents((e) => (e ? { ...e, dead } : e)));
+        if (!events.dead) void readDead(sourceRef.current.url).then((dead) => active && dead && setEvents((e) => (e ? { ...e, dead } : e)));
       })
-      .catch((e: Error) => setError(e.message));
+      .catch((e: Error) => active && setError(e.message));
+    return ()=>{active=false};
     // the url names the recording; a new source for the same one must not reload and lose edits
   }, [source.url]);
 
@@ -246,9 +257,11 @@ export function ScreenRecordingEditor({
   useEffect(() => {
     if (lookRef.current || !loaded.current || !(duration > 0)) return;
     const { events, look } = loaded.current;
-    lookRef.current = normalizeLook(look, events, duration);
+    const base = normalizeLook(look, events, duration);
+    const style = !look && sourceRef.current.study ? workspaceStyle(workspaceId) : undefined;
+    lookRef.current = style ? reframe(base,style,events,duration) : base;
     setLook(lookRef.current);
-  }, [events, duration]);
+  }, [events, duration, workspaceId]);
 
   // every change is kept (the page can close any time), and can be undone
   const history = useRef({ past: [] as ScreenLook[], future: [] as ScreenLook[], at: 0 });
@@ -287,10 +300,14 @@ export function ScreenRecordingEditor({
       }
       h.at = at;
       h.future = [];
-      keep({ ...now, ...patch });
+      keep(events ? reframe(now,patch,events,duration) : { ...now, ...patch });
     },
-    [keep],
+    [keep,events,duration],
   );
+  const job = useRecordingJob(source, lookRef, (data, patch) => {
+    setEvents((old) => (old ? { ...old, ...data } : old));
+    change(patch);
+  });
   const step = useCallback(
     (back: boolean) => {
       const h = history.current;
@@ -333,19 +350,26 @@ export function ScreenRecordingEditor({
   // The camera in the picture: drag it to move what it shows, scroll over it to go closer (the Camera tab's Framing).
   // A press that moves is no play/pause click.
   const dragged = useRef(false);
+  const updateCamera = useCallback(
+    (patch: Partial<ScreenLook>) => {
+      const look = lookRef.current;
+      if (look) change(editCamera(look, player.time(), patch));
+    },
+    [change, player],
+  );
   const camAt = (e: { clientX: number; clientY: number }) => {
     const c = player.canvas.current;
     const now = lookRef.current;
     const size = player.cameraSize();
     if (!c || !now || !size || !sourceRef.current.cameraUrl) return null;
-    const cam = now.camera ?? defaultCamera();
-    const place = cameraPlace(now, cam, c.width, c.height, (width && height ? width / height : player.ratio()) || 16 / 9, player.time());
+    const cam = cameraFor(now,player.time()) ?? defaultCamera();
+    const rect = drawnCamera(c);
     const b = c.getBoundingClientRect();
     const k = c.width / b.width;
     const x = (e.clientX - b.left) * k;
     const y = (e.clientY - b.top) * k;
-    if (!place || x < place.r.x || x > place.r.x + place.r.w || y < place.r.y || y > place.r.y + place.r.h) return null;
-    return { cam, r: place.r, size, k };
+    if (!rect || x < rect.x || x > rect.x + rect.w || y < rect.y || y > rect.y + rect.h) return null;
+    return { cam, r: rect, size, k };
   };
   const grabCamera = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     dragged.current = false;
@@ -367,7 +391,7 @@ export function ScreenRecordingEditor({
       if (!dragged.current && Math.hypot(dx, dy) < 3) return;
       dragged.current = true;
       const round = (v: number) => Math.round(v * 1000) / 1000;
-      change({
+      updateCamera({
         camera: { ...cam, x: round(inside(from.x - ((dx * k) / r.w) * fw, fw)), y: round(inside(from.y - ((dy * k) / r.h) * fh, fh)) },
       });
     };
@@ -391,11 +415,11 @@ export function ScreenRecordingEditor({
       if (!hit) return;
       e.preventDefault();
       const zoom = Math.round(Math.min(3, Math.max(1, (hit.cam.zoom ?? 1) * Math.exp(-e.deltaY * 0.002))) * 100) / 100;
-      change({ camera: { ...hit.cam, zoom } });
+      updateCamera({ camera: { ...hit.cam, zoom } });
     };
     c.addEventListener("wheel", wheel, { passive: false });
     return () => c.removeEventListener("wheel", wheel);
-  }, [player.canvas, change]);
+  }, [player.canvas, updateCamera]);
 
   // Space plays, the arrows step, Delete removes the picked zoom, ⌘Z and ⇧⌘Z undo and redo. Taken before anything
   // else gets the key (capture), and kept from going further: a button pressed a moment ago still has the focus and
@@ -495,12 +519,12 @@ export function ScreenRecordingEditor({
           });
         // two files: the voice goes with the camera's, the played sound stays with the screen's (splitSound)
         const split = splitSound(curLook, curEvents);
-        blob = await render(apart ? { ...split.screen, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
+        blob = await render(apart ? { ...split.screen, scenes:undefined, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
         if (signal.aborted) return;
         if (camSize) {
           // never past the camera's own resolution: a 1080p camera at 4K is a bigger file with nothing more in it
           const size = outputSize("source", camSize.width, camSize.height, Math.min(curSettings.short, camSize.width, camSize.height));
-          camera = await render({ ...split.camera, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
+          camera = await render({ ...split.camera, scenes:undefined, captions:false, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
           if (signal.aborted) return;
         }
         if (!a) {
@@ -537,7 +561,7 @@ export function ScreenRecordingEditor({
 
   // no background (only where the see-through video can be made): one way out, at 1080p
   const clear = look?.background === "none";
-  const kept = look ? keptParts(look, duration).reduce((sum, p) => sum + p.end - p.start, 0) : null;
+  const kept = look ? timing(keptParts(look, duration),look.speeds).duration : null;
   // where zooms fill the whole frame, none is shallower than what covers it: the panel and the timeline say that depth
   const shape = (width && height ? width / height : player.ratio()) || 16 / 9;
   const floor = look ? Math.ceil(zoomFloor(look, shape, source.cameraUrl ? (look.camera ?? defaultCamera()) : null) * 10 - 1e-6) / 10 : 1;
@@ -732,6 +756,8 @@ export function ScreenRecordingEditor({
               duration={duration}
               look={look}
               clicks={events.clicks}
+              markers={look.markers ?? events.markers ?? []}
+              wave={audioWave.wave}
               picked={zoom ? picked : null}
               onPick={pick}
               change={change}
@@ -746,6 +772,8 @@ export function ScreenRecordingEditor({
 
         {look && events && initial && (
           <Inspector
+            tools={<EditingTools workspace={workspaceId} look={look} events={events} duration={duration} player={player} change={change}
+              wave={audioWave.wave} reading={audioWave.busy} hasSound={audioTrack!==null} canStudy={!!source.study && !!mac && !!mac.study} job={job} />}
             tab={tab}
             onTab={(t) => {
               setTab(t);

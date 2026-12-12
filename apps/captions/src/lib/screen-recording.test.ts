@@ -209,7 +209,7 @@ describe("screen recording", () => {
     const ev: ScreenEvents = { ...one, clicks: [[2, 0.2, 0.5]], moves, releases: [[8, 0.81, 0.5]] };
     const path = pointerPath(ev);
     const look = defaultLook(ev, 12);
-    expect(trackingOf(look)).toBe("pointer");
+    expect(trackingOf(look)).toBe("auto");
     expect(look.zooms[0].end).toBe(10.5);
     expect(pointerAt(path, 8)?.x).toBe(0.81);
     const view = (t: number, size = 1920) => layout(look, path, t, 2000, 1000, size, size / 2, null, ev.clicks).src;
@@ -277,7 +277,7 @@ describe("screen recording", () => {
     // the pointer wanders all over between the presses
     const wander: [number, number, number][] = Array.from({ length: 400 }, (_, i) => [i / 20, 0.5 + 0.45 * Math.sin(i / 7), 0.5 + 0.45 * Math.cos(i / 11)]);
     const ev: ScreenEvents = { v: 1, width: 2000, height: 1000, moves: wander, clicks: [[2, 0.2, 0.3], [4, 0.3, 0.2], [6, 0.25, 0.35], [10, 0.8, 0.7], [11, 0.75, 0.8], [13, 0.85, 0.75]] };
-    const look = { ...defaultLook(ev, 30), follow: true, zoomFit: "inside" as const };
+    const look = { ...defaultLook(ev, 30), zooms: autoZooms(ev, 30), follow: true, zoomFit: "inside" as const };
     expect(look.zooms).toHaveLength(1);
     const view = (t: number) => layout(look, pointerPath(ev), t, 2000, 1000, 1920, 960, null, ev.clicks).src;
     // the three presses top left are one view: nothing moves between them, wherever the pointer goes
@@ -298,7 +298,7 @@ describe("screen recording", () => {
     }
     // a move cut short by the next one carries on without a jump: presses in opposite corners half a second apart
     const quick: ScreenEvents = { ...ev, moves: [], clicks: [[2, 0.2, 0.2], [2.5, 0.8, 0.8], [3, 0.2, 0.2], [3.5, 0.8, 0.8]] };
-    const hurried = { ...defaultLook(quick, 30), follow: true, zoomFit: "inside" as const };
+    const hurried = { ...defaultLook(quick, 30), zooms: autoZooms(quick, 30), follow: true, zoomFit: "inside" as const };
     let was = drawnAt(hurried, quick, 1, 0.5, 0.5);
     const speeds = [0];
     for (let t = 1 + 1 / 120; t < 8; t += 1 / 120) {

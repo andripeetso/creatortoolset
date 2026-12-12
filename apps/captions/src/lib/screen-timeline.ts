@@ -19,7 +19,10 @@ export function dragZoom(zooms: Zoom[], index: number, grip: ZoomGrip, dt: numbe
   const lo = index > 0 ? zooms[index - 1].end : 0;
   const hi = index < zooms.length - 1 ? zooms[index + 1].start : duration;
   const { start, end } = dragSpan(z, grip, dt, { lo, hi, min: MIN_ZOOM });
-  return zooms.map((o, i) => (i === index ? { ...o, start: ms(start), end: ms(end) } : o));
+  const points = z.points?.map((p) => ({ ...p, t: ms(start + ((p.t - z.start) * (end - start)) / (z.end - z.start)) }));
+  return zooms.map((o, i) =>
+    i === index ? { ...o, start: ms(start), end: ms(end), ...(points ? { points } : {}), ...(o.generated ? { generated: false } : {}) } : o,
+  );
 }
 
 /**

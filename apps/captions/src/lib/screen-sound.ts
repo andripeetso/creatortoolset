@@ -105,6 +105,17 @@ export class TrackReader {
  * The two ears of the mix: the voice in both, the recorded sound in its own two (one channel goes to both), added
  * and kept within full level.
  */
+export function polishVoice(samples: Float32Array, on?: boolean) {
+  if (!on) return samples;
+  for (let i = 0; i < samples.length; i++) {
+    const level = Math.abs(samples[i]);
+    // A gentle expander below the noise floor, then soft-knee compression with makeup gain.
+    const gain = 0.42 + 0.58 * Math.min(1, level / 0.007);
+    samples[i] = Math.tanh(1.85 * gain * samples[i]);
+  }
+  return samples;
+}
+
 export function stereoMix(voice: Float32Array | null, sound: Float32Array[] | null, n: number): [Float32Array, Float32Array] {
   const left = new Float32Array(n);
   const right = new Float32Array(n);

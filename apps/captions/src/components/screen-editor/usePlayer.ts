@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { rateAt } from "@/lib/screen-edit";
 import { drawFrame, keptParts, outputSize, type CameraImage, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
 import { frameReader, type FrameReader } from "@/lib/frame-reader";
 import { soundTracks } from "@/lib/screen-sound";
@@ -385,6 +386,11 @@ export function usePlayer(o: {
       if (!deck || !look) return;
       let v = deck.el;
       let t = v.currentTime;
+      const speed = rateAt(look.speeds, t);
+      if (v.playbackRate !== speed) v.playbackRate = speed;
+      const feed = camera.current?.el;
+      if (feed && feed.playbackRate !== speed) feed.playbackRate = speed;
+      sound.current?.setPlayback(speed, !!look.voicePolish);
       // at its own end with the spare already started for the turn, it still counts as running
       const running = (!v.paused && !v.ended) || deck.turning;
       const moving = running || s.held;

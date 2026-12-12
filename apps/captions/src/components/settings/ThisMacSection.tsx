@@ -37,7 +37,7 @@ export type ThisMacState = {
   /** Settings → General → Dictation (apps/mac Dictation.swift `bridgeState`); missing in older Mac apps */
   dictation?: DictationState;
   /** Settings → Screen Recorder (apps/mac RecordTypes.swift `RecordPrefs`): streams saved separately, the screen's longest side, the camera's height; missing in older Mac apps */
-  recorder?: { keep: boolean; screen: number; camera: number; faces?: boolean };
+  recorder?: { keep: boolean; screen: number; camera: number; faces?: boolean; study?: boolean };
   /** the Mac app's version (CFBundleShortVersionString); missing in older Mac apps */
   version?: string;
   /** Shared drives: the app connects the shares this Mac had when they answer, with the saved sign-in (apps/mac
