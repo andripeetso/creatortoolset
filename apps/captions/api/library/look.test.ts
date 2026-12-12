@@ -322,6 +322,24 @@ describe("lookPrompt", () => {
     expect(parseShowinfoPtsLine("no timestamp on this line")).toBeNull();
   });
 
+  it.each([
+    ["Unrecognized option '/filter:v'.", ["-/filter:v", "-filter_script:v"]],
+    ["Invalid data found when processing input", ["-/filter:v"]],
+  ] as const)("only retries with the older filter option for an unsupported flag (%s)", async (message, expected) => {
+    const out = path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "sheet.jpg");
+    const options: string[] = [];
+    mediaRunOverride.runMediaTool = async (args) => {
+      options.push(args[args.indexOf("vfr") + 1]!);
+      return { code: 1, stdout: Buffer.alloc(0), stderr: message, timedOut: false, aborted: false };
+    };
+    try {
+      await expect(stretchSheetsSequential("clip.mp4", [{ a: 0, b: 3 }], 3, true, [out])).rejects.toThrow(message);
+      expect(options).toEqual(expected);
+    } finally {
+      mediaRunOverride.runMediaTool = null;
+    }
+  });
+
   it("rejects sequential sheet decode when ffmpeg emits pts_time:N/A so timestamps are never silently shifted", async () => {
     const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
     mkdirSync(scratch, { recursive: true });

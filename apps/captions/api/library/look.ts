@@ -969,14 +969,14 @@ async function decodeSelectedSequential(src: string, filterScript: string, outPa
     }
   };
   const signal = jobSignal();
-  const res = await runMediaTool(
+  const decode = (filterOption: string) => runMediaTool(
     [
       "-hide_banner", "-loglevel", "info", "-nostdin", "-y",
       "-threads", "2",
       "-i", src,
       "-an", "-sn", "-dn",
       "-fps_mode", "vfr",
-      "-/filter:v", filterScript,
+      filterOption, filterScript,
       outPattern,
     ],
     {
@@ -987,6 +987,12 @@ async function decodeSelectedSequential(src: string, filterScript: string, outPa
       onStderrChunk: scan,
     },
   );
+  // FFmpeg 6.1 only takes -filter_script:v, which FFmpeg 9 removed. Retry only a rejected option.
+  let res = await decode("-/filter:v");
+  if (res.code !== 0 && !res.aborted && !res.timedOut && res.stderr.includes("Unrecognized option '/filter:v'")) {
+    buf = "";
+    res = await decode("-filter_script:v");
+  }
   if (buf) scan("\n");
   if (res.aborted) {
     throw Object.assign(new Error("ffmpeg sequential decode aborted"), {
