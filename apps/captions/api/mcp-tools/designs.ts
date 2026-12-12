@@ -163,9 +163,11 @@ export const designTools: ToolModule = {
       if (frames.length > DESIGN_LIMITS.nativeFrames || !frames.every(full)) throw new ToolError(`frames: the full path of each frame's PNG, in the frames' order (${DESIGN_LIMITS.nativeFrames} at most).`);
       const name = typeof a.name === "string" && a.name.trim() ? a.name.trim() : "";
       // the design it replaces, renamed when a name comes with it; with none, a new one
-      const d = a.id
-        ? await ctx.json<Design>(`/api/designs/${enc(a.id)}`, ...(name ? (["PUT", { name }] as const) : ([] as const)))
-        : await ctx.json<Design>("/api/designs", "POST", { format: "portrait", blank: true, pages: 0, name: name || "Untitled design" });
+      const d = !a.id
+        ? await ctx.json<Design>("/api/designs", "POST", { format: "portrait", blank: true, pages: 0, name: name || "Untitled design" })
+        : name
+          ? await ctx.json<Design>(`/api/designs/${enc(a.id)}`, "PUT", { name })
+          : await ctx.json<Design>(`/api/designs/${enc(a.id)}`);
       const to = { user: ctx.user.username, design: d.id };
       const put = (file: string, link: string) => `curl -sS --fail-with-body -X POST -H 'Content-Type: application/octet-stream' --data-binary @${shellQuoted(file)} '${ctx.origin}/api/upload/picture/${link}'`;
       const since = typeof a.based_on === "number" && Number.isFinite(a.based_on) ? a.based_on : undefined;

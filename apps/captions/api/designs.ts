@@ -1948,7 +1948,7 @@ designsApp.get("/:id/native", async (c) => {
 designsApp.put("/:id/native", (c) =>
   answer(c, async () => {
     const bytes = Buffer.from(await c.req.arrayBuffer());
-    if (bytes.length > DESIGN_LIMITS.nativeBytes) throw new DesignError(`A design's document can be up to ${DESIGN_LIMITS.nativeBytes / 1_000_000} MB`, 413);
+    if (bytes.length > DESIGN_LIMITS.nativeBytes) throw new DesignError(`A design's document can be up to ${DESIGN_LIMITS.nativeBytes / 1_000_000} MB`);
     if (bytes.length < 22 || !bytes.subarray(0, 4).equals(ZIP_MAGIC)) throw new DesignError("Send the design's document as the Designer saves it");
     // ?frames=<how many frames it has now>: the pictures of frames that are gone go with this save
     const count = Number(c.req.query("frames") ?? NaN);
