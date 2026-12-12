@@ -17,10 +17,12 @@ import { alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, ret
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
-import type { PlaceWord } from "@contracts/places";
-import { canReveal, clock, day, factsOf, original, photoVersion, revealClip, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
+import type { PlaceCheck, PlaceWord } from "@contracts/places";
+import { localMediaFiles, localMediaUrl, placesState } from "@/lib/local-files";
+import { thisMacDevice } from "@/lib/providers";
+import { canReveal, clock, day, factsOf, original, photoVersion, revealClip, revealsAnywhere, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
 import { ClipImage, ClipPlayer, FileAccess } from "./ClipPlayer";
-import { editorProxy, useHere } from "@/lib/here";
+import { awayLine, editorProxy, useHere } from "@/lib/here";
 import { macPlaces, revealProxy } from "@/lib/thisMac";
 import { ClipShare } from "./ClipShare";
 import { Locate } from "./Locate";
@@ -103,16 +105,37 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const blur = faceBlur ? blurState(a.versionId, !!a.notBlurred, auto) : null;
   const win = useClipView() === "window";
   // where its original is, asked when the clip opens (the card's word until then)
-  const [where, setWhere] = useState<PlaceWord | null>(null);
+  const [location, setLocation] = useState<{ versionId: string; word: PlaceWord; photo?: PlaceCheck }>();
   useEffect(() => {
     let live = true;
-    setWhere(null);
-    getWhere(libraryId, [asset.versionId]).then((w) => live && setWhere(w.versions[asset.versionId]?.word ?? null), () => {});
+    const versionId = a.versionId;
+    const device = thisMacDevice();
+    getWhere(libraryId, [versionId]).then(async ({ versions }) => {
+      const row = versions[versionId];
+      if (!live || !row) return;
+      const { word } = row;
+      setLocation({ versionId, word });
+      // The location response already names this Mac's copy. Check it locally while the full
+      // lookup (account, mounted drives, other versions and offline files) is still in flight.
+      if (a.kind !== "image" || !device || !localMediaFiles() || word.word !== "here") return;
+      const file = row.computers.find((c) => c.device === device)?.original;
+      if (file?.state !== "verified") return;
+      const { path } = file;
+      const state = (await placesState([path]))?.states[path];
+      if (!live) return;
+      if (state === "here") {
+        setLocation({ versionId, word, photo: { state: "here", path, url: localMediaUrl(path) } });
+      } else if (state === "needs_ok" || state === "not_granted") {
+        const folder = path.slice(0, path.lastIndexOf("/")) || "/";
+        setLocation({ versionId, word, photo: { state: "here", path, needs: "access", folder } });
+      }
+    }).catch(() => {});
     return () => {
       live = false;
     };
-  }, [libraryId, asset.versionId]);
-  const placeWord = where ?? a.placeWord;
+  }, [libraryId, a.versionId, a.kind]);
+  const where = location?.versionId === a.versionId ? location : undefined;
+  const placeWord = where?.word ?? a.placeWord;
   // the player's Allow folder and Connect buttons, drawn under where the clip is
   const [playerButtons, setPlayerButtons] = useState<HTMLDivElement | null>(null);
 
@@ -234,7 +257,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // what this computer has of the clip now (the Mac app's places check): its file, its kept proxy, and the original of
   // a blurred copy (only on the computer that made the blur)
   const [here, again] = useHere(libraryId, [a.versionId, ...(maybeFilmed ? [maybeFilmed.id] : [])]);
-  const check = here?.[a.versionId];
+  const check = here?.[a.versionId] ?? where?.photo;
   const filmed = maybeFilmed && here?.[maybeFilmed.id]?.state === "here" ? maybeFilmed : undefined;
   // the clip's proxy where it plays here (this computer's kept one, else the server's) and its size; null: it has none
   const proxy = playable ? editorProxy(a, check, serverPlays) : null;
@@ -247,15 +270,19 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const shown = !detail || files.length < 2 ? undefined : picked && files.includes(picked) ? picked : (currentHere && check.url) || !proxy ? currentKind : "proxy";
   const showOriginal = !!filmed && shown === "original";
   const selectedId = showOriginal ? filmed.id : a.versionId;
-  const selectedCheck = here?.[selectedId];
+  const selectedCheck = showOriginal ? here?.[selectedId] : check;
   const showProxy = !!proxy && shown === "proxy";
   const own = detail?.sourcePath ?? (check?.state === "here" && check.url ? check.path : undefined);
   const path = showOriginal ? filmed.path : own;
   // Frame rate is the same for every file of a clip (each copy keeps its original's); Size is the proxy's own
   const facts = factsOf(showProxy ? { ...a, width: proxy.w, height: proxy.h } : a);
   // the file is on this Mac and Finder can show it (either the server's place row or the Mac app's live check confirms it)
-  const canShowHere = revealsHere(placeWord) || (canReveal() && currentHere);
-  const inFinder = a.state !== "missing" && !!path && canShowHere;
+  const away = a.kind === "image" ? awayLine(selectedCheck) : null;
+  const canShowHere = !away && (revealsHere(placeWord) || (canReveal() && currentHere));
+  // Modern Mac apps resolve the version themselves. A photo known to be here doesn't need
+  // to wait for the detail's path before the person can reveal it.
+  const byId = a.kind === "image" && revealsAnywhere() && (currentHere || placeWord?.word === "here");
+  const inFinder = a.state !== "missing" && canShowHere && (!!path || byId);
   const more = !inTrash && (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -323,7 +350,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const inFolders = detail?.collections ?? [];
   const revealable = a.state !== "missing" && canShowHere;
   const tell = (problem: string | null) => void (problem && onError(problem));
-  const revealFile = (p: string, id = photoVersion(a)) => void revealClip(libraryId, a.id, p, id).then(tell);
+  const revealFile = (p?: string, id = photoVersion(a)) => void revealClip(libraryId, a.id, p, id).then(tell);
   // the files on this computer the Location menu shows or copies, in the chain's order: the original of a blurred copy,
   // the clip's own file, and its kept proxy once the Mac app says where that is (an older one names no path: no items)
   const kept = check?.proxyPath;
@@ -342,7 +369,9 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const effectivePlace = selectedCheck?.state === "here" && selectedCheck.needs === "access" && !showProxy
     ? ({ word: "needs_ok" } as const)
     : !showProxy && currentHere && placeWord?.word !== "needs_ok" ? ({ word: "here" } as const) : placeWord;
-  const whereLine = showProxy ? (proxy.url.startsWith("/api/") ? server : placeLine({ word: "here" })) : effectivePlace ? placeLine(effectivePlace) : (filesHere[0]?.path ?? server);
+  const whereLine = showProxy
+    ? (proxy.url.startsWith("/api/") ? server : placeLine({ word: "here" }))
+    : away ?? (effectivePlace ? placeLine(effectivePlace) : (filesHere[0]?.path ?? server));
   // a server others open has a link to the clip; This Mac's own address opens on this Mac only
   const linkable = hasTeam(kind);
   // no clipboard (a server opened over plain http) and a write the browser refuses both say so
@@ -354,7 +383,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       },
       () => onError(WORDS.couldNotCopy),
     );
-  const reveal = () => path && revealFile(path, showOriginal ? filmed.id : undefined);
+  const reveal = () => revealFile(path, showOriginal ? filmed.id : undefined);
   const open = (id: string, at?: number) => navigate(`/library?library=${encodeURIComponent(libraryId)}&asset=${encodeURIComponent(id)}${at ? `&at=${at}` : ""}`);
 
   const title = <SheetTitle className={cn("min-w-0 flex-1 break-words text-base", win && "pr-8")}>{a.title}</SheetTitle>;
@@ -679,7 +708,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       key={selectedId}
       asset={showOriginal ? { ...a, versionId: selectedId, thumbUrl: undefined } : a}
       fill={win}
-      check={macPlaces() && !here ? null : selectedCheck}
+      check={selectedCheck ?? (macPlaces() && !here ? null : undefined)}
       retry={again}
     />
   ) : (

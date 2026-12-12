@@ -7,8 +7,10 @@ import type { AssetCard, AssetDetail } from "@contracts/library";
 import type { PlaceCheck } from "@contracts/places";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { useAuth } from "@/lib/auth";
+import { localMediaUrl } from "@/lib/local-files";
 import { ClipPanel } from "./ClipPanel";
 import { GalleryTile } from "./Gallery";
+import { noBrowserMenu } from "./SpaceMenu";
 
 // The clip panel's File row and Location menu (docs/media-library-proxies-prd.md R2, L4 to L6): a Tiny Acrobatics clip on a
 // server elsewhere, opened in the Mac app on the computer that blurred it. One chain: Original → Blurred → Proxy.
@@ -34,11 +36,11 @@ const detail = {
   sourcePath: BLURRED,
 } as unknown as AssetDetail;
 
-const server = vi.hoisted(() => ({ detail: null as unknown, retryUpload: vi.fn(async () => ({ ok: true as const })) }));
+const server = vi.hoisted(() => ({ detail: null as unknown, where: {} as Record<string, unknown>, retryUpload: vi.fn(async () => ({ ok: true as const })) }));
 vi.mock("@/lib/library", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/library")>()),
   getAsset: async () => server.detail,
-  getWhere: async () => ({ versions: {} }),
+  getWhere: async () => ({ versions: server.where }),
   listTags: async () => [],
   listLibraries: async () => [],
   relatedAssets: async () => [],
@@ -49,6 +51,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
 
 /** what the Mac app says of each version: the blurred copy and its original here, and the proxy it keeps */
 let mac: Record<string, PlaceCheck>;
+let handlers: { thisMac: { postMessage: (m: string) => Promise<unknown> }; mediaAccess?: { postMessage: (m: unknown) => Promise<unknown> } };
 let asks: string[];
 let copies: string[];
 let errors: string[];
@@ -57,6 +60,7 @@ let r: Root;
 
 beforeEach(() => {
   server.detail = detail;
+  server.where = {};
   mac = {
     v2: { state: "here", path: BLURRED, url: "ctlocal://media/blurred", cached: "ctlocal://media/proxy", proxyPath: PROXY },
     v1: { state: "here", path: ORIGINAL, url: "ctlocal://media/original" },
@@ -79,7 +83,8 @@ beforeEach(() => {
     if (m.startsWith("reveal:")) asks.push(m.slice("reveal:".length));
     return { ok: true };
   };
-  (window as unknown as { webkit: unknown }).webkit = { messageHandlers: { thisMac: { postMessage } } };
+  handlers = { thisMac: { postMessage } };
+  (window as unknown as { webkit: unknown }).webkit = { messageHandlers: handlers };
   host = document.body.appendChild(document.createElement("div"));
   r = createRoot(host);
 });
@@ -87,7 +92,7 @@ afterEach(async () => {
   await act(async () => r.unmount());
   document.body.innerHTML = "";
   delete (window as unknown as { webkit?: unknown }).webkit;
-  for (const k of ["macDevice", "macReveal", "macPlaces"]) delete document.documentElement.dataset[k];
+  for (const k of ["macDevice", "macReveal", "macPlaces", "macLocalFiles"]) delete document.documentElement.dataset[k];
   vi.unstubAllGlobals();
   useAuth.setState({ kind: "mac" });
 });
@@ -98,7 +103,7 @@ async function open(inTrash = false, readOnly = false, asset = card) {
       // the panel is drawn in the clip's window (ClipView): its title needs one around it
       <MemoryRouter>
         <Sheet open>
-          <SheetContent>
+          <SheetContent onContextMenu={noBrowserMenu}>
             <ClipPanel libraryId="lib" asset={asset} startAt={0} inTrash={inTrash} readOnly={readOnly} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
           </SheetContent>
         </Sheet>
@@ -135,7 +140,7 @@ describe("the Location menu", () => {
       mac.v2 = { state: "here", path, url: "ctlocal://media/photo" };
       return { granted: ["/Volumes/footage"] };
     });
-    (window as unknown as { webkit: { messageHandlers: Record<string, unknown> } }).webkit.messageHandlers.mediaAccess = { postMessage: access };
+    handlers.mediaAccess = { postMessage: access };
     await open(false, false, photo);
     const source = () => document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src");
     expect(source()).toBe("/thumb.jpg");
@@ -221,6 +226,53 @@ describe("the File row", () => {
 
 describe("Show in Finder and action bar", () => {
   const button = (label: string) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+  const photo: AssetCard = { ...card, kind: "image", thumbUrl: "/thumb.jpg", onMac: "Studio", proxy: undefined };
+
+  it("offers Finder for a photo recorded here while the detail and Mac checks are still pending", async () => {
+    server.detail = new Promise(() => {});
+    const post = handlers.thisMac.postMessage;
+    handlers.thisMac.postMessage = (m) => m.startsWith("places:check:") ? new Promise(() => {}) : post(m);
+    await open(false, false, photo);
+    expect(row("Location")?.textContent).toBe("On this computer");
+    await act(async () => button("Show in Finder")!.click());
+    expect(asks.map((m) => JSON.parse(m))).toEqual([{ library: "lib", asset: "a1", version: "v2" }]);
+  });
+
+  it.each(["here", "not_granted"])("checks this Mac's verified photo path when the slower lookup has no answer (%s)", async (state) => {
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = new Promise(() => {});
+    server.where.v2 = {
+      versionId: "v2", word: { word: "here" },
+      computers: [
+        { device: "another", original: { path: "/other/photo.jpg", state: "verified" } },
+        { device: "dev_mine", original: { path, state: "verified" } },
+      ],
+    };
+    mac = {};
+    document.documentElement.dataset.macLocalFiles = "3";
+    const access = vi.fn(async () => ({ states: { [path]: state } }));
+    handlers.mediaAccess = { postMessage: access };
+    await open(false, false, photo);
+    expect(access).toHaveBeenCalledWith({ placesState: { paths: [path] } });
+    const img = document.querySelector('[aria-label="Show on the whole screen"] img')!;
+    expect(img.getAttribute("src")).toBe(state === "here" ? localMediaUrl(path) : photo.thumbUrl);
+    expect(!!button("Allow folder")).toBe(state === "not_granted");
+    expect(button("Show in Finder")).toBeDefined();
+    const menu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    const blockMenu = (e: MouseEvent) => e.preventDefault();
+    document.addEventListener("contextmenu", blockMenu); // AppMenu listens on the document after React
+    img.dispatchEvent(menu);
+    document.removeEventListener("contextmenu", blockMenu);
+    expect(menu.defaultPrevented).toBe(false);
+  });
+
+  it("drops the Finder action when the live check finds the photo gone", async () => {
+    server.detail = { ...detail, ...photo };
+    mac = { v2: { state: "gone" } };
+    await open(false, false, photo);
+    expect(button("Show in Finder")).toBeUndefined();
+    expect(row("Location")?.textContent).not.toBe("On this computer");
+  });
 
   it("shows Show in Finder (and no Open on timeline) when the live Mac check confirms the file even if server placeWord is unchecked", async () => {
     const uncheckedCard: AssetCard = { ...card, placeWord: { word: "unchecked" } };
