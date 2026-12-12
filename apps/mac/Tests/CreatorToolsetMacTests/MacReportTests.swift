@@ -46,6 +46,38 @@ final class MacReportTests: XCTestCase {
         XCTAssertEqual(homeReport(home: dir).first?["models"] as? [String], ["old"])
     }
 
+    func testSecondaryCodexLoginHasItsOwnCacheAndLiveModels() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let work = root.appendingPathComponent(".codex-work")
+        for folder in [".codex", ".codex-empty", ".codex-work"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try Data(#"{"models":[{"slug":"cached","visibility":"list"}]}"#.utf8).write(to: work.appendingPathComponent("models_cache.json"))
+        let cli = root.appendingPathComponent("codex")
+        let script = #"""
+        #!/bin/sh
+        [ "$CODEX_HOME" = "\#(work.path)" ] || exit 1
+        while IFS= read -r message; do
+            case "$message" in
+            *initialized*) ;;
+            *initialize*) echo '{"id":1,"result":{}}' ;;
+            *account*read*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}' ;;
+            *model*list*) echo '{"id":3,"result":{"data":[{"id":"work-live"}]}}' ;;
+            *) exit 1 ;;
+            esac
+        done
+        """#
+        try script.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let primary = [["id": "personal"]]
+        let cached = homeReport(home: root, codexInfo: primary)
+        XCTAssertEqual(cached.compactMap { $0["models"] as? [String] }, [["personal"], ["cached"]])
+        let fresh = homeReport(home: root, codexInfo: primary, refreshCodexWith: cli.path)
+        XCTAssertEqual(fresh.count, 2)
+        XCTAssertEqual(fresh.compactMap { $0["models"] as? [String] }, [["personal"], ["work-live"]])
+    }
+
     func testRealCodexCatalog() throws {
         let env = ProcessInfo.processInfo.environment
         guard env["CT_REAL_CODEX"] == "1" else { throw XCTSkip("set CT_REAL_CODEX=1 to query the signed-in Codex catalog") }

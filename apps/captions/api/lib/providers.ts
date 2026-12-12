@@ -144,7 +144,7 @@ export async function saveSettings(s: ProviderSettings, scope: Scope = "workspac
   };
   await writeAtomic(FILE(scope), stored);
   saved.set(scope, stored);
-  const keptIds = new Set(stored.instances.map((i) => i.id));
+  const keptIds = new Set(stored.instances.filter((i) => i.lastCheck).map((i) => i.id));
   for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`) && !keptIds.has(k.slice(scope.length + 1))) delete checks[k];
 }
 
@@ -196,7 +196,7 @@ export async function recordCheck(key: string, c: ProviderCheck): Promise<void> 
   const s = scope === "workspace" ? providerSettings() : savedFor(scope);
   if (!s?.instances.some((i) => i.id === id)) return;
   const was = s.instances.find((i) => i.id === id)?.lastCheck;
-  const instances = s.instances.map((i) => (i.id === id ? { ...i, lastCheck: { ok: c.ok, at: c.at, ms: c.ms, ...(c.note ? { note: c.note.slice(0, 200) } : {}) } } : i));
+  const instances = s.instances.map((i) => (i.id === id ? { ...i, lastCheck: { ok: c.ok, at: c.at, ms: c.ms, ...(c.model !== undefined ? { model: c.model } : {}), ...(c.note ? { note: c.note.slice(0, 200) } : {}) } } : i));
   await saveSettings({ ...s, instances }, scope);
   // an AI that starts or stops answering, or meets its plan's limit, is what Settings, setup and Home show; a same result again is not news. The
   // team's AI is shown to the admins only (api/providers.ts viewFor), so they are the ones told
@@ -331,7 +331,7 @@ export function codexLoginModels(home?: string): string[] {
   return codexLoginModelInfo(home).map((m) => m.id);
 }
 
-/** Rich model metadata last reported by `inst`'s paired Mac (matching account folder first, then driver). */
+/** Rich model metadata last reported by `inst`'s computer. Only the default account can use the driver's catalog. */
 export function reportModelInfoFor(inst: ProviderInstance): ModelInfo[] {
   if (!inst.device) return [];
   const r = deviceOf(inst.device)?.report;
@@ -341,17 +341,16 @@ export function reportModelInfoFor(inst: ProviderInstance): ModelInfo[] {
     if (row?.models?.length) return row.models.map((id) => ({ id }));
     return [];
   };
-  if (inst.home) {
-    const h = pickRow(r.homes.find((x) => x.driver === inst.driver && x.home === inst.home));
-    if (h.length) return h;
-  } else {
-    const h = pickRow(r.homes.find((x) => x.driver === inst.driver && isDefaultHome(inst.driver, x.home)));
-    if (h.length) return h;
+  if (inst.home && !isDefaultHome(inst.driver, inst.home)) {
+    const folder = inst.home.replace(/\/+$/, "");
+    return pickRow(r.homes.find((x) => x.driver === inst.driver && x.home === folder));
   }
+  const h = pickRow(r.homes.find((x) => x.driver === inst.driver && isDefaultHome(inst.driver, x.home)));
+  if (h.length) return h;
   return pickRow(r.drivers.find((x) => x.driver === inst.driver));
 }
 
-/** Live model ids last reported by `inst`'s paired Mac (matching the instance's account folder first, then its driver). */
+/** Live model ids last reported by `inst`'s computer for this account. */
 export function reportModelsFor(inst: ProviderInstance): string[] {
   return reportModelInfoFor(inst).map((m) => m.id);
 }
@@ -410,8 +409,8 @@ export function modelsFor(inst: ProviderInstance, opts: { allowServerLocal?: boo
  */
 export async function liveModelInfoFor(inst: ProviderInstance, opts: { force?: boolean; freshReport?: boolean; allowServerLocal?: boolean } = {}): Promise<ModelInfo[]> {
   const reported = reportModelInfoFor(inst);
-  // The Mac just asked the default Codex login directly. A shared disk cache can still describe an older catalog.
-  if (opts.freshReport && inst.driver === "codex" && (!inst.home || isDefaultHome(inst.driver, inst.home)) && reported.length) {
+  // The Mac just asked the selected Codex login directly. A shared disk cache can still describe an older catalog.
+  if (opts.freshReport && inst.driver === "codex" && reported.length) {
     return withCustomModelInfo(reported, inst);
   }
   if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
@@ -535,7 +534,7 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
       ...(home ? { home } : {}),
       device,
       ...(preset ? { preset: preset.id } : {}),
-      ...(model ? { model } : {}),
+      ...(model !== undefined ? { model } : {}),
       ...(effort ? { effort } : {}),
       ...(modeRaw ? { mode: modeRaw } : {}),
       ...(customModels ? { customModels } : {}),

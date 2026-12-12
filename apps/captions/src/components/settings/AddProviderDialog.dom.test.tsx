@@ -42,6 +42,8 @@ afterEach(async () => {
 const findButton = (text: string) =>
   Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
 
+const click = async (text: string) => act(async () => { findButton(text)!.click(); });
+
 describe("AddProviderDialog interactive behaviour", () => {
   it("keeps the dialog open and routes errors cleanly when the user switches tools mid-install", async () => {
     let finishInstall!: (v: true | string) => void;
@@ -81,18 +83,19 @@ describe("AddProviderDialog interactive behaviour", () => {
     };
 
     await render();
-    // start installing Antigravity
-    await act(async () => {
-      findButton("Add provider")!.click();
-    });
+    await click("Next");
+    await click("Install and add");
     expect(onInstall).toHaveBeenCalledWith("antigravity");
 
     // while Antigravity is downloading, switch to Codex: submit button shows Add provider (not Downloading)
     await render((d) => (d === "antigravity" ? "Downloading 40%" : undefined));
+    await click("Provider");
     const codexTile = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("Codex"));
     await act(async () => {
       codexTile!.click();
     });
+    await click("Next");
+    await click("Next");
     const submitBtn = findButton("Add provider");
     expect(submitBtn).toBeTruthy();
     expect(submitBtn!.disabled).toBe(false);
@@ -112,6 +115,36 @@ describe("AddProviderDialog interactive behaviour", () => {
     });
     expect(added.map((i) => i.driver)).toEqual(["codex"]);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the default and the one other login, keeping its own models through Back", async () => {
+    const home = "/Users/me/.codex-work";
+    const report: MacReport = {
+      at: 1,
+      drivers: [{ driver: "codex", installed: true, signedIn: false, models: ["personal-model"] }],
+      homes: [{ driver: "codex", home, models: ["work-model"], modelInfo: [{ id: "work-model", name: "Work model", efforts: [] }] }],
+    };
+    const onAdd = vi.fn(async (inst: ProviderInstance) => ({ ...inst, id: "saved" }));
+    const onAdded = vi.fn();
+    const signIn = vi.fn();
+    await act(async () => {
+      root!.render(<AddProviderDialog deviceName="Studio Mac" report={report} instances={[]} initialDriver="codex"
+        onClose={() => {}} onAdd={onAdd} onAdded={onAdded} signInFor={() => signIn} />);
+    });
+    const folders = document.querySelectorAll<HTMLInputElement>('input[name="folder"]');
+    expect(folders[0]!.checked).toBe(true);
+    await act(async () => { folders[1]!.click(); });
+    await click("Next");
+    expect(document.body.textContent).toContain("Work model");
+    expect(document.body.textContent).not.toContain("Thinking");
+    await click("Back");
+    expect(document.querySelectorAll<HTMLInputElement>('input[name="folder"]')[1]!.checked).toBe(true);
+    await click("Next");
+    expect(onAdd).not.toHaveBeenCalled();
+    await click("Add provider");
+    expect(onAdd).toHaveBeenCalledWith(expect.objectContaining({ name: "Codex (work)", home, model: "work-model" }));
+    expect(onAdded).toHaveBeenCalledWith(expect.objectContaining({ id: "saved" }));
+    expect(signIn).not.toHaveBeenCalled();
   });
 
   it("steers anyone picking Gemini to Antigravity with a one-click switch", async () => {

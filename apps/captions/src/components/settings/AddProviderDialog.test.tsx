@@ -30,13 +30,13 @@ describe("Add provider tool grid", () => {
     expect(html.indexOf(">Gemini<")).toBeLessThan(html.indexOf(">Codex<"));
   });
 
-  it("marks a tool already added on this computer Added and does not offer it again (one account folder)", () => {
+  it("allows another account with a custom folder even if only the default folder was detected", () => {
     const report: MacReport = { at: 1, drivers: [{ driver: "claude", installed: true }], homes: [{ driver: "claude", home: "/Users/me/.claude" }] };
     const html = grid(report, false, ["claude"]);
-    expect(html).toContain(">Added<");
+    expect(html).toContain(">Add another account<");
     expect(html).not.toContain(">Installed<");
-    // Claude is disabled as added; the 7 unrunnable tools stay disabled too
-    expect((html.match(/disabled=""/g) ?? []).length).toBe(8);
+    // The 7 unrunnable tools stay disabled.
+    expect((html.match(/disabled=""/g) ?? []).length).toBe(7);
   });
 });
 

@@ -670,8 +670,8 @@ func claudeHome(_ dir: URL, models: [String] = [], modelInfo: [[String: Any]] = 
     return row
 }
 
-/// the Mac relay homes(): ~/.claude, every ~/.claude-* with a settings.json or .credentials.json, and ~/.codex.
-func homeReport(home: URL, probeModels: Bool = false, codexInfo: [[String: Any]]? = nil) -> [[String: Any]] {
+/// Discover the default folders and additional logins. Each account reports only its own catalog.
+func homeReport(home: URL, probeModels: Bool = false, codexInfo: [[String: Any]]? = nil, refreshCodexWith: String? = nil, fresh: Bool = false) -> [[String: Any]] {
     let fm = FileManager.default
     func isDir(_ url: URL) -> Bool {
         var dir: ObjCBool = false
@@ -680,14 +680,19 @@ func homeReport(home: URL, probeModels: Bool = false, codexInfo: [[String: Any]]
     var targets: [(driver: String, dir: URL, probeHome: URL?)] = []
     let defaultClaude = home.appendingPathComponent(".claude")
     if isDir(defaultClaude) { targets.append(("claude", defaultClaude, nil)) }
-    let names = ((try? fm.contentsOfDirectory(atPath: home.path)) ?? []).filter { $0.hasPrefix(".claude-") }
-    for name in names.sorted() {
+    let names = ((try? fm.contentsOfDirectory(atPath: home.path)) ?? []).sorted()
+    for name in names where name.hasPrefix(".claude-") {
         let dir = home.appendingPathComponent(name)
         let hasLogin = ["settings.json", ".credentials.json"].contains { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
         if isDir(dir) && hasLogin { targets.append(("claude", dir, dir)) }
     }
     let defaultCodex = home.appendingPathComponent(".codex")
     if isDir(defaultCodex) { targets.append(("codex", defaultCodex, nil)) }
+    for name in names where name.hasPrefix(".codex-") {
+        let dir = home.appendingPathComponent(name)
+        let hasAccount = ["auth.json", "models_cache.json"].contains { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        if hasAccount && isDir(dir) { targets.append(("codex", dir, dir)) }
+    }
     guard !targets.isEmpty else { return [] }
     let claudeBin = probeModels && targets.contains(where: { $0.driver == "claude" }) ? binary("claude", home: home) : nil
     let lock = NSLock()
@@ -696,11 +701,18 @@ func homeReport(home: URL, probeModels: Bool = false, codexInfo: [[String: Any]]
         let t = targets[idx]
         let row: [String: Any]
         if t.driver == "claude" {
-            let info = claudeBin.map { claudeModelInfo(binary: $0, home: t.probeHome, probe: true) } ?? []
+            let info = claudeBin.map { claudeModelInfo(binary: $0, home: t.probeHome, probe: true, fresh: fresh) } ?? []
             row = claudeHome(t.dir, models: info.compactMap { $0["id"] as? String }, modelInfo: info)
         } else {
             var r: [String: Any] = ["driver": "codex", "home": t.dir.path]
-            let info = codexInfo ?? codexModelInfo(home: t.dir)
+            let info: [[String: Any]]
+            if t.probeHome == nil {
+                info = codexInfo ?? codexModelInfo(home: t.dir)
+            } else if let cli = refreshCodexWith, let live = try? liveCodexModels(binary: cli, home: t.dir), !live.isEmpty {
+                info = live
+            } else {
+                info = codexModelInfo(home: t.dir)
+            }
             let models = info.compactMap { $0["id"] as? String }
             if !models.isEmpty {
                 r["models"] = models
@@ -723,11 +735,13 @@ func jsonObject(_ url: URL) -> [String: Any]? {
 func macReport(home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(), signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot, fresh: Bool = false) -> [String: Any] {
     let drivers = driverReport(home: home, signIn: signIn, probeModels: probeModels, antigravity: antigravity, fresh: fresh)
     // Account rows take precedence on the server. Don't shadow the just-refreshed catalog with an older disk copy.
-    let codexInfo = drivers.first { $0["driver"] as? String == "codex" }?["modelInfo"] as? [[String: Any]]
+    let codex = drivers.first { $0["driver"] as? String == "codex" }
+    let homes = homeReport(home: home, probeModels: probeModels && signIn, codexInfo: codex?["modelInfo"] as? [[String: Any]],
+                           refreshCodexWith: fresh && probeModels ? codex?["path"] as? String : nil, fresh: fresh)
     return [
         "at": Int(now.timeIntervalSince1970 * 1000),
         "drivers": drivers,
-        "homes": homeReport(home: home, probeModels: probeModels && signIn, codexInfo: codexInfo),
+        "homes": homes,
         "machine": machineReport(),
     ]
 }

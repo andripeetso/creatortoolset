@@ -1,0 +1,60 @@
+/* The settings window can be narrow even on a large screen beside a chat. */
+.provider-settings {
+  container: providers / inline-size;
+}
+.provider-list, .provider-editor {
+  min-width: 0;
+  scrollbar-gutter: stable;
+}
+.provider-editor {
+  container: provider-editor / inline-size;
+}
+@container providers (min-width: 46rem) {
+  .provider-panel {
+    display: grid;
+    grid-template-columns: 17rem minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    height: clamp(32rem, calc(90dvh - 10rem), 44rem);
+  }
+  .provider-list, .provider-editor {
+    overflow-y: auto;
+  }
+  .provider-list {
+    border-inline-end: 1px solid hsl(var(--border) / .6);
+  }
+  .provider-back {
+    display: none;
+  }
+}
+@container providers (width < 46rem) {
+  .provider-panel[data-detail="true"] .provider-list,
+  .provider-panel[data-detail="false"] .provider-editor,
+  .provider-settings:has(.provider-panel[data-detail="true"]) .provider-overview {
+    display: none;
+  }
+}
+@container provider-editor (width < 27rem) {
+  .provider-fields .provider-field > div:first-child {
+    flex-direction: column;
+    align-items: stretch;
+    gap: .5rem;
+  }
+  .provider-fields .provider-field > div:first-child > div:last-child {
+    justify-content: flex-start;
+  }
+}
+.provider-fields .provider-field {
+  padding-block: .55rem;
+  border-top: 1px solid hsl(var(--border) / .45);
+}
+@media (hover: hover) {
+  .provider-model-list .group:not(:hover):not(:focus-within) .provider-move {
+    opacity: 0;
+  }
+}
+@container providers (width < 46rem) {
+  .provider-model-list {
+    max-height: 20rem;
+    overflow-y: auto;
+  }
+}

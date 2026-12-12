@@ -1,11 +1,13 @@
+import "./provider-settings.css";
 import { groupComputers } from "./computers-group";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
-import { ArrowUpRight, Plus } from "lucide-react";
+import { ArrowUpRight, Monitor, Plus, RefreshCw } from "lucide-react";
 import {
   addInstanceTo,
-  DRIVERS,
   JOBS,
+  isDefaultHome,
+  type MacReport,
   removeInstanceFrom,
   runsOn,
   type Driver,
@@ -20,21 +22,21 @@ import {
 import type { CliId } from "@contracts/local-ai";
 import { hasTeam, useAuth } from "@/lib/auth";
 import { aiInstallProgressOnMac, installAiOnMac, type InstallProgress } from "@/lib/thisMac";
-import { autoTestDue, checkProvider, deviceOf, effectiveSelection, modelInfoOf, modelsOf, refreshProviderModels, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
+import { autoTestDue, checkProvider, deviceOf, effectiveSelection, modelDisplayName, modelInfoOf, modelsOf, refreshProviderModels, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { msg } from "./helpers";
+import { fmtAgo, msg } from "./helpers";
 import { AddProviderDialog, instanceId } from "./AddProviderDialog";
 import { JobAiPicker } from "./JobAiPicker";
 import { ProviderDetail } from "./ProviderDetail";
-import { DriverMark, PROVIDER_ROW, ProviderInstanceCard, providerStatus, withInstance, type ProviderStatus } from "./ProviderInstanceCard";
+import { ProviderInstanceCard, providerStatus, withInstance, type ProviderStatus } from "./ProviderInstanceCard";
 import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, useLocalAi } from "./AiSetup";
 import { LocalModelRow } from "./LocalModelRow";
 import { YourPlan } from "./UsageSection";
 import { ownKeySet, useMyKeys } from "./MyKeysSection";
 import { InUse } from "./kit-controls";
-import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, Row, Section, markSave, saveFailed, Status, StatusDot } from "./ui";
+import { Card, EmptyRow, ErrorRow, LoadingRow, Row, Section, markSave, saveFailed, Status, StatusDot } from "./ui";
 import type { SearchRowId } from "./search";
 
 /** The tools the Mac app can start a sign-in for: in Terminal (the Mac's signInCommands), Muse Code's in the browser. */
@@ -42,12 +44,9 @@ const SIGN_IN_DRIVERS: string[] = ["claude", "codex", "grok", "musecode", "antig
 
 /**
  * Settings → Providers. The computers that run AI are tabs on top. Under them is one bordered panel: on the left the
- * AI providers on the chosen computer and the tools it has installed and not yet added (each with Add); on the right
- * the chosen provider's settings. Below `lg` the panel shows one or the other (`sub` = the provider's id is its own
- * page). Add provider is beside the section's title. The section is titled "Server providers" while a hosted server's
- * admin with no providers of their own edits the set the server shares. "AI by job" sets the Default and each job's
- * pick, every row open. A member sees what they use: their own providers, or the team budget. On an own-computer
- * install with no Mac app paired, the list is the AI apps found on this computer (the same source as Headless
+ * configured providers on the chosen computer and Add provider. The selected editor scrolls independently. Narrow
+ * windows open a provider as its own page. The default and job overrides apply across the account's computers.
+ * A local install with no Mac app paired, the list is the AI apps found on this computer (the same source as Headless
  * access); its admin also gets the Local model row (LocalModelRow), under the list.
  */
 /** "2.1.321" from "2.1.321 (Claude Code)", "codex-cli 0.39.0" or "grok 1.0.4 (d846eb93d94d)": the number a person reads. */
@@ -62,6 +61,13 @@ export function formatInstallProgress(p: InstallProgress | null | undefined): st
     return `Downloading ${Math.floor((p.done / p.total) * 100)}%`;
   }
   return "Installing…";
+}
+
+/** The sign-in and plan in a driver report describe its default login only. */
+function driverForAccount(report: MacReport | null, inst: ProviderInstance) {
+  const driver = report?.drivers.find((d) => d.driver === inst.driver);
+  if (!driver || (!inst.preset && (!inst.home || isDefaultHome(inst.driver, inst.home)))) return driver;
+  return { ...driver, signedIn: undefined, plan: undefined };
 }
 
 export function ProvidersSection({ sub }: { sub?: string }) {
@@ -84,15 +90,17 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   // the saved copy paints the page; an AI is tested by itself only once this window has read the server
   const [read, setRead] = useState(false);
   const [tab, setTab] = useState<string | null>(null);
-  const [adding, setAdding] = useState<{ driver?: Driver } | null>(null);
+  const [adding, setAdding] = useState<{ computer: string } | null>(null);
   const [params, setParams] = useSearchParams();
   // `?add=1` opens Add provider once, where the page has that button (a computer, and a set this account edits), then the parameter goes
   useEffect(() => {
     if (params.get("add") !== "1" || !view || !me) return;
-    if (view.devices.length && (isAdmin || view.own)) setAdding({});
+    const first = view.devices.find((d) => d.id === thisMacDevice()) ?? view.devices.find((d) => d.online) ?? view.devices[0];
+    if (first && (isAdmin || view.own)) setAdding({ computer: first.id });
     setParams((p) => (p.delete("add"), p), { replace: true });
   }, [params, setParams, view, me, isAdmin]);
   const [checking, setChecking] = useState<string | null>(null);
+  const saveQueue = useRef(Promise.resolve());
   const [refreshingModels, setRefreshingModels] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState<string | null>(null);
   /** short click cooldown for Sign in (clears on window focus or after 4 s) so closing OAuth/Terminal never locks retry for 3 min */
@@ -104,7 +112,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const [macInstall, setMacInstall] = useState(false);
   // an install can take an hour: what it switches on or adds afterwards goes through the page's latest set, not the one it started with
   const patchLatest = useRef<(inst: ProviderInstance, p: Partial<ProviderInstance>) => void>(() => {});
-  const addLatest = useRef<(deviceId: string, inst: ProviderInstance) => Promise<void>>(async () => {});
+  const addLatest = useRef<(deviceId: string, inst: ProviderInstance) => Promise<ProviderInstance>>(async (_, inst) => inst);
   const editingRef = useRef<ProviderSettings | null>(null);
   // the report each AI was last tested for (the page tests an AI once per report)
   const tried = useRef(new Map<string, number>());
@@ -209,7 +217,10 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     const key = `${scopeKey}:${id}`;
     setChecking(key);
     try {
+      const original = editingRef.current?.instances.find((i) => i.id === id);
       const result: ProviderCheck = await checkProvider(scopeKey as Scope, id);
+      const current = editingRef.current?.instances.find((i) => i.id === id);
+      if (!current || !original || original.home !== current.home || original.device !== current.device || original.driver !== current.driver) return;
       setView((v) => (v ? { ...v, checks: { ...v.checks, [key]: result } } : v));
     } catch (e) {
       saveFailed(msg(e));
@@ -219,7 +230,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   }, [setView]);
   useEffect(() => {
     if (!read || !view || !me || checking || pending) return;
-    const ownSet = !isAdmin || !!view.own;
+    const ownSet = !isAdmin || !!view.own?.instances.length;
     const set = ownSet ? view.own : (view.workspace?.settings ?? null);
     const scopeKey = ownSet ? me.username : "workspace";
     for (const i of set?.instances ?? []) {
@@ -227,7 +238,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       const report = device?.report;
       if (!device || !report) continue;
       const key = `${scopeKey}:${i.id}`;
-      const driverReport = report.drivers.find((d) => d.driver === i.driver);
+      const driverReport = driverForAccount(report, i);
       const due = autoTestDue({
         enabled: i.enabled,
         runs: runsOn(i.driver),
@@ -279,19 +290,25 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const holdsAi = (ids: string[]) => (editing?.instances ?? []).some((i) => ids.includes(deviceOf(i)));
   const useful = allGroups.filter((g) => g.records.some((r) => r.online) || holdsAi(g.records.map((r) => r.id)));
   const groups = useful.length ? useful : allGroups;
-  const tabGroup = groups.find((g) => g.records.some((r) => r.id === tab)) ?? groups[0] ?? null;
+  const requested = sub ? editing?.instances.find((i) => i.id === sub) : undefined;
+  const groupFor = (id?: string) => groups.find((g) => g.records.some((r) => r.id === id));
+  const defaultDevice = editing?.instances.find((i) => i.id === editing.default.instance)?.device;
+  const tabGroup = groupFor(requested?.device) ?? groupFor(tab ?? undefined) ?? groupFor(defaultDevice) ?? groupFor(thisMacDevice()) ?? groups[0] ?? null;
   const tabDevice = tabGroup?.primary ?? null;
   const listed = readOnly ? [] : (editing?.instances ?? []).filter((i) => !!tabGroup && tabGroup.records.some((r) => r.id === deviceOf(i)));
   const onDevice = (i: ProviderInstance) => devices.some((d) => d.id === deviceOf(i));
   const orphans = readOnly || !editing ? [] : editing.instances.filter((i) => !onDevice(i));
-  const detailInst = readOnly || !editing ? undefined : sub ? editing.instances.find((i) => i.id === sub) : (listed[0] ?? orphans[0]);
-  // the right half exists when there is an AI to show there (or the address names one that is gone)
-  const twoPane = !!detailInst || !!sub;
-  const installedHere = !readOnly && tabDevice?.report ? tabDevice.report.drivers.filter((d) => d.installed && runsOn(d.driver) && !listed.some((i) => i.driver === d.driver)) : [];
-  // this computer is the owner's own (an own-computer install): its sign-in and install run here, through the local routes
+  const detailInst = readOnly || !editing ? undefined : sub ? requested : (listed.find((i) => i.id === editing.default.instance) ?? listed[0] ?? orphans[0]);
+  const addGroup = groupFor(adding?.computer);
+  const addComputer = addGroup?.primary;
   const localHere = !!localAi?.local;
 
   const reportOf = (i: ProviderInstance) => devices.find((d) => d.id === deviceOf(i))?.report ?? null;
+  const checkOf = (i: ProviderInstance) => {
+    const check = view.checks[`${scope}:${i.id}`];
+    if (check?.model === undefined || !editing) return check;
+    return check.model === effectiveSelection(editing, i, modelsOf(view, i)).model ? check : undefined;
+  };
   const statusOf = (i: ProviderInstance): ProviderStatus => {
     if (!readOnly && !onDevice(i)) return { tone: "attention", text: "Needs a computer" };
     // while a test runs the status stays what it was: the detail's title says "Testing…" and its help lines stay put
@@ -300,9 +317,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       runs: runsOn(i.driver),
       online: devices.find((d) => d.id === deviceOf(i))?.online ?? true,
       report: !!reportOf(i),
-      found: reportOf(i)?.drivers.find((d) => d.driver === i.driver),
+      found: driverForAccount(reportOf(i), i),
       reportAt: reportOf(i)?.at,
-      check: view.checks[`${scope}:${i.id}`],
+      check: checkOf(i),
     });
   };
   if (saves.current === 0) editingRef.current = editing;
@@ -312,7 +329,12 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     editingRef.current = next;
     setPending(toOwn ? { ...view, own: next } : view.workspace ? { ...view, workspace: { ...view.workspace, settings: next } } : view);
     saves.current++;
+    // A fast second edit already includes the first. Write them in that order too.
+    const previous = saveQueue.current;
+    let release!: () => void;
+    saveQueue.current = new Promise<void>((resolve) => { release = resolve; });
     try {
+      await previous;
       if (!toOwn) {
         const saved = await saveWorkspace(next);
         setView((v) => (v && v.workspace ? { ...v, workspace: { ...v.workspace, settings: saved } } : v));
@@ -321,6 +343,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       }
     } finally {
       // the last save to end drops the override: the saved copy then holds what the server kept (or, after a failure, what it had)
+      release();
       if (--saves.current === 0) setPending(null);
     }
   };
@@ -343,15 +366,24 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       };
       next = { ...next, default: nextDefault };
     }
-    void save(next);
+    const saving = save(next);
+    // The workspace save returns settings only. Reload derived catalogs after changing a login or its custom list.
+    if (!toOwn && ("customModels" in p || "home" in p || "device" in p || "binaryPath" in p)) {
+      void saving.then(() => refreshProviders()).catch(() => {});
+    }
   };
   patchLatest.current = patch;
 
   const refreshModels = async (inst: ProviderInstance) => {
+    if (refreshingModels) return;
     const key = `${scope}:${inst.id}`;
     setRefreshingModels(key);
     try {
       const res = await refreshProviderModels(scope, inst.id);
+      // The same report carries status and catalogs for the other providers on this computer.
+      await refreshProviders().catch(() => {});
+      const current = editingRef.current?.instances.find((i) => i.id === inst.id);
+      if (!current || current.device !== inst.device || current.home !== inst.home || current.driver !== inst.driver) return;
       setView((v) =>
         v
           ? {
@@ -387,7 +419,11 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     setSigningIn(inst.driver);
     setSignInBusy(inst.driver);
   };
-  const canSignIn = (inst: ProviderInstance) => !!thisMacDevice() && deviceOf(inst) === thisMacDevice() && SIGN_IN_DRIVERS.includes(inst.driver);
+  const onThisMac = (id?: string) => {
+    const group = groupFor(id);
+    const here = thisMacDevice();
+    return !!group && (here ? group.records.some((r) => r.id === here) : localHere && allGroups.length === 1);
+  };
   // on an own-computer install the app signs in and installs the tool itself (the local routes)
   const signInHere = (inst: ProviderInstance) => {
     if (signInBusy === inst.driver) return;
@@ -410,7 +446,12 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   };
   // The app installs an AI where it can: on an own-computer install through its local routes, else through the Mac app
   // when the AI is on this Mac. Anywhere else the detail says how.
-  const canInstall = (driver: Driver, device: string | undefined) => isLocalCli(driver) && (localHere || (macInstall && !!device && device === thisMacDevice()));
+  const canInstall = (driver: Driver, device?: string) => isLocalCli(driver) && onThisMac(device) && (localHere || macInstall);
+  const signInFor = (driver: Driver, device?: string) => {
+    if (!onThisMac(device)) return undefined;
+    if (localHere && isLocalCli(driver)) return signInHere;
+    if (thisMacDevice() && SIGN_IN_DRIVERS.includes(driver)) return signIn;
+  };
   /** Runs one install (keyed by driver); deduplicates concurrent clicks and awaits fresh report before clearing busy state. */
   const runInstall = (driver: Driver): Promise<true | string> => {
     const inflight = installingRef.current.get(driver);
@@ -469,43 +510,44 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     if (!deviceId) throw new Error("Needs a computer");
     const base = editingRef.current;
     const home = (inst.home ?? "").trim();
-    if (base?.instances.some((i) => i.device === deviceId && i.driver === inst.driver && (i.home ?? "") === home)) return;
+    if (base?.instances.some((i) => i.device === deviceId && i.driver === inst.driver && (i.home ?? "") === home && i.preset === inst.preset && i.acp?.command === inst.acp?.command)) {
+      throw new Error("This account is already added on this computer.");
+    }
     const taken = (base?.instances ?? []).map((i) => i.id);
     const id = taken.includes(inst.id) ? instanceId(inst.driver, home, taken) : inst.id;
-    await saveSet(addInstanceTo(base, { ...inst, id, device: deviceId }));
+    const added = { ...inst, id, device: deviceId };
+    await saveSet(addInstanceTo(base, added));
+    // Saving server providers returns the settings only. Fetch the new account's own model list.
+    if (!toOwn) await refreshProviders().catch(() => {});
+    return added;
   };
   addLatest.current = addAi;
 
-  const openAdd = (driver?: Driver) => {
+  const openAdd = () => {
     if (!tabDevice) navigate("/settings/devices?add=1");
-    else setAdding({ driver });
+    else setAdding({ computer: tabDevice.id });
   };
 
-  // What the row's one action is: sign in, install, or test. Only what the app can do here; otherwise the detail says how.
   const detailOpen = (inst: ProviderInstance) => `/settings/providers/${encodeURIComponent(inst.id)}`;
-  const actionOf = (inst: ProviderInstance, st: ProviderStatus): ReactNode => {
-    if (st.action === "sign-in") {
-      const busy = signInBusy === inst.driver;
-      if (localHere && isLocalCli(inst.driver)) {
-        return (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => signInHere(inst)}>
-            {busy ? "Signing in…" : "Sign in"}
-          </Button>
-        );
-      }
-      if (canSignIn(inst)) {
-        return (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => signIn(inst)}>
-            {busy ? "Signing in…" : "Sign in"}
-          </Button>
-        );
-      }
-      return undefined; // the detail beside the list says how
-    }
-    if (st.action === "install") return canInstall(inst.driver, deviceOf(inst)) ? installButton(inst) : undefined; // else the detail says how
-    if (st.action === "test") return <Button size="sm" variant="outline" disabled={checking !== null || !!pending} onClick={() => void runCheck(inst)}>Test</Button>;
-    return undefined;
-  };
+  const addDialog = adding && addGroup && addComputer && (
+    <AddProviderDialog
+      key={addComputer.id}
+      deviceName={addComputer.name}
+      report={addComputer.report ?? null}
+      instances={(editing?.instances ?? []).filter((i) => addGroup.records.some((r) => r.id === i.device))}
+      onClose={() => setAdding(null)}
+      onAdd={(inst) => addLatest.current(addComputer.id, inst)}
+      onAdded={(inst) => {
+        setTab(addComputer.id);
+        navigate(detailOpen(inst));
+      }}
+      onBackgroundError={saveFailed}
+      canInstall={(d) => canInstall(d, addComputer.id)}
+      onInstall={(d) => runInstall(d)}
+      installing={(d) => installLabel(d)}
+      signInFor={(driver) => signInFor(driver, addComputer.id)}
+    />
+  );
 
   // ---- a member: what they use, read-only (their own set is the only one they edit) ----
   if (readOnly) {
@@ -513,6 +555,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     return (
       <Section id="add-provider" title="Providers">
         <Card>
+          {addDialog}
           {team ? (
             <TeamBudgetRow team={team} description="Content Workshop needs an AI provider." onAdd={() => openAdd()} />
           ) : (
@@ -566,206 +609,203 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     );
   }
 
-  const nameOf = (id: string) => DRIVERS.find((d) => d.id === id)?.label ?? id;
+  const detailStatus = detailInst && statusOf(detailInst);
+  const startSignIn = detailInst && detailStatus?.action === "sign-in" && signInFor(detailInst.driver, detailInst.device);
+  const refreshTarget = detailInst && listed.includes(detailInst) ? detailInst : listed[0];
+  const lastReport = tabDevice?.report?.at;
+  const makeDefault = (selection: Selection) => {
+    const base = editingRef.current;
+    if (!base) return;
+    // Keep the current provider's model when another provider becomes the default.
+    const { instance, model, effort, mode } = base.default;
+    const next = withInstance(base, instance, { model, effort, mode });
+    void save({ ...next, default: selection });
+  };
+  const onTab = (id: string) => {
+    setTab(id);
+    if (sub) navigate("/settings/providers");
+  };
 
   return (
-    <>
-      {groups.length > 1 && (
-        <Tabs value={tabDevice?.id ?? ""} onValueChange={(v) => { setTab(v); if (sub) navigate("/settings/providers"); }} className="mb-8">
-          <TabsList className="h-auto max-w-full flex-wrap justify-start">
-            {groups.map(({ primary: d }) => (
-              <TabsTrigger key={d.id} value={d.id} className="gap-1.5">
-                {!d.online && <StatusDot tone="attention" />}
-                <span className="max-w-64 truncate">{d.name}</span>
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </Tabs>
-      )}
-
-      {/* one panel: the list on the left, the chosen provider's settings on the right (below `lg`, one or the other) */}
-      <Section
-        id="add-provider"
-        title={title}
-        action={
-          <Button size="xs" variant="ghost" onClick={() => openAdd()}>
-            <Plus className="size-3" /> Add provider
-          </Button>
-        }
-      >
-        <div className={cn("overflow-hidden rounded-xl border border-border/60 bg-card/40 text-foreground", twoPane && "lg:grid lg:grid-cols-[20rem_minmax(0,1fr)]")}>
-          <div className={cn("min-w-0 [&>*+*]:border-t [&>*+*]:border-border/50", twoPane && "lg:border-r lg:border-border/50", sub && "hidden lg:block")}>
-            {[...listed, ...orphans].map((inst) => (
-              <ProviderInstanceCard
-                key={inst.id}
-                inst={inst}
-                status={statusOf(inst)}
-                version={shortVersion(reportOf(inst)?.drivers.find((d) => d.driver === inst.driver)?.version)}
-                selected={detailInst?.id === inst.id}
-                href={detailOpen(inst)}
-                action={actionOf(inst, statusOf(inst))}
-                onToggle={onDevice(inst) ? (on) => patch(inst, { enabled: on }) : undefined}
-              />
-            ))}
-            {/* the tools this computer has that are not added yet: Add is their one action */}
-            {installedHere.map((d) => (
-              <ListRow
-                key={`installed-${d.driver}`}
-                className={PROVIDER_ROW}
-                icon={<DriverMark driver={d.driver} />}
-                title={
-                  <>
-                    {nameOf(d.driver)}
-                    {d.version && <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">v{shortVersion(d.version)}</span>}
-                  </>
-                }
-                // the same empty status line as an added provider's row, so every name in the list sits at one height
-                status={<span className="block min-h-4" />}
-                actions={
-                  <Button size="sm" variant="outline" onClick={() => openAdd(d.driver)} aria-label={`Add ${nameOf(d.driver)}`}>
-                    Add
-                  </Button>
-                }
-              />
-            ))}
-            {listed.length + orphans.length + installedHere.length === 0 && <EmptyRow title="No AI provider" />}
+    <div className="provider-settings space-y-8">
+      <section className="space-y-2.5" data-settings-row="add-provider">
+        <div className="flex min-h-7 items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <h2 className="text-base font-semibold">{title === "Providers" ? "AI providers" : title}</h2>
+            <Button size="icon-xs" variant="ghost" aria-label="Add provider" title="Add provider" onClick={openAdd}>
+              <Plus className="size-4" />
+            </Button>
           </div>
-
-          {twoPane && (
-            <div className={cn("min-w-0", !sub && "hidden lg:block")}>
-              {detailInst && editing ? (
-                <ProviderDetail
-                  inst={detailInst}
-                  status={statusOf(detailInst)}
-                  check={view.checks[`${scope}:${detailInst.id}`]}
-                  checking={checking === `${scope}:${detailInst.id}`}
-                  canTest={(devices.find((d) => d.id === deviceOf(detailInst))?.online ?? true) && checking === null && !pending}
-                  models={modelsOf(view, detailInst)}
-                  modelInfo={modelInfoOf(view, detailInst)}
-                  selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
-                  isDefault={editing.default.instance === detailInst.id}
-                  computers={!onDevice(detailInst) ? devices.map((d) => ({ id: d.id, name: d.name })) : undefined}
-                  computerNote={!onDevice(detailInst) && deviceOf(detailInst) ? "Computer removed" : undefined}
-                  backTo="/settings/providers"
-                  onChange={(p) => patch(detailInst, p)}
-                  onTest={() => void runCheck(detailInst)}
-                  onRefreshModels={() => void refreshModels(detailInst)}
-                  refreshingModels={refreshingModels === `${scope}:${detailInst.id}`}
-                  onSignIn={statusOf(detailInst).action === "sign-in" && localHere && isLocalCli(detailInst.driver) ? () => signInHere(detailInst) : statusOf(detailInst).action === "sign-in" && canSignIn(detailInst) ? () => signIn(detailInst) : undefined}
-                  signingIn={signInBusy === detailInst.driver}
-                  install={statusOf(detailInst).action === "install" && canInstall(detailInst.driver, deviceOf(detailInst)) ? installButton(detailInst) : undefined}
-                  onMove={onDevice(detailInst) ? undefined : (id) => patch(detailInst, { device: id })}
-                  onRemove={() => remove(detailInst)}
-                  onDeleteProgram={localHere && detailInst.driver === "antigravity" && reportOf(detailInst)?.drivers.find((d) => d.driver === "antigravity")?.installed ? () => void deleteProgram() : undefined}
+          <Button
+            variant="ghost" size="xs" className="text-muted-foreground" aria-label="Refresh provider status"
+            title="Refresh provider status" aria-busy={!!refreshingModels} disabled={!!refreshingModels}
+            onClick={() => refreshTarget ? void refreshModels(refreshTarget) : refreshAll()}
+          >
+            <RefreshCw className={cn("size-3.5", refreshingModels && "animate-spin")} />
+            {refreshingModels ? "Refreshing…" : lastReport ? `Checked ${fmtAgo(lastReport)}` : "Refresh"}
+          </Button>
+        </div>
+        {groups.length > 1 && (
+          <Tabs value={tabDevice?.id ?? ""} onValueChange={onTab}>
+            <TabsList aria-label="Computers" className="h-auto max-w-full flex-wrap justify-start">
+              {groups.map(({ primary: d }) => (
+                <TabsTrigger key={d.id} value={d.id} className="gap-1.5" title={d.name}>
+                  <Monitor className="size-3.5" />
+                  <span className="max-w-44 truncate">{d.name}</span>
+                  {!d.online && <><StatusDot tone="attention" /><span className="sr-only">Offline</span></>}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
+        )}
+        <div className="provider-panel overflow-hidden rounded-xl border border-border/70 bg-card text-foreground" data-detail={!!sub}>
+          <div className="provider-list divide-y divide-border/50 bg-muted/10">
+            {[...listed, ...orphans].map((inst) => {
+              const status = statusOf(inst);
+              const model = editing && effectiveSelection(editing, inst, modelsOf(view, inst)).model;
+              return (
+                <ProviderInstanceCard
+                  key={inst.id}
+                  inst={inst}
+                  status={status}
+                  checking={checking === `${scope}:${inst.id}`}
+                  version={shortVersion(reportOf(inst)?.drivers.find((d) => d.driver === inst.driver)?.version)}
+                  selected={detailInst?.id === inst.id}
+                  isDefault={editing?.default.instance === inst.id}
+                  model={model ? modelDisplayName(model, modelInfoOf(view, inst).find((m) => m.id === model)) : "Tool default"}
+                  href={detailOpen(inst)}
+                  action={status.action === "install" && canInstall(inst.driver, deviceOf(inst)) ? installButton(inst) : undefined}
+                  onToggle={onDevice(inst) ? (on) => patch(inst, { enabled: on }) : undefined}
                 />
-              ) : (
-                <>
-                  <EmptyRow title="Provider not found" />
-                  <div className="px-3 pb-3 sm:px-4">
-                    <Button asChild size="sm" variant="outline">
-                      <Link to="/settings/providers">Back</Link>
-                    </Button>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-        <LocalModelRow />
-      </Section>
-
-      {view.teamAi && (
-        <div className={cn("mt-8", sub && "hidden lg:block")}>
-          <Card>
-            <TeamBudgetRow team={view.teamAi} description="Used when no AI provider can run." />
-          </Card>
-        </div>
-      )}
-
-      {shown && shown.instances.length > 0 && (
-        <div className={cn("mt-8", sub && "hidden lg:block")}>
-          <Section id="tool-ai" title="AI by job">
-            <Card>
-              <PickRow
-                id="default-ai"
-                title="Default"
-                sel={shown.default}
-                set={shown}
-                disabled={!editing}
-                listModels={(i) => modelsOf(view, i)}
-                listModelInfo={(i) => modelInfoOf(view, i)}
-                checkOf={(i) => view.checks[`${scope}:${i.id}`]}
-                deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
-                onChange={(v) => v && editing && void save({ ...editing, default: v })}
+              );
+            })}
+            <button type="button" onClick={openAdd} className="flex w-full items-center gap-3 px-4 py-3 text-left text-sm text-muted-foreground hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+              <Plus className="size-4" /> Add provider
+            </button>
+          </div>
+          <div className="provider-editor" key={detailInst?.id ?? tabDevice?.id}>
+            {detailInst && editing && detailStatus ? (
+              <ProviderDetail
+                inst={detailInst}
+                status={detailStatus}
+                check={checkOf(detailInst)}
+                checking={checking === `${scope}:${detailInst.id}`}
+                canTest={!!devices.find((d) => d.id === deviceOf(detailInst))?.online && checking === null && !pending}
+                models={modelsOf(view, detailInst)}
+                modelInfo={modelInfoOf(view, detailInst)}
+                selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
+                isDefault={editing.default.instance === detailInst.id}
+                onMakeDefault={onDevice(detailInst) && detailInst.enabled ? () => {
+                  const selection = effectiveSelection(editing, detailInst, modelsOf(view, detailInst));
+                  makeDefault({ instance: detailInst.id, ...selection });
+                } : undefined}
+                signedIn={driverForAccount(reportOf(detailInst), detailInst)?.signedIn}
+                computer={devices.find((d) => d.id === detailInst.device)?.name}
+                version={shortVersion(reportOf(detailInst)?.drivers.find((d) => d.driver === detailInst.driver)?.version)}
+                computers={!onDevice(detailInst) ? devices.map((d) => ({ id: d.id, name: d.name })) : undefined}
+                computerNote={!onDevice(detailInst) && deviceOf(detailInst) ? "Computer removed" : undefined}
+                backTo="/settings/providers"
+                onChange={(p) => patch(detailInst, p)}
+                onTest={() => void runCheck(detailInst)}
+                onRefreshModels={onDevice(detailInst) ? () => void refreshModels(detailInst) : undefined}
+                refreshingModels={refreshingModels === `${scope}:${detailInst.id}`}
+                onSignIn={startSignIn ? () => startSignIn(detailInst) : undefined}
+                signingIn={signInBusy === detailInst.driver}
+                install={detailStatus.action === "install" && canInstall(detailInst.driver, deviceOf(detailInst)) ? installButton(detailInst) : undefined}
+                onMove={onDevice(detailInst) ? undefined : (id) => patch(detailInst, { device: id })}
+                onRemove={() => remove(detailInst)}
+                onDeleteProgram={localHere && onThisMac(detailInst.device) && detailInst.driver === "antigravity" && reportOf(detailInst)?.drivers.find((d) => d.driver === "antigravity")?.installed ? () => void deleteProgram() : undefined}
               />
-              {JOBS.map((j) => (
+            ) : (
+              <div className="space-y-3 p-6 text-sm text-muted-foreground">
+                <p>{sub ? "Provider not found" : `No providers added on ${tabDevice?.name ?? "this computer"}.`}</p>
+                {sub && <Button asChild size="sm" variant="outline"><Link to="/settings/providers">Back</Link></Button>}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      <div className="provider-overview space-y-8">
+        <LocalModelRow />
+        {view.teamAi && (
+          <div>
+            <Card>
+              <TeamBudgetRow team={view.teamAi} description="Used when no AI provider can run." />
+            </Card>
+          </div>
+        )}
+
+        {shown && shown.instances.length > 0 && (
+          <div>
+            <Section id="tool-ai" title="AI by job">
+              <Card>
                 <PickRow
-                  key={j.id}
-                  title={j.label}
-                  recommend={j.recommend}
-                  sel={shown.jobs[j.id]}
-                  fallback={shown.default}
+                  id="default-ai"
+                  title="Default"
+                  sel={shown.default}
                   set={shown}
-                  ownKey={
-                    // once they added their own key, and never Content Workshop, which has no API-key path
-                    editing && ownAnthropicKey && j.id !== "workshop"
-                      ? { on: toOwn && !!editing.keyJobs?.includes(j.id), pick: () => void saveMine({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
-                      : undefined
-                  }
                   disabled={!editing}
                   listModels={(i) => modelsOf(view, i)}
                   listModelInfo={(i) => modelInfoOf(view, i)}
-                  checkOf={(i) => view.checks[`${scope}:${i.id}`]}
+                  checkOf={checkOf}
                   deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
-                  onChange={(v) => {
-                    if (!editing) return;
-                    const jobs = { ...editing.jobs };
-                    if (v) jobs[j.id] = v;
-                    else delete jobs[j.id];
-                    // a pick of a connected AI (or Default) takes the job off the person's own key
-                    void save({ ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== j.id) });
-                  }}
+                  onChange={(v) => v && makeDefault(v)}
                 />
-              ))}
+                {JOBS.map((j) => (
+                  <PickRow
+                    key={j.id}
+                    title={j.label}
+                    recommend={j.recommend}
+                    sel={shown.jobs[j.id]}
+                    fallback={shown.default}
+                    set={shown}
+                    ownKey={
+                      // once they added their own key, and never Content Workshop, which has no API-key path
+                      editing && ownAnthropicKey && j.id !== "workshop"
+                        ? { on: toOwn && !!editing.keyJobs?.includes(j.id), pick: () => void saveMine({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
+                        : undefined
+                    }
+                    disabled={!editing}
+                    listModels={(i) => modelsOf(view, i)}
+                    listModelInfo={(i) => modelInfoOf(view, i)}
+                    checkOf={checkOf}
+                    deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
+                    onChange={(v) => {
+                      if (!editing) return;
+                      const jobs = { ...editing.jobs };
+                      if (v) jobs[j.id] = v;
+                      else delete jobs[j.id];
+                      // a pick of a connected AI (or Default) takes the job off the person's own key
+                      void save({ ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== j.id) });
+                    }}
+                  />
+                ))}
+              </Card>
+            </Section>
+          </div>
+        )}
+
+        <div>
+          <Section
+            id="usage-page"
+            title="Usage"
+            action={
+              <Button size="xs" variant="ghost" asChild>
+                <Link to="/usage">
+                  Open <ArrowUpRight className="size-3" />
+                </Link>
+              </Button>
+            }
+          >
+            <Card>
+              <YourPlan />
             </Card>
           </Section>
         </div>
-      )}
-
-      <div className={cn("mt-8", sub && "hidden lg:block")}>
-        <Section
-          id="usage-page"
-          title="Usage"
-          action={
-            <Button size="xs" variant="ghost" asChild>
-              <Link to="/usage">
-                Open <ArrowUpRight className="size-3" />
-              </Link>
-            </Button>
-          }
-        >
-          <Card>
-            <YourPlan />
-          </Card>
-        </Section>
       </div>
-
-      {adding && tabDevice && (
-        <AddProviderDialog
-          deviceName={tabDevice.name}
-          report={tabDevice.report ?? null}
-          instances={(editing?.instances ?? []).filter((i) => i.device === tabDevice.id)}
-          initialDriver={adding.driver}
-          onClose={() => setAdding(null)}
-          onAdd={(inst) => addLatest.current(tabDevice.id, inst)}
-          onBackgroundError={saveFailed}
-          // the tab is this Mac when one of its records is (a Mac paired twice is one tab)
-          canInstall={(d) => canInstall(d, tabGroup?.records.some((r) => r.id === thisMacDevice()) ? thisMacDevice() : tabDevice.id)}
-          onInstall={(d) => runInstall(d)}
-          installing={(d) => installLabel(d)}
-        />
-      )}
-    </>
+      {addDialog}
+    </div>
   );
 }
 

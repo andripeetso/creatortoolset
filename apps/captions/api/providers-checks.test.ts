@@ -45,6 +45,18 @@ describe("a saved check outlives this process", () => {
     expect((await view()).checks[KEY]).toMatchObject({ ok: true, at: savedAt, ms: 3300 });
   });
 
+  it("keeps the model a test actually ran after restart and clears it on an account change", async () => {
+    const { recordCheck } = await import("./lib/providers");
+    const original = ownSettings("ana")!;
+    await recordCheck(KEY, { ok: false, at: Date.now(), ms: 25, model: "previous" });
+    delete providerChecks()[KEY];
+    expect((await view()).checks[KEY]?.model).toBe("previous");
+    await recordCheck(KEY, { ok: true, at: Date.now(), ms: 35, model: "next" });
+    await saveSettings({ ...original, instances: original.instances.map((i) => ({ ...i, lastCheck: undefined, home: "/Users/me/.claude-work" })) }, "ana");
+    expect((await view()).checks[KEY]).toBeUndefined();
+    await saveSettings(original, "ana");
+  });
+
   it("an in-memory result from this process wins over the saved one", async () => {
     providerChecks()[KEY] = { ok: false, at: Date.now(), ms: 0, error: "Timed out" };
     expect((await view()).checks[KEY]).toMatchObject({ ok: false, error: "Timed out" });

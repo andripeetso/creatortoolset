@@ -136,9 +136,9 @@ describe("ProviderDetail", () => {
     expect(html).toContain(">None<");
   });
 
-  it("the Status row rests on what is true, with no button to press; only a failed test offers another", () => {
+  it("offers a manual test both before the first check and after failure", () => {
     const html = detail({ id: "codex", driver: "codex", name: "Codex", enabled: true, device: "mac1" });
-    expect(html).not.toContain(">Test<");
+    expect(html).toContain(">Test<");
     expect(html).toContain("Not tested");
     expect(html).not.toContain("Testing…");
     const failed = detail(

@@ -35,7 +35,15 @@ describe("Codex's model list follows the login on this Mac", () => {
     });
     const inst = { ...codex, device: device.id };
     expect(await liveModelInfoFor(inst, { freshReport: true })).toEqual([{ id: "live" }]);
+    expect(reportModelsFor({ ...inst, home })).toEqual([]);
     expect(await liveModelInfoFor({ ...inst, home }, { freshReport: true })).toEqual([{ id: "cached" }]);
+    saveReport(device.id, {
+      at: Date.now(), drivers: [{ driver: "codex", installed: true, models: ["live"] }],
+      homes: [{ driver: "codex", home, models: ["work"] }],
+      machine: { cpus: 8, memGb: 16, host: os.hostname() },
+    });
+    expect(await liveModelInfoFor({ ...inst, home }, { freshReport: true })).toEqual([{ id: "work" }]);
+    expect(reportModelsFor(inst)).toEqual(["live"]);
   });
 
   it("offers the listed slugs by priority, skipping hidden ones, and never the fallback", () => {
@@ -243,6 +251,18 @@ process.exit(1);
     // Second call hits the 60 s failure backoff without spawning again
     expect(await opencodeLoginModels({ bin: bad })).toEqual([]);
     expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(["acp", "models"]);
+  });
+
+  it("preserves an explicit tool default on a secondary account while leaving legacy picks unset", () => {
+    const parsed = parseSettings({
+      instances: [
+        { id: "personal", driver: "codex", name: "Personal", enabled: true },
+        { id: "work", driver: "codex", name: "Work", enabled: true, model: "" },
+      ],
+      default: { instance: "personal", model: "personal-model", effort: "high" },
+      jobs: {},
+    });
+    expect(parsed.instances.map((i) => i.model)).toEqual([undefined, ""]);
   });
 
   it("validates, trims, and dedupes customModels in parseSettings", () => {

@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Plus, RefreshCw, Star, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Plus, RefreshCw, Search, Star, X } from "lucide-react";
 import {
   DRIVERS,
   driverFields,
@@ -28,15 +28,11 @@ import {
 } from "@/lib/providers";
 import { fmtAgo } from "./helpers";
 import { cn } from "@/lib/utils";
-import { DriverMark, PROVIDER_ROW, type ProviderStatus } from "./ProviderInstanceCard";
+import { DriverMark, type ProviderStatus } from "./ProviderInstanceCard";
 import { InstallHelp, SignInHelp } from "./AiSetup";
 import { Advanced, RowMenu, Row, SettingsSelect, Status, TextField, saveFailed, type RowMenuItem } from "./ui";
 
-/**
- * One AI provider's settings: the right half of the Providers panel from `lg`, its own page below it. Rows with a line
- * between them, no cards of their own: Status, Name, Model, Thinking, Mode (when advertised), Models (show/hide,
- * favorites, ordering, custom IDs, refresh), and Advanced with only the fields the Mac reads for this tool.
- */
+/** The list selects an editor. Only an explicit action changes the default provider. */
 export function ProviderDetail({
   inst,
   status,
@@ -47,6 +43,10 @@ export function ProviderDetail({
   modelInfo,
   selection,
   isDefault = false,
+  onMakeDefault,
+  computer,
+  signedIn,
+  version,
   computers,
   computerNote,
   backTo,
@@ -73,13 +73,16 @@ export function ProviderDetail({
   modelInfo?: ModelInfo[];
   /** the model, thinking level, and optional mode it really runs with (effectiveSelection) */
   selection: { model: string; effort: Effort; mode?: string };
-  /** whether this provider is currently the set's Default (allows clearing model back to Tool default) */
   isDefault?: boolean;
+  onMakeDefault?: () => void;
+  computer?: string;
+  signedIn?: boolean;
+  version?: string;
   /** the computers this AI can move to (only when it runs on none, or on one that was removed) */
   computers?: Array<{ id: string; name: string }>;
   /** the state of its computer, when that needs saying: "Computer removed" */
   computerNote?: string;
-  /** below `lg` this page is a sub-page: its back arrow goes here */
+  /** in a narrow window this page is a sub-page: its back arrow goes here */
   backTo?: string;
   onChange: (patch: Partial<ProviderInstance>) => void;
   onTest: () => void;
@@ -102,25 +105,14 @@ export function ProviderDetail({
   const infoById = new Map((modelInfo ?? []).map((m) => [m.id, m]));
   const selectedInfo = selection.model ? infoById.get(selection.model) : undefined;
   const efforts = supportedEffortsFor(selectedInfo);
-  const modes = selectedInfo?.modes ?? modelInfo?.find((m) => m.modes?.length)?.modes ?? [];
+  const modes = selectedInfo?.modes ?? (selection.model ? [] : modelInfo?.find((m) => m.modes?.length)?.modes ?? []);
   const showMode = modes.length > 0 || !!selection.mode;
-  const testTitle = "Sends one short test question.";
+  const testTitle = `Send one short test question to ${selection.model ? modelDisplayName(selection.model, selectedInfo) : "the tool’s default model"}.`;
   // what is true when it works: the last test, its model and how long it took
   const answered = check?.ok && !check.note
     ? `Tested ${fmtAgo(check.at)}${check.model ? ` · ${modelName(check.model)}` : ""}${check.ms > 0 ? ` · ${(check.ms / 1000).toFixed(1)} s` : ""}`
     : undefined;
   const menu: RowMenuItem[] = [
-    {
-      label: "Test",
-      tooltip: testTitle,
-      onSelect: () => {
-        if (!canTest) throw new Error(checking ? "A test is running." : "Computer offline");
-        onTest();
-      },
-    },
-    ...(onRefreshModels
-      ? [{ label: "Refresh models", onSelect: onRefreshModels }]
-      : []),
     ...(onDeleteProgram
       ? [{ label: "Delete program", destructive: true, onSelect: onDeleteProgram, confirm: { title: "Delete the Antigravity program?", body: "The downloaded program is deleted from this computer; the sign-in stays.", ok: "Delete" } }]
       : []),
@@ -131,172 +123,205 @@ export function ProviderDetail({
       confirm: { title: `Remove ${inst.name}?`, body: "Its settings are removed from Creator Toolset; its sign-in on the computer stays.", ok: "Remove" },
     },
   ];
+  const chooseModel = (model: string) => {
+    const next = infoById.get(model);
+    const available = supportedEffortsFor(next);
+    onChange({
+      model,
+      ...(!available.includes(selection.effort) ? { effort: "recommended" } : {}),
+      ...(selection.mode && !next?.modes?.some((m) => m.id === selection.mode) ? { mode: "" } : {}),
+    });
+  };
   const statusLine = (
     <span className="flex min-w-0">
-      {checking ? (
+      {!inst.enabled && !status.action ? "Off" : checking ? (
         "Testing…"
       ) : status.text && status.tone !== "neutral" ? (
         <Status tone={status.tone}>{status.text}</Status>
       ) : (
-        [status.text, answered ?? (status.text ? "" : "Not tested")].filter(Boolean).join(" · ")
+        [status.text || (signedIn ? "Signed in" : ""), answered ?? (status.text ? "" : "Not tested")].filter(Boolean).join(" · ")
       )}
     </span>
   );
-  const effortChoices = efforts.length ? (efforts.includes(selection.effort) ? efforts : [...efforts, selection.effort]) : [];
+  const effortChoices = efforts.length && !efforts.includes(selection.effort) ? [...efforts, selection.effort] : efforts;
 
   return (
-    <div className="min-w-0 [&>*+*]:border-t [&>*+*]:border-border/50">
-      <div className={cn(PROVIDER_ROW, "flex items-center gap-2.5 px-3 sm:px-4")}>
-        {backTo && (
-          <Button asChild variant="ghost" size="icon-xs" className="lg:hidden" aria-label="Back to Providers">
-            <Link to={backTo}>
-              <ArrowLeft />
-            </Link>
-          </Button>
-        )}
-        <DriverMark driver={inst.driver} className="size-5" />
-        <h3 className="min-w-0 flex-1 truncate text-base font-semibold text-foreground">{inst.name}</h3>
-        <RowMenu label={`${inst.name} actions`} items={menu} />
-      </div>
-
-      <Row
-        title="Status"
-        description={statusLine}
-        control={
-          status.action === "test" ? (
-            <Button size="sm" variant="outline" className="min-w-28 justify-center" disabled={!canTest || checking} title={testTitle} onClick={onTest}>
-              {checking ? "Testing…" : "Test"}
+    <div className="provider-fields min-w-0 space-y-5 py-4">
+      <div>
+        <div className="flex items-center gap-2.5 px-3 pb-2 sm:px-4">
+          {backTo && (
+            <Button asChild variant="ghost" size="icon-xs" className="provider-back" aria-label="Back to Providers">
+              <Link to={backTo}>
+                <ArrowLeft />
+              </Link>
             </Button>
-          ) : status.action === "sign-in" && onSignIn ? (
-            <Button size="sm" variant="outline" disabled={signingIn} onClick={onSignIn}>
-              {signingIn ? "Signing in…" : "Sign in"}
-            </Button>
-          ) : status.action === "install" ? (
-            install
-          ) : undefined
-        }
-      >
-        {status.action === "install" && !install && <InstallHelp driver={inst.driver} />}
-        {status.action === "sign-in" && !onSignIn && <SignInHelp driver={inst.driver} computer="its computer" />}
-        {status.tone !== "neutral" && check && !check.ok && check.error && <p className="break-words text-xs text-muted-foreground">{check.error}</p>}
-      </Row>
+          )}
+          <DriverMark driver={inst.driver} className="size-5" />
+          <div className="min-w-0 flex-1">
+            <h3 className="truncate text-base font-semibold" title={inst.name}>{inst.name}</h3>
+            <p className="truncate text-xs text-muted-foreground">{[computer, version && `v${version}`].filter(Boolean).join(" · ")}</p>
+          </div>
+          {isDefault ? <span className="text-xs font-medium text-muted-foreground">Default</span> : onMakeDefault && (
+            <Button variant="outline" size="xs" onClick={onMakeDefault}>Make default</Button>
+          )}
+          <RowMenu label={`${inst.name} actions`} items={menu} />
+        </div>
 
-      {computers && onMove && (
         <Row
-          title="Computer"
-          description={computerNote ? <Status tone="attention">{computerNote}</Status> : undefined}
+          className="provider-field"
+          title="Status"
+          description={statusLine}
           control={
-            <SettingsSelect
-              label="Computer"
-              value="choose"
-              onValueChange={(id) => id !== "choose" && onMove(id)}
-              options={[{ value: "choose", label: "Choose" }, ...computers.map((c) => ({ value: c.id, label: c.name }))]}
-            />
+            status.action === "sign-in" && onSignIn ? (
+              <Button size="sm" variant="outline" disabled={signingIn} onClick={onSignIn}>
+                {signingIn ? "Signing in…" : "Sign in"}
+              </Button>
+            ) : status.action === "install" ? (
+              install
+            ) : !status.action || status.action === "test" ? (
+              <Button size="sm" variant="outline" disabled={!canTest || checking} title={testTitle} onClick={onTest}>
+                {checking ? "Testing…" : "Test"}
+              </Button>
+            ) : undefined
           }
-        />
-      )}
+        >
+          {status.action === "install" && !install && <InstallHelp driver={inst.driver} />}
+          {status.action === "sign-in" && !onSignIn && <SignInHelp driver={inst.driver} computer={computer ?? "its computer"} />}
+          {status.tone !== "neutral" && check && !check.ok && check.error && (
+            <details className="text-xs text-muted-foreground" open={status.action === "test" && check.error.length <= 125}>
+              <summary className="cursor-pointer">Error details{check.model ? ` · ${modelName(check.model)}` : ""}</summary>
+              <p className="mt-1.5 select-text [overflow-wrap:anywhere]">{check.error}</p>
+            </details>
+          )}
+        </Row>
 
-      <Row
-        title="Name"
-        control={<TextField label="Name" value={inst.name} placeholder={driver?.label} onCommit={(v) => onChange({ name: v.trim() || inst.name })} />}
-      />
-      <Row
-        title="Model"
-        description="Used unless a job sets its own."
-        control={
-          <ModelPicker
-            value={selection.model}
-            models={visibleModelsForPicker(models, inst, [selection.model])}
-            infoById={infoById}
-            allowToolDefault={isDefault || models.length === 0 || !selection.model}
-            onChange={(m) => onChange({ model: m })}
+        {computers && onMove && (
+          <Row
+            className="provider-field"
+            title="Computer"
+            description={computerNote ? <Status tone="attention">{computerNote}</Status> : undefined}
+            control={
+              <SettingsSelect
+                label="Computer"
+                value="choose"
+                onValueChange={(id) => id !== "choose" && onMove(id)}
+                options={[{ value: "choose", label: "Choose" }, ...computers.map((c) => ({ value: c.id, label: c.name }))]}
+              />
+            }
           />
-        }
-      />
-      <Row
-        title="Thinking"
-        control={
-          effortChoices.length > 0 ? (
-            <SettingsSelect
-              label="Thinking level"
-              value={selection.effort}
-              onValueChange={(e) => onChange({ effort: e as ProviderInstance["effort"] })}
-              options={effortChoices.map((e) => ({ value: e, label: effortLabel(e) }))}
-            />
-          ) : (
-            <span className="text-sm text-muted-foreground">None</span>
-          )
-        }
-      />
-      {showMode && (
+        )}
+
         <Row
-          title="Mode"
-          description="Agent mode used unless a job sets its own."
+          className="provider-field"
+          title="Display name"
+          control={<TextField label="Name" maxLength={60} value={inst.name} placeholder={driver?.label} onCommit={(v) => onChange({ name: v.trim() || inst.name })} />}
+        />
+      </div>
+      <div>
+        <h4 className="px-3 pb-1 text-sm font-semibold sm:px-4">Setup</h4>
+        <Row
+          className="provider-field"
+          title="Model"
+          description={isDefault ? "Used by jobs set to Default." : "Used when this provider is chosen."}
           control={
-            <SettingsSelect
-              label="Mode"
-              value={selection.mode || "default"}
-              onValueChange={(m) => onChange({ mode: m === "default" ? "" : m })}
-              options={[
-                { value: "default", label: "Default" },
-                ...modes.map((m) => ({ value: m.id, label: m.label })),
-                ...(selection.mode && !modes.some((m) => m.id === selection.mode)
-                  ? [{ value: selection.mode, label: selection.mode }]
-                  : []),
-              ]}
+            <ModelPicker
+              value={selection.model}
+              models={visibleModelsForPicker(models, inst, [selection.model])}
+              infoById={infoById}
+              allowToolDefault
+              onChange={chooseModel}
             />
           }
         />
-      )}
+        <Row
+          className="provider-field"
+          title="Thinking"
+          control={
+            effortChoices.length > 0 ? (
+              <SettingsSelect
+                label="Thinking level"
+                value={selection.effort}
+                onValueChange={(e) => onChange({ effort: e as ProviderInstance["effort"] })}
+                options={effortChoices.map((e) => ({ value: e, label: effortLabel(e) }))}
+              />
+            ) : (
+              <span className="text-sm text-muted-foreground">None</span>
+            )
+          }
+        />
+        {showMode && (
+          <Row
+            className="provider-field"
+            title="Mode"
+            description="Agent mode used unless a job sets its own."
+            control={
+              <SettingsSelect
+                label="Mode"
+                value={selection.mode || "default"}
+                onValueChange={(m) => onChange({ mode: m === "default" ? "" : m })}
+                options={[
+                  { value: "default", label: "Default" },
+                  ...modes.map((m) => ({ value: m.id, label: m.label })),
+                  ...(selection.mode && !modes.some((m) => m.id === selection.mode)
+                    ? [{ value: selection.mode, label: selection.mode }]
+                    : []),
+                ]}
+              />
+            }
+          />
+        )}
 
+        {(fields.home || fields.program || fields.args || fields.env) && (
+          <Rare fold={[fields.home, fields.program, fields.args, fields.env].filter(Boolean).length >= 3}>
+            {fields.home && (
+              <Row
+                className="provider-field"
+                title="Account folder"
+                description="Leave blank to use the default."
+                control={
+                  <TextField label="Account folder" value={inst.home ?? ""} placeholder="Default folder" onCommit={(v) => onChange({ home: v.trim() || undefined })} />
+                }
+              />
+            )}
+            {fields.program && (
+              <Row
+                className="provider-field"
+                title="Program"
+                description="Full path to the program, if not the installed one."
+                control={
+                  <TextField label="Program" value={inst.binaryPath ?? ""} placeholder="/usr/local/bin/…" onCommit={(v) => onChange({ binaryPath: v.trim() || undefined })} />
+                }
+              />
+            )}
+            {fields.args && (
+              <ListField title="Arguments" description="Passed to the program, in this order." add="Add argument" label="Argument" value={inst.launchArgs ?? []} onCommit={(list) => onChange({ launchArgs: list.length ? list : undefined })} />
+            )}
+            {fields.env && (
+              <ListField
+                title="Variables"
+                description="Names only: the values come from the computer that runs it."
+                add="Add variable"
+                label="Variable name"
+                placeholder="API_KEY"
+                valid={ENV_NAME_RE}
+                invalid="A variable name is letters, digits and _, not starting with a digit."
+                value={inst.envNames ?? []}
+                onCommit={(list) => onChange({ envNames: list.length ? list : undefined })}
+              />
+            )}
+          </Rare>
+        )}
+      </div>
       <ProviderModelsManager
         inst={inst}
+        selected={selection.model}
+        onPick={chooseModel}
         models={models}
         infoById={infoById}
         onChange={onChange}
         onRefresh={onRefreshModels}
         refreshing={refreshingModels}
       />
-
-      {/* folded only with three rows or more: one or two are drawn open, as rows of the panel */}
-      {(fields.home || fields.program || fields.args || fields.env) && (
-        <Rare fold={[fields.home, fields.program, fields.args, fields.env].filter(Boolean).length >= 3}>
-          {fields.home && (
-            <Row
-              title="Account folder"
-              description="Empty uses the tool's default folder."
-              control={
-                <TextField label="Account folder" value={inst.home ?? ""} placeholder="Default folder" onCommit={(v) => onChange({ home: v.trim() || undefined })} />
-              }
-            />
-          )}
-          {fields.program && (
-            <Row
-              title="Program"
-              description="Full path to the program, if not the installed one."
-              control={
-                <TextField label="Program" value={inst.binaryPath ?? ""} placeholder="/usr/local/bin/…" onCommit={(v) => onChange({ binaryPath: v.trim() || undefined })} />
-              }
-            />
-          )}
-          {fields.args && (
-            <ListField title="Arguments" description="Passed to the program, in this order." add="Add argument" label="Argument" value={inst.launchArgs ?? []} onCommit={(list) => onChange({ launchArgs: list.length ? list : undefined })} />
-          )}
-          {fields.env && (
-            <ListField
-              title="Variables"
-              description="Names only: the values come from the computer that runs it."
-              add="Add variable"
-              label="Variable name"
-              placeholder="API_KEY"
-              valid={ENV_NAME_RE}
-              invalid="A variable name is letters, digits and _, not starting with a digit."
-              value={inst.envNames ?? []}
-              onCommit={(list) => onChange({ envNames: list.length ? list : undefined })}
-            />
-          )}
-        </Rare>
-      )}
     </div>
   );
 }
@@ -307,7 +332,7 @@ const Rare = ({ fold, children }: { fold: boolean; children: ReactNode }) => (fo
  * Searchable model picker with real sub-provider grouping (for `provider/model` slugs such as OpenCode's) and direct
  * custom model ID entry when the typed value is not in the discovered list.
  */
-function ModelPicker({
+export function ModelPicker({
   value,
   models,
   infoById,
@@ -416,6 +441,8 @@ const FILTER_THRESHOLD = 8;
  */
 function ProviderModelsManager({
   inst,
+  selected,
+  onPick,
   models,
   infoById,
   onChange,
@@ -423,6 +450,8 @@ function ProviderModelsManager({
   refreshing,
 }: {
   inst: ProviderInstance;
+  selected: string;
+  onPick: (model: string) => void;
   models: string[];
   infoById: ReadonlyMap<string, ModelInfo>;
   onChange: (patch: Partial<ProviderInstance>) => void;
@@ -430,7 +459,8 @@ function ProviderModelsManager({
   refreshing?: boolean;
 }) {
   const [filter, setFilter] = useState("");
-  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [modelError, setModelError] = useState("");
 
   const customList = inst.customModels ?? [];
   const customSet = new Set(customList);
@@ -444,7 +474,7 @@ function ProviderModelsManager({
   const favCount = ordered.filter((id) => favSet.has(id)).length;
   const hiddenCount = discoveredIds.filter((id) => hiddenSet.has(id)).length;
 
-  const showFilter = allIds.length > FILTER_THRESHOLD;
+  const showFilter = allIds.length > FILTER_THRESHOLD || !!filter;
   const q = filter.trim().toLowerCase();
   const visible = q
     ? ordered.filter((id) => {
@@ -500,16 +530,13 @@ function ProviderModelsManager({
     onChange({ modelOrder: next });
   };
 
-  const addCustom = (raw: string) => {
-    const slug = raw.trim();
-    if (!slug) return;
-    if (!MODEL_RE.test(slug)) {
-      saveFailed("A model ID uses letters, digits, ., _, /, : and -.");
-      return false;
-    }
-    if (customSet.has(slug)) return true;
+  const addCustom = () => {
+    const slug = draft?.trim() ?? "";
+    if (!MODEL_RE.test(slug)) return setModelError("Enter a model ID using letters, digits, dots, underscores, slashes, colons or hyphens.");
+    if (allIds.includes(slug)) return setModelError("This model is already listed.");
     onChange({ customModels: [...customList, slug] });
-    return true;
+    setFilter("");
+    setDraft(null);
   };
 
   const removeCustom = (slug: string) => {
@@ -517,6 +544,7 @@ function ProviderModelsManager({
     const nextFav = (inst.favoriteModels ?? []).filter((m) => m !== slug);
     const nextOrder = (inst.modelOrder ?? []).filter((m) => m !== slug);
     onChange({
+      ...(selected === slug ? { model: "", effort: "recommended", mode: "" } : {}),
       customModels: nextCustom.length ? nextCustom : undefined,
       ...(inst.favoriteModels ? { favoriteModels: nextFav.length ? nextFav : undefined } : {}),
       ...(inst.modelOrder ? { modelOrder: nextOrder.length ? nextOrder : undefined } : {}),
@@ -532,82 +560,65 @@ function ProviderModelsManager({
     .join(" · ");
 
   return (
-    <Row
-      title="Models"
-      description={allIds.length > 0 ? summary : "Choose which models appear in pickers, or add a model ID."}
-      control={
-        <div className="flex flex-wrap items-center gap-1.5">
-          {onRefresh && (
-            <Button size="sm" variant="ghost" disabled={refreshing} onClick={onRefresh} aria-label="Refresh models" title="Refresh models">
-              <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
-              <span className="hidden sm:inline">{refreshing ? "Refreshing…" : "Refresh"}</span>
-            </Button>
-          )}
-          {discoveredIds.length > 0 && (
-            <Button size="sm" variant="ghost" onClick={toggleAllHidden}>
-              {allHidden ? "Show all" : "Hide all"}
-            </Button>
-          )}
-          <Button size="sm" variant="outline" disabled={customList.length >= 50} onClick={() => setAdding(true)}>
-            <Plus /> Add model
+    <section className="space-y-2 px-3 sm:px-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-sm font-semibold">Models</h4>
+        {onRefresh && (
+          <Button size="xs" variant="ghost" disabled={refreshing} onClick={onRefresh} aria-label="Refresh models" title="Refresh models">
+            <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
+            {refreshing ? "Refreshing…" : "Refresh"}
           </Button>
-        </div>
-      }
-    >
-      <div className="space-y-2">
-        {showFilter && (
-          <input
-            type="search"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && filter) {
-                e.stopPropagation();
-                setFilter("");
-              }
-            }}
-            aria-label="Filter models"
-            placeholder="Filter models"
-            spellCheck={false}
-            className="h-8 w-full rounded-md border border-input bg-transparent px-2.5 text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring sm:w-64"
-          />
         )}
-
-        {adding && (
+      </div>
+      <p className="text-xs text-muted-foreground">Select a model to use it. Switches show or hide models in menus.</p>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {showFilter ? (
+          <label className="relative min-w-32 flex-1">
+            <Search className="absolute left-2 top-2 size-3.5 text-muted-foreground" />
+            <input
+              type="search"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && filter) { e.stopPropagation(); setFilter(""); }
+              }}
+              aria-label="Filter models"
+              placeholder="Filter models"
+              spellCheck={false}
+              className="h-8 w-full rounded-md border border-input bg-transparent pl-7 pr-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </label>
+        ) : <span className="mr-auto text-xs text-muted-foreground">{summary}</span>}
+        {discoveredIds.length > 0 && (
+          <Button size="xs" variant="ghost" onClick={toggleAllHidden}>
+            {allHidden ? "Show all" : "Hide all"}
+          </Button>
+        )}
+        <Button size="xs" variant="outline" disabled={customList.length >= 50 || draft !== null} onClick={() => { setDraft(""); setModelError(""); }}>
+          <Plus /> Add model
+        </Button>
+      </div>
+      {draft !== null && (
+        <form onSubmit={(e) => { e.preventDefault(); addCustom(); }}>
           <div className="flex items-center gap-1.5">
             <input
-              autoFocus
-              aria-label="Model ID"
-              spellCheck={false}
-              className="h-8 w-full rounded-md border border-input bg-transparent px-2.5 font-mono text-xs outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive sm:w-64"
-              onBlur={(e) => {
-                const v = e.target.value.trim();
-                if (!v) {
-                  setAdding(false);
-                  return;
-                }
-                if (addCustom(v) === false) {
-                  e.target.setAttribute("aria-invalid", "true");
-                  return;
-                }
-                setAdding(false);
-              }}
+              autoFocus required aria-label="Model ID" spellCheck={false}
+              className="h-8 min-w-0 flex-1 rounded-md border border-input bg-transparent px-2.5 font-mono text-xs focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive"
+              placeholder="Model ID" value={draft} aria-invalid={!!modelError}
+              onChange={(e) => { setDraft(e.target.value); setModelError(""); }}
               onKeyDown={(e) => {
-                if (e.key === "Enter") e.currentTarget.blur();
-                if (e.key === "Escape") {
-                  e.currentTarget.value = "";
-                  setAdding(false);
-                }
+                if (e.key === "Escape") { e.stopPropagation(); setDraft(null); }
               }}
             />
-            <Button size="xs" variant="ghost" onMouseDown={(e) => e.preventDefault()} onClick={() => setAdding(false)}>
-              Cancel
-            </Button>
+            <Button type="button" size="xs" variant="ghost" onClick={() => setDraft(null)}>Cancel</Button>
+            <Button type="submit" size="xs">Add</Button>
           </div>
-        )}
-
+          {modelError && <p role="alert" className="mt-1 text-xs text-destructive">{modelError}</p>}
+        </form>
+      )}
+      <div>
         {visible.length > 0 && (
-          <div className="max-h-72 overflow-y-auto rounded-md border border-border/50 divide-y divide-border/40">
+          <div className="provider-model-list -mx-2">
             {visible.map((id, idx) => {
               const info = infoById.get(id);
               const isCustom = customSet.has(id);
@@ -630,7 +641,7 @@ function ProviderModelsManager({
                       {group === "favorite" ? "Favorites" : group === "hidden" ? "Hidden" : "Shown"}
                     </div>
                   )}
-                  <div className={cn("flex items-center gap-2 px-2 py-1.5 text-xs hover:bg-muted/30", isHidden && "opacity-55")}>
+                  <div className={cn("group flex min-h-8 items-center gap-1 rounded-md px-1.5 text-xs hover:bg-muted/50", isHidden && "opacity-60", selected === id && "bg-muted/70")}>
                     <button
                       type="button"
                       aria-label={isFav ? `Remove ${id} from favorites` : `Favorite ${id}`}
@@ -640,17 +651,19 @@ function ProviderModelsManager({
                     >
                       <Star className={cn("size-3.5", isFav && "fill-amber-400 text-amber-400")} />
                     </button>
-                    <div className="min-w-0 flex-1" title={id}>
-                      <div className="flex items-baseline gap-1.5">
-                        <span className="truncate font-medium text-foreground">{label}</span>
-                        {sub && <span className="shrink-0 truncate text-[11px] text-muted-foreground">{sub}</span>}
-                        {isCustom && <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">Custom</span>}
-                        {noThinking && <span className="shrink-0 text-[10px] text-muted-foreground">No thinking</span>}
-                      </div>
-                      {label !== id && <div className="truncate font-mono text-[10px] text-muted-foreground/80">{id}</div>}
-                    </div>
+                    <button
+                      type="button" aria-pressed={selected === id} title={id} aria-label={`Use model ${label}`}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded py-1 text-left focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => onPick(id)}
+                    >
+                      <span className="truncate font-medium">{label}</span>
+                      {selected === id && <Check className="size-3.5 shrink-0" />}
+                      {sub && <span className="truncate text-[11px] text-muted-foreground">{sub}</span>}
+                      {isCustom && <span className="shrink-0 text-[11px] text-muted-foreground">Custom</span>}
+                      {noThinking && <span className="truncate text-[11px] text-muted-foreground">No thinking</span>}
+                    </button>
                     {!q && !isHidden && (
-                      <div className="flex shrink-0 items-center">
+                      <div className="provider-move flex shrink-0 items-center">
                         <Button size="icon-xs" variant="ghost" disabled={!canUp} aria-label={`Move ${id} up`} onClick={() => move(id, -1)}>
                           <ArrowUp className="size-3" />
                         </Button>
@@ -676,9 +689,9 @@ function ProviderModelsManager({
             })}
           </div>
         )}
-        {q && visible.length === 0 && <p className="text-xs text-muted-foreground">No matching models.</p>}
+        {!visible.length && <p className="py-1 text-xs text-muted-foreground">{q ? "No matching models." : "No models reported yet."}</p>}
       </div>
-    </Row>
+    </section>
   );
 }
 
@@ -700,6 +713,7 @@ function ListField({ title, description, add, label, placeholder, valid, invalid
   const save = (list: string[]) => onCommit(list.map((x) => x.trim()).filter(Boolean));
   return (
     <Row
+      className="provider-field"
       title={title}
       description={description}
       control={

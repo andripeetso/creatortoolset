@@ -139,18 +139,22 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     const button = (text: string) => Array.from(dlg().querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
     const tile = (text: string) => Array.from(dlg().querySelectorAll("button")).find((b) => b.textContent?.includes(text));
 
+    const click = async (text: string) => act(async () => { button(text)!.click(); });
     // start installing Antigravity (held open)
     await act(async () => {
       tile("Antigravity")!.click();
     });
-    await act(async () => {
-      button("Add provider")!.click();
-    });
+    await click("Next");
+    await click("Next");
+    await click("Install and add");
 
     // while Antigravity is installing, switch to Codex and add it
+    await click("Provider");
     await act(async () => {
       tile("Codex")!.click();
     });
+    await click("Next");
+    await click("Next");
     await act(async () => {
       button("Add provider")!.click();
       await new Promise((done) => setTimeout(done, 0));
@@ -165,6 +169,48 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     });
     expect(puts).toHaveLength(2);
     expect(puts[1]!.map((i) => i.driver)).toEqual(["codex", "antigravity"]);
+  });
+
+  it("edits the selected login independently of the default and only shows a check for its tested model", async () => {
+    const primary = { id: "personal", driver: "codex", name: "Personal", enabled: true, device: mac.id };
+    const work = { ...primary, id: "work", name: "Work", home: "/Users/me/.codex-work", model: "first", effort: "high" };
+    const settings = { instances: [primary, work], default: { instance: "personal", model: "other", effort: "medium" }, jobs: {} };
+    const view = {
+      workspace: { settings, editable: true }, own: null, using: "workspace",
+      devices: [{ ...mac, report: { at: 1, drivers: [{ driver: "codex", installed: true, signedIn: false }], homes: [] } }],
+      checks: { "workspace:work": { ok: false, at: 2, ms: 0, model: "first", error: "First model failed" } },
+      models: { "workspace:work": ["first", "second"] },
+      modelInfo: { "workspace:work": [{ id: "second", name: "Second model", efforts: ["low"] }] },
+      usage: [], limits: [],
+    };
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    putCached("sam", "/api/providers", view);
+    putCached("sam", "/api/setup/ai", { local: false, rows: [] });
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === "/api/providers/workspace" && init?.method === "PUT") {
+        view.workspace.settings = JSON.parse(String(init.body));
+        return Response.json(view.workspace.settings);
+      }
+      return Response.json(url === "/api/providers" ? view : { local: false, rows: [], drivers: [] });
+    });
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+    await act(async () => {
+      root!.render(createElement(MemoryRouter, {}, createElement(ProvidersSection, { sub: "work" })));
+    });
+    const editor = document.querySelector(".provider-editor")!;
+    expect(document.querySelector('a[aria-current="page"]')?.getAttribute("aria-label")).toBe("Select Work");
+    expect(editor.textContent).toContain("First model failed");
+    expect(editor.textContent).not.toContain("Needs sign-in");
+    const pick = editor.querySelector<HTMLButtonElement>('button[aria-label="Use model Second model"]')!;
+    await act(async () => { pick.click(); });
+    expect(view.workspace.settings.default.instance).toBe("personal");
+    expect(view.workspace.settings.instances[1]).toMatchObject({ model: "second", effort: "recommended" });
+    expect(editor.textContent).not.toContain("Test failed");
+    expect(editor.textContent).toContain("Not tested");
+    expect(pick.getAttribute("aria-pressed")).toBe("true");
+    const makeDefault = Array.from(editor.querySelectorAll("button")).find((b) => b.textContent === "Make default")!;
+    await act(async () => { makeDefault.click(); });
+    expect(view.workspace.settings.default).toMatchObject({ instance: "work", model: "second", effort: "recommended" });
   });
 
   it("falls back to workspace Server providers for an admin whose own provider list is empty", async () => {

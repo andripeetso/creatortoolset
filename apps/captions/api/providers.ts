@@ -74,7 +74,7 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   for (const [scope, set] of sets)
     for (const i of set?.instances ?? []) {
       const k = `${scope}:${i.id}`;
-      const c = mem[k] ?? (i.lastCheck ? { ok: i.lastCheck.ok, at: i.lastCheck.at, ms: i.lastCheck.ms, ...(i.lastCheck.note ? { note: i.lastCheck.note } : {}) } : undefined);
+      const c = mem[k] ?? i.lastCheck;
       if (!c) continue;
       if (!i.enabled && c.note) {
         const { note: _, ...rest } = c;
@@ -173,7 +173,10 @@ export async function checkInstance(scope: Scope, inst: ProviderInstance, s: Pro
         ? { ok: true, ms: Date.now() - started, model, note: limitLine(error), at: Date.now() }
         : { ok: false, ms: Date.now() - started, model, error, at: Date.now() };
   }
-  await recordCheck(`${scope}:${inst.id}`, check);
+  const current = instanceIn(scope, inst.id);
+  if (current && current.driver === inst.driver && current.device === inst.device && current.home === inst.home) {
+    await recordCheck(`${scope}:${inst.id}`, check);
+  }
   return check;
 }
 

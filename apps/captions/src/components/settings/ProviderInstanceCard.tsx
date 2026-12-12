@@ -7,7 +7,7 @@ import { Switch } from "@/components/ui/switch";
 import { SIGN_IN_ERROR_RE } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { hasProviderLogo, ProviderLogo } from "./ProviderLogos";
-import { ListRow, Status } from "./ui";
+import { StatusDot } from "./ui";
 
 export interface ProviderStatus {
   /** attention = the person must act (amber, with the button that fixes it); broken = a check failed (red); neutral = a fact or nothing */
@@ -90,59 +90,49 @@ export function ProviderMark({ inst, className }: { inst: ProviderInstance; clas
   return <DriverMark driver={inst.driver} className={className} />;
 }
 
-/** Every AI row is this tall, with or without a status line, so the list never changes height when a status does. */
-export const PROVIDER_ROW = "h-[4.5rem]";
-
-/**
- * A provider's row in the list: its logo, name and version, one status line, the button its status needs, and the
- * on/off switch (none while it is not installed: Install takes its place). The name is the link to its detail.
- * `onToggle` absent = a read-only row (the team's AI).
- */
+/** Selection opens the editor. The switch and default marker describe different settings. */
 export function ProviderInstanceCard({
-  inst,
-  status,
-  version,
-  selected,
-  href,
-  action,
-  onToggle,
+  inst, status, version, selected, href, action, onToggle, isDefault, model, checking,
 }: {
   inst: ProviderInstance;
   status: ProviderStatus;
   version?: string;
   selected?: boolean;
-  /** the detail's address; the name links there (absent: nothing to open) */
+  isDefault?: boolean;
+  model?: string;
+  checking?: boolean;
   href?: string;
-  /** the button the status needs (Sign in, Install) */
   action?: ReactNode;
   onToggle?: (on: boolean) => void;
 }) {
+  const detail = checking ? "Testing…" : status.text || (inst.enabled ? model || "Not tested" : "Off");
+  const content = (
+    <>
+      <ProviderMark inst={inst} className="mt-0.5 size-[1.125rem] shrink-0" />
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          <span className="truncate text-sm font-medium">{inst.name}</span>
+          {version && <span className="shrink-0 font-mono text-[11px] text-muted-foreground">v{version}</span>}
+        </span>
+        <span className={cn("mt-0.5 flex items-start gap-1.5 text-xs leading-4 text-muted-foreground", !checking && status.tone === "broken" && "text-red-600 dark:text-red-400")}>
+          {!checking && status.tone !== "neutral" && <span className="flex h-4 items-center"><StatusDot tone={status.tone} /></span>}
+          <span className="line-clamp-2 break-words" title={detail}>{detail}</span>
+        </span>
+        {isDefault && <span className="mt-1 block text-[11px] font-medium text-foreground/80">Default</span>}
+      </span>
+    </>
+  );
+  const style = "flex min-w-0 flex-1 items-start gap-2.5 py-3 pl-4 pr-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
   return (
-    <ListRow
-      className={cn(PROVIDER_ROW, "relative", selected && "bg-accent")}
-      icon={<ProviderMark inst={inst} />}
-      title={
-        <>
-          {href ? (
-            <Link to={href} className="rounded-sm outline-none after:absolute after:inset-0 focus-visible:ring-2 focus-visible:ring-ring">
-              {inst.name}
-            </Link>
-          ) : (
-            inst.name
-          )}
-          {version && <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">v{version}</span>}
-        </>
-      }
-      // the status line is always there (empty when fine), so the name does not move when a status comes or goes
-      status={status.text ? <Status tone={status.tone === "neutral" ? undefined : status.tone}>{status.text}</Status> : <span className="block min-h-4" />}
-      actions={
-        <div className="relative z-10 flex items-center gap-2">
-          {/* the chosen AI's button is in its settings beside the list (from `lg`, where both are on screen) */}
-          {action && <span className={cn("flex items-center", selected && "lg:hidden")}>{action}</span>}
-          {/* not installed: no switch, Install in its place. One that is on with no Install here keeps its switch, so it can be turned off */}
-          {onToggle && (status.action !== "install" || (inst.enabled && !action)) && <Switch checked={inst.enabled} onCheckedChange={onToggle} aria-label={`Use ${inst.name}`} />}
-        </div>
-      }
-    />
+    <div className={cn("relative flex items-center pr-3 transition-colors", selected ? "bg-accent before:absolute before:inset-y-2 before:left-0 before:w-[3px] before:rounded-r-full before:bg-primary" : "hover:bg-muted/60")}>
+      {href ? (
+        <Link to={href} aria-label={`Select ${inst.name}`} aria-current={selected ? "page" : undefined} className={style}>
+          {content}
+        </Link>
+      ) : <div className={style}>{content}</div>}
+      {action ?? (onToggle && (status.action !== "install" || inst.enabled) && (
+        <Switch checked={inst.enabled} onCheckedChange={onToggle} aria-label={`Use ${inst.name}`} />
+      ))}
+    </div>
   );
 }
