@@ -12,17 +12,19 @@ import { thisMacBridge } from "@/lib/thisMac";
 export interface NativeDesignerStatus {
   /** this Mac app has the Designer */
   available: boolean;
+  scoped?: boolean;
   open?: boolean;
   designId?: string | null;
   /** the open design has changes the server does not have */
   dirty?: boolean;
 }
 
-export type NativeDesignerEvent =
+export type NativeDesignerEvent = { scope?: string } & (
+  | { type: "selection"; designId: string; ids: number[] }
   | { type: "dirty"; designId: string; dirty: boolean }
-  | { type: "saved"; designId: string; frames: number; skipped?: number; /** the save's Design.native.at */ at?: number }
+  | { type: "saved"; designId: string; frames: number; pending?: boolean; /** the save's Design.native.at */ at?: number }
   | { type: "save_error"; designId: string; error?: string; /** someone else saved the design since it was opened here */ changed?: boolean }
-  | { type: "closed"; designId: string };
+  | { type: "closed"; designId: string });
 
 type Reply = Record<string, unknown> | null;
 
@@ -42,41 +44,35 @@ async function ask(message: string): Promise<Reply> {
   }
 }
 
-const done = (r: Reply, otherwise: string): { ok: true } | { ok: false; error: string } =>
-  r?.ok === true ? { ok: true } : { ok: false, error: typeof r?.error === "string" && r.error ? r.error : otherwise };
-
 export async function nativeDesignerStatus(): Promise<NativeDesignerStatus> {
   const r = await ask("status");
   if (!r) return { available: false };
-  return { available: r.available === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true };
+  return { available: r.available === true, scoped: r.scoped === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true };
 }
 
-/**
- * Opens a design in the Designer, drawn at `rect`. `script`: the commands that rebuild a design that has no document
- * of its own yet (native-script.ts); the Mac app runs it only for such a design. `fonts`: the font files a design may
- * be set in (designerFonts), which the Mac app hands the Designer first.
- */
-export const openNativeDesigner = async (opts: { designId: string; rect: NativeViewport; script?: Pick<NativeScript, "steps" | "pictures">; fonts?: string[] }) =>
-  done(await ask(`open:${JSON.stringify(opts)}`), "The Designer did not open the design");
+type SaveResult = { ok: true; at?: number; dirty?: boolean; pending?: boolean } | { ok: false; error: string; changed?: boolean };
 
-/** Tells the Mac app where the Designer's slot is now. */
-export const setNativeDesignerViewport = (viewport: NativeViewport): Promise<unknown> => ask(`viewport:${JSON.stringify(viewport)}`);
-
-/**
- * Saves the open design's document to the server. `frames`: each frame is also drawn and kept as a picture. A design
- * someone else saved since it was opened here (the assistant, another computer) is not written over: the answer says
- * `changed`, and the person picks ("over": theirs stays; reloadNativeDesigner: the other one is taken).
- */
-export async function saveNativeDesigner(frames: boolean | "over"): Promise<{ ok: true } | { ok: false; error: string; changed?: boolean }> {
-  const r = await ask(frames === "over" ? "save-over" : frames ? "save" : "save-quick");
-  const answered = done(r, "The design was not saved");
-  return answered.ok || r?.changed !== true ? answered : { ...answered, changed: true };
+/** Even a delayed cleanup or viewport change belongs to exactly one opening of one document. */
+async function scoped(scope: string, action: string, expected?: number, discard?: boolean): Promise<SaveResult> {
+  const r = await ask("session:" + JSON.stringify({ scope, action, expected, discard }));
+  if (r?.ok !== true || Number(r.skipped) > 0) {
+    return { ok: false, changed: r?.changed === true, error: typeof r?.error === "string" ? r.error :
+      Number(r?.skipped) > 0 ? "Some slides could not be drawn. Try exporting again." : "The Designer did not finish. Open the design again." };
+  }
+  return { ok: true, at: typeof r.at === "number" ? r.at : undefined, dirty: r.dirty === true, pending: r.pending === true };
 }
 
-/** Takes the server's document in place of the one open in the Designer: what was changed here and not saved goes. */
-export const reloadNativeDesigner = async () => done(await ask("reload"), "The Designer did not open the design");
+export const openNativeDesigner = (scope: string, opts: { designId: string; rect: NativeViewport; fonts: string[]; script?: Pick<NativeScript, "steps" | "pictures"> }, source: number) =>
+  scoped(scope, "open:" + JSON.stringify(opts), source);
 
-export const closeNativeDesigner = (): Promise<unknown> => ask("close");
+export const setNativeDesignerViewport = (scope: string, viewport: NativeViewport) => scoped(scope, "viewport:" + JSON.stringify(viewport));
+
+export const saveNativeDesigner = (scope: string, frames: boolean | "over", expected?: number) =>
+  scoped(scope, frames === "over" ? "save-over" : frames ? "save" : "save-quick", expected);
+
+export const reloadNativeDesigner = (scope: string, expected: number, discard: boolean) => scoped(scope, "reload", expected, discard);
+
+export const closeNativeDesigner = (scope: string) => scoped(scope, "close");
 
 /**
  * The font files a design may be set in, by their address on the server: the app's own (the files this page's own
@@ -100,7 +96,7 @@ export function designerFonts(own: readonly { id: string }[]): string[] {
   return [...app, ...own.map((f) => `/api/designs/fonts/${f.id}`)];
 }
 
-const EVENTS = new Set<NativeDesignerEvent["type"]>(["dirty", "saved", "save_error", "closed"]);
+const EVENTS = new Set<NativeDesignerEvent["type"]>(["dirty", "saved", "save_error", "closed", "selection"]);
 
 /** What the Designer says by itself: the open design changed, was saved, or was closed. Returns the unsubscribe. */
 export function onNativeDesignerEvent(handler: (e: NativeDesignerEvent) => void): () => void {

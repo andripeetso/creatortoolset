@@ -2,9 +2,12 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono } from "hono";
-import { notePicture, pictureType } from "./assistant";
+import type { Design } from "../contracts/design";
+import { framesReady } from "../contracts/design";
+import { notePicture, noteWork, pictureType } from "./assistant";
 import { innerCall, sessionOf } from "./auth";
 import { env, serverKind } from "./lib/env";
+import { workspaceScope } from "./lib/workspace-scope";
 import { findUser } from "./users";
 
 /**
@@ -31,6 +34,10 @@ export type PictureTo = {
    */
   native?: "doc" | number;
   count?: number;
+  revision?: string;
+  source?: number;
+  create?: boolean;
+  workspace?: string;
   since?: number;
   /** the document's link is for reading it (GET), not for replacing it: a command to fetch a design never overwrites it */
   read?: true;
@@ -65,7 +72,7 @@ export async function pictureAt(p: unknown, origin: string, to: PictureTo): Prom
   if (typeof p !== "string" || !path.isAbsolute(p) || /[\r\n\0]/.test(p)) throw new Error("Give the picture's full path on the computer you run on, such as /Users/you/Pictures/thumbnail.png.");
   if (serverKind() !== "mac") {
     // shortcut: a POSIX shell's quoting (the assistant's AI runs on a Mac), a PC's shell needs its own as upload_file's command has
-    return { command: `curl -sS -X POST -H 'Content-Type: application/octet-stream' --data-binary @${shellQuoted(p)} '${origin}/api/upload/picture/${pictureLink(to)}'` };
+    return { command: `curl -sS --fail-with-body -X POST -H 'Content-Type: application/octet-stream' --data-binary @${shellQuoted(p)} '${origin}/api/upload/picture/${pictureLink(to)}'` };
   }
   const bytes = await readFile(p).catch(() => null);
   if (!bytes) throw new Error(`No file at ${p}: give the picture's full path.`);
@@ -92,10 +99,33 @@ export function pictureLinkApp(call: Call) {
     const owner = to && findUser(to.user);
     if (!to || !owner || !to.design || to.native === undefined || (method === "GET") !== !!to.read || (method === "GET" && to.native !== "doc")) return gone();
     const at = `/api/designs/${encodeURIComponent(to.design)}/native`;
-    const where = to.native === "doc" ? `${at}${to.since === undefined ? "" : `?since=${to.since}`}` : `${at}/frames/${to.native}?count=${to.count ?? 1}&name=${encodeURIComponent(to.name)}`;
-    const r = await innerCall.run(sessionOf(owner), () => call(where, sent ? { method, headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(sent) } : { method }));
+    const query = new URLSearchParams();
+    if (method === "GET") {
+      if (to.since !== undefined) query.set("v", String(to.since));
+    } else {
+      if (!to.revision) return gone();
+      query.set("revision", to.revision);
+      if (to.native === "doc") {
+        query.set("frames", String(to.count));
+        query.set("since", String(to.since));
+        if (to.create) query.set("create", "1");
+        if (to.name) query.set("name", to.name);
+        if (to.source !== undefined) query.set("source", String(to.source));
+      }
+    }
+    const where = at + (to.native === "doc" ? "" : `/frames/${to.native}`) + "?" + query;
+    const request = () => innerCall.run(sessionOf(owner), () => call(where, sent ? { method, headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(sent) } : { method }));
+    const r = await (to.workspace ? workspaceScope.run({ id: to.workspace }, request) : request());
+    if (method === "GET" && r.status === 409) return Response.json({ error: "The design changed. Run design_get again." }, { status: 409 });
     if (method === "GET") return r.ok ? new Response(r.body, { status: 200, headers: { "content-type": "application/octet-stream" } }) : Response.json({ error: "This design has no Designer document" }, { status: 404 });
-    if (r.ok) return Response.json(to.native === "doc" ? { kept: "the design's document" } : { kept: `the picture of frame ${to.native + 1}` });
+    if (r.ok) {
+      const saved = await r.json() as Design;
+      if (to.turn && saved.native && framesReady(saved.native)) {
+        const count = saved.native.frames.length;
+        noteWork(to.user, to.turn, { id: `design:${saved.id}`, kind: "link", title: saved.name, href: `/design/${saved.id}`, status: "done", detail: `${count} ${count === 1 ? "frame" : "frames"}` });
+      }
+      return Response.json({ kept: to.native === "doc" ? "the design's document" : `the picture of frame ${to.native + 1}`, saved_at: saved.native?.at });
+    }
     const said = (await r.json().catch(() => ({}))) as { error?: string };
     // 409: saved by someone else since this document was got
     return Response.json({ error: r.status === 409 ? "The design was changed since you got its document: get it again (design_get) and make your change in that one" : (said.error ?? "The design did not take it") }, { status: r.status === 409 ? 409 : 400 });

@@ -51,15 +51,21 @@ const { DesignGate } = await import("./NativeDesignPage");
 
 /** The Mac app as the page meets it: its mark on <html>, and what it is asked. */
 const asks: string[] = [];
-function macApp(designer: boolean) {
+const scoped: { scope: string; action: string; discard?: boolean; expected?: number }[] = [];
+function unpack(m: string) {
+  const prefix = "native-designer:session:";
+  return m.startsWith(prefix) ? "native-designer:" + JSON.parse(m.slice(prefix.length)).action : m;
+}
+function macApp(designer: boolean, supportsScope = true) {
   if (!designer) return;
   document.documentElement.dataset.macNativeDesigner = "1";
   (window as unknown as { webkit?: unknown }).webkit = {
     messageHandlers: {
       thisMac: {
         postMessage: async (m: string) => {
-          asks.push(m);
-          return m === "native-designer:status" ? { available: true, open: false, designId: null, dirty: false } : { ok: true };
+          if (m.startsWith("native-designer:session:")) scoped.push(JSON.parse(m.slice("native-designer:session:".length)));
+          asks.push(unpack(m));
+          return m === "native-designer:status" ? { available: true, scoped: supportsScope, open: false, designId: null, dirty: false } : { ok: true };
         },
       },
     },
@@ -88,6 +94,7 @@ const show = async (design: Design) => {
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: false });
   asks.length = 0;
+  scoped.length = 0;
   useAuth.setState({ required: true, me: { username: "tinyacrobatics", role: "user", cloud: false, off: [] } });
 });
 
@@ -115,6 +122,14 @@ describe("where a design opens", () => {
     expect(pictures).toEqual([`/api/designs/${kept.id}/native/frames/0?v=1700`, `/api/designs/${kept.id}/native/frames/1?v=1700`]);
     expect(host!.textContent).toContain("Export 2 PNGs");
     expect(asks).toEqual([]);
+  });
+
+  it("keeps saved slides readable in a Mac app that predates scoped saves", async () => {
+    macApp(true, false);
+    await show(kept);
+    expect(host!.textContent).toContain("Update the Mac app to edit");
+    expect(host!.querySelectorAll("img")).toHaveLength(2);
+    expect(asks).toEqual(["native-designer:status"]);
   });
 
   it("in a Mac app with the Designer: opened there, rebuilt from its frames the first time, saved a moment after each change and when left", async () => {
@@ -156,11 +171,11 @@ describe("where a design opens", () => {
     expect(asks.filter((a) => a === "native-designer:save-quick")).toHaveLength(1);
     await says({ type: "dirty", designId: plain.id, dirty: false });
 
-    // left with a change not saved yet: saved whole (its frames drawn), then closed
+    // the bridge verifies and saves on close, even if the last dirty event is late
     await says({ type: "dirty", designId: plain.id, dirty: true });
     await act(async () => root!.unmount());
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
-    expect(asks.slice(-2)).toEqual(["native-designer:save", "native-designer:close"]);
+    expect(asks.at(-1)).toBe("native-designer:close");
   });
 
   it("a save made somewhere else while it is open: taken at once when nothing changed here, and the person's pick when something did", async () => {
@@ -195,6 +210,64 @@ describe("where a design opens", () => {
     expect(host!.textContent).not.toContain("changed somewhere else");
   });
 
+  it("asks before discarding an edit detected by the bridge before the next poll", async () => {
+    macApp(true);
+    await show(kept);
+    const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
+    const real = handler.postMessage;
+    handler.postMessage = async (m) => {
+      const reply = await real(m);
+      if (unpack(m) === "native-designer:reload" && !scoped.at(-1)?.discard) return { ok: false, changed: true };
+      return reply;
+    };
+    served = { ...kept, native: { ...kept.native!, at: 2000 } };
+    await act(async () => designsChanged());
+    expect(host!.textContent).toContain("changed somewhere else");
+    expect(scoped.find((r) => r.action === "reload")).toMatchObject({ discard: false, expected: 2000 });
+    await press("Take that version");
+    expect(scoped.filter((r) => r.action === "reload").at(-1)).toMatchObject({ discard: true, expected: 2000 });
+    expect(host!.textContent).not.toContain("changed somewhere else");
+  });
+
+  it("uses a separate scope for each opening, exposes the selection and finishes pictures after autosave", async () => {
+    macApp(true);
+    await show(kept);
+    const firstScope = scoped.find((call) => call.action.startsWith("open:"))!.scope;
+    await says({ type: "selection", designId: kept.id, scope: firstScope, ids: [4, 12] });
+    expect(host!.querySelector("[data-picked]")?.textContent).toContain("4, 12");
+    await says({ type: "saved", designId: kept.id, scope: firstScope, frames: 2, pending: true });
+    await says({ type: "dirty", designId: kept.id, scope: firstScope, dirty: false });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(4500)));
+    expect(asks).toContain("native-designer:save");
+    await act(async () => root!.unmount());
+    expect(scoped.find((call) => call.action === "close")?.scope).toBe(firstScope);
+    await show(kept);
+    expect(scoped.filter((call) => call.action.startsWith("open:")).at(-1)?.scope).not.toBe(firstScope);
+    await says({ type: "dirty", designId: kept.id, scope: firstScope, dirty: true });
+    expect(host!.textContent).not.toContain("Not saved");
+  });
+
+  it("warns about lost styling on an otherwise empty frame", async () => {
+    macApp(true);
+    await show({ ...plain, pages: [{ ...plain.pages[0]!, layers: [], vignette: 80, safe: ["reel"] }] });
+    expect(host!.textContent).toContain("Convert and open");
+    expect(asks.some((m) => m.startsWith("native-designer:open:"))).toBe(false);
+  });
+
+  it("never fetches old artwork after a failed export", async () => {
+    macApp(true);
+    await show(kept);
+    const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
+    const real = handler.postMessage;
+    handler.postMessage = async (m) => unpack(m) === "native-designer:save" ? { ok: true, skipped: 1 } : real(m);
+    const get = vi.spyOn(globalThis, "fetch");
+    try {
+      await press("Export 2 PNGs");
+      expect(host!.textContent).toContain("could not be drawn");
+      expect(get).not.toHaveBeenCalled();
+    } finally { get.mockRestore(); }
+  });
+
   it("an old design is opened as before when the person says so, or when converting it fails", async () => {
     macApp(true);
     await show(plain);
@@ -206,7 +279,7 @@ describe("where a design opens", () => {
     // the engine refused the conversion: the design is still its old self, and opens as it always did
     const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
     const real = handler.postMessage;
-    handler.postMessage = async (m: string) => (m.startsWith("native-designer:open:") ? { ok: false, error: "A drawing could not be read." } : real(m));
+    handler.postMessage = async (m: string) => (unpack(m).startsWith("native-designer:open:") ? { ok: false, error: "A drawing could not be read." } : real(m));
     await show(plain);
     await press("Convert and open");
     expect(host!.textContent).toContain("A drawing could not be read.");
@@ -219,7 +292,7 @@ describe("where a design opens", () => {
     const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
     const real = handler.postMessage;
     let refuse = true;
-    handler.postMessage = async (m: string) => (m.startsWith("native-designer:open:") && refuse ? (asks.push(m), { ok: false, error: "The server did not answer with the design." }) : real(m));
+    handler.postMessage = async (m: string) => (unpack(m).startsWith("native-designer:open:") && refuse ? (asks.push(unpack(m)), { ok: false, error: "The server did not answer with the design." }) : real(m));
     await show(kept);
     const first = asks.find((a) => a.startsWith("native-designer:open:"))!;
     expect(first).not.toContain('"script"');

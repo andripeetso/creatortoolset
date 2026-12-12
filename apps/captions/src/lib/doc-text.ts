@@ -1,3 +1,4 @@
+import { indexZip, type ZipEntry } from "@contracts/zip-index";
 import { docxText, epubFromEntries, markupToText } from "@contracts/doc-markup";
 
 /**
@@ -7,37 +8,6 @@ import { docxText, epubFromEntries, markupToText } from "@contracts/doc-markup";
 
 const MAX_DOC_UNZIP_BYTES = 8 * 1024 * 1024;
 const utf8 = new TextDecoder();
-
-type ZipEntry = { method: number; compSize: number; uncompSize: number; localOff: number };
-
-function indexZip(bytes: Uint8Array): Map<string, ZipEntry> {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let eocd = -1;
-  for (let i = bytes.length - 22, min = Math.max(0, bytes.length - 65_557); i >= min; i--) {
-    if (dv.getUint32(i, true) === 0x06054b50 && dv.getUint16(i + 20, true) === bytes.length - i - 22) {
-      eocd = i;
-      break;
-    }
-  }
-  if (eocd < 0) throw new Error("Not a valid archive");
-  const count = dv.getUint16(eocd + 10, true);
-  let off = dv.getUint32(eocd + 16, true);
-  const map = new Map<string, ZipEntry>();
-  for (let i = 0; i < count; i++) {
-    if (off + 46 > bytes.length || dv.getUint32(off, true) !== 0x02014b50) break;
-    const method = dv.getUint16(off + 10, true);
-    const compSize = dv.getUint32(off + 20, true);
-    const uncompSize = dv.getUint32(off + 24, true);
-    const nameLen = dv.getUint16(off + 28, true);
-    const extraLen = dv.getUint16(off + 30, true);
-    const commentLen = dv.getUint16(off + 32, true);
-    const localOff = dv.getUint32(off + 42, true);
-    const name = utf8.decode(bytes.subarray(off + 46, off + 46 + nameLen));
-    map.set(name, { method, compSize, uncompSize, localOff });
-    off += 46 + nameLen + extraLen + commentLen;
-  }
-  return map;
-}
 
 async function readZipEntry(bytes: Uint8Array<ArrayBuffer>, entries: Map<string, ZipEntry>, name: string, budget: { left: number }): Promise<string | null> {
   const e = entries.get(name);

@@ -17,6 +17,8 @@ export type ToolDef = { name: string; description: string; inputSchema: Args; do
 export class ToolError extends Error {}
 
 export type ToolContext = {
+  /** Chat reply that owns work completed by a later upload. */
+  turn?: string;
   /** The account the call runs as. */
   user: SessionUser;
   /** This server's address, to start the links a tool hands back. */

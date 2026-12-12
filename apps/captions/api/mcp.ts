@@ -26,7 +26,7 @@ import { dockSkills } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { myKeys } from "./my-keys";
 import { aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_PICTURES_SHOWN, MAX_SHOWN, noteChoices, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
@@ -456,7 +456,7 @@ const ASSISTANT_DEFS = [
   },
   {
     name: "show_picture",
-    description: `Show a finished picture you made in the chat, under your reply, where the user sees it at its full size and downloads it: a thumbnail, a cover, a post, any still you built yourself on the computer you run on. path = the PNG, JPEG or WebP file there, title = what it is ("Thumbnail 1: Classic in your browser"). One call a picture, up to ${MAX_PICTURES_SHOWN} in a reply. When the answer has a command, run it as it is in your shell: the picture is in the chat once it answers.`,
+    description: `Show a finished picture you made in the chat, under your reply, where the user sees it at its full size and downloads it: a thumbnail, a cover, a post, any still you built yourself on the computer you run on. path = the PNG, JPEG or WebP file there, title = what it is ("Thumbnail 1: Classic in your browser"). One call per picture. When the answer has a command, run it as it is in your shell: the picture is in the chat once it answers.`,
     inputSchema: { type: "object", properties: { path: str, title: str }, required: ["path"] },
   },
   {
@@ -1950,6 +1950,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
   const turn = jobTurn(auth.get("authorization") ?? undefined);
   const normArgs = name === "tools_enable" ? { ...(args ?? {}) } : normalizeToolArgs(args ?? {}, name);
   const ctx: ToolContext = {
+    turn: turn ?? undefined,
     user,
     origin,
     api,

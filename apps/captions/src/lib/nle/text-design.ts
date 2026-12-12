@@ -25,6 +25,16 @@ async function frameDesign(w: number, h: number, name: string, layers: (id: stri
 
 /** Frame `frame` of the design as a PNG `scale` times its size, kept on the server: the design source that plays it. */
 export async function drawFrame(d: Design, frame: string, scale: number): Promise<NleSource> {
+  if (d.native) {
+    const slide = d.pages.filter((p) => !p.loose).findIndex((p) => p.id === frame);
+    const n = slide < 0 && d.native.frames.length === 1 ? 0 : slide;
+    const r = await fetch(`/api/designs/${encodeURIComponent(d.id)}/renders`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ nativeFrame: n, at: d.native.at }),
+    });
+    const saved = await r.json() as { path: string; w: number; h: number; error?: string };
+    if (!r.ok || !saved.path) throw new Error(saved.error || "Open the design again to finish drawing the title.");
+    return { kind: "design", design: d.id, frame, path: saved.path, w: saved.w, h: saved.h };
+  }
   const page = d.pages.find((p) => p.id === frame);
   if (!page) throw new Error("The text's frame is not in its design any more");
   const [w, h] = [page.w ?? d.width, page.h ?? d.height];

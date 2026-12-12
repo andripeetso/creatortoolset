@@ -357,14 +357,15 @@ one at most once a minute). A crash of the app itself is macOS's report in
   (`cargo build -p designer-embed`, FigCraft at the commit its `Cargo.toml` names) into
   `Contents/Frameworks/libdesigner_embed.dylib`, with the same six functions under the `dg_embed_` prefix
   (`apps/designer-native/apps/embed/include/designer_embed.h`), drawn by the same view in the same slot under the
-  page. `NativeDesignerBridge.swift` answers the page's `native-designer:` asks: `open` fetches the design's own
-  document (`GET /api/designs/:id/native`) into a working copy under this app's Application Support and opens it, or
-  rebuilds a design that never had one from the commands the page sends; `save` sends the document back, and each
-  frame drawn as a picture. Every request names the design's own document, whichever tab is in front in the Designer.
-  A save names the server's save it started from, so a document the assistant or another Mac saved meanwhile is never
-  written over unasked. Beside the working copy is a note of what was last sent (`sent.json`): a copy written after
-  that, or never sent, is opened again at the next open. A large document is sent at most once a minute while it
-  keeps changing, and whole when the page is left. `Contents/Helpers/ct-designer` is the same engine from a shell (a program that only calls the library);
+  page. Each opening gets its own ID so a delayed close or save from a previous page cannot affect the new one.
+  `NativeDesignerBridge.swift` checks the live tab before refreshing, closing or quitting. It writes a working
+  copy under Application Support before uploading it. The receipt beside it (`sent.json`) records the last
+  confirmed upload. Reopening a design recovers any unsent edits. During editing, large documents upload at
+  most once a minute. Leaving the design also attempts a full save.
+  The server checks the starting version and archive, then lists the current page's frames from left to right.
+  The Mac draws missing PNGs after editing pauses, on export and on close. Each upload names a specific
+  document revision. The server serves the pictures once the whole set is ready.
+  `Contents/Helpers/ct-designer` is the same engine from a shell (a program that only calls the library), and
   the AI tools this app runs find it on their `PATH`. `CT_DESIGNER_DYLIB=<full path>` runs a library of your own.
 
 ## The menu bar

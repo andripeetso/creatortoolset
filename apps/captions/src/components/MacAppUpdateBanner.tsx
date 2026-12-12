@@ -16,7 +16,8 @@ import { hasThisMac, tell, type ThisMacState } from "@/components/settings/ThisM
 // 0.64.0: it writes an export to the place picked itself, in parts; an older one saves through the page's download, which ends at 4 GB
 // 0.70.0: "record-send" lets a library that reads files where they are read a recording sent to the Editor.
 // An older app leaves the editor with MEDIA NOT FOUND.
-export const MIN_MAC_APP: string = "0.70.0";
+// 0.71.0 ties Designer commands to an open view and uploads pictures for a specific save.
+export const MIN_MAC_APP: string = "0.71.0";
 
 /** a < b for dotted versions ("0.9.1" < "0.15.0"). A Mac app from before it reported its version counts as "0"; "dev" builds are never old. */
 export function olderThan(a: string | undefined, b: string): boolean {

@@ -128,6 +128,13 @@ struct AssistantReply: View {
                 if message.status == "done" { ReadAloudButton(id: message.id, text: message.text) }
             }
             ForEach(message.work ?? []) { AssistantWorkCard(work: $0) }
+            ForEach(message.images ?? []) { image in
+                ToolsetImage(path: "/api/assistant/images/\(image.id)", maxPixels: 2048, contentMode: .fit, api: AssistantModel.shared.chatAPI)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 300)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .accessibilityLabel(image.name)
+            }
             ForEach(message.media ?? []) { AssistantVideoCard(media: $0) }
             // the ones still waiting sit over the message box (AssistantChatView.bottomBar); answered, they come back here
             ForEach((message.approvals ?? []).filter { $0.status != "waiting" }) { AssistantApprovalCard(approval: $0) }

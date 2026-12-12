@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Download, X } from "lucide-react";
-import { DESIGN_LIMITS, type Design } from "@contracts/design";
+import { toast } from "sonner";
+import { framesReady, DESIGN_LIMITS, type Design } from "@contracts/design";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
@@ -24,7 +25,8 @@ const frameUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/$
 
 /** The frames as files: one PNG, or a zip of them in their order. */
 async function downloadFrames(d: Design): Promise<void> {
-  const frames = d.native?.frames ?? [];
+  if (!d.native || !framesReady(d.native)) throw new Error("The latest slides are still being drawn. Try exporting again.");
+  const frames = d.native.frames;
   const files: { name: string; data: Uint8Array }[] = [];
   for (const n of frames.keys()) {
     const r = await fetch(frameUrl(d, n));
@@ -43,51 +45,63 @@ const exportLabel = (frames: number) => (frames === 1 ? "Export PNG" : `Export $
  * Anywhere else a design the Designer keeps shows as its frames' pictures, and one it never had opens in `page`, the
  * page's own designer.
  */
-export function DesignGate({ id, page }: { id: string; page: () => ReactNode }) {
+export function DesignGate({ id, page, onDone }: { id: string; page: () => ReactNode; onDone?: () => void }) {
   const editable = canChange(useMe(), "design");
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [where, setWhere] = useState<"asking" | "native" | "page">(() => (editable && hasNativeDesigner() ? "asking" : "page"));
+  const [where, setWhere] = useState<"asking" | "native" | "older" | "page">(() => (editable && hasNativeDesigner() ? "asking" : "page"));
   useEffect(() => {
     let gone = false;
     getDesign(id).then(
       (d) => !gone && setDesign(d),
       (e) => !gone && setError(message(e)),
     );
-    if (where === "asking") void nativeDesignerStatus().then((s) => !gone && setWhere(s.available ? "native" : "page"));
+    if (where === "asking") void nativeDesignerStatus().then((s) => !gone && setWhere(!s.available ? "page" : s.scoped ? "native" : "older"));
     return () => void (gone = true);
     // asked once a design: `where` is only read to see whether there is anything to ask
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+  const watching = (where === "page" || where === "older") && !!design?.native;
+  useEffect(() => {
+    if (!watching) return;
+    let gone = false;
+    const off = onTopic("designs", () => void getDesign(id).then((d) => {
+      if (!gone) setDesign((old) => !old || old.updatedAt <= d.updatedAt ? d : old);
+    }, () => undefined));
+    return () => { gone = true; off(); };
+  }, [id, watching]);
   if (!design || where === "asking") {
     return (
       <div className="flex min-h-screen flex-col">
-        <AppBar tool="Designer" to="/design" />
+        <AppBar tool="Designer" to="/design">{onDone && <Button size="sm" onClick={onDone}>Done</Button>}</AppBar>
         <p className="p-6 text-sm text-zinc-500">{error ?? "Opening the design…"}</p>
       </div>
     );
   }
-  if (where === "native") return <NativeDesignPage design={design} onOld={() => setWhere("page")} />;
-  return design.native ? <NativeFrames design={design} /> : page();
+  if (onDone && !design.native) return page();
+  if (where === "native") return <NativeDesignPage design={design} onDone={onDone} onOld={() => setWhere("page")} />;
+  return design.native ? <NativeFrames design={design} onDone={onDone} older={where === "older"} /> : page();
 }
 
 /** A design the Designer keeps, where there is no Designer (a plain browser, a phone): its frames as pictures. */
-function NativeFrames({ design }: { design: Design }) {
+function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () => void; older: boolean }) {
   const [error, setError] = useState<string | null>(null);
-  const frames = design.native?.frames ?? [];
+  const ready = !!design.native && framesReady(design.native);
+  const frames = ready ? design.native!.frames : [];
   return (
     <div className="flex min-h-screen flex-col">
       <AppBar tool="Designer" to="/design" trail={<span className="truncate px-2 py-1 text-sm text-zinc-500">{design.name}</span>}>
+        {onDone && <Button size="sm" onClick={onDone}>Done</Button>}
         <Button size="sm" disabled={!frames.length} onClick={() => void downloadFrames(design).catch((e) => setError(message(e)))}>
           <Download className="h-4 w-4" />
           {exportLabel(frames.length)}
         </Button>
       </AppBar>
-      <p className="px-6 pt-4 text-sm text-zinc-500">{error ?? "This design is edited in the Designer of the Creator Toolset Mac app. Here are its frames as they were last saved."}</p>
+      <p className="px-6 pt-4 text-sm text-zinc-500">{error ?? (older ? "Update the Mac app to edit this design or finish drawing its slides." : ready ? "This design is edited in the Designer of the Creator Toolset Mac app. Here are its frames as they were last saved." : "The latest slides are still being drawn. Open this design in the Mac app to finish the export.")}</p>
       <div className="flex flex-wrap gap-6 p-6">
         {frames.map((f, n) => (
           <figure key={n} className="flex flex-col gap-2">
-            {f.w ? <img src={frameUrl(design, n)} alt={f.name} width={f.w} height={f.h} loading="lazy" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" /> : <div className="flex h-40 w-32 items-center justify-center rounded-md border text-xs text-zinc-500">Not drawn yet</div>}
+            <img src={frameUrl(design, n)} alt={f.name} width={f.w} height={f.h} loading="lazy" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />
             <figcaption className="text-xs text-zinc-500">{f.name}</figcaption>
           </figure>
         ))}
@@ -101,7 +115,7 @@ function NativeFrames({ design }: { design: Design }) {
  * A design made in the page's own designer is converted the first time, for good, so the person is asked first and
  * shown what will not carry over; `onOld` opens it as before instead.
  */
-function NativeDesignPage({ design: first, onOld }: { design: Design; onOld: () => void }) {
+function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; onOld: () => void; onDone?: () => void }) {
   const [design, setDesign] = useState(first);
   const [naming, setNaming] = useState<string | null>(null);
   const [phase, setPhase] = useState<"opening" | "open" | "error">("opening");
@@ -113,71 +127,116 @@ function NativeDesignPage({ design: first, onOld }: { design: Design; onOld: () 
   const [saved, setSaved] = useState<"saved" | "unsaved" | "saving">("saved");
   const [exporting, setExporting] = useState(false);
   /** Someone else saved this design since it was opened here (the assistant, another computer): the person picks. */
-  const [elsewhere, setElsewhere] = useState(false);
-  /** The save of the server's document this page last knew (Design.native.at), and whether one of its own is on its way. */
+  const [other, setOther] = useState<Design>();
+  const otherAt = other?.native?.at;
+  const [busy, setBusy] = useState(false);
+  const [selection, setSelection] = useState<number[]>([]);
+  // Re-arm even when a quick save ends dirty and React batches both busy updates.
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const [pending, setPending] = useState(false);
   const knownAt = useRef(first.native?.at ?? 0);
   const saving = useRef(false);
+  // The server may announce a different save while our upload or reload is still in flight.
+  const recheck = useRef(false);
+  const [check, setCheck] = useState(0);
+  const settled = useCallback((key: string) => {
+    if (scope.current !== key) return;
+    saving.current = false;
+    setBusy(false);
+    if (recheck.current) {
+      recheck.current = false;
+      setCheck((n) => n + 1);
+    }
+  }, []);
   const slot = useRef<HTMLDivElement>(null);
   const sentRef = useRef("");
   const dirty = useRef(false);
-  /** Tells the Mac app where the slot is, once per change. */
+  const scope = useRef("");
   const send = useCallback((v: NativeViewport) => {
     const now = JSON.stringify(v);
-    if (now === sentRef.current) return;
+    if (!scope.current || now === sentRef.current) return;
     sentRef.current = now;
-    void setNativeDesignerViewport(v);
+    void setNativeDesignerViewport(scope.current, v);
   }, []);
 
-  /** Saves the open design. `frames`: also draws each frame as a picture (slower: when leaving and before an export). */
-  const save = useCallback(async (frames: boolean | "over"): Promise<boolean> => {
-    // a save while designing says nothing of itself: the bar reads "Not saved" until the server has it
-    if (frames !== false) setSaved("saving");
-    saving.current = true;
-    const r = await saveNativeDesigner(frames);
-    saving.current = false;
-    if (!r.ok) {
-      setSaved("unsaved");
-      if (r.changed) setElsewhere(true);
-      else setError(r.error);
-      return false;
-    }
-    if (frames !== false) setSaved(dirty.current ? "unsaved" : "saved");
-    setError(null);
-    setElsewhere(false);
-    return true;
-  }, []);
-
-  /** The other version is taken: the Designer opens the server's document in place of this one. */
-  const takeTheirs = useCallback(async () => {
-    setElsewhere(false);
-    const r = await reloadNativeDesigner();
-    if (!r.ok) return setError(r.error);
-    dirty.current = false;
-    setSaved("saved");
+  const conflict = useCallback(async (key: string) => {
     const d = await getDesign(first.id).catch(() => null);
-    if (d) {
-      knownAt.current = d.native?.at ?? 0;
-      setDesign(d);
-    }
+    if (key !== scope.current) return;
+    if (d?.native) setOther(d);
+    else setError("The original design changed. Open it again to see the latest version.");
   }, [first.id]);
 
-  // A save made somewhere else while the design is open here: with nothing changed here it is simply taken; with
-  // changes here, the person picks which stays. (This page's own saves are told apart by their time.)
-  useEffect(
-    () =>
-      onTopic("designs", () => {
-        if (saving.current) return;
-        void getDesign(first.id).then(
-          (d) => {
-            if (saving.current || !d.native || d.native.at <= knownAt.current) return;
-            if (dirty.current) setElsewhere(true);
-            else void takeTheirs();
-          },
-          () => undefined,
-        );
-      }),
-    [first.id, takeTheirs],
-  );
+  const save = useCallback(async (frames: boolean | "over"): Promise<number | undefined> => {
+    const key = scope.current;
+    if (!key || saving.current || (otherAt !== undefined && frames !== "over")) return;
+    saving.current = true;
+    setBusy(true);
+    if (frames !== false) setSaved("saving");
+    try {
+      const r = await saveNativeDesigner(key, frames, frames === "over" ? otherAt : undefined);
+      if (scope.current !== key) return;
+      if (!r.ok) {
+        setSaved("unsaved");
+        if (r.changed) await conflict(key);
+        else setError(r.error);
+        return;
+      }
+      if (r.at) knownAt.current = r.at;
+      setSaved(dirty.current ? "unsaved" : "saved");
+      setError(null);
+      setOther(undefined);
+      return r.at ?? knownAt.current;
+    } finally {
+      settled(key);
+    }
+  }, [conflict, otherAt, settled]);
+
+  const refresh = useCallback(async (d: Design, discard: boolean) => {
+    const key = scope.current;
+    if (!key || saving.current || !d.native) return;
+    if (!discard && dirty.current) return setOther(d);
+    saving.current = true;
+    setBusy(true);
+    try {
+      const r = await reloadNativeDesigner(key, d.native.at, discard);
+      if (scope.current !== key) return;
+      if (!r.ok) {
+        if (r.changed) await conflict(key);
+        else setError(r.error);
+        return;
+      }
+      knownAt.current = d.native.at;
+      dirty.current = false;
+      setOther(undefined);
+      setSaved("saved");
+      setError(null);
+      setDesign(d);
+      setPending(!framesReady(d.native));
+    } finally {
+      settled(key);
+    }
+  }, [conflict, settled]);
+
+  useEffect(() => {
+    if (phase !== "open") return;
+    let gone = false;
+    let ticket = 0;
+    const readLatest = () => {
+      if (saving.current) { recheck.current = true; return; }
+      const sequence = ++ticket;
+      void getDesign(first.id).then((d) => {
+        if (gone || sequence !== ticket || !d.native || d.native.at < knownAt.current) return;
+        if (saving.current) { recheck.current = true; return; }
+        if (d.native.at === knownAt.current) {
+          setDesign(d);
+          if (framesReady(d.native)) setPending(false);
+        } else void refresh(d, false);
+      }, () => undefined);
+    };
+    const off = onTopic("designs", readLatest);
+    if (check) readLatest();
+    return () => { gone = true; off(); };
+  }, [first.id, phase, refresh, check]);
 
   // A design the Designer never had is rebuilt there from its frames, once. The person's own fonts first: the script
   // names each by its family and weight.
@@ -188,67 +247,80 @@ function NativeDesignPage({ design: first, onOld }: { design: Design; onOld: () 
     return () => void (gone = true);
   }, [first]);
   /** Converting is for good: asked first, unless there is nothing on it to convert. */
-  const asks = !!script && !agreed && first.pages.some((p) => p.layers.length > 0);
+  const asks = !!script && !agreed && (script.notes.length > 0 || first.pages.some((p) => p.layers.length > 0));
   const ready = script !== undefined && !asks;
 
   // Opens the design in the Designer; leaving saves what is not saved yet, with its frames' pictures, and closes it.
   useEffect(() => {
     if (!ready) return;
-    let gone = false;
+    const key = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    scope.current = key;
+    saving.current = false;
+    recheck.current = false;
+    setBusy(false);
+    sentRef.current = "";
+    let sent = false;
     setPhase("opening");
     void (async () => {
-      // the Designer is handed the person's own fonts too
       await loadOwnFonts();
-      if (gone) return;
-      const opened = await openNativeDesigner({ designId: first.id, rect: readViewport(slot.current), fonts: designerFonts(ownFonts()), ...(script ? { script: { steps: script.steps, pictures: script.pictures } } : {}) });
-      if (gone) return;
+      if (scope.current !== key) return;
+      sent = true;
+      const opened = await openNativeDesigner(key, { designId: first.id, rect: readViewport(slot.current), fonts: designerFonts(ownFonts()), ...(script ? { script: { steps: script.steps, pictures: script.pictures } } : {}) }, first.updatedAt);
+      if (scope.current !== key) return;
       if (!opened.ok) {
-        // it was given the slot: one that did not open must not take the pointer from Try again
         send(HIDDEN);
         setError(opened.error);
         setPhase("error");
         return;
       }
+      if (opened.at) knownAt.current = opened.at;
+      dirty.current = !!opened.dirty;
+      setSaved(opened.dirty ? "unsaved" : "saved");
+      setPending(!!opened.pending);
       setError(null);
       setPhase("open");
     })();
     return () => {
-      gone = true;
-      void (async () => {
-        if (dirty.current) await saveNativeDesigner(true);
-        await closeNativeDesigner();
-      })();
+      scope.current = "";
+      // The bridge checks the live tab and completes any outstanding render before closing it.
+      if (sent) void closeNativeDesigner(key).then((r) => {
+        if (!r.ok && !r.changed && r.error !== "This Designer view is no longer open.") toast.error(r.error);
+      });
     };
   }, [first, retry, send, ready, script]);
 
   useSlotSync(slot, phase === "open", send);
 
-  // The Designer says when the design changed and when it reached the server; a change saves itself a moment later.
+  // A quick save protects the working copy first. Finish previews once editing goes quiet,
+  // and retain any render error until a successful retry.
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const off = onNativeDesignerEvent((e) => {
-      if (e.designId !== first.id) return;
-      if (e.type === "dirty") {
-        dirty.current = e.dirty;
-        // (a whole save on its way keeps its own word until it ends)
-        setSaved((s) => (s === "saving" ? s : e.dirty ? "unsaved" : "saved"));
-        clearTimeout(timer);
-        if (e.dirty) timer = setTimeout(() => void save(false), SAVE_AFTER_MS);
-      } else if (e.type === "saved") {
-        if (e.at) knownAt.current = Math.max(knownAt.current, e.at);
-        // its frames may have changed: the count on Export, and their pictures
-        void getDesign(first.id).then(setDesign, () => undefined);
-      } else if (e.type === "save_error") {
-        setSaved("unsaved");
-        if (e.changed) setElsewhere(true);
-        else setError(e.error ?? "The design was not saved");
-      }
-    });
-    return () => {
-      clearTimeout(timer);
-      off();
-    };
-  }, [first.id, save]);
+    if (phase !== "open" || otherAt !== undefined || busy || (saved !== "unsaved" && !(pending && !error))) return;
+    if (error && !dirty.current) return;
+    const timer = setTimeout(() => void save(!dirty.current), error ? 15000 : SAVE_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [phase, otherAt, busy, saved, pending, error, save, saveAttempt]);
+
+  useEffect(() => onNativeDesignerEvent((e) => {
+    const key = scope.current;
+    if (!key || e.designId !== first.id || (e.scope && e.scope !== key)) return;
+    if (e.type === "dirty") {
+      dirty.current = e.dirty;
+      setSaveAttempt((n) => n + 1);
+      setSaved((s) => s === "saving" ? s : e.dirty ? "unsaved" : "saved");
+    } else if (e.type === "selection") {
+      setSelection(e.ids);
+    } else if (e.type === "saved") {
+      if (e.at) knownAt.current = Math.max(knownAt.current, e.at);
+      setPending(!!e.pending);
+      void getDesign(first.id).then((d) => {
+        if (scope.current === key && d.native?.at === knownAt.current) setDesign(d);
+      }, () => undefined);
+    } else if (e.type === "save_error") {
+      setSaved("unsaved");
+      if (e.changed) void conflict(key);
+      else setError(e.error ?? "The design was not saved");
+    }
+  }), [first.id, conflict]);
 
   const rename = (typed: string) => {
     setNaming(null);
@@ -266,8 +338,13 @@ function NativeDesignPage({ design: first, onOld }: { design: Design; onOld: () 
     setExporting(true);
     try {
       // the pictures are drawn now, from the design as it is
-      if (!(await save(true))) return;
-      await downloadFrames(await getDesign(design.id));
+      const key = scope.current;
+      const at = await save(true);
+      if (!at || key !== scope.current) return;
+      const latest = await getDesign(design.id);
+      if (key !== scope.current) return;
+      if (latest.native?.at !== at) throw new Error("The design changed. Export again to get the new slides.");
+      await downloadFrames(latest);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -302,21 +379,28 @@ function NativeDesignPage({ design: first, onOld }: { design: Design; onOld: () 
             />
           </span>
         }>
+        {onDone && <Button size="sm" disabled={busy || exporting} onClick={() => {
+          if (phase !== "open") return onDone();
+          void save(true).then((at) => { if (at && scope.current) onDone(); });
+        }}>Done</Button>}
         <span className="text-xs text-zinc-500" aria-live="polite">
-          {saved === "unsaved" ? "Not saved" : saved === "saving" ? "Saving" : ""}
+          {saved === "unsaved" ? "Not saved" : saved === "saving" ? "Saving" : pending ? "Preparing previews…" : ""}
         </span>
-        <Button size="sm" disabled={phase !== "open" || exporting || !frames} onClick={() => void exportFrames()}>
+        <Button size="sm" disabled={phase !== "open" || busy || exporting || otherAt !== undefined || (!frames && saved === "saved")} onClick={() => void exportFrames()}>
           <Download className="h-4 w-4" />
           {exportLabel(frames)}
         </Button>
       </AppBar>
-      {elsewhere && phase === "open" && (
+      <h3 className="sr-only" data-picked>
+        Picked: {selection.length ? "Designer node IDs " + selection.join(", ") : "No Designer layers selected"}. {saved === "saved" ? "Saved" : "Local changes are not on the server yet."}
+      </h3>
+      {other && phase === "open" && (
         <div className="flex items-center gap-3 border-b bg-background px-4 py-2 text-xs">
           <p className="min-w-0 flex-1">This design was changed somewhere else since you opened it here (by the assistant, or on another computer).</p>
-          <Button size="sm" variant="secondary" onClick={() => void takeTheirs()}>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void refresh(other, true)}>
             Take that version
           </Button>
-          <Button size="sm" onClick={() => void save("over")}>
+          <Button size="sm" disabled={busy} onClick={() => void save("over")}>
             Keep mine
           </Button>
         </div>

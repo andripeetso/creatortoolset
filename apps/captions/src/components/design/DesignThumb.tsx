@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Design } from "@contracts/design";
+import { framesReady, type Design } from "@contracts/design";
 import { drawingUrl, drawPage, fontsOfText, measureWords, sourceOf, type Loaded } from "@/lib/design/draw";
 import { forgetWords, layoutLayers } from "@/lib/design/layout";
 import { frameOf } from "@/lib/design/hands";
@@ -102,6 +102,7 @@ export function DesignThumb({ id, stamp, width, height, tile }: { id: string; st
 
   // a design the Mac app's Designer keeps: its first frame as the Designer drew it at its last save
   const kept = design?.native?.frames[0];
+  if (design?.native && !framesReady(design.native)) return <span className="text-xs text-zinc-500">Preparing preview…</span>;
   if (design?.native && kept?.w) {
     const src = `/api/designs/${design.id}/native/frames/0?v=${design.native.at}`;
     if (tile === undefined) return <img src={src} alt="" aria-hidden loading="lazy" className="block w-full bg-zinc-500/10" style={{ aspectRatio: `${kept.w} / ${kept.h}` }} />;

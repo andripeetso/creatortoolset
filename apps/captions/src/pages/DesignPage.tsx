@@ -125,7 +125,7 @@ export default function DesignRoute() {
 export function DesignEditor({ id, onDone }: { id: string; onDone: () => void }) {
   return (
     <div role="dialog" aria-label="Design" className="fixed inset-0 z-50 bg-background">
-      <DesignPage key={id} id={id} onDone={onDone} />
+      <DesignGate key={id} id={id} onDone={onDone} page={() => <DesignPage id={id} onDone={onDone} />} />
     </div>
   );
 }

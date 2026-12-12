@@ -153,6 +153,12 @@ describe("before an AI is connected", () => {
 });
 
 describe("the dock's prompt", () => {
+  it("asks about the format for each new picture and keeps the choice for edits", async () => {
+    const { MAC_NOTE } = await import("./assistant");
+    expect(MAC_NOTE).toContain('offer_choices "Just the image" / "Editable in the Designer"');
+    expect(MAC_NOTE).toContain("Keep their choice for revisions of that picture");
+    expect(MAC_NOTE).toContain("Ask again for a different deliverable");
+  });
   it("carries facts about the app and its tools, short replies and no made-up causes, no setup flow rule", async () => {
     const { NO_TOOLS_SYSTEM, SYSTEM } = await import("./assistant");
     expect(SYSTEM).toContain("Creator Toolset");
@@ -543,10 +549,9 @@ describe("show_picture", () => {
     } finally {
       delete process.env.CT_SERVER;
     }
-    const { MAX_PICTURES_SHOWN, notePicture } = await import("./assistant");
+    const { notePicture } = await import("./assistant");
     const turn = (await import("./auth")).jobTurn(`Bearer ${job.mcp.token}`)!;
-    for (let i = 2; i < MAX_PICTURES_SHOWN; i++) notePicture("ana", turn, `More ${i}`, png);
-    expect(() => notePicture("ana", turn, "One too many", png)).toThrow(`This reply already shows ${MAX_PICTURES_SHOWN} pictures`);
+    for (let i = 2; i < 20; i++) expect(notePicture("ana", turn, `Slide ${i}`, png).id).toBeTruthy();
     await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Here it is." }, { authorization: `Bearer ${mac.token}` }) });
     // the reply has ended: the link shows nothing more under it
     expect((await send(link, png)).status).toBe(400);

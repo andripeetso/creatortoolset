@@ -50,7 +50,8 @@ export function NleText({ source, scale, reread, onDrawn, onOpen }: { source: Nl
         <button type="button" onClick={onOpen} className="rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-50">Open in Design</button>
       </div>
       {error && <p className="px-3 pb-1 text-[11px] text-red-300">{error}</p>}
-      {layer && design ? <TextSection layer={layer} design={design} onChange={change} />
+      {design?.native ? <p className="px-3 pb-1 text-[11px] text-zinc-500">Edit this title in the Designer.</p>
+        : layer && design ? <TextSection layer={layer} design={design} onChange={change} />
         : !error && <p className="px-3 pb-1 text-[11px] text-zinc-500">{design ? "No words in this frame: open it in Design" : "Opening the text"}</p>}
     </div>
   );

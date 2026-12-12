@@ -198,9 +198,8 @@ describe("the Designer's tools", () => {
   });
 
   it("a design the Mac app's Designer keeps is worked on as its document: got with one command, handed back with another, never over a change made meanwhile", async () => {
-    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
-    /** A document as the Designer saves it: a zip (only its first bytes are looked at here). */
-    const doc = (words: string) => Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(words.padEnd(40, "."))]);
+    const { designerFixture: doc, slidePng } = await import("../lib/designer-fixture");
+    const png = slidePng(1, 1);
     const made = await tool(anaKey, "design_make", { format: "portrait", name: "Tiny Acrobatics carousel" });
     const { serve } = await import("@hono/node-server");
     const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
@@ -218,24 +217,26 @@ describe("the Designer's tools", () => {
       writeFileSync(frame, png);
 
       // the Designer saved it (the Mac app's own save): from here on its document is the design
-      const save = (body: Buffer) => fetch(`${at}/api/designs/${made.out.id}/native?frames=1`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(body) });
-      expect((await save(doc("as the user left it"))).status).toBe(200);
-      await fetch(`${at}/api/designs/${made.out.id}/native/frames/0?count=1&name=Cover`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(png) });
+      const save = (body: Buffer, base: string) => fetch(`${at}/api/designs/${made.out.id}/native?frames=1&${base}`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(body) });
+      const original = await (await fetch(at + "/api/designs/" + made.out.id, { headers: { authorization: anaKey } })).json() as {updatedAt:number};
+      const first = await (await save(await doc("as the user left it"), "source=" + original.updatedAt)).json() as {native:{revision:string}};
+      await fetch(`${at}/api/designs/${made.out.id}/native/frames/0?revision=${first.native.revision}`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(png) });
       expect((await call("design_update", { id: made.out.id, frames: [] })).text).toContain("edited in the Designer");
 
       // the AI reads it: no frames to rewrite, but where its document is and how it is worked on
       type Kept = { designer: { saved_at: number; frames: Array<{ n: number; name: string }>; document: { run: string } }; how: string };
       const read = await call<Kept>("design_get", { id: made.out.id });
       expect(read.out.designer.frames).toMatchObject([{ n: 1, name: "Cover", w: 1, h: 1 }]);
-      expect(read.out.how).toContain("ct-designer run");
+      expect(read.out.how).toContain("--in <file> --out <file> --in-place");
+      expect((await call("design_file", { id: made.out.id, path: frame, frames: [frame] })).error).toBe(true);
       expect(read.out.designer.document.run).toContain("-o 'Tiny-Acrobatics-carousel.figcraft'");
       expect(await shell(read.out.designer.document.run, work)).toMatchObject({ code: 0 });
       const got = path.join(work, "Tiny-Acrobatics-carousel.figcraft");
-      expect(readFileSync(got)).toEqual(doc("as the user left it"));
+      expect(readFileSync(got)).toEqual(await doc("as the user left it"));
       // the link that fetches it never replaces it: a command copied from a chat cannot write over the design
       const fetchLink = /'(https?:\/\/[^']+\/api\/upload\/picture\/ctp_[^']+)'$/.exec(read.out.designer.document.run)![1]!;
-      expect((await fetch(fetchLink, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(doc("written over")) })).status).toBe(404);
-      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(doc("as the user left it"));
+      expect((await fetch(fetchLink, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(await doc("written over")) })).status).toBe(404);
+      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("as the user left it"));
 
       // the fonts a design may be set in are fetched the same way: the app's own, and one the user added
       const bevan = readFileSync(path.join(import.meta.dirname, "..", "..", "public", "fonts", "Bevan-Regular.ttf"));
@@ -253,7 +254,7 @@ describe("the Designer's tools", () => {
       expect(readFileSync(path.join(work, "fonts", "Nabev.ttf"))).toEqual(nabev);
 
       // it changes the document and hands it back, with its frame drawn
-      writeFileSync(got, doc("as the AI changed it"));
+      writeFileSync(got, await doc("as the AI changed it"));
       const filed = await call<{ id: string; run: string; then: string }>("design_file", { id: made.out.id, path: got, frames: [frame], based_on: read.out.designer.saved_at });
       expect(filed.out.id).toBe(made.out.id);
       expect(filed.out.then).toContain("call design_file with this id");
@@ -261,30 +262,37 @@ describe("the Designer's tools", () => {
       expect(handed).toMatchObject({ code: 0 });
       expect(handed.said).toContain("the design's document");
       expect(handed.said).toContain("the picture of frame 1");
-      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(doc("as the AI changed it"));
+      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("as the AI changed it"));
 
       // the user saved in the Designer after the AI got the document: the AI's older copy never writes over that
       const stale = (await call<Kept>("design_get", { id: made.out.id })).out.designer.saved_at;
       await new Promise((r) => setTimeout(r, 5));
-      expect((await save(doc("the user again"))).status).toBe(200);
-      const late = await shell((await call<{ run: string }>("design_file", { id: made.out.id, path: got, based_on: stale })).out.run, work);
+      expect((await save(await doc("the user again"), "since=" + stale)).status).toBe(200);
+      const late = await shell((await call<{ run: string }>("design_file", { id: made.out.id, path: got, frames: [frame], name: "Do not rename", based_on: stale })).out.run, work);
       expect(late.code).not.toBe(0);
+      expect((await call<{name:string}>("design_get", {id:made.out.id})).out.name).toBe("Tiny Acrobatics carousel");
       expect(late.said).toContain("changed since you got its document");
-      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(doc("the user again"));
+      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("the user again"));
 
       // a new design starts from a document too; another account's link reaches nothing of ana's
-      const fresh = await call<{ id: string; name: string; run: string }>("design_file", { name: "Ramp week", path: got });
+      const fresh = await call<{ id: string; name: string; run: string }>("design_file", { name: "Ramp week", path: got, frames: [frame] });
       expect(fresh.out).toMatchObject({ name: "Ramp week" });
       expect(fresh.out.id).not.toBe(made.out.id);
+      expect((await tool(anaKey, "design_get", { id: fresh.out.id })).error).toBe(true);
+      writeFileSync(frame, png.subarray(0, -6));
+      expect((await shell(fresh.out.run, work)).code).not.toBe(0);
+      const interrupted = (await tool<Kept>(anaKey, "design_get", { id: fresh.out.id })).out.designer.saved_at;
+      expect(interrupted).toBeGreaterThan(0);
+      writeFileSync(frame, png);
       expect((await shell(fresh.out.run, work)).code).toBe(0);
-      expect((await tool<Kept>(anaKey, "design_get", { id: fresh.out.id })).out.designer.saved_at).toBeGreaterThan(0);
+      expect((await tool<Kept>(anaKey, "design_get", { id: fresh.out.id })).out.designer.saved_at).toBe(interrupted);
       expect((await tool(nicoKey, "design_get", { id: fresh.out.id })).error).toBe(true);
       expect((await call("design_file", { name: "Nowhere", path: "carousel.figcraft" })).text).toContain("full path");
       // what is no document is refused in words, and the command fails
       writeFileSync(got, "not a document at all, however long it is");
-      const wrong = await shell((await call<{ run: string }>("design_file", { id: fresh.out.id, path: got })).out.run, work);
+      const wrong = await shell((await call<{ run: string }>("design_file", { id: fresh.out.id, path: got, frames: [frame], based_on: (await call<Kept>("design_get", { id: fresh.out.id })).out.designer.saved_at })).out.run, work);
       expect(wrong.code).not.toBe(0);
-      expect(wrong.said).toContain("as the Designer saves it");
+      expect(wrong.said).toContain("incomplete or damaged");
     } finally {
       server.close();
     }

@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import XCTest
 @testable import CreatorToolsetMac
 
@@ -68,15 +69,62 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertEqual((placed[2]["params"] as? [String: Any])?["path"] as? String, "ct-picture:../../secret")
     }
 
-    func testTheFramesOfThePageThatShowsAreTheSlides() {
-        let document: [String: Any] = ["currentPage": 7, "pages": [
-            ["id": 1, "children": [["id": 2, "type": "FRAME", "name": "Other page"]]],
-            ["id": 7, "children": [["id": 10, "type": "FRAME", "name": "Cover"], ["id": 11, "type": "RECTANGLE", "name": "Loose"], ["id": 12, "type": "FRAME", "name": "Try it today"]]],
-        ]]
-        let frames = designerFrames(document)
-        XCTAssertEqual(frames.map(\.id), [10, 12])
-        XCTAssertEqual(frames.map(\.name), ["Cover", "Try it today"])
-        XCTAssertTrue(designerFrames([:]).isEmpty)
+    /// Set CT_DESIGNER_DYLIB to the built library to exercise the actual engine without opening a window.
+    @MainActor
+    func testEngineSavesTheDocumentAndExportsInTheServersSlideOrder() async throws {
+        guard ProcessInfo.processInfo.environment["CT_DESIGNER_DYLIB"] != nil else {
+            throw XCTSkip("Set CT_DESIGNER_DYLIB to test the embedded Designer.")
+        }
+        let embed = try XCTUnwrap(FilmcraftEmbed.designer)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let layer = CAMetalLayer()
+        layer.frame = CGRect(x: 0, y: 0, width: 1100, height: 740)
+        layer.contentsScale = 1
+        let port = try NativeEditorRPC.pickFreePort()
+        let token = try NativeEditorRPC.generateToken()
+        let config: [String: Any] = ["controlPort": Int(port), "controlToken": token, "dataDir": root.path,
+                                     "width": 1100, "height": 740, "scale": 1]
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
+        let engine = try XCTUnwrap(embed.create(Unmanaged.passUnretained(layer).toOpaque(), json))
+        embed.event(engine, #"{"t":"visible","on":false}"#)
+        _ = embed.frame(engine)
+        let pump = Task { @MainActor in
+            while !Task.isCancelled {
+                autoreleasepool { _ = embed.frame(engine) }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        defer { pump.cancel(); embed.destroy(engine); withExtendedLifetime(layer) {} }
+
+        let fake = FakeSite()
+        fake.answer = { request in
+            if request.method == "GET" { return (200, #"{"id":"\#(self.design)","name":"Slides","updatedAt":1}"#) }
+            return (200, #"{"native":{"at":2,"revision":"00000000-0000-4000-8000-000000000001","frames":[{"id":3,"w":0},{"id":2,"w":0}]}}"#)
+        }
+        let bridge = NativeDesignerBridge()
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: port, token: token)
+        let opened = await bridge.handleAsk(#"""
+        native-designer:open:{"designId":"\#(design)","rect":\#(rect),"script":{"pictures":[],"steps":[
+            {"command":"node.create","params":{"type":"frame","name":"Right","x":140,"y":0,"width":120,"height":160}},
+            {"command":"node.create","params":{"type":"frame","name":"Left","x":0,"y":0,"width":100,"height":160}}
+        ]}}
+        """#)
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        let sent = await bridge.save(frames: true)
+        XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        await bridge.close()
+        let puts = fake.requests.filter { $0.method == "PUT" }
+        XCTAssertEqual(puts.count, 3)
+        XCTAssertTrue(puts.first?.body.starts(with: [80, 75, 3, 4]) == true)
+        for (index, width) in [100, 120].enumerated() {
+            let png = try XCTUnwrap(puts.first { $0.path.contains("/frames/\(index)?revision=") }?.body)
+            XCTAssertTrue(png.starts(with: [137, 80, 78, 71]))
+            XCTAssertEqual(png.dropFirst(16).prefix(4).reduce(0) { $0 * 256 + Int($1) }, width)
+        }
     }
 
     func testACopyLeftHereIsKeptUnlessTheServerHasAllOfIt() throws {
@@ -143,6 +191,8 @@ final class NativeDesignerBridgeTests: XCTestCase {
         private var got: [(command: String, document: String?)] = []
         /// A change made while a save is being written: the document is still changed after it.
         var editsWhileSaving = false
+        var writeFails = false
+        var exportFails = false
 
         var commands: [(command: String, document: String?)] { lock.lock(); defer { lock.unlock() }; return got }
         func set(_ change: (inout [[String: Any]]) -> Void) { lock.lock(); change(&docs); lock.unlock() }
@@ -165,11 +215,13 @@ final class NativeDesignerBridgeTests: XCTestCase {
                 for n in docs.indices { docs[n]["active"] = false }
                 docs.append(["path": params["path"] as? String ?? "", "dirty": false, "active": true])
             case "file.save":
+                if writeFails { return ["ok": false, "error": "Disk write failed"] }
                 if let n = docs.firstIndex(where: { $0["path"] as? String == document }) {
                     docs[n]["dirty"] = editsWhileSaving
                     try? Data("PK\u{3}\u{4} saved".utf8).write(to: URL(fileURLWithPath: document ?? ""))
                 }
             case "file.export":
+                if exportFails { return ["ok": false, "error": "Rendering failed"] }
                 try? Data("png".utf8).write(to: URL(fileURLWithPath: params["path"] as? String ?? ""))
             case "file.close":
                 if let n = params["index"] as? Int, docs.indices.contains(n) { docs.remove(at: n) }
@@ -187,9 +239,9 @@ final class NativeDesignerBridgeTests: XCTestCase {
         let fake = FakeSite()
         fake.answer = { request in
             if request.method == "GET" { return (200, #"{"id":"\#(self.design)","name":"Tiny Acrobatics carousel","native":{"at":1000,"size":8,"frames":[]}}"#) }
-            return (200, #"{"native":{"at":2000}}"#)
+            return (200, #"{"native":{"at":2000,"revision":"00000000-0000-4000-8000-000000000001","frames":[{"id":2,"w":0}]}}"#)
         }
-        fake.bytes = { $0.method == "GET" && $0.path.hasSuffix("/native") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
+        fake.bytes = { $0.method == "GET" && $0.path.contains("/native?v=") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
         let designer = Designer()
         let control = MockControlServer(token: "t0k3n") { designer.answer($0) }
         var events: [[String: Any]] = []
@@ -218,20 +270,23 @@ final class NativeDesignerBridgeTests: XCTestCase {
         // a change made while the save is on its way: the page is told it is still changed, or it would never save again
         designer.editsWhileSaving = true
         events = []
-        let saved = await bridge.save(frames: true)
+        let saved = await bridge.save(frames: false)
         XCTAssertEqual(saved["ok"] as? Bool, true, "\(saved)")
         let told = events.compactMap { $0["type"] as? String }
         XCTAssertEqual(told.last, "dirty")
         XCTAssertEqual(events.last?["dirty"] as? Bool, true)
         XCTAssertTrue(told.contains("saved"))
+        designer.editsWhileSaving = false
+        let full = await bridge.save(frames: true)
+        XCTAssertEqual(full["ok"] as? Bool, true)
         // every command of the save named the design's own document
-        for command in ["file.save", "document.inspect", "file.export"] {
+        for command in ["file.save", "file.export"] {
             XCTAssertEqual(designer.commands.last { $0.command == command }?.document, own, command)
         }
         // the document went to the server from the save it started from, then its frame's picture
         let puts = fake.requests.filter { $0.method == "PUT" }.map(\.path)
-        XCTAssertEqual(puts.first, "/api/designs/\(design)/native?frames=1&since=1000")
-        XCTAssertTrue(puts.contains { $0.hasPrefix("/api/designs/\(design)/native/frames/0?count=1") })
+        XCTAssertEqual(puts.first, "/api/designs/\(design)/native?since=1000")
+        XCTAssertTrue(puts.contains { $0.hasPrefix("/api/designs/\(design)/native/frames/0?revision=00000000-0000-4000-8000-000000000001") })
 
         // its tab closed in the Designer: opened there again from its working copy, not left on the home screen
         designer.set { $0.removeAll { $0["path"] as? String == own } }
@@ -246,9 +301,59 @@ final class NativeDesignerBridgeTests: XCTestCase {
         fake.answer = { $0.method == "PUT" ? (409, #"{"error":"changed"}"#) : (200, "{}") }
         let refused = await bridge.save(frames: true)
         XCTAssertEqual(refused["changed"] as? Bool, true)
-        await bridge.close()
+        let closed = await bridge.handleAsk("native-designer:close")
+        XCTAssertEqual(closed["ok"] as? Bool, false)
+        XCTAssertTrue((closed["error"] as? String)?.contains("saved on this Mac") == true)
+        XCTAssertNil(bridge.activeDesignId)
         // not everything reached the server: its working copy stays for the next open
         XCTAssertTrue(FileManager.default.fileExists(atPath: own))
+    }
+
+    @MainActor
+    func testCloseAndReloadCheckTheLiveTabAndKeepItOnFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = FakeSite()
+        let revision = "00000000-0000-4000-8000-000000000009"
+        fake.answer = { _ in (200, #"{"id":"\#(self.design)","name":"Slide","native":{"revision":"\#(revision)","at":1000,"frames":[{"id":2,"w":0}]}}"#) }
+        fake.bytes = { $0.path.contains("/native?v=") ? Data("document".utf8) : nil }
+        let designer = Designer()
+        let control = MockControlServer(token: "test") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "test")
+        func request(_ action: String, scope: String = "current") async -> [String: Any] {
+            let data = try! JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        let opened = await request(#"open:{"designId":"\#(design)","rect":\#(rect)}"#)
+        XCTAssertEqual(opened["ok"] as? Bool, true)
+        _ = await request("close", scope: "earlier")
+        XCTAssertEqual(bridge.activeDesignId, design)
+        designer.set { $0[0]["dirty"] = true }
+        XCTAssertFalse(bridge.isDirty, "the poll has not seen the edit")
+        let refresh = await request("reload")
+        XCTAssertEqual(refresh["changed"] as? Bool, true)
+        designer.writeFails = true
+        let closed = await request("close")
+        XCTAssertEqual(closed["ok"] as? Bool, false)
+        XCTAssertEqual(bridge.activeDesignId, design)
+        XCTAssertFalse(designer.commands.contains { $0.command == "file.close" })
+        let ready = await bridge.readyToQuit()
+        XCTAssertFalse(ready)
+        designer.writeFails = false
+        let quick = await request("save-quick")
+        XCTAssertEqual(quick["ok"] as? Bool, true)
+        XCTAssertFalse(bridge.isDirty)
+        designer.exportFails = true
+        let failed = await request("save")
+        XCTAssertEqual(failed["ok"] as? Bool, false)
+        designer.exportFails = false
+        let finished = await request("close")
+        XCTAssertEqual(finished["ok"] as? Bool, true)
+        XCTAssertNil(bridge.activeDesignId)
+        XCTAssertTrue(fake.requests.contains { $0.method == "PUT" && $0.path.hasSuffix("frames/0?revision=" + revision) })
     }
 
     func testADesignsWorkingFolderIsItsOwnOnItsServer() {
