@@ -4,7 +4,18 @@ import Foundation
 /// with the reply's last post: the id of its card in the chat, and what the tasks are.
 struct BackgroundWork: Equatable {
     let id: String
+    let taskIds: [String]
     let tasks: [String]
+    let revision: Int
+
+    init(id: String, running: [String: String], revision: Int = 0) {
+        self.id = id
+        taskIds = running.keys.sorted()
+        tasks = taskIds.map { running[$0] ?? "Background work" }
+        self.revision = revision
+    }
+
+    var body: [String: Any] { ["id": id, "tasks": tasks, "taskIds": taskIds, "revision": revision] }
 }
 
 /// A CLI run kept alive past its reply, because its AI left work running in the background. The thread that started
@@ -15,6 +26,7 @@ struct BackgroundWork: Equatable {
 final class LiveRun {
     /// One reply's delivery: where its text, steps and permission questions go.
     struct Turn {
+        let id = UUID()
         let send: (String) -> Bool
         let step: (String) -> Void
         let ask: AskSite?
@@ -23,7 +35,7 @@ final class LiveRun {
     /// How a kept run's work ended, as the server is told: it is over (the chat goes on by itself); over, and a reply
     /// has read its result already (the chat is not started for it); it did not finish (the chat is started to pick it
     /// up); or the person stopped it (nothing is started).
-    enum Ended: Equatable {
+    enum Ended: Codable, Equatable {
         case done
         case quiet
         case failed(String)
@@ -33,7 +45,7 @@ final class LiveRun {
     /// The server's side of a kept run. `alive`: asked every half minute while the work's card is open, false once the
     /// server no longer wants the work (its card was stopped, the chat is gone). `ended`: the work is over.
     struct Site {
-        let alive: (_ id: String) -> Bool
+        let alive: (_ work: BackgroundWork) -> Bool
         let ended: (_ id: String, _ how: Ended) -> Void
     }
 
@@ -49,9 +61,14 @@ final class LiveRun {
     /// how the reply being written is told its end (the first reply: the job that started the run)
     private var waiter: ((End) -> Void)?
     /// the card the server shows for the work, while there is one
-    private var episode: String?
+    private var episode: BackgroundWork?
+    private var registering = false
     /// the CLI is in a turn it started by itself (its work ended)
     private var selfTurn = false
+    /// One helper finished. Its automatic turn may run, but the card still belongs to the others.
+    private var intermediate = false
+    /// A user prompt waiting behind an automatic turn. The CLI must finish that turn first.
+    private var queued = 0
     /// the server said the work is not wanted while a reply was being written: the run ends with that reply
     private var unwanted = false
     private var closed = false
@@ -78,7 +95,7 @@ final class LiveRun {
     /// The reply being written; nil while the run is parked.
     var current: Turn? { locked { turn } }
     /// No reply is being written, and the run is still up.
-    var parked: Bool { locked { turn == nil && !closed } }
+    var parked: Bool { locked { turn == nil && !closed && !selfTurn } }
     /// Parked with nothing for the server to show and no turn of the CLI's own under way: nobody would be told when it ends.
     var unheld: Bool { locked { turn == nil && !closed && episode == nil && !selfTurn } }
 
@@ -95,10 +112,13 @@ final class LiveRun {
     /// in the chat stays up (true): the work is still running, or a reply has just read its result (the caller then
     /// ends the card quietly). False: nothing keeps the run. It is closed here, so no later reply takes it while its
     /// CLI is on its way out.
-    func turnEnded(_ end: End, session: String, background: [String]) -> Bool {
+    func turnEnded(_ end: End, session: String, background: [String: String]) -> Bool {
         cond.lock()
         if !session.isEmpty { self.session = session }
         selfTurn = false
+        intermediate = false
+        cond.broadcast()
+        updateTasksLocked(background)
         var told = end
         if case .success(var answer) = end {
             if waiter == nil {
@@ -109,17 +129,18 @@ final class LiveRun {
                     owed = [:]
                 }
                 if !background.isEmpty, episode == nil, !unwanted {
-                    let id = UUID().uuidString.lowercased()
-                    episode = id
-                    answer.background = BackgroundWork(id: id, tasks: background)
+                    episode = BackgroundWork(id: UUID().uuidString.lowercased(), running: background)
+                    registering = true
+                    answer.background = episode
                     if answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { answer.text = Self.silentStart }
                 }
                 told = .success(answer)
             }
         }
         // a turn that failed (a usage limit) keeps the run too while its work has a card: the work is not lost with the reply
-        let stays = episode != nil && !unwanted
+        let stays = (episode != nil || queued > 0) && !unwanted
         let tell = waiter
+        let registeringNow = registering
         waiter = nil
         turn = nil
         if !stays { closed = true }
@@ -128,22 +149,41 @@ final class LiveRun {
         if stays, !key.isEmpty { runs.add(self, session: key) }
         if !stays { runs.remove(self) }
         tell?(told)
+        if registeringNow { locked { registering = false } }
         return stays
+    }
+
+    private func updateTasksLocked(_ running: [String: String]) {
+        guard let old = episode else { return }
+        let next = BackgroundWork(id: old.id, running: running, revision: old.revision + 1)
+        if old.tasks != next.tasks || old.taskIds != next.taskIds { episode = next }
+    }
+
+    func tasksChanged(_ running: [String: String]) {
+        locked { updateTasksLocked(running) }
     }
 
     /// The CLI started a turn of its own: its background work ended. The server is told, ends the card and starts the
     /// chat's next reply, and that reply's job takes the turn. False: nobody took it within `timeout`.
     func woke(timeout: TimeInterval) -> Bool {
         cond.lock()
+        guard turn == nil, !closed else { cond.unlock(); return true }
         selfTurn = true
-        let ended = episode
+        if let work = episode, !work.taskIds.isEmpty {
+            // The CLI already starts its own continuation. Do not close the card, wait for a second
+            // request, or make the remaining helpers depend on the delivery of this notification.
+            intermediate = true
+            cond.unlock()
+            return true
+        }
+        let ended = episode?.id
         episode = nil
         cond.unlock()
         if let ended { site.ended(ended, .done) }
         cond.lock()
         defer { cond.unlock() }
         let deadline = Date().addingTimeInterval(timeout)
-        while turn == nil, !closed {
+        while turn == nil, queued == 0, !closed {
             if !cond.wait(until: deadline) { break }
         }
         return turn != nil
@@ -157,6 +197,25 @@ final class LiveRun {
         let done = DispatchSemaphore(value: 0)
         var end: End?
         cond.lock()
+        // A follow-up is never the recipient of an automatic turn. It can race the wake job,
+        // or even be the only one the server sends when the chat is already answering the user.
+        if selfTurn && (!wake || intermediate) {
+            queued += 1
+            cond.broadcast()
+            while selfTurn, !closed {
+                if !cond.wait(until: Date().addingTimeInterval(aliveEverySeconds)) {
+                    cond.unlock()
+                    let wanted = next.send("")
+                    cond.lock()
+                    if !wanted {
+                        queued -= 1
+                        cond.unlock()
+                        return .failure(ClaudeFailure(message: "the site stopped waiting", stopped: true))
+                    }
+                }
+            }
+            queued -= 1
+        }
         guard !closed, turn == nil else {
             cond.unlock()
             return nil
@@ -179,26 +238,22 @@ final class LiveRun {
     /// reply being written or not: a card nobody speaks for is taken for dead. Not wanted while a reply is being
     /// written: that reply is let finish, and the run ends with it.
     func stillWanted() -> Bool {
-        cond.lock()
-        guard let id = episode else {
-            cond.unlock()
+        guard let work = locked({ registering ? nil : episode }) else { return true }
+        if site.alive(work) { return true }
+        return locked {
+            // An old poll can return after its card has ended and the next one has opened.
+            guard episode?.id == work.id, !closed else { return true }
+            unwanted = true
+            guard turn != nil else { return false }
+            episode = nil
             return true
         }
-        let writing = turn != nil
-        cond.unlock()
-        if site.alive(id) { return true }
-        guard writing else { return false }
-        locked {
-            if episode == id { episode = nil }
-            unwanted = true
-        }
-        return true
     }
 
     /// The work is over without the CLI starting a turn: the card ends. See `Ended`.
     func endWork(_ how: Ended) {
         guard let id = locked({ () -> String? in
-            let id = episode
+            let id = episode?.id
             episode = nil
             return id
         }) else { return }
@@ -213,7 +268,7 @@ final class LiveRun {
         let tell = waiter
         waiter = nil
         turn = nil
-        let id = episode
+        let id = episode?.id
         episode = nil
         cond.broadcast()
         cond.unlock()
@@ -223,6 +278,61 @@ final class LiveRun {
         var stopped = false
         if case .failure(let error) = end, (error as? ClaudeFailure)?.stopped == true { stopped = true }
         site.ended(id, stopped ? .stopped : .failed("The run on this Mac ended"))
+    }
+}
+
+/// One terminal event per card. Retain it through a network outage or relaunch, scoped to the
+/// same server and sign-in. Only an acknowledgement or a removed card retires the event.
+final class BackgroundCompletions {
+    private let directory: URL
+    private let lock = NSLock()
+    private var pending: [String: LiveRun.Ended] = [:]
+    private var sending: Set<String> = []
+
+    init(work: URL, base: URL, token: String) {
+        directory = work.appendingPathComponent("background").appendingPathComponent(sha256Hex(base.absoluteString + "\n" + token))
+        for file in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+            guard UUID(uuidString: file.lastPathComponent) != nil, let data = try? Data(contentsOf: file),
+                  let how = try? JSONDecoder().decode(LiveRun.Ended.self, from: data) else { continue }
+            pending[file.lastPathComponent] = how
+        }
+    }
+
+    func record(_ id: String, _ how: LiveRun.Ended) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pending[id] == nil else { return }
+        pending[id] = how
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try JSONEncoder().encode(how).write(to: directory.appendingPathComponent(id), options: .atomic)
+        } catch {
+            AppLog.write("relay: could not save a completion for the next launch, retrying it while the app runs")
+        }
+    }
+
+    func deliver(_ post: (String, [String: Any]) -> Int?) {
+        lock.lock()
+        let batch = pending.filter { !sending.contains($0.key) }
+        sending.formUnion(batch.keys)
+        lock.unlock()
+        for (id, how) in batch {
+            var body: [String: Any] = ["eventId": id]
+            switch how {
+            case .done: break
+            case .quiet: body["quiet"] = true
+            case .failed(let why): body["error"] = why
+            case .stopped: body["stopped"] = true
+            }
+            let code = post(id, body)
+            lock.lock()
+            sending.remove(id)
+            if let code, (200..<300).contains(code) || code == 404 {
+                pending.removeValue(forKey: id)
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(id))
+            }
+            lock.unlock()
+        }
     }
 }
 

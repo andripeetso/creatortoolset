@@ -22,6 +22,11 @@ final class LiveRunTests: XCTestCase {
             out({"type": "result", "subtype": "error" if error else "success", "is_error": error, "result": text, "session_id": "s1"})
         def wake():
             time.sleep(0.4)
+            if MODE == "pair":
+                out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t2", "task_type": "local_bash", "description": "render /private/video"}]})
+                out({"type": "system", "subtype": "init", "session_id": "s1"})
+                answer("First helper finished")
+                time.sleep(0.4)
             out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
             out({"type": "system", "subtype": "init", "session_id": "s1"})
             answer("FINISHED")
@@ -38,9 +43,12 @@ final class LiveRunTests: XCTestCase {
                 out({"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "result": "", "origin": {"kind": "task-notification"}, "session_id": "s1"})
                 out({"type": "system", "subtype": "init", "session_id": "s1"})
             if n == 1:
-                out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1", "description": "Render the cut"}]})
+                tasks = [{"task_id": "t1", "task_type": "local_agent", "description": "Render the cut"}]
+                if MODE == "pair":
+                    tasks.insert(0, {"task_id": "t2", "task_type": "local_bash", "description": "render /private/video"})
+                out({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks})
                 answer("" if MODE == "mute" else "STARTED")
-                if MODE in ("wake", "cut"):
+                if MODE in ("wake", "cut", "pair"):
                     threading.Thread(target=wake).start()
             elif MODE == "hang":
                 out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "working"}}})
@@ -68,6 +76,7 @@ final class LiveRunTests: XCTestCase {
         var told: [LiveRun.Ended] = []
         var wanted = true
         var asked = 0
+        var snapshots: [BackgroundWork] = []
         var woke: LiveRun.End?
         let wokeEnd: XCTestExpectation
         /// whether the run was still to be found the moment its last reply ended
@@ -102,9 +111,10 @@ final class LiveRunTests: XCTestCase {
         let lock = NSLock()
         var firstEnd: LiveRun.End?
         let turn = quietTurn
-        let live = LiveRun(runs: runs, site: LiveRun.Site(alive: { _ in
+        let live = LiveRun(runs: runs, site: LiveRun.Site(alive: { work in
             server.with { s -> Bool in
                 s.asked += 1
+                s.snapshots.append(work)
                 return s.wanted
             }
         }, ended: { _, how in
@@ -152,7 +162,7 @@ final class LiveRunTests: XCTestCase {
         wait(for: [run.first], timeout: 10)
         let first = try XCTUnwrap(run.firstEnd()).get()
         XCTAssertEqual(first.text, "STARTED")
-        XCTAssertEqual(first.background?.tasks, ["Render the cut"])
+        XCTAssertEqual(first.background?.tasks, ["Helper"])
         XCTAssertNotNil(run.runs.find("s1"), "the run is kept for the work it left running")
 
         wait(for: [run.server.wokeEnd, run.exited], timeout: 10)
@@ -185,6 +195,122 @@ final class LiveRunTests: XCTestCase {
         let heard = try String(contentsOf: run.heard, encoding: .utf8)
         XCTAssertEqual(heard.split(separator: "\n").count, 2)
         XCTAssertTrue(heard.contains("how is it going?"))
+    }
+
+    func testFirstHelperEndingDoesNotEndTheCardOrTakeTheOtherHelperWithIt() throws {
+        let run = try start("pair")
+        wait(for: [run.first, run.server.wokeEnd, run.exited], timeout: 10)
+        let card = try XCTUnwrap(run.firstEnd()).get().background
+        XCTAssertEqual(card?.taskIds, ["t1", "t2"])
+        XCTAssertEqual(card?.tasks, ["Helper", "Background command"])
+        let snapshot = try XCTUnwrap(run.server.with { $0.snapshots.first { $0.taskIds == ["t2"] } })
+        XCTAssertEqual(snapshot.id, card?.id)
+        XCTAssertEqual(snapshot.revision, 1)
+        XCTAssertEqual(run.server.with { $0.told }, [.done])
+        let answer = try XCTUnwrap(run.server.with { $0.woke }).get()
+        XCTAssertEqual(answer.text, "FINISHED")
+        XCTAssertEqual(answer.usage["input"] as? Int, 2)
+        XCTAssertEqual(try lines(run.heard), 1)
+    }
+
+    func testHelperDeltasAndResultsDoNotReplaceChatText() {
+        var stream = ClaudeStream(cwd: "")
+        let start = #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Making"}}}"#
+        XCTAssertEqual(stream.feed(start), [.text("Making")])
+        XCTAssertEqual(stream.feed(#"{"type":"stream_event","parent_tool_use_id":"other","event":{"type":"message_start"}}"#), [])
+        XCTAssertEqual(stream.feed(#"{"type":"stream_event","parent_tool_use_id":"other","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"internal"}}}"#), [])
+        XCTAssertEqual(stream.feed(#"{"type":"result","parent_tool_use_id":"other","result":"helper finished"}"#), [])
+        XCTAssertEqual(stream.text, "Making")
+        XCTAssertNil(stream.result)
+    }
+
+    func testCompletionSurvivesLostAcknowledgementAndRestartOfOnlyItsOwnSignIn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = try XCTUnwrap(URL(string: "https://example.invalid"))
+        func events(_ account: String = "first") -> BackgroundCompletions {
+            BackgroundCompletions(work: root, base: base, token: account)
+        }
+        let id = UUID().uuidString.lowercased()
+        let initial = events()
+        initial.record(id, .quiet)
+        var attempts: [String] = []
+        initial.deliver { sent, body in
+            XCTAssertEqual(body["eventId"] as? String, sent)
+            XCTAssertEqual(body["quiet"] as? Bool, true)
+            attempts.append(sent)
+            return nil
+        }
+        events("other").deliver { _, _ in XCTFail("wrong sign-in"); return 200 }
+        let restored = events()
+        restored.deliver { sent, body in
+            XCTAssertEqual(body["eventId"] as? String, id)
+            XCTAssertEqual(body["quiet"] as? Bool, true)
+            XCTAssertNil(body["stopped"])
+            attempts.append(sent)
+            return 200
+        }
+        XCTAssertEqual(attempts, [id, id])
+        restored.record(UUID().uuidString.lowercased(), .stopped)
+        restored.deliver { _, body in
+            XCTAssertEqual(body["stopped"] as? Bool, true)
+            XCTAssertNil(body["quiet"])
+            return 404
+        }
+        events().deliver { _, _ in XCTFail("already acknowledged"); return 200 }
+    }
+
+    func testLateHeartbeatCannotUndoAStopOrEndTheSameWorkTwice() {
+        var ended: [LiveRun.Ended] = []
+        weak var current: LiveRun?
+        let site = LiveRun.Site(alive: { _ in
+            current?.endWork(.stopped)   // while the request is on the wire
+            return false
+        }, ended: { _, how in ended.append(how) })
+        let live = LiveRun(runs: LiveRuns(), site: site, first: quietTurn, report: { _ in })
+        current = live
+        let answer = ClaudeAnswer(text: "ok", usage: [:], session: "s1", state: "")
+        XCTAssertTrue(live.turnEnded(.success(answer), session: "s1", background: ["t1": "Helper"]))
+        XCTAssertTrue(live.stillWanted(), "the expired heartbeat cannot stop a later reply")
+        live.close(.success(answer))
+        XCTAssertEqual(ended, [.stopped])
+    }
+
+    func testUserMessageRacingAMissedWakeGetsItsOwnAnswer() {
+        let runs = LiveRuns()
+        let sent = expectation(description: "the user prompt was finally sent")
+        let answered = expectation(description: "the user gets a reply")
+        let turn = quietTurn
+        let site = LiveRun.Site(alive: { _ in true }, ended: { _, how in
+            XCTAssertEqual(how, .done)
+            // The server starts a user's follow-up instead of sending the automatic wake.
+            DispatchQueue.global().async {
+                let received = runs.find("s1")?.take(turn, prompt: userMessageLine("status?"))
+                XCTAssertEqual(try? received?.get().text, "Your answer")
+                answered.fulfill()
+            }
+        })
+        let live = LiveRun(runs: runs, site: site, first: quietTurn, report: { _ in })
+        func answer(_ text: String) -> LiveRun.End {
+            .success(ClaudeAnswer(text: text, usage: [:], session: "s1", state: ""))
+        }
+        live.write = { data in
+            XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("status?"))
+            sent.fulfill()
+        }
+        XCTAssertTrue(live.turnEnded(answer("Started"), session: "s1", background: ["t1": "Helper"]))
+        live.tasksChanged([:])
+        XCTAssertFalse(live.woke(timeout: 5))
+        XCTAssertTrue(live.turnEnded(answer("Automatic turn"), session: "s1", background: [:]))
+        wait(for: [sent], timeout: 5)
+        XCTAssertFalse(live.turnEnded(answer("Your answer"), session: "s1", background: [:]))
+        wait(for: [answered], timeout: 5)
+    }
+
+    func testProgressNeverTakesTheCommandOrPathFromAToolArgument() {
+        XCTAssertEqual(RelayRunner.progressLabel("Command: printenv"), "Running a command")
+        XCTAssertEqual(RelayRunner.progressLabel("Read /outside/notes"), "Reading a file")
+        XCTAssertEqual(RelayRunner.progressLabel("Unknown command with a private path"), "Using a tool")
     }
 
     func testAReplyThatFailsDoesNotTakeTheWorkWithIt() throws {
@@ -241,7 +367,7 @@ final class LiveRunTests: XCTestCase {
         // read as the answer, the notice's line ended the reply with no words and the run with it
         let first = try XCTUnwrap(run.firstEnd()).get()
         XCTAssertEqual(first.text, "STARTED")
-        XCTAssertEqual(first.background?.tasks, ["Render the cut"], "the work the reply started again is kept")
+        XCTAssertEqual(first.background?.tasks, ["Helper"], "the work the reply started again is kept")
         wait(for: [run.server.wokeEnd, run.exited], timeout: 10)
         XCTAssertEqual(try XCTUnwrap(run.server.with { $0.woke }).get().text, "FINISHED")
     }
@@ -252,8 +378,8 @@ final class LiveRunTests: XCTestCase {
         func answer(_ input: Int, _ cost: Double) -> LiveRun.End {
             .success(ClaudeAnswer(text: "ok", usage: ["input": input, "output": 0, "cache_read": 0, "cache_write": 0, "cost_usd": cost], session: "s1", state: ""))
         }
-        XCTAssertTrue(live.turnEnded(answer(1, 0.1), session: "s1", background: ["Render the cut"]))
-        XCTAssertTrue(live.turnEnded(answer(5, 0.5), session: "s1", background: ["Render the cut"]))   // a turn of the CLI's own, with no reply to carry it
+        XCTAssertTrue(live.turnEnded(answer(1, 0.1), session: "s1", background: ["task": "Render the cut"]))
+        XCTAssertTrue(live.turnEnded(answer(5, 0.5), session: "s1", background: ["task": "Render the cut"]))   // a turn of the CLI's own, with no reply to carry it
         let heard = expectation(description: "the next reply ends")
         let lock = NSLock()
         var end: LiveRun.End?
@@ -266,7 +392,7 @@ final class LiveRunTests: XCTestCase {
             heard.fulfill()
         }
         while live.parked { Thread.sleep(forTimeInterval: 0.01) }
-        _ = live.turnEnded(answer(2, 0.25), session: "s1", background: [])
+        _ = live.turnEnded(answer(2, 0.25), session: "s1", background: [:])
         wait(for: [heard], timeout: 5)
         lock.lock()
         let usage = try XCTUnwrap(end).get().usage
@@ -278,7 +404,7 @@ final class LiveRunTests: XCTestCase {
     func testAReplyThatMayNotAskQuestionsStillTakesTheKeptRun() throws {
         let runs = LiveRuns()
         let live = LiveRun(runs: runs, site: LiveRun.Site(alive: { _ in true }, ended: { _, _ in }), first: quietTurn, report: { _ in })
-        XCTAssertTrue(live.turnEnded(.success(ClaudeAnswer(text: "ok", usage: [:], session: "s1", state: "")), session: "s1", background: ["Render the cut"]))
+        XCTAssertTrue(live.turnEnded(.success(ClaudeAnswer(text: "ok", usage: [:], session: "s1", state: "")), session: "s1", background: ["task": "Render the cut"]))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("live-run-opts-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         func found(_ json: String) throws -> LiveRun? {

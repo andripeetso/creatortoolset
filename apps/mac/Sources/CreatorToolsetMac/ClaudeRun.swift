@@ -895,6 +895,8 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
         while !state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil }) {
             Thread.sleep(forTimeInterval: sendEverySeconds)
             if state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil }) { break }
+            let recipient = live?.current
+            if live != nil && recipient == nil { continue }
             let shown = state.with { s -> String? in
                 if let rest = s.unsent {
                     guard Date().timeIntervalSince(s.lastText) > sendEverySeconds else { return nil }
@@ -907,8 +909,11 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                 s.lastSend = Date()
                 return folder && !looksLikeJSON(s.stream.text) ? "" : s.stream.text
             }
-            guard let shown else { continue }
-            if !sendNow(shown) { stopProcess(nil, false) }
+            guard let shown, recipient?.id == live?.current?.id else { continue }
+            // A late response from the previous reply must never stop the next one.
+            if !(recipient?.send(shown) ?? send(shown)), recipient?.id == live?.current?.id {
+                stopProcess(nil, false)
+            }
         }
     }
     alive.start()
@@ -929,10 +934,13 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
             while let newline = buffer.firstIndex(of: 0x0A) {
                 let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
                 buffer.removeSubrange(buffer.startIndex...newline)
+                var changed: [String: String]?
                 let updates = state.with { s -> [StreamUpdate] in
                     s.lastActivityAt = Date()
                     trackRawStreamLine(line, sawTool: &s.sawTool, inFlightTools: &s.inFlightTools)
+                    let before = s.stream.background
                     let out = s.stream.feed(line)
+                    if before != s.stream.background { changed = s.stream.background }
                     for u in out {
                         switch u {
                         case .text(let t) where !t.isEmpty:
@@ -944,6 +952,10 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                         }
                     }
                     return out
+                }
+                if let changed, let live {
+                    live.tasksChanged(changed)
+                    state.with { $0.askedAlive = .distantPast }
                 }
                 for update in updates {
                     switch update {
@@ -975,16 +987,18 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                             break
                         }
                         // work still running in the background keeps the run: the reply ends, the CLI does not
-                        let (ended, running) = state.with { s in (s.stream, Array(s.stream.background.values)) }
+                        let (ended, running) = state.with { s in (s.stream, s.stream.background) }
                         let end = LiveRun.End { try turnAnswer(ended) }
+                        let heard = live.current != nil
                         if live.turnEnded(end, session: (try? end.get())?.session ?? "", background: running) {
                             state.with { s in
                                 s.stream.newTurn()
                                 s.inFlightTools.removeAll()
-                                s.askedAlive = Date()
+                                s.lastText = .distantPast
+                                s.askedAlive = heard ? Date() : .distantPast
                                 // nothing runs any more though its card is open: this reply read the result itself
                                 s.settleAt = running.isEmpty ? Date().addingTimeInterval(min(5, watchdog.settleTime)) : nil
-                                s.settleQuiet = running.isEmpty
+                                s.settleQuiet = heard && running.isEmpty
                             }
                         } else {
                             stdin.close()

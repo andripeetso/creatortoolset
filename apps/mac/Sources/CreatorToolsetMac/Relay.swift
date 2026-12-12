@@ -197,6 +197,7 @@ final class RelayRunner {
     private let home: URL
     /// relayFolder(for:localData:): Workshop session folders and the blob cache
     private let work: URL
+    private let completions: BackgroundCompletions
     private let slots = DispatchSemaphore(value: RelayRunner.slotCount)
     private let lock = NSLock()
     private var stopped = false
@@ -239,6 +240,7 @@ final class RelayRunner {
         consent = Consent(host: [base.host, base.port.map(String.init)].compactMap { $0 }.joined(separator: ":"), isLocalServer: isLocalServer, prompt: prompt)
         self.home = home
         self.work = work
+        completions = BackgroundCompletions(work: work, base: base, token: token)
         self.onStatus = onStatus
         self.onRevoked = onRevoked
         self.onWork = onWork
@@ -332,6 +334,7 @@ final class RelayRunner {
     func serve() {
         var pollFailed = false   // a poll's error clears once a poll goes through again (the menu bar's problem dot)
         while !isStopped {
+            deliverCompletions()
             slots.wait()
             if takeAnnounce(), let step = claimStep(hinted: false) {
                 DispatchQueue.global(qos: .utility).async { [self] in runSteps(step) }   // runSteps() releases the slot
@@ -651,7 +654,7 @@ final class RelayRunner {
             switch end {
             case .success(let answer):
                 var body: [String: Any] = ["text": answer.text, "usage": answer.usage, "session_id": answer.session, "session_state": answer.state]
-                if let work = answer.background { body["background"] = ["id": work.id, "tasks": work.tasks] }
+                if let work = answer.background { body["background"] = work.body }
                 _ = try? api.call("POST", "\(base)/done", body, tries: 4)
                 publish { $0.running -= 1; $0.lastDone = options.map { self.doneLine($0, answer) } ?? $0.lastDone; $0.lastError = nil }
             case .failure(let error):
@@ -692,7 +695,7 @@ final class RelayRunner {
                 guard let reply = try? api.call("POST", "\(base)/text", ["text": text]) else { return true }
                 return reply.status != 404
             }, step: { [self] label in
-                _ = try? api.call("POST", "\(base)/step", ["label": String(label.prefix(300))])
+                _ = try? api.call("POST", "\(base)/step", ["label": Self.progressLabel(label)])
             }, ask: { [self] question in
                 // answered on this Mac unless this Mac let the server's chat answer them (asked once per server)
                 if !consent.chatAnswers() {
@@ -717,19 +720,13 @@ final class RelayRunner {
                 }
             }
             // only a turn whose stdin stays open (asks) can be kept past its reply
-            let live = opts.driver == "claude" && req.asks ? LiveRun(runs: liveRuns, site: LiveRun.Site(alive: { [self] id in
+            let live = opts.driver == "claude" && req.asks ? LiveRun(runs: liveRuns, site: LiveRun.Site(alive: { [self] work in
                 // a blip is not a no: only the server saying the work is not wanted (404) stops it
-                guard !isStopped, let reply = try? api.call("POST", "/api/devices/relay/background/\(id)/alive", tries: 1, timeout: 20) else { return !isStopped }
+                guard !isStopped, let reply = try? api.call("POST", "/api/devices/relay/background/\(work.id)/alive", work.body, tries: 1, timeout: 20) else { return !isStopped }
                 return reply.status != 404
             }, ended: { [self] id, how in
-                let body: [String: Any]
-                switch how {
-                case .done: body = [:]
-                case .quiet: body = ["quiet": true]
-                case .failed(let why): body = ["error": why]
-                case .stopped: body = ["stopped": true]
-                }
-                _ = try? api.call("POST", "/api/devices/relay/background/\(id)/ended", body, tries: 4)
+                completions.record(id, how)
+                deliverCompletions()
             }), first: turn, report: report) : nil
             report(.success(try runAnswer(req, opts, cli: cli, work: work, send: turn.send, step: turn.step, ask: turn.ask, live: live)))
         } catch {
@@ -739,6 +736,28 @@ final class RelayRunner {
 
     /// The chats' runs kept past their replies for work their AI left running, by CLI session (LiveRun).
     private let liveRuns = LiveRuns()
+
+    private func deliverCompletions() {
+        DispatchQueue.global(qos: .utility).async { [self] in
+            completions.deliver { id, body in
+                guard !isStopped else { return nil }
+                return try? api.call("POST", "/api/devices/relay/background/\(id)/ended", body, timeout: 20).status
+            }
+        }
+    }
+
+    /// Tool arguments belong to the permission question. Progress is kept in the chat history.
+    static func progressLabel(_ label: String) -> String {
+        if label == "Thinking" { return label }
+        if label.hasPrefix("Command:") { return "Running a command" }
+        if label.hasPrefix("Read http") { return "Reading a page" }
+        if label.hasPrefix("Read ") { return "Reading a file" }
+        if label.hasPrefix("Write ") { return "Writing a file" }
+        if label.hasPrefix("Edit ") { return "Editing a file" }
+        if label.hasPrefix("Searched the web") { return "Searching the web" }
+        if label.hasPrefix("Searched ") || label.hasPrefix("Looked for ") { return "Searching files" }
+        return "Using a tool"
+    }
 
     private func doneLine(_ opts: RelayOptions, _ answer: ClaudeAnswer) -> String {
         let cost = number(answer.usage["cost_usd"])

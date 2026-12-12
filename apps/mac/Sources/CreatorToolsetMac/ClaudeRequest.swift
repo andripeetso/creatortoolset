@@ -551,14 +551,14 @@ struct ClaudeStream: RunStream {
         var updates: [StreamUpdate] = []
         switch obj["type"] as? String {
         case "stream_event":
+            // The CLI can interleave another agent's events with the parent message.
+            guard isTopLevel else { break }
             let event = obj["event"] as? [String: Any] ?? [:]
             if event["type"] as? String == "message_start" {
                 if !text.isEmpty { said.append(text) }
                 text = ""   // a new message: the answer falls back to its text alone
-                if isTopLevel {
-                    let ctx = Self.contextTokens((event["message"] as? [String: Any])?["usage"] as? [String: Any])
-                    if ctx > 0 { lastContextTokens = ctx }
-                }
+                let ctx = Self.contextTokens((event["message"] as? [String: Any])?["usage"] as? [String: Any])
+                if ctx > 0 { lastContextTokens = ctx }
             }
             if afterTool, (event["content_block"] as? [String: Any])?["type"] as? String == "thinking" {
                 afterTool = false
@@ -575,10 +575,9 @@ struct ClaudeStream: RunStream {
             let id = msg["id"] as? String ?? ""
             let usage = msg["usage"] as? [String: Any]
             seen[id] = (usage?.isEmpty == false ? usage : nil) ?? seen[id] ?? [:]
-            if isTopLevel {
-                let ctx = Self.contextTokens(usage)
-                if ctx > 0 { lastContextTokens = ctx }
-            }
+            guard isTopLevel else { break }
+            let ctx = Self.contextTokens(usage)
+            if ctx > 0 { lastContextTokens = ctx }
             for block in msg["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
                 let label = toolStep(block, cwd: cwd)
                 if !label.isEmpty {
@@ -587,6 +586,7 @@ struct ClaudeStream: RunStream {
                 }
             }
         case "result":
+            guard isTopLevel else { break }
             // a session reopened after its background work was cut off: the CLI notes that in a turn of its own, which
             // asks no model and says nothing, before the turn that answers. Read as the answer, it ended the reply
             // with no words and the run with it
@@ -609,7 +609,12 @@ struct ClaudeStream: RunStream {
                 var running: [String: String] = [:]
                 for task in obj["tasks"] as? [[String: Any]] ?? [] {
                     guard let id = task["task_id"] as? String, !id.isEmpty else { continue }
-                    running[id] = task["description"] as? String ?? ""
+                    // A description can be an entire shell command, including local paths and credentials.
+                    switch task["task_type"] as? String {
+                    case "local_agent": running[id] = "Helper"
+                    case "local_bash": running[id] = "Background command"
+                    default: running[id] = "Background work"
+                    }
                 }
                 background = running
             default:
