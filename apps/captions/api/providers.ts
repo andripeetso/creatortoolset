@@ -148,9 +148,9 @@ providersApp.put("/own", async (c) => {
 
 /**
  * One line through the instance's device, like the status check on the Mac: does it answer, with what model, how fast.
- * Kept on the instance as its `lastCheck`. Settings → Providers and setup's Connect both run this.
+ * Settings keeps the result on the instance. Setup saves a passing check with the new connection.
  */
-export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null): Promise<ProviderCheck> {
+export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null, { save = true } = {}): Promise<ProviderCheck> {
   const device = inst.device ?? "";
   const models = inst.model === undefined && s?.default.instance !== inst.id
     ? await liveModelsFor(inst, { allowServerLocal: scope === "workspace" || findAdmin(scope) })
@@ -174,7 +174,7 @@ export async function checkInstance(scope: Scope, inst: ProviderInstance, s: Pro
         ? { ok: true, ms: Date.now() - started, model, note: limitLine(error), at: Date.now() }
         : { ok: false, ms: Date.now() - started, model, error, at: Date.now() };
   }
-  await recordCheck(`${scope}:${inst.id}`, check, inst, selection);
+  if (save) await recordCheck(`${scope}:${inst.id}`, check, { login: inst, tested: selection });
   return check;
 }
 

@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
+  addInstanceTo,
   DEFAULT_SETTINGS,
   DRIVER_MODELS,
   DRIVERS,
@@ -80,9 +82,9 @@ const readJson = <T>(file: string): T | null => {
 
 // Serialize the read/modify/write as well as the rename. A late result must see any earlier Settings save.
 let writes: Promise<void> = Promise.resolve();
-function queueWrite(change: () => Promise<void>): Promise<void> {
+function queueWrite<T>(change: () => Promise<T>): Promise<T> {
   const run = writes.then(change);
-  writes = run.catch(() => {});
+  writes = run.then(() => {}, () => {});
   return run;
 }
 
@@ -155,6 +157,27 @@ async function persistSettings(s: ProviderSettings, scope: Scope): Promise<void>
   for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`) && !keptIds.has(k.slice(scope.length + 1))) delete checks[k];
 }
 
+// Keep the tested model and plan notice across restarts. The reply and error stay in memory.
+function savedCheck({ ok, at, ms, model, note }: ProviderCheck) {
+  return { ok, at, ms, model, ...(note ? { note: note.slice(0, 200) } : {}) };
+}
+
+/** Setup can take a while to test a login. Merge it into the latest set only if that provider is still wanted. */
+export function saveConnection(username: string, before: ProviderSettings | null, inst: ProviderInstance, selection: Selection, check: ProviderCheck): Promise<boolean> {
+  return queueWrite(async () => {
+    const current = ownSettings(username);
+    const target = (s: ProviderSettings | null) => s?.instances.find((i) => i.id === inst.id);
+    const pick = (s: ProviderSettings | null) => s?.default.instance === inst.id ? s.default : undefined;
+    if (!isDeepStrictEqual(target(before), target(current)) || !isDeepStrictEqual(pick(before), pick(current))) return false;
+
+    const next = addInstanceTo(current, { ...inst, lastCheck: savedCheck(check) });
+    if (!current?.default.instance && selection.instance === inst.id) next.default = selection;
+    await persistSettings(next, username);
+    checks[`${username}:${inst.id}`] = check;
+    return true;
+  });
+}
+
 /** Saves per-workspace shared provider settings (`ws:<workspaceId>`). */
 export const saveWorkspaceSettings = (workspaceId: string, s: ProviderSettings): Promise<void> => saveSettings(s, workspaceScope(workspaceId));
 
@@ -193,14 +216,12 @@ type CheckedLogin = Pick<ProviderInstance, "device" | "driver" | "home" | "model
  */
 export async function noteCallOutcome(scope: Scope, instance: string, ok: boolean, error?: string, note?: string, run?: CheckedLogin): Promise<void> {
   const key = `${scope}:${instance}`;
-  const savedCheck = (scope === "workspace" ? providerSettings() : savedFor(scope))?.instances.find((i) => i.id === instance)?.lastCheck;
-  const prev = checks[key] ?? savedCheck;
-  const sameResult = prev?.ok === ok && prev.model === run?.model && (prev.note ?? "") === (note ?? "") && (ok || (checks[key]?.error ?? "") === (error ?? "").slice(0, 300));
-  if (prev && sameResult && Date.now() - prev.at < NOTE_MS) return;
-  await recordCheck(key, { ok, ms: 0, at: Date.now(), model: run?.model, ...(error ? { error: error.slice(0, 300) } : {}), ...(note ? { note } : {}) }, run);
+  const result = { ok, ms: 0, at: Date.now(), model: run?.model, ...(error ? { error: error.slice(0, 300) } : {}), ...(note ? { note } : {}) };
+  await recordCheck(key, result, { login: run, fromCall: true });
 }
 /** Keeps a check (Settings shows it) and, on the instance it was for, its `lastCheck` (kept across restarts). */
-export function recordCheck(key: string, c: ProviderCheck, login?: CheckedLogin, tested?: Omit<Selection, "instance">): Promise<void> {
+export function recordCheck(key: string, c: ProviderCheck, options: { login?: CheckedLogin; tested?: Omit<Selection, "instance">; fromCall?: boolean } = {}): Promise<void> {
+  const { login, tested, fromCall } = options;
   return queueWrite(async () => {
     const at = key.lastIndexOf(":");
     const scope: Scope = at < 0 ? "workspace" : key.slice(0, at);
@@ -215,10 +236,16 @@ export function recordCheck(key: string, c: ProviderCheck, login?: CheckedLogin,
       if (tested.model !== selected.model || tested.effort !== selected.effort || tested.mode !== selected.mode) return;
     }
     const was = current.lastCheck;
-    const lastCheck = { ok: c.ok, at: c.at, ms: c.ms, model: c.model, ...(c.note ? { note: c.note.slice(0, 200) } : {}) };
+    if (fromCall) {
+      // Compare with the preceding queued result, including a failure still being written when this call finished.
+      const prev = checks[key] ?? was;
+      if (prev && c.at - prev.at < NOTE_MS && prev.ok === c.ok && prev.model === c.model &&
+          prev.note === c.note && (c.ok || checks[key]?.error === c.error)) return;
+    }
+    const lastCheck = savedCheck(c);
     const instances = s.instances.map((i) => i.id === id ? { ...i, lastCheck } : i);
-    checks[key] = c;
     await persistSettings({ ...s, instances }, scope);
+    checks[key] = c;
     // Refresh Settings, setup and Home only for a change in model, availability or plan limit.
     if (was?.ok === c.ok && was.model === c.model && (was.note ?? "") === (c.note ?? "")) return;
     if (scope === "workspace" || WS_SCOPE_RE.test(scope)) announceAdmins("providers");

@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProvidersView } from "@contracts/providers";
+import type { ProviderInstance, ProvidersView } from "@contracts/providers";
 import { useAuth } from "@/lib/auth";
 import { clearLocalCache, putCached } from "@/lib/local-cache";
 import { formatInstallProgress, ProvidersSection, shortVersion } from "./ProvidersSection";
@@ -276,6 +276,32 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
       root!.render(createElement(MemoryRouter, {}, createElement(ProvidersSection, { sub: "work" })));
     });
   }
+
+  it("can reorder a full catalog and replace a favorite at the limit", async () => {
+    const models = Array.from({ length: 200 }, (_, i) => `m${i}`);
+    const work: ProviderInstance = {
+      id: "work", driver: "opencode", name: "Work", enabled: true, device: mac.id,
+      customModels: ["custom"], favoriteModels: models.slice(0, 50),
+    };
+    const settings = { instances: [work], default: { instance: "work", model: "m0", effort: "high" }, jobs: {} };
+    const view = {
+      workspace: { settings, editable: true }, own: null, using: "workspace",
+      devices: [{ ...mac, report: { at: 1, drivers: [{ driver: work.driver, installed: true }], homes: [] } }],
+      checks: { "workspace:work": { ok: true, at: 2, ms: 1, model: "m0" } },
+      models: { "workspace:work": [...models, "custom"] }, usage: [], limits: [],
+    };
+    await renderWork(view);
+    const button = (label: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    const saved = () => view.workspace.settings.instances[0]!;
+    await act(async () => { button("Move m0 down").click(); });
+    expect(saved().modelOrder).toHaveLength(201);
+    expect(saved().modelOrder?.slice(0, 2)).toEqual(["m1", "m0"]);
+    expect(button("Favorite m50").disabled).toBe(true);
+    await act(async () => { button("Remove m0 from favorites").click(); });
+    expect(button("Favorite m50").disabled).toBe(false);
+    await act(async () => { button("Favorite m50").click(); });
+    expect(saved().favoriteModels).toEqual(models.slice(1, 51));
+  });
 
   it("clears the provider's mode when the default picker returns to Default", async () => {
     const work = { id: "work", driver: "opencode", name: "Work", enabled: true, device: mac.id, mode: "plan" };

@@ -15,18 +15,17 @@ process.env.APP_SECRET = "test-secret";
 process.env.CODEX_HOME = path.join(root, "codex");
 delete process.env.XDG_CONFIG_HOME; // a Linux test machine sets it: sign-ins are read from each test's own home
 
-// The Mac relay is not run here: the check's result is set per test, and it still goes through recordCheck.
-const mockCheck = vi.hoisted(() => ({ next: { ok: true, ms: 5, error: undefined as string | undefined, note: undefined as string | undefined } }));
-vi.mock("../providers", async () => {
-  const lib = await import("./providers");
-  return {
-    checkInstance: async (scope: string, inst: { id: string }) => {
-      const c = { ok: mockCheck.next.ok, ms: mockCheck.next.ms, model: "m", at: Date.now(), error: mockCheck.next.error, ...(mockCheck.next.note ? { note: mockCheck.next.note } : {}) } as ProviderCheck;
-      await lib.recordCheck(`${scope}:${inst.id}`, c);
-      return c;
-    },
-  };
-});
+// Setup saves passing checks itself. Only simulate the reply from the Mac.
+const mockCheck = vi.hoisted(() => ({
+  next: { ok: true, ms: 5, error: undefined as string | undefined, note: undefined as string | undefined },
+  during: vi.fn<() => Promise<void>>(),
+}));
+vi.mock("../providers", () => ({
+  checkInstance: async (): Promise<ProviderCheck> => {
+    await mockCheck.during();
+    return { ...mockCheck.next, model: "m", at: Date.now() };
+  },
+}));
 
 const { createUser, findUser } = await import("../users");
 const { pairDevice, touchDevice } = await import("./devices");
@@ -314,6 +313,31 @@ describe("connect your AI", () => {
     expect(s?.default).toEqual({ instance: "local-claude", model: "claude-opus-5-5", effort: "recommended" });
     expect(s?.instances[0]?.lastCheck).toMatchObject({ ok: true, ms: 7 });
     expect(connectedOwn("fay")).toBe(true);
+  });
+
+  it.each(["other", "local-claude"])("keeps %s saved in Settings while Connect waits for a reply", async (id) => {
+    const user = id === "other" ? "adding" : "changing";
+    createUser(user, "password1", { role: "user" });
+    const { device } = pairDevice(user, "Studio Mac");
+    touchDevice(device.id);
+    world(["claude"], (f, args) => args.join(" ") === "auth status --json" ? { stdout: claudeAuth(true) } : claudeVersion(f, args));
+    const saved = { id, driver: "claude" as const, name: "Work", enabled: true, device: device.id, home: "/Users/me/.claude-work" };
+    const selection = { instance: id, model: "work-model", effort: "high" as const };
+    mockCheck.next = { ok: true, ms: 7, error: undefined, note: undefined };
+    mockCheck.during.mockImplementationOnce(() => saveSettings({ instances: [saved], default: selection, jobs: {} }, user));
+
+    const result = await local.connectCli(user, "claude", home, device.id);
+    const set = ownSettings(user)!;
+    expect(set.default).toEqual(selection);
+    expect(set.instances[0]).toEqual(saved);
+    if (id === "other") {
+      expect(result.state).toBe("ready");
+      expect(set.instances[1]).toMatchObject({ id: "local-claude", lastCheck: { ok: true, model: "m" } });
+    } else {
+      expect(result.state).toBe("failed");
+      expect(set.instances).toHaveLength(1);
+      expect(connectedOwn(user)).toBe(false);
+    }
   });
 
   it("connects Codex as the app's AI the same way: a saved local-codex instance on the Mac, after a real check", async () => {

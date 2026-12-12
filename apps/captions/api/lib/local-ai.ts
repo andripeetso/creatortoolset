@@ -8,7 +8,7 @@ import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
 import { addInstanceTo, DRIVERS, EFFORTS, MAX_REPORTED_MODELS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
 import { checkInstance } from "../providers";
-import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveSettings } from "./providers";
+import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveConnection } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
 import { deviceOf, isOnline, listDevices } from "./devices";
 import { reportedPlan } from "./limits";
@@ -1345,7 +1345,8 @@ export async function connectCli(username: string, id: Driver, home = os.homedir
   const next = parseSettings(!cur?.default.instance && first ? { ...built, default: { ...built.default, model: first } } : built, username, { trustedFolder: true });
 
   // the check runs before anything is saved: a failed check leaves the saved set, its default included, as it was
-  const check = await checkInstance(username, inst, next);
+  const checked = next.instances.find((i) => i.id === instId)!;
+  const check = await checkInstance(username, checked, next, { save: false });
   if (!check.ok) {
     // today's models refuse an old Codex ("requires a newer version of Codex"): the page installs the current one and connects again
     if (id === "codex" && /requires a newer version|not supported when using Codex|model_not_found/i.test(check.error ?? ""))
@@ -1358,7 +1359,9 @@ export async function connectCli(username: string, id: Driver, home = os.homedir
     if (plain.state === "signin") return { state: "signin", signedIn: false, answered: false, message: plain.message, raw: check.error };
     return { state: plain.state === "plan" ? "plan" : "failed", signedIn: p.signedIn, answered: false, ms: check.ms, message: plain.message, raw: check.error };
   }
-  await saveSettings({ ...next, instances: next.instances.map((i) => (i.id === instId ? { ...i, lastCheck: { ok: true, at: check.at, ms: check.ms, model: check.model, ...(check.note ? { note: check.note } : {}) } } : i)) }, username);
+  if (!(await saveConnection(username, cur, checked, next.default, check))) {
+    return { state: "failed", signedIn: p.signedIn, answered: !check.note, ms: check.ms, message: "This provider changed during the test. Check its settings and try again." };
+  }
   // a plan at its limit is connected all the same: the message says when it resets
   return { state: "ready", signedIn: p.signedIn, answered: !check.note, ms: check.ms, ...(check.note ? { message: check.note } : {}) };
 }

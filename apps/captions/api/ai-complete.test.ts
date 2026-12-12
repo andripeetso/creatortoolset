@@ -300,13 +300,14 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
 
   beforeEach(async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    delete providerChecks()["workspace:claude_p"];
-    delete providerChecks()["workspace:codex_fb"];
     await saveSettings({
       instances: [claudeInst, codexInst],
       default: { instance: "claude_p", model: "claude-opus-5-5", effort: "xhigh" },
       jobs: {},
     });
+    // The save also waits for the previous test's queued call outcomes to finish.
+    delete providerChecks()["workspace:claude_p"];
+    delete providerChecks()["workspace:codex_fb"];
   });
 
   afterEach(() => {

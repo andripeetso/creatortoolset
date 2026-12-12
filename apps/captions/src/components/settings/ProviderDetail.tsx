@@ -463,6 +463,7 @@ function ProviderModelsManager({
   const customList = inst.customModels ?? [];
   const customSet = new Set(customList);
   const favSet = new Set(inst.favoriteModels ?? []);
+  const favoritesFull = favSet.size >= MAX_FAVORITE_MODELS;
   const hiddenSet = new Set((inst.hiddenModels ?? []).filter((m) => !customSet.has(m)));
   // Keep any starred model that temporarily dropped out of discovery so its star can still be cleared.
   const allIds = [...new Set([...models, ...customList, ...(inst.favoriteModels ?? [])])];
@@ -568,7 +569,10 @@ function ProviderModelsManager({
           </Button>
         )}
       </div>
-      <p className="text-xs text-muted-foreground">Select a model to use it. Switches show or hide models in menus.</p>
+      <p className="text-xs text-muted-foreground">
+        Select a model to use it. Switches show or hide models in menus.
+        {favoritesFull && " Remove a favorite to add another."}
+      </p>
       <div className="flex flex-wrap items-center gap-1.5">
         {showFilter ? (
           <label className="relative min-w-32 flex-1">
@@ -643,10 +647,10 @@ function ProviderModelsManager({
                     <button
                       type="button"
                       aria-label={isFav ? `Remove ${id} from favorites` : `Favorite ${id}`}
-                      disabled={!isFav && favSet.size >= MAX_FAVORITE_MODELS}
-                      title={isFav ? "Remove from favorites" : favSet.size >= MAX_FAVORITE_MODELS ? "Remove a favorite to add another" : "Add to favorites"}
+                      disabled={!isFav && favoritesFull}
+                      title={isFav ? "Remove from favorites" : favoritesFull ? "Remove a favorite to add another" : "Add to favorites"}
                       onClick={() => toggleFavorite(id)}
-                      className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                      className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
                     >
                       <Star className={cn("size-3.5", isFav && "fill-amber-400 text-amber-400")} />
                     </button>

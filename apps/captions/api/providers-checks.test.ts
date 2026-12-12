@@ -64,6 +64,29 @@ describe("a saved check outlives this process", () => {
   });
 });
 
+describe("calls completing close together", () => {
+  it("records recovery even if the previous failure is still being saved", async () => {
+    const inst = { id: "work", driver: "claude" as const, name: "Work", enabled: true, device: "mac-ana" };
+    await saveSettings({ instances: [inst], default: { instance: inst.id, model: "", effort: "high" }, jobs: {} }, "recover");
+    await noteCallOutcome("recover", inst.id, true);
+    await Promise.all([noteCallOutcome("recover", inst.id, false, "Timed out"), noteCallOutcome("recover", inst.id, true)]);
+    expect(providerChecks()["recover:work"]?.ok).toBe(true);
+    expect(ownSettings("recover")?.instances[0]?.lastCheck?.ok).toBe(true);
+  });
+
+  it.each(["replaced", "removed"])("ignores a late success after the login is %s", async (state) => {
+    const scope = "run_" + state;
+    const inst = { id: "work", driver: "claude" as const, name: "Work", enabled: true, device: "mac-ana" };
+    const settings: ProviderSettings = { instances: [inst], default: { instance: inst.id, model: "first", effort: "high" }, jobs: {} };
+    await saveSettings(settings, scope);
+    const instances = state === "removed" ? [] : [{ ...inst, home: "/Users/me/.claude-other" }];
+    await saveSettings({ ...settings, instances }, scope);
+    await noteCallOutcome(scope, inst.id, true, undefined, undefined, { ...inst, model: "first" });
+    expect(ownSettings(scope)?.instances).toEqual(instances);
+    expect(providerChecks()[`${scope}:${inst.id}`]).toBeUndefined();
+  });
+});
+
 describe("the team's AI", () => {
   // It belongs to no account: the admins are shown it (viewFor), so each of them hears when it starts or stops answering.
   it("tells every admin when its check changes, and nobody when the same result comes again", async () => {
