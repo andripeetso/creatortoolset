@@ -309,38 +309,41 @@ export interface PolicyInferenceInput {
   framingPunch?: number;
 }
 
-/**
- * Infer a sensible default EditPolicy when the user or orchestrator did not pass an explicit policy.
- * Always yields to an explicit `policy` when provided.
- */
+function namedFormat(text: string): EditFormat | undefined {
+  if (/\b(documentary|mini[- ]?doc|docuseries|short film)\b/.test(text)) return "documentary";
+  if (/\b(visualizer|audio[- ]?reactive|waveform|spectrum|background video)\b/.test(text)) return "visualizer_graphic";
+  if (/\b(slideshow|photo essay|photo montage|gallery)\b/.test(text)) return "slideshow";
+  if (/\b(montage|recap|music video|hype|sizzle|beat[- ]?sync)\b/.test(text)) return "montage_music";
+  if (/\b(reels?|tiktok|shorts|youtube short)\b/.test(text)) return "short_talking";
+  if (/\b(video essay|deep dive)\b/.test(text)) return "youtube_long";
+  if (/\b(vlog|pov|day in the life|shopping trip|meta glasses)\b/.test(text)) return "vlog_pov";
+  if (/\b(screen ?record(?:ing)?s?|demo|walkthrough|tutorial|saas|screencast|product tour)\b/.test(text)) return "screen_demo";
+  if (/\b(podcast|interview|q&a|panel|fireside|conversation)\b/.test(text)) return "podcast_interview";
+}
+
+/** Prefer a named output over the source ("a reel from a documentary",
+ * "turn this interview into a tutorial"). Leave unclear briefs undecided
+ * for planning, even though the renderer needs a fallback. */
+export function suggestEditFormat(input: PolicyInferenceInput): EditFormat | undefined {
+  const brief = (input.brief ?? "").toLowerCase();
+  const name = (input.name ?? "").toLowerCase();
+  const output = brief.split(/\binto\b/).at(-1)!.split(/\b(?:from|using|with)\b/)[0]!;
+  const named = namedFormat(output) ?? namedFormat(brief) ?? namedFormat(name);
+  if (named) return named;
+
+  const text = `${brief} ${name}`;
+  if (/\btravel\b/.test(text)) return "vlog_pov";
+  if (input.stillRatio !== undefined && input.stillRatio >= 0.7) return "slideshow";
+  if (input.screenUiRatio !== undefined && input.screenUiRatio >= 0.5) return "screen_demo";
+  if (input.plan || (input.speechShare !== undefined && input.speechShare < 0.12 && input.hasSong)) return "montage_music";
+  if ((input.targetS && input.targetS >= 180) || /\b(youtube|long[- ]?form|essay)\b/.test(text)) return "youtube_long";
+  if ((input.targetS && input.targetS > 0 && input.targetS <= 95) || /\b(short|talking[- ]?head|hook)\b/.test(text)) return "short_talking";
+  if (input.portrait && (input.totalSourceDurationS ?? 0) <= 240) return "short_talking";
+  if (input.totalSourceDurationS && input.totalSourceDurationS >= 300) return "youtube_long";
+}
+
 export function inferEditPolicy(input: PolicyInferenceInput): EditPolicy {
-  const text = `${input.name ?? ""} ${input.brief ?? ""}`.toLowerCase();
-  let format: EditFormat = "custom";
-
-  if (/\b(visualizer|audio[- ]?reactive|waveform|spectrum|background video)\b/.test(text)) {
-    format = "visualizer_graphic";
-  } else if (/\b(slideshow|photo essay|photo montage|gallery)\b/.test(text) || (input.stillRatio !== undefined && input.stillRatio >= 0.7)) {
-    format = "slideshow";
-  } else if (/\b(screen ?record|demo|walkthrough|tutorial|saas|screencast|product tour)\b/.test(text) || (input.screenUiRatio !== undefined && input.screenUiRatio >= 0.5)) {
-    format = "screen_demo";
-  } else if (/\b(podcast|interview|q&a|panel|fireside|conversation)\b/.test(text)) {
-    format = "podcast_interview";
-  } else if (/\b(documentary|mini[- ]?doc|docuseries|short film)\b/.test(text)) {
-    format = "documentary";
-  } else if (/\b(vlog|pov|day in the life|travel|shopping trip|meta glasses)\b/.test(text)) {
-    format = "vlog_pov";
-  } else if (input.plan || /\b(montage|recap|music video|hype|sizzle|beat[- ]?sync)\b/.test(text) || (input.speechShare !== undefined && input.speechShare < 0.12 && input.hasSong)) {
-    format = "montage_music";
-  } else if ((input.targetS && input.targetS >= 180) || (input.totalSourceDurationS && input.totalSourceDurationS >= 300) || /\b(youtube|long[- ]?form|essay|deep dive)\b/.test(text)) {
-    format = "youtube_long";
-  } else if ((input.targetS && input.targetS > 0 && input.targetS <= 95) || /\b(reel|tiktok|short|shorts|talking[- ]?head|hook)\b/.test(text)) {
-    format = "short_talking";
-  } else if (input.portrait && (input.totalSourceDurationS ?? 0) <= 240) {
-    format = "short_talking";
-  } else {
-    format = "youtube_long";
-  }
-
+  const format = suggestEditFormat(input) ?? "youtube_long";
   const policy = defaultPolicyFor(format);
   if (format === "vlog_pov" && input.hasSeparateBrollFolder) {
     policy.brollPolicy = "ai_sparse";

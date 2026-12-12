@@ -5,9 +5,28 @@ import {
   inferEditPolicy,
   mergeEditPolicy,
   resolveEditPolicy,
+  suggestEditFormat,
 } from "./editor-policy";
 
 describe("editor-policy", () => {
+  it.each([
+    ["Make a YouTube documentary with an interview, a screen demo and gameplay", "documentary"],
+    ["A 20 second reel from a podcast interview", "short_talking"],
+    ["A YouTube video essay with a short interview", "youtube_long"],
+    ["Turn this documentary into YouTube Shorts", "short_talking"],
+    ["A tutorial using excerpts from a documentary", "screen_demo"],
+    ["A screen recording of the new app", "screen_demo"],
+  ])("prefers the requested output for %s", (brief, expected) => {
+    expect(suggestEditFormat({ brief })).toBe(expected);
+    expect(inferEditPolicy({ brief, name: "Interview", screenUiRatio: 0.8 }).format).toBe(expected);
+  });
+
+  it("keeps the render fallback out of planning when the goal is unclear", () => {
+    const brief = "Make this look good";
+    expect(suggestEditFormat({ brief })).toBeUndefined();
+    expect(inferEditPolicy({ brief }).format).toBe("youtube_long");
+  });
+
   it("defaultPolicyFor returns isolated deep clones for every EditFormat", () => {
     for (const format of EDIT_FORMATS) {
       const a = defaultPolicyFor(format);

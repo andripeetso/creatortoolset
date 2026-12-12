@@ -3,7 +3,7 @@ import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFee
 import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
 import { coverageOfPlan, coverageTool } from "./editor-coverage";
 import { timelineReplays } from "../editor/picture-use";
-import { HOUSE_RULES } from "../editor/house";
+import { houseRulesFor } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
 import type { SourceSound } from "../editor/sound";
 import { describeEdits } from "../../contracts/edit-summary";
@@ -589,7 +589,7 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       ...shownLines.map((l) => `- ${l.id} (${l.takes.length} takes) "${l.text.slice(0, 70)}"`),
     );
   }
-  out.push(HOUSE_RULES);
+  out.push(houseRulesFor(e.policy));
   return { view: out.join("\n") };
 }
 

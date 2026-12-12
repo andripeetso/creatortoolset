@@ -287,6 +287,14 @@ afterAll(() => {
 });
 
 describe.skipIf(rootReplaced)("Editor V2 + Agent Core E2E Suite", () => {
+  it("keeps the chosen output through creation and review even when the source is an interview", async () => {
+    const id = await createEditApi(["ver_talk1"], { brief: "Use the podcast interview", mode: "agent", policy: { format: "documentary" } });
+    expect(readEdit(id)!.policy?.format).toBe("documentary");
+    const result = await editorAgentTools.handlers.editor_view!({ edit: id }, realToolCtx()) as { view: string };
+    expect(result.view).toContain("Format defaults (documentary)");
+    expect(jobsOf(id)).toEqual([]);
+  });
+
   it("1. No rogue full script rebuild after feedback (rebuild: false) + patch + job drain; busy 409 guard", async () => {
     const id = await createEditApi(["ver_talk1"], { voice: { fx: "studio" } });
     const tl = makeTimeline({ clips: 3, clipLen: 30 });

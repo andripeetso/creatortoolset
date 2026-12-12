@@ -552,6 +552,7 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       try {
         const names = listToolsForSession({ includeAll: true }).map((t) => t.name);
         expect(names).not.toContain("sfx_add");
+        expect(names).toContain("editor_guide"); // planning needs no built-in editor routes
         expect(names).toContain("find_sound_effects");
       } finally {
         mountReplacedRoutes(new Hono(), []);

@@ -1,0 +1,42 @@
+import { describe, expect, it } from "vitest";
+import { EDIT_FORMATS, defaultPolicyFor } from "../../contracts/editor-policy";
+import { directorChecklistFor } from "../editor/house";
+import { annotationsOf, listToolsForSession } from "../mcp";
+import { guideFor } from "./editor-guide";
+
+describe("new video guidance", () => {
+  it("is available before an edit exists in both the assistant and external clients", () => {
+    for (const dock of [true, false]) {
+      expect(listToolsForSession({ dock }).some(t => t.name === "editor_guide")).toBe(true);
+    }
+    expect(annotationsOf("editor_guide")).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+  });
+
+  it("gives each format its own first decision and matches the director's review", () => {
+    const moves = EDIT_FORMATS.map(format => {
+      const guide = guideFor({ brief: "Follow my outline", format });
+      expect(guide.review).toBe(directorChecklistFor(defaultPolicyFor(format)));
+      return guide.first_move;
+    });
+    expect(new Set(moves).size).toBe(EDIT_FORMATS.length);
+  });
+
+  it("scales the work separately from the output format", () => {
+    const demo = { brief: "Screen tutorial" };
+    const simple = guideFor(demo);
+    expect(simple).toMatchObject({ format: "screen_demo", basis: "suggested" });
+    expect(simple.workflow).not.toContain("editor_coverage");
+    const staged = guideFor({ brief: "Screen tutorial in six chapters" });
+    expect(staged.workflow).toContain("editor_coverage");
+    expect(guideFor({ ...demo, passes: true }).workflow).toBe(staged.workflow);
+    expect(guideFor({ brief: "Documentary", passes: false }).workflow).toBe(simple.workflow);
+  });
+
+  it("recommends inspection for an unclear request and rejects malformed inputs", () => {
+    const brief = "Make it look good";
+    expect(guideFor({ brief })).toMatchObject({ format: null, basis: "unclear", first_move: expect.stringContaining("Inspect") });
+    for (const args of [{ brief: " " }, { brief, format: "invalid" }, { brief, target_s: -1 }, { brief, passes: "false" }]) {
+      expect(() => guideFor(args)).toThrow();
+    }
+  });
+});

@@ -255,6 +255,20 @@ describe("Creator Toolset as a remote MCP server", () => {
     ).toThrow("plug-in tinier: tool editor_list is already served");
   });
 
+  it("can plan without opening an edit and carry a format choice into a stopped agent edit", async () => {
+    const site = fakeSite({ "POST /api/editor": () => ({ id: "edit_tiny" }) });
+    const brief = "Use my podcast interview";
+    const guide = await callWith(site, "editor_guide", { brief, format: "documentary" });
+    expect(guide.value).toMatchObject({ basis: "selected", format: "documentary", first_move: expect.stringContaining("hardest claim") });
+    const args = { sources: ["v_a"], brief, mode: "agent", start: false };
+    expect((await callWith(site, "editor_create", { ...args, format: "unknown" })).error).toBe(true);
+    expect(site.hits).toHaveLength(0);
+    const edit = await callWith(site, "editor_create", { ...args, format: guide.value.format });
+    expect(edit.value).toMatchObject({ status: "made", note: expect.stringContaining("without starting") });
+    expect(site.hits).toHaveLength(1);
+    expect(site.hits[0]!.body).toMatchObject({ brief, mode: "agent", policy: { format: "documentary" } });
+  });
+
   // replaced (UNIFIED-PRD §4.7, §4.8): the edit is read once for the Downloads card; voice_make is gated on setup
   it("editor_create makes the edit from the takes and starts it at analyze; start=false only makes it", async () => {
     const site = fakeSite({ "POST /api/editor": () => ({ id: "edit_tiny" }), "POST /api/editor/edit_tiny/run": () => ({ ok: true }), "GET /api/editor/edit_tiny": () => ({ jobs: [] }) });

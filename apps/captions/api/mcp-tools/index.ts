@@ -119,6 +119,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   media_import_folder: "core",
   editor_list: "core",
   editor_get: "core",
+  editor_guide: "core",
   editor_create: "core",
   editor_view: "core",
   editor_pack: "core",

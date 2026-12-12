@@ -52,7 +52,8 @@ import { cutMedia } from "./editor/ended";
 import { nleHere } from "./editor/nle-bridge";
 import { readEdit } from "./editor/store";
 import { editProposalTool } from "./mcp-tools/edit-proposal";
-import { LARGE_EDIT_GUIDE } from "./editor/house";
+import { EDIT_START } from "./editor/house";
+import { editFormatArg, guideFor, guideTool, requestedFormat } from "./mcp-tools/editor-guide";
 import { mainSourceFor } from "./library/access";
 import { setupNeeded } from "./library/access";
 import { libraryDb } from "./library/db";
@@ -110,7 +111,9 @@ sets the winner, orders its versions and writes a version's name or post descrip
 the trash or back. A version's id is the one finals_pieces gives.`;
 
 /** The built-in AI Editor's recipes, said only where its tools are (voice_make, editor_create's moments and plan): not on an install whose plug-in answers /api/editor. */
-export const EDITOR_GUIDE = `Any kind of edit: the Editor cuts footage where nobody speaks (gameplay, B-roll, a trip, a performance) to a song
+export const EDITOR_GUIDE = `${EDIT_START}
+
+Any kind of edit: the Editor cuts footage where nobody speaks (gameplay, B-roll, a trip, a performance) to a song
 or to the brief, and with plan=true it does the same with footage where people talk. Put what the user wants in brief, in
 their words (the kind of edit, its pace, effects, words on screen: "an overdone hard edit cut on the beat", "a calm
 recap"), and the length in target_s; the workspace's setup and the editing style are read with it. The song: the one
@@ -119,7 +122,7 @@ song; with none named, one among the sources, else the library's.
 
 An edit waits while the Media Library is still describing its footage, and its step says so; when the user says to cut
 it now, editor_run with now=true cuts from what is ready. editor_get lists the footage a cut left out (left_out): say
-that first when it is there. The user's notes on a cut go to editor_feedback in their own words, never into the brief:
+that first when it is there. Requested changes to a cut go to editor_feedback in their own words, never into the brief:
 the last version is patched with the editor tools (editor_view first; editor_rebuild only starts over). When a talking-head cut is already made and the
 user only asks to add or change B-roll or animated cards (or updates broll_folder / animation_style), use editor_run from
 broll or cards so V1 stays untouched — never re-run from script or draft unless they ask to recut the speaker takes. For
@@ -127,13 +130,8 @@ targeted trims, cuts, punch-ins, B-roll, cards, or sound effects on an existing 
 sfx_add) instead of regenerating the whole cut; when combining multiple edits, cards, SFX, or post steps (editor_update) in one turn, pass
 render=false to stage each change and call editor_render once at the end. Use editor_history and editor_restore to roll a
 version back to any prior saved revision or filed Review version.
-Editing styles: when the brief names one of the user's styles or clearly is that kind of edit, pass it as
-editor_create's style; when none fits, make one named for the kind of edit ("Hard edit") with editor_style_save first
-and pass that. A style can hold a playbook: what that kind of edit is, its structure, its pace in numbers, its
-effects by the editor's names (punch, zoom, flash, shake, rgb, glitch, blur, invert, strobe, zoomblur, reverse,
-stutter, freeze, whip), what makes it fail, and the sources. Save one with editor_style_save when you have it.
-
-${LARGE_EDIT_GUIDE}
+Use a saved editing style when the creator names it or it matches this series. Apply new feedback to the current edit.
+Keep reusable preferences in a style when requested. Starting a video does not require creating a style.
 
 A video with nothing filmed: voice_make speaks the script in one of the user's ElevenLabs voices and saves it
 as a take; editor_create with its version id as the only source, and the script, makes the video. A take with no
@@ -217,6 +215,8 @@ const schedule = {
 };
 const lines = { type: "array", items: { type: "object", properties: { id: str, text: str }, required: ["text"] } };
 export const TOOLS = [
+  // Planning reads no Editor routes, so it also works with a plug-in or a local build.
+  guideTool,
   { name: "workshop_projects", description: "The Workshop's workspaces (one per brand; the API calls them projects): id, name, audience, voice, CTA, notes. current is the id of the workspace the app is in.", inputSchema: { type: "object", properties: {} } },
   { name: "workshop_sessions", description: "Workshop projects, one per video, reel, carousel or ad (the API calls them sessions), newest first: id, title, status, projectId and projectName (the workspace each is in), pinned, posted.", inputSchema: { type: "object", properties: { project: { type: "string", description: "only this workspace's projects (its id from workshop_projects)" } } } },
   {
@@ -316,10 +316,10 @@ export const TOOLS = [
   {
     name: "editor_create",
     description:
-      "Make a new Editor edit and start it (analyze → script or plan → draft → B-roll → a preview of each version, filed in Review). Only for a video that has no edit yet: footage the user sends for an edit already started goes into that edit with editor_update add_sources. It cuts any footage into the kind of edit asked for: around what is said when someone talks, else as shots to a song or the brief. sources = the footage, as version_id from media_search or media_import_folder (up to 50): talking takes, any other clips, a song. script = what is said, when the user has one (a script file's text from media_import_folder); brief = what the edit is for and how it should feel, in the user's words: the kind of edit, its length ('max 25 s'; a hard or social edit with none is 15-25 s), what to open with (a clip or a moment: 'start with the boss fight'), the look (pace, effects, sizes: not every shot has to fill the frame), words on screen. plan=true = planned as shots even though someone talks (a montage, a music edit); footage where nobody speaks is planned without it. song = the version_id of a song to cut to (media_search kind audio). broll_folder = a Media Library folder id (media_folders) to cut B-roll from, only when the user asks for B-roll: a first cut or a cut of talking takes has none unless asked. animation_style = an animation style's id or name for animated cards (animation_style_save makes one). languages = the codes of what is spoken (et) when not their usual. versions = how many different versions (1-5), target_s = length in seconds (0 = as long as it needs). moments = from a long recording (a podcast, a talk), cut up to that many stand-alone parts (1-20) as short videos of their own: target_s is then about how long each, brief what to look for. style = the editing style for this kind of edit, its id or name (editor_style_save makes one). start=false only makes it. Takes still being transcribed are waited for. Returns the edit's id and link: editor_get follows it.",
+      "Make a new Editor edit and start it (analyze → script or plan → draft → B-roll → a preview of each version, filed in Review). Only for a video that has no edit yet: footage the user sends for an edit already started goes into that edit with editor_update add_sources. It cuts any footage into the kind of edit asked for: around what is said when someone talks, else as shots to a song or the brief. sources = the footage, as version_id from media_search or media_import_folder (up to 500): talking takes, any other clips, a song. script = what is said, when the user has one (a script file's text from media_import_folder); brief = what the edit is for and how it should feel, in the user's words: the kind of edit, its length ('max 25 s'; a hard or social edit with none is 15-25 s), what to open with (a clip or a moment: 'start with the boss fight'), the look (pace, effects, sizes: not every shot has to fill the frame), words on screen. plan=true = planned as shots even though someone talks (a montage, a music edit); footage where nobody speaks is planned without it. song = the version_id of a song to cut to (media_search kind audio). broll_folder = a Media Library folder id (media_folders) to cut B-roll from, only when the user asks for B-roll: a first cut or a cut of talking takes has none unless asked. animation_style = an animation style's id or name for animated cards (animation_style_save makes one). languages = the codes of what is spoken (et) when not their usual. versions = how many different versions (1-5), target_s = length in seconds (0 = as long as it needs). moments = from a long recording (a podcast, a talk), cut up to that many stand-alone parts (1-20) as short videos of their own: target_s is then about how long each, brief what to look for. style = the editing style for this kind of edit, its id or name (editor_style_save makes one). start=false only makes it. Takes still being transcribed are waited for. Returns the edit's id and link: editor_get follows it.",
     inputSchema: {
       type: "object",
-      properties: { sources: { type: "array", items: str }, name: str, brief: str, script: str, mode: { type: "string", enum: [...EDIT_MODES], description: "Edit pipeline mode (pass 'agent' to run deterministic pre-work only and build/direct the cut yourself)." }, versions: { type: "integer" }, target_s: { type: "integer" }, moments: { type: "integer" }, plan: { type: "boolean" }, song: str, broll_folder: str, animation_style: str, languages: { type: "array", items: str }, style: str, start: { type: "boolean" } },
+      properties: { sources: { type: "array", items: str }, name: str, brief: str, script: str, format: editFormatArg, mode: { type: "string", enum: [...EDIT_MODES], description: "Edit pipeline mode (pass 'agent' to run deterministic pre-work only and build/direct the cut yourself)." }, versions: { type: "integer" }, target_s: { type: "integer" }, moments: { type: "integer" }, plan: { type: "boolean" }, song: str, broll_folder: str, animation_style: str, languages: { type: "array", items: str }, style: str, start: { type: "boolean" } },
       required: ["sources"],
     },
   },
@@ -1353,6 +1353,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const e = await json(`/api/editor/${edit}/run`, "POST", { from: a.kind, ...(a.draft ? { draft: String(a.draft) } : {}), ...(a.now === true ? { now: true } : {}) });
       return { status: "queued", from: a.kind, ...(a.draft ? { draft: a.draft } : {}), ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}), note };
     },
+    editor_guide: async (a) => guideFor(a),
     editor_create: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       const gate = await libraryGate(user, turn);
@@ -1360,7 +1361,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const sources = Array.isArray(a.sources) ? a.sources.map(String) : [];
       if (!sources.length) throw new ToolError("Give sources: the footage's version_id (media_search or media_import_folder).");
       const isAgent = a.mode === "agent";
+      const format = requestedFormat(a.format);
       const body: Args = { sources, ...pick(a, ["name", "brief", "script", "mode", "versions", "languages", "moments", "plan", "song"]), ...(turn && !unattended(user.username, turn) && !isAgent ? { directorPending: true } : {}) };
+      if (format) body.policy = { format };
       if (a.target_s != null) body.targetS = a.target_s;
       if (a.broll_folder) body.brollCollectionId = a.broll_folder;
       // the style by its id or name, as editor_style_use takes it
@@ -1374,9 +1377,11 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         const waiting = downloadsWaiting(((await json(`/api/editor/${encodeURIComponent(id)}`)).jobs as Args[] | undefined) ?? []);
         if (waiting) return { [ACTION_NEEDED]: waiting };
       }
-      const note = isAgent
-        ? "Pre-work is running; call editor_pack when ready to read footage paths, transcripts, and LUFS, render locally, verify with render_check, and file via timeline_map_emit."
-        : "It runs by itself and files each version's preview in Review; the chat says when it is ready, so end your reply rather than wait.";
+      const note = a.start === false
+        ? "Created without starting work. Use editor_run when ready."
+        : isAgent
+          ? "Pre-work is running. Call editor_pack when ready to read footage paths, transcripts, and LUFS, render locally, verify with render_check, and file via timeline_map_emit."
+          : "It runs by itself and files each version's preview in Review. The chat announces when it is ready, so you can end your reply.";
       return { id, name: a.name ?? "Untitled edit", status: a.start !== false ? "started" : "made", link: `${origin}/editor/${id}`, note };
     },
     media_folders: async () => {
@@ -1773,6 +1778,7 @@ const STEPS: Record<string, string> = {
   editor_go: "Carrying on the edit",
   instagram_posts: "Reading your Instagram posts",
   instagram_refresh: "Refreshing Instagram",
+  editor_guide: "Choosing how to approach the video",
   editor_create: "Starting a new edit",
   media_import_folder: "Bringing your folder into the Media Library",
   media_search: "Searching the Media Library",
@@ -2325,7 +2331,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         capabilities: isJob(auth) ? { tools: {} } : { tools: {}, resources: {} },
         serverInfo: { name: "creator-toolset", version: "1.0.0" },
         // a plug-in's paragraph stays last: it speaks for this install
-        instructions: [INSTRUCTIONS, pluginReplaces("/api/editor") ? "" : EDITOR_GUIDE, (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
+        instructions: [INSTRUCTIONS, pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE, (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
       });
     case "ping":
       return ok({});
@@ -2408,7 +2414,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  * past this account (a link for other people, a pull from Instagram). A tool in none of them (a plug-in's) is labelled
  * as one that can remove, so an AI app asks before it runs.
  */
-const READS = new Set("anim_inspect anim_preview editor_view editor_coverage editor_pack render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
+const READS = new Set("anim_inspect anim_preview editor_view editor_guide editor_coverage editor_pack render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
 const REPLACES = new Set("design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
 const ADDS = new Set("present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);

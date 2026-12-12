@@ -4,6 +4,8 @@ import { MAC_NOTE, SYSTEM } from "./assistant";
 import { directorPrompt, revisePrompt } from "./editor/chat";
 import { EDITOR_GUIDE, workFor } from "./mcp";
 import { RETIRED_TOOL_ALIASES } from "./mcp-tools";
+import { EDIT_START } from "./editor/house";
+import { guideFor, guideTool } from "./mcp-tools/editor-guide";
 import { editorAgentTools } from "./mcp-tools/editor-agent";
 
 const sampleView: TimelineView = {
@@ -28,6 +30,7 @@ describe("Prompt hygiene (REM-03)", () => {
       text: revisePrompt("Sample Edit", "v1", sampleView, [{ id: "c1", t: 1, text: "Tighten the hook", anchors: [], drawn: false, refs: 0, replies: [], edits: [] }]),
     },
     { name: "mcp.EDITOR_GUIDE", text: EDITOR_GUIDE },
+    { name: "editor_guide", text: JSON.stringify(guideFor({ brief: "Make a documentary" })) },
   ];
 
   it("never references any retired tool alias in assistant, director, revise, or MCP prompts", () => {
@@ -50,26 +53,31 @@ describe("Prompt hygiene (REM-03)", () => {
   });
 
   it("guides large edits in passes before committing to a full render, even outside the Editor", () => {
-    for (const guide of [SYSTEM, EDITOR_GUIDE]) {
-      expect(guide).toContain("one representative sequence");
-      expect(guide).toContain("front matter");
-      expect(guide).toContain("Keep the supplied story");
-      expect(guide).toContain("comment and approval before");
-      expect(guide).toContain("visual treatments for the same moment");
-      expect(guide).toContain("editor_coverage");
-      expect(guide).toContain("Give every narration pause a visual purpose");
-      expect(guide).toContain("read_s");
-      expect(guide).toContain("cut_checks");
-      expect(guide).toContain("accidental drops to silence");
-      expect(guide).toContain("Keep framing steady while people read");
-      expect(guide).toContain("repeated_actions");
-      expect(guide).toContain("one continuous move");
-      expect(guide).toContain("remove retries and detours");
-      expect(guide).toContain("embedded music");
-      expect(guide).toContain("request specific material");
-      expect(guide).toContain("unrequested AI imagery");
-      expect(guide).toContain("uninterrupted run");
+    const guide = guideFor({ brief: "Make a documentary" }).workflow;
+    for (const prompt of [SYSTEM, EDITOR_GUIDE]) {
+      expect(prompt).toContain(EDIT_START);
+      expect(prompt).not.toContain(guide);
     }
+    expect(EDIT_START).toContain("editor_guide");
+    expect(EDIT_START.length + JSON.stringify(guideTool).length).toBeLessThan(guide.length);
+    expect(guide).toContain("one representative sequence");
+    expect(guide).toContain("front matter");
+    expect(guide).toContain("Keep the supplied story");
+    expect(guide).toContain("comment and approval before");
+    expect(guide).toContain("visual treatments for the same moment");
+    expect(guide).toContain("editor_coverage");
+    expect(guide).toContain("Give every narration pause a visual purpose");
+    expect(guide).toContain("read_s");
+    expect(guide).toContain("cut_checks");
+    expect(guide).toContain("accidental drops to silence");
+    expect(guide).toContain("Keep framing steady while people read");
+    expect(guide).toContain("repeated_actions");
+    expect(guide).toContain("one continuous move");
+    expect(guide).toContain("remove retries and detours");
+    expect(guide).toContain("embedded music");
+    expect(guide).toContain("request specific material");
+    expect(guide).toContain("unrequested AI imagery");
+    expect(guide).toContain("uninterrupted run");
   });
 
   it("forbids procedural local SFX synthesis and closes the editor_critique self-grading loophole", () => {
