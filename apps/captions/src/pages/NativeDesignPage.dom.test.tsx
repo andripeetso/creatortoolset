@@ -81,12 +81,12 @@ const says = (detail: object) => act(async () => void window.dispatchEvent(new C
 
 let root: Root | undefined;
 let host: HTMLDivElement | undefined;
-const show = async (design: Design) => {
+const show = async (design: Design, copy?: { open: (d: Design) => void; approvedAt?: number }) => {
   served = design;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  await act(async () => root!.render(<DesignGate id={design.id} page={() => <p>the page's own designer</p>} />));
+  await act(async () => root!.render(<DesignGate id={design.id} copy={copy} page={() => <p>the page's own designer</p>} />));
   // the design, then the Mac app's answer
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
@@ -306,6 +306,26 @@ describe("where a design opens", () => {
     expect(scoped.filter((call) => call.action.startsWith("open:")).at(-1)?.scope).not.toBe(firstScope);
     await says({ type: "dirty", designId: kept.id, scope: firstScope, dirty: true });
     expect(host!.textContent).not.toContain("Not saved");
+  });
+
+  it("converts an independent copy and asks again if it changed on the way to opening it", async () => {
+    macApp(true);
+    const open = vi.fn();
+    await show(plain, { open });
+    const copy = { ...plain, id: "abcde000-d9cb-469f-a165-70867728950e", updatedAt: 21 };
+    const post = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(copy));
+    try {
+      await press("Convert a copy");
+      expect(post).toHaveBeenCalledWith(`/api/designs/${plain.id}/conversion-copy`, expect.objectContaining({ method: "POST", body: JSON.stringify({ since: 1 }) }));
+      expect(open).toHaveBeenCalledWith(copy);
+      expect(scoped.some((m) => m.action.startsWith("open:"))).toBe(false);
+      await act(async () => root!.unmount());
+      await show(copy, { open, approvedAt: 21 });
+      expect(scoped.find((m) => m.action.startsWith("open:"))?.action).toContain(copy.id);
+      await act(async () => root!.unmount());
+      await show({ ...copy, updatedAt: 22 }, { open, approvedAt: 21 });
+      expect(host!.textContent).toContain("Convert a copy");
+    } finally { post.mockRestore(); }
   });
 
   it("warns about lost styling on an otherwise empty frame", async () => {

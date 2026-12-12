@@ -6,7 +6,7 @@ import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
 import { nativeScript, type NativeScript } from "@/lib/design/native-script";
-import { getDesign, saveDesign } from "@/lib/designs";
+import { copyForConversion, getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
 import { closeNativeDesigner, designerFonts, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerViewport } from "@/lib/native-designer";
@@ -40,12 +40,14 @@ async function downloadFrames(d: Design): Promise<void> {
 
 const exportLabel = (frames: number) => (frames === 1 ? "Export PNG" : `Export ${frames} PNGs`);
 
+type CopyNavigation = { open: (design: Design) => void; approvedAt?: number };
+
 /**
  * /design/:id decides where a design opens. In a Mac app that has the Designer, there: its engine draws under the page.
  * Anywhere else a design the Designer keeps shows as its frames' pictures, and one it never had opens in `page`, the
  * page's own designer.
  */
-export function DesignGate({ id, page, onDone }: { id: string; page: () => ReactNode; onDone?: () => void }) {
+export function DesignGate({ id, page, onDone, copy }: { id: string; page: () => ReactNode; onDone?: () => void; copy?: CopyNavigation }) {
   const editable = canChange(useMe(), "design");
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -79,7 +81,7 @@ export function DesignGate({ id, page, onDone }: { id: string; page: () => React
     );
   }
   if (onDone && !design.native) return page();
-  if (where === "native") return <NativeDesignPage design={design} onDone={onDone} onOld={() => setWhere("page")} />;
+  if (where === "native") return <NativeDesignPage design={design} copy={copy} onDone={onDone} onOld={() => setWhere("page")} />;
   return design.native ? <NativeFrames design={design} onDone={onDone} older={where === "older"} /> : page();
 }
 
@@ -115,7 +117,7 @@ function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () =
  * A design made in the page's own designer is converted the first time, for good, so the person is asked first and
  * shown what will not carry over; `onOld` opens it as before instead.
  */
-function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; onOld: () => void; onDone?: () => void }) {
+function NativeDesignPage({ design: first, onOld, onDone, copy }: { design: Design; onOld: () => void; onDone?: () => void; copy?: CopyNavigation }) {
   const [design, setDesign] = useState(first);
   const [naming, setNaming] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
@@ -125,7 +127,28 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
   const [error, setError] = useState<string | null>(null);
   /** The commands that rebuild a design the Designer never had (null: it has one; undefined: being worked out). */
   const [script, setScript] = useState<NativeScript | null | undefined>(first.native ? null : undefined);
-  const [agreed, setAgreed] = useState(false);
+  // Approval follows only the newly created copy, at the version the user just reviewed.
+  const [agreed, setAgreed] = useState(copy?.approvedAt === first.updatedAt);
+  const [copying, setCopying] = useState(false);
+  const copyingFor = useRef<Design | null>(null);
+  useEffect(() => () => { copyingFor.current = null; }, [first]);
+  const convertCopy = async () => {
+    if (!copy || copyingFor.current) return;
+    copyingFor.current = first;
+    setCopying(true);
+    setError(null);
+    try {
+      const created = await copyForConversion(first.id, first.updatedAt);
+      if (copyingFor.current === first) copy.open(created);
+    } catch (e) {
+      if (copyingFor.current === first) setError(message(e));
+    } finally {
+      if (copyingFor.current === first) {
+        copyingFor.current = null;
+        setCopying(false);
+      }
+    }
+  };
   const [saved, setSaved] = useState<"saved" | "unsaved" | "saving">("saved");
   const [exporting, setExporting] = useState(false);
   /** Someone else saved this design since it was opened here (the assistant, another computer): the person picks. */
@@ -274,7 +297,7 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
     return () => void (gone = true);
   }, [first]);
   /** Converting is for good: asked first, unless there is nothing on it to convert. */
-  const asks = !!script && !agreed && (script.notes.length > 0 || first.pages.some((p) => p.layers.length > 0));
+  const asks = !!script && !agreed && (script.notes.length > 0 || (first.from && "session" in first.from) || first.pages.some((p) => p.layers.length > 0));
   const ready = script !== undefined && !asks;
 
   // Opens the design in the Designer; leaving saves what is not saved yet, with its frames' pictures, and closes it.
@@ -465,7 +488,7 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
         {asks && script ? (
           <div className="flex max-w-lg flex-col gap-3 px-6 text-sm">
             <p className="font-medium">Open this design in the new Designer?</p>
-            <p className="text-zinc-500">It is converted for the new Designer and stays that way: the designer it was made in can no longer change it.</p>
+            <p className="text-zinc-500">Converting replaces this design permanently. Convert a copy to keep the original editable and preserve its links to Workshop.</p>
             {script.notes.length > 0 && (
               <ul className="list-disc space-y-1 pl-5 text-zinc-500">
                 {script.notes.map((note) => (
@@ -473,11 +496,16 @@ function NativeDesignPage({ design: first, onOld, onDone }: { design: Design; on
                 ))}
               </ul>
             )}
-            <div className="flex gap-2">
-              <Button size="sm" onClick={() => setAgreed(true)}>
+            <div className="flex flex-wrap gap-2">
+              {copy && (
+                <Button size="sm" disabled={copying} onClick={() => void convertCopy()}>
+                  {copying ? "Copying…" : "Convert a copy"}
+                </Button>
+              )}
+              <Button size="sm" variant="secondary" disabled={copying} onClick={() => setAgreed(true)}>
                 Convert and open
               </Button>
-              <Button size="sm" variant="secondary" onClick={onOld}>
+              <Button size="sm" variant="secondary" disabled={copying} onClick={onOld}>
                 Open as before
               </Button>
             </div>

@@ -41,6 +41,25 @@ describe("native document revisions", () => {
     return { d, p, original, initial, saved, rev: saved.native!.revision!, at: saved.native!.at };
   }
 
+  it("converts a snapshot with its own pictures, leaving the editable original intact", async () => {
+    const original = await (await send("POST", "/api/designs", { format: "square", blank: true, name: "Poster" })).json<Design>();
+    const url = "/api/designs/" + original.id;
+    const image = png(20, 15);
+    const picture = await (await send("POST", url + "/pictures", { type: "image/png", data: image.toString("base64") })).json<{ id: string; updatedAt: number }>();
+    const copyUrl = url + "/conversion-copy";
+    expect((await send("POST", copyUrl, { since: original.updatedAt })).status).toBe(409);
+    expect((await send("POST", copyUrl, { since: picture.updatedAt }, "robin")).status).toBe(404);
+    const copy = await (await send("POST", copyUrl, { since: picture.updatedAt })).json<Design>();
+    expect(copy.id).not.toBe(original.id);
+    expect(copy).toMatchObject({ name: "Poster (copy)", pages: original.pages, pictures: [picture.id] });
+    const at = "/api/designs/" + copy.id;
+    expect((await send("PUT", at + "/native?source=" + copy.updatedAt, await doc("new"))).status).toBe(200);
+    expect((await send("POST", at + "/conversion-copy", { since: copy.updatedAt })).status).toBe(409);
+    expect((await send("PUT", url, { pages: original.pages, since: picture.updatedAt })).status).toBe(200);
+    expect((await send("DELETE", url)).status).toBe(200);
+    expect(await (await send("GET", at + "/pictures/" + picture.id)).bytes()).toEqual(image);
+  });
+
   it("checks the document, ownership and base before changing the saved bytes or name", async () => {
     const { p, initial, original, at } = await start();
     expect((await send("GET", p, undefined, "robin")).status).toBe(404);

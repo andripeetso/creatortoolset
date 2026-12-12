@@ -505,6 +505,50 @@ describe("show_video", () => {
   });
 });
 
+describe("image and Designer replies", () => {
+  it("shows the format choices and links the design only when its last picture arrives", async () => {
+    const { designerFixture, slidePng } = await import("./lib/designer-fixture");
+    const cookie = await cookieOf("ana");
+    const device = { authorization: `Bearer ${mac.token}` };
+    const start = async (text: string) => {
+      expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text }, { cookie }) })).status).toBe(202);
+      return await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json() as { id: string; mcp: { token: string } };
+    };
+    const finish = (id: string, text: string) => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, device) });
+    const reply = async () => {
+      const view = await (await app.request("/api/assistant", { headers: { cookie } })).json() as { messages: import("../contracts/assistant").AssistantMessage[] };
+      return view.messages.at(-1)!;
+    };
+    const question = await start("Make a cover for Tiny Acrobatics");
+    const choices = ["Just the image", "Editable in the Designer"];
+    expect((await toolOf(question.mcp.token, "offer_choices", { choices })).error).toBe(false);
+    await finish(question.id, "Which format would you like?");
+    expect((await reply()).choices).toEqual(choices);
+    const job = await start(choices[1]!);
+    try {
+      const handoff = await toolOf(job.mcp.token, "design_file", {
+        name: "Floor time", path: "/work/cover.figcraft", frames: ["/work/cover.png", "/work/variant.png"],
+      });
+      expect(handoff.error).toBe(false);
+      const { id, run } = JSON.parse(handoff.text) as { id: string; run: string };
+      const links = Array.from(run.matchAll(/'(?:https?:\/\/[^/]+)(\/api\/upload\/picture\/ctp_[^']+)'/g), (m) => m[1]!);
+      expect(links).toHaveLength(3);
+      const cards = async () => ((await reply()).work ?? []).filter((card) => card.id === `design:${id}`);
+      const upload = (n: number, bytes: Buffer) => app.request(links[n]!, {
+        method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(bytes),
+      });
+      expect(await cards()).toEqual([]);
+      expect((await upload(0, await designerFixture("Floor time", [0, 1200]))).status).toBe(200);
+      expect((await upload(1, slidePng(10, 15))).status).toBe(200);
+      expect((await cards()).some((card) => card.status === "done")).toBe(false);
+      expect((await upload(2, slidePng(10, 15))).status).toBe(200);
+      expect(await cards()).toMatchObject([{ title: "Floor time", href: `/design/${id}`, status: "done", detail: "2 frames" }]);
+    } finally {
+      await finish(job.id, "Here is your design.");
+    }
+  });
+});
+
 describe("show_picture", () => {
   // the smallest PNG there is: 1 × 1, see-through
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");

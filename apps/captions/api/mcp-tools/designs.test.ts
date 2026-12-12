@@ -23,7 +23,7 @@ const nicoKey = `Bearer ${newApiKey(nico, "full")}`;
 type Layer = { id: string; type: string; text?: string; size?: number; fill?: string };
 type Frame = { id: string; n: number; name?: string; w: number; h: number; words?: string; background: string; layers: Layer[] };
 /** What design_make and design_update answer. */
-type Made = { id: string; name: string; link: string; frames: number; existed?: true; notes?: string[]; no_pictures?: string; picture_added?: string; changed?: Array<{ frame: string; n: number; new?: true; layers: string[] }> };
+type Made = { saved_at?: number; id: string; name: string; link: string; frames: number; existed?: true; notes?: string[]; no_pictures?: string; picture_added?: string; changed?: Array<{ frame: string; n: number; new?: true; layers: string[] }> };
 /** What design_get answers for one design. */
 type Read = { id: string; link: string; how: string; fonts: string[]; no_pictures?: string; frames: Frame[]; pictures: Array<{ id: string; what: string }> };
 
@@ -68,6 +68,15 @@ describe("the Designer's tools", () => {
     expect(made.out).toMatchObject({ name: "Tiny Acrobatics floor time", frames: 2 });
     expect(made.out.link).toMatch(new RegExp(`/design/${made.out.id}$`));
     expect(made.out).not.toHaveProperty("existed");
+    expect(made.out.saved_at).toBeGreaterThan(0);
+    expect(made.out).toMatchObject({ slides: slides.map((words) => ({ words })) });
+    const copy = await app.request("/api/designs/" + made.out.id + "/conversion-copy", {
+      method: "POST", headers: { authorization: anaKey, "content-type": "application/json" }, body: JSON.stringify({ since: made.out.saved_at }),
+    });
+    expect(copy.status).toBe(200);
+    const independent = await copy.json() as { from?: unknown; pages: { block?: string }[] };
+    expect(independent.from).toBeUndefined();
+    expect(independent.pages.every((p) => !p.block)).toBe(true);
 
     const read = (await tool<Read>(anaKey, "design_get", { id: made.out.id })).out;
     expect(read.frames.map((f) => [f.id, f.n, f.w, f.h, f.words])).toEqual([["p1", 1, 1080, 1350, slides[0]], ["p2", 2, 1080, 1350, slides[1]]]);
@@ -216,6 +225,21 @@ describe("the Designer's tools", () => {
       const frame = path.join(work, "Cover.png");
       writeFileSync(frame, png);
 
+      // It began with plain pages. An edit between the AI reading them and requesting an
+      // upload must not become the base version of an older conversion.
+      const draft = await call<Made>("design_make", { format: "portrait", name: "Draft" });
+      const source = path.join(work, "draft.figcraft");
+      writeFileSync(source, await doc("conversion"));
+      const inputs = { id: draft.out.id, path: source, frames: [frame] };
+      expect((await call("design_file", inputs)).error).toBe(true);
+      await call("design_update", { id: draft.out.id, name: "Updated" });
+      const staleConversion = await call<{ run: string }>("design_file", { ...inputs, based_on: draft.out.saved_at });
+      expect((await shell(staleConversion.out.run, work)).code).not.toBe(0);
+      const latest = await call<Made>("design_get", { id: draft.out.id, outline: true });
+      expect(latest.out.name).toBe("Updated");
+      const accepted = await call<{ run: string }>("design_file", { ...inputs, based_on: latest.out.saved_at });
+      expect((await shell(accepted.out.run, work)).code).toBe(0);
+
       // the Designer saved it (the Mac app's own save): from here on its document is the design
       const save = (body: Buffer, base: string) => fetch(`${at}/api/designs/${made.out.id}/native?frames=1&${base}`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(body) });
       const original = await (await fetch(at + "/api/designs/" + made.out.id, { headers: { authorization: anaKey } })).json() as {updatedAt:number};
@@ -229,12 +253,12 @@ describe("the Designer's tools", () => {
       expect(read.out.designer.frames).toMatchObject([{ n: 1, name: "Cover", w: 1, h: 1 }]);
       expect(read.out.how).toContain("--in <file> --out <file> --in-place");
       expect((await call("design_file", { id: made.out.id, path: frame, frames: [frame] })).error).toBe(true);
-      expect(read.out.designer.document.run).toContain("-o 'Tiny-Acrobatics-carousel.figcraft'");
+      expect(read.out.designer.document.run).toContain('mv "$tmp" \'./Tiny-Acrobatics-carousel.figcraft\'');
       expect(await shell(read.out.designer.document.run, work)).toMatchObject({ code: 0 });
       const got = path.join(work, "Tiny-Acrobatics-carousel.figcraft");
       expect(readFileSync(got)).toEqual(await doc("as the user left it"));
       // the link that fetches it never replaces it: a command copied from a chat cannot write over the design
-      const fetchLink = /'(https?:\/\/[^']+\/api\/upload\/picture\/ctp_[^']+)'$/.exec(read.out.designer.document.run)![1]!;
+      const fetchLink = /'(https?:\/\/[^']+\/api\/upload\/picture\/ctp_[^']+)'/.exec(read.out.designer.document.run)![1]!;
       expect((await fetch(fetchLink, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(await doc("written over")) })).status).toBe(404);
       expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("as the user left it"));
 
@@ -262,6 +286,8 @@ describe("the Designer's tools", () => {
       expect(handed).toMatchObject({ code: 0 });
       expect(handed.said).toContain("the design's document");
       expect(handed.said).toContain("the picture of frame 1");
+      expect((await shell(read.out.designer.document.run, work)).code).not.toBe(0);
+      expect(readFileSync(got)).toEqual(await doc("as the AI changed it"));
       expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("as the AI changed it"));
 
       // the user saved in the Designer after the AI got the document: the AI's older copy never writes over that

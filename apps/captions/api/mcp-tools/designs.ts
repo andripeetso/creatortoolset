@@ -117,7 +117,7 @@ export const designTools: ToolModule = {
     {
       name: "design_file",
       description:
-        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at as design_get gave it); no id starts a new design called name. It answers with one command to run in your shell.",
+        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages); no id starts a new design called name. It answers with one command to run in your shell.",
       inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, based_on: { type: "number" } }, required: ["path", "frames"] },
     },
     {
@@ -147,6 +147,9 @@ export const designTools: ToolModule = {
       const kept = await ctx.json<Design>(at);
       if (kept.native) {
         const link = pictureLink({ user: ctx.user.username, name: kept.name, design: kept.id, native: "doc", read: true, since: kept.native.at });
+        // A stale read returns a JSON error. Never let curl replace a local document with an error or half a file.
+        const target = shellQuoted("./" + fileOf(kept.name));
+        const download = `(tmp=$(mktemp ./.designer-XXXXXXXX) || exit 1; trap 'rm -f "$tmp"' EXIT; curl -sS --fail -o "$tmp" '${ctx.origin}/api/upload/picture/${link}' && mv "$tmp" ${target})`;
         const fonts = await designerFonts(ctx);
         // the look it is designed in still counts: its words and pictures, as for any design
         const source = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`).catch(() => null);
@@ -159,8 +162,7 @@ export const designTools: ToolModule = {
             saved_at: kept.native.at,
             saved: when(kept.native.at),
             frames: kept.native.frames.map((f, n) => ({ n: n + 1, id: f.id, name: f.name, w: f.w, h: f.h })),
-            // --fail-with-body: a refusal is said in the server's own words, and the command fails
-            document: { run: `curl -sS --fail-with-body -o ${shellQuoted(fileOf(kept.name))} '${ctx.origin}/api/upload/picture/${link}'`, good_for: "one hour" },
+            document: { run: download, good_for: "one hour" },
             ...(fonts ? { fonts } : {}),
           },
           how: DESIGNER_HOW,
@@ -175,12 +177,13 @@ export const designTools: ToolModule = {
       const look = typeof read.look === "object" ? read.look : null;
       const asked = Array.isArray(a.frames) ? a.frames.map(String) : [];
       if (a.outline === true)
-        return { id: read.id, name: read.name, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
+        return { id: read.id, name: read.name, saved_at: read.updatedAt, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
       const drawn = await seen(ctx, at, read.frames, read.updatedAt, asked);
       // asked for some frames: those alone, as they are and as they are drawn (the rest was read before)
-      if (asked.length) return { id: read.id, name: read.name, frames: read.frames.filter((f) => asked.includes(f.id)), ...drawn.said, _images: drawn.images };
+      if (asked.length) return { id: read.id, name: read.name, saved_at: read.updatedAt, frames: read.frames.filter((f) => asked.includes(f.id)), ...drawn.said, _images: drawn.images };
       return {
         ...read,
+        saved_at: read.updatedAt,
         link: `${ctx.origin}/design/${read.id}`,
         // the look's pictures go as pictures, after the answer
         ...(look ? { look: { name: look.name, ...(look.brief ? { brief: look.brief } : {}), pictures: look.pictures.length, ...(look.more ? { more: look.more } : {}) } } : {}),
@@ -196,14 +199,16 @@ export const designTools: ToolModule = {
       const name = typeof a.name === "string" ? a.name.trim().slice(0, DESIGN_LIMITS.name) : "";
       // Reserve an id locally. A failed command must not leave a blank design or rename an existing one.
       const current = a.id ? await ctx.json<Design>(`/api/designs/${enc(a.id)}`) : null;
-      if (current?.native && !Number.isSafeInteger(a.based_on)) throw new ToolError("Call design_get and pass designer.saved_at as based_on when changing a Designer document.");
+      if (current && !Number.isSafeInteger(a.based_on)) {
+        throw new ToolError("Call design_get and pass designer.saved_at (saved_at for original pages) as based_on.");
+      }
       const workspace = current ? undefined : await currentWorkspaceId(ctx.user);
       const d = { id: current?.id ?? randomUUID(), name: name || current?.name || "Untitled design" };
       const to = { user: ctx.user.username, design: d.id, revision: randomUUID(), count: frames.length, turn: ctx.turn };
       const put = (file: string, link: string) => `curl -sS --fail-with-body -X POST -H 'Content-Type: application/octet-stream' --data-binary @${shellQuoted(file)} '${ctx.origin}/api/upload/picture/${link}'`;
       const run = [
         put(a.path, pictureLink({ ...to, name: current ? name : d.name, native: "doc", create: !current, workspace,
-          since: current?.native ? Number(a.based_on) : 0, source: current?.updatedAt })),
+          since: current?.native ? Number(a.based_on) : 0, source: current && !current.native ? Number(a.based_on) : undefined })),
         ...frames.map((f, n) => put(f, pictureLink({ ...to, name: "", native: n }))),
       ].join(" && ");
       return {
@@ -221,21 +226,21 @@ export const designTools: ToolModule = {
       if (piece) {
         // the piece's own design, with whatever the person has done on it by hand: never a second one
         const had = (await ctx.json<DesignListed[]>(`/api/designs?session=${enc(a.session)}&doc=${enc(a.doc)}`))[0];
-        if (had) return { ...about(ctx.origin, had, had.pages), existed: true, next: "Use design_get with this id for the existing design before editing." };
+        if (had) return { ...about(ctx.origin, had, had.pages), saved_at: had.native?.at ?? had.updatedAt, existed: true, next: "Use design_get with this id for the existing design before editing." };
       }
       const size = hasCustomSize ? { w: a.w, h: a.h } : {};
       const hasT = typeof a.t === "number" && Number.isFinite(a.t);
-      const d = await ctx.json<Design>(
+      const d = await ctx.json<Design & { slides?: { id: string; words: string }[] }>(
         "/api/designs",
         "POST",
         piece
-          ? { format: a.format ?? (hasCustomSize ? "custom" : "portrait"), ...size, session: a.session, doc: a.doc, ...(a.name ? { name: a.name } : {}) }
+          ? { format: a.format ?? (hasCustomSize ? "custom" : "portrait"), ...size, session: a.session, doc: a.doc, withSlideWords: true, ...(a.name ? { name: a.name } : {}) }
           : a.version
             ? { format: a.format ?? (hasCustomSize ? "custom" : "cover"), ...size, version: a.version, wait: true, ...(hasT ? { t: a.t } : {}), ...(a.title ? { title: a.title } : {}), ...(a.name ? { name: a.name } : {}) }
             : { format: a.format ?? "custom", ...size, blank: true, name: a.name, pages: a.pages },
       );
-      if (piece) return { ...about(ctx.origin, d, d.pages.length), slides: d.pages.map((p) => ({ id: p.id, words: p.layers.flatMap((l) => l.type === "text" ? [l.text] : []).join("\n") })) };
-      return about(ctx.origin, d, d.pages.length);
+      const made = { ...about(ctx.origin, d, d.pages.length), saved_at: d.updatedAt };
+      return d.slides ? { ...made, slides: d.slides } : made;
     },
     design_update: async (a, ctx) => {
       if (!a.id) throw new ToolError("Give the design's id: design_get lists the designs.");

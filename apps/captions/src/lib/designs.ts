@@ -33,6 +33,7 @@ const base = (id: string) => `/api/designs/${id}`;
 /** My designs, newest first; `piece` narrows them to one Workshop carousel piece's. */
 export const listDesigns = (piece?: { session: string; doc: string }) => send<DesignListed[]>(`/api/designs${piece ? `?session=${encodeURIComponent(piece.session)}&doc=${encodeURIComponent(piece.doc)}` : ""}`);
 export const createDesign = (d: NewDesign) => send<Design>("/api/designs", "POST", d);
+export const copyForConversion = (id: string, since: number) => send<Design>(`${base(id)}/conversion-copy`, "POST", { since });
 export const getDesign = (id: string) => send<Design>(base(id));
 /** `since`: the design's last change this window knows of (its updatedAt). Changed after it: DesignChanged, and nothing was saved. */
 /** `notes`: what the server's check left out of what was sent (past a limit), each said. */

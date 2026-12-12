@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ArrowRight, Brush, Circle, Download, Frame, Hand, ImagePlus, MousePointer2, PenTool, Redo2, Square, Star, Triangle, Type, Undo2, X } from "lucide-react";
 import { DESIGN_BOOLEANS, DESIGN_LIMITS, type Design, type DesignBoolean, type DesignStyles, type DesignPage as Page, type GroupLayer, type Layer, type Nb3UpscaleSize, type PictureGenerateAnswer, type SplitAnswer, type TextLayer } from "@contracts/design";
@@ -113,7 +113,19 @@ const NO_STYLES: DesignStyles = {};
 export default function DesignRoute() {
   const { id = "" } = useParams();
   // in the Mac app the design opens in its own Designer; this page's designer is for everywhere else (NativeDesignPage.tsx)
-  return <DesignGate key={id} id={id} page={() => <DesignPage id={id} />} />;
+  const navigate = useNavigate();
+  const { state } = useLocation();
+  return (
+    <DesignGate
+      key={id}
+      id={id}
+      page={() => <DesignPage id={id} />}
+      copy={{
+        approvedAt: state?.conversionCopy === id ? state.updatedAt : undefined,
+        open: (d) => navigate(`/design/${d.id}`, { state: { conversionCopy: d.id, updatedAt: d.updatedAt } }),
+      }}
+    />
+  );
 }
 
 /**
