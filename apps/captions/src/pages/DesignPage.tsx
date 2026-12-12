@@ -47,6 +47,7 @@ import { cn } from "@/lib/utils";
 import { lookOf, styled, unlinked, withLook, type Look } from "@/lib/design/styles";
 import { PictureObjectUrls, referencedPictures } from "@/lib/design/object-urls";
 import { DesignStylesContext } from "@/components/design/StylesSection";
+import { DesignGate } from "@/pages/NativeDesignPage";
 
 /**
  * The designer (/design/:id): one canvas a design, with its frames lying where the person put them (a carousel's
@@ -109,7 +110,8 @@ const NO_STYLES: DesignStyles = {};
 /** One designer a design: another design's address starts it afresh (what is picked, the view, the steps to undo). */
 export default function DesignRoute() {
   const { id = "" } = useParams();
-  return <DesignPage key={id} id={id} />;
+  // in the Mac app the design opens in its own Designer; this page's designer is for everywhere else (NativeDesignPage.tsx)
+  return <DesignGate key={id} id={id} page={() => <DesignPage id={id} />} />;
 }
 
 /**

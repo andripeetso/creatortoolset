@@ -730,7 +730,8 @@ final class NativeEditorBridge {
         let prevEdit = activeEditId
         let prevDraft = activeDraftName
         // hidden before the wait, not after: an open that starts meanwhile shows it again and must not be undone
-        webView?.editorOpen = false
+        // (never the Designer, when it has the slot)
+        if webView?.editorView === editorView { webView?.editorOpen = false }
         if let port = controlPort, let token = controlToken {
             _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ct.session.close", params: [:], timeout: 3)
         }
@@ -760,7 +761,7 @@ final class NativeEditorBridge {
 
     private func unloadEditor() {
         guard let view = editorView, view.destroy() else { return }
-        webView?.editorView = nil
+        if webView?.editorView === view { webView?.editorView = nil }
         editorView = nil
         controlPort = nil
         controlToken = nil
@@ -775,9 +776,9 @@ final class NativeEditorBridge {
         unloadTask = nil
         stopPolling()
         cancelEventTasks()
-        webView?.editorOpen = false
+        if webView?.editorView === editorView { webView?.editorOpen = false }
         editorView?.destroy()
-        webView?.editorView = nil
+        if webView?.editorView === editorView { webView?.editorView = nil }
         editorView = nil
         controlPort = nil
         controlToken = nil
@@ -1130,7 +1131,11 @@ final class NativeEditorBridge {
     private func ensureRunning() throws -> (port: UInt16, token: String) {
         unloadTask?.cancel()
         unloadTask = nil
-        if let port = controlPort, let token = controlToken { return (port, token) }
+        if let port = controlPort, let token = controlToken {
+            // the Designer may have had the slot under the page meanwhile (NativeDesignerBridge.swift)
+            if webView?.editorView !== editorView { webView?.editorView = editorView }
+            return (port, token)
+        }
         guard let embed = FilmcraftEmbed.shared else {
             throw NSError(
                 domain: "NativeEditorBridge",

@@ -12,6 +12,7 @@ Creator Toolset: open-source tools for content creators (captions, audio enhance
 | `apps/mac/` | Mac app: native shell, bundled local server (`scripts/build-app.sh`), server list, local AI runner, menu bar | SwiftUI, SwiftPM, Sparkle |
 | `apps/ios/` | iPhone app: Assistant, resumable Media Library uploads, Finals, filming scripts, and web app shell | SwiftUI, Xcode |
 | `apps/editor-native/` | Native timeline editor (FilmCraft fork, its own `AGENTS.md`), plus `crates/creator-toolset` and `apps/embed` (`include/filmcraft_embed.h`) | Rust, egui, wgpu |
+| `apps/designer-native/` | The Designer's native side (its own `AGENTS.md`): FigCraft's engine and interface, pinned at one commit, as a library the Mac app draws in its window (`include/designer_embed.h`) | Rust, egui, wgpu |
 | `apps/swift-shared/` | Shared Keychain and host helpers for Mac and iPhone (`pnpm test:mac`) | SwiftPM |
 | `apps/captions/public/helper/` | Linux speech-to-text helper (served at `/helper/`) | Python 3, faster-whisper, onnx-asr |
 | `apps/obsidian/` | Obsidian plugin syncing vault notes with Content Workshop (own npm lockfile) | TypeScript, esbuild |

@@ -1,0 +1,43 @@
+[package]
+name = "designer-embed"
+description = "The Designer as a library that draws in another app's window (include/designer_embed.h)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# rlib for tests/it
+crate-type = ["cdylib", "rlib"]
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the C entry points in `ffi` opt in with
+# `#[allow(unsafe_code)]`, and every `unsafe` block carries a `// SAFETY:` comment.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+figcraft-engine = { workspace = true }
+figcraft-ui-egui = { workspace = true }
+figcraft-text = { workspace = true }
+# the Designer without a window (`dg_cli_main`): the same engine, for scripts and the assistant's shell
+figcraft-cli = { workspace = true }
+egui = { workspace = true }
+# the desktop app's own feature list, so both build the same eframe
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+rfd = { workspace = true }
+arboard = { workspace = true, features = ["image-data"] }
+open = "5"
+pollster = "1"

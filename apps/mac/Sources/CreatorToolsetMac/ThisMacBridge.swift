@@ -272,6 +272,13 @@ extension Shell {
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-native-editor', {detail: \(json)}))")
     }
 
+    func pushNativeDesignerEvent(_ detail: [String: Any]) {
+        guard let page = webView.url, isSite(page, base),
+              let data = try? JSONSerialization.data(withJSONObject: detail),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-native-designer', {detail: \(json)}))")
+    }
+
     func thisMacState(problem: String? = nil) -> [String: Any] {
         [
             "answer": aiLine,

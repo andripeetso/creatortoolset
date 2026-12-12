@@ -226,7 +226,7 @@ const beforeIn = (pages: readonly DesignPage[]) => {
 /** When a design is changed now: always after its last change, so a window can tell that it has not seen this one (`since`, on a save). */
 const stamp = (d: Design): number => Math.max(Date.now(), d.updatedAt + 1);
 
-const summaryOf = (d: Design): DesignSummary => ({ id: d.id, name: d.name, kind: d.kind, format: d.format, width: d.width, height: d.height, pages: d.pages.filter((p) => !p.loose).length, ...(d.from ? { from: d.from } : {}), ...(d.project ? { project: d.project } : {}), updatedAt: d.updatedAt });
+const summaryOf = (d: Design): DesignSummary => ({ id: d.id, name: d.name, kind: d.kind, format: d.format, width: d.width, height: d.height, pages: d.native ? d.native.frames.length : d.pages.filter((p) => !p.loose).length, ...(d.from ? { from: d.from } : {}), ...(d.project ? { project: d.project } : {}), ...(d.native ? { native: d.native } : {}), updatedAt: d.updatedAt });
 
 /**
  * The designs as the lists show them: each with what it was made from (the Workshop piece's title, the library
@@ -1383,6 +1383,9 @@ designsApp.post("/", (c) =>
 
 designsApp.get("/:id", (c) => answer(c, () => mine(c)));
 
+/** Frames written here to a design the Mac app's Designer keeps would change nothing anyone sees: its document is the design. */
+const KEPT_BY_DESIGNER = "This design is edited in the Designer of the Creator Toolset Mac app, which keeps its own document. Its frames are changed there (an AI: in that document, as design_get says).";
+
 // one write to a design at a time (a window's save, an AI's): each reads what the one before it wrote, so a check
 // against `since` and the write after it are never split by another write
 const designTurn = (c: Context) => <T>(run: () => Promise<T>) => inTurn(`design:${c.req.param("id")}`, run);
@@ -1395,6 +1398,7 @@ designsApp.put("/:id", (c) =>
       const d = await mine(c);
       const name = typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, DESIGN_LIMITS.name) : d.name;
       if (!Array.isArray(b.pages)) return save({ ...d, name, updatedAt: stamp(d) });
+      if (d.native) throw new DesignError(KEPT_BY_DESIGNER, 409);
       // `since`: the design's last change this window knows of. One made after it (an AI's frames, written while this
       // save was on its way) would be written over by frames that never saw it: the window puts its own changes onto
       // the design as it is now, and saves again
@@ -1452,6 +1456,7 @@ designsApp.post("/:id/pages", (c) =>
     // the body first: a slow sender never holds the other writes to the design
     const b = await body(c);
     return designTurn(c)(async () => {
+    if ((await mine(c)).native) throw new DesignError(KEPT_BY_DESIGNER, 409);
     if (b.sizes === undefined && b.fill === undefined) return writeForAi(c.get("user"), await mine(c), b);
     // copies: after the frames and changes of the same call, so a frame designed in it is copied as it now is
     const first = b.frames !== undefined || b.changes !== undefined ? await writeForAi(c.get("user"), await mine(c), b) : null;
@@ -1915,6 +1920,83 @@ designsApp.get("/:id/renders/:name", async (c) => {
   const name = c.req.param("name");
   const bytes = d && RENDER.test(name) ? await readFile(path.join(rendersOf(d), name)).catch(() => null) : null;
   return bytes ? c.body(new Uint8Array(bytes), 200, { "Content-Type": "image/png" }) : c.json({ error: "Not found" }, 404);
+});
+
+// The design as the Mac app's Designer keeps it (apps/designer-native): its own document, and each of its frames as a
+// finished PNG the Designer draws at every save. The document is the design from its first save here: `pages` stay as
+// they were then. Both lie in the design's own folder, and go with it when it is deleted.
+const nativeDir = (d: Pick<Design, "owner" | "id">) => path.join(picturesOf(d.owner, d.id), "native");
+const nativeDoc = (d: Pick<Design, "owner" | "id">) => path.join(nativeDir(d), "document.figcraft");
+const nativeFrame = (d: Pick<Design, "owner" | "id">, n: number) => path.join(nativeDir(d), `frame-${n}.png`);
+/** How a zip starts: the Designer's document is one. */
+const ZIP_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+/** Written whole or not at all: a save cut short never leaves half a document where a whole one was. */
+async function whole(file: string, bytes: Buffer): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+  await writeFile(tmp, bytes);
+  await rename(tmp, file);
+}
+
+designsApp.get("/:id/native", async (c) => {
+  const d = await read(c.get("user").username, c.req.param("id"));
+  const bytes = d?.native ? await readFile(nativeDoc(d)).catch(() => null) : null;
+  return bytes ? c.body(new Uint8Array(bytes), 200, { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" }) : c.json({ error: "Not found" }, 404);
+});
+
+// the body is the document's bytes, as the Designer saves it
+designsApp.put("/:id/native", (c) =>
+  answer(c, async () => {
+    const bytes = Buffer.from(await c.req.arrayBuffer());
+    if (bytes.length > DESIGN_LIMITS.nativeBytes) throw new DesignError(`A design's document can be up to ${DESIGN_LIMITS.nativeBytes / 1_000_000} MB`, 413);
+    if (bytes.length < 22 || !bytes.subarray(0, 4).equals(ZIP_MAGIC)) throw new DesignError("Send the design's document as the Designer saves it");
+    // ?frames=<how many frames it has now>: the pictures of frames that are gone go with this save
+    const count = Number(c.req.query("frames") ?? NaN);
+    // ?since=<native.at of the document this one was made from>: a document saved here after that (by the Designer on
+    // another Mac, by an AI) would be written over by one that never saw it
+    const since = Number(c.req.query("since") ?? NaN);
+    return designTurn(c)(async () => {
+      const d = await mine(c);
+      if (Number.isFinite(since) && d.native && d.native.at > since) throw new Changed(d);
+      await whole(nativeDoc(d), bytes);
+      const had = d.native?.frames ?? [];
+      const frames = Number.isInteger(count) && count >= 0 && count < had.length ? had.slice(0, count) : had;
+      for (let i = frames.length; i < had.length; i++) await rm(nativeFrame(d, i), { force: true });
+      return save({ ...d, native: { at: Date.now(), size: bytes.length, frames }, updatedAt: stamp(d) });
+    });
+  }),
+);
+
+// PUT /:id/native/frames/<n>?count=<the frames the design has now>&name=<this one's>: frame n drawn, as PNG bytes.
+// Each call stands by itself (they come in any order): it keeps its own frame and lets go of those past `count`.
+designsApp.put("/:id/native/frames/:n", (c) =>
+  answer(c, async () => {
+    const n = Number(c.req.param("n"));
+    const count = Number(c.req.query("count"));
+    if (!Number.isInteger(count) || count < 1 || count > DESIGN_LIMITS.nativeFrames || !Number.isInteger(n) || n < 0 || n >= count) throw new DesignError("Name the frame by its place among the design's frames");
+    const bytes = Buffer.from(await c.req.arrayBuffer());
+    const size = pngSize(bytes);
+    if (!size) throw new DesignError("Send the frame as a PNG");
+    if (size.w > PICTURE_SIDE_MAX || size.h > PICTURE_SIDE_MAX) throw new DesignError(`A frame's picture is at most ${PICTURE_SIDE_MAX} pixels a side`);
+    const name = (c.req.query("name") ?? "").trim().slice(0, DESIGN_LIMITS.layerName) || `Frame ${n + 1}`;
+    return designTurn(c)(async () => {
+      const d = await mine(c);
+      if (!d.native) throw new DesignError("Save the design's document before its frames", 409);
+      await whole(nativeFrame(d, n), bytes);
+      // one not sent yet has no size: its picture is still on its way
+      const frames = Array.from({ length: count }, (_, i) => (i === n ? { name, ...size } : (d.native!.frames[i] ?? { name: `Frame ${i + 1}`, w: 0, h: 0 })));
+      for (let i = count; i < d.native.frames.length; i++) await rm(nativeFrame(d, i), { force: true });
+      return save({ ...d, native: { ...d.native, frames } });
+    });
+  }),
+);
+
+designsApp.get("/:id/native/frames/:n", async (c) => {
+  const d = await read(c.get("user").username, c.req.param("id"));
+  const n = Number(c.req.param("n"));
+  const bytes = d?.native && Number.isInteger(n) && n >= 0 && n < d.native.frames.length ? await readFile(nativeFrame(d, n)).catch(() => null) : null;
+  // drawn again at every save: the address says which save (?v=<native.at>), so a kept copy is never an old frame
+  return bytes ? c.body(new Uint8Array(bytes), 200, { "Content-Type": "image/png", "Cache-Control": "private, no-cache" }) : c.json({ error: "Not found" }, 404);
 });
 
 designsApp.get("/:id/pictures/:pid", async (c) => {

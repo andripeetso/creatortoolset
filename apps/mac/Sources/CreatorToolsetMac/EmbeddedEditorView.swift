@@ -92,13 +92,14 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
 
     var isStarted: Bool { editor != nil }
 
-    /// Makes the editor in this view's layer, with its control server on `port`.
-    func start(port: UInt16, token: String) throws {
+    /// Makes the editor in this view's layer, with its control server on `port`. `dataDir`: the folder in this app's
+    /// own (Application Support) where what the person set in it is kept.
+    func start(port: UInt16, token: String, dataDir: String = "editor") throws {
         let size = bounds.isEmpty ? CGSize(width: 1200, height: 700) : bounds.size
         metal.contentsScale = scale
         let config: [String: Any] = ["width": Double(size.width), "height": Double(size.height), "scale": Double(scale),
                                      "controlPort": Int(port), "controlToken": token,
-                                     "dataDir": appSupport.appendingPathComponent("editor").path]
+                                     "dataDir": appSupport.appendingPathComponent(dataDir).path]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         guard let made = embed.create(Unmanaged.passUnretained(metal).toOpaque(), json) else {
             let why = embed.lastError().map { String(cString: $0) } ?? ""

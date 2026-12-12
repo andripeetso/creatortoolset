@@ -1,0 +1,194 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Design } from "@contracts/design";
+import { useAuth } from "@/lib/auth";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const plain: Design = {
+  id: "0f8fad5b-d9cb-469f-a165-70867728950e",
+  owner: "tinyacrobatics",
+  name: "Tiny Acrobatics carousel",
+  kind: "carousel",
+  format: "portrait",
+  width: 1080,
+  height: 1350,
+  pictures: [],
+  createdAt: 1,
+  updatedAt: 1,
+  pages: [{ id: "p1", x: 0, y: 0, w: 1080, h: 1350, background: "#1d3557", layers: [{ id: "l1", type: "text", text: "Roll the mat out", font: "Inter", size: 96, color: "#ffffff", align: "left", x: 90, y: 480, w: 900, h: 120 }] }],
+};
+const kept: Design = { ...plain, native: { at: 1700, size: 2305, frames: [{ name: "Cover", w: 1080, h: 1350 }, { name: "Try it today", w: 1080, h: 1350 }] } };
+
+let served = plain;
+vi.mock("@/lib/designs", async (real) => ({ ...(await real<typeof import("@/lib/designs")>()), getDesign: vi.fn(async () => served) }));
+vi.mock("@/lib/design/own-fonts", async (real) => ({
+  ...(await real<typeof import("@/lib/design/own-fonts")>()),
+  loadOwnFonts: async () => {},
+  ownFonts: () => [{ id: "0123456789abcdef", family: "Tiny Acrobatics Display" }],
+}));
+/** The server's word that a design changed (sync topic "designs"), as the page hears it. */
+let designsChanged: () => void = () => {};
+vi.mock("@/lib/sync", async (real) => ({
+  ...(await real<typeof import("@/lib/sync")>()),
+  onTopic: (_topic: string, heard: () => void) => {
+    designsChanged = heard;
+    return () => void (designsChanged = () => {});
+  },
+}));
+vi.mock("@/components/AppBar", () => ({
+  AppBar: ({ children, trail }: { children?: React.ReactNode; trail?: React.ReactNode }) => (
+    <header>
+      {trail}
+      {children}
+    </header>
+  ),
+}));
+
+const { DesignGate } = await import("./NativeDesignPage");
+
+/** The Mac app as the page meets it: its mark on <html>, and what it is asked. */
+const asks: string[] = [];
+function macApp(designer: boolean) {
+  if (!designer) return;
+  document.documentElement.dataset.macNativeDesigner = "1";
+  (window as unknown as { webkit?: unknown }).webkit = {
+    messageHandlers: {
+      thisMac: {
+        postMessage: async (m: string) => {
+          asks.push(m);
+          return m === "native-designer:status" ? { available: true, open: false, designId: null, dirty: false } : { ok: true };
+        },
+      },
+    },
+  };
+}
+const says = (detail: object) => act(async () => void window.dispatchEvent(new CustomEvent("mac-native-designer", { detail })));
+
+let root: Root | undefined;
+let host: HTMLDivElement | undefined;
+const show = async (design: Design) => {
+  served = design;
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  await act(async () => root!.render(<DesignGate id={design.id} page={() => <p>the page's own designer</p>} />));
+  // the design, then the Mac app's answer
+  await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+  await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+};
+
+beforeEach(() => {
+  vi.useFakeTimers({ shouldAdvanceTime: false });
+  asks.length = 0;
+  useAuth.setState({ required: true, me: { username: "tinyacrobatics", role: "user", cloud: false, off: [] } });
+});
+
+afterEach(async () => {
+  await act(async () => root?.unmount());
+  host?.remove();
+  root = host = undefined;
+  delete document.documentElement.dataset.macNativeDesigner;
+  delete (window as unknown as { webkit?: unknown }).webkit;
+  vi.useRealTimers();
+});
+
+describe("where a design opens", () => {
+  it("with no Designer here: the page's own designer, and a design the Designer keeps as its frames' pictures", async () => {
+    macApp(false);
+    await show(plain);
+    expect(host!.textContent).toContain("the page's own designer");
+    await act(async () => root!.unmount());
+
+    await show(kept);
+    expect(host!.textContent).not.toContain("the page's own designer");
+    expect(host!.textContent).toContain("edited in the Designer of the Creator Toolset Mac app");
+    const pictures = [...host!.querySelectorAll("img")].map((i) => i.getAttribute("src"));
+    // each frame as the Designer last drew it; the address names that save
+    expect(pictures).toEqual([`/api/designs/${kept.id}/native/frames/0?v=1700`, `/api/designs/${kept.id}/native/frames/1?v=1700`]);
+    expect(host!.textContent).toContain("Export 2 PNGs");
+    expect(asks).toEqual([]);
+  });
+
+  it("in a Mac app with the Designer: opened there, rebuilt from its frames the first time, saved a moment after each change and when left", async () => {
+    macApp(true);
+    await show(plain);
+    expect(host!.textContent).not.toContain("the page's own designer");
+    const opened = asks.find((a) => a.startsWith("native-designer:open:"))!;
+    const sent = JSON.parse(opened.slice("native-designer:open:".length)) as { designId: string; rect: object; script?: { steps: Array<{ command: string }>; pictures: string[] } };
+    expect(sent.designId).toBe(plain.id);
+    // the person's own font goes along by its address, for the Designer to be handed
+    expect((sent as { fonts?: string[] }).fonts).toContain("/api/designs/fonts/0123456789abcdef");
+    // it never had a document there: the commands that rebuild its frames go with the ask
+    expect(sent.script!.steps.length).toBeGreaterThan(0);
+    expect(JSON.stringify(sent.script!.steps)).toContain("Roll the mat out");
+
+    // a change in the Designer: said at once, saved by itself after a moment (the document only: no frames drawn mid-work)
+    await says({ type: "dirty", designId: plain.id, dirty: true });
+    expect(host!.textContent).toContain("Not saved");
+    expect(asks).not.toContain("native-designer:save-quick");
+    await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
+    expect(asks).toContain("native-designer:save-quick");
+    // another design's news is not this page's
+    await says({ type: "dirty", designId: "another", dirty: true });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
+    expect(asks.filter((a) => a === "native-designer:save-quick")).toHaveLength(1);
+
+    // left with a change not saved yet: saved whole (its frames drawn), then closed
+    await says({ type: "dirty", designId: plain.id, dirty: true });
+    await act(async () => root!.unmount());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(asks.slice(-2)).toEqual(["native-designer:save", "native-designer:close"]);
+  });
+
+  it("a save made somewhere else while it is open: taken at once when nothing changed here, and the person's pick when something did", async () => {
+    macApp(true);
+    await show(kept);
+    const elsewhere = async (at: number) => {
+      served = { ...kept, native: { ...kept.native!, at } };
+      await act(async () => designsChanged());
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    };
+    // the assistant handed in a newer document, and nothing was changed here: the Designer takes it
+    await elsewhere(2000);
+    expect(asks).toContain("native-designer:reload");
+    expect(host!.textContent).not.toContain("changed somewhere else");
+
+    // again, but with a change made here: neither is thrown away without a word
+    asks.length = 0;
+    await says({ type: "dirty", designId: kept.id, dirty: true });
+    await elsewhere(3000);
+    expect(asks).not.toContain("native-designer:reload");
+    expect(host!.textContent).toContain("changed somewhere else");
+    await act(async () => void [...host!.querySelectorAll("button")].find((b) => b.textContent === "Keep mine")!.click());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(asks).toContain("native-designer:save-over");
+    expect(host!.textContent).not.toContain("changed somewhere else");
+
+    // this page's own save is not "somewhere else"
+    asks.length = 0;
+    await says({ type: "saved", designId: kept.id, frames: 2, at: 4000 });
+    await elsewhere(4000);
+    expect(asks).not.toContain("native-designer:reload");
+    expect(host!.textContent).not.toContain("changed somewhere else");
+  });
+
+  it("a design the Designer keeps opens there as it is, with no script, and one that could not open says why and can be tried again", async () => {
+    macApp(true);
+    const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
+    const real = handler.postMessage;
+    let refuse = true;
+    handler.postMessage = async (m: string) => (m.startsWith("native-designer:open:") && refuse ? (asks.push(m), { ok: false, error: "The server did not answer with the design." }) : real(m));
+    await show(kept);
+    const first = asks.find((a) => a.startsWith("native-designer:open:"))!;
+    expect(first).not.toContain('"script"');
+    expect(host!.textContent).toContain("The server did not answer with the design.");
+    refuse = false;
+    await act(async () => void [...host!.querySelectorAll("button")].find((b) => b.textContent === "Try again")!.click());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(asks.filter((a) => a.startsWith("native-designer:open:"))).toHaveLength(2);
+    expect(host!.textContent).not.toContain("Try again");
+  });
+});

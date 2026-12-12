@@ -234,7 +234,11 @@ app.use(async (c, next) => {
       ? 220 * 1024 * 1024
       : c.req.method === "POST" && c.req.path === "/api/editor/nle/reply"
         ? 4 * 1024 * 1024
-        : MAX_BODY;
+        : // a design's own document carries its pictures whole (designs.ts caps it at DESIGN_LIMITS.nativeBytes)
+          // (also sent by the account's own AI through its one-hour link, picture-link.ts)
+          (c.req.method === "PUT" && /^\/api\/designs\/[^/]+\/native$/.test(c.req.path)) || (c.req.method === "POST" && c.req.path.startsWith("/api/upload/picture/"))
+          ? 200 * 1024 * 1024
+          : MAX_BODY;
   return Number(c.req.raw.headers.get("content-length")) > cap ? c.text("Payload Too Large", 413) : next();
 });
 

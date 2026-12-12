@@ -82,6 +82,13 @@ SOFTWARE.
 ```
 
 - `craft-libs` (workspace crates inside `apps/editor-native/`): dual-licensed MIT OR Apache-2.0.
+
+The Designer in the Mac app (`Contents/Frameworks/libdesigner_embed.dylib`, built by `apps/designer-native/`) is
+FigCraft, https://github.com/storytold/figcraft, at the commit `apps/designer-native/Cargo.toml` names: dual-licensed
+under the MIT License or the Apache License 2.0, used here under the MIT License ("Copyright (c) 2026 ArtCraft Team and
+the FigCraft contributors", the same terms as above). Its source is not copied into this repository; the Mac app ships
+its `LICENSE-MIT`, `NOTICE` and `ATTRIBUTION.md` in `Contents/Resources/figcraft/`, taken from that commit when the app
+is built.
 - `symphonia` (audio demuxing/decoding crates linked into `libfilmcraft_embed.dylib`): MPL-2.0, unmodified; its source
   is on crates.io and at https://github.com/pdeljanov/Symphonia.
 - Bundled editor fonts (`Inter`, `Noto Serif`, `JetBrains Mono`, OFL-1.1) and egui fallback fonts (`egui-icons` MIT,

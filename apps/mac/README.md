@@ -44,6 +44,7 @@ Build settings are environment variables, read by `scripts/build-app.sh` at buil
 | `DEFAULT_SERVER` | none | A server added to the Servers list once, on first launch (https, or localhost) |
 | `CT_SKIP_NATIVE_EDITOR` | unset | `1` builds without the native editor, so the build needs no Rust: the AI Editor's drafts open in the page's own editor |
 | `CARGO_TARGET_DIR` | `apps/editor-native/target` | Where cargo builds the native editor (`aarch64-apple-darwin`) |
+| `CT_SKIP_NATIVE_DESIGNER` | unset | `1` builds without the Designer (`apps/designer-native`): designs open in the page's own designer |
 
 These can also live in `apps/mac/build.env` (git-ignored; copy `build.env.example`). The file is read first, and a
 setting already in the environment wins over it, so `release.sh`'s public feed and key are never overridden by it.
@@ -352,6 +353,18 @@ one at most once a minute). A crash of the app itself is macOS's report in
   made for each launch. The editor is made at the first draft and lives until the app quits. A build without it, and
   an older app, answer no `embedded` in `native-editor:status`, and the page opens its own editor.
   `CT_EDITOR_DYLIB=<full path>` runs a library of your own (with `swift run`, which has none).
+- A design opens in the Designer inside this window the same way: `scripts/build-app.sh` builds `apps/designer-native`
+  (`cargo build -p designer-embed`, FigCraft at the commit its `Cargo.toml` names) into
+  `Contents/Frameworks/libdesigner_embed.dylib`, with the same six functions under the `dg_embed_` prefix
+  (`apps/designer-native/apps/embed/include/designer_embed.h`), drawn by the same view in the same slot under the
+  page. `NativeDesignerBridge.swift` answers the page's `native-designer:` asks: `open` fetches the design's own
+  document (`GET /api/designs/:id/native`) into a working copy under this app's Application Support and opens it, or
+  rebuilds a design that never had one from the commands the page sends; `save` sends the document back, and each
+  frame drawn as a picture; `call` passes a request on to the Designer's control server kept to the design's own
+  folder. A save names the server's save it started from, so a document the assistant or another Mac saved meanwhile
+  is never written over unasked. A working copy with changes that never reached the server is opened again at the
+  next open. `Contents/Helpers/ct-designer` is the same engine from a shell (a program that only calls the library);
+  the AI tools this app runs find it on their `PATH`. `CT_DESIGNER_DYLIB=<full path>` runs a library of your own.
 
 ## The menu bar
 

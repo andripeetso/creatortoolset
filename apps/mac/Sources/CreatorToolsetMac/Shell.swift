@@ -44,6 +44,7 @@ final class Shell: NSObject, ObservableObject {
     let recorder = Recorder()
     /// The editor inside the window (NativeEditorBridge.swift).
     let nativeEditor = NativeEditorBridge()
+    let nativeDesigner = NativeDesignerBridge()
     /// The server on this Mac (Server.swift), when this build has one; runsHere = the window uses it, not a site.
     let server: LocalServer? = LocalServer.folder == nil ? nil : LocalServer()
     @Published private(set) var runsHere = false
@@ -236,12 +237,23 @@ final class Shell: NSObject, ObservableObject {
         nativeEditor.dispatchEvent = { [weak self] detail in self?.pushNativeEditorEvent(detail) }
         nativeEditor.onShowMainWindow = { [weak self] in self?.showWindow() }
         nativeEditor.webView = view
+        nativeDesigner.getSite = { [weak self] in
+            guard let self else { return Site(base: Self.noServer, cookies: []) }
+            return await self.client()
+        }
+        nativeDesigner.dispatchEvent = { [weak self] detail in self?.pushNativeDesignerEvent(detail) }
+        nativeDesigner.webView = view
         view.onThisMacCommand = { [weak self] in self?.thisMacCommand($0) }
         view.onThisMacAsk = { [weak self, weak view] ask, done in
             guard let self else { return done(["aiOn": false, "paired": false]) }
             // Native FilmCraft editor bridge (NativeEditorBridge.swift)
             if isNativeEditorAsk(ask) {
                 Task { done(await self.nativeEditor.handleAsk(ask)) }
+                return
+            }
+            // The Designer in this window (NativeDesignerBridge.swift)
+            if isNativeDesignerAsk(ask) {
+                Task { done(await self.nativeDesigner.handleAsk(ask)) }
                 return
             }
             // Face Blur's page (FaceBlurBridge.swift): the files it may take are the ones picked or dropped in this window
@@ -451,6 +463,7 @@ final class Shell: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.nativeEditor.terminateSynchronously()
+                self?.nativeDesigner.terminateSynchronously()
                 self?.runners.stopAll()
                 // an export being saved leaves no half-written file (after the chunk being written now)
                 if let store = self?.exportFiles { self?.exportWriteQueue.sync { store.abortAll() } }
@@ -1184,6 +1197,10 @@ final class Shell: NSObject, ObservableObject {
         if nativeEditor.isRunning || nativeEditor.activeEditId != nil {
             Task { await nativeEditor.closeSession() }
         }
+        // a design open on the server being left: its unsent changes stay in its working copy for the next open
+        if nativeDesigner.activeDesignId != nil {
+            Task { await nativeDesigner.close() }
+        }
         base = url
         markDevice()
         Task { await refresh() }
@@ -1885,6 +1902,27 @@ struct Site: @unchecked Sendable {
 
     func putData(_ path: String, _ body: [String: Any]) async throws -> Data {
         try await send("PUT", path, body: body).0
+    }
+
+    /// A PUT whose body is a file's bytes (a design's document, a frame drawn as a picture): the server's answer.
+    func putBytes(_ path: String, _ bytes: Data, timeout: TimeInterval = 300) async throws -> Data {
+        var request = URLRequest(url: URL(string: path, relativeTo: base) ?? base)
+        request.httpMethod = "PUT"
+        request.timeoutInterval = timeout
+        request.httpShouldHandleCookies = false
+        request.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: cookies)
+        if let workspace, !workspace.isEmpty {
+            request.setValue(workspace, forHTTPHeaderField: "X-CT-Workspace")
+        }
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let delegate = RedirectStrippingDelegate(baseScheme: base.scheme ?? "", baseHost: base.host ?? "", basePort: base.port)
+        let (data, response) = try await URLSession.shared.upload(for: request, from: bytes, delegate: delegate)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            let serverError = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
+            throw SiteError.status(code, serverError)
+        }
+        return data
     }
 
     /// Downloads a server path to a temporary file using the window's session cookies.

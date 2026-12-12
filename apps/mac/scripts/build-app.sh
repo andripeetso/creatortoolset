@@ -217,7 +217,30 @@ if [ "${CT_SKIP_NATIVE_EDITOR:-0}" != "1" ]; then
     "$repo/apps/editor-native/assets/fonts"/OFL-*.txt "$app/Contents/Resources/filmcraft/"
 fi
 
-# inside out: the server's programs, the native editor, Sparkle's helpers, Sparkle, then the app (Sparkle's documented order)
+# ---- the Designer, drawn inside the app's window (FilmcraftEmbed.designer loads it from Contents/Frameworks) ----
+native_designer="$app/Contents/Frameworks/libdesigner_embed.dylib"
+if [ "${CT_SKIP_NATIVE_DESIGNER:-0}" != "1" ]; then
+  designer="$repo/apps/designer-native"
+  [ -f "$designer/Cargo.toml" ] || { echo "apps/designer-native/Cargo.toml is missing (set CT_SKIP_NATIVE_DESIGNER=1 to skip)" >&2; exit 1; }
+  command -v cargo >/dev/null 2>&1 || { echo "cargo is required to build the Designer (set CT_SKIP_NATIVE_DESIGNER=1 to skip)" >&2; exit 1; }
+  designer_target="${CARGO_TARGET_DIR:-$designer/target}"
+  # --locked: the Designer is built from the exact FigCraft commit and dependencies Cargo.lock names
+  cargo build --locked --release --target aarch64-apple-darwin --manifest-path "$designer/Cargo.toml" -p designer-embed
+  cp "$designer_target/aarch64-apple-darwin/release/libdesigner_embed.dylib" "$native_designer"
+  install_name_tool -id @rpath/libdesigner_embed.dylib "$native_designer"
+  file -b "$native_designer" | grep -q 'arm64' || { echo "the Designer is not arm64: $(file -b "$native_designer")" >&2; exit 1; }
+  # ct-designer: the same engine from a shell (scripts, the assistant's own tools): a program that only calls the library
+  mkdir -p "$app/Contents/Helpers"
+  clang -arch arm64 -O2 -Wall -o "$app/Contents/Helpers/ct-designer" "$designer/apps/embed/cli/main.c"
+  # FigCraft's own licence and notices travel with libdesigner_embed.dylib, from the checkout cargo built it from
+  figcraft=$(cargo metadata --locked --format-version 1 --manifest-path "$designer/Cargo.toml" \
+    | grep -o '"manifest_path":"[^"]*/crates/engine/Cargo.toml"' | head -1 | sed -e 's/^"manifest_path":"//' -e 's|/crates/engine/Cargo.toml"$||')
+  [ -f "$figcraft/LICENSE-MIT" ] || { echo "FigCraft's licence was not found beside its source ($figcraft)" >&2; exit 1; }
+  mkdir -p "$app/Contents/Resources/figcraft"
+  cp "$figcraft/LICENSE-MIT" "$figcraft/NOTICE" "$figcraft/ATTRIBUTION.md" "$app/Contents/Resources/figcraft/"
+fi
+
+# inside out: the server's programs, the native editor and the Designer, Sparkle's helpers, Sparkle, then the app (Sparkle's documented order)
 id="${SIGN_IDENTITY:--}"
 opts=(--force --sign "$id")
 [ "$id" != "-" ] && opts+=(--options runtime --timestamp)
@@ -233,6 +256,10 @@ while IFS= read -r -d '' f; do
 done < <(find "$server" -type f \( -perm -u+x -o -name '*.node' -o -name '*.dylib' \) -print0)
 if [ -f "$native_editor" ]; then
   codesign "${opts[@]}" "$native_editor"
+fi
+if [ -f "$native_designer" ]; then
+  codesign "${opts[@]}" "$native_designer"
+  codesign "${opts[@]}" "$app/Contents/Helpers/ct-designer"
 fi
 fw="$app/Contents/Frameworks/Sparkle.framework/Versions/B"
 codesign "${opts[@]}" "$fw/XPCServices/Installer.xpc"

@@ -100,6 +100,13 @@ export function DesignThumb({ id, stamp, width, height, tile }: { id: string; st
     drawPage(ctx, { ...page, layers: layoutLayers(page.layers, measureWords) }, f.w, f.h, loaded);
   }, [design, drawn, loaded]);
 
+  // a design the Mac app's Designer keeps: its first frame as the Designer drew it at its last save
+  const kept = design?.native?.frames[0];
+  if (design?.native && kept?.w) {
+    const src = `/api/designs/${design.id}/native/frames/0?v=${design.native.at}`;
+    if (tile === undefined) return <img src={src} alt="" aria-hidden loading="lazy" className="block w-full bg-zinc-500/10" style={{ aspectRatio: `${kept.w} / ${kept.h}` }} />;
+    return <img src={src} alt="" aria-hidden loading="lazy" className={`block rounded-[3px] ring-1 ring-zinc-500/25 ${kept.w / kept.h >= tile ? "h-auto w-full" : "h-full w-auto"}`} style={{ aspectRatio: `${kept.w} / ${kept.h}` }} />;
+  }
   const cover = coverOf(design);
   const first = design && cover && frameOf(cover, 0, design.width, design.height);
   const w = first ? first.w : width;

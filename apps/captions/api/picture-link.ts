@@ -12,13 +12,30 @@ import { findUser } from "./users";
  * (show_picture and design_update's picture.path, mcp.ts). Where this server is on that computer it reads the file
  * itself. Elsewhere the AI sends it with one curl: the link in the path is its only credential, as an upload link's is
  * (assistant-files.ts), and it names where the one picture goes: under the reply being written (`turn`), or into one
- * of the account's designs (`design`), through that design's own route as the account, gates and all.
+ * of the account's designs (`design`), through that design's own route as the account, gates and all. The same kind
+ * of link carries a design's own Designer document there and back (`native`), for the AI that works on it with the
+ * Designer's engine on its computer (mcp-tools/designs.ts design_get and design_file).
  */
 
 const LINK_MS = 3600_000;
 const mac = (body: string) => createHmac("sha256", env.appSecret).update(`picture-link:${body}`).digest("base64url");
 
-export type PictureTo = { user: string; name: string; turn?: string; design?: string };
+export type PictureTo = {
+  user: string;
+  name: string;
+  turn?: string;
+  design?: string;
+  /**
+   * Not a picture for the design but the design's own Designer document (read with GET, replaced with PUT; `since`: the
+   * save it was made from), or the drawn picture of its frame at this place among `count` (PUT).
+   */
+  native?: "doc" | number;
+  count?: number;
+  since?: number;
+};
+
+/** A path as one word of a POSIX shell's command. */
+export const shellQuoted = (p: string): string => `'${p.replaceAll("'", "'\\''")}'`;
 
 /** Signed, not remembered (it works on the process that answers after a restart), and good for an hour. */
 export function pictureLink(to: PictureTo): string {
@@ -44,8 +61,7 @@ export async function pictureAt(p: unknown, origin: string, to: PictureTo): Prom
   if (typeof p !== "string" || !path.isAbsolute(p) || /[\r\n\0]/.test(p)) throw new Error("Give the picture's full path on the computer you run on, such as /Users/you/Pictures/thumbnail.png.");
   if (serverKind() !== "mac") {
     // shortcut: a POSIX shell's quoting (the assistant's AI runs on a Mac), a PC's shell needs its own as upload_file's command has
-    const quoted = `'${p.replaceAll("'", "'\\''")}'`;
-    return { command: `curl -sS -X POST -H 'Content-Type: application/octet-stream' --data-binary @${quoted} '${origin}/api/upload/picture/${pictureLink(to)}'` };
+    return { command: `curl -sS -X POST -H 'Content-Type: application/octet-stream' --data-binary @${shellQuoted(p)} '${origin}/api/upload/picture/${pictureLink(to)}'` };
   }
   const bytes = await readFile(p).catch(() => null);
   if (!bytes) throw new Error(`No file at ${p}: give the picture's full path.`);
@@ -64,10 +80,28 @@ type Call = (path: string, init?: RequestInit) => Promise<Response>;
 /** POST /api/upload/picture/:token, before the account gate: the file's bytes as the body (the server's own body limit caps it). */
 export function pictureLinkApp(call: Call) {
   const app = new Hono();
+  // A design's own Designer document, read and replaced, and its frames' drawn pictures: through the design's own
+  // routes as the account, so their checks (whose design, how large, changed since) are the only ones.
+  const native = async (token: string, method: "GET" | "PUT", sent?: ArrayBuffer): Promise<Response> => {
+    const gone = () => Response.json({ error: "This link has expired: ask for a new one" }, { status: 404 });
+    const to = linkTarget(token);
+    const owner = to && findUser(to.user);
+    if (!to || !owner || !to.design || to.native === undefined || (method === "GET" && to.native !== "doc")) return gone();
+    const at = `/api/designs/${encodeURIComponent(to.design)}/native`;
+    const where = to.native === "doc" ? `${at}${to.since === undefined ? "" : `?since=${to.since}`}` : `${at}/frames/${to.native}?count=${to.count ?? 1}&name=${encodeURIComponent(to.name)}`;
+    const r = await innerCall.run(sessionOf(owner), () => call(where, sent ? { method, headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(sent) } : { method }));
+    if (method === "GET") return r.ok ? new Response(r.body, { status: 200, headers: { "content-type": "application/octet-stream" } }) : Response.json({ error: "This design has no Designer document" }, { status: 404 });
+    if (r.ok) return Response.json(to.native === "doc" ? { kept: "the design's document" } : { kept: `the picture of frame ${to.native + 1}` });
+    const said = (await r.json().catch(() => ({}))) as { error?: string };
+    // 409: saved by someone else since this document was got
+    return Response.json({ error: r.status === 409 ? "The design was changed since you got its document: get it again (design_get) and make your change in that one" : (said.error ?? "The design did not take it") }, { status: r.status === 409 ? 409 : 400 });
+  };
   app.post("/:token", async (c) => {
     const to = linkTarget(c.req.param("token"));
     const owner = to && findUser(to.user);
     if (!to || !owner) return c.json({ error: "This link has expired: ask for a new one" }, 404);
+    // a design's own document or a frame's drawn picture (POST like a picture: PUT under /api/upload is an upload's part)
+    if (to.native !== undefined) return native(c.req.param("token"), "PUT", await c.req.arrayBuffer());
     const bytes = Buffer.from(await c.req.arrayBuffer());
     try {
       if (!to.design) return c.json({ shown: notePicture(to.user, to.turn ?? "", to.name, bytes).name });
@@ -80,5 +114,6 @@ export function pictureLinkApp(call: Call) {
       return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
     }
   });
+  app.get("/:token", (c) => native(c.req.param("token"), "GET"));
   return app;
 }

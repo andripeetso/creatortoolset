@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -197,6 +197,79 @@ describe("the Designer's tools", () => {
     }
   });
 
+  it("a design the Mac app's Designer keeps is worked on as its document: got with one command, handed back with another, never over a change made meanwhile", async () => {
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+    /** A document as the Designer saves it: a zip (only its first bytes are looked at here). */
+    const doc = (words: string) => Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(words.padEnd(40, "."))]);
+    const made = await tool(anaKey, "design_make", { format: "portrait", name: "Tiny Acrobatics carousel" });
+    const { serve } = await import("@hono/node-server");
+    const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    try {
+      await new Promise((r) => server.once("listening", r));
+      const at = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const call = async <T>(name: string, args: Record<string, unknown>) => {
+        const r = (await (await fetch(`${at}/api/mcp`, { method: "POST", headers: { "content-type": "application/json", authorization: anaKey }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) })).json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+        return { error: !!r.result.isError, text: r.result.content[0]!.text, out: (r.result.content[0]!.text.startsWith("{") ? JSON.parse(r.result.content[0]!.text) : {}) as T };
+      };
+      // never the Sync one: it would stop this process, which is also the server the command calls
+      const shell = (run: string, cwd: string) => new Promise<{ code: number; said: string }>((done) => execFile("sh", ["-c", run], { timeout: 20_000, cwd }, (e, out) => done({ code: e ? ((e as { code?: number }).code ?? 1) : 0, said: out })));
+      const work = mkdtempSync(path.join(dataDir, "ana's work "));
+      const frame = path.join(work, "Cover.png");
+      writeFileSync(frame, png);
+
+      // the Designer saved it (the Mac app's own save): from here on its document is the design
+      const save = (body: Buffer) => fetch(`${at}/api/designs/${made.out.id}/native?frames=1`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(body) });
+      expect((await save(doc("as the user left it"))).status).toBe(200);
+      await fetch(`${at}/api/designs/${made.out.id}/native/frames/0?count=1&name=Cover`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(png) });
+      expect((await call("design_update", { id: made.out.id, frames: [] })).text).toContain("edited in the Designer");
+
+      // the AI reads it: no frames to rewrite, but where its document is and how it is worked on
+      type Kept = { designer: { saved_at: number; frames: Array<{ n: number; name: string }>; document: { run: string } }; how: string };
+      const read = await call<Kept>("design_get", { id: made.out.id });
+      expect(read.out.designer.frames).toMatchObject([{ n: 1, name: "Cover", w: 1, h: 1 }]);
+      expect(read.out.how).toContain("ct-designer run");
+      expect(read.out.designer.document.run).toContain("-o 'Tiny-Acrobatics-carousel.figcraft'");
+      expect(await shell(read.out.designer.document.run, work)).toMatchObject({ code: 0 });
+      const got = path.join(work, "Tiny-Acrobatics-carousel.figcraft");
+      expect(readFileSync(got)).toEqual(doc("as the user left it"));
+
+      // it changes the document and hands it back, with its frame drawn
+      writeFileSync(got, doc("as the AI changed it"));
+      const filed = await call<{ id: string; run: string; then: string }>("design_file", { id: made.out.id, path: got, frames: [frame], based_on: read.out.designer.saved_at });
+      expect(filed.out.id).toBe(made.out.id);
+      const handed = await shell(filed.out.run, work);
+      expect(handed).toMatchObject({ code: 0 });
+      expect(handed.said).toContain("the design's document");
+      expect(handed.said).toContain("the picture of frame 1");
+      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(doc("as the AI changed it"));
+
+      // the user saved in the Designer after the AI got the document: the AI's older copy never writes over that
+      const stale = (await call<Kept>("design_get", { id: made.out.id })).out.designer.saved_at;
+      await new Promise((r) => setTimeout(r, 5));
+      expect((await save(doc("the user again"))).status).toBe(200);
+      const late = await shell((await call<{ run: string }>("design_file", { id: made.out.id, path: got, based_on: stale })).out.run, work);
+      expect(late.code).not.toBe(0);
+      expect(late.said).toContain("changed since you got its document");
+      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(doc("the user again"));
+
+      // a new design starts from a document too; another account's link reaches nothing of ana's
+      const fresh = await call<{ id: string; name: string; run: string }>("design_file", { name: "Ramp week", path: got });
+      expect(fresh.out).toMatchObject({ name: "Ramp week" });
+      expect(fresh.out.id).not.toBe(made.out.id);
+      expect((await shell(fresh.out.run, work)).code).toBe(0);
+      expect((await tool<Kept>(anaKey, "design_get", { id: fresh.out.id })).out.designer.saved_at).toBeGreaterThan(0);
+      expect((await tool(nicoKey, "design_get", { id: fresh.out.id })).error).toBe(true);
+      expect((await call("design_file", { name: "Nowhere", path: "carousel.figcraft" })).text).toContain("full path");
+      // what is no document is refused in words, and the command fails
+      writeFileSync(got, "not a document at all, however long it is");
+      const wrong = await shell((await call<{ run: string }>("design_file", { id: fresh.out.id, path: got })).out.run, work);
+      expect(wrong.code).not.toBe(0);
+      expect(wrong.said).toContain("as the Designer saves it");
+    } finally {
+      server.close();
+    }
+  });
+
   it("a canvas the user started untitled is named by the AI that designs in it", async () => {
     // the user's own blank canvas, as the Designer's New canvas makes it
     const r = await app.request("/api/designs", { method: "POST", headers: { "content-type": "application/json", authorization: anaKey }, body: JSON.stringify({ format: "portrait", blank: true, pages: 0, name: "Untitled canvas" }) });
@@ -218,7 +291,7 @@ describe("the Designer's tools", () => {
   it("the assistant in the app has the same three tools, and they are refused for an account whose Designer is switched off", async () => {
     const dock = `Bearer ${mintJobToken("ana", "turn-design")}`;
     const listed = (await (await app.request("/api/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: dock }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) })).json()) as { result: { tools: Array<{ name: string }> } };
-    expect(listed.result.tools.map((t) => t.name).filter((n) => n.startsWith("design_"))).toEqual(["design_get", "design_make", "design_update"]);
+    expect(listed.result.tools.map((t) => t.name).filter((n) => n.startsWith("design_"))).toEqual(["design_get", "design_make", "design_update", "design_file"]);
     const made = await tool(dock, "design_make", { format: "portrait", name: "From the dock" });
     expect(made.out).toMatchObject({ name: "From the dock", frames: 1 });
     expect((await tool(dock, "design_update", { id: made.out.id, frames: [{ id: "p1", layers: [{ ...text, text: "Hello" }] }] })).out.changed).toMatchObject([{ frame: "p1", layers: ["l1"] }]);

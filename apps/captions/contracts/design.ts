@@ -47,7 +47,7 @@ export const DESIGN_GAP = 120;
 export const DESIGN_ADJUST = ["exposure", "contrast", "highlights", "shadows", "warmth", "tint", "saturation"] as const;
 export type DesignAdjust = (typeof DESIGN_ADJUST)[number];
 
-export const DESIGN_LIMITS = { styles: 60, designs: 300, pages: 20, loose: 200, frameMin: 16, frameMax: 4096, canvas: 100_000, layers: 40, depth: 4, text: 2000, svg: 20_000, name: 120, layerName: 60, notes: 2000, points: 200, marks: 6, pictures: 60, pictureBytes: 8_000_000, fonts: 40, fontBytes: 16_000_000, paints: 8, stops: 16, components: 60, props: 12, overrideBytes: 60_000 } as const;
+export const DESIGN_LIMITS = { nativeBytes: 200_000_000, nativeFrames: 60, styles: 60, designs: 300, pages: 20, loose: 200, frameMin: 16, frameMax: 4096, canvas: 100_000, layers: 40, depth: 4, text: 2000, svg: 20_000, name: 120, layerName: 60, notes: 2000, points: 200, marks: 6, pictures: 60, pictureBytes: 8_000_000, fonts: 40, fontBytes: 16_000_000, paints: 8, stops: 16, components: 60, props: 12, overrideBytes: 60_000 } as const;
 
 /** The ways a layer can mix with what is under it, beside lying over it. */
 export const DESIGN_BLENDS = ["multiply", "screen", "overlay", "darken", "lighten", "soft-light"] as const;
@@ -641,6 +641,21 @@ export interface DesignPage {
 /** What a design was made from: a Workshop piece (its blocks are the pages' words), a video moment, or a library photo. */
 export type DesignSource = { session: string; doc: string } | { version: string; t?: number };
 
+/**
+ * A design the Mac app's Designer has taken over. Its own document is kept beside the design (GET and PUT
+ * /api/designs/:id/native), and from then on that document is the design: `pages` stay as they were when it was first
+ * opened there. Each frame is kept as a finished PNG (GET /api/designs/:id/native/frames/<n>), drawn at every save,
+ * for the lists, a plain browser and downloads.
+ */
+export interface DesignNative {
+  /** when the document was last saved here */
+  at: number;
+  /** the document's bytes */
+  size: number;
+  /** its frames in their order */
+  frames: { name: string; w: number; h: number }[];
+}
+
 export interface DesignSummary {
   id: string;
   name: string;
@@ -652,6 +667,8 @@ export interface DesignSummary {
   from?: DesignSource;
   /** The brand project it belongs to (a Workshop project's id): the one it was made in. */
   project?: string;
+  /** kept by the Mac app's Designer: the list shows its first frame's picture, and counts its frames */
+  native?: DesignNative;
   updatedAt: number;
 }
 

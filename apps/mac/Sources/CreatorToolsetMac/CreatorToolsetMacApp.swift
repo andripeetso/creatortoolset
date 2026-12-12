@@ -408,8 +408,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return .terminateCancel
             }
         }
+        // the Designer saves by itself a few seconds after a change: asked only inside that wait, or when a save failed
+        if Self.shell?.nativeDesigner.isDirty == true {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Your design has changes that are not saved yet."
+            alert.informativeText = "Quitting now may lose the last of them."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Quit Anyway")
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                ScreenPermission.cancelRelaunch()
+                return .terminateCancel
+            }
+        }
         AppDelegate.quitting = true
         Self.shell?.nativeEditor.terminateSynchronously()
+        Self.shell?.nativeDesigner.terminateSynchronously()
         // the server on this Mac exits before the app does; reply on the main RunLoop (not DispatchQueue.main)
         // so .terminateLater cannot deadlock even if NSApp.terminate was called from a main-queue block
         guard let server = Self.shell?.server, server.stopForQuit(then: {

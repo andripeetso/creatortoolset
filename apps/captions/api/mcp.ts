@@ -158,7 +158,9 @@ Locked blocks are ones the user approved: leave them as they are.
 Designer: the user's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers they then
 edit by hand. You do the designing: design_get lists the designs and reads one (every frame with its layers, a picture
 of it, and how a design is written and changed), design_make starts one, design_update changes whole frames or
-single layers and shows you the result. Look at what you made and fix it before you say it is done.
+single layers and shows you the result. Look at what you made and fix it before you say it is done. A design the user's
+Mac app keeps in its own Designer (design_get says so) is a document you change with that Designer's engine on the
+computer you run on, and hand in with design_file: design_get says how.
 
 Animator: layered motion graphics and transparent overlays that both you and the user can edit.
 For quick simple titles/callouts on an open timeline, prefer nle_run addGraphic/editGraphic. For full kinetic
@@ -2391,7 +2393,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  * as one that can remove, so an AI app asks before it runs.
  */
 const READS = new Set("anim_inspect anim_preview editor_view editor_pack render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
-const REPLACES = new Set("media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
+const REPLACES = new Set("design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
 const ADDS = new Set("show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);

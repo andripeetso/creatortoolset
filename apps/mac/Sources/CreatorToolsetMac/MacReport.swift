@@ -82,11 +82,19 @@ func which(_ name: String) -> String? {
     return nil
 }
 
-/// The environment for a CLI run: the CLI's own folder first on PATH, so a Node script beside it (nvm) finds its own node.
-func withBinaryOnPath(_ env: [String: String], binary path: String) -> [String: String] {
-    guard path.contains("/") else { return env }
+/// This app's own programs that a CLI's tools run by name (ct-designer: the Designer's engine from a shell,
+/// apps/designer-native), when this app has them.
+func ownHelpersDir(bundle: Bundle = .main) -> String? {
+    let dir = bundle.bundleURL.appendingPathComponent("Contents/Helpers").path
+    return FileManager.default.fileExists(atPath: dir) ? dir : nil
+}
+
+/// The environment for a CLI run: the CLI's own folder first on PATH, so a Node script beside it (nvm) finds its own
+/// node, and this app's own programs last, so they are found by name and shadow nothing of the person's.
+func withBinaryOnPath(_ env: [String: String], binary path: String, helpers: String? = ownHelpersDir()) -> [String: String] {
     var out = env
-    out["PATH"] = (path as NSString).deletingLastPathComponent + ":" + (env["PATH"] ?? "")
+    if path.contains("/") { out["PATH"] = (path as NSString).deletingLastPathComponent + ":" + (env["PATH"] ?? "") }
+    if let helpers { out["PATH"] = (out["PATH"].map { $0.isEmpty ? "" : $0 + ":" } ?? "") + helpers }
     return out
 }
 

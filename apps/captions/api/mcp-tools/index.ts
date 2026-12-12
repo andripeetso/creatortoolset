@@ -161,6 +161,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   design_get: "designs",
   design_make: "designs",
   design_update: "designs",
+  design_file: "designs",
   carousel_style_save: "designs",
 
   // workshop

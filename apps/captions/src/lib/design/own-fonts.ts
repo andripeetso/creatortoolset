@@ -67,6 +67,9 @@ export async function removeOwnFont(id: string): Promise<void> {
   set((await send<{ fonts: DesignFont[] }>("DELETE", fontUrl(id))).fonts);
 }
 
+/** The person's own fonts as this window has them now (after loadOwnFonts). */
+export const ownFonts = (): readonly DesignFont[] => own;
+
 const subscribe = (h: () => void) => (heard.add(h), () => void heard.delete(h));
 /** The person's own fonts, read on first use; what draws words draws again when the list changes. */
 export function useOwnFonts(): readonly DesignFont[] {
