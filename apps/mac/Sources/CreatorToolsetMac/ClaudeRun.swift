@@ -60,6 +60,10 @@ private final class RunState<S: RunStream> {
     let lock = NSLock()
     var stream: S
     var lastSend = Date.distantPast
+    /// when the reply's text last went out (the pause is between texts: a keep-alive holds no word back), and text
+    /// that came within that pause, which the keep-alive sends at its next look
+    var lastText = Date.distantPast
+    var unsent: String?
     var lastActivityAt = Date()
     var sawText = false
     var sawTool = false
@@ -134,6 +138,7 @@ private final class AcpSpeech {
     let lock = NSLock()
     var text = ""
     var lastSend = Date.distantPast
+    var unsent = false   // text that came within the pause after a send
     var stopped = false
     var finished = false
     var run: AcpRun?
@@ -183,6 +188,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
                 let due = Date().timeIntervalSince(speech.lastSend) >= sendEverySeconds
                 let text = due ? speech.text : nil
                 if due { speech.lastSend = Date() }
+                speech.unsent = !due
                 speech.lock.unlock()
                 if let text, !send(text) {
                     speech.lock.lock()
@@ -228,14 +234,18 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     if alreadyStopped { run.cancel() }
     let alive = Thread {
         while true {
-            Thread.sleep(forTimeInterval: min(1, aliveEvery / 2))
+            Thread.sleep(forTimeInterval: min(sendEverySeconds, aliveEvery / 2))
             speech.lock.lock()
             if speech.finished || speech.stopped {
                 speech.lock.unlock()
                 return
             }
-            let due = Date().timeIntervalSince(speech.lastSend) >= aliveEvery
-            if due { speech.lastSend = Date() }
+            // the rest of a sentence goes out after the pause, not with the keep-alive: no later text may come to carry it
+            let due = Date().timeIntervalSince(speech.lastSend) >= (speech.unsent ? sendEverySeconds : aliveEvery)
+            if due {
+                speech.lastSend = Date()
+                speech.unsent = false
+            }
             let text = speech.text
             speech.lock.unlock()
             if due && !send(text) {
@@ -364,11 +374,12 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
         }
     }
     // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
+    let waitsForJSON = folder && !req.asks && req.mcp == nil
     let outcome: StreamOutcome<ClaudeStream>
     do {
         outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env, asks: req.asks),
-                                prompt: requestText(req.user, folder: folder), folder: folder && !req.asks && req.mcp == nil, send: send, step: step, tmp: tmp,
-                                stream: ClaudeStream(cwd: cwd.path), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
+                                prompt: requestText(req.user, folder: folder), folder: waitsForJSON, send: send, step: step, tmp: tmp,
+                                stream: ClaudeStream(cwd: cwd.path, narrates: !waitsForJSON), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver),
                                 live: live, turnAnswer: live == nil ? nil : { try answerOf($0) })
     } catch {
@@ -875,18 +886,25 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
     watchdogTimer.resume()
     defer { watchdogTimer.cancel() }
 
-    // Keep-alive: the site gives up after 60 s of silence, so the current text goes out at least every 20 s.
+    // Keep-alive: the site gives up after 60 s of silence, so the current text goes out at least every 20 s. It also
+    // sends the rest of a sentence that came within the pause after a send: a tool may run for minutes before more text.
     let alive = Thread {
         while !state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil }) {
-            Thread.sleep(forTimeInterval: 1)
+            Thread.sleep(forTimeInterval: sendEverySeconds)
             if state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil }) { break }
-            let due = state.with { s -> Bool in
-                guard Date().timeIntervalSince(s.lastSend) >= aliveEverySeconds else { return false }
+            let shown = state.with { s -> String? in
+                if let rest = s.unsent {
+                    guard Date().timeIntervalSince(s.lastText) > sendEverySeconds else { return nil }
+                    s.unsent = nil
+                    s.lastText = Date()
+                    s.lastSend = s.lastText
+                    return rest
+                }
+                guard Date().timeIntervalSince(s.lastSend) >= aliveEverySeconds else { return nil }
                 s.lastSend = Date()
-                return true
+                return folder && !looksLikeJSON(s.stream.text) ? "" : s.stream.text
             }
-            guard due else { continue }
-            let shown = state.with { s in folder && !looksLikeJSON(s.stream.text) ? "" : s.stream.text }
+            guard let shown else { continue }
             if !sendNow(shown) { stopProcess(nil, false) }
         }
     }
@@ -948,6 +966,7 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                             $0.lastSend = Date()
                         }
                     case .result:
+                        state.with { $0.unsent = nil }   // the answer itself follows: no words of this reply go to the next
                         guard let live, let turnAnswer else {
                             if ask != nil || held { stdin.close() }   // nothing more to answer: the CLI ends
                             break
@@ -971,8 +990,14 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                         stdin.write(line)
                     case .text(let text):
                         let go = state.with { s -> Bool in
-                            guard !(folder && !looksLikeJSON(text)), Date().timeIntervalSince(s.lastSend) > sendEverySeconds else { return false }
-                            s.lastSend = Date()
+                            guard !(folder && !looksLikeJSON(text)) else { return false }
+                            guard Date().timeIntervalSince(s.lastText) > sendEverySeconds else {
+                                s.unsent = text
+                                return false
+                            }
+                            s.lastText = Date()
+                            s.lastSend = s.lastText
+                            s.unsent = nil
                             return true
                         }
                         if go, !sendNow(text) {

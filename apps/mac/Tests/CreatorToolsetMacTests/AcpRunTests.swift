@@ -120,6 +120,27 @@ final class AcpRunTests: XCTestCase {
         XCTAssertEqual(sent.firstObject as? String, "")
     }
 
+    /// A sentence's first piece is sent at once; the rest goes out soon after, not with the keep-alive 20 s later.
+    func testASentenceIsSentWholeWhileTheAgentWorksOn() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("says_then_works.py")
+        // the quiet agent, saying a sentence in two pieces before its quiet 1.5 s
+        let chunk = #"send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}}}})"#
+        let said = Self.quietAgent.replacingOccurrences(
+            of: "        time.sleep(1.5)\n",
+            with: "        for part in [\"Making\", \" both now.\"]:\n            \(chunk)\n        time.sleep(1.5)\n")
+        XCTAssertNotEqual(said, Self.quietAgent)
+        try said.write(to: script, atomically: true, encoding: .utf8)
+        let req = RelayRequest(json: Data(#"{"id":"r1","system":"S","user":"U","driver":"acp"}"#.utf8))!
+        let opts = RelayOptions(model: "", effort: "", home: "", resume: "", driver: "acp",
+                                acp: AcpLaunch(command: "/usr/bin/python3", args: [script.path]))
+        let sent = NSMutableArray()
+        _ = try acpAnswer(req, opts, work: dir, send: { sent.add($0); return true })
+        XCTAssertTrue(sent.contains("Making both now."), "sent: \(sent)")
+    }
+
     func testMissingProgramThrows() {
         let command = AcpCommand(executable: "/nonexistent/acp-agent", cwd: FileManager.default.temporaryDirectory)
         XCTAssertThrowsError(try AcpRun(command: command)) { error in

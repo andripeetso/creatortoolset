@@ -516,8 +516,16 @@ struct ClaudeStream: RunStream {
     /// What the CLI has running in the background right now, by task id (its own list: each background_tasks_changed
     /// line gives the whole of it). A run with work here is kept past its reply (LiveRun).
     private(set) var background: [String: String] = [:]
+    /// Whether a sentence written before a tool call stays on the page with the next one under it (a chat's reply).
+    /// A Workshop folder waits for its JSON answer, which is its last message alone.
+    let narrates: Bool
+    /// What this reply wrote in the messages before the one being written.
+    private var said: [String] = []
 
-    init(cwd: String) { self.cwd = cwd }
+    init(cwd: String, narrates: Bool = true) {
+        self.cwd = cwd
+        self.narrates = narrates
+    }
 
     /// The next reply of the same run: what the last one said and used is not this one's.
     mutating func newTurn() {
@@ -525,6 +533,7 @@ struct ClaudeStream: RunStream {
         result = nil
         seen = [:]
         answers = []
+        said = []
         afterTool = false
     }
 
@@ -544,7 +553,8 @@ struct ClaudeStream: RunStream {
         case "stream_event":
             let event = obj["event"] as? [String: Any] ?? [:]
             if event["type"] as? String == "message_start" {
-                text = ""   // a new message: only its text streams
+                if !text.isEmpty { said.append(text) }
+                text = ""   // a new message: the answer falls back to its text alone
                 if isTopLevel {
                     let ctx = Self.contextTokens((event["message"] as? [String: Any])?["usage"] as? [String: Any])
                     if ctx > 0 { lastContextTokens = ctx }
@@ -556,7 +566,9 @@ struct ClaudeStream: RunStream {
             }
             if let delta = event["delta"] as? [String: Any], delta["type"] as? String == "text_delta" {
                 text += delta["text"] as? String ?? ""
-                updates.append(.text((answers + [text]).joined(separator: "\n\n")))   // under what it already answered
+                // under what it already said: the site takes only a text longer than the one it has, so a sentence
+                // alone, shorter than one before it, never showed
+                updates.append(.text(((narrates ? said : answers) + [text]).joined(separator: "\n\n")))
             }
         case "assistant":
             let msg = obj["message"] as? [String: Any] ?? [:]

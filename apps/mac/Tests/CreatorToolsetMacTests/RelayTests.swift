@@ -292,6 +292,29 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(stream.result?["result"] as? String, "limit reached")
     }
 
+    /// A sentence written before a tool call stays on the page with the next one under it. The site takes only a text
+    /// longer than the one it has, so a later, shorter sentence alone never showed.
+    func testStreamKeepsWhatAReplySaidBeforeItsToolCalls() {
+        func texts(narrates: Bool) -> [String] {
+            var stream = ClaudeStream(cwd: "/tmp", narrates: narrates)
+            var texts: [String] = []
+            for line in [
+                #"{"type":"stream_event","event":{"type":"message_start"}}"#,
+                #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Building both as finished images now."}}}"#,
+                #"{"type":"stream_event","event":{"type":"message_start"}}"#,   // after a tool call: no words
+                #"{"type":"stream_event","event":{"type":"message_start"}}"#,
+                #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Tidying both."}}}"#,
+            ] {
+                for case .text(let t) in stream.feed(line) { texts.append(t) }
+            }
+            XCTAssertEqual(stream.text, "Tidying both.")   // the message being written alone, as the answer falls back to it
+            return texts
+        }
+        XCTAssertEqual(texts(narrates: true), ["Building both as finished images now.", "Building both as finished images now.\n\nTidying both."])
+        // a Workshop folder waits for its JSON answer, which is its last message alone
+        XCTAssertEqual(texts(narrates: false), ["Building both as finished images now.", "Tidying both."])
+    }
+
     func testStreamSkipsLinesThatAreNotJSON() {
         var stream = ClaudeStream(cwd: "/tmp")
         XCTAssertEqual(stream.feed("warning: something"), [])

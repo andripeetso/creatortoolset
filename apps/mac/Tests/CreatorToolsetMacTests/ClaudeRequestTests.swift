@@ -174,6 +174,44 @@ final class ClaudeRequestTests: XCTestCase {
         XCTAssertEqual(outcome.stream.text, "ok")
     }
 
+    /// A sentence comes in one burst, and only its first piece is due to be sent. The rest goes out too, though nothing
+    /// follows it while a tool runs: a reply stood on its first word ("Making") for the 13 minutes its run worked.
+    func testASentenceIsSentWholeThoughNothingFollowsIt() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("claude-sentence-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        let script = dir.appendingPathComponent("says_then_works.py")
+        let code = """
+        import json, sys, time
+        def out(o):
+            sys.stdout.write(json.dumps(o) + "\\n")
+            sys.stdout.flush()
+        out({"type": "stream_event", "event": {"type": "message_start"}})
+        for part in ["Making", " both in the Designer", " now."]:
+            out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}})
+        out({"type": "stream_event", "event": {"type": "message_start"}})   # the tool's answer is read: no words for a while
+        time.sleep(1.5)
+        out({"type": "result", "is_error": False, "result": "Done."})
+        """
+        try code.write(to: script, atomically: true, encoding: .utf8)
+
+        let lock = NSLock()
+        var sent: [String] = []
+        _ = try runStream(
+            cli: "/usr/bin/python3", args: [script.path], cwd: dir, env: ProcessInfo.processInfo.environment, prompt: "", folder: false,
+            send: { text in
+                lock.lock()
+                sent.append(text)
+                lock.unlock()
+                return true
+            },
+            step: { _ in }, tmp: dir, stream: ClaudeStream(cwd: dir.path), label: "Claude"
+        )
+        XCTAssertEqual(sent.first, "Making")
+        XCTAssertTrue(sent.contains("Making both in the Designer now."), "sent: \(sent)")
+    }
+
     func testClaudeAnswerStreamsTextForInternalMcpTurnWithFilesWithoutMacTools() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("claude-internal-mcp-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
