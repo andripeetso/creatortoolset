@@ -3,7 +3,8 @@ import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
 import type { AssetCard, AssetKind, AssetPage, Collection, LibrarySort, LibrarySummary, SearchHit, WatchStatus } from "@contracts/library";
-import { hostsNone, hostsOriginals, hostsProxies, kindOf, LIBRARY_WORDS, uploadSent } from "@contracts/library";
+import { ScanStatus } from "./library/ScanStatus";
+import { LIBRARY_SETUP_DONE, hostsNone, hostsOriginals, hostsProxies, kindOf, LIBRARY_WORDS, uploadSent } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
 import { CtMark } from "@/components/CtMark";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
@@ -206,9 +207,19 @@ export default function LibraryPage() {
   const nestHere = openFolder && takesFolders(openFolder) ? openFolder.id : null;
   // the footage folders (the owner's view; anyone else gets an error and no settings): an empty grid says whether clips
   // are on their way from one
-  const watchLoad = useCachedLoad<WatchStatus>(libId ? `/api/library/${libId}/watch` : null, () => getWatch(libId!));
+  const watchLoad = useCachedLoad<WatchStatus>(libId ? `/api/library/${libId}/watch` : null, () => getWatch(libId!), { own: true });
   const watch = watchLoad.data;
   const waitingFolders = useWaitingFolders(libId); // Media folders waiting for Allow on this Mac: the empty page's one thing, else a bar on top
+  const remoteFolders = !!watch?.scans?.length || !!waitingFolders.sources.length;
+  const storageError = !!watchLoad.error || (watch?.allowed === false && waitingFolders.unavailable && !watch.scans);
+  const refreshFolders = () => {
+    waitingFolders.refresh();
+    void watchLoad.refresh().catch(() => {});
+  };
+  useEffect(() => {
+    window.addEventListener(LIBRARY_SETUP_DONE, refreshFolders);
+    return () => window.removeEventListener(LIBRARY_SETUP_DONE, refreshFolders);
+  }, [libId, watchLoad.refresh]);
   const adding = !!watch?.folders.some((f) => f.adding > 0);
   // the setup: the owner's only (watch is theirs alone). Until the library is set up it is the page itself, with no way
   // around it; after that ?setup=1 opens it again as a sheet
@@ -320,6 +331,7 @@ export default function LibraryPage() {
     watchKnown &&
     sourceList?.length === 0 &&
     !watch?.folders.length &&
+    !storageError && !remoteFolders &&
     !uploads.length &&
     trashPeek.data?.items.length === 0;
   // nothing at all yet (no clip and no folder): the page is the drop box, with no toolbar (11-19, Andri)
@@ -1113,21 +1125,42 @@ export default function LibraryPage() {
   const canLook = !!library && mayAdd && (serverReads ? !!watch : !!thisMacBridge() && !!thisMacDevice());
   const [lookLine, setLookLine] = useState<string | null>(null);
   const lookDone = useRef(0);
+  const [looking, setLooking] = useState(false);
+  const [scanError, setScanError] = useState(false);
+  const currentScan = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setLooking(false); setScanError(false); setLookLine(null);
+    return () => { currentScan.current?.abort(); clearTimeout(lookDone.current); };
+  }, [libId]);
   const lookNow = async () => {
-    if (!library) return;
+    if (!library || looking) return;
+    const scan = new AbortController();
+    currentScan.current = scan;
     clearTimeout(lookDone.current);
-    setLookLine("Looking for new files");
+    const step = (line: string) => { if (!scan.signal.aborted) setLookLine(line); };
+    setLooking(true);
+    setScanError(false);
+    step("Looking for new files");
     try {
-      const r = serverReads ? { ...(await scanWatchNow(library.id)), reconnected: 0, refused: [] as string[] } : { ...(await lookForNew(library, setLookLine)), settling: 0 };
-      const cant = r.refused.length ? ` · can't read ${r.refused.map((f) => f.split("/").pop()).join(", ")}` : "";
-      // photos that came in with no picture get it from this Mac now (repairPictures)
+      const r = serverReads ? { ...(await scanWatchNow(library.id)), reconnected: 0, refused: [] as string[], problem: undefined } :
+        { ...(await lookForNew(library, step, scan.signal)), settling: 0 };
+      if (scan.signal.aborted) return;
       const pictures = macRemote && watch ? await repairPictures(library.id).catch(() => 0) : 0;
-      setLookLine(lookedLine(r.added, r.reconnected, r.settling) + (pictures ? ` · pictures for ${pictures.toLocaleString()} ${pictures === 1 ? "photo" : "photos"}` : "") + cant);
+      if (scan.signal.aborted) return;
+      const failed = !!r.failed || !!r.refused.length;
+      const counts = !failed || r.added || r.reconnected || r.settling ? lookedLine(r.added, r.reconnected, r.settling) : "";
+      step([counts, pictures ? `pictures for ${pictures.toLocaleString()} ${pictures === 1 ? "photo" : "photos"}` : "",
+        r.failed ? (r.problem ?? "Could not finish reading folders") + " (" + r.failed + ")" : "",
+        r.refused.length ? "Can’t read " + r.refused.map(f => f.split("/").pop()).join(", ") : ""].filter(Boolean).join(" · "));
+      setScanError(failed);
       reload();
+      refreshFolders();
+      if (!failed) lookDone.current = window.setTimeout(() => setLookLine(null), 8000);
     } catch (e) {
-      setLookLine(message(e));
+      if (!scan.signal.aborted) { step(message(e)); setScanError(true); }
+    } finally {
+      if (!scan.signal.aborted) setLooking(false);
     }
-    lookDone.current = window.setTimeout(() => setLookLine(null), 8000);
   };
 
   // once per library a session, in the Mac app with the server elsewhere: photos with no picture get theirs from this Mac,
@@ -1198,7 +1231,7 @@ export default function LibraryPage() {
         <AppBar tool="Media Library" trail={library.name}>
           <ProjectSwitcher />
         </AppBar>
-        <LibrarySetup inline library={library} onDone={saved} onClose={() => {}} />
+        <LibrarySetup inline library={library} onDone={saved} onClose={() => navigate("/")} />
       </div>
     );
 
@@ -1314,7 +1347,7 @@ export default function LibraryPage() {
                               <Activity /> Library status
                             </DropdownMenuItem>
                           )}
-                          {!trash && <SourceMediaItems canLook={canLook} onLook={() => void lookNow()} onError={setError} />}
+                          {!trash && <SourceMediaItems canLook={canLook && !looking} onLook={() => void lookNow()} onError={setError} />}
                           {instagramAdd && !trash && <DropdownMenuItem onSelect={() => setInstagramOpen(true)}><Instagram /> Add from Instagram</DropdownMenuItem>}
                           {watch && !readOnly && !trash && library && redoKinds(library.settings).length > 0 && (
                             <>
@@ -1416,12 +1449,23 @@ export default function LibraryPage() {
                 {openFolder && <SmartFolderLine folder={openFolder} onOpen={hasSettings(openFolder) ? () => setSetting(openFolder) : undefined} />}
 
                 {/* one line while a drop goes in; the library's own progress line otherwise */}
-                {lookLine && !importLine && (
+                {!readOnly && !trash && !open && !narrowed && !waitingFolders.waiting.length && !scanError &&
+                  <ScanStatus key={library.id} id={library.id} watch={watch} sources={waitingFolders.sources} refreshFailed={storageError} retry={refreshFolders} folders={() => setSettingsOpen(true)}
+                    scan={canLook && !looking ? () => void lookNow() : undefined} empty={emptyView} />}
+                {lookLine && (
                   <p role="status" className="text-xs text-zinc-500">
                     {lookLine}
+                    {looking && !serverReads && <button className="ml-2 underline" onClick={() => {
+                      currentScan.current?.abort();
+                      setLooking(false);
+                      setLookLine("Stopped looking for new files. Added clips are still in the library.");
+                      reload();
+                    }}>Stop</button>}
+                    {scanError && <button className="ml-2 underline" disabled={looking} onClick={() => void lookNow()}>Retry</button>}
                   </p>
                 )}
-                {importLine ? <ImportSummary line={importLine} onCancelAll={() => cancelImports(uploads.filter(going).map((u) => u.key))} /> : <LibraryProgressBar libraryId={library.id} />}
+                {importLine && <ImportSummary line={importLine} onCancelAll={() => cancelImports(uploads.filter(going).map((u) => u.key))} />}
+                <LibraryProgressBar libraryId={library.id} />
                 {!importLine && importOutcome && (
                   <ImportOutcome
                     line={importOutcome}
@@ -1532,7 +1576,7 @@ export default function LibraryPage() {
                       ))}
                     </FolderGrid>
                   )
-                ) : firstScreen ? null : (
+                ) : firstScreen || (emptyView && (remoteFolders || storageError || watch?.folders.some(f => f.scanned !== undefined))) ? null : (
                   libraries !== null && (
                     <p className="py-16 text-center text-sm text-zinc-500">
                       {narrowed

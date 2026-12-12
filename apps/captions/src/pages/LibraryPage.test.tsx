@@ -1289,3 +1289,49 @@ describe("Media Library redo: the ⋯ menu and the selection bar", () => {
     }
   });
 });
+
+describe("Scan recovery", () => {
+  it("asks the computer that actually holds the folder to scan it, with a visible wait", async () => {
+    useAuth.setState({ kind: "cloud" });
+    server.items = [];
+    const reader = { host: "mac_other", computer: "Tiny Mac", name: "Footage", folder: "f2" };
+    server.watch = { allowed: false, folders: [], missing: 0, scans: [reader] };
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("/lib_tiny/watch/request")) {
+        requests.push(String(init?.body));
+        server.watch = { allowed: false, folders: [], missing: 0, scans: [{ ...reader, requested: 1, started: 0 }] };
+        return Response.json({ ok: true });
+      }
+      if (String(url).includes("devices/storage")) return Response.json({ folders: [] });
+      return new Response("{}", { status: 404 });
+    });
+    const host = await mount();
+    await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "Request scan")!.click());
+    await settle();
+    expect(requests).toEqual([JSON.stringify({ folder: "f2" })]);
+    expect(host.textContent).toContain("Scan requested");
+    expect(server.scans).toBe(0);
+  });
+
+  it("keeps recovery available for a configured remote source still awaiting the first clip", async () => {
+    useAuth.setState({ kind: "cloud" });
+    server.items = [];
+    server.watch = { allowed: false, folders: [], missing: 0 };
+    document.documentElement.dataset.macDevice = "mac_test";
+    const responses: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      responses.push(String(url));
+      if (String(url).includes("devices/storage"))
+        return Response.json({
+          folders: [{ id: "f1", role: "footage", folderState: "ok", origin: { host: "mac_test", path: "/Volumes/Tiny/Source" } }],
+        });
+      return new Response("{}", { status: 404 });
+    });
+    const host = await mount();
+    expect(responses.some((x) => x.includes("devices/storage"))).toBe(true);
+    expect(host.textContent).toContain("Waiting for");
+    expect(more(host)).not.toBeNull();
+    delete document.documentElement.dataset.macDevice;
+  });
+});

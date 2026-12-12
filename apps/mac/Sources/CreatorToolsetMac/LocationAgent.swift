@@ -155,6 +155,7 @@ final class LocationAgent: @unchecked Sendable {
     func stop() {
         lock.withLock { stopped = true }
         queue.async { [weak self] in
+            self?.checkFolders?.cancel()
             self?.watch?.stop()
             self?.watch = nil
         }
@@ -234,9 +235,13 @@ final class LocationAgent: @unchecked Sendable {
     /// the wait before asking a server that didn't answer again (1, 2, 4… up to 16 minutes); a network call, no disk
     private var retry: TimeInterval = 60
 
-    private func pass() {
+    // Read only the server's folder hints while idle. A new assignment or an
+    // explicit request wakes the reader, an unchanged reply never wakes a disk.
+    private var observedRevisions: [String: String] = [:]
+    private var checkFolders: DispatchWorkItem?
+    private func pass(changesOnly: Bool = false) {
         guard !isStopped else { return }
-        guard let reply = try? api.get("/api/devices/relay/folders", timeout: 30), reply.status == 200, let answered = Self.folders(reply.data) else {
+        guard let reply = try? api.get("/api/devices/relay/folders?scans=1", timeout: 30), reply.status == 200, let answered = Self.folders(reply.data) else {
             if !isStopped {
                 queue.asyncAfter(deadline: .now() + retry) { [weak self] in self?.poke() }
                 retry = min(retry * 2, 960)
@@ -244,6 +249,16 @@ final class LocationAgent: @unchecked Sendable {
             return
         }
         retry = 60
+        let response = try? JSONSerialization.jsonObject(with: reply.data) as? [String: Any]
+        let revisions = response?["revisions"] as? [String: String] ?? [:]
+        checkFolders?.cancel()
+        if watching && response?["revisions"] != nil {
+            let check = DispatchWorkItem { [weak self] in self?.pass(changesOnly: true) }
+            checkFolders = check
+            queue.asyncAfter(deadline: .now() + 90, execute: check)
+        }
+        if changesOnly && revisions == observedRevisions { return }
+        observedRevisions = revisions
         let folders = MediaFiles.setServerFolders(answered, server: server)   // an empty answer keeps the last good list
         // the listed media folders are watched (FSEvents) while this Mac is on a server that is not its own
         let paths = watching ? folders.filter { $0.use == "media" }.map(\.path) : []
@@ -259,59 +274,78 @@ final class LocationAgent: @unchecked Sendable {
         head["filmed"] = true   // this app reads when known files were filmed (the answer's `filmed`)
         filmedAsked = []
         let cache = QuickCache.shared
-        var listed: [(id: String, files: [ListedFile], unreadable: [String])] = []
-        var index: [(folder: String, path: String, blur: Bool)] = []
+        var retryScan = false
+        defer {
+            cache.save()
+            if retryScan && !isStopped { queue.asyncAfter(deadline: .now() + 60) { [weak self] in self?.poke() } }
+        }
         for f in folders where f.use == "media" {
             if isStopped { return }
+            let run = UUID().uuidString
+            func progress(_ phase: String, found: Int = 0, failed: Int = 0) {
+                guard let rev = revisions[f.id], !isStopped else { return }
+                let body: [String: Any] = ["folder": f.id, "revision": rev, "run": run, "phase": phase, "found": found, "failed": failed]
+                if (try? api.call("POST", "/api/devices/relay/library-scan", body, tries: 2, timeout: 30))?.status != 200 { retryScan = true }
+            }
+            progress("start")
             let (state, disk) = Self.state(of: f.path, allowed: MediaFiles.isAllowed(f.path, server: server), places: places)
             guard state == "ok" else {
                 var r: [String: Any] = ["id": f.id, "state": state]
                 if let disk { r["disk"] = disk }
-                index += report(head, r)
+                if report(head, r) == nil { retryScan = true }
+                progress("finish", failed: 1)
                 continue
             }
-            let l = Self.list(f.path, places: places)
-            let files = l.files.map { var x = $0; x.quick = cache.quick(x); return x }
-            for page in Self.pages(id: f.id, files: files, unreadable: l.unreadable, scan: UUID().uuidString) { index += report(head, page) }
-            listed.append((f.id, files, l.unreadable))
-        }
-        // the files no version matched: indexed where they are
-        for i in index {
-            if isStopped { break }
-            indexFile(folder: i.folder, path: i.path, blur: i.blur, cache: cache)
-        }
-        // known files the server has no filming date for: when and where each was filmed, read once
-        for i in filmedAsked {
-            if isStopped { break }
-            sendFilmed(folder: i.folder, path: i.path)
-        }
-        // the quick pass: one file at a time, then the listing again with what was read
-        var later: [(folder: String, path: String, blur: Bool)] = []
-        for (id, files, unreadable) in listed {
-            var printed = files, any = false
-            for (n, f) in files.enumerated() where f.quick == nil {
-                if isStopped { cache.save(); return }
-                printed[n].quick = cache.read(f, places: places)
-                any = any || printed[n].quick != nil
-                Thread.sleep(forTimeInterval: 0.05)
+            let listing = Self.list(f.path, places: places)
+            var files = listing.files.map { var x = $0; x.quick = cache.quick(x); return x }
+            var failures = listing.unreadable.count
+            var indexed = Set<String>()
+            progress("index", found: files.count)
+            // Index each page as soon as it arrives. The fingerprint pass can ask
+            // for the same path again, but can never count it twice.
+            func sendPages(_ batch: [ListedFile]) {
+                for page in Self.pages(id: f.id, files: batch, unreadable: listing.unreadable, scan: UUID().uuidString) {
+                    if isStopped { return }
+                    guard let requests = report(head, page) else {
+                        failures += 1
+                        retryScan = true
+                        continue
+                    }
+                    for i in requests where i.folder == f.id && !indexed.contains(i.path) {
+                        if isStopped { return }
+                        if indexFile(folder: i.folder, path: i.path, blur: i.blur, cache: cache) { indexed.insert(i.path) }
+                        else { failures += 1; retryScan = true }
+                    }
+                }
             }
-            cache.save()
-            if any { for page in Self.pages(id: id, files: printed, unreadable: unreadable, scan: UUID().uuidString) { later += report(head, page) } }
+            sendPages(files)
+            var any = false
+            for (n, file) in files.enumerated() where file.quick == nil {
+                if isStopped { return }
+                if let known = cache.quick(file) {
+                    files[n].quick = known
+                } else {
+                    files[n].quick = cache.read(file, places: places)
+                    if files[n].quick == nil { failures += 1 }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                any = any || files[n].quick != nil
+            }
+            if any { sendPages(files) }
+            progress("finish", found: files.count, failed: failures)
         }
-        // what that listing matched to no version is indexed too: a long quick pass may end after the folder's workspace got
-        // a library (the first answer said nothing to index), and no other pass comes until something changes
-        for i in later {
-            if isStopped { break }
-            indexFile(folder: i.folder, path: i.path, blur: i.blur, cache: cache)
+        for i in filmedAsked {
+            if isStopped { return }
+            sendFilmed(folder: i.folder, path: i.path)
         }
     }
 
     /// One report call with one folder; the files the server wants indexed.
-    private func report(_ head: [String: Any], _ folder: [String: Any]) -> [(folder: String, path: String, blur: Bool)] {
+    private func report(_ head: [String: Any], _ folder: [String: Any]) -> [(folder: String, path: String, blur: Bool)]? {
         var body = head
         body["folders"] = [folder]
         guard let r = try? api.call("POST", "/api/devices/relay/report", body, tries: 2, timeout: 60), r.status == 200,
-              let o = try? JSONSerialization.jsonObject(with: r.data) as? [String: Any], let list = o["index"] as? [[String: Any]] else { return [] }
+              let o = try? JSONSerialization.jsonObject(with: r.data) as? [String: Any], let list = o["index"] as? [[String: Any]] else { return nil }
         let pairs = { (l: [[String: Any]]) in l.compactMap { x -> (folder: String, path: String, blur: Bool)? in
             guard let f = x["folder"] as? String, let p = x["path"] as? String, MediaFiles.isPlainMedia(p) else { return nil }
             return (folder: f, path: p, blur: x["blur"] as? Bool ?? false)
@@ -343,10 +377,11 @@ final class LocationAgent: @unchecked Sendable {
 
     /// `blur`: the server's library has Blur faces on (contracts/places.ts ReportAnswer): the whole file's SHA-256 goes with it
     /// (the key its blurred render links on) and no card picture or strip, which the server would not keep anyway.
-    func indexFile(folder: String, path: String, blur: Bool, cache: QuickCache, granted: [String]? = nil) {
+    @discardableResult
+    func indexFile(folder: String, path: String, blur: Bool, cache: QuickCache, granted: [String]? = nil) -> Bool {
         guard let real = gated(path, granted: granted),
               let size = places.guarded(real, { Places.size(real) }) ?? nil,
-              let quick = cache.read(ListedFile(path: real, bytes: size, mtime: Self.mtime(real)), places: places) else { return }
+              let quick = cache.read(ListedFile(path: real, bytes: size, mtime: Self.mtime(real)), places: places) else { return false }
         var body = MacIndex.read(real)
         if blur {
             body["thumb"] = nil
@@ -359,7 +394,10 @@ final class LocationAgent: @unchecked Sendable {
         body["path"] = path
         body["size"] = size
         body["quick"] = quick
-        _ = try? api.call("POST", "/api/devices/relay/index", body, tries: 2, timeout: 120)
+        guard let result = try? api.call("POST", "/api/devices/relay/index", body, tries: 2, timeout: 120), result.status == 200,
+              let object = try? JSONSerialization.jsonObject(with: result.data) as? [String: Any],
+              let versions = object["versions"] as? [[String: Any]], !versions.isEmpty else { return false }
+        return versions.allSatisfy { $0["versionId"] is String || $0["duplicateOf"] is String }
     }
 
     static func mtime(_ path: String) -> Int64 {

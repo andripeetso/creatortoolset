@@ -975,8 +975,8 @@ async function decodeSelectedSequential(src: string, filterScript: string, outPa
       "-threads", "2",
       "-i", src,
       "-an", "-sn", "-dn",
-      "-vsync", "vfr",
-      "-filter_script:v", filterScript,
+      "-fps_mode", "vfr",
+      "-/filter:v", filterScript,
       outPattern,
     ],
     {

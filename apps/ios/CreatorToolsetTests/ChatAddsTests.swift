@@ -256,6 +256,17 @@ final class ChatAddsTests: XCTestCase {
         try JSONDecoder().decode(Intake.self, from: Data(json.utf8))
     }
 
+    func testPhoneUploadDistinguishesDeliveryFromSavedOriginal() throws {
+        let response = Data(#"{"assetId":"a","versionId":"v","libraryId":"l","delivery":true}"#.utf8)
+        let item = try XCTUnwrap(Intake.Held(finish: response))
+        XCTAssertEqual(item.asset, "a")
+        XCTAssertEqual(item.library, "l")
+        XCTAssertEqual(try intake(#"{"assetId":"a","versionId":"v","step":"held","delivery":true,"waiting":true}"#).line, "Uploaded · Waiting for your computer")
+        let saved = try intake(#"{"assetId":"a","versionId":"v","step":"done","delivery":true,"computer":"Tiny Mac"}"#)
+        XCTAssertEqual(saved.line, "Original saved on Tiny Mac")
+        XCTAssertTrue(saved.isDone)
+    }
+
     func testEachStepOfTheIntakeHasItsLineAndAReadyFileHasNone() throws {
         XCTAssertEqual(try intake(#"{"assetId":"a","versionId":"v","step":"held","waiting":true}"#).line, "Waiting for the main computer")
         XCTAssertEqual(try intake(#"{"assetId":"a","versionId":"v","step":"held"}"#).line, "Copying to the main computer")

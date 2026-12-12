@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity } from "lucide-react";
-import { failedWords, type LibraryMade, type LibraryStatus, type LibrarySummary, type LibraryUnreadable, type WatchStatus } from "@contracts/library";
+import { failedWords, type LibrarySummary, type LibraryUnreadable, type WatchStatus } from "@contracts/library";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Card, ErrorRow, LoadingRow, Row, Section, Status } from "@/components/settings/ui";
 import { hiddenLine, leftOutLine } from "@/components/LibraryProcessing";
-import { getMade, getStatus, getUnreadable, retryUnreadable, updateLibrary } from "@/lib/library";
+import { getMade, getStatus, getUnreadable, retryDelivery, retryUnreadable, updateLibrary } from "@/lib/library";
+import { canChange, useMe } from "@/lib/auth";
 import { cn } from "@/lib/utils";
+import { useLiveStatus } from "./useLiveStatus";
+import { readerLine, RequestScan } from "./ScanStatus";
 import { healthOf, Made } from "./settings/Made";
 
 const n = (x: number) => x.toLocaleString();
@@ -17,23 +20,11 @@ const DOT = { done: "bg-emerald-500", waiting: "bg-amber-500", failed: "bg-red-5
 
 /**
  * The library page's status button: its dot is the library's health at a glance (green: everything made, amber:
- * something waits or is not made, red: something failed), from What's made. Read when the page opens and again when
- * Library status closes (`open` back to false), never on each library change: What's made is a heavy read.
+ * something waits or is not made, red: something failed). The dialog takes over
+ * live updates while it is open so both views never request the same detail.
  */
 export function LibraryHealthButton({ library, open, onOpen }: { library: LibrarySummary; open: boolean; onOpen: () => void }) {
-  const [made, setMade] = useState<LibraryMade[] | null>(null);
-  useEffect(() => {
-    if (open) return;
-    let live = true;
-    // a failed read leaves the dot out: the dialog says what failed
-    getMade(library.id).then(
-      (m) => live && setMade(m),
-      () => {},
-    );
-    return () => {
-      live = false;
-    };
-  }, [library.id, open]);
+  const { data: made } = useLiveStatus(library.id, getMade, !open);
   const tone = made ? healthOf(made, library) : null;
   const label = tone ? `Library status: ${WORD[tone]}` : "Library status";
   return (
@@ -63,22 +54,9 @@ export function LibraryStatusDialog({ library, watch, onClose, onSettings, onOpe
 }
 
 function LibraryHealth({ library, watch, onSettings, onOpenClip, onChange }: { library: LibrarySummary; watch: WatchStatus | null; onSettings?: () => void; onOpenClip?: (id: string) => void; onChange?: (l: LibrarySummary) => unknown }) {
-  const [s, setS] = useState<LibraryStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const load = useCallback(() => {
-    setError(null);
-    return getStatus(library.id).then(setS, () => setError("Could not load the status"));
-  }, [library.id]);
-  useEffect(() => {
-    let live = true;
-    getStatus(library.id).then(
-      (x) => live && setS(x),
-      () => live && setError("Could not load the status"),
-    );
-    return () => {
-      live = false;
-    };
-  }, [library.id]);
+  const { data: s, error: failed, refresh: load, updated } = useLiveStatus(library.id, getStatus);
+  const error = failed ? "Could not load the status" + (updated ? " · Last updated " + new Date(updated).toLocaleTimeString() : "") : null;
+  const me = useMe();
   const found = watch?.folders.reduce((t, f) => t + f.files, 0) ?? 0;
   const adding = watch?.folders.reduce((t, f) => t + f.adding, 0) ?? 0;
   return (
@@ -90,6 +68,23 @@ function LibraryHealth({ library, watch, onSettings, onOpenClip, onChange }: { l
           {s && (
             <>
               <Row title="Indexed" description={watch?.folders.length ? `${files(s.clips)} · ${n(found)} found in folders` : files(s.clips)} />
+              {watch?.scans?.map(scan => <Row key={scan.folder} title={scan.name} description={readerLine(scan)}
+                control={scan.host && !library.readOnly && me && canChange(me, "media") ? <RequestScan id={library.id} reader={scan} /> : undefined}
+                status={scan.lastSuccess ? <span className="text-xs text-muted-foreground">{new Date(scan.lastSuccess).toLocaleString()}</span> : undefined} />)}
+              {s.phone && (
+                <Row title="Phone uploads" description={[
+                  s.phone.running && n(s.phone.running) + " saving to a computer",
+                  s.phone.waiting && n(s.phone.waiting) + " waiting for a computer and import folder",
+                  s.phone.saved && n(s.phone.saved) + " saved on a computer · Temporary copy still on the server",
+                  s.phone.failed.length && n(s.phone.failed.length) + " need attention",
+                ].filter(Boolean).join(" · ")} />
+              )}
+              {s.phone?.failed.map(f => (
+                <Row key={f.asset} title={f.name} description={f.error}
+                  control={!library.readOnly && me && canChange(me, "media") ? (
+                    <RetryDelivery id={library.id} asset={f.asset} reload={load} />
+                  ) : undefined} />
+              ))}
               {adding > 0 && <Row title="Still to add" description={files(adding)} />}
               {!!watch?.missing && <Row title="Missing here" status={<Status tone="attention">{`${files(watch.missing)} not found in their folders`}</Status>} />}
               {s.unreadable > 0 && <Unreadable library={library} count={s.unreadable} onRetried={() => void load()} onOpenClip={onOpenClip} />}
@@ -104,6 +99,22 @@ function LibraryHealth({ library, watch, onSettings, onOpenClip, onChange }: { l
       )}
     </div>
   );
+}
+
+function RetryDelivery({ id, asset, reload }: { id: string; asset: string; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const retry = async () => {
+    setBusy(true);
+    setFailed(false);
+    try { await retryDelivery(id, asset); await reload(); }
+    catch { setFailed(true); }
+    finally { setBusy(false); }
+  };
+  return <div className="flex items-center gap-2">
+    {failed && <span role="alert">Check the import folder</span>}
+    <Button size="sm" variant="outline" disabled={busy} onClick={() => void retry()}>Retry</Button>
+  </div>;
 }
 
 /**

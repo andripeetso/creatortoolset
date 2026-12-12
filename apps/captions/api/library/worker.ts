@@ -1,3 +1,4 @@
+import { uploadWorkCurrent } from "./upload-work";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
@@ -778,6 +779,8 @@ const READS_ORIGINAL = ["probe", "thumb", "wave", "proxy", "transcribe"];
  */
 export async function dropOriginal(versionId: string): Promise<boolean> {
   const db = libraryDb();
+  if (db.prepare("SELECT 1 FROM phone_receipts WHERE version_id=?").get(versionId))
+    return (await import("./phone")).retirePhoneOriginal(versionId);
   const v = db
     .prepare(
       `SELECT v.source_key, a.library_id, d.storage_key AS proxy FROM asset_versions v JOIN assets a ON a.id = v.asset_id
@@ -786,8 +789,7 @@ export async function dropOriginal(versionId: string): Promise<boolean> {
          AND (
            -- a browser's original (no computer, no phone) is the person's own file: dropped once its proxy is made
            (v.from_path IS NULL AND IFNULL(v.origin, '') != 'phone')
-           -- a phone's: the phone may not keep it, so only once a computer holds a verified copy of it (PRD §4.2, R9)
-           OR (v.from_path IS NULL AND v.origin = 'phone' AND EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.kind = 'original' AND p.state = 'verified'))
+           -- Phone transfers require a matching durable receipt (phone.ts).
            -- a computer's: the computer it came from still holds it, else the original waits on the server
            -- a verified place row (its size, time and fingerprint read there); removal for good needs whereis.ts mayRemoveServerCopy
            OR (v.from_path IS NOT NULL AND EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.device = v.from_device AND p.kind = 'original' AND p.state = 'verified'))
@@ -944,7 +946,15 @@ async function run(job: JobRow): Promise<void> {
     const out = (ext: string) => path.join(dir, `${job.kind}-${randomUUID()}.${ext}`);
     const keep = async (kind: "thumb" | "wave" | "proxy" | "sprite", file: string, key: string) => {
       const strip = kind === "sprite" ? await readFile(file) : null; // read before the put, which may move the file
+      if (kind === "proxy" && !uploadWorkCurrent(job)) {
+        await rm(file, { force: true });
+        return;
+      }
       const { bytes } = await blobs.put(key, file);
+      if (kind === "proxy" && !uploadWorkCurrent(job)) {
+        if (!db.prepare("SELECT 1 FROM derivatives WHERE storage_key=? UNION ALL SELECT 1 FROM asset_versions WHERE source_key=?").get(key, key)) await blobs.delete(key);
+        return;
+      }
       db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, kind, key, bytes);
       if (strip) noteStrip(db, v.id, strip);
     };

@@ -12,6 +12,7 @@ import { env, isCloud } from "../lib/env";
 import { freeBytes, sha256File } from "../lib/uploads";
 import { addRole, ensureLibrary, givenLibrary, librariesHere, libraryChanged, libraryRole } from "./access";
 import { blobs, blursFaces, libraryDb, type ProxyAnswer } from "./db";
+import { requestScan, scanOf } from "./scans";
 import { enqueueJob, folderWalks, takingClips, watchedFolders } from "./jobs";
 import { fileDuplicate, kindOf, recordVersion } from "./routes";
 import { moveFile } from "./storage/local";
@@ -25,11 +26,10 @@ import { blurAtIntake, uploadFor } from "./upload-gate";
 import { findUser, type SessionUser } from "../users";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { importFolderOnMac } from "../lib/folder-import";
-import { parseStorageFile, storageFilePath } from "../lib/storage";
 import { changeStorage, leaveRows, placedIn, placesOf, storageOf } from "../devices-storage";
 import { projectOf } from "../lib/project-of";
 import { quickPrint } from "../work/files";
-import { editorDirsOf, EVERY_WORKSPACE, folderIn, importTarget, leftOutBy, LIBRARY_NAME, LIBRARY_SUBFOLDERS, notFootage, sourcesOf, THIS_COMPUTER, underFolder, type StorageFolder } from "../../contracts/storage";
+import { editorDirsOf, importDestination, folderIn, importTarget, leftOutBy, LIBRARY_NAME, LIBRARY_SUBFOLDERS, notFootage, sourcesOf, THIS_COMPUTER, underFolder, type StorageFolder } from "../../contracts/storage";
 
 // a watched folder is a Source media row read where it is (UNIFIED-PRD §4.3); copying is for drops, and the migration
 // turned the old copy watches into rows read in place (§4.6 item 1)
@@ -240,7 +240,7 @@ const hostHere = (username: string) => listDevices((d) => d.owner === username &
 async function footageOf(username: string, make: boolean): Promise<Map<string, WatchFolder[]>> {
   const out = new Map<string, WatchFolder[]>();
   if (!watchAllowed(username)) return out;
-  const st = parseStorageFile(await readFile(storageFilePath(env.dataDir, username), "utf-8").catch(() => "{}"));
+  const st = await storageOf(username);
   for (const f of st.folders) {
     if (f.role !== "footage" || !onThisComputer(f)) continue;
     for (const lib of await librariesOf(username, f, make)) {
@@ -254,9 +254,19 @@ async function footageOf(username: string, make: boolean): Promise<Map<string, W
 /** Every account's Source media rows on this server's computer, by library: what the scan reads. */
 async function footageByLibrary(make: boolean): Promise<Map<string, WatchFolder[]>> {
   const out = new Map<string, WatchFolder[]>();
-  const files = await readdir(path.join(env.dataDir, "storage")).catch(() => [] as string[]);
-  for (const file of files.filter((n) => n.endsWith(".json"))) {
-    for (const [id, list] of await footageOf(file.slice(0, -".json".length), make)) out.set(id, [...(out.get(id) ?? []), ...list]);
+  const files = await readdir(path.join(env.dataDir, "storage"), { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT") return [];
+    throw e;
+  });
+  for (const entry of files) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const owner = entry.name.slice(0, -".json".length);
+    try {
+      for (const [id, list] of await footageOf(owner, make)) out.set(id, [...(out.get(id) ?? []), ...list]);
+    } catch (e) {
+      // A single inaccessible account cannot block scans for everyone else.
+      console.warn("[library] Could not read folder assignments", e instanceof Error ? e.message : e);
+    }
   }
   return out;
 }
@@ -340,6 +350,7 @@ async function status(libraryId: string, username: string): Promise<WatchStatus>
   const folders = ((await footageOf(username, false)).get(libraryId) ?? []).map((f) => ({
     ...f,
     found: false,
+    scanned: walked.has(`${libraryId}\0${f.path}`),
     ...(walked.get(`${libraryId}\0${f.path}`) ?? { files: 0, adding: 0 }),
     imported: (
       db()
@@ -367,7 +378,7 @@ const withFound = async (s: WatchStatus): Promise<WatchStatus> => ({
  * folder since storage schema 3, with the id it had), else ~/Movies/Creator Toolset/Footage. "~/" stays as it is, for showing.
  */
 export async function defaultCopyTo(username: string): Promise<string> {
-  const st = parseStorageFile(await readFile(storageFilePath(env.dataDir, username), "utf-8").catch(() => "{}"));
+  const st = await storageOf(username);
   const here = sourcesOf(st.folders).find((f) => f.role === "footage" && f.id.endsWith(":footage") && (f.origin.host === THIS_COMPUTER || isThisMachine(f.origin.host)));
   return here?.origin.path ?? `~/Movies/${LIBRARY_NAME}/${LIBRARY_SUBFOLDERS.footage}`;
 }
@@ -382,9 +393,25 @@ watchApp.get("/:id/watch", async (c) => {
     return c.json({ ...(await status(libraryId, user.username)), folders: [] } satisfies WatchStatus);
   }
   const s = await withFound(await status(c.req.param("id"), c.get("user").username));
+  const remote = (await storageOf(user.username)).folders.filter(f => f.role === "footage" && (!onThisComputer(f) || !watchAllowed(user.username)));
+  for (const folder of remote) {
+    const assigned = await librariesOf(user.username, folder, false);
+    if (assigned.some(l => !l.locate && l.id === libraryId)) (s.scans ??= []).push(scanOf(libraryId, folder));
+  }
   // a copy goes in a folder on this computer: offered where the server reads it, to a library that keeps files here
   const local = (db().prepare("SELECT storage_kind FROM libraries WHERE id = ?").get(c.req.param("id")) as { storage_kind: string }).storage_kind === "local";
   return c.json(watchAllowed(c.get("user").username) && local ? { ...s, copyTo: await defaultCopyTo(c.get("user").username) } : s);
+});
+
+// A reader on another computer picks this up on its next folder check, even after a restart.
+watchApp.post("/:id/watch/request", async (c) => {
+  const owner = c.get("user").username;
+  const id = c.req.param("id");
+  if (!libraryRole(owner, id)) return c.json({ error: "Not found", code: "not_found" }, 404);
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.folder !== "string" || !await requestScan(owner, id, body.folder))
+    return c.json({ error: "Check the Source media folder", code: "folder" }, 409);
+  return c.json({ ok: true });
 });
 
 // POST /api/library/:id/watch/scan → { added, settling }: Look for new files, on a server that reads this computer's folders itself
@@ -393,8 +420,11 @@ watchApp.post("/:id/watch/scan", async (c) => {
   const user = c.get("user");
   if (!libraryRole(user.username, c.req.param("id"))) return c.json({ error: "Not found", code: "not_found" }, 404);
   if (!watchAllowed(user.username)) return c.json({ error: "This server doesn't read your folders: the Mac app looks in them", code: "not_here" }, 409);
-  const r = await scanNow();
-  return c.json({ added: r.took, settling: r.settling });
+  try { await storageOf(user.username); } catch {
+    return c.json({ error: "Could not read Source media folders", code: "storage" }, 503);
+  }
+  const r = await scanNow(c.req.param("id"));
+  return c.json({ added: r.took, settling: r.settling, ...(r.failed ? { failed: r.failed } : {}) });
 });
 
 // GET /api/library/:id/watch/size?path&to → { files, bytes, audio, audioBytes, free? }: the media files a folder holds (and how many are sound only), so the card can say what
@@ -618,11 +648,8 @@ watchApp.post("/import-folder", async (c) => {
     const ws = workspaceOf(libraryId) ?? of?.(undefined);
     const inWs = (f: StorageFolder) => !ws || folderIn(f, (w) => (of ? of(w) : w) === ws);
     const pathOn = (f: StorageFolder) => (f.origin.host === dev.id ? f.mountPath ?? f.origin.path : f.reach[dev.id]?.path);
-    const wsMedia = st.folders
-      .filter((f) => useOf(f) === "media" && inWs(f))
-      .sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE))
-      .map(pathOn)
-      .filter((p): p is string => !!p);
+    const destination = importDestination(st, dev.id, ws, st.folders.filter((f) => useOf(f) === "media" && inWs(f) && !!pathOn(f)));
+    const targetPath = destination && pathOn(destination);
     const mediaRootsOn = (f: StorageFolder) =>
       f.origin.host === dev.id ? [f.origin.path, ...(f.mountPath ? [f.mountPath] : [])] : f.reach[dev.id]?.path ? [f.reach[dev.id]!.path] : [];
     const allMedia = [...new Set(st.folders.filter((f) => useOf(f) === "media").flatMap(mediaRootsOn))];
@@ -639,7 +666,7 @@ watchApp.post("/import-folder", async (c) => {
     const isMountedDisk = (dev.report?.machine?.disks ?? []).some(
       (dk) => dk.path.startsWith("/Volumes/") && dk.path.replace(/(.)\/+$/, "$1") === cleanPath,
     );
-    const copyTo = importTarget(wsMedia, path.basename(cleanPath)) ?? "";
+    const copyTo = importTarget(targetPath ? [targetPath] : [], path.basename(cleanPath)) ?? "";
     const blur = blurAtIntake(user.username, libraryId, undefined, collectionId);
     const needsBlur = (blur ?? (blursFaces(libraryId) ? "yes" : "no")) === "yes";
     const upload = uploadFor({ id: libraryId, collectionId, ...(blur ? { blur } : {}) });
@@ -821,7 +848,7 @@ async function addSourceRow(username: string, folderPath: string, libraryId: str
  * row fills still needs it (a row fills the libraries of its workspace, so it goes only when none of them keeps it).
  */
 async function dropRows(username: string, paths: string[], keepRow: (libraryIds: string[]) => boolean, libraryId?: string): Promise<void> {
-  const st = parseStorageFile(await readFile(storageFilePath(env.dataDir, username), "utf-8").catch(() => "{}"));
+  const st = await storageOf(username);
   const gone = new Set<string>();
   // a row this library's workspace shares with others: that workspace leaves it, the others keep it
   const leave = new Set<string>();
@@ -852,7 +879,7 @@ const expandHome = (p: string) => (p === "~" || p.startsWith("~/") ? path.join(o
  * added). It writes no row: the caller adds the Source media row (the Settings route writes it itself; the Library card
  * route calls addSourceRow). The Library card and setup's Folders step both come through here.
  */
-export async function addWatchFolder(username: string, folderPath: string, libraryId?: string, copyTo?: string): Promise<string | null> {
+export async function addWatchFolder(username: string, folderPath: string, libraryId?: string, copyTo?: string, pending = 0): Promise<string | null> {
   if (!watchAllowed(username)) return "This server is not on your computer, so it cannot read your folders. Upload the files instead.";
   const target = libraryId ?? (await ensureLibrary(username));
   if (!target) return "No library: try again later";
@@ -862,7 +889,7 @@ export async function addWatchFolder(username: string, folderPath: string, libra
   if (typeof f === "string") return f;
   const current = (await footageOf(username, false)).get(target) ?? [];
   if (current.some((g) => g.path === f.path)) return null;
-  if (current.length >= MAX_FOLDERS) return `A library has up to ${MAX_FOLDERS} footage folders: remove one first`;
+  if (current.length + pending >= MAX_FOLDERS) return `A library has up to ${MAX_FOLDERS} footage folders: remove one first`;
   return null;
 }
 
@@ -939,8 +966,6 @@ const pending = new Map<string, { size: number; mtime: number; since: number }>(
 // what the last walk of each folder found, by library and folder path: its media files, and how many are still to be
 // taken (the status reads it; a walk per status read would be a walk per file taken). In memory: a restart walks again.
 const walked = folderWalks;
-// files that failed to come in: tried again, but not counted as still to come (the count would never reach zero)
-const stuck = new Set<string>();
 /** The wait before a file is taken: short when it was already old the first time it was seen (or seen changed). */
 const settleFor = (p: { mtime: number; since: number }) => (p.since - p.mtime > SETTLE_MS ? QUICK_SETTLE_MS : SETTLE_MS);
 
@@ -958,7 +983,7 @@ const tell = (libraryId: string) => {
  * Media folder included). The same list report.ts keeps out (its role, not its name).
  */
 export async function keepOutOf(user: string): Promise<string[]> {
-  const st = parseStorageFile(await readFile(storageFilePath(env.dataDir, user), "utf-8").catch(() => "{}"));
+  const st = await storageOf(user);
   return st.folders.filter((f) => f.role !== "footage" && (f.origin.host === THIS_COMPUTER || isThisMachine(f.origin.host))).map((f) => f.origin.path);
 }
 
@@ -974,11 +999,19 @@ export const listsHere = (media: StorageFolder[], host: string): StorageFolder[]
  *  the files they kept out (leaveWatched's moved-in check); a file one of the library's copies wrote (`o.copies`) is never
  *  left out. */
 export async function filesIn(root: string, keepOut: string[] = [], media: StorageFolder[] = [], o: { dropped?: string[]; copies?: Set<string>; host?: string } = {}): Promise<string[]> {
-  const all = await readdir(root, { recursive: true, withFileTypes: true });
-  const seen = all
-    .filter((e) => e.isFile() && kindOf(e.name) !== "doc" && !RAW_FILE.test(e.name))
-    .map((e) => path.join(e.parentPath, e.name))
-    .filter((p) => !path.relative(root, p).split(path.sep).some((s) => s.startsWith(".")));
+  // Some Node releases descend into directory symlinks during recursive readdir.
+  // Decide which directories to enter before enumerating their contents.
+  const dirs = [root], seen: string[] = [];
+  while (dirs.length) {
+    const dir = dirs.pop()!;
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!keepOut.some(k => inside(file, k))) dirs.push(file);
+      } else if (entry.isFile() && kindOf(entry.name) !== "doc" && !RAW_FILE.test(entry.name)) seen.push(file);
+    }
+  }
   const editorDirs = editorDirsOf(seen.map((p) => path.relative(root, p)));
   return seen.filter((p) => {
     if (notFootage(path.relative(root, p), editorDirs) || keepOut.some((k) => inside(p, k))) return false;
@@ -1230,15 +1263,19 @@ async function leaveWatched(
 }
 
 /** One pass over a library's watch folders. Returns how many files it took in (new versions or known duplicates). */
-async function scanLibrary(libraryId: string, now: number, folders: WatchFolder[]): Promise<number> {
+interface ScanResult { took: number; settling: number; failed: number }
+const scanResult = (): ScanResult => ({ took: 0, settling: 0, failed: 0 });
+
+async function scanLibrary(libraryId: string, now: number, folders: WatchFolder[], result: ScanResult): Promise<number> {
   try {
-    return await scanFolders(libraryId, now, folders);
+    return await scanFolders(libraryId, now, folders, result);
   } finally {
     takingClips.delete(libraryId);
   }
 }
 
-async function scanFolders(libraryId: string, now: number, folders: WatchFolder[]): Promise<number> {
+async function scanFolders(libraryId: string, now: number, folders: WatchFolder[], result: ScanResult): Promise<number> {
+  const settling = new Set<string>();
   let took = 0;
   // the Folders left out, over every folder of the library at once (leaveWatched)
   const pass = { live: new Set<string>(), dropped: [] as string[], read: [] as string[], unread: [] as string[], unseen: new Set<string>(), finals: [] as string[] };
@@ -1265,22 +1302,25 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
       // a Finals folder: only the files in its projects' subfolders (renders and downloads beside them are not finals)
       if (f.projects) files = files.filter((p) => !!finalsProjectIn(f, p));
     } catch {
-      walked.delete(folderKey);
+      if (!f.projects) result.failed++;
+      const previous = walked.get(folderKey);
+      walked.set(folderKey, { files: 0, adding: 0, failed: 1 });
+      if (!previous?.failed) libraryChanged(libraryId);
       pass.unread.push(f.path);
       continue; // unplugged or unreadable: its referenced files turn missing in refreshMissing
     }
     // how many of this folder's files are still to be taken, counted down as each comes in
     const before = walked.get(folderKey);
-    let adding = 0;
+    let adding = 0, failed = 0;
     const count = (n: number) => {
       adding = n;
-      walked.set(folderKey, { files: files.length, adding });
+      walked.set(folderKey, { files: files.length, adding, ...(failed ? { failed } : {}) });
     };
     const waiting = new Set<string>();
     const { stats: fileStats } = await batchStatByFolder(files);
     for (const file of files) {
       const s = fileStats.get(file);
-      if (!s) continue;
+      if (!s) { failed++; continue; }
       const size = s.size;
       const mtime = Math.floor(s.mtimeMs);
       const seen = db().prepare("SELECT size, mtime, version_id FROM watch_seen WHERE library_id = ? AND path = ?").get(libraryId, file) as
@@ -1290,10 +1330,10 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
       if (!seen) pass.unseen.add(`${size}:${mtime}`);
       if (seen && seen.size === size && seen.mtime === mtime) {
         pending.delete(key);
-        stuck.delete(key);
+
         continue;
       }
-      if (size > 0 && !stuck.has(key)) waiting.add(file);
+      if (size > 0) waiting.add(file);
       const p = pending.get(key);
       if (!p || p.size !== size || p.mtime !== mtime) pending.set(key, { size, mtime, since: now });
     }
@@ -1304,37 +1344,44 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
     for (const file of waiting) {
       const key = `${libraryId}\0${file}`;
       const p = pending.get(key);
-      if (!p || now - p.since < settleFor(p)) continue;
+      if (!p || now - p.since < settleFor(p)) {
+        if (!f.projects) settling.add(file);
+        continue;
+      }
       pending.delete(key);
       settled.push({ file, key, size: p.size, mtime: p.mtime });
     }
-    if (settled.length && f.mode === "reference" && !f.copyTo) {
-      // Pre-hash up to HASH_CONCURRENCY settled files concurrently so ingest reads from the (size, mtime) hash cache
-      await runBounded(settled, HASH_CONCURRENCY, async (item) => {
-        await hashFileCached(item.file, { size: item.size, mtime: item.mtime }).catch(() => {});
-      });
-    }
+    // takeFile hashes concurrently before the serialized commit. Don't make the first
+    // playable file wait for every other hash (or evict early entries from the cache).
     if (settled.length) {
       takingClips.add(libraryId);
       await runBounded(settled, INGEST_CONCURRENCY, async (item) => {
         try {
           // through the same queue as the AI's imports, which may have taken this file meanwhile
-          if ((await takeFile(libraryId, f, item.file, item.size, item.mtime)).fresh) took++;
+          if ((await takeFile(libraryId, f, item.file, item.size, item.mtime)).fresh) {
+            took++;
+            if (!f.projects) result.took++;
+          }
+
         } catch (e) {
-          stuck.add(item.key);
+          failed++;
+
           console.error("[library] watch:", item.file, e instanceof Error ? e.message : e); // tried again once it settles again
         }
         count(adding - 1);
         tell(libraryId);
       });
     }
+    if (!f.projects) result.failed += failed;
+    if (before?.failed !== walked.get(folderKey)?.failed || (before?.adding && !adding)) libraryChanged(libraryId);
   }
-  // a file moved, removed or in a folder this pass did not read is not waiting any more: its settle timer and failed mark go
+  result.settling = settling.size;
+  // a file moved, removed or in a folder this pass did not read is not waiting any more: its settle timer goes
   const prefix = `${libraryId}\0`;
-  for (const key of [...pending.keys(), ...stuck]) {
+  for (const key of pending.keys()) {
     if (key.startsWith(prefix) && !pass.live.has(key.slice(prefix.length))) {
       pending.delete(key);
-      stuck.delete(key);
+
     }
   }
   // a folder taken off the list keeps its walk's count otherwise (stillToCome reads only the listed folders)
@@ -1410,20 +1457,27 @@ async function refreshMissing(): Promise<void> {
 }
 
 /** One scan of every library's watch folders, then the missing check. Returns how many files came in. */
-export async function scanWatchFolders(now = Date.now()): Promise<number> {
+export async function scanWatchFolders(now = Date.now(), results = new Map<string, ScanResult>()): Promise<number> {
   if (!watchAllowed()) return 0;
   const footage = await footageByLibrary(true);
   const lists = new Map((db().prepare("SELECT id FROM libraries").all() as { id: string }[]).map((l) => [l.id, [...(footage.get(l.id) ?? []), ...finalsOf(l.id)]]));
   watchedFolders.clear();
   for (const [id, list] of lists) watchedFolders.set(id, new Set(list.map((f) => f.path)));
-  let took = 0;
+  const totals = new Map<string, number>();
   await runBounded([...lists.entries()], LIBRARY_SCAN_CONCURRENCY, async ([id, list]) => {
-    took += await scanLibrary(id, now, list);
+    const result = scanResult();
+    results.set(id, result);
+    try {
+      totals.set(id, await scanLibrary(id, now, list, result));
+    } catch (e) {
+      result.failed++;
+      console.error("[library] scan:", e);
+    }
   });
   await refreshMissing();
   // a clip hidden on a computer that stopped reporting goes to the trash (report.ts settleSilent)
   for (const l of await settleSilent(now)) libraryChanged(l);
-  return took;
+  return [...totals.values()].reduce((sum, n) => sum + n, 0);
 }
 
 const dirWatchers = new Map<string, FSWatcher>();
@@ -1506,15 +1560,15 @@ export function scanSoon(): void {
 }
 
 /** Those waiting for a scan that starts after they asked (scanNow), told how many files it took in. */
-let waiting: ((r: { took: number; settling: number }) => void)[] = [];
+let waiting: { id: string; done: (result: ScanResult) => void }[] = [];
 /**
  * Look for new files now (the Library's ⋯ menu): the next scan, started at once, how many files it took in, and how many
  * new ones still wait to settle (a copy still being written goes in once it stops changing). A scan under way is not
  * counted: the one asked for starts after it. Never resolves on a server that may not watch; ask watchAllowed first.
  */
-export function scanNow(): Promise<{ took: number; settling: number }> {
+export function scanNow(id: string): Promise<ScanResult> {
   return new Promise((done) => {
-    waiting.push(done);
+    waiting.push({ id, done });
     scanSoon();
   });
 }
@@ -1532,16 +1586,21 @@ export function startWatchFolders(): void {
     // the ones that asked before this scan began hear its count (scanNow)
     const told = waiting;
     waiting = [];
-    let took = 0;
+    const results = new Map<string, ScanResult>();
+    let failed = false;
     try {
-      took = await scanWatchFolders();
+      await scanWatchFolders(Date.now(), results);
       const allDirs = new Set<string>();
       for (const set of watchedFolders.values()) for (const dir of set) allDirs.add(dir);
       syncDirWatchers(allDirs);
     } catch (e) {
+      failed = true;
       console.error("[library] watch:", e);
     }
-    for (const done of told) done({ took, settling: pending.size });
+    for (const { id, done } of told) {
+      const result = results.get(id) ?? scanResult();
+      done(failed ? { ...result, failed: result.failed + 1 } : result);
+    }
     const quick = [...pending.values()].some((p) => settleFor(p) === QUICK_SETTLE_MS);
     const timer = setTimeout(loop, asked ? 0 : quick ? QUICK_SETTLE_MS : SCAN_MS);
     timer.unref();

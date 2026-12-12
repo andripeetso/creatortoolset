@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { existsSync } from "node:fs";
-import { readFile, rm, stat } from "node:fs/promises";
+import { lstat, open, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Blur, Sound } from "../../../contracts/library";
 import type { SaveAfter } from "../../library/routes";
@@ -44,9 +44,11 @@ export interface LibrarySaveInput {
   held?: string;
   /** the version whose stored original this copies to the main computer for its blur (library/held.ts pullStored); `staged` unused */
   pull?: string;
+  phone?: { id: string; sha256: string; verify?: string };
 }
 
 interface Saved {
+  sha256?: string;
   path: string;
   folder: string;
   size: number;
@@ -60,11 +62,12 @@ interface Saved {
 taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
   onComputer: true,
   // a held file waits for the main computer as long as it takes: nothing of it goes for its age
-  ttlMs: (t) => (t.input.held || t.input.pull ? undefined : WAIT_DAYS * 86_400_000),
+  ttlMs: (t) => (t.input.held || t.input.pull || t.input.phone ? undefined : WAIT_DAYS * 86_400_000),
   can: (d, t) => !!t.input.folders[d.id],
   async serve(t, name) {
     const input = t.input as LibrarySaveInput;
     if (name !== "file") return undefined;
+    if (input.phone) return (await import("../../library/phone")).phoneFile(input, t.held_by ?? "");
     // a held file goes to the computer that pulls it, and only until its master is there (upload-gate.ts mayPull)
     if (input.held && !(await import("../../library/upload-gate")).mayPull(input.held).ok) return undefined;
     if (input.pull) {
@@ -79,9 +82,17 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     const home = (p: string) => (p === "~" || p.startsWith("~/") ? path.join(homedir(), p.slice(1)) : p);
     // the Media folder's drive away: the save waits for it, before the file is fetched (nothing on the internal disk)
     if (folder.media && !existsSync(home(folder.media))) throw new TaskWaits(`Waiting for ${path.basename(folder.media)}: its drive isn't connected`);
-    const src = await ctx.file("file");
     const dir = home(folder.path);
-    const at = await keepIn(dir, input.filename, src);
+    const at = input.phone?.verify ?? await keepIn(dir, input.filename, await ctx.file("file"), input.phone?.sha256);
+    let sha256: string | undefined;
+    if (input.phone) {
+      if (path.dirname(path.resolve(at)) !== path.resolve(dir)) throw new Error("This file is outside the selected folder");
+      if (!(await lstat(at)).isFile()) throw new Error("Could not verify the saved file");
+      const handle = await open(at, "r");
+      try { await handle.sync(); } finally { await handle.close(); }
+      sha256 = await (await import("../../lib/uploads")).sha256File(at);
+      if (sha256 !== input.phone.sha256) throw new Error("The saved original does not match the phone upload");
+    }
     const quick = await quickPrint(at);
     if (!quick) throw new Error(`Could not read ${at}`);
     const p = await probe(at).catch(() => null);
@@ -93,6 +104,7 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     return {
       result: {
         path: at,
+        ...(sha256 ? { sha256 } : {}),
         folder: folder.id,
         size: (await stat(at)).size,
         quick,
@@ -103,7 +115,16 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     };
   },
   calls: {
-    folder: async (t) => (t.held_by ? (t.input.folders[t.held_by] ?? null) : null),
+    folder: async (t) => {
+      if (!t.held_by) return null;
+      if (t.input.phone) return (await import("../../library/phone")).phoneTarget(t.input, t.held_by);
+      const selected = t.input.folders[t.held_by];
+      if (selected?.media && !t.input.held && !t.input.pull) {
+        const current = (await (await import("../../library/helpers")).foldersFor(t.actor, t.input.lib, "media"))[t.held_by];
+        if (!current || current.id !== selected.id || current.media !== selected.media) throw new Error("The import folder changed. Choose the folder again.");
+      }
+      return selected ?? null;
+    },
   },
   async apply(t, r) {
     const { parseOnMac, indexOnMac } = await import("../../library/on-mac");
@@ -115,6 +136,7 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     const x = parseOnMac({ ...r, name: t.input.filename, frames: [] });
     if (typeof x === "string") throw new Error(x);
     if (!folder || r.folder !== folder.id) throw new Error("Not the folder this save was given");
+    if (t.input.phone) return (await import("../../library/phone")).phoneLanded(t.input, device, { ...x, sha256: r.sha256 });
     // a held file: its version is there already and takes this place; the server's copy stays until it is blurred or decided
     if (t.input.held) return (await import("../../library/held")).heldLanded(t.input.held, device, folder.id, x);
     // the library's own stored file: its copy is now on that computer too; the server's stays where it is
@@ -132,7 +154,7 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     workEnded(t.actor, `library-save:${t.ref}`, { status: "done", detail: "Saved", ...(asset ? { href: `/library?library=${t.input.lib}&asset=${asset}` } : {}) });
   },
   // a held or stored file is never dropped (pullStored asks again): a held one stays held, and its clip says why it was not copied (GET /api/library/:id/intake)
-  failed: (t, error) => (t.input.held || t.input.pull ? undefined : void dropped(t, error).catch((e: unknown) => console.warn("[library-save] not told:", e instanceof Error ? e.message : e))),
+  failed: (t, error) => (t.input.held || t.input.pull || t.input.phone ? undefined : void dropped(t, error).catch((e: unknown) => console.warn("[library-save] not told:", e instanceof Error ? e.message : e))),
 });
 
 /** What the save was for, once the file is there: its Finals piece, a sound effect's tags, the voice's edit. */

@@ -22,6 +22,8 @@ import { dropTask, startTask, taskFor } from "../work/tasks";
 import { accountOf, libraryChanged } from "./access";
 import { blobs, fileBlur, libraryDb, librarySetting, libraryUpload } from "./db";
 import { downloadName, foldersFor } from "./helpers";
+import { STORED_ORIGINAL_SQL } from "./availability";
+import { phoneIntake, queuePhone } from "./phone";
 import { enqueueJob } from "./jobs";
 
 const dir = () => path.join(env.dataDir, "library", "held");
@@ -34,7 +36,7 @@ const pullRefOf = (versionId: string) => `pull:${versionId}`;
 const db = () => libraryDb();
 
 /** The original is on the server's store (not a computer's, not a proxy standing in for it — matches copies.ts STORED). */
-export const STORED_ORIGINAL_SQL = `(v.source_key NOT LIKE 'mac:%' AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'proxy' AND d.storage_key = v.source_key))`;
+export { STORED_ORIGINAL_SQL };
 
 /**
  * Asks the main computer for held version `versionId`: a library save for the computers of the library's own account
@@ -243,7 +245,7 @@ export async function settleHeldIn(libraryId: string): Promise<void> {
 export async function retryHeld(assetId: string): Promise<void> {
   for (const id of heldWhere("a.id", assetId)) await pullHeld(id);
   const cur = (db().prepare("SELECT current_version_id AS id FROM assets WHERE id = ? AND trashed_at IS NULL").get(assetId) as { id: string } | undefined)?.id;
-  if (cur) await pullStored(cur);
+  if (cur) { await pullStored(cur); await queuePhone(cur, true); }
 }
 
 /** Versions deleted for good (their clip's trash emptied): each one's held file and any pending pull go with it. */
@@ -251,6 +253,7 @@ export async function dropHeld(versions: string[]): Promise<void> {
   if (!versions.length) return;
   dropPulls(versions);
   for (const v of versions) {
+    dropTask(SAVE, `phone:${v}`);
     if (!existsSync(heldFile(v))) continue;
     dropTask(SAVE, refOf(v));
     await rm(heldFile(v), { force: true });
@@ -283,7 +286,9 @@ export async function intakeOf(libraryId: string, assets?: string[]): Promise<In
     .prepare(
       `SELECT a.id AS assetId, v.id AS versionId, v.held, v.mac_path AS placed, a.current_version_id AS current, a.blur_note AS note
        FROM assets a JOIN asset_versions v ON v.id = COALESCE((${HELD}), a.current_version_id)
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND ${assets ? `a.id IN (${assets.map(() => "?").join(", ") || "NULL"})` : `(EXISTS (${HELD}) OR ${PULLING})`}
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND ${assets ? `a.id IN (${assets.map(() => "?").join(", ") || "NULL"})` : `(EXISTS (${HELD}) OR ${PULLING} OR EXISTS (SELECT 1 FROM phone_receipts ph WHERE ph.version_id=v.id AND (ph.verified_at IS NULL OR ph.error IS NOT NULL OR EXISTS (
+         SELECT 1 FROM computer_tasks t WHERE t.kind='library-save' AND t.ref='phone:' || v.id AND t.error IS NOT NULL AND t.state IN ('queued','failed')
+       ))))`}
        ORDER BY a.created_at, a.id`,
     )
     .all(libraryId, ...(assets ?? [])) as { assetId: string; versionId: string; held: number | null; placed: string | null; current: string; note: string | null }[];
@@ -291,6 +296,8 @@ export async function intakeOf(libraryId: string, assets?: string[]): Promise<In
   const blurs = new Map(pluginDeviceJobs().flatMap((j) => j.preparing?.(libraryId) ?? []).map((p) => [p.versionId, p]));
   return rows.map((r): Intake => {
     const of = { assetId: r.assetId, versionId: r.versionId };
+    const delivery = phoneIntake(r.assetId, r.versionId);
+    if (delivery) return delivery;
     if (r.held && !r.placed) {
       const t = taskFor(SAVE, refOf(r.versionId));
       if (t?.state === "failed") return { ...of, step: "failed", failed: "copy", error: t.error ?? "" };

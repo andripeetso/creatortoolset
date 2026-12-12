@@ -732,6 +732,7 @@ const STREAMS: Record<string, string> = {
   "apps/captions/api/work/pictures.ts": "PASS: a picture's thumbnail for a computer's work",
   "apps/captions/api/library/db.ts": "PASS: the blob adapter wiring, no route",
   "apps/captions/api/library/held.ts": "PASS: pullStored reads a stored original's quick print, to copy it to the library owner's own main computer for its blur",
+  "apps/captions/api/library/phone.ts": "PASS: original delivered only to the library owner’s selected computer and verified against the whole file digest",
   "apps/captions/api/work/tasks/library-save.ts": "PASS: the library owner's own main computer takes a stored original to blur (pullStored), not a viewer",
   "apps/captions/api/library/storage/types.ts": "PASS: the adapter interface",
   "apps/captions/api/library/storage/local.ts": "PASS: the local adapter",

@@ -158,11 +158,8 @@ export function LibraryProgressBar({ libraryId }: { libraryId: string }) {
     const own = ownMacLine(w, bridge);
     return own ? { ...w, wait: "needs", mine: true, reason: own.reason, href: own.href } : w;
   });
-  // work that waits for a computer is said in the Status view and on Settings → Computers, not over the clips;
-  // what needs the person, and work no computer has taken, are said here too
-  // and a pause for the plan's limit: nothing moves until it opens again
-  const shown = entries.filter((w) => w.limit || needsYou(w) || w.wait === "stuck");
-  if (!moving && !shown.length) return null;
+  const shown = entries;
+  if (!moving && !shown.length && !adding.length && !progress.error) return null;
   const toggle = () => {
     setOpen(!open);
     try {
@@ -209,6 +206,8 @@ export function LibraryProgressBar({ libraryId }: { libraryId: string }) {
   ));
   return (
     <section aria-label="Processing" className="flex flex-col gap-1.5 text-sm">
+      {progress.error && <p role="status">Could not refresh progress. <button className="underline" onClick={() => void progress.refresh().catch(() => {})}>Retry</button></p>}
+      {!moving && !!adding.length && <p role="status">Adding {adding.reduce((n, f) => n + f.adding, 0).toLocaleString()} files</p>}
       {moving && (
         <div className="flex items-center gap-3">
           <button type="button" aria-expanded={open} onClick={toggle} className="flex min-w-0 flex-1 flex-col gap-1.5 text-left">

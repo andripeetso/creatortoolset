@@ -28,6 +28,8 @@ export type BlurNote = "none" | "skipped";
  */
 export type IntakeStep = "held" | "computer" | "blurring" | "done" | "failed";
 export interface Intake {
+  delivery?: true;
+  computer?: string;
   assetId: string;
   /** the version on its way: the held one while there is one, else the clip's current version */
   versionId: string;
@@ -602,6 +604,7 @@ export interface LibraryProgress {
 
 /** GET /api/library/:id/status: the whole library, not one run. Each step counts over the clips in it now (the trash left out). */
 export interface LibraryStatus {
+  phone?: { waiting: number; running: number; saved: number; failed: { asset: string; name: string; error: string }[] };
   clips: number;
   /** files that could not be read as video or sound */
   unreadable: number;
@@ -765,12 +768,28 @@ export interface WatchFolder {
 }
 
 /** GET /api/library/:id/watch. `allowed` is false on a hosted server: it cannot see the folders on your computer. */
+export interface LibraryScan {
+  folder: string;
+  host?: string;
+  requested?: number | null;
+  started?: number;
+  name: string;
+  computer: string;
+  access?: import("./places").FolderState;
+  found?: number;
+  failed?: number;
+  updated?: number;
+  finished?: number | null;
+  lastSuccess?: number | null;
+}
+
 export interface WatchStatus {
+  scans?: LibraryScan[];
   allowed: boolean;
   /** where a folder's files are copied when the person keeps a copy (their Library folder's Footage on this computer); "~/" is the home folder */
   copyTo?: string;
   /** `files`: the media files the last look at the folder found; `adding`: how many of them are still to be taken in. */
-  folders: (WatchFolder & { found: boolean; imported: number; files: number; adding: number })[];
+  folders: (WatchFolder & { found: boolean; imported: number; files: number; adding: number; scanned?: boolean; failed?: number })[];
   missing: number; // versions whose original is gone from its folder
 }
 
@@ -1088,7 +1107,7 @@ export const LIBRARY_WORDS = {
   exportsCard: (workspace: string) => `Final exports folder for ${workspace}`,
   exportsLine: (computer?: string) => `Finished videos go into this folder on ${computer || "your computer"}.`,
   quickSetupLine: (base: string, computer?: string) =>
-    `Makes Source media, Project files and Final exports in ${base} on ${computer || "your computer"}, copies imports in, with High analysis and Smart folders.`,
+    `Makes Source media, Project files and Final exports in ${base} on ${computer || "your computer"}. Imports go to Source media. Smart folders and High analysis are on. Analysis can cost money and send a smaller video with sound to a provider. Only Final exports upload to a connected server.`,
   quickSetupButton: "Set up",
   customiseButton: "Customise",
   redo: "Redo",

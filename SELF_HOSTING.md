@@ -122,8 +122,8 @@ Pick one.
 `creator-toolset_caption-data`. Make sure the disk has room for your footage and the copies the app keeps.
 
 **B. A private S3-compatible bucket.** Works with AWS S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO and
-similar. The browser uploads straight to the bucket, so the server never carries the video bytes. In the
-provider's console:
+similar. Direct uploads send the video to the bucket. The server can still read the file to verify or process
+it. Configure the bucket in the provider's console.
 
 1. Create a bucket that is **private** (no public access).
 2. Create a key that can read and write only that bucket.
@@ -135,11 +135,24 @@ provider's console:
 
 Set all four required values, or none. The doctor (step 6) tests the bucket with a small file and removes it.
 
-**Media Library buckets.** Each library keeps its files on the server's disk unless its owner picks a bucket in the
-library's storage settings: the library's own (its endpoint, bucket and keys are typed there) or one the server
-offers. To offer one, set `LIBRARY_S3_BUCKET` (plus `LIBRARY_S3_ENDPOINT` and `LIBRARY_S3_REGION` as above) in `.env`,
-and its two keys there or in Settings → API keys. Videos play from a 15-minute signed link, so the bucket's CORS rules
-need `GET` from your address. The settings show how much each bucket library holds, day by day.
+### Media Library
+
+Media Library has separate storage settings. In the Mac app, choose the workspace and add **Source media**
+folders in Media Library settings. Existing files stay in place. The import folder on each computer receives
+new copies. Changing it leaves previously indexed files where they are.
+
+On a remote server, **Hosted media** shows where originals and proxies are stored and how much space they
+use. Each library uses the server disk by default. Choosing what to upload affects new files. Preview missing
+uploads before starting a transfer of existing files. Turning off uploads leaves existing hosted media in place.
+
+A phone can send an original through the server even when hosting originals is off. Keep space available until
+the owner's computer has saved and verified the file. Check **Library status** for a waiting or failed transfer.
+A disconnected drive, unfinished work or a shared download can keep a server copy in use.
+
+For an existing bucket installation, keep the configured credentials and allow `GET` from your address for
+signed playback links. The server bucket uses `LIBRARY_S3_BUCKET`, `LIBRARY_S3_ENDPOINT` and
+`LIBRARY_S3_REGION` with keys in `.env` or Settings → API keys. Changing the project upload bucket does
+not move library files. The storage summary is read-only. Keep the original store available when moving a server.
 
 ## 5. Start it
 

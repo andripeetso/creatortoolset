@@ -122,3 +122,17 @@ describe("library uploads to a bucket by presigned PUT", () => {
     expect(init.chunkSize).toBeGreaterThan(0);
   });
 });
+
+it("receipts for direct phone uploads use the completed object's full checksum, never the multipart tag", async () => {
+  const data = Buffer.from("direct phone original");
+  const { createHash } = await import("node:crypto");
+  const init = await start("lib_s3", "Phone.mov", data.length);
+  const d = libraryDb();
+  d.prepare("UPDATE uploads SET origin='phone' WHERE id=?").run(init.id);
+  d.prepare("UPDATE libraries SET settings=json_set(settings,'$.upload','none') WHERE id='lib_s3'").run();
+  const { done } = await sendStraight(init, "lib_s3", data);
+  expect(done).toMatchObject({ delivery: true, versionId: init.id });
+  expect(d.prepare("SELECT sha256,bytes,verified_at FROM phone_receipts WHERE version_id=?").get(init.id)).toEqual({
+    sha256: createHash("sha256").update(data).digest("hex"), bytes: data.length, verified_at: null,
+  });
+});

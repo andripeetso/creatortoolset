@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useLiveStatus } from "../useLiveStatus";
+import { useState } from "react";
 import { Link } from "react-router";
 import { AlertCircle, Check, CircleOff, Clock } from "lucide-react";
 import { LIBRARY_WORDS, MADE_KINDS, makesProxies, type LibraryMade, type LibrarySettings, type LibrarySummary } from "@contracts/library";
@@ -122,23 +123,11 @@ export function Made({ library, onSettings, onBroll }: { library: LibrarySummary
   const me = useMe();
   const blurHere = useWorkspace((st) => faceBlurOn(me, st.pluginsOff, st.currentProjectId));
   const blurs = blurHere || !!library.settings.blurFaces;
-  const [made, setMade] = useState<LibraryMade[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { data: made, error: readFailed, refresh } = useLiveStatus(library.id, getMade);
+  const [actionError, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const load = useCallback(() => {
-    setError(null);
-    return getMade(library.id).then(setMade, () => setError(LOAD_FAILED));
-  }, [library.id]);
-  useEffect(() => {
-    let live = true;
-    getMade(library.id).then(
-      (m) => live && setMade(m),
-      () => live && setError(LOAD_FAILED),
-    );
-    return () => {
-      live = false;
-    };
-  }, [library.id]);
+  const error = actionError ?? (readFailed ? LOAD_FAILED : null);
+  const load = () => { setError(null); return refresh(); };
 
   const run = async (kind: string, what: string, go: () => Promise<unknown>) => {
     setBusy(kind);

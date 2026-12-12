@@ -257,6 +257,21 @@ describe("R10: what the iPhone app's upload does under each stored Upload, Blur 
     const sent = await phone(small, { blur: false, ...copyOf(small, 5000) });
     expect(sent).toMatchObject({ status: 200, versionId: expect.any(String) });
     expect((await mayServe({ id: LIB, versionId: sent.versionId! }, "proxy")).ok).toBe(value === "proxies" || value === "all");
+    // These are real queued deliveries now. Finish them before the next test
+    // claims work on the same computer. A smaller file is never a delivery.
+    const { resumePhoneDeliveries } = await import("./phone");
+    await resumePhoneDeliveries(LIB);
+    for (const item of [copySent, sent]) {
+      expect(d.prepare("SELECT 1 FROM phone_receipts WHERE version_id=?").get(item.versionId!)).toBeUndefined();
+    }
+    for (const item of [original, filmed]) {
+      const delivery = d.prepare("SELECT 1 FROM phone_receipts WHERE version_id=?").get(item.versionId!);
+      expect(!!delivery).toBe(item === filmed && (value === "none" || value === "proxies"));
+      if (delivery) {
+        main.online();
+        await main.takes();
+      }
+    }
   });
 });
 
@@ -362,5 +377,111 @@ describe("a phone's file to blur that only the server has", () => {
     main.online();
     await main.takes();
     expect(existsSync(path.join(main.imports, "Local mac pull.mp4"))).toBe(true);
+  });
+});
+
+describe("verified phone handoff", () => {
+  it("replays finish without a second transfer and verifies the computer before removing the staged original", async () => {
+    const { resumePhoneDeliveries, phoneLanded } = await import("./phone");
+    const { dropOriginal } = await import("./worker");
+    stored("none");
+    const bytes = "tiny phone original for the studio computer";
+    const sent = await upload("Delivery.mp4", bytes, PHONE, { blur: false });
+    const id = sent.versionId!;
+    expect(sent).toMatchObject({ status: 200, delivery: true, libraryId: LIB });
+    const uploadId = (d.prepare("SELECT id FROM uploads WHERE version_id=?").get(id) as { id: string }).id;
+    const repeated = await app.request(`/api/library/uploads/${uploadId}/finish`, { method: "POST" });
+    expect(await repeated.json()).toMatchObject({ versionId: id, delivery: true });
+    await resumePhoneDeliveries(LIB);
+    const task = taskFor("library-save", "phone:" + id)!;
+    expect(task.state).toBe("queued");
+    expect(await one(sent.assetId!)).toMatchObject({ delivery: true, step: "held", waiting: true });
+    expect(await sams.claim()).toBeUndefined();
+    const { phoneStatus } = await import("./phone");
+    expect(phoneStatus(LIB)?.waiting).toBeGreaterThan(0);
+    const at = path.join(main.imports, "Delivery.mp4");
+    const original = version(id).source_key;
+    const input = task.input as import("../work/tasks/library-save").LibrarySaveInput;
+    const proof = { path: at, size: bytes.length, quick: sha("quick"), sha256: sha("wrong") };
+    await expect(phoneLanded(input, main.id, proof)).rejects.toThrow("verify");
+    await expect(phoneLanded(input, main.id, { ...proof, sha256: undefined })).rejects.toThrow("verify");
+    await expect(phoneLanded(input, main.id, { ...proof, sha256: sha(bytes), size: bytes.length - 1 })).rejects.toThrow("verify");
+    await expect(phoneLanded(input, sams.id, { ...proof, sha256: sha(bytes) })).rejects.toThrow("verify");
+    d.prepare("UPDATE jobs SET state='done' WHERE version_id=?").run(id);
+    d.prepare(
+      "INSERT INTO version_places(version_id,device,folder_id,path,bytes,confirmed_at,checked_at,verified_at,state,source) VALUES(?,?,'',?,?,1,1,1,'verified','scan')",
+    ).run(id, main.id, at, bytes.length);
+    expect(await dropOriginal(id)).toBe(false);
+    expect((await blobs.stat(original))?.bytes).toBe(bytes.length);
+    main.online();
+    await main.takes();
+    expect(readFileSync(at, "utf8")).toBe(bytes);
+    expect((await import("./whereis")).mayRemoveServerCopy(id)).toEqual({ ok: true, device: main.id });
+    expect(await one(sent.assetId!)).toMatchObject({ delivery: true, step: "done", computer: "Tiny Mac" });
+    expect(version(id)).toMatchObject({ source_key: "mac:" + id, mac_path: at, mac_device: main.id });
+    expect(await blobs.stat(original)).toBeFalsy();
+    await resumePhoneDeliveries(LIB);
+    expect(await main.claim()).toBeUndefined();
+    expect(await dropOriginal(id)).toBe(false);
+  });
+  it("rechecks a changed computer file after a crash between switching references and removing the staged object", async () => {
+    const { resumePhoneDeliveries, phoneIntake } = await import("./phone");
+    stored("none");
+    const bytes = "temporary original to be kept during recovery";
+    const sent = await upload("Recovered.mp4", bytes, PHONE, { blur: false });
+    const id = sent.versionId!;
+    const original = version(id).source_key;
+    d.prepare("UPDATE jobs SET state='done' WHERE version_id=?").run(id);
+    await resumePhoneDeliveries(LIB);
+    main.online();
+    const fail = vi.spyOn(blobs, "delete").mockRejectedValueOnce(new Error("Store temporarily unavailable"));
+    try {
+      await main.takes();
+    } finally {
+      fail.mockRestore();
+    }
+    expect(version(id).source_key).toEqual("mac:" + id);
+    expect((await blobs.stat(original))?.bytes).toBe(bytes.length);
+    const at = path.join(main.imports, "Recovered.mp4");
+    writeFileSync(at, "X".repeat(bytes.length));
+    const { queuePhone } = await import("./phone");
+    await queuePhone(id, true);
+    await main.takes();
+    expect((await blobs.stat(original))?.bytes).toBe(bytes.length);
+    expect(phoneIntake(sent.assetId!, id)).toMatchObject({ step: "failed" });
+    writeFileSync(at, bytes);
+    await queuePhone(id, true);
+    await main.takes();
+    expect(await blobs.stat(original)).toBeFalsy();
+  });
+});
+
+describe("reader receipts", () => {
+  it("isolates folders and computers, refuses stale finishes and preserves the last successful scan", async () => {
+    const { storageOf } = await import("../devices-storage");
+    const { deviceOf } = await import("../lib/devices");
+    const { scanKey, scanOf, recordScan, requestScan, readerKey } = await import("./scans");
+    const folder = (await storageOf("tinyacrobatics")).folders.find((f) => f.id === "tinyacrobatics-media")!;
+    const mac = deviceOf(main.id)!;
+    const start = { folder: folder.id, revision: scanKey(folder), run: "first", phase: "start" };
+    expect(await recordScan(deviceOf(sams.id)!, start)).toBe(false);
+    expect(await recordScan(mac, { ...start, revision: "old" })).toBe(false);
+    expect(await recordScan(mac, start)).toBe(true);
+    await recordScan(mac, { ...start, phase: "finish", found: 0 });
+    const lastSuccess = scanOf(LIB, folder).lastSuccess;
+    expect(lastSuccess).toBeGreaterThan(0);
+    expect(scanOf("lib_two", folder).lastSuccess).toBeUndefined();
+    expect(await requestScan("tinyacrobatics", "lib_two", folder.id)).toBe(false);
+    expect(await requestScan("tinyacrobatics", LIB, folder.id)).toBe(true);
+    expect(scanOf(LIB, folder)).toMatchObject({ started: 0, lastSuccess });
+    expect(await recordScan(mac, { ...start, phase: "finish", found: 12 })).toBe(false);
+    const next = { ...start, revision: readerKey(folder), run: "second" };
+    await recordScan(mac, next);
+    await recordScan(mac, { ...next, phase: "index", found: 2 });
+    await recordScan(mac, { ...start, phase: "finish", found: 10 });
+    expect(scanOf(LIB, folder)).toMatchObject({ found: 2, finished: null, lastSuccess });
+    await recordScan(mac, { ...next, phase: "finish", found: 2, failed: 1 });
+    expect(scanOf(LIB, folder)).toMatchObject({ failed: 1, lastSuccess });
+    expect(scanOf(LIB, { ...folder, origin: { ...folder.origin, path: "/moved" } }).lastSuccess).toBeUndefined();
   });
 });

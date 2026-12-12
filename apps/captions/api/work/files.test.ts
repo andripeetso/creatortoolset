@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -100,6 +100,21 @@ describe("resolveFiles", () => {
     const missing: WorkFile = { id: "vlocal", title: "DJI_0236", bytes: 99, path: path.join(dir, "missing.mov") };
     await expect(resolveFiles({ files: [missing] }, { folders: [], get, signal: new AbortController().signal })).rejects.toThrow("DJI_0236 is not on this computer");
     await expect(resolveFiles({ files: [missing] }, { folders: [], get, signal: new AbortController().signal })).rejects.not.toThrow(/server.*proxy/i);
+  });
+
+  it("reuses a completed transfer only after checking its full contents and skipping links", async () => {
+    const { keepIn } = await import("./files");
+    const { sha256File } = await import("../lib/uploads");
+    const src = put(path.join(dir, "new.mov"), payload(100, 2));
+    const sha = await sha256File(src);
+    const dest = path.join(dir, "transfer");
+    put(path.join(dest, "clip.mov"), payload(100, 1));
+    symlinkSync(src, path.join(dest, "clip-2.mov"));
+    const saved = await keepIn(dest, "clip.mov", src, sha);
+    expect(saved).toBe(path.join(dest, "clip-3.mov"));
+    expect(await keepIn(dest, "clip.mov", src, sha)).toBe(saved);
+    expect(readFileSync(path.join(dest, "clip.mov"))).toEqual(payload(100, 1));
+    expect(existsSync(path.join(dest, "clip-4.mov"))).toBe(false);
   });
 
   it("keepIn strips path traversal segments and rejects dot names", async () => {

@@ -15,6 +15,8 @@ struct Intake: Decodable, Equatable {
     /// failed: "copy" (to the main computer) or "blur".
     var failed: String?
     var error: String?
+    var delivery: Bool?
+    var computer: String?
 
     struct List: Decodable {
         var items: [Intake]
@@ -27,7 +29,7 @@ struct Intake: Decodable, Equatable {
         var asset: String
 
         init?(finish body: Data) {
-            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any], json["held"] as? Bool == true,
+            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any], (json["held"] as? Bool == true || json["delivery"] as? Bool == true),
                   let library = json["libraryId"] as? String, let asset = json["assetId"] as? String else { return nil }
             self.library = library
             self.asset = asset
@@ -39,7 +41,14 @@ struct Intake: Decodable, Equatable {
 
     /// What is being done with the file; nil once it is ready (a state that is fine shows nothing).
     var line: String? {
-        switch step {
+        if delivery == true {
+            switch step {
+            case "done": return "Original saved on " + (computer ?? "your computer")
+            case "failed": return "Uploaded · Could not verify the computer copy"
+            default: return waiting == true ? "Uploaded · Waiting for your computer" : "Uploaded · Saving the original"
+            }
+        }
+        return switch step {
         case "held": waiting == true ? "Waiting for the main computer" : "Copying to the main computer"
         case "computer": "Waiting to blur"
         case "blurring": "Blurring"
@@ -121,6 +130,7 @@ final class IntakeWatch: ObservableObject {
             let items: [Intake]
             do {
                 items = try await ask(api, library, Array(assets))
+                if Task.isCancelled { return changed }
             } catch {
                 // (a read cut short by a newer one says nothing of its clips)
                 if !Task.isCancelled, !AssistantUpload.waits(error) { for asset in assets { wanted[asset] = nil } }

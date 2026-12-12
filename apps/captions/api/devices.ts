@@ -22,13 +22,14 @@ import { claimTranscript, declareModels, heldAudio, heldProxy, isComputerModel, 
 import { claimCutout, cutoutFailed, cutoutSent, cutoutWaits, heldCutout } from "./lib/cutouts";
 import { relayRoutes } from "./lib/mac-claude";
 import { aliasDevice } from "./library/whereis";
+import { readerKey, recordScan } from "./library/scans";
 import { filmedForDevice, indexForDevice, relayFolders } from "./library/report";
 import { parseFilmed, parseOnMac } from "./library/on-mac";
 import { deviceOf, deviceForToken, forViewer, isOnline, listDevices, mintPairCode, moveProviders, pairDevice, pairWithCode, renameDevice, revokeDevice, setDeviceKinds, setDeviceWork, touchDevice } from "./lib/devices";
 import { clearTries, waitFor, wrongTry } from "./lib/sign-in-code";
 import { findUser } from "./users";
 import { resolveGranted } from "./lib/packs";
-import { storageApp } from "./devices-storage";
+import { storageApp, storageOf } from "./devices-storage";
 import { pluginDeviceJobs } from "./lib/plugin";
 import { folderListJob } from "./lib/folder-list";
 import { folderImportJob } from "./lib/folder-import";
@@ -103,7 +104,20 @@ devicesApp.use("/relay/*", async (c, next) => {
 devicesApp.get("/relay/folders", async (c) => {
   const d = deviceCaller(c);
   if (!d) return c.json({ error: "Unauthorized" }, 401);
-  return c.json({ folders: await relayFolders(d) });
+  const folders = await relayFolders(d);
+  if (!c.req.query("scans") || d.owner === "workspace") return c.json({ folders });
+  const st = await storageOf(d.owner);
+  const revisions = Object.fromEntries(st.folders.filter(f => f.origin.host === d.id && f.role === "footage" &&
+    folders.some(row => row.id === f.id && row.path === f.origin.path)).map(f => [f.id, readerKey(f)]));
+  return c.json({ folders, revisions });
+});
+
+devicesApp.post("/relay/library-scan", async (c) => {
+  const d = deviceCaller(c);
+  if (!d) return c.json({ error: "Unauthorized" }, 401);
+  const input = await c.req.json().catch(() => null);
+  if (!input || !await recordScan(d, input)) return c.json({ error: "Check the folder assignment and restart the scan" }, 409);
+  return c.json({ ok: true });
 });
 
 /** POST /api/devices/relay/index {folder, ...OnMacIndex} → RelayIndexAnswer: a file in one of this computer's folders,

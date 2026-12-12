@@ -702,11 +702,15 @@ class Helper:
             write_config(c)
         self.call("POST", "/api/devices/relay/report", self.base())
         try:
-            got = (self.call("GET", "/api/devices/relay/folders") or {}).get("folders") or []
+            response = self.call("GET", "/api/devices/relay/folders?scans=1") or {}
+            got = response.get("folders") or []
+            for row in got:
+                if isinstance(row, dict):
+                    row["revision"] = (response.get("revisions") or {}).get(row.get("id"))
         except RuntimeError:
             return  # a server from before: no folders
         got = [f for f in got if isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k] for k in ("id", "hostPath", "mountPath"))]
-        if {(f["id"], f["mountPath"]) for f in got} != {(f["id"], f["mountPath"]) for f in self.server_folders}:
+        if {(f["id"], f["mountPath"], f.get("revision")) for f in got} != {(f["id"], f["mountPath"], f.get("revision")) for f in self.server_folders}:
             self.rescan.set()
         self.server_folders = got
 
@@ -721,14 +725,30 @@ class Helper:
             self.rescan.clear()
             mounted = {at for _, at, _ in mount_rows()}
             for f in [f for f in self.server_folders if f.get("use") == "media"]:
+                run = uuid.uuid4().hex
+                found, failed = 0, 0
+                def progress(phase):
+                    if f.get("revision"):
+                        self.safe(self.call, "POST", "/api/devices/relay/library-scan",
+                                  {"folder": f["id"], "revision": f["revision"], "run": run,
+                                   "phase": phase, "found": found, "failed": failed})
+                progress("start")
                 for page in scan_pages(f, self.cache, self.known, mounted):
+                    found += len(page.get("files", []))
+                    failed += len(page.get("unreadable", [])) + int(page.get("state") != "ok")
+                    progress("index")
                     r = self.safe(self.call, "POST", "/api/devices/relay/report", {**self.base(), "folders": [page]}, timeout=120)
-                    for x in (r or {}).get("index") or []:
+                    if not isinstance(r, dict) or not isinstance(r.get("index"), list):
+                        failed += 1
+                        continue
+                    for x in r["index"]:
                         if isinstance(x, dict) and x.get("folder") == f["id"] and isinstance(x.get("path"), str):
-                            self.safe(self.index, f, x["path"])
+                            if not self.safe(self.index, f, x["path"]):
+                                failed += 1
                     if self.stop:
                         return
                 self.save_cache()
+                progress("finish")
 
     def own_sound(self, job):
         """The sound of a library file cut here from this computer's own copy (where the server says it is, with its size,
@@ -760,8 +780,11 @@ class Helper:
             return
         quick = (self.cache.get(here) or [None] * 4)[2] or quick_print(here)
         if quick:
-            self.call("POST", "/api/devices/relay/index", {"folder": f["id"], "name": os.path.basename(here), "path": path,
+            response = self.call("POST", "/api/devices/relay/index", {"folder": f["id"], "name": os.path.basename(here), "path": path,
                                                            "size": os.path.getsize(here), "quick": quick, "frames": [], **probe(here)}, timeout=120)
+
+            versions = (response or {}).get("versions")
+            return versions and all(v.get("versionId") or v.get("duplicateOf") for v in versions)
 
     def remember(self, p, sha):
         """A file this helper wrote (a copy) and its sha256, for the next report."""
@@ -939,16 +962,26 @@ def scan_pages(f, cache, known, mounted, quick=quick_print, pause=QUICK_PAUSE_S)
     fingerprint is read once per size and time (`cache`: path here → [bytes, mtime, quick, sha256]), one at a time."""
     top, scan, seen, page = f["mountPath"], uuid.uuid4().hex, set(), 0
     host = lambda p: to_host(p, [f])
-    # Note: an empty folder reads as not there (an unmounted share's mount point is empty too); a folder emptied on
-    # purpose shows "not checked" instead of "missing" until a file is in it again
-    if not (os.path.isdir(top) and soon(lambda: os.listdir(top), SCAN_DIR_S)):
-        state, disk = folder_state(top, known, mounted)
+    # An empty mount point may be an unplugged share. Trust an empty listing
+    # only on a drive we can positively identify as mounted. Bound the first
+    # read too, and reuse its entries when traversing the folder.
+    def first_page():
+        try:
+            return list(os.scandir(top))
+        except PermissionError:
+            return "needs_ok"
+    first = soon(first_page, SCAN_DIR_S)
+    state, disk = folder_state(top, known, mounted)
+    confirmed = state != "disk_away" and any(at != "/" and under(top, at) is not None for at in mounted)
+    if first == "needs_ok" or first is None or (not first and not confirmed):
+        if first == "needs_ok":
+            state, disk = "needs_ok", None
         yield {"id": f["id"], "state": state, **({"disk": disk} if disk else {})}
         return
     files, unreadable, dirs = [], [], [top]
     while dirs:
         d = dirs.pop()
-        got = soon(lambda d=d: list(os.scandir(d)), SCAN_DIR_S)
+        got = first if d == top else soon(lambda d=d: list(os.scandir(d)), SCAN_DIR_S)
         if got is None:
             unreadable.append(host(d))
             continue
@@ -964,6 +997,7 @@ def scan_pages(f, cache, known, mounted, quick=quick_print, pause=QUICK_PAUSE_S)
                     continue
                 st = e.stat(follow_symlinks=False)
             except OSError:
+                unreadable.append(host(e.path))
                 continue
             size, mtime = st.st_size, st.st_mtime_ns // 1_000_000
             c = cache.get(e.path)

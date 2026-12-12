@@ -75,6 +75,19 @@ describe("Locate", () => {
     expect((await call("GET", "/api/library/lib_a/locate", undefined, "stranger")).status).toBe(404);
   });
 
+  it("previews authorized matches without writing, skips ambiguous paths and refuses stale confirmation", async () => {
+    const body = { versionId: "asked", device: "mac_1", gone: ["gone2", "same-size", "members"],
+      files: [...found, { ...found[0], path: folder + "/copy.mov" }] };
+    const url = "/api/library/lib_a/locate/";
+    const preview = await (await call("POST", url + "preview", body)).json() as { revision: string };
+    expect(preview).toMatchObject({ ambiguous: 1, unmatched: 1, matches: [{ id: "gone2", from: "/Volumes/Old/Footage/b.mov", to: folder + "/renamed b.mov" }] });
+    expect(versionOf("gone2").mac_path).toBe("/Volumes/Old/Footage/b.mov");
+    expect((await call("POST", url + "apply", { ...body, files: found, revision: preview.revision })).status).toBe(409);
+    expect(await (await call("POST", url + "apply", { ...body, revision: preview.revision })).json()).toEqual({ reconnected: 1 });
+    expect(versionOf("asked").mac_path).toBe("/Volumes/Old/Footage/a.mov");
+    expect(versionOf("gone2").mac_path).toBe(folder + "/renamed b.mov");
+  });
+
   it("matches by size and quick fingerprint, and the whole folder reconnects in one go; never another account's version", async () => {
     const r = await call("POST", "/api/library/lib_a/locate", { versionId: "asked", device: "mac_1", gone: ["gone2", "gone3", "same-size", "members"], files: found });
     expect(await r.json()).toEqual({ reconnected: 3 });

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, realpath, stat, symlink } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
@@ -89,7 +89,7 @@ export async function backfillQuick(now = Date.now()): Promise<boolean> {
 export function locatable(libraryId: string, by: string, o: { versionId?: string; device?: string; placesOf?: string; only?: boolean }) {
   return libraryDb()
     .prepare(
-      `SELECT v.id, v.asset_id, v.created_by, COALESCE(p.path, v.mac_path, v.source_path) AS path, v.bytes FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+      `SELECT v.id, v.asset_id, v.created_by, COALESCE(p.path, v.mac_path, v.source_path) AS path, v.bytes, v.quick, v.state FROM asset_versions v JOIN assets a ON a.id = v.asset_id
          LEFT JOIN version_places p ON p.version_id = v.id AND p.device = ? AND p.kind = 'original'
            AND p.rowid = (SELECT q.rowid FROM version_places q WHERE q.version_id = v.id AND q.device = p.device AND q.kind = 'original'
              ORDER BY CASE q.state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 WHEN 'unchecked' THEN 2 ELSE 3 END LIMIT 1)
@@ -97,7 +97,7 @@ export function locatable(libraryId: string, by: string, o: { versionId?: string
          AND COALESCE(p.path, v.mac_path, v.source_path) IS NOT NULL
          AND (v.id = ? OR (? = 0 AND (v.state = 'missing' OR p.state = 'gone' OR (v.mac_path IS NOT NULL AND (v.mac_device IS NULL OR v.mac_device = ?)))))`,
     )
-    .all(o.placesOf ?? "", libraryId, by, o.versionId ?? "", o.only ? 1 : 0, o.device ?? "") as { id: string; asset_id: string; created_by: string; path: string; bytes: number }[];
+    .all(o.placesOf ?? "", libraryId, by, o.versionId ?? "", o.only ? 1 : 0, o.device ?? "") as { id: string; asset_id: string; created_by: string; path: string; bytes: number; quick: string; state: string }[];
 }
 
 /**
@@ -107,7 +107,7 @@ export function locatable(libraryId: string, by: string, o: { versionId?: string
  * its root moves it for all), and for the caller's own versions indexed on that computer (or on none known) its mac_path.
  * One on this server's disk, the caller's own, only when this server reads the same file there itself. How many reconnected.
  */
-export async function reconnect(libraryId: string, by: string, o: { asked: string; gone: string[]; files: Found[]; device?: string }): Promise<number> {
+export async function reconnect(libraryId: string, by: string, o: { asked: string; gone: string[]; files: Found[]; device?: string; reviewed?: Map<string, string> }): Promise<number> {
   const d = libraryDb();
   const rows = d
     .prepare(
@@ -127,7 +127,7 @@ export async function reconnect(libraryId: string, by: string, o: { asked: strin
   const internalDataDir = await realpath(env.dataDir).catch(() => path.resolve(env.dataDir));
   for (const r of rows) {
     const all = byPrint.get(`${r.bytes}:${r.quick}`);
-    if (!all) continue;
+    if (!all || (o.reviewed && (all.length !== 1 || o.reviewed.get(r.id) !== all[0]))) continue;
     if (!r.mac_path && r.source_path) {
       if (r.created_by !== by || !canReadDisk) continue;
       // the first candidate this server reads with the same size and fingerprint
@@ -228,4 +228,46 @@ locateApp.post("/:id/locate", async (c) => {
   // a file in a folder a Media folder leaves out is never located (report.ts mediaForLibrary; loaded late: it loads this file)
   const out = await (await import("./report")).leftOutFor(user.username, libraryId, x.device);
   return c.json({ reconnected: await reconnect(libraryId, user.username, { ...x, files: x.files.filter((f) => !out(f.path)) }) });
+});
+
+// Separate endpoints keep an older server from treating a preview as a reconnect.
+// Recompute on confirmation so a changed location or assignment voids the review.
+locateApp.post("/:id/locate/:action", async (c) => {
+  const user = c.get("user");
+  const libraryId = c.req.param("id");
+  const action = c.req.param("action");
+  if ((action !== "preview" && action !== "apply") || !(await mayAdd(user, libraryId))) return c.json({ error: "Not found" }, 404);
+  const body = await c.req.json().catch(() => null);
+  const x = parseLocate(body);
+  if (typeof x === "string") return c.json({ error: x }, 400);
+  const placesOf = x.device && deviceOf(x.device)?.owner === user.username ? x.device : undefined;
+  const viewer = await readerOf(user.username, libraryId);
+  const out = await (await import("./report")).leftOutFor(user.username, libraryId, x.device);
+  const candidates = new Map<string, Set<string>>();
+  const files = x.files.filter((f) => !out(f.path));
+  for (const f of files) {
+    const key = f.size + ":" + f.quick;
+    if (!candidates.has(key)) candidates.set(key, new Set());
+    candidates.get(key)!.add(f.path);
+  }
+  const gone = new Set([x.asked, ...x.gone]);
+  const matches: { id: string; from: string; to: string }[] = [];
+  let ambiguous = 0,
+    unmatched = 0;
+  for (const row of locatable(libraryId, user.username, { versionId: x.asked, device: x.device, placesOf })) {
+    if (!gone.has(row.id) && row.state !== "missing") continue;
+    if (row.created_by !== user.username && (!viewer || !(await canSee(viewer, assetRef(libraryId, row.asset_id, row.id))))) continue;
+    const found = candidates.get(row.bytes + ":" + row.quick);
+    if (!found?.size) unmatched++;
+    else if (found.size > 1) ambiguous++;
+    else matches.push({ id: row.id, from: row.path, to: [...found][0]! });
+  }
+  matches.sort((a, b) => a.id.localeCompare(b.id));
+  const revision = createHash("sha256")
+    .update(JSON.stringify([libraryId, user.username, x.device, matches, ambiguous, unmatched]))
+    .digest("hex");
+  if (action === "preview") return c.json({ matches, ambiguous, unmatched, revision });
+  if (body.revision !== revision) return c.json({ error: "The files changed. Check the folder again." }, 409);
+  const reviewed = new Map(matches.map((m) => [m.id, m.to]));
+  return c.json({ reconnected: await reconnect(libraryId, user.username, { ...x, files, reviewed }) });
 });

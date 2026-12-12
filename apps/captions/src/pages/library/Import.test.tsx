@@ -496,3 +496,30 @@ describe("an edit's footage from this Mac (importPlace)", () => {
     await expect(importPlace("lib", file, "Summer reel")).rejects.toBeInstanceOf(ImportCancelledError);
   });
 });
+
+describe("Scan recovery", () => {
+  for (const failure of ["check", "index"])
+    it("reports a failure after a failed " + failure, async () => {
+      document.documentElement.dataset.macDevice = "mac_1";
+      storage([{ path: "/Volumes/Tiny/Footage" }]);
+      const path = "/Volumes/Tiny/Footage/new.mov";
+      m.importScan.mockResolvedValue([{ path, size: 123, mtime: 0 }]);
+      m.importPrint.mockResolvedValue({ [path]: "q" });
+      if (failure === "check") m.checkUpload.mockRejectedValue(new Error("server down"));
+      else {
+        m.checkUpload.mockResolvedValue({});
+        m.indexOnMac.mockRejectedValue(new Error("index failed"));
+      }
+      const out = await lookForNew({ id: "lib", settings: {} } as LibrarySummary, () => {});
+      expect(out.refused).toEqual([]);
+      expect(out.failed).toBe(1);
+      expect(out.problem).toContain(failure === "check" ? "duplicates" : "add");
+    });
+});
+
+it("Scan recovery | later source does not become the destination", async () => {
+  document.documentElement.dataset.macDevice = "mac_1";
+  storage([{ path: "/Volumes/Old/Source media" }, { path: "/Volumes/New/Source media" }]);
+  const { importTarget } = await import("@contracts/storage");
+  expect(importTarget(await sourceRowsHere(), "test")).toBe("/Volumes/Old/Source media/Imports/test");
+});

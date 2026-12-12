@@ -224,6 +224,14 @@ class States(unittest.TestCase):
         self.assertEqual(mounted, [{"id": "f1", "state": "not_found"}])
         self.assertEqual(list(helper.scan_pages(folder("/no/such/folder"), {}, known, {"/"})), [{"id": "f1", "state": "not_found"}])
 
+    def test_confirmed_empty_drive_and_denied_access_are_distinct(self):
+        from unittest.mock import patch
+        d = tempfile.mkdtemp(dir=SCRATCH)
+        page, = helper.scan_pages(folder(d), {}, {d: "Tiny"}, {d})
+        self.assertEqual((page["state"], page["files"], page["complete"]), ("ok", [], True))
+        with patch.object(os, "scandir", side_effect=PermissionError):
+            self.assertEqual(list(helper.scan_pages(folder(d), {}, {}, set())), [{"id": "f1", "state": "needs_ok"}])
+
     def test_an_empty_folder_is_not_listed_as_empty(self):
         d = tempfile.mkdtemp(dir=SCRATCH)
         self.assertEqual(list(helper.scan_pages(folder(d), {}, {}, set())), [{"id": "f1", "state": "not_found"}])

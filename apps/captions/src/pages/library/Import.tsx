@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { uploadSent, type LibrarySummary } from "@contracts/library";
 import { folderName } from "@/components/LibraryProcessing";
-import { EVERY_WORKSPACE, importTarget, leftOutBy, underFolder, type AddFolderBody, type StorageFolder, type StorageView } from "@contracts/storage";
+import { EVERY_WORKSPACE, importDestination, importTarget, leftOutBy, underFolder, type AddFolderBody, type StorageFolder, type StorageView } from "@contracts/storage";
 import { PLACES_MAX } from "@contracts/places";
 import { Button } from "@/components/ui/button";
 import { useAuth, type ServerKind } from "@/lib/auth";
@@ -10,6 +10,7 @@ import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolde
 import { addFromMac, indexOnMac, quickPrint, type MacFile } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
 import { chooseCopyFolderOnMac, importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pairThisMac, pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { onTopic } from "@/lib/sync";
 import { WORDS } from "@/lib/wording";
 
 /** The user cancelled choosing a Media folder to copy imported files into. */
@@ -28,7 +29,7 @@ export const isCameraCardPath = (path: string): boolean => CAMERA_CARD_PATH.test
  * How files come into the Media Library: the one import rule (contracts/storage.ts importTarget). A file this computer
  * already reads (a Media folder here, or a folder on this Mac's reading list: readFoldersHere) is indexed where it is;
  * for files from outside, a loose file or a dropped folder's, one choice in the add sheet (keepWhereTheyAre): use them where they are
- * (their folder goes on the reading list), or copy them once into the first Media folder's Imports/ (copyInto), then
+ * (their folder goes on the reading list), or copy them once into the preferred Media folder's Imports/ (copyInto), then
  * index them in place from there. Owner, 2026-11-23: "No copies of files a computer already has."
  */
 
@@ -61,8 +62,9 @@ export async function sourceRowsHere(workspace?: string): Promise<string[]> {
  * → Folders' Allowed folders). A drop or a pick (a card, Downloads) is not one of them: its files are copied.
  */
 export async function readFoldersHere(workspace?: string, copyImports = false): Promise<{ rows: string[]; inPlace: string[]; readGiven: boolean }> {
-  const [rows, mac] = await Promise.all([sourceRowsHere(workspace), copyImports ? Promise.resolve(null) : macReadFolders()]);
-  return { rows, inPlace: [...rows, ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
+  const [sources, mac] = await Promise.all([localSources(workspace), copyImports ? Promise.resolve(null) : macReadFolders()]);
+  const rows = sources.destination ? [sources.destination] : [];
+  return { rows, inPlace: [...sources.here.map((f) => f.origin.path), ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
 }
 
 /**
@@ -130,12 +132,23 @@ export async function chatAddInPlace(file: File | MacFile, at: string, workspace
 }
 
 /** The same rows whole: their Folders left out too (leftOutBy). */
+export async function importSourceHere(workspace?: string): Promise<string | undefined> {
+  return (await localSources(workspace)).destination;
+}
+
 async function sourceFoldersHere(workspace?: string): Promise<StorageFolder[]> {
+  return (await localSources(workspace)).here;
+}
+
+async function localSources(workspace?: string) {
   const me = thisMacDevice();
   const r = me ? await fetch("/api/devices/storage", workspace ? { headers: { "X-CT-Workspace": workspace } } : undefined).catch(() => null) : null;
   const view = r?.ok ? ((await r.json()) as StorageView) : null;
   const here = (view?.folders ?? []).filter((f) => f.role === "footage" && f.origin.host === me);
-  return [...here].sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE));
+  if (me && !view) throw new Error("Could not read Source media folders. Try again.");
+  here.sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE));
+  const destination = me && view ? importDestination(view, me, view.importWorkspace ?? workspace, here)?.origin.path : undefined;
+  return { here, destination };
 }
 
 export const SAME_FOLDER_ERROR = "Choose a different folder: that folder holds the files being imported.";
@@ -309,13 +322,22 @@ export async function reconnectKnown(libraryId: string, known: Known[], seen: Se
  * and named in `refused` for an Allow press. Resolves to the numbers added and reconnected, and those folders.
  * ponytail: one check per file found; a batch check on the server when folders hold many thousands of files.
  */
-export async function lookForNew(library: LibrarySummary, onStep: (line: string) => void, signal?: AbortSignal): Promise<{ added: number; reconnected: number; refused: string[] }> {
+export async function lookForNew(library: LibrarySummary, onStep: (line: string) => void, signal?: AbortSignal): Promise<{ added: number; reconnected: number; refused: string[]; failed?: number; problem?: string }> {
   let added = 0;
+  let failed = 0;
+  let problem: string | undefined;
+  const fail = (step: string, count = 1) => {
+    signal?.throwIfAborted();
+    failed += count;
+    problem ??= step;
+  };
   const known: Known[] = [];
   const seen = new Set<string>();
   const refused: string[] = [];
   const rows = await sourceFoldersHere();
+  if (!rows.length) throw new Error("Choose a Source media folder on this Mac to look for new files.");
   for (const place of rows.map((f) => f.origin.path)) {
+    signal?.throwIfAborted();
     onStep(`Looking in ${folderName(place)}`);
     let files: Awaited<ReturnType<typeof importScan>>;
     try {
@@ -325,32 +347,39 @@ export async function lookForNew(library: LibrarySummary, onStep: (line: string)
       if (allGranted([place], granted)) throw e; // granted: its disk away or the like, said as before
       refused.push(place);
       const inside = granted.filter((g) => allGranted([g], [place]));
-      files = (await Promise.all(inside.map((g) => importScan(g).catch(() => [])))).flat();
+      files = (await Promise.all(inside.map((g) => importScan(g).catch(() => { fail("Could not read a subfolder"); return []; })))).flat();
     }
     // a folder a row leaves out is never fingerprinted, checked or counted (the server refuses its files too)
-    files = files.filter((f) => !leftOutBy(rows, f.path, thisMacDevice() ?? undefined));
+    files = files.filter((f) => !seen.has(f.path.normalize("NFC")) && !leftOutBy(rows, f.path, thisMacDevice() ?? undefined));
     for (const f of files) seen.add(f.path.normalize("NFC"));
     const prints: Record<string, string> = {};
-    for (let i = 0; i < files.length; i += 500) Object.assign(prints, await importPrint(files.slice(i, i + 500).map((f) => f.path)));
+    for (let i = 0; i < files.length; i += 500) {
+      signal?.throwIfAborted();
+      const batch = files.slice(i, i + 500);
+      Object.assign(prints, await importPrint(batch.map((f) => f.path)).catch(() => ({})));
+    }
     const fresh: typeof files = [];
     await each(files, 8, async (f) => {
       const quick = prints[f.path];
-      if (!quick) return;
-      const there = await checkUpload(library.id, f.size, `mac:${quick}`, quick).catch(() => ({ duplicateOf: "?", versionId: undefined }));
+      signal?.throwIfAborted();
+      if (!quick) return fail("Could not read a file");
+      const there = await checkUpload(library.id, f.size, `mac:${quick}`, quick).catch(() => null);
+      if (!there) return fail("Could not check for duplicates");
       if (!there.duplicateOf) fresh.push(f);
       else if (there.versionId) known.push({ versionId: there.versionId, path: f.path, quick });
     });
-    for (const f of fresh) {
+    for (const [i, f] of fresh.entries()) {
       signal?.throwIfAborted();
-      onStep(`Adding ${added + 1} of ${fresh.length} from ${folderName(place)}`);
+      onStep(`Adding ${i + 1} of ${fresh.length} from ${folderName(place)}`);
       const name = f.path.split("/").pop() ?? f.path;
-      const r = await indexOnMac(library.id, { url: macMediaUrl(f.path), name, size: f.size, quick: prints[f.path]! }, f.path, undefined, signal, !!library.settings.blurFaces).catch(() => ({}));
-      if ("assetId" in r && r.assetId) added++;
+      const r = await indexOnMac(library.id, { url: macMediaUrl(f.path), name, size: f.size, quick: prints[f.path]! }, f.path, undefined, signal, !!library.settings.blurFaces).catch(() => null);
+      if (r && "assetId" in r && r.assetId) added++;
+      else if (!r || "error" in r) fail("Could not add a file");
     }
   }
   signal?.throwIfAborted();
-  const reconnected = await reconnectKnown(library.id, known, seen).catch(() => 0);
-  return { added, reconnected, refused };
+  const reconnected = await reconnectKnown(library.id, known, seen).catch(() => { fail("Could not reconnect files"); return 0; });
+  return { added, reconnected, refused, ...(failed ? { failed, problem } : {}) };
 }
 
 /** This workspace's Media folders that wait for an OK on their Mac (Settings → Folders' "Needs your OK"): in the Mac app
@@ -365,7 +394,18 @@ export const waitingFolders = (view: Pick<StorageView, "folders"> | null, me: st
  */
 export function useWaitingFolders(key?: string) {
   const [waiting, setWaiting] = useState<StorageFolder[]>([]);
+  const [sources, setSources] = useState<StorageFolder[]>([]);
+  const [unavailable, setUnavailable] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const refresh = () => setRevision((n) => n + 1);
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setWaiting([]);
+    setSources([]);
+    setUnavailable(false);
+    const off = onTopic("devices", refresh, { own: true });
+    return () => { off(); };
+  }, [key]);
   useEffect(() => {
     const me = thisMacDevice();
     const anyMac = !thisMacBridge();
@@ -373,9 +413,15 @@ export function useWaitingFolders(key?: string) {
     let live = true;
     void fetch("/api/devices/storage")
       .then((r) => (r.ok ? (r.json() as Promise<StorageView>) : null))
-      .then((v) => live && setWaiting(waitingFolders(v, me, anyMac)), () => undefined);
+      .then((v) => {
+        if (!live) return;
+        if (!v) { setUnavailable(true); return; }
+        setWaiting(waitingFolders(v, me, anyMac));
+        setSources((v?.folders ?? []).filter((f) => f.role === "footage"));
+        setUnavailable(false);
+      }).catch(() => live && setUnavailable(true));
     return () => void (live = false);
-  }, [key]);
+  }, [key, revision]);
   const allow = async () => {
     setBusy(true);
     const asked = waiting;
@@ -383,11 +429,12 @@ export function useWaitingFolders(key?: string) {
     try {
       for (const f of asked) if (!(await folderGrant(f.origin.path, f.id).catch(() => false))) left.push(f);
     } finally {
+      if (left.length !== asked.length) foldersChanged();
       setWaiting((now) => (now === asked ? left : now)); // read again meanwhile (another library or workspace): keep that list
       setBusy(false);
     }
   };
-  return { waiting, busy, allow: () => void allow() };
+  return { waiting, busy, sources, unavailable, refresh, allow: () => void allow() };
 }
 export type WaitingFolders = ReturnType<typeof useWaitingFolders>;
 

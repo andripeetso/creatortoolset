@@ -1,3 +1,6 @@
+import { HOSTING_SCHEMA } from "./hosting-schema";
+import { PHONE_SCHEMA } from "./phone-schema";
+
 /**
  * The Media Library's SQLite schema: $DATA_DIR/library/library.db (tasks/media-library-plan.md, section 2).
  * Each entry is one numbered migration; db.ts runs the ones past `PRAGMA user_version`, once each.
@@ -920,4 +923,6 @@ export const MIGRATIONS: string[] = [
   // An owner can put one exact original on the server for one download link. Existing links keep their settings.
   `ALTER TABLE shares ADD COLUMN original_version TEXT;
    CREATE INDEX shares_original_version ON shares(original_version) WHERE original_version IS NOT NULL;`,
+  HOSTING_SCHEMA,
+  PHONE_SCHEMA,
 ];

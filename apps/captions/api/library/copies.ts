@@ -1,3 +1,4 @@
+import { STORED_ORIGINAL_SQL as STORED } from "./availability";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import path from "node:path";
 import { Hono } from "hono";
@@ -54,8 +55,6 @@ const relays = new Map<number, Relay>();
 
 const db = () => libraryDb();
 
-/** The original is on the server's store (not a computer's, not a proxy standing in for it). */
-const STORED = `(v.source_key NOT LIKE 'mac:%' AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'proxy' AND d.storage_key = v.source_key))`;
 /** A computer sent the original here for the copies (op "send"). */
 const SENT = `EXISTS (SELECT 1 FROM copy_sends s WHERE s.version_id = v.id AND s.storage_key IS NOT NULL)`;
 /** On this server for a copy to read. */

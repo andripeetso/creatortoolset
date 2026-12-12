@@ -133,3 +133,26 @@ describe("POST /:id/watch/scan", () => {
     expect(rDup.versionId).toBe(rA1.versionId);
   });
 });
+
+describe("Scan recovery", () => {
+  it("excludes other libraries", async () => {
+    const other = path.join(dir, "other");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(
+      path.join(process.env.DATA_DIR!, "storage", "other.json"),
+      JSON.stringify({
+        schemaVersion: 3,
+        folders: [
+          { id: "second", role: "footage", name: "media", origin: { host: "this-computer", path: other }, make: true, createdAt: 0, reach: {} },
+        ],
+      }),
+    );
+    libraryDb().prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_other','other','B','local',0)").run();
+    rmSync(path.join(watched, "tiny-roll.mp4"), { force: true });
+    await scan("owner-s");
+    writeFileSync(path.join(other, "other.mov"), "synthetic");
+    expect(await (await scan("owner-s")).json()).toEqual({ added: 0, settling: 0 });
+    const active = await (await app.request("/api/library/lib_s/watch", { headers: { "x-user": "owner-s" } })).json();
+    expect(active).toMatchObject({ folders: [{ files: 0 }] });
+  });
+});

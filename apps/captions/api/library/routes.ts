@@ -19,13 +19,15 @@ import { currentWorkspaceId } from "../lib/workspace-scope";
 import { sharedHere, workspaceScope } from "../lib/workshop/workspace";
 import { expandCollection } from "./collections";
 import { libraryMade, makeMissing, retryFailed, retryUnreadable, stopBroll, stopQueued, unreadableOf } from "./made";
-import { blobs, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
+import { phoneStatus, registerPhone, startPhoneDelivery } from "./phone";
+import { storedOriginal, serverProxy } from "./availability";
+import { blobs, rememberObject, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
 import { estimate, libraryStatus, progress } from "./estimate";
 import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { playCopy, pushPlayCopy } from "../lib/play-copies";
 import { finalsCollectionId, isFinal } from "./finals";
-import { type Blur, cantFind, LIBRARY_WORDS, flagsOf, HOSTED_DEFAULT, hostedSettings, type ActionNeeded, hostsNone, hostsOriginals, hostsProxies, kindOf, PICTURE_FILE, RAW_FILE, RAW_FROM_COMPUTER, LIBRARY_UPLOADS, LOOK_LEVELS, lookLevelOf, MADE_KINDS, PROXY_QUALITIES, proxyQualityOf, SOUNDS, WATCH_MODELS, watchModelOf, type AssetCard, type LibrarySettings, type LibrarySummary, type LibraryUpload, type Sound, type WhereAnswer } from "../../contracts/library";
+import { type Blur, LIBRARY_WORDS, type ActionNeeded, hostsNone, hostsOriginals, hostsProxies, kindOf, PICTURE_FILE, RAW_FILE, RAW_FROM_COMPUTER, LIBRARY_UPLOADS, LOOK_LEVELS, lookLevelOf, MADE_KINDS, PROXY_QUALITIES, proxyQualityOf, SOUNDS, WATCH_MODELS, watchModelOf, type AssetCard, type LibrarySettings, type LibrarySummary, type LibraryUpload, type Sound, type WhereAnswer } from "../../contracts/library";
 import type { LibraryViewer } from "../../contracts/library-source";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { fileUnfiled, organizeOf } from "./organize";
@@ -50,11 +52,11 @@ import { IMPORT_WAIT_MS, takeFile, watchAllowed } from "./watch";
 import { indexOnMac, noPicture, parseOnMac, putSprite, putThumb, strayStrips } from "./on-mac";
 import { followUpload, type Made, parseMade, recordMade, sendLater, sendsFromComputer, UPLOAD_TAKES } from "./derived";
 import { onUploadDone } from "./upload-done";
-import { deviceForToken, deviceOf, isOnline, listDevices } from "../lib/devices";
+import { deviceForToken, deviceOf, listDevices } from "../lib/devices";
 import { actionDone, goOnFor } from "../lib/action-done";
-import { addFolder } from "../devices-storage";
+import { saveLibrarySetup } from "./setup";
 import { workspaceById } from "../lib/workspaces";
-import { FOLDER_LABELS, finalsDirName, libraryBase, THIS_COMPUTER } from "../../contracts/storage";
+import { FOLDER_LABELS, finalsDirName } from "../../contracts/storage";
 import { quickPrint } from "../work/files";
 import { libraryWorkspace } from "../work/server-work";
 import { serverKind } from "../lib/env";
@@ -650,7 +652,7 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
     throw new Error("The bucket's copy is not the size that was declared");
   }
   const declaredProxySha = madeOf(row)?.proxy?.sha256;
-  const got = declaredProxySha
+  const got = declaredProxySha || row.origin === "phone"
     ? await withPinnedCache(key, async () => sha256File(await store.localCopy(key)))
     : undefined;
   const sha256 = got ?? provisionalDirectHash(row.size, parts);
@@ -687,6 +689,7 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
         proxy: proxyAsked(row.proxy),
         modifiedAt: row.modified_at,
       });
+      if (row.origin === "phone" && !madeOf(row)?.proxy) registerPhone(row.id, sha256);
       // Keep the probe job when sha256 is still a provisional etag:... placeholder so the worker backfills the true SHA-256.
       if (row.made && !sha256.startsWith("etag:")) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(row.id); // fileMade queues what it needs
       d.prepare("UPDATE uploads SET state = 'done', received = size, version_id = id WHERE id = ?").run(row.id);
@@ -702,11 +705,12 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
     uploadDone(row.id, dup.current);
     return c.json(await fileDuplicate(row.library_id, row.created_by, dup.id, dup.current, row.collection_id));
   }
+  rememberObject(key, row.size);
   meter(row.library_id, row.size); // the bytes went to the bucket around blobs.put, so the usage is counted here
   await fileMade(row, row.id);
   uploadDone(row.id, row.id);
   wakeWorker();
-  return c.json({ assetId, versionId: row.id, processing: true }, 202);
+  return c.json({ assetId, versionId: row.id, processing: true, ...startPhoneDelivery(row.id, row.library_id) }, 202);
 }
 
 // POST /api/library/:id/uploads/check { size, sha256?, quick? } → { maybe } | { duplicateOf?, versionId? }: whether a file is
@@ -1085,6 +1089,12 @@ libraryApp.patch("/uploads/:uploadId", async (c) => {
 libraryApp.post("/uploads/:uploadId/finish", async (c) => {
   const row = await ownUpload(c);
   if (!row) return c.json({ error: "Not found", code: "not_found" }, 404);
+  if (row.state === "done" && row.origin === "phone") {
+    const done = db().prepare(`SELECT v.id AS versionId, a.id AS assetId FROM uploads u
+      JOIN asset_versions v ON v.id=u.version_id JOIN assets a ON a.id=v.asset_id
+      WHERE u.id=? AND a.library_id=? AND a.trashed_at IS NULL`).get(row.id, row.library_id) as {versionId: string; assetId: string} | undefined;
+    if (done) return c.json({ ...done, ...startPhoneDelivery(done.versionId, row.library_id) });
+  }
   if (row.state !== "open" && row.state !== "finishing") return c.json({ error: "Already finished", code: "conflict" }, 409);
   if (busy.has(row.id)) return c.json({ error: "Upload in progress", code: "conflict", offset: await stagedBytes(row.staging_path) }, 409);
   const gate = receives(row);
@@ -1146,6 +1156,7 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
           proxy: proxyAsked(row.proxy),
           modifiedAt: row.modified_at,
         });
+        if (row.origin === "phone" && !madeOf(row)?.proxy) registerPhone(versionId, sha256);
         if (row.made) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(versionId); // fileMade queues what it needs
         d.prepare("UPDATE uploads SET state = 'done', received = size, version_id = ? WHERE id = ?").run(versionId, row.id);
         d.exec("COMMIT");
@@ -1166,7 +1177,7 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
     await fileMade(row, versionId);
     uploadDone(row.id, versionId);
     wakeWorker();
-    return c.json({ assetId, versionId });
+    return c.json({ assetId, versionId, ...startPhoneDelivery(versionId, row.library_id) });
   } catch (e) {
     // only one still finishing: an upload whose file is already in the library stays done
     db().prepare("UPDATE uploads SET state = 'failed' WHERE id = ? AND state = 'finishing'").run(row.id);
@@ -1233,7 +1244,7 @@ libraryApp.get("/:id/estimate", async (c) => {
   if (!libraryRole(user.username, libraryId)) return c.json({ error: "Not found", code: "not_found" }, 404);
   const n = (k: string) => Math.max(0, Number(c.req.query(k)) || 0);
   const clips = Math.min(1_000_000, Math.floor(n("clips")));
-  return c.json(await estimate(libraryId, user.username, { clips, bytes: n("bytes"), audio: Math.floor(n("audio")), audioBytes: n("audioBytes"), music: c.req.query("music") === "1" }));
+  return c.json(await estimate(libraryId, user.username, { clips, effort: c.req.query("effort"), watchModel: c.req.query("watchModel"), duration: n("duration"), bytes: n("bytes"), audio: Math.floor(n("audio")), audioBytes: n("audioBytes"), music: c.req.query("music") === "1" }));
 });
 
 // GET /api/library/:id/progress → LibraryProgress: the processing still to do
@@ -1318,16 +1329,22 @@ libraryApp.get("/:id/status", (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
   if (!libraryRole(user.username, libraryId)) return c.json({ error: "Not found", code: "not_found" }, 404);
-  return c.json(libraryStatus(libraryId));
+  return c.json({ ...libraryStatus(libraryId), phone: phoneStatus(libraryId) });
 });
 
 // PATCH /api/library/:id { name?, settings?: { describe?, embed?, pictures?, proxy?, upload?, finalsUpload?, organize?, … } } → LibrarySummary;
 // the owner only. Proxies off: the ones still queued are dropped; Transcripts for B-roll off: B-roll's queued transcripts stop; on under Hosted proxies, every clip with none gets one.
 // A switch turned on makes for new files only (made.ts). organize "ai" files what is in no folder yet (UNIFIED-PRD §4.9); it does not force describe.
 // copyTo and places are read only by the one-time migration (§4.6), so nothing writes them.
-libraryApp.patch("/:id", async (c) => patchLibrary(c, c.req.param("id"), (await c.req.json().catch(() => null)) as { name?: unknown; settings?: Record<string, unknown> } | null));
+libraryApp.patch("/:id", async (c) => {
+  const effects: (() => void | Promise<void>)[] = [];
+  const response = patchLibrary(c, c.req.param("id"), await c.req.json().catch(() => null), effects);
+  for (const effect of effects) await effect();
+  return response;
+});
 
-async function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: string, b: { name?: unknown; settings?: Record<string, unknown> } | null): Promise<Response> {
+// Setup commits these writes and its revision together. No network or disk work inside that transaction.
+function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: string, b: { name?: unknown; settings?: Record<string, unknown> } | null, afterCommit: (() => void | Promise<void>)[]): Response {
   const user = c.get("user");
   const role = libraryRole(user.username, libraryId);
   if (!role) return c.json({ error: "Not found", code: "not_found" }, 404);
@@ -1358,17 +1375,17 @@ async function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: stri
     db().prepare("UPDATE assets SET blur = 'no', blur_note = 'skipped' WHERE library_id = ? AND blur IS NULL").run(libraryId);
   }
   if (typeof s.blurFaces === "boolean") put("blurFaces", s.blurFaces);
-  if (turnsOn && s.blurExisting === true) await blurAll(libraryId);
+  if (turnsOn && s.blurExisting === true) afterCommit.push(async () => { await blurAll(libraryId); });
   if (LIBRARY_UPLOADS.includes(upload as LibraryUpload)) put("upload", upload);
   // off: the files held for their blur have none to wait for (held.ts)
-  if (flips && s.blurFaces === false) await settleHeldIn(libraryId);
+  if (flips && s.blurFaces === false) afterCommit.push(() => settleHeldIn(libraryId));
   if (typeof s.defaultFolders === "boolean") put("defaultFolders", s.defaultFolders);
   if (typeof s.copyImports === "boolean") put("copyImports", s.copyImports);
   if (PROXY_QUALITIES.some((q) => q.value === s.proxyQuality)) put("proxyQuality", s.proxyQuality);
   // the setup dialog's last answer (UNIFIED-PRD §4.8): the owner's, once; a setup done is never undone here
   if (typeof s.setupAt === "string" && s.setupAt.length < 40 && Number.isFinite(Date.parse(s.setupAt))) {
     db().prepare(`UPDATE libraries SET settings = json_set(settings, '$.setupAt', json(?)) WHERE id = ? AND json_extract(settings, '$.setupAt') IS NULL`).run(JSON.stringify(s.setupAt), libraryId);
-    setUp(c, libraryId);
+    afterCommit.push(() => setUp(c, libraryId));
   }
   // a new level describes the clips described from now on; the ones done keep their lines until the person asks again
   // (All clips → Shot descriptions), or an edit asks for its files
@@ -1396,14 +1413,14 @@ async function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: stri
     const onComputers = hostsProxies(stored) && !hostsOriginals(stored) ? " AND version_id IN (SELECT id FROM asset_versions WHERE source_key LIKE 'mac:%')" : "";
     db().prepare(`DELETE FROM jobs WHERE library_id = ? AND kind = 'proxy' AND state IN ('queued', 'failed', 'stopped')${onComputers}`).run(libraryId);
   }
-  if (typeof proxy === "boolean") libraryChanged(libraryId);
+  if (typeof proxy === "boolean") afterCommit.push(() => libraryChanged(libraryId));
   const organize = b?.settings?.organize;
   if (organize === "default" || organize === "ai" || organize === "own") {
     const was = organizeOf(libraryId, db());
     const set = (key: string, value: string) => db().prepare(`UPDATE libraries SET settings = json_set(settings, '$.${key}', json(?)) WHERE id = ?`).run(value, libraryId);
     set("organize", JSON.stringify(organize === "default" ? "own" : organize)); // Standard is gone (UNIFIED-PRD M4)
-    if (organize === "ai" && was !== "ai") void fileUnfiled(db(), libraryId, user).catch((e) => console.error("[library] filing:", e));
-    libraryChanged(libraryId); // the folders: other open pages read them again
+    if (organize === "ai" && was !== "ai") afterCommit.push(() => void fileUnfiled(db(), libraryId, user).catch((e) => console.error("[library] filing:", e)));
+    afterCommit.push(() => libraryChanged(libraryId)); // the folders: other open pages read them again
   }
   const r = db().prepare("SELECT name, storage_kind, settings FROM libraries WHERE id = ?").get(libraryId) as {
     name: string;
@@ -1428,37 +1445,8 @@ function setUp(c: Context<{ Variables: AuthVars }>, libraryId: string): void {
   for (const m of (ws && workspaceById(ws)?.members) || []) if (m.username !== c.get("user").username) actionDone(m.username, card);
 }
 
-// POST /api/library/:id/setup/quick { device, base? } → LibrarySummary: the setup card's defaults (contracts/library.ts
-// QuickSetup), the owner's, through the same rows and settings as the setup on the page: Source media, Project files and
-// Final exports under `base` (default ~/Movies/Creator Toolset/<workspace>) on that computer, which makes them (`make`),
-// then the settings with setupAt. 409 when the computer can't be reached now.
-libraryApp.post("/:id/setup/quick", async (c) => {
-  const user = c.get("user");
-  const libraryId = c.req.param("id");
-  if (!libraryRole(user.username, libraryId)) return c.json({ error: "Not found", code: "not_found" }, 404);
-  const b = (await c.req.json().catch(() => null)) as { device?: unknown; base?: unknown; proxy?: unknown; proxyQuality?: unknown } | null;
-  const device = typeof b?.device === "string" ? b.device : "";
-  const d = deviceOf(device);
-  const here = device === THIS_COMPUTER && watchAllowed(user.username);
-  if (!here && d?.owner !== user.username) return c.json({ error: "Needs a computer of yours" }, 400);
-  if (d && !isOnline(d.id)) return c.json({ error: cantFind(d.name) }, 409);
-  const ws = await currentWorkspaceId(user);
-  const base = (typeof b?.base === "string" && b.base.trim()) || libraryBase((ws && workspaceById(ws)?.name) || "Media Library");
-  for (const use of ["footage", "projects", "library"] as const) {
-    const r = await addFolder(c, { role: use, host: device, path: `${base.replace(/\/+$/, "")}/${FOLDER_LABELS[use]}`, make: true });
-    const said = r.ok ? null : ((await r.json().catch(() => ({}))) as { error?: string }).error ?? "";
-    if (said !== null && !/already/i.test(said)) return c.json({ error: `${FOLDER_LABELS[use]}: ${said}` }, r.status as 400);
-  }
-  return patchLibrary(c, libraryId, {
-    settings: {
-      // proxies only when the card's own answer says so (contracts quickSetup sends none: setup asks, starting on No)
-      proxy: b?.proxy === true, proxyQuality: proxyQualityOf(b?.proxyQuality), ...flagsOf("high"), organize: "ai", timelineModel: WATCH_MODELS[0]!.value,
-      defaultFolders: !b?.base, setupAt: new Date().toISOString(),
-      // a library on This Mac has no server to upload to, so the hosted answers stay as they are (the page's setup)
-      ...(watchAllowed(user.username) ? {} : hostedSettings(HOSTED_DEFAULT)),
-    },
-  });
-});
+libraryApp.post("/:id/setup/quick", (c) => saveLibrarySetup(c, patchLibrary, true));
+libraryApp.post("/:id/setup", (c) => saveLibrarySetup(c, patchLibrary));
 
 // POST /api/library { name } → a local library of the caller's own, in the workspace this request works in
 libraryApp.post("/", async (c) => {
@@ -1607,23 +1595,24 @@ export function mediaFile(versionId: string, kind: string): { key?: string; type
       | { storage_key: string | null }
       | undefined)?.storage_key ?? undefined;
   const original = v.mime ?? "application/octet-stream";
+  const hostedProxy = () => serverProxy(versionId) ? derived("proxy") : undefined;
   if (kind === "thumb") return { key: derived("thumb"), type: "image/jpeg" };
-  if (kind === "proxy") return { key: derived("proxy"), type: "video/mp4", what: "proxy" };
+  if (kind === "proxy") return { key: hostedProxy(), type: "video/mp4", what: "proxy" };
   if (kind === "sprite") return { key: derived("sprite"), type: "image/jpeg" };
   if (kind === "wave") return { key: derived("wave"), type: "application/json" };
   // the original is on a Mac (indexed there, or uploaded to a library that keeps only proxies): it plays from its proxy
   // when it has one, and a download says where the original is
   if (v.mac_path && kind === "source") return { type: original, onMac: macPlace(v.mac_path, v.mac_device) };
-  if (v.mac_path && kind === "play") return { key: derived("proxy"), type: "video/mp4", what: "proxy" };
+  if (v.mac_path && kind === "play") return { key: hostedProxy(), type: "video/mp4", what: "proxy" };
   if (kind === "play") {
     const p = JSON.parse(v.probe ?? "null") as ProbeSummary | null;
-    const rawProxy = p && proxiesInCloud(v.library_id) && !needsProxy(p) ? undefined : derived("proxy");
+    const rawProxy = p && proxiesInCloud(v.library_id) && !needsProxy(p) && storedOriginal(versionId) ? undefined : hostedProxy();
     const u = uploadFor({ id: v.library_id, versionId });
     const originalsOnly = serverKind() !== "mac" && hostsOriginals(u) && !hostsProxies(u);
     const proxy = rawProxy && originalsOnly && rawProxy !== v.source_key && !v.source_key.startsWith("mac:") ? undefined : rawProxy;
-    return { key: proxy ?? v.source_key, type: proxy ? "video/mp4" : original, what: proxy ? "proxy" : "original" };
+    return { key: proxy ?? (storedOriginal(versionId) ? v.source_key : undefined), type: proxy ? "video/mp4" : original, what: proxy ? "proxy" : "original" };
   }
-  if (kind === "source") return { key: v.source_key, type: original, what: "original" };
+  if (kind === "source") return { key: storedOriginal(versionId) ? v.source_key : undefined, type: original, what: "original" };
   return null;
 }
 

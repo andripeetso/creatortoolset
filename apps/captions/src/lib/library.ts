@@ -104,6 +104,7 @@ export const getEstimate = (libraryId: string, d: Drop) =>
 
 /** The processing still to do in the library. */
 export const getStatus = (libraryId: string) => fetch(`/api/library/${libraryId}/status`).then((r) => json<LibraryStatus>(r));
+export const retryDelivery = (libraryId: string, asset: string) => fetch(`/api/library/${libraryId}/assets/${asset}/intake/retry`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r));
 export const getUnreadable = (libraryId: string) => fetch(`/api/library/${libraryId}/unreadable`).then((r) => json<{ items: LibraryUnreadable[] }>(r)).then((r) => r.items);
 export const retryUnreadable = (libraryId: string) => fetch(`/api/library/${libraryId}/unreadable/retry`, { method: "POST" }).then((r) => json<{ files: number }>(r));
 export const getProgress = (libraryId: string) => fetch(`/api/library/${libraryId}/progress`).then((r) => json<LibraryProgress>(r));
@@ -813,12 +814,16 @@ export function reorderedPositions(items: { id: string; position: number }[], fr
 
 /** The library's footage folders as its owner sees them (anyone else: an error, so no status). */
 /** Look for new files on a server that reads this computer's folders itself (This Mac): how many came in, and how many still settle. */
-export async function scanWatchNow(libraryId: string): Promise<{ added: number; settling: number }> {
+export async function scanWatchNow(libraryId: string): Promise<{ added: number; settling: number; failed?: number }> {
   const r = await fetch(`/api/library/${libraryId}/watch/scan`, { method: "POST" });
-  const body = (await bodyOf(r)) as { added?: number; settling?: number; error?: string };
+  const body = (await bodyOf(r)) as { added?: number; settling?: number; failed?: number; error?: string };
   if (!r.ok) throw new Error(body.error ?? `Request failed (${r.status})`);
-  return { added: body.added ?? 0, settling: body.settling ?? 0 };
+  return { added: body.added ?? 0, settling: body.settling ?? 0, failed: body.failed };
 }
+
+export const requestFolderScan = (libraryId: string, folder: string) => fetch(`/api/library/${libraryId}/watch/request`, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ folder }),
+}).then(r => json<{ ok: boolean }>(r));
 
 export async function getWatch(libraryId: string): Promise<WatchStatus> {
   const r = await fetch(`/api/library/${libraryId}/watch`);

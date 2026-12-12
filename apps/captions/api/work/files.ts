@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { constants, copyFile, mkdir, open, readdir, rename } from "node:fs/promises";
+import { constants, copyFile, lstat, mkdir, open, readdir, rename } from "node:fs/promises";
 import path from "node:path";
 import type { WorkFile, WorkPackage } from "../../contracts/work";
 import { env } from "../lib/env";
@@ -36,7 +36,7 @@ export async function quickPrint(file: string): Promise<string | null> {
 
 /** Copies `file` into `folder` as `filename` (a computer's Exports or Source media folder), never over a file: "name-2.ext"
  *  and on when the name is taken. Answers where it went. */
-export async function keepIn(folder: string, filename: string, file: string): Promise<string> {
+export async function keepIn(folder: string, filename: string, file: string, sameSha?: string): Promise<string> {
   const safe = path.basename(filename).replace(/[\0/\\]/g, "");
   if (!safe || safe === "." || safe === "..") throw new Error(`Invalid filename: ${filename}`);
   const ext = path.extname(safe);
@@ -51,6 +51,9 @@ export async function keepIn(folder: string, filename: string, file: string): Pr
       return to;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      // The write may have finished before a disconnect. Reuse only an exact
+      // regular file, never a same-name link or a same-size partial copy.
+      if (sameSha && (await lstat(to)).isFile() && await (await import("../lib/uploads")).sha256File(to) === sameSha) return to;
     }
   }
   throw new Error(`No free name for ${safe} in ${folder}`);

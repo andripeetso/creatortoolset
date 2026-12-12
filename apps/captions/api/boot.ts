@@ -21,6 +21,8 @@ import { searchApp } from "./library/search";
 import { relatedApp } from "./library/related";
 import { publicShareApp, shareApp } from "./library/shares";
 import { libraryJobsAtRisk, releaseRunningJobs, startLibraryWorker } from "./library/worker";
+import { recoverLibrarySetups } from "./library/setup";
+import { resumePhoneDeliveries } from "./library/phone";
 import { resumeHeld } from "./library/held";
 import { killProcesses } from "./library/media/run";
 import { startTrashPurge } from "./library/trash";
@@ -717,6 +719,7 @@ const workerFor = process.env.CT_WORKER;
 // the library's worker: probes, thumbs and proxies queued uploads; and the trash purge (not under tests, which call them)
 if (process.env.NODE_ENV !== "test" && !workerFor) {
   startStallWatch(); // a blocked process in the log (lib/stalls.ts)
+  await recoverLibrarySetups();
   settleServerWork(); // before the loops: a new server starts with its video work off (work/server-work.ts)
   migrateOwnerChoices(); // after it: settle writes the file the migration keeps
   try {
@@ -731,6 +734,7 @@ if (process.env.NODE_ENV !== "test" && !workerFor) {
   void migrateLibraries().catch((e) => console.error("library migration failed", e));
   // files held for their blur (held.ts): each one's copy to the main computer is asked for again, and a hold that can end ends
   void resumeHeld().catch((e) => console.warn("[library] the held files:", e instanceof Error ? e.message : e));
+  void resumePhoneDeliveries().catch((e) => console.warn("[library] phone transfers:", e));
   startLibraryWorker();
   setInterval(() => {
     try {
