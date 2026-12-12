@@ -27,6 +27,7 @@ import {
   modelsOf,
   saveOwn,
   saveWorkspace,
+  shortModelLabel,
   shortSelectionLabel,
   supportedEffortsFor,
   useProviders,
@@ -549,9 +550,11 @@ export function JobAiPicker({
 
   const compactText = onKey
     ? OWN_KEY
-    : inst
-    ? shortSelectionLabel({ instance: inst.id, model: shownModel, effort: shownEffort }, inst.name, shownInfo)
-    : "Select AI";
+    : !inst
+    ? "Select AI"
+    : isDefaultRow
+    ? shortModelLabel(shownModel, inst.name, shownInfo)
+    : shortSelectionLabel({ instance: inst.id, model: shownModel, effort: shownEffort }, inst.name, shownInfo);
   const primaryText = onKey
     ? OWN_KEY
     : !explicit

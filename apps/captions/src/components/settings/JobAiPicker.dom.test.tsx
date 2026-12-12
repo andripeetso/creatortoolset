@@ -383,6 +383,18 @@ describe("JobAiSwitcher", () => {
     expect(saveWorkspaceMock).toHaveBeenCalledWith(expect.objectContaining({ jobs, default: expect.objectContaining({ instance: "claude-1", model: "claude-opus-4-6" }) }));
   });
 
+  it("keeps the thinking level in the bar's tooltip and job buttons, leaving just the model in the bar", async () => {
+    providersMock.data = mkView(mkSettings({
+      default: { instance: "claude-1", model: "claude-sonnet-4-6", effort: "high" },
+    }));
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    const host = await render(<><DefaultAiButton /><JobAiSwitcher job="captions" label="Caption AI" /></>);
+    const bar = host.querySelector<HTMLButtonElement>('button[aria-label="Default AI"]')!;
+    expect(bar.textContent).toBe("Sonnet 4.6");
+    expect(bar.title).toContain("High");
+    expect(host.querySelector('button[aria-label="Caption AI"]')!.textContent).toBe("Sonnet 4.6 High");
+  });
+
   it("as the bar's always-on button, takes the bar's look, and is not there in a plain browser that only views", async () => {
     providersMock.data = mkView(mkSettings(), true);
     useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });

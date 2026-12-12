@@ -209,9 +209,13 @@ export function visibleModelsForPicker(
 /** "Claude Opus 5.5 · High" */
 export const selectionLabel = (s: Selection) => `${modelName(s.model)} · ${effortLabel(s.effort)}`;
 
-/** The message box's short form: "Opus 5.5" at Recommended (default), "Opus 5.5 High" when overridden, or the AI's name with no model of its own. */
+/** The bar shows the model alone, or the provider's name when no model is selected. */
+export const shortModelLabel = (model: string, name: string, info?: ModelInfo) =>
+  model ? modelDisplayName(model, info).replace(/^Claude /, "") : name;
+
+/** The message box also shows the thinking level when overridden. */
 export const shortSelectionLabel = (s: Selection, name: string, info?: ModelInfo) => {
-  const base = s.model ? modelDisplayName(s.model, info).replace(/^Claude /, "") : name;
+  const base = shortModelLabel(s.model, name, info);
   return s.effort === "recommended" ? base : `${base} ${effortLabel(s.effort)}`;
 };
 
