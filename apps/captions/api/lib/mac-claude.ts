@@ -344,11 +344,11 @@ interface Req {
 }
 
 const reqs = new Map<string, Req>();
-/** the polls waiting for a request, each for its device; `step` asks again whether the hint is due (a poll that listed editor kinds) */
 /** A relay poll means this computer can take queued assistant work again. */
 let relayReady: ((device: string) => void) | undefined;
 export const onRelayReady = (fn: (device: string) => void): void => void (relayReady = fn);
 
+/** the polls waiting for a request, each for its device; `step` asks again whether the hint is due (a poll that listed editor kinds) */
 let waiters: Array<{ device: string; fn: (r: Req | DeviceHint | null) => void; step?: () => Promise<DeviceHint | null> }> = [];
 const reportRefreshes = new Map<string, { id: string; queued: boolean; done: Promise<boolean>; finish: (received: boolean) => void }>();
 
@@ -642,6 +642,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note, { ...p, model: askedModel(r) }).catch(() => {});
     };
     const onAbort = () => r.fail(new MacClaudeError("Stopped", "stopped"));
+    let availableSince = started;
     const tickMs = timeoutMs > 0 ? Math.min(5_000, Math.max(50, Math.floor(timeoutMs / 2))) : 5_000;
     const check = setInterval(() => {
       // on its way out: its answers are the next process's now (their posts are turned away here), so nothing is failed for silence
@@ -649,10 +650,16 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       const now = Date.now();
       const on = isOnline(r.device);
       // only a real server gives the time after its start: under tests and on a dev server the Macs' polls were never cut
-      if (!r.claimed && now - started > patienceMs(r.background, on && macFull(r.device), env.isProduction ? started - startedAt : Infinity))
-        r.fail(new MacClaudeError(unclaimedMessage(r.device, on), "unclaimed"));
-      else if (r.claimed && now - r.seen > SILENT_MS) r.fail(new MacClaudeError("The Mac stopped answering", "disconnected"));
-      else if (r.claimed && timeoutMs > 0 && now - r.claimedAt >= timeoutMs) {
+      if (!r.claimed) {
+        const busy = on && macFull(r.device);
+        // A healthy full relay cannot poll. Give it the normal pickup window once a slot opens.
+        if (busy && r.keep?.kind === "assistant" && timeoutMs === 0) {
+          availableSince = now;
+          r.onHeartbeat?.(); // its tool token was issued before queuing
+        } else if (now - availableSince > patienceMs(r.background, busy, env.isProduction ? started - startedAt : Infinity))
+          r.fail(new MacClaudeError(unclaimedMessage(r.device, on), "unclaimed"));
+      } else if (now - r.seen > SILENT_MS) r.fail(new MacClaudeError("The Mac stopped answering", "disconnected"));
+      else if (timeoutMs > 0 && now - r.claimedAt >= timeoutMs) {
         const mins = Math.max(1, Math.round(timeoutMs / 60_000));
         r.fail(new MacClaudeError(`${driverLabel(r.provider?.driver)} took over ${mins} ${mins === 1 ? "minute" : "minutes"}`, "timeout"));
       }
@@ -768,7 +775,9 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const b = await body(c);
     r.seen = Date.now();
     r.onHeartbeat?.();
-    if (typeof b.text === "string" && b.text.length > r.text.length) {
+    // Codex sends separate messages within a turn, so the next update may be shorter.
+    if (typeof b.text === "string" && b.text && b.text !== r.text &&
+        (r.provider?.driver === "codex" || b.text.length > r.text.length)) {
       const text = (r.text = b.text);
       r.chain = r.chain.then(() => r.onDelta(text)).catch((e: unknown) => r.fail(new MacClaudeError(e instanceof Error ? e.message : String(e), "failed")));
     }
@@ -816,15 +825,31 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     return c.json({ status });
   });
 
-  app.post("/:id/done", async (c) => {
-    const r = mine(c);
-    const b = await body(c);
-    if (!r) {   // stopped meanwhile: its tokens are still tallied, as /fail does
+  // The Mac can retry the final post when an acknowledgement was lost. Retain only
+  // the request identity for the relay retry window. Never apply a terminal event twice.
+  const receipts = new Map<string, { device: string; outcome: "done" | "fail" }>();
+  function acceptEnd(c: Context, r: Req | undefined, b: Record<string, unknown>, outcome: "done" | "fail") {
+    const id = c.req.param("id") ?? "";
+    const receipt = receipts.get(id);
+    if (receipt) return receipt.device === c.get("device") && receipt.outcome === outcome
+      ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404);
+    // Stop can land while reading the body or waiting for an earlier delta to finish.
+    if (!r || reqs.get(id) !== r) {
       const usage = usageOf(b.usage, "");
       if (usage) void recordUsage("Stopped", usage, undefined, undefined, null);
       return c.json({ error: "Not found" }, 404);
     }
-    await r.chain; // what streamed lands before the final answer
+    receipts.set(id, { device: r.device, outcome });
+    setTimeout(() => receipts.delete(id), SILENT_MS).unref();
+    return r;
+  }
+
+  app.post("/:id/done", async (c) => {
+    const request = mine(c);
+    const b = await body(c);
+    await request?.chain;
+    const r = acceptEnd(c, request, b, "done");
+    if (r instanceof Response) return r;
     const text = typeof b.text === "string" ? b.text : r.text;
     // its usage limit, said in place of the answer (Antigravity): a limit as /fail's, so the call moves to the next
     // AI or waits for the reset, and the notice is never read as the answer
@@ -865,11 +890,13 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
 
   /** A failed run keeps what it used (the relay sends the CLI's usage). A stopped run's request is already gone: its spend is tallied as "Stopped". */
   app.post("/:id/fail", async (c) => {
-    const r = mine(c);
+    const request = mine(c);
     const b = await body(c);
-    const usage = usageOf(b.usage, r ? askedModel(r) : "");
-    if (usage) void recordUsage(r?.label ?? "Stopped", usage, r?.provider?.instance, r?.provider?.scope, r?.workspace ?? null, r?.sink);
-    if (!r) return c.json({ error: "Not found" }, 404);
+    await request?.chain;
+    const r = acceptEnd(c, request, b, "fail");
+    if (r instanceof Response) return r;
+    const usage = usageOf(b.usage, askedModel(r));
+    if (usage) void recordUsage(r.label, usage, r.provider?.instance, r.provider?.scope, r.workspace ?? null, r.sink);
     const error = differentProviderAdvice(String(b.error ?? "failed").slice(0, 300));
     // the relay says what the CLI said; a closed usage window says when it opens again
     const tool = driverLabel(r.provider?.driver);

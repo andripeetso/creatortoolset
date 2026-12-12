@@ -105,6 +105,25 @@ describe("a chat's Claude session", () => {
     expect(old.chat).toBeUndefined();
   });
 
+  it("never repeats an app tool call just because a reopened session reports it is gone", async () => {
+    const a = await person("cutters");
+    await a.send("Review the film");
+    await a.relay((await a.claim()).id, "done", { text: "Reviewed", session_id: "cut-session" });
+    await a.settled();
+    await a.send("Select the shots");
+    const job = await a.claim();
+    expect(job.resume).toBe("cut-session");
+    const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "work_checkpoint", arguments: {
+      completed: "Saved the selects", evidence: "selects.csv", next: "Check audio",
+    } } };
+    const result = await a.app.request("/api/mcp", json(call, { authorization: `Bearer ${job.mcp!.token}` }));
+    expect(await result.json()).toMatchObject({ result: { content: [{ text: expect.stringContaining("saved") }] } });
+    await a.relay(job.id, "fail", { error: "Session no longer available", gone: true });
+    await tick();
+    expect((await a.view()).messages.at(-1)).toMatchObject({ status: "error" });
+    expect((await a.view()).resumable).toBeTruthy();
+  });
+
   it("a Gemini turn that fails before it says or does anything, on a session it reopened, runs again from the whole chat", async () => {
     const gil = await person("gil", "gemini");
     const polled = gil.claim();
@@ -198,8 +217,9 @@ describe("a chat's Claude session", () => {
       { id: "u2", role: "user", text: "c", at: 3 },
       { id: "r2", role: "assistant", text: "", at: 4, status: "thinking" },
     ] as Parameters<typeof reopen>[2];
-    const route = (instance: string, device: string) => ({ instance: { id: instance }, device }) as Parameters<typeof reopen>[1];
+    const route = (instance: string, device: string) => ({ instance: { id: instance, driver: "claude" }, device }) as Parameters<typeof reopen>[1];
     expect(reopen(kept, route("claude", "mac1"), msgs, "r2")?.since.map((m) => m.id)).toEqual(["u2", "r2"]);
+    expect(reopen({ ...kept, driver: "codex" }, route("claude", "mac1"), msgs, "r2")).toBeUndefined();
     expect(reopen(kept, route("claude-2", "mac1"), msgs, "r2")).toBeUndefined();
     expect(reopen(kept, route("claude", "mac2"), msgs, "r2")).toBeUndefined();
     expect(reopen({ ...kept, seen: "gone" }, route("claude", "mac1"), msgs, "r2")).toBeUndefined();
@@ -291,5 +311,13 @@ describe("a chat's Claude session", () => {
       status: "error",
       ai: { instance: "claude", driver: "claude", model: "claude-opus-5-5", name: "Claude Code" },
     });
+
+    // A command already started, even though the provider hasn't written any text.
+    await app.request("/api/assistant/turn", json({ text: "Render once" }, { cookie }));
+    const active = await claim();
+    await relay(active.id, "step", { label: "Running a command" });
+    await relay(active.id, "fail", { error: "Hit a usage limit", limit: true });
+    await tick();
+    expect((await view()).messages.at(-1)).toMatchObject({ status: "error", ai: { instance: "claude" } });
   });
 });

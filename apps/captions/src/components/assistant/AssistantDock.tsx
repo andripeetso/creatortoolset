@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, Download, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
+import { lastWorkMessage } from "@contracts/assistant";
 import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
 import { isLimitLine, isLimitNotice, limitResetAt } from "@contracts/plans";
 import { providerIssue, type Selection } from "@contracts/providers";
@@ -151,7 +152,7 @@ function suggestionsFor(path: string): string[] {
 }
 
 /** The chat's newest reply, when a usage limit stopped it, is said by the bar over the message box alone; older ones by a card in the chat. */
-export const quietLimit = (all: AssistantMessage[], i: number): boolean => i === all.length - 1 && all[i]!.status === "error" && !!all[i]!.limit;
+export const quietLimit = (all: AssistantMessage[], i: number): boolean => all[i]?.status === "error" && !!all[i]!.limit && lastWorkMessage(all) === all[i];
 
 /** Show `id` in this window when it is one of the person's workspaces (without changing the account default). */
 function followWorkspace(id: string | null | undefined) {
@@ -293,6 +294,7 @@ export function AssistantDock() {
   }, [chatMode]);
 
   const last = view?.messages.at(-1);
+  const workReply = view && lastWorkMessage(view.messages);
   // A status check can answer immediately beneath an active reply. Stop still belongs to that reply.
   const viewThinking = !!view?.messages.some((m) => m.status === "thinking");
   const thinking = !activeDraft && viewThinking;
@@ -315,7 +317,7 @@ export function AssistantDock() {
     }
   }, [last]);
   // the reply asks to do something on the Mac: the closed bubble nudges until it's answered
-  const asking = viewThinking && !!last?.approvals?.some((a) => a.status === "waiting");
+  const asking = viewThinking && !!workReply?.approvals?.some((a) => a.status === "waiting");
   const unread = asking || (collapsed && !busyDot && seenId !== undefined && last?.role === "assistant" && last.status === "done" && last.id !== seenId);
 
   // ?chat=<id> on any page (a scheduled task's run, the inbox): open that chat, then take the id out of the address
@@ -1695,8 +1697,8 @@ export function AssistantDock() {
             </ul>
           )}
           {/* the newest reply was stopped by a usage limit: when it resets, and what happens then */}
-          {!activeDraft && view && last?.status === "error" && last.limit && !busy && (
-            <LimitBanner chat={view.id} limit={last.limit} snoozed={view.snoozed} said={last.error ?? last.text} />
+          {!activeDraft && view && workReply?.status === "error" && workReply.limit && !busy && (
+            <LimitBanner chat={view.id} limit={workReply.limit} snoozed={view.snoozed} said={workReply.error ?? workReply.text} />
           )}
           {/* a Review video beside the chats: the box can be its comment box instead (lib/review-feedback) */}
           <FeedbackBar messages={activeDraft ? undefined : view?.messages} notes={activeDraft ? undefined : view?.openNotes} />

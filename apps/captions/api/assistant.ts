@@ -53,7 +53,8 @@ import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
 import { editProposal, editProposalReply } from "./mcp-tools/edit-proposal";
 import { EDIT_START } from "./editor/house";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
-import { checkpointNote, jobStatus, latestJob, resumeNote, statusQuestion, stepLabel } from "./assistant-progress";
+import { checkpointNote, jobStatus, latestJob, resumeNote, stepLabel } from "./assistant-progress";
+import { lastWorkMessage, statusQuestion } from "../contracts/assistant";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantMessageAi, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
@@ -816,7 +817,8 @@ function saveSoon(username: string, turn?: string): void {
   if (pendingSave.has(username)) return;
   pendingSave.set(username, setTimeout(() => {
     pendingSave.delete(username);
-    save(username);
+    // A replacement server can finish the reply during this delay. Its newer file wins.
+    if (stampOf(username) === getStamps().get(username)) save(username);
   }, 1000));
 }
 
@@ -1116,7 +1118,7 @@ export function askConfirm(username: string, turn: string, question: string, cal
   const list = (m.confirms ??= []);
   const same = JSON.stringify(call);
   if (list.some((x) => x.status === "waiting" && JSON.stringify(calls[x.id]) === same)) return true;
-  if (list.length >= MAX_CONFIRMS) return false;
+  if (list.filter((c) => c.status === "waiting").length >= MAX_CONFIRMS) return false;
   const id = randomUUID();
   list.push({ id, question: question.replace(/\s+/g, " ").trim().slice(0, 300), at: Date.now(), status: "waiting", ...labels });
   calls[id] = call;
@@ -1731,7 +1733,7 @@ export function approvalSummary(ask: Pick<MacAsk, "tool" | "description" | "reas
 
 /**
  * The reply's approval for one ask: recorded the first time it comes (waiting), then its answer. A reply that's no
- * longer running, or one with too many asks, gets a no.
+ * longer running, or one with too many unanswered asks, gets a no.
  */
 export function approvalFor(username: string, turn: string, ask: MacAsk): MacAskStatus {
   const m = messageOf(username, turn);
@@ -1749,7 +1751,8 @@ export function approvalFor(username: string, turn: string, ask: MacAsk): MacAsk
   const list = (m.approvals ??= []);
   let a = list.find((x) => x.id === ask.id);
   if (!a) {
-    if (list.length >= MAX_APPROVALS) return "denied";
+    expireApprovals(m);
+    if (list.filter((q) => q.status === "waiting").length >= MAX_APPROVALS) return "denied";
     a = { id: ask.id, tool: ask.tool, summary: approvalSummary(ask), detail: ask.detail, at: Date.now(), status: "waiting" };
     list.push(a);
     syncApprovalWait(turn, m);
@@ -2107,7 +2110,7 @@ function chatList(username: string): AssistantChat[] {
         ...(isSettled(conv, c) ? { settled: true as const } : {}),
         ...(c.pinned ? { pinned: c.pinned } : {}),
         ...(isSnoozed(conv, c) ? { snoozed: c.snooze!.until } : c.snooze ? { woke: true as const } : {}),
-        ...(c.messages.at(-1)?.limit ? { limited: true as const } : {}),
+        ...(lastWorkMessage(c.messages)?.limit ? { limited: true as const } : {}),
         ...(onOf(c) ? { on: onOf(c) } : {}),
         ...(c.workspace ? { workspace: c.workspace } : {}),
         ...(c.ai ? { ai: c.ai } : {}),
@@ -2426,7 +2429,8 @@ export function promptFor(
     older > 0 ? saidBefore(done.slice(0, -HISTORY)) : "",
     lines.join("\n\n"),
     working,
-    continuing && !done.slice(-HISTORY).includes(continuing.original) ? `Original request: ${continuing.original.text}` : "",
+    continuing && !done.slice(-HISTORY).includes(continuing.original)
+      ? [`Original request: ${continuing.original.text}`, marks(username, continuing.original, folder)].filter(Boolean).join("\n") : "",
     continuing && checkpointNote(continuing.history),
     editProposalReply(whole, newest),
     videosNow(whole),
@@ -2491,6 +2495,14 @@ export async function answerWithTools(
     }
   };
 
+  // A tool can change files before any text arrives. App tools report directly to the chat,
+  // independently of the CLI's step events. Replaying the whole prompt could run them twice.
+  let activity = false;
+  const canReplay = () => {
+    const m = messageOf(username, opts.turn);
+    return !activity && !opts.cancel?.aborted && !m?.steps?.length && !m?.work?.length && !m?.approvals?.length && !m?.confirms?.length;
+  };
+
   const runOn = async (r: Route, text = prompt, session?: { key: string; resume?: string; fork?: true }): Promise<string> => {
     setReplyAi(r);
     const canAsk = hasTools(r);
@@ -2523,40 +2535,32 @@ export async function answerWithTools(
     const asks = canAsk ? opts.onAsk : undefined;
     const permPref = asks ? (readWorkPrefs(username).macPermissions ?? DEFAULT_MAC_PERMISSIONS) : undefined;
     const permissionMode = permPref === "allow" ? "bypassPermissions" : permPref === "auto" ? "auto" : undefined;
-    let hadDelta = false;
-    let hadStep = false;
     const hooks = hooksFor(username, opts.turn, asks);
-    try {
-      const answer = await usageIn(workspace, () => streamMacClaude(system, turnText, opts.cancel, (t) => {
-        if (t.length > 0) hadDelta = true;
-        touchJobTokens(opts.turn);
-        opts.onDelta?.(t);
-      }, undefined, {
-        label: opts.label,
-        background: opts.background,
-        web: true, // the assistant may search and read the web, as the Workshop's writer does
-        provider: { instance: r.instance.id, driver: r.instance.driver, home: r.instance.home, model: r.selection.model, effort: r.selection.effort, device: r.device, scope: r.scope, ...runFields(r.instance, r.selection) },
-        mcp: rToken ? { url, token: rToken } : undefined,
-        files: opts.files,
-        permissionMode,
-        timeoutMs: 0, // An assistant turn runs until completion, Stop, or loss of its runner.
-        // what the reply needs to go on after a restart of the server (onAdopt below)
-        keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
-        ...(session ? { session: { ...session, chat: true, ...(opts.wake ? { wake: true } : {}) }, onSession: (s: MacSession) => (kept = s) } : {}),
-        ...hooks,
-        onStep: (label: string) => {
-          hadStep = true;
-          hooks.onStep(label);
-        },
-        onBackground: (work: MacBackground) => backgroundStarted(username, opts.turn, work, r.device),
-      }));
-      if (kept) keepSession(username, opts.turn, r, kept.id);
-      return answer;
-    } catch (e) {
-      if (hadDelta) Object.assign(e as object, { __hadDelta: true });
-      if (hadStep) Object.assign(e as object, { __hadStep: true });
-      throw e;
-    }
+    const answer = await usageIn(workspace, () => streamMacClaude(system, turnText, opts.cancel, (t) => {
+      if (t.length > 0) activity = true;
+      touchJobTokens(opts.turn);
+      opts.onDelta?.(t);
+    }, undefined, {
+      label: opts.label,
+      background: opts.background,
+      web: true, // the assistant may search and read the web, as the Workshop's writer does
+      provider: { instance: r.instance.id, driver: r.instance.driver, home: r.instance.home, model: r.selection.model, effort: r.selection.effort, device: r.device, scope: r.scope, ...runFields(r.instance, r.selection) },
+      mcp: rToken ? { url, token: rToken } : undefined,
+      files: opts.files,
+      permissionMode,
+      timeoutMs: 0, // An assistant turn runs until completion, Stop, or loss of its runner.
+      // what the reply needs to go on after a restart of the server (onAdopt below)
+      keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
+      ...(session ? { session: { ...session, chat: true, ...(opts.wake ? { wake: true } : {}) }, onSession: (s: MacSession) => (kept = s) } : {}),
+      ...hooks,
+      onStep: (label: string) => {
+        if (label !== "Thinking") activity = true;
+        hooks.onStep(label);
+      },
+      onBackground: (work: MacBackground) => backgroundStarted(username, opts.turn, work, r.device),
+    }));
+    if (kept) keepSession(username, opts.turn, r, kept.id);
+    return answer;
   };
 
   return ended(
@@ -2568,15 +2572,15 @@ export async function answerWithTools(
           return await runOn(route, prompt, s && { key: s.key, resume: s.resume, fork: s.fork });
         } catch (e) {
           if (!s?.resume || !(e instanceof MacClaudeError) || opts.cancel?.aborted) throw e;
-          const { __hadDelta, __hadStep } = e as { __hadDelta?: boolean; __hadStep?: boolean };
           // the Mac no longer has the session (another computer, cleared): this turn starts a new one from the whole chat
-          if (e.kind === "gone" || (e.kind === "failed" && !__hadDelta && !__hadStep && GUESSED_GONE.has(route.instance.driver))) return await runOn(route, s.full, { key: s.key });
-          if (e.kind === "failed" || e.kind === "timeout") reopenFailed(username, opts.turn, s.resume);
+          if (canReplay() && (e.kind === "gone" || (e.kind === "failed" && GUESSED_GONE.has(route.instance.driver)))) return await runOn(route, s.full, { key: s.key });
+          if (e.kind === "gone") keepSession(username, opts.turn, route, "");
+          else if (e.kind === "failed" || e.kind === "timeout") reopenFailed(username, opts.turn, s.resume);
           throw e;
         }
       } catch (e) {
-        // On a usage limit before any text streamed, fail over to the next runnable provider of the same owner before falling back to the delayed CONTINUE timer.
-        if (e instanceof MacClaudeError && e.kind === "limit" && !(e as { __hadDelta?: boolean }).__hadDelta && !opts.cancel?.aborted) {
+        // On a usage limit before any work started, fail over to the next runnable provider of the same owner before falling back to the delayed CONTINUE timer.
+        if (e instanceof MacClaudeError && e.kind === "limit" && canReplay()) {
           const inst = instanceIn(route.scope, route.instance.id) ?? route.instance;
           const fallbacks = limitFallbacks(route.scope, inst, route.selection.model);
           for (const fb of fallbacks) {
@@ -2592,7 +2596,7 @@ export async function answerWithTools(
               console.warn(`[assistant] ${route.instance.id} hit its usage limit: trying fallback ${fb.instance.id}`);
               return await runOn(fbRoute, s?.full ?? prompt);
             } catch (fbErr) {
-              if (fbErr instanceof MacClaudeError && fbErr.kind === "limit" && !(fbErr as { __hadDelta?: boolean }).__hadDelta) continue;
+              if (fbErr instanceof MacClaudeError && fbErr.kind === "limit" && canReplay()) continue;
               throw fbErr;
             }
           }
@@ -2624,7 +2628,7 @@ export const keepsSession = (route: Pick<Route, "instance" | "device">): boolean
  * another reply in the chat is being written both would write into one session, so the turn starts a new one.
  */
 export function reopen(kept: KeptSession | undefined, route: Pick<Route, "instance" | "device">, messages: AssistantMessage[], reply: string): { id: string; since: AssistantMessage[]; fork?: true } | undefined {
-  if (!kept || (kept.failed ?? 0) >= 2 || kept.instance !== route.instance.id || kept.device !== route.device) return undefined;
+  if (!kept || (kept.failed ?? 0) >= 2 || kept.instance !== route.instance.id || kept.driver !== route.instance.driver || kept.device !== route.device) return undefined;
   const at = messages.findIndex((m) => m.id === kept.seen);
   if (at < 0 || messages.some((m) => m.status === "thinking" && m.id !== reply)) return undefined;
   return { id: kept.id, since: messages.slice(at + 1), ...(kept.fork ? { fork: true as const } : {}) };
@@ -2659,7 +2663,10 @@ const hooksFor = (username: string, turn: string, onAsk?: (ask: MacAsk) => MacAs
   // Claude's own reads and searches; its MCP calls are noted by mcp.ts already, and "Thinking" is the reply's own status
   onStep: (label: string) => {
     touchJobTokens(turn);
-    if (label !== "Thinking" && !label.startsWith("mcp__")) noteStep(username, turn, label);
+    if (label === "Thinking" || label.startsWith("mcp__")) return;
+    if (label === "Command finished" || label === "Command failed") {
+      noteStep(username, turn, "Running a command")?.(label, label === "Command finished");
+    } else noteStep(username, turn, label);
   },
 });
 
@@ -2684,8 +2691,8 @@ async function ended(turn: string, answer: Promise<string>): Promise<string> {
 /**
  * Replies of one account written at the same time, each in its own chat (one chat writes one at a time). More wait, in
  * the order they were sent. Scheduled runs count too, but never wait (automations.ts already waits for a busy chat).
- * ponytail: per account, while the computer's relay runs 4 calls at once (mac-claude.ts MAC_SLOTS), shared with the
- * Workshop and editor jobs on it; a 4th or 5th call waits there up to 3 minutes, then fails. A per-computer count if that bites.
+ * These share the computer's relay slots with Workshop and editor jobs. When all slots are occupied,
+ * the relay keeps the assistant request queued until it can pick it up.
  */
 export const MAX_RUNNING = 3;
 
@@ -3126,9 +3133,9 @@ function pump(username: string): Promise<void> {
 /** A newly queued reply consumes the handoff or interruption, including across a restart.
  * The replacement verifies the outputs first. The original command could still be running. */
 function continueSavedWork(username: string, conv: Conv, chat: Chat): boolean {
-  const lastAsk = chat.messages.at(-2);
-  const m = lastAsk && statusQuestion(lastAsk) ? latestJob(chat.messages)?.reply : chat.messages.at(-1);
-  const interrupted = m?.interrupted && m.status === "error" && (m.checkpoint || m.progress?.completed);
+  const m = lastWorkMessage(chat.messages);
+  const interrupted = m?.interrupted && m.status === "error" &&
+    (m.checkpoint || m.progress?.completed || m.steps?.includes("Running a command"));
   const handoff = m?.status === "done" && m.checkpoint?.handoff;
   if (!m || (!interrupted && !handoff) || m.editPlan || m.folderAsk || m.choices?.length ||
       chat.pendingResume || chat.pendingWake || isSettled(conv, chat) || asking(conv, chat) ||
@@ -3191,7 +3198,7 @@ async function pumpOnce(username: string): Promise<void> {
   // away), the chat says "Continue where you left off." by itself and that turn waits here like any other
   for (const [id, r] of Object.entries(conv.resume ?? {})) {
     const chat = chatWith(conv, id);
-    const m = chat?.messages.at(-1);
+    const m = chat && lastWorkMessage(chat.messages);
     if (!chat || m?.id !== id || !m.limit?.until) {
       delete conv.resume![id];
       changed = true;
@@ -3581,7 +3588,7 @@ export function resumeFromDisk(): void {
   for (const f of names) {
     const text = readFileSync(path.join(dirOf(), f), "utf-8");
     if (!text.includes('"held":{"') && !text.includes('"resume":{"') && !text.includes('"pendingResume":') && !text.includes('"pendingWake":') &&
-        !text.includes('"interrupted":true') && !text.includes('"handoff":true') && !(text.includes('"status":"thinking"') && (text.includes('"checkpoint":') || text.includes('"completed":')))) continue;
+        !text.includes('"interrupted":true') && !text.includes('"handoff":true') && !(text.includes('"status":"thinking"') && (text.includes('"checkpoint":') || text.includes('"completed":') || text.includes('"Running a command"')))) continue;
     const username = f.slice(0, -5);
     cache.delete(username);
     void pump(username);
@@ -3952,8 +3959,6 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   // whoever sends has seen the chat up to here: the reply to this is unread until they look again
   chat.seen = now;
   chat.workspace ??= ws;
-  // and is back at work in it: a chat put away till later is no longer away
-  chat.snooze = undefined;
   if (again && !statusQuestion(again) && !failed!.work?.length && !failed!.steps?.length && !failed!.action) chat.messages.pop();
   const prevReply = [...chat.messages].reverse().find((m) => m.role === "assistant");
   if (prevReply && !prevReply.ai && (prevRoute.instance.id !== replyRoute.instance.id || prevRoute.selection.model !== replyRoute.selection.model)) {
@@ -3988,6 +3993,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     tell(u.username, asked.id);
     return c.json(view(u.username, u.role === "admin", chatId === undefined ? undefined : chat), 202);
   }
+  chat.snooze = undefined; // a real request brings a chat back, a status check leaves its timer alone
   if (!again) Object.assign(asked, noteStamp(u.username, chat.messages, input));
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);
@@ -4307,7 +4313,8 @@ assistantApp.post("/chats/:id/limit", async (c) => {
   const b = (await c.req.json().catch(() => null)) as { resume?: unknown } | null;
   if (typeof b?.resume !== "boolean") return c.json({ error: "Say resume: true or false" }, 400);
   const found = () => {
-    const m = chatOf(load(u.username), c.req.param("id"))?.messages.at(-1);
+    const chat = chatOf(load(u.username), c.req.param("id"));
+    const m = chat && lastWorkMessage(chat.messages);
     return m?.limit?.until ? m : null;
   };
   if (!found()) return c.json({ error: "No reply in that chat is stopped by a usage limit" }, 404);

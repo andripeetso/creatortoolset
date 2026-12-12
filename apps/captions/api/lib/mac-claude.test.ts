@@ -46,6 +46,16 @@ describe("Claude on the Mac", () => {
     expect((await post(`/${req.id}/text`, { text: "late" })).status).toBe(404); // gone: the Mac stops
   });
 
+  it("Codex can replace an interim message with a shorter one, without blanking it on a heartbeat", async () => {
+    const seen: string[] = [];
+    const result = streamMacClaude("sys", "job", undefined, t => { seen.push(t); }, undefined, { provider: { ...onMac, driver: "codex" } });
+    const job = await (await post("/wait")).json() as { id: string };
+    for (const text of ["Looking at the first cut", "Mixing", "", "Mixing"]) await post(`/${job.id}/text`, { text });
+    await post(`/${job.id}/done`, { text: "Done" });
+    expect(await result).toBe("Done");
+    expect(seen).toEqual(["Looking at the first cut", "Mixing"]);
+  });
+
   it("a relay that keeps big files gets a hash for each and fetches it once; an old relay still gets the text", async () => {
     const book = "chapter\n".repeat(40_000);
     const run = async (body: unknown) => {
@@ -177,6 +187,68 @@ describe("Claude on the Mac", () => {
     const c = streamMacClaude("sys", "c", undefined, () => {}).catch((e: unknown) => e);
     await post(`/${((await (await post("/wait")).json()) as { id: string }).id}/fail`, { error: "boom" });
     expect(await c).toMatchObject({ kind: "failed" });
+  });
+
+  it("keeps an assistant request queued while all four slots are verifiably busy", async () => {
+    vi.useFakeTimers();
+    try {
+      const busy = Array.from({ length: 4 }, () => streamMacClaude("sys", "running", undefined, undefined, undefined, { timeoutMs: 0 }));
+      const slots: string[] = [];
+      for (const _ of busy) slots.push((await (await post("/wait")).json() as { id: string }).id);
+      const keepAlive = vi.fn();
+      const queued = streamMacClaude("sys", "queued", undefined, undefined, undefined, { timeoutMs: 0, keep: { kind: "assistant" }, onHeartbeat: keepAlive }).catch(e => e);
+      for (let i = 0; i < 15; i++) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        for (const id of slots) await post(`/${id}/text`, { text: "" });
+      }
+      for (const id of slots) await post(`/${id}/done`, { text: "ok" });
+      await Promise.all(busy);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const wait = post("/wait");
+      await vi.advanceTimersByTimeAsync(25_001);
+      const response = await wait;
+      expect(response.status).toBe(200);
+      const next = await response.json() as { id: string; user: string };
+      expect(next.user).toBe("queued");
+      await post(`/${next.id}/done`, { text: "finished" });
+      expect(await queued).toBe("finished");
+      expect(keepAlive).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a lost acknowledgement can be retried without counting or applying the answer twice", async () => {
+    const session = vi.fn();
+    const background = vi.fn();
+    const answer = streamMacClaude("sys", "finish", undefined, undefined, undefined,
+      { label: "One result", session: { key: "chat" }, onSession: session, onBackground: background });
+    const { id } = await (await post("/wait")).json() as { id: string };
+    const body = { text: "Ready", session_id: "saved", usage: { input: 2, output: 3 }, background: { id: "work-0044", tasks: ["Review"] } };
+    const finish = () => post(`/${id}/done`, body);
+    expect((await Promise.all([finish(), finish()])).map(r => r.status)).toEqual([200, 200]);
+    expect(await answer).toBe("Ready");
+    expect((await finish()).status).toBe(200);
+    expect(session).toHaveBeenCalledTimes(1);
+    expect(background).toHaveBeenCalledTimes(1);
+    expect(Object.values(await macUsageSince(Date.now() - 3_600_000)).map(h => h["One result"]).filter(Boolean)).toMatchObject([{ calls: 1, tokens: 5 }]);
+  });
+
+  it("Stop during the final text write cannot commit a late session or background work", async () => {
+    const stop = new AbortController();
+    const onSession = vi.fn();
+    let release!: () => void;
+    const text = new Promise<void>(resolve => { release = resolve; });
+    const answer = streamMacClaude("sys", "finish", stop.signal, () => text, undefined, { session: { key: "chat" }, onSession }).catch(e => e);
+    const { id } = await (await post("/wait")).json() as { id: string };
+    await post(`/${id}/text`, { text: "Writing" });
+    const pending = post(`/${id}/done`, { text: "Ready", session_id: "late" });
+    await new Promise(r => setTimeout(r, 5));
+    stop.abort();
+    release();
+    expect(await answer).toMatchObject({ kind: "stopped" });
+    expect((await pending).status).toBe(404);
+    expect(onSession).not.toHaveBeenCalled();
   });
 
   it("gives a busy Mac three minutes", () => {

@@ -374,7 +374,7 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
         }
     }
     // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
-    let waitsForJSON = folder && !req.asks && req.mcp == nil
+    let waitsForJSON = waitsForStructuredAnswer(req, folder: folder)
     let outcome: StreamOutcome<ClaudeStream>
     do {
         outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env, asks: req.asks),
@@ -425,7 +425,7 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     }
     let resume = chatSession(req) ? opts.resume : ""
     let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil, resume: resume, asks: req.asks, permissionMode: req.permissionMode), cwd: cwd,
-                                env: env, prompt: prompt, folder: folder,
+                                env: env, prompt: prompt, folder: waitsForStructuredAnswer(req, folder: folder),
                                 send: send, step: step, tmp: tmp, stream: GeminiStream(cwd: cwd.path),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     if outcome.killed {
@@ -476,7 +476,7 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     if let mcp { env[codexTokenEnv] = mcp.token }
     let resume = chatSession(req) ? opts.resume : ""
     let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "", resume: resume, asks: req.asks, permissionMode: req.permissionMode)
-    let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: prompt, folder: folder,
+    let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: prompt, folder: waitsForStructuredAnswer(req, folder: folder),
                                 send: send, step: step, tmp: tmp, stream: CodexStream(),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     if outcome.killed {
@@ -562,7 +562,7 @@ func museAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let stream = MuseStream(prompt: prompt, model: opts.model, effort: opts.effort, cwd: realPath(cwd.path))
     let outcome = try runStream(cli: cli, args: museArguments(tools: folder || req.web), cwd: cwd, env: driverEnv(base: ProcessInfo.processInfo.environment),
-                                prompt: stream.opening, folder: folder, send: send, step: step, tmp: tmp, stream: stream, held: true,
+                                prompt: stream.opening, folder: waitsForStructuredAnswer(req, folder: folder), send: send, step: step, tmp: tmp, stream: stream, held: true,
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     if outcome.killed {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(outcome.stream.seen), stopped: true)
@@ -573,6 +573,11 @@ func museAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
         throw ClaudeFailure(message: resultText(result), usage: usage)
     }
     return ClaudeAnswer(text: result["result"] as? String ?? "", usage: usage, session: "", state: "")
+}
+
+/// A chat can have a session folder and still stream ordinary progress before its final answer.
+private func waitsForStructuredAnswer(_ req: RelayRequest, folder: Bool) -> Bool {
+    folder && !req.chat && !req.asks && req.mcp == nil
 }
 
 /// An assistant chat's turn that keeps its session (the site marks it, with the chat as the key): the CLI reopens it next turn.

@@ -1218,6 +1218,10 @@ func codexUsage(_ total: [String: Any]) -> [String: Any] {
 struct CodexStream: RunStream {
     private(set) var text = ""
     private var done = false   // the last message is complete: a new message starts a new text
+    // A chat can send several progress messages before failing or losing the CLI.
+    // Only the current event format has turn boundaries. Older streams have no such marker.
+    private enum Turn { case legacy, running, completed, failed }
+    private var turn: Turn = .legacy
     private var error = ""
     private var total: [String: Any] = [:]
     /// the thread the run is in (thread.started), kept by Codex for a chat's next turn
@@ -1232,17 +1236,35 @@ struct CodexStream: RunStream {
             switch type {
             case "thread.started":
                 session = obj["thread_id"] as? String ?? session
+            case "turn.started":
+                turn = .running
             case "item.started", "item.updated", "item.completed":
                 let item = obj["item"] as? [String: Any] ?? [:]
-                guard item["type"] as? String == "agent_message", let said = nonEmpty(item["text"] as? String) else { return [] }
+                let kind = item["type"] as? String
+                // Send only fixed activity names. Commands, arguments, searches and results stay local.
+                if type == "item.started" {
+                    switch kind {
+                    case "command_execution": return [.step("Running a command")]
+                    case "web_search": return [.step("Searching the web")]
+                    case "file_change": return [.step("Editing files")]
+                    case "mcp_tool_call" where item["server"] as? String != "creator-toolset": return [.step("Using a tool")]
+                    default: break  // the app already reports its own tools
+                    }
+                }
+                if type == "item.completed", kind == "command_execution", let code = item["exit_code"] as? Int {
+                    return [.step(code == 0 ? "Command finished" : "Command failed")]
+                }
+                guard kind == "agent_message", let said = nonEmpty(item["text"] as? String) else { return [] }
                 text = said
                 done = true
                 return [.text(text)]
             case "turn.completed":
+                turn = .completed
                 total = obj["usage"] as? [String: Any] ?? total
             case "error":
                 error = nonEmpty(obj["message"] as? String) ?? error
             case "turn.failed":
+                turn = .failed
                 error = nonEmpty((obj["error"] as? [String: Any])?["message"] as? String) ?? error
             default:
                 break
@@ -1277,9 +1299,10 @@ struct CodexStream: RunStream {
     /// The run's result line, as the claude stream's: the answer, or the last error (or stderr) as the failure.
     func result(err: String) -> [String: Any] {
         let usage = codexUsage(total)
-        if !text.isEmpty { return ["is_error": false, "result": text, "usage": usage, "total_cost_usd": 0] }
+        if turn != .failed && turn != .running && !text.isEmpty { return ["is_error": false, "result": text, "usage": usage, "total_cost_usd": 0] }
         let tail = String(err.trimmingCharacters(in: .whitespacesAndNewlines).suffix(500))
-        let message = !error.isEmpty ? error : (tail.isEmpty ? "no answer" : tail)
+        let missing = turn == .running ? "the run ended before the answer was complete" : "no answer"
+        let message = !error.isEmpty ? error : (tail.isEmpty ? missing : tail)
         return ["is_error": true, "result": message, "usage": usage, "total_cost_usd": 0]
     }
 

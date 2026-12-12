@@ -647,6 +647,28 @@ describe("approvals: what the reply asks to do on the Mac", () => {
     expect((await viewOf(cookie)).messages.at(-1)!.approvals!.map((a) => a.status)).toEqual(["allowed", "denied"]);
   });
 
+  it("answered permission requests do not exhaust future prompts during one long turn", async () => {
+    const cookie = await cookieOf("ana");
+    const job = await start(cookie, "Review a long set of clips");
+    const { approvalFor, answerApproval, askConfirm } = await import("./assistant");
+    const reply = (await (await app.request("/api/assistant", { headers: { cookie } })).json() as import("../contracts/assistant").AssistantView).messages.at(-1)!;
+    try {
+      for (let i = 0; i < 201; i++) {
+        const id = `clip-${i}`;
+        expect(approvalFor("ana", reply.id, { id, tool: "Read", description: "Inspect a clip", detail: "", reason: "" })).toBe("waiting");
+        expect(answerApproval("ana", id, false)?.status).toBe("denied");
+      }
+      for (let i = 0; i < 11; i++) {
+        expect(askConfirm("ana", reply.id, "Use this take?", { tool: "tiny", args: { i } })).toBe(true);
+        const latest = await (await app.request("/api/assistant", { headers: { cookie } })).json() as import("../contracts/assistant").AssistantView;
+        const id = latest.messages.at(-1)!.confirms!.at(-1)!.id;
+        expect((await app.request(`/api/assistant/confirms/${id}`, { method: "POST", ...json({ yes: false }, { cookie }) })).status).toBe(200);
+      }
+    } finally {
+      await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Reviewed." }, device) });
+    }
+  });
+
   it("unanswered for 10 minutes is a no, and so is anything still waiting when the reply ends", async () => {
     const cookie = await cookieOf("ana");
     const job = await start(cookie, "Tidy my folder");

@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "../contracts/assistant";
+import { statusQuestion, type AssistantMessage } from "../contracts/assistant";
 
 /** Older computers sent the shell command, absolute path or search query as part of the step. */
 export function stepLabel(step: string): string {
@@ -14,13 +14,6 @@ export function stepLabel(step: string): string {
   }
   return step;
 }
-
-/** An unqualified status question is answered from this chat without starting a new run. */
-export const statusQuestion = (m: AssistantMessage) =>
-  m.role === "user" && !m.internal && !m.woke && !m.resumeOf &&
-  /^(?:status(?: update)?|progress(?: update)?|any updates?)\s*[?.!]*$/i.test(m.text.trim()) &&
-  !m.files?.length && !m.images?.length && !m.pasted?.length && !m.localFiles?.length &&
-  !m.clips?.length && !m.folders?.length && !m.adds?.length && !m.refs?.length && !m.quote;
 
 /** Only the latest request can be continued. A status check doesn't replace it. */
 export function latestJob(messages: AssistantMessage[]) {

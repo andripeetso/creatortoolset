@@ -662,6 +662,52 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(result["result"] as? String, "Your newest Workshop project is **Tiny Acrobatics 845230**.")
     }
 
+    func testReplyDeliveryWaitsForAcknowledgementAndRespectsStopAndRetiredRequests() {
+        var codes: [Int?] = [nil, 503, 429, nil, 200]
+        var pauses: [Int] = []
+        XCTAssertTrue(RelayRunner.deliverReply(stopped: { false }, pause: { pauses.append($0) }, post: { codes.removeFirst() }))
+        XCTAssertEqual(pauses, [1, 2, 4, 8])
+        for code in [401, 404] {
+            XCTAssertFalse(RelayRunner.deliverReply(stopped: { false }, pause: { _ in XCTFail("Retired request") }, post: { code }))
+        }
+        var stopped = false
+        XCTAssertFalse(RelayRunner.deliverReply(stopped: { stopped }, pause: { _ in stopped = true }, post: { nil }))
+    }
+
+    func testCodexTerminalFailureOverridesEarlierCommentary() {
+        let started = [
+            #"{"type":"turn.started"}"#,
+            #"{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"Checking the footage."}}"#,
+        ]
+        let failed = feedCodex(started + [#"{"type":"turn.failed","error":{"message":"Source unavailable"}}"#])
+        XCTAssertEqual(failed.text, "Checking the footage.")
+        XCTAssertEqual(failed.result(err: "")["is_error"] as? Bool, true)
+        XCTAssertEqual(failed.result(err: "")["result"] as? String, "Source unavailable")
+        XCTAssertEqual(feedCodex(started).result(err: "connection lost")["is_error"] as? Bool, true)
+        let recovered = feedCodex(started + [#"{"type":"error","message":"retrying"}"#, #"{"type":"turn.completed"}"#])
+        XCTAssertEqual(recovered.result(err: "")["is_error"] as? Bool, false)
+    }
+
+    func testCodexChatStreamsProgressAndSanitizedStepsWithASession() throws {
+        let cli = try stubStreamCLI("codex", [
+            #"{"type":"turn.started"}"#,
+            #"{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"Checking the footage."}}"#,
+            #"{"type":"item.started","item":{"id":"b","type":"command_execution","command":"cat private-path"}}"#,
+            #"{"type":"item.completed","item":{"id":"b","type":"command_execution","exit_code":0,"aggregated_output":"private output"}}"#,
+            #"{"type":"item.started","item":{"id":"c","type":"web_search","query":"private query"}}"#,
+            #"{"type":"item.completed","item":{"id":"d","type":"agent_message","text":"Checked."}}"#,
+            #"{"type":"turn.completed"}"#,
+        ])
+        let req = request(#"{"id":"chat","system":"Help edit","user":"Check the footage","driver":"codex","session":"edit","chat":true}"#)
+        var shown: [String] = []
+        var steps: [String] = []
+        let answer = try runAnswer(req, try requestOptions(req), cli: cli, work: temp(), send: { shown.append($0); return true },
+                                   step: { steps.append(RelayRunner.progressLabel($0)) })
+        XCTAssertEqual(answer.text, "Checked.")
+        XCTAssertEqual(shown.first, "Checking the footage.")
+        XCTAssertEqual(steps, ["Running a command", "Command finished", "Searching the web"])
+    }
+
     func testCodexFailureInTodaysEventsIsTheTurnsError() {
         let refused = #"{\"type\":\"error\",\"status\":400,\"error\":{\"message\":\"The 'no-such-model' model is not supported when using Codex with a ChatGPT account.\"}}"#
         let result = feedCodex([

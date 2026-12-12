@@ -140,8 +140,12 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
 
   it("keeps going through a long edit and consumes each completion once", async () => {
     const cookie = await cookieOf("rita");
-    const t = await sent(cookie, "Keep working on it");
-    await work(t.token, "tiny_resume", "c0");
+    const poll = claim();
+    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({
+      text: "Keep working on it", paths: ["/Volumes/Footage/Selects"],
+    }, { cookie }) })).status).toBe(202);
+    const t = await poll;
+    await work(`Bearer ${t.mcp.token}`, "tiny_resume", "c0");
     await finish(t.id);
     const before = appAsks(await messagesOf(cookie)).length;
     const chapters = 13;
@@ -151,6 +155,7 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
       const r = await claim();
       expect(r.user).toContain(RESUME_TEXT);
       expect(r.user).toContain("Keep working on it");
+      expect(r.user).toContain("/Volumes/Footage/Selects");
       if (i + 1 < chapters) await work(`Bearer ${r.mcp.token}`, "tiny_resume", `c${i + 1}`);
       await finish(r.id);
     }

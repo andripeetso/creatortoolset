@@ -194,6 +194,20 @@ describe("a restart of the server while the Mac writes a reply", () => {
     expect(await gus(after).replyIn(a)).toMatchObject({ status: "done", text: "Done in the old one." });
   });
 
+  it("a delayed progress save from the outgoing process cannot overwrite a delivered reply", async () => {
+    const before = await boot();
+    const editor = await person(before, "crossing");
+    await editor(before).send("Review the last shot");
+    const first = await editor(before).claim();
+    await before.devicesSaved();
+    const after = await boot();
+    // The old server has a one-second progress write queued when the new server gets the answer.
+    await editor(before).relay(first.id, "text", { text: "Still checking" });
+    await editor(after).relay(first.id, "done", { text: "Checked the last shot." });
+    await tick(1100);
+    expect(await editor(after).reply()).toMatchObject({ status: "done", text: "Checked the last shot." });
+  });
+
   it("a Mac that never posts again: a minute after boot the reply is taken up anyway, and a late answer still lands", async () => {
     const before = await boot();
     const hal = await person(before, "hal");
@@ -258,13 +272,14 @@ describe("a restart of the server while the Mac writes a reply", () => {
     try {
       await editor.send("Check the whole film");
       const first = await editor.claim();
-      await editor.checkpoint(first.mcp.token);
+      await editor.relay(first.id, "step", { label: "Running a command" });
       await vi.advanceTimersByTimeAsync(70_000);
       await tick();
       expect(await editor.reply()).toMatchObject({ status: "thinking", wait: { for: "computer" } });
       const next = await editor.claim();
       expect(next.user).toContain("Check the whole film");
-      expect(next.user).toContain("selects.csv row 4");
+      expect(next.user).toContain("Running a command");
+      expect(next.user).toContain("Check the jobs, files and deliveries");
       await editor.checkpoint(next.mcp.token);
       await vi.advanceTimersByTimeAsync(70_000);
       await tick();

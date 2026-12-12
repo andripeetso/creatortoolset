@@ -133,6 +133,20 @@ export interface AssistantMessage {
   task?: { id: string; name: string };
 }
 
+/** An unqualified status question is answered from this chat without starting a new run. */
+export const statusQuestion = (m: AssistantMessage) =>
+  m.role === "user" && !m.internal && !m.woke && !m.resumeOf &&
+  /^(?:status(?: update)?|progress(?: update)?|any updates?)\s*[?.!]*$/i.test(m.text.trim()) &&
+  !m.files?.length && !m.images?.length && !m.pasted?.length && !m.localFiles?.length &&
+  !m.clips?.length && !m.folders?.length && !m.adds?.length && !m.refs?.length && !m.quote;
+
+/** Locally answered status checks leave the active turn and its reset controls in place. */
+export function lastWorkMessage(messages: AssistantMessage[]): AssistantMessage | undefined {
+  let end = messages.length;
+  while (end >= 2 && messages[end - 1]?.role === "assistant" && messages[end - 1]?.status === "done" && statusQuestion(messages[end - 2]!)) end -= 2;
+  return messages[end - 1];
+}
+
 /**
  * One thing a reply started or opened, as a card in the chat (one per thing: the same id updates it). href is an app
  * path ("/workshop/sessions/<id>") or, for kind "link", a full URL. A running card may stay running after the reply

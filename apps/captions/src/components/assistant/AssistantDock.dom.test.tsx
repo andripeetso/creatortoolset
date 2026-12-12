@@ -39,8 +39,8 @@ afterEach(() => {
   persistChatBubble(true);
 });
 
-async function mountDock(last: object) {
-  const view = { id: "c", provider: "claude", aiName: "Claude Code", tools: true, messages: [{ id: "u", role: "user", text: "Hi", at: 1 }, last], past: [], pending: null, navigate: null };
+async function mountDock(last: object, extra: object[] = []) {
+  const view = { id: "c", provider: "claude", aiName: "Claude Code", tools: true, messages: [{ id: "u", role: "user", text: "Hi", at: 1 }, last, ...extra], past: [], pending: null, navigate: null };
   vi.stubGlobal("fetch", async (url: string) => (String(url) === "/api/assistant" ? Response.json(view) : new Response(null, { status: 404 })));
   useAuth.setState({ me: { username: "admin" } as never });
   root = createRoot(document.body.appendChild(document.createElement("div")));
@@ -638,4 +638,13 @@ it("forwards chat id and newly picked model when clicking Retry on a failed repl
     text: "Fix audio",
     ai: { instance: "codex", model: "gpt-6-luna", effort: "recommended" },
   });
+});
+
+it("leaves usage reset controls visible under a local status answer", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({ id: "work", role: "assistant", text: "Limit reached", status: "error", at: 2, limit: { until: Date.now() + 60_000, resume: true } }, [
+    { role: "user", id: "ask", text: "status?", at: 3 },
+    { role: "assistant", id: "state", status: "done", text: "Progress saved.", at: 4 },
+  ]);
+  expect(document.body.textContent).toContain("Cancel auto-resume");
 });

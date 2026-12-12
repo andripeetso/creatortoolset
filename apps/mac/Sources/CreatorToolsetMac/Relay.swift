@@ -633,6 +633,21 @@ final class RelayRunner {
         thread.start()
     }
 
+    /// Retry the same result until the server acknowledges it, retires the request, or the relay stops.
+    /// A dropped connection after an accepted POST is never a reason to repeat the work itself.
+    static func deliverReply(stopped: () -> Bool, pause: (Int) -> Void, post: () -> Int?) -> Bool {
+        var delay = 1
+        while !stopped() {
+            if let code = post() {
+                if (200..<300).contains(code) { return true }
+                if code < 500 && code != 408 && code != 429 { return false }
+            }
+            pause(delay)
+            delay = min(delay * 2, 8)
+        }
+        return false
+    }
+
     /// the Mac relay run(): one request, answered through the four routes.
     private func job(_ request: RelayRequest) {
         publish { $0.running += 1 }
@@ -641,6 +656,16 @@ final class RelayRunner {
         let base = "/api/devices/relay/\(req.id)"
         // The reply's end goes to the server once, and frees its slot. A run kept for work its AI left running
         // (LiveRun) tells it when the reply ends, long before the run itself does.
+        func deliver(_ route: String, _ body: [String: Any]) -> Bool {
+            let path = "\(base)/\(route)"
+            if request.timeoutMs == 0 {
+                return Self.deliverReply(stopped: { isStopped }, pause: sleepUnlessStopped) {
+                    try? api.call("POST", path, body, timeout: 15).status
+                }
+            }
+            guard let code = try? api.call("POST", path, body, tries: 4).status else { return false }
+            return (200..<300).contains(code)
+        }
         let told = NSLock()
         var reported = false
         var options: RelayOptions?
@@ -655,8 +680,16 @@ final class RelayRunner {
             case .success(let answer):
                 var body: [String: Any] = ["text": answer.text, "usage": answer.usage, "session_id": answer.session, "session_state": answer.state]
                 if let work = answer.background { body["background"] = work.body }
-                _ = try? api.call("POST", "\(base)/done", body, tries: 4)
-                publish { $0.running -= 1; $0.lastDone = options.map { self.doneLine($0, answer) } ?? $0.lastDone; $0.lastError = nil }
+                let accepted = deliver("done", body)
+                publish {
+                    $0.running -= 1
+                    if accepted {
+                        $0.lastDone = options.map { self.doneLine($0, answer) } ?? $0.lastDone
+                        $0.lastError = nil
+                    } else {
+                        $0.lastError = "Could not confirm delivery of the reply"
+                    }
+                }
             case .failure(let error):
                 let failure = error as? ClaudeFailure
                 let message = failure?.message ?? (error as? RelayError)?.message ?? error.localizedDescription
@@ -667,7 +700,7 @@ final class RelayRunner {
                 ]
                 if failure?.timedOut == true { body["timeout"] = true }
                 if let usage = failure?.usage { body["usage"] = usage }
-                _ = try? api.call("POST", "\(base)/fail", body, tries: 4)
+                _ = deliver("fail", body)
                 publish { $0.running -= 1; $0.lastError = message }
             }
         }
@@ -748,7 +781,10 @@ final class RelayRunner {
 
     /// Tool arguments belong to the permission question. Progress is kept in the chat history.
     static func progressLabel(_ label: String) -> String {
-        if label == "Thinking" { return label }
+        switch label {
+        case "Thinking", "Running a command", "Command finished", "Command failed", "Searching the web", "Editing files": return label
+        default: break
+        }
         if label.hasPrefix("Command:") { return "Running a command" }
         if label.hasPrefix("Read http") { return "Reading a page" }
         if label.hasPrefix("Read ") { return "Reading a file" }

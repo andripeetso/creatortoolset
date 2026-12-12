@@ -136,6 +136,22 @@ describe("a reply a usage limit stopped", () => {
     expect((await p.chats())[0]!.limited).toBeUndefined();
   });
 
+  it("status checks keep the reset timer, controls and original brief, including after a restart", async () => {
+    const p = await person("statuscheck");
+    const v = await limited(p, gateway("1s"));
+    await p.send("status?");
+    await p.send("Any updates?");
+    expect((await p.chats())[0]?.limited).toBe(true);
+    expect((await p.limit(v.id, false)).status).toBe(200);
+    expect((await p.limit(v.id, true)).status).toBe(200);
+    resumeFromDisk();
+    const next = await p.claim();
+    expect(next.user).toContain(CONTINUE);
+    expect(next.user).toContain("How should a launch post look?");
+    await p.answer(next.id, "Ready.");
+    expect((await ended(p)).messages.at(-1)?.text).toBe("Ready.");
+  });
+
   it("anything said in the chat meanwhile ends the wait", async () => {
     const p = await person("ute");
     await limited(p, gateway("1s"));
