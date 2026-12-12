@@ -94,7 +94,10 @@ html.mac-app [data-titlebar] :is([data-project-switcher], [data-default-ai] butt
 html.mac-app [data-titlebar] :is([data-project-switcher], [data-default-ai] button, [data-user-menu] button, [data-plan-pill], [data-activity]):is(:hover, [data-state="open"]) {
   background: hsl(var(--foreground) / .075);
 }
-html.mac-app [data-titlebar] [data-project-switcher] { max-width: 10.5rem; }
+/* Reserve room for the tool, then let the project title fill what's left after the workspace name. */
+html.mac-app [data-page-title]:not(:empty):has(+ [data-bar-actions] > [data-project-switcher]) { flex-basis: 8rem; }
+html.mac-app [data-bar-actions]:has(> [data-project-switcher]) { flex-shrink: 1; }
+html.mac-app [data-bar-actions] > [data-project-switcher] { min-width: 0; max-width: none; }
 html.mac-app [data-titlebar] [data-user-menu] button { gap: .25rem; padding-inline: .375rem; }
 html.mac-app [data-titlebar] [data-user-menu] button > .truncate { display: none; }
 html.mac-app [data-titlebar] [data-user-menu] button > :first-child {
@@ -111,7 +114,6 @@ html.mac-app[data-chat-mode] main [data-bar-actions] { max-width: 100%; flex-wra
   html.mac-app [data-titlebar] [data-default-ai] button:has(> svg:first-child) > .truncate,
   html.mac-app [data-titlebar] [data-activity] .truncate,
   html.mac-app [data-bar-actions] kbd { display: none; }
-  html.mac-app [data-titlebar] [data-project-switcher] { max-width: 8.75rem; }
 }
 @container titlebar (max-width: 62rem) {
   html.mac-app [data-bar-actions] > [data-project-switcher]:not(:first-child) > svg:first-child { display: block; }
@@ -126,7 +128,6 @@ html.mac-app[data-chat-mode] main [data-bar-actions] { max-width: 100%; flex-wra
   }
 }
 @container titlebar (max-width: 56rem) {
-  html.mac-app [data-titlebar] [data-project-switcher] { max-width: 7rem; }
   html.mac-app [data-titlebar] [data-user-menu] button > svg,
   html.mac-app [data-titlebar] [data-default-ai] button:has(> svg:first-child) > svg:last-child { display: none; }
   html.mac-app [data-bar-actions] { gap: .25rem; }
