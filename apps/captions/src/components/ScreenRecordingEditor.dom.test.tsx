@@ -54,11 +54,12 @@ it("offers the edit and originals under one Export button, then confirms only th
   }
 });
 
-it("keeps a failed recording export below the Mac toolbar and lets the user dismiss it", async () => {
+it("shows load and export warnings below the Mac toolbar and lets the user dismiss them", async () => {
   const slot = document.createElement("header");
   const host = document.createElement("div");
   const root = createRoot(host);
   const href = "/record/one";
+  const warning = "Could not load the saved edits. Key presses are hidden.";
   const meta = { name: "Recording", duration: 10, width: 1280, height: 720 };
   try {
     await act(async () => root.render(
@@ -68,11 +69,13 @@ it("keeps a failed recording export below the Mac toolbar and lets the user dism
           name: meta.name, url: "blob:recording", cameraUrl: null, saveLook() {},
           load: async () => ({
             events: { ...meta, v: 1, moves: [], clicks: [], dead: { inset: [0, 0, 0, 0], radius: 0 } },
-            look: null,
+            look: { keyboard: "off" }, warning,
           }),
         }}
       />,
     ));
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(warning);
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Dismiss error"]')!.click());
     const message = "Could not export the recording because its video format is unsupported";
     await act(async () => useScreenExport.setState({ error: { href, message } }));
     expect(slot.textContent).toContain("Export");

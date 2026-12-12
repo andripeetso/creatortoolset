@@ -15,7 +15,7 @@ export type ScreenSource = {
   cameraFile?: Blob;
   name: string;
   /** The pointer log and the saved look (null until the look is first saved). */
-  load(): Promise<{ events: ScreenEvents | null; look: ScreenLook | null }>;
+  load(): Promise<{ events: ScreenEvents | null; look: Partial<ScreenLook> | null; warning?: string }>;
   /** Keeps the look. The caller debounces. */
   saveLook(look: ScreenLook): void;
   /** The address of the recording's cursor image `i` (events.cursors), where the recording keeps them (a local recording). */
@@ -53,11 +53,31 @@ export function localSource(rec: LocalRecording): ScreenSource {
         if (!r.ok) throw new Error("This recording's pointer log is missing");
         return r.json() as Promise<ScreenEvents>;
       });
-      if (rec.keys) events.keys = await fetch(file("screen-keys.json")).then((r) => r.json()).then(readKeyBadges).catch(() => []);
-      const look = await fetch(file("screen-look.json"))
-        .then((r) => (r.ok ? (r.json() as Promise<ScreenLook>) : null))
-        .catch(() => null);
-      return { events, look };
+      let warning: string | undefined;
+      if (rec.keys) {
+        try {
+          const keys = await fetch(file("screen-keys.json"));
+          if (!keys.ok) throw new Error();
+          events.keys = readKeyBadges(await keys.json());
+          if (!events.keys.length) throw new Error();
+        } catch {
+          events.keys = [];
+          warning = "Could not load the recorded key presses. Reopen the recording to try again.";
+        }
+      }
+      try {
+        const response = await fetch(file("screen-look.json"));
+        if (response.status === 404) return { events, look: null, warning };
+        if (!response.ok) throw new Error();
+        const look = await response.json() as Partial<ScreenLook> | null;
+        if (!look || typeof look !== "object" || Array.isArray(look) ||
+            (look.keyboard !== undefined && !["off", "shortcuts", "all"].includes(look.keyboard))) throw new Error();
+        return { events, look, warning };
+      } catch {
+        // A saved edit can hide typing. Only a new recording should get the original display by default.
+        if (rec.keys) return { events, look: { keyboard: "off" }, warning: "Could not load the saved edits. Key presses are hidden. Reopen the recording to try again." };
+        return { events, look: null };
+      }
     },
     saveLook: (look) => postToApp(`record-look:${rec.id}:${JSON.stringify(look)}`),
     faces,
@@ -102,7 +122,6 @@ export async function openLocalRecording(rec: LocalRecording): Promise<ScreenSou
         throw new Error("This recording's pointer log is missing");
       });
       const events = JSON.parse(await log.text()) as ScreenEvents;
-      if (rec.keys) events.keys = await readLocalFile(file("screen-keys.json")).then((b) => b.text()).then(JSON.parse).then(readKeyBadges).catch(() => []);
       const look = await readLocalFile(file("screen-look.json")).then(
         async (b) => JSON.parse(await b.text()) as ScreenLook,
         () => null,

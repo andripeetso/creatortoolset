@@ -11,15 +11,19 @@ enum RecordKeys: String, CaseIterable {
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     }
 
+    /// Option can type symbols and accents. Identify those presses without reading the character.
+    static func isTyping(code: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        flags.isDisjoint(with: [.command, .control]) && (Int(code) == kVK_Space || Shortcut.named[Int(code)] == nil)
+    }
+
     /// One visible keycap per physical press. Use the keyboard layout's key name, never composed text,
     /// pasted contents, or the contents of the focused field. A shortcut includes its modifiers.
     func badge(code: UInt16, flags: NSEvent.ModifierFlags, character: @autoclosure () -> String?, repeated: Bool,
                secure: Bool, stop: Shortcut?) -> KeyBadge? {
         guard self != .off, !secure, !repeated else { return nil }
-        let special = Shortcut.named[Int(code)]
-        let typing = flags.intersection([.command, .control, .option]).isEmpty && (special == nil || Int(code) == kVK_Space)
+        let typing = Self.isTyping(code: code, flags: flags)
         guard !typing || self == .all else { return nil }
-        let key = special ?? character().flatMap { text in
+        let key = Shortcut.named[Int(code)] ?? character().flatMap { text in
             text.count == 1 && !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .privateUse })
                 ? text.uppercased() : nil
         }
@@ -65,19 +69,36 @@ struct RecordedFocus {
     let rect: CGRect
     let windowID: CGWindowID?
 
-    @MainActor func containsFrontWindow() -> Bool {
+    @MainActor func containsFrontWindow(typing: Bool) -> Bool {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
-        return includes(pid: pid, windows: windows)
+        return includes(pid: pid, windows: windows, typing: typing) {
+            let focus = FocusSnapshot.capture()
+            guard !focus.isSecure, let field = focus.element?.ref else { return nil }
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(field, &owner) == .success, owner == pid else { return nil }
+            var position: CFTypeRef?, size: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(field, kAXPositionAttribute as CFString, &position) == .success,
+                  AXUIElementCopyAttributeValue(field, kAXSizeAttribute as CFString, &size) == .success,
+                  let position, CFGetTypeID(position) == AXValueGetTypeID(),
+                  let size, CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+            var origin = CGPoint.zero, extent = CGSize.zero
+            guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+                  AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
+            return CGRect(origin: origin, size: extent)
+        }
     }
 
-    func includes(pid: pid_t, windows: [[String: Any]]) -> Bool {
+    func includes(pid: pid_t, windows: [[String: Any]], typing: Bool, focusedFrame: () -> CGRect? = { nil }) -> Bool {
         guard let front = windows.first(where: {
             ($0[kCGWindowOwnerPID as String] as? pid_t) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
         }) else { return false }
         if let windowID { return front[kCGWindowNumber as String] as? CGWindowID == windowID }
         guard let bounds = front[kCGWindowBounds as String] as? NSDictionary,
-              let frame = CGRect(dictionaryRepresentation: bounds) else { return false }
-        return rect.intersects(frame)
+              let frame = CGRect(dictionaryRepresentation: bounds), rect.intersects(frame) else { return false }
+        // A window can straddle the crop or two displays. Only include typing we can place inside the picture.
+        if !typing || rect.contains(frame) { return true }
+        guard let field = focusedFrame(), !field.isEmpty else { return false }
+        return rect.contains(field)
     }
 }

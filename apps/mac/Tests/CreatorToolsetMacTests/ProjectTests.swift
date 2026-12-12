@@ -127,6 +127,38 @@ final class ProjectTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: project.lookURL.path))
     }
 
+    func testAnOptionalKeyWriteFailureStillLetsTheRecordingFinish() throws {
+        var project = try LocalProject.create(in: root, at: Date())
+        var events = ScreenEvents()
+        events.keys = [KeyBadge(t: 1, label: "⌘C", typing: false)]
+        try FileManager.default.createDirectory(at: project.keysURL, withIntermediateDirectories: false)
+        XCTAssertFalse(try project.writeEvents(events))
+        try project.markReady(durationMs: 2000, width: 640, height: 360, tracks: [], camera: false)
+        XCTAssertEqual(ProjectStore.list(root: root).first?.id, project.id)
+        XCTAssertNil(try JSONDecoder().decode(ScreenEvents.self, from: Data(contentsOf: project.eventsURL)).keys)
+        try FileManager.default.removeItem(at: project.eventsURL)
+        try FileManager.default.createDirectory(at: project.eventsURL, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try project.writeEvents(events))
+    }
+
+    @MainActor
+    func testOnlyMissingLookReturnsNotFound() throws {
+        let project = try LocalProject.create(in: root, at: Date())
+        let scheme = ProjectScheme(root: { self.root })
+        func status() -> Int {
+            let url = ProjectScheme.url(projectID: project.id, file: "screen-look.json")
+            let task = WrittenTask(url, expectation(description: "look"))
+            scheme.live[ObjectIdentifier(task)] = task
+            scheme.serve(url, method: "GET", range: nil, root: root, granted: [], cache: nil, task: task)
+            wait(for: [task.done], timeout: 1)
+            return task.status
+        }
+        XCTAssertEqual(status(), 404)
+        try project.writeLook(Data(#"{"keyboard":"off"}"#.utf8))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: project.lookURL.path)
+        XCTAssertEqual(status(), 500)
+    }
+
     func testListNewestFirst() throws {
         var older = try LocalProject.create(in: root, at: Date(timeIntervalSince1970: 1_800_000_000))
         var newer = try LocalProject.create(in: root, at: Date(timeIntervalSince1970: 1_800_000_060))

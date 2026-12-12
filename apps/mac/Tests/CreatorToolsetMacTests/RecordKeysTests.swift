@@ -15,6 +15,10 @@ final class RecordKeysTests: XCTestCase {
         XCTAssertNil(press(.shortcuts, kVK_Space, " "))
         XCTAssertEqual(press(.shortcuts, kVK_ANSI_Z, "z", [.command, .shift]), KeyBadge(label: "⇧⌘Z", typing: false))
         XCTAssertEqual(press(.shortcuts, kVK_LeftArrow, nil, .option)?.label, "⌥←")
+        XCTAssertNil(press(.shortcuts, kVK_ANSI_E, "e", .option))
+        XCTAssertNil(press(.shortcuts, kVK_ANSI_2, "2", [.option, .shift]))
+        XCTAssertEqual(press(.all, kVK_ANSI_E, "e", .option), KeyBadge(label: "⌥E", typing: true))
+        XCTAssertEqual(press(.shortcuts, kVK_ANSI_E, "e", [.command, .option])?.label, "⌥⌘E")
         XCTAssertEqual(press(.shortcuts, kVK_F12)?.label, "F12")
         XCTAssertEqual(press(.shortcuts, kVK_Return)?.label, "↩")
         XCTAssertEqual(press(.all, kVK_ANSI_A, "a"), KeyBadge(label: "A", typing: true))
@@ -52,15 +56,24 @@ final class RecordKeysTests: XCTestCase {
         }
         let target = info(12, rect), other = info(13, rect.offsetBy(dx: 1000, dy: 0))
         for focus in [window, area] {
-            XCTAssertTrue(focus.includes(pid: 9, windows: [target, other]))
-            XCTAssertFalse(focus.includes(pid: 9, windows: [other, target]))
-            XCTAssertFalse(focus.includes(pid: 10, windows: [target]))
+            XCTAssertTrue(focus.includes(pid: 9, windows: [target, other], typing: true))
+            XCTAssertFalse(focus.includes(pid: 9, windows: [other, target], typing: true))
+            XCTAssertFalse(focus.includes(pid: 10, windows: [target], typing: true))
         }
+        let sliver = info(13, rect.offsetBy(dx: 799, dy: 0))
+        XCTAssertFalse(area.includes(pid: 9, windows: [sliver], typing: true) { CGRect(x: 10, y: 5, width: 100, height: 20) })
+        let partial = info(13, rect.offsetBy(dx: 400, dy: 0))
+        XCTAssertFalse(area.includes(pid: 9, windows: [partial], typing: true))
+        XCTAssertFalse(area.includes(pid: 9, windows: [partial], typing: true) { CGRect(x: -99, y: 5, width: 100, height: 20) })
+        XCTAssertTrue(area.includes(pid: 9, windows: [partial], typing: true) { CGRect(x: -100, y: 5, width: 100, height: 20) })
+        XCTAssertTrue(area.includes(pid: 9, windows: [partial], typing: false))
     }
 
     func testShortcutsModeDoesNotReadOrdinaryCharacters() {
         func unwanted() -> String { XCTFail("Reading a typing key"); return "x" }
         XCTAssertNil(RecordKeys.shortcuts.badge(code: UInt16(kVK_ANSI_X), flags: [], character: unwanted(),
+                                               repeated: false, secure: false, stop: nil))
+        XCTAssertNil(RecordKeys.shortcuts.badge(code: UInt16(kVK_ANSI_E), flags: .option, character: unwanted(),
                                                repeated: false, secure: false, stop: nil))
     }
 
@@ -71,10 +84,10 @@ final class RecordKeysTests: XCTestCase {
         let project = try LocalProject.create(in: dir, at: Date())
         var events = ScreenEvents()
         events.clicks = [[0.1, 0.25, 0.75]]
-        try project.writeEvents(events)
+        XCTAssertTrue(try project.writeEvents(events))
         XCTAssertEqual(project.listing["keys"] as? Bool, false)
         events.keys = [KeyBadge(t: 1.235, label: "⌘Z", typing: false)]
-        try project.writeEvents(events)
+        XCTAssertTrue(try project.writeEvents(events))
         XCTAssertEqual(project.listing["keys"] as? Bool, true)
         XCTAssertEqual(try JSONDecoder().decode([KeyBadge].self, from: Data(contentsOf: project.keysURL)), events.keys)
         let shared = try JSONDecoder().decode(ScreenEvents.self, from: Data(contentsOf: project.eventsURL))

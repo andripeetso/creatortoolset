@@ -368,8 +368,15 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                         only: Passed? = nil, keep: String? = nil, gen: UInt64 = ProjectScheme.currentGateGeneration, headOnly: Bool = false) -> Bool {
         guard isLive(task) else { return true }
         var info = stat()
-        guard let handle = try? FileHandle(forReadingFrom: file), fstat(handle.fileDescriptor, &info) == 0 else {
-            if only == nil { reply(task, url, 404) }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: file)
+            guard fstat(handle.fileDescriptor, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+        } catch {
+            // Only a missing look means the editor can use the original keyboard display settings.
+            let code = (error as? CocoaError)?.code
+            let missing = code == .fileNoSuchFile || code == .fileReadNoSuchFile
+            if only == nil { reply(task, url, file.lastPathComponent == "screen-look.json" && !missing ? 500 : 404) }
             return only == nil
         }
         var handedOff = false

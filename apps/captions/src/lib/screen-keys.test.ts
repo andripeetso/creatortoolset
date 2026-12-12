@@ -38,6 +38,12 @@ describe("key badges", () => {
     expect(visibleKeys(keys, { cuts: [{ start: 1, end: 1.25 }] }, 1.25)).toEqual([letter]);
   });
 
+  it("keeps sub-millisecond presses on the correct side of the cut", () => {
+    const presses = [1.9996, 2, 2.0004].map((t) => ({ ...letter, t }));
+    expect(visibleKeys(presses, { cuts: [{ start: 1, end: 2 }] }, 2.1)).toEqual(presses.slice(1));
+    expect(visibleKeys(presses, { trim: { start: 2, end: 3 } }, 2.1)).toEqual(presses.slice(1));
+  });
+
   it("restores display choices and keeps the size and duration in range", () => {
     const saved = { keyboard: "shortcuts", keyPosition: "top", keySize: 5, keyDuration: -1 } as const;
     expect(normalizeLook(saved, events, 4)).toMatchObject({ ...saved, keySize: 2, keyDuration: 0.5 });
@@ -64,14 +70,55 @@ describe("key badges", () => {
 describe("opening a local take", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  const rec = { id: "demo", name: "Demo", createdAt: 1, durationMs: 4000, width: 1280, height: 720, camera: false };
+  const withKeys = localSource({ ...rec, keys: true });
+
+  function files(look: () => Response, badges = () => Response.json(keys)) {
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.endsWith("screen-look.json") ? look() : url.endsWith("screen-keys.json") ? badges() : Response.json({ ...events, keys: undefined }),
+    );
+  }
+
   it("loads the separate key file only for recordings with badges", async () => {
-    const rec = { id: "demo", name: "Demo", createdAt: 1, durationMs: 4000, width: 1280, height: 720, camera: false };
     const fetch = vi.fn(async (url: string) => Response.json(
       url.endsWith("screen-keys.json") ? keys : url.endsWith("screen-events.json") ? { ...events, keys: undefined } : null,
     ));
     vi.stubGlobal("fetch", fetch);
     expect((await localSource(rec).load()).events?.keys).toBeUndefined();
     expect(fetch).not.toHaveBeenCalledWith("ctlocal://demo/screen-keys.json");
-    expect((await localSource({ ...rec, keys: true }).load()).events?.keys).toEqual(keys);
+    expect((await withKeys.load()).events?.keys).toEqual(keys);
+  });
+
+  it("uses the recorded keys on a first open and respects saved choices", async () => {
+    files(() => new Response(null, { status: 404 }));
+    expect(await withKeys.load()).toMatchObject({ look: null, events: { keys }, warning: undefined });
+    files(() => Response.json({ keyboard: "shortcuts" }));
+    const loaded = await withKeys.load();
+    expect(visibleKeys(keys, normalizeLook(loaded.look, events, 4), 1.5)).toEqual([shortcut]);
+    expect(loaded.warning).toBeUndefined();
+  });
+
+  it("hides keys and warns if the saved edit is unreadable", async () => {
+    for (const failure of [
+      () => { throw new Error("Read interrupted"); },
+      () => new Response(null, { status: 500 }),
+      () => new Response("{"),
+      () => Response.json(null),
+      () => Response.json({ keyboard: "unknown" }),
+    ]) {
+      files(failure);
+      const loaded = await withKeys.load();
+      expect(loaded.warning).toContain("Key presses are hidden");
+      expect(loaded.events?.keys).toEqual(keys);
+      expect(visibleKeys(keys, normalizeLook(loaded.look, events, 4), 1.5)).toEqual([]);
+    }
+  });
+
+  it("keeps saved edits and warns when only the keys failed to load", async () => {
+    files(() => Response.json({ keyboard: "off", padding: 0.1 }), () => new Response(null, { status: 500 }));
+    const loaded = await withKeys.load();
+    expect(loaded.warning).toContain("Could not load the recorded key presses");
+    expect(loaded.look).toEqual({ keyboard: "off", padding: 0.1 });
+    expect(loaded.events?.keys).toEqual([]);
   });
 });

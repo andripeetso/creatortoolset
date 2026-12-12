@@ -298,11 +298,15 @@ final class RecorderTests: XCTestCase {
         capture.showKey(key, at: host.seconds - 1)
         capture.queue.sync { capture.take(first, .picture) }
         capture.showKey(key, at: host.seconds + 0.125)
+        capture.showKey(key, at: host.seconds + 0.1996)
         capture.pause()
         capture.showKey(key, at: host.seconds + 0.25)
         capture.resume()
         let events = await withCheckedContinuation { done in capture.eventsSoFar { done.resume(returning: $0) } }
-        XCTAssertEqual(events.keys, [KeyBadge(t: 0.125, label: "⌘K", typing: false)])
+        let badges = try XCTUnwrap(events.keys)
+        XCTAssertEqual(badges.map(\.label), ["⌘K", "⌘K"])
+        XCTAssertEqual(try XCTUnwrap(badges.first?.t), 0.125, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(badges.last?.t), 0.1996, accuracy: 0.000001)
         capture.cancel()
         capture.queue.sync {}
     }

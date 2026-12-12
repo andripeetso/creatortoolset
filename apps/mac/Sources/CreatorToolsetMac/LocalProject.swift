@@ -91,13 +91,17 @@ struct LocalProject {
     }
 
     /// The original recording sent to Review and Save the streams both use eventsURL. Keycaps stay in
-    /// this local project. Only exporting the edited picture shows them elsewhere.
-    func writeEvents(_ events: ScreenEvents) throws {
+    /// this local project. A failed optional key save must still let the recording become ready.
+    func writeEvents(_ events: ScreenEvents) throws -> Bool {
         var pointer = events
         pointer.keys = nil
         try writeEvents(JSONEncoder().encode(pointer))
-        if let keys = events.keys, !keys.isEmpty {
+        guard let keys = events.keys, !keys.isEmpty else { return true }
+        do {
             try JSONEncoder().encode(keys).write(to: keysURL, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 

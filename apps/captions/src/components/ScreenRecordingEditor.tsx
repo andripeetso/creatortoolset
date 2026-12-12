@@ -224,13 +224,14 @@ export function ScreenRecordingEditor({
   const player = usePlayer({ url: source.url, cameraUrl: source.cameraUrl, look, events, path, duration: meta.duration, width, height, faces: follower, cursors: cursorImages });
   // a recording filed without its length (one that stopped early) takes it from the file
   const duration = meta.duration > 0 ? meta.duration : player.mediaDuration;
-  const loaded = useRef<{ events: ScreenEvents; look: ScreenLook | null } | null>(null);
+  const loaded = useRef<{ events: ScreenEvents; look: Partial<ScreenLook> | null } | null>(null);
 
   useEffect(() => {
     sourceRef.current
       .load()
-      .then(({ events, look }) => {
+      .then(({ events, look, warning }) => {
         if (!events) throw new Error("This recording has no pointer log");
+        if (warning) setError(warning);
         loaded.current = { events, look };
         setEvents(events);
         // a window's recording has black corners: read them from a frame, so they are drawn see-through

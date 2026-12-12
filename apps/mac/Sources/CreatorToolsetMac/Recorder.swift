@@ -462,7 +462,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
         queue.async {
             guard self.pausedAt == nil, let offset = self.offset, now >= offset else { return }
             var key = badge
-            key.t = ((now - offset).seconds * 1000).rounded() / 1000
+            // Rounding up can move a press from a deleted section into the next kept frame.
+            key.t = (now - offset).seconds
             if self.events.keys == nil { self.events.keys = [] }
             self.events.keys?.append(key)
         }
@@ -860,7 +861,7 @@ final class Recorder: ObservableObject {
             phone = nil   // the recording has its session now, and stops it
             if let feed { watchPointer(capture, rect: feed.rect, windowID: feed.windowID, folder: project.folder) }   // a device has no pointer
             saver = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
-                capture.eventsSoFar { events in try? project.writeEvents(events) }
+                capture.eventsSoFar { events in _ = try? project.writeEvents(events) }
             }
             banked = 0
             runFrom = Date()
@@ -984,8 +985,10 @@ final class Recorder: ObservableObject {
         let show = { [weak self, weak capture] (event: NSEvent) in
             guard let self, let capture, self.capture === capture, self.phase == .recording, self.keyMode != .off else { return }
             let secure = IsSecureEventInputEnabled()
-            guard !secure, !self.ownWindows().contains(where: { $0 === event.window }),
-                  focus.containsFrontWindow() else {
+            let typing = event.type == .keyDown && RecordKeys.isTyping(code: event.keyCode, flags: event.modifierFlags)
+            guard !secure, !typing || self.keyMode == .all,
+                  !self.ownWindows().contains(where: { $0 === event.window }),
+                  focus.containsFrontWindow(typing: typing) else {
                 self.modifiers = ModifierBadge()
                 return
             }
@@ -1082,7 +1085,7 @@ final class Recorder: ObservableObject {
                         hasCamera = false
                     }
                 }
-                try project.writeEvents(events)
+                let keysSaved = try project.writeEvents(events)
                 let duration = try await AVURLAsset(url: project.screenURL).load(.duration)
                 if project.workspace == nil { project.workspace = setup.workspace }
                 try project.markReady(durationMs: Int(duration.seconds * 1000), width: events.width, height: events.height,
@@ -1093,6 +1096,9 @@ final class Recorder: ObservableObject {
                 finish()
                 onRecordingsChanged?()
                 showPreview(project, on: screen, near: near)
+                if !keysSaved {
+                    alert("Recording saved", "Could not save all the key presses. The video is available in Screen Recordings.")
+                }
                 if let early {
                     alert("The recording stopped early", "The first \(clockText(duration.seconds)) are kept.\n\n\(early.localizedDescription)")
                 }
