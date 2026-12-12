@@ -106,7 +106,7 @@ struct RelayRequest {
     /// Claude Code `--permission-mode` for an assistant turn (`"manual"`, `"auto"`, or `"bypassPermissions"`).
     /// Non-manual modes are honored only when this Mac has granted chat-approval consent (effectivePermissionMode).
     var permissionMode: String
-    /// Optional server-side turn timeout in milliseconds (e.g. 60 min for assistant tool runs). Nil uses default watchdogs.
+    /// Turn duration in milliseconds. Zero leaves only the liveness watchdogs. Nil uses defaults.
     let timeoutMs: Int?
     /// The assistant's own folder on this Mac for this server (assistantFolder), set by the runner when `asks`.
     var workdir: URL?
@@ -147,7 +147,7 @@ struct RelayRequest {
         let rawMode = obj["permissionMode"] as? String ?? "manual"
         permissionMode = asks && claudePermissionModes.contains(rawMode) ? rawMode : "manual"
         let rawTimeout = (obj["timeoutMs"] as? NSNumber)?.intValue
-        timeoutMs = rawTimeout.flatMap { $0 > 0 ? $0 : nil }
+        timeoutMs = rawTimeout.flatMap { $0 >= 0 ? $0 : nil }
     }
 
     /// The id of a request this Mac can't read as JSON, from its first characters (the site writes `{"id":"…"` first),

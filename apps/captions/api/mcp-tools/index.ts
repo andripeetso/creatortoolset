@@ -158,6 +158,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   present_edit_plan: "core",
   ask_folder: "core",
   chat_history: "core",
+  work_checkpoint: "core",
 
   // designs
   design_get: "designs",

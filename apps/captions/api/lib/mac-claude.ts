@@ -84,6 +84,7 @@ export interface MacOpts {
     mode?: string; };
   /** Each tool call as Claude makes it ("Searched the web: …", "Read my-posts/INDEX.md"). */
   onStep?: (label: string) => void;
+  onHeartbeat?: () => void;
   /** A Workshop session's folder, kept on the Mac with its Claude session, or an assistant chat's session (any CLI the Mac
    * keeps one for: keepsSessions). resume = that session's id from the last turn (a "gone" failure when the Mac no longer
    * has it: the caller runs the turn again without it); fork = reopen it as a new session, the original left as it was;
@@ -112,7 +113,7 @@ export interface MacOpts {
   permissionMode?: "manual" | "auto" | "bypassPermissions";
   /** The caller can take this answer up again after a restart of the server: what it needs for that (onAdopt). */
   keep?: Kept;
-  /** Max time the CLI may run after being claimed (defaults to TOTAL_MS = 20 min). */
+  /** Max time after claim. Zero disables the total deadline while keeping liveness checks. */
   timeoutMs?: number;
   /** When true, do not record a failing call outcome in provider checks (used on intermediate failover attempts). */
   skipFailOutcome?: boolean;
@@ -286,7 +287,7 @@ export async function macUsageLines(since: number): Promise<UsageLine[]> {
 }
 
 /** Why an answer from the Mac did not come, so callers can tell a Stop from a limit from a Mac that never picked up. */
-export type MacErrorKind = "unclaimed" | "stopped" | "timeout" | "limit" | "failed" | "gone";
+export type MacErrorKind = "disconnected" | "unclaimed" | "stopped" | "timeout" | "limit" | "failed" | "gone";
 /** The kinds a caller may move to the next provider of the same scope: the Mac never picked the request up, or Claude's usage limit turned it away. Any other kind means Claude already had it: a Stop, timeout or failure is reported, never swapped. */
 export const MAC_MISS = new Set<MacErrorKind>(["unclaimed", "limit"]);
 
@@ -320,6 +321,7 @@ interface Req {
   /** the workspace its usage counts under, read when it was asked (the answer arrives in the computer's own request) */
   workspace?: string;
   onStep?: (label: string) => void;
+  onHeartbeat?: () => void;
   session?: MacOpts["session"];
   mcp?: MacOpts["mcp"];
   onAsk?: MacOpts["onAsk"];
@@ -328,7 +330,7 @@ interface Req {
   timeoutMs?: number;
   skipFailOutcome?: boolean;
   claimed: boolean;
-  /** when the 20-minute clock started; moved on by the time a permission question waits for a person (/:id/ask) */
+  /** start of the optional deadline, adjusted for time spent waiting for permission (/:id/ask) */
   claimedAt: number;
   /** the last post was an ask answered "waiting" at this time */
   waitedAt?: number;
@@ -343,6 +345,10 @@ interface Req {
 
 const reqs = new Map<string, Req>();
 /** the polls waiting for a request, each for its device; `step` asks again whether the hint is due (a poll that listed editor kinds) */
+/** A relay poll means this computer can take queued assistant work again. */
+let relayReady: ((device: string) => void) | undefined;
+export const onRelayReady = (fn: (device: string) => void): void => void (relayReady = fn);
+
 let waiters: Array<{ device: string; fn: (r: Req | DeviceHint | null) => void; step?: () => Promise<DeviceHint | null> }> = [];
 const reportRefreshes = new Map<string, { id: string; queued: boolean; done: Promise<boolean>; finish: (received: boolean) => void }>();
 
@@ -464,10 +470,7 @@ function readOpen(id: string): Saved | null {
 }
 
 /** An answer a restart left running on a Mac: its request's id and what its caller kept. */
-export interface Open {
-  id: string;
-  keep: Kept;
-}
+export type Open = Pick<Saved, "id" | "keep" | "device" | "provider" | "session">;
 const adopters = new Map<string, (open: Open[]) => void>();
 /**
  * A caller that can take its answers up again says so once, when it loads. `take` gets several at once (it may have to
@@ -491,7 +494,7 @@ export function keptOpen(): Open[] {
   return names.flatMap((name) => {
     const id = name.replace(/\.json$/, "");
     const saved = name.endsWith(".json") && !reqs.has(id) ? readOpen(id) : null;
-    return saved ? [{ id, keep: saved.keep }] : [];
+    return saved ? [saved] : [];
   });
 }
 
@@ -531,11 +534,11 @@ export { leave };
 
 /**
  * Takes up an answer a restart left running: the promise streamMacClaude would have given, fed by the same Mac. Its
- * 20 minutes start again (the time a permission question waited isn't kept). null = no such answer.
+ * total timer, if any, starts again. Older saved assistant requests also get the new open-ended lifetime.
  */
 export function adoptMacClaude(id: string, cancel: AbortSignal | undefined, onDelta: (text: string) => Promise<void> | void, hooks: Hooks = {}): Promise<string> | null {
   const saved = reqs.has(id) ? null : readOpen(id);
-  return saved && wait({ ...saved, system: "", user: "" }, true, cancel, onDelta, undefined, hooks);
+  return saved && wait({ ...saved, ...(saved.keep.kind === "assistant" ? { timeoutMs: 0 } : {}), system: "", user: "" }, true, cancel, onDelta, undefined, hooks);
 }
 
 /** Hand waiting requests to the polls of the devices they are for. */
@@ -574,7 +577,7 @@ export function streamMacClaude(
 }
 
 type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "permissionMode" | "keep" | "timeoutMs" | "skipFailOutcome">;
-type Hooks = Pick<MacOpts, "onStep" | "onAsk" | "onSession" | "onBackground" | "skipOutcome">;
+type Hooks = Pick<MacOpts, "onStep" | "onHeartbeat" | "onAsk" | "onSession" | "onBackground" | "skipOutcome">;
 
 /** The promise of one request's answer: a new one waits for its Mac, one taken up after a restart (`claimed`) is already with it. */
 function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, onDelta: (text: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, hooks: Hooks): Promise<string> {
@@ -585,6 +588,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
     const r: Req = {
       ...asked,
       onStep: hooks.onStep,
+      onHeartbeat: hooks.onHeartbeat,
       onAsk: hooks.onAsk,
       claimed,
       claimedAt: claimed ? started : 0,
@@ -638,7 +642,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note, { ...p, model: askedModel(r) }).catch(() => {});
     };
     const onAbort = () => r.fail(new MacClaudeError("Stopped", "stopped"));
-    const tickMs = r.timeoutMs !== undefined ? Math.min(5_000, Math.max(50, Math.floor(timeoutMs / 2))) : 5_000;
+    const tickMs = timeoutMs > 0 ? Math.min(5_000, Math.max(50, Math.floor(timeoutMs / 2))) : 5_000;
     const check = setInterval(() => {
       // on its way out: its answers are the next process's now (their posts are turned away here), so nothing is failed for silence
       if (leaving) return;
@@ -647,8 +651,8 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       // only a real server gives the time after its start: under tests and on a dev server the Macs' polls were never cut
       if (!r.claimed && now - started > patienceMs(r.background, on && macFull(r.device), env.isProduction ? started - startedAt : Infinity))
         r.fail(new MacClaudeError(unclaimedMessage(r.device, on), "unclaimed"));
-      else if (r.claimed && now - r.seen > SILENT_MS) r.fail(new MacClaudeError("The Mac stopped answering", "failed"));
-      else if (r.claimed && now - r.claimedAt >= timeoutMs) {
+      else if (r.claimed && now - r.seen > SILENT_MS) r.fail(new MacClaudeError("The Mac stopped answering", "disconnected"));
+      else if (r.claimed && timeoutMs > 0 && now - r.claimedAt >= timeoutMs) {
         const mins = Math.max(1, Math.round(timeoutMs / 60_000));
         r.fail(new MacClaudeError(`${driverLabel(r.provider?.driver)} took over ${mins} ${mins === 1 ? "minute" : "minutes"}`, "timeout"));
       }
@@ -699,6 +703,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     else sessionMacs.delete(device);
     if (b.background === true) workMacs.add(device);
     else workMacs.delete(device);
+    relayReady?.(device);
     // a poll that lists editor step kinds (contracts/devices.ts): when one waits that this device could claim now, the
     // poll is answered with the hint, after any AI request. A poll that lists none is never answered with it.
     const step = "editor" in b || "work" in b ? await editorWaits?.(device, b.editor, b.work) : null;
@@ -762,6 +767,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     if (!r) return c.json({ error: "Not found" }, 404);
     const b = await body(c);
     r.seen = Date.now();
+    r.onHeartbeat?.();
     if (typeof b.text === "string" && b.text.length > r.text.length) {
       const text = (r.text = b.text);
       r.chain = r.chain.then(() => r.onDelta(text)).catch((e: unknown) => r.fail(new MacClaudeError(e instanceof Error ? e.message : String(e), "failed")));

@@ -8,7 +8,7 @@ import Darwin
 import Foundation
 
 /// Watchdog thresholds for an AI turn: 5-minute silence-of-any-event cap, 7-minute zero-output cap on pure
-/// single-shot turns, and 21-minute hard ceiling for ACP prompts. Overridable for fast unit tests.
+/// single-shot turns, and an optional deadline for ACP prompts. Overridable for fast unit tests.
 struct RunWatchdog {
     var silenceTimeout: TimeInterval = 5 * 60
     var singleShotNoOutputTimeout: TimeInterval = 7 * 60
@@ -173,7 +173,8 @@ final class AcpConnection {
             }
             throw reason ?? error
         }
-        guard pending.done.wait(timeout: .now() + timeout) == .success else {
+        let deadline: DispatchTime = timeout.isInfinite ? .distantFuture : .now() + timeout
+        guard pending.done.wait(timeout: deadline) == .success else {
             stateLock.withLock { waiting[id] = nil }
             throw AcpError(message: "the agent did not answer \(method) in time", timedOut: true)
         }

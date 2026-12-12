@@ -112,9 +112,9 @@ typealias AskSite = (PermissionAsk) -> String?
 /// Adjusts the hard ACP prompt ceiling to match a server-specified turn timeout (plus 60s grace),
 /// while leaving silence/single-shot watchdogs intact.
 func watchdogFor(_ req: RelayRequest, base: RunWatchdog = RunWatchdog()) -> RunWatchdog {
-    guard let ms = req.timeoutMs, ms > 0 else { return base }
+    guard let ms = req.timeoutMs else { return base }
     var w = base
-    w.promptTimeout = max(60, min(TimeInterval(ms) / 1000.0 + 60, 4 * 3600))
+    w.promptTimeout = ms == 0 ? .infinity : max(60, min(TimeInterval(ms) / 1000.0 + 60, 4 * 3600))
     return w
 }
 

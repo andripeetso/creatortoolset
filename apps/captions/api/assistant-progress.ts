@@ -24,16 +24,26 @@ export const statusQuestion = (m: AssistantMessage) =>
 
 /** Only the latest request can be continued. A status check doesn't replace it. */
 export function latestJob(messages: AssistantMessage[]) {
-  let end = messages.length;
+  // A progress question can arrive during a pass. Exclude its local answer only.
+  // Later automatic turns still belong to the same request.
   let failedCheck = false;
+  const skipped = new Set<AssistantMessage>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== "user" || m.woke) continue;
+    if (!statusQuestion(m)) break;
+    skipped.add(m);
+    const answer = messages[i + 1];
+    if (answer?.role === "assistant") {
+      skipped.add(answer);
+      failedCheck ||= answer.status === "error";
+    }
+  }
+  if (skipped.size) messages = messages.filter(m => !skipped.has(m));
+  const end = messages.length;
   for (let i = end - 1; i >= 0; i--) {
     const ask = messages[i]!;
     if (ask.role !== "user" || ask.woke) continue;
-    if (statusQuestion(ask)) {
-      failedCheck ||= messages.slice(i + 1, end).some((m) => m.status === "error");
-      end = i;
-      continue;
-    }
     const replies = messages.slice(i + 1, end).filter((m) => m.role === "assistant");
     const reply = replies.at(-1);
     if (!reply || ask.internal) return;
@@ -55,14 +65,22 @@ export function latestJob(messages: AssistantMessage[]) {
     const failed = reply.status === "error" || work.some((w) => w.status === "failed");
     // An older app could lose a helper before saving its card. The failed check is evidence of uncertainty only.
     const unknown = failedCheck && !!reply.steps?.length && !work.length && !reply.media?.length && !reply.images?.length;
-    const resumable = !live && !reply.limit && (stopped || failed || unknown) && !!(reply.steps?.length || work.length || reply.error || ask.resumeOf);
+    const resumable = !live && !reply.limit && (stopped || failed || unknown) && !!(reply.checkpoint || reply.steps?.length || work.length || reply.error || ask.resumeOf);
     return { original, reply, work, stopped, failed, live, resumable, history };
   }
 }
 
 type Job = NonNullable<ReturnType<typeof latestJob>>;
 
-export function jobStatus({ reply, work, stopped, failed, live }: Job): string {
+const lastCheckpoint = (history: AssistantMessage[]) => [...history].reverse().find((m) => m.checkpoint)?.checkpoint;
+
+/** Scope progress to the request. Follow-up turns can outlive the recent message window. */
+export function checkpointNote(history: AssistantMessage[]): string {
+  const point = lastCheckpoint(history);
+  return point ? [`Last recorded milestone: ${point.completed}`, `Verify: ${point.evidence}`, `Remaining step: ${point.next}`].join("\n") : "";
+}
+
+export function jobStatus({ reply, work, stopped, failed, live, history }: Job): string {
   const step = reply.steps?.at(-1);
   const running = work.filter((w) => w.status === "running").length;
   const done = work.filter((w) => w.status === "done").length;
@@ -71,7 +89,9 @@ export function jobStatus({ reply, work, stopped, failed, live }: Job): string {
     : failed ? "The last attempt failed." : "The last reply ended.";
   const last = step ? `The last recorded step was “${stepLabel(step)}”.` : "";
   const result = reply.progress?.result ? `${reply.progress.result}.` : "";
-  return [status, last, result, done ? `${done} of ${work.length} tasks reported completion.` : "",
+  const point = lastCheckpoint(history);
+  const milestone = point && (live || stopped || failed) ? `Last saved progress: ${stepLabel(point.completed)}.` : "";
+  return [status, milestone, last, result, done ? `${done} of ${work.length} tasks reported completion.` : "",
     !live && !done ? "I can’t verify a finished result or whether work started separately is still running." : ""].filter(Boolean).join(" ");
 }
 
@@ -82,7 +102,7 @@ export function resumeNote(job: Job, attachments: string): string {
   const completed = history.map((m) => m.progress?.completed).filter(Boolean).at(-1);
   return [
     `Continue only the interrupted request below (reply ${reply.id}).`,
-    original.text, attachments, jobStatus(job),
+    original.text, attachments, jobStatus(job), checkpointNote(history),
     completed && `Last successful tool call: ${completed}.`,
     ...Array.from(work, ([id, status]) => `Recorded job ${id} (${status}).`),
     ...history.flatMap((m) => [...(m.media ?? []), ...(m.images ?? [])].map((item) => `Check existing output ${item.id}.`)),

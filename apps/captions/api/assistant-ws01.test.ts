@@ -26,7 +26,6 @@ const { createUser } = await import("./users");
 const app = (await import("./boot")).default;
 const { JOB_TOKEN_MS } = await import("./auth");
 const {
-  ASSISTANT_TIMEOUT_MS,
   checkWork,
   DOCK_CONTEXT_MAX,
   MAC_NOTE,
@@ -168,9 +167,8 @@ describe("WS-01: prompt hygiene, compact non-tool system, and 16k workspace cap"
 });
 
 describe("WS-01: persistent ledger, internal MAC_NOTE, multimodal parity, and token lifetime", () => {
-  it("aligns JOB_TOKEN_MS to 65 minutes (exceeding ASSISTANT_TIMEOUT_MS)", () => {
+  it("expires abandoned tool tokens after 65 minutes without activity", () => {
     expect(JOB_TOKEN_MS).toBe(65 * 60_000);
-    expect(JOB_TOKEN_MS).toBeGreaterThan(ASSISTANT_TIMEOUT_MS);
   });
 
   it("persists tool trace, fixRounds, and active checklists into [Working state] and keeps MAC_NOTE on internal auto-resumes", async () => {

@@ -26,7 +26,7 @@ import { dockSkills } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { myKeys } from "./my-keys";
 import { aiFor, aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
@@ -87,7 +87,7 @@ function setupView(v: SetupView) {
 }
 
 /** The tools only the assistant's job token may call (the dock, assistant.ts). */
-const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "show_picture", "offer_choices", "present_edit_plan", "ask_folder", "report_bug", "chat_history"]);
+const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "show_picture", "offer_choices", "present_edit_plan", "work_checkpoint", "ask_folder", "report_bug", "chat_history"]);
 /** Assistant tools a Full key gets too: use_file takes a file its own AI sent with upload_file. */
 const KEY_TOO = new Set(["use_file"]);
 const isJob = (auth: Headers) => /^Bearer ctj_/.test(auth.get("authorization") ?? "");
@@ -417,6 +417,11 @@ export const TOOLS = [
 /** The assistant's tools (the dock, assistant.ts): listed and callable for its job token only, so a Full key's list stays TOOLS. */
 const ASSISTANT_DEFS = [
   editProposalTool,
+  {
+    name: "work_checkpoint",
+    description: "Save a verified milestone, an output path or job ID to check, and the next unfinished step. Omit credentials. Keep working by default. Only as the last tool of a completed pass, set handoff to start the next pass automatically after this reply. Never hand off while a job runs, a decision is needed or the request is finished.",
+    inputSchema: { type: "object", properties: { completed: str, evidence: str, next: str, handoff: { type: "boolean" } }, required: ["completed", "evidence", "next"] },
+  },
   { name: "setup_status", description: "What is set up: the AI, connected logins, which API keys the user has saved (never their values), the workspace count, the tools the user picked and their plan, and for each tool what it still needs (missing) and what would add to it (extra).", inputSchema: { type: "object", properties: {} } },
   {
     name: "save_setup",
@@ -1641,6 +1646,18 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const start = Math.max(0, end - Math.min(50, Math.max(1, Math.floor(Number(a.count) || 20))));
       return { total: all.length, from: start, messages: all.slice(start, end).map((m) => ({ role: m.role, text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}… (cut: ${m.text.length} characters in all)` : m.text })) };
     },
+    work_checkpoint: async (a) => {
+      const turn = jobTurn(auth.get("authorization") ?? undefined);
+      const field = (v: unknown) => typeof v === "string" ? v.trim() : "";
+      const checkpoint = { completed: field(a.completed), evidence: field(a.evidence), next: field(a.next), ...(a.handoff === true ? { handoff: true as const } : {}) };
+      if (!checkpoint.completed || !checkpoint.evidence || !checkpoint.next)
+        throw new ToolError("Give the completed step, evidence to check and what remains.");
+      const saved = turn && saveWorkCheckpoint(user.username, turn, checkpoint);
+      if (!saved) throw new ToolError("Progress can only be saved for the current reply in a conversation.");
+      return { saved: true, handoff: saved === "handoff", note: saved === "handoff"
+        ? "End this reply with a brief progress update. The next pass will start automatically."
+        : "Keep working in this reply. Check the evidence before repeating an operation." };
+    },
     present_edit_plan: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       if (!turn || !presentEditPlan(user.username, turn, a)) throw new ToolError("An edit plan needs a live conversation with the creator.");
@@ -1742,6 +1759,7 @@ const STEPS: Record<string, string> = {
   show_video: "Showing the video",
   show_picture: "Showing the picture",
   present_edit_plan: "Preparing the edit plan",
+  work_checkpoint: "Saving progress",
   offer_choices: "Offering answers",
   chat_history: "Reading earlier messages",
   ask_folder: "Asking for a folder",
@@ -2416,7 +2434,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  */
 const READS = new Set("anim_inspect anim_preview editor_view editor_guide editor_coverage editor_pack render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
 const REPLACES = new Set("design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
-const ADDS = new Set("present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
+const ADDS = new Set("work_checkpoint present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);
 export const annotationsOf = (name: string) => ({

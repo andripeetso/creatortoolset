@@ -70,6 +70,12 @@ export interface AssistantMessage {
   took?: number;
   /** What the reply did on the way, one line per tool it used ("Looking through Review"), shown as it works. */
   steps?: string[];
+  /** The computer disappeared mid-turn, as distinct from Stop or a provider refusal. */
+  interrupted?: true;
+  /** Where to check the files if a turn loses its connection. */
+  runner?: { computer: string; url: string };
+  /** The latest verified milestone of this reply, saved before the next long operation. */
+  checkpoint?: { completed: string; evidence: string; next: string; handoff?: true };
   /** The current step and the last change the app saw. Connection checks never advance these times. */
   progress?: { started: number; changed: number; count: number; result?: string; completed?: string };
   /** A Resume message names the interrupted reply. A later attempt has its own reply id. */
@@ -118,7 +124,7 @@ export interface AssistantMessage {
    * main computer, or its blur) and waits for its retry: POST /api/library/:libraryId/assets/:assetId/intake/retry for a
    * copy, the Face Blur plug-in's own retry with `versionId` for a blur. The reply goes on by itself after it.
    */
-  wait?: { for: "videos" | "reply" | "files"; videos?: number; text: string; failed?: { part: "copy" | "blur"; libraryId: string; assetId: string; versionId: string } };
+  wait?: { for: "videos" | "reply" | "files" | "computer"; videos?: number; text: string; failed?: { part: "copy" | "blur"; libraryId: string; assetId: string; versionId: string } };
   /** Folders dropped in the Mac app with a user message: their paths on the user's computer (nothing uploaded). */
   folders?: string[];
   /** The highlighted text a user message asked about. */

@@ -107,8 +107,8 @@ export const sessionOf = (user: UserRecord): SessionUser => ({
 });
 
 /**
- * The assistant's job tokens (api/assistant.ts): one per turn, `ctj_…`, 65 min (exceeds ASSISTANT_TIMEOUT_MS = 60 min),
- * refreshed on every tool/stream activity via touchJobTokens and revoked when its turn ends. Accepted
+ * The assistant's job tokens (api/assistant.ts): one per turn, `ctj_…`, 65 min sliding expiry,
+ * refreshed on relay heartbeats, tool calls and output via touchJobTokens and revoked when its turn ends. Accepted
  * by boot.ts on /api/mcp alone; the tools it reaches run as its account through `innerCall`. Never a Full key:
  * rotating that would break the account's claude.ai connector.
  * A real server keeps each in its own file, DATA_DIR/job-tokens/<the token's SHA-256>.json, and reads it there: an
@@ -184,7 +184,7 @@ export function revokeJobTokens(turn: string): void {
   for (const [k, v] of allJobs()) if (v.turn === turn) dropJob(k);
 }
 
-/** A turn waiting for its person (an approval) keeps its token: JOB_TOKEN_MS from now. Asked every few seconds, written once a minute. */
+/** An active turn keeps its token, including during long tools and approvals. Asked every few seconds, written once a minute. */
 const touched = new Map<string, number>();
 export function touchJobTokens(turn: string): void {
   const now = Date.now();

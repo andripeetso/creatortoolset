@@ -286,6 +286,29 @@ describe("Claude on the Mac", () => {
     expect(await codexTimeout).toMatchObject({ kind: "timeout", message: "Codex: timed out" });
   });
 
+  it("keeps a quiet tool alive for hours with no fake text, and still honors Stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const stop = new AbortController();
+      const delta = vi.fn();
+      const onHeartbeat = vi.fn();
+      const result = streamMacClaude("sys", "run", stop.signal, delta, undefined, { timeoutMs: 0, onHeartbeat }).catch(e => e);
+      const req = await (await post("/wait")).json() as { id: string; timeoutMs: number };
+      expect(req.timeoutMs).toBe(0);
+      for (let i = 0; i < 240; i++) {
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect((await post(`/${req.id}/text`, { text: "" })).status).toBe(200);
+      }
+      expect(onHeartbeat).toHaveBeenCalledTimes(240);
+      expect(delta).not.toHaveBeenCalled();
+      stop.abort();
+      expect(await result).toMatchObject({ kind: "stopped" });
+      expect((await post(`/${req.id}/done`, { text: "late" })).status).toBe(404);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("enforces custom timeoutMs with driverLabel and minutes in the error message", async () => {
     vi.useFakeTimers();
     try {

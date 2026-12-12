@@ -35,3 +35,15 @@ it("keeps safe legacy labels and removes private arguments from old computer ste
   expect(stepLabel("Request Bearer private")).toBe("Using a tool");
   expect(stepLabel("Looking through Review")).toBe("Looking through Review");
 });
+
+it("resumes with the latest checkpoint for this request only and keeps private paths out of status", () => {
+  const saved = { ...started, checkpoint: { completed: "Selected opening shots", evidence: "/footage/selects.csv", next: "Check the sound" } };
+  const stopped = { ...started, id: "end", status: "error" as const };
+  const job = latestJob([ask, saved, { ...ask, woke: true, id: "auto" }, stopped])!;
+  expect(jobStatus(job)).toContain("Selected opening shots");
+  expect(jobStatus(job)).not.toContain("/footage");
+  expect(resumeNote(job, "")).toContain("/footage/selects.csv");
+  expect(resumeNote(job, "")).toContain("Check the sound");
+  const other = latestJob([ask, saved, { ...ask, id: "new", text: "New request" }, stopped])!;
+  expect(resumeNote(other, "")).not.toContain("selects.csv");
+});

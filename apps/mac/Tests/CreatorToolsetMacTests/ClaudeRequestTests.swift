@@ -35,7 +35,11 @@ final class ClaudeRequestTests: XCTestCase {
         XCTAssertEqual(watchdogFor(none).promptTimeout, RunWatchdog().promptTimeout)
 
         let zero = RelayRequest(json: Data(#"{"id":"t2","system":"S","user":"U","timeoutMs":0}"#.utf8))!
-        XCTAssertNil(zero.timeoutMs)
+        XCTAssertEqual(zero.timeoutMs, 0)
+        let active = watchdogFor(zero)
+        XCTAssertTrue(active.promptTimeout.isInfinite)
+        XCTAssertEqual(active.silenceTimeout, RunWatchdog().silenceTimeout)
+        XCTAssertEqual(active.singleShotNoOutputTimeout, RunWatchdog().singleShotNoOutputTimeout)
 
         let sixtyMin = RelayRequest(json: Data(#"{"id":"t3","system":"S","user":"U","timeoutMs":3600000}"#.utf8))!
         XCTAssertEqual(sixtyMin.timeoutMs, 3_600_000)

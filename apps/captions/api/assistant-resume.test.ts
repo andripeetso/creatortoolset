@@ -32,7 +32,7 @@ const app = (await import("./boot")).default;
 const { pairDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
-const { WAKE, workEnded, RESUME_MAX, askSecret, chatBusy, resumeFromDisk, startEditTurn } = await import("./assistant");
+const { WAKE, workEnded, askSecret, chatBusy, resumeFromDisk, startEditTurn } = await import("./assistant");
 const { chatView } = await import("./editor/chat");
 const { saveMyKey } = await import("./my-keys");
 import type { AssistantMessage, AssistantView } from "../contracts/assistant";
@@ -138,34 +138,57 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     await finish(next.id);
   });
 
-  it(`at most ${RESUME_MAX} resume turns in a row, then one plain line; the person's message starts the count again`, async () => {
+  it("keeps going through a long edit and consumes each completion once", async () => {
     const cookie = await cookieOf("rita");
     const t = await sent(cookie, "Keep working on it");
     await work(t.token, "tiny_resume", "c0");
     await finish(t.id);
     const before = appAsks(await messagesOf(cookie)).length;
-    // each resume turn makes the next card and ends; the card that ends after the last allowed turn gets no turn
-    for (let i = 0; i < RESUME_MAX; i++) {
+    const chapters = 13;
+    for (let i = 0; i < chapters; i++) {
       expect(workEnded("rita", `edit:c${i}`, { status: "done" })).toBe(true);
+      expect(workEnded("rita", `edit:c${i}`, { status: "done" })).toBe(false);
       const r = await claim();
-      await work(`Bearer ${r.mcp.token}`, "tiny_resume", `c${i + 1}`);
+      expect(r.user).toContain(RESUME_TEXT);
+      expect(r.user).toContain("Keep working on it");
+      if (i + 1 < chapters) await work(`Bearer ${r.mcp.token}`, "tiny_resume", `c${i + 1}`);
       await finish(r.id);
     }
-    expect(workEnded("rita", `edit:c${RESUME_MAX}`, { status: "done" })).toBe(true);
-    await new Promise((r) => setTimeout(r, 50));
     const messages = await messagesOf(cookie);
-    expect(messages.at(-1)).toMatchObject({ role: "assistant", text: "The work is ready.", status: "done" });
     expect(messages.some((m) => m.status === "thinking")).toBe(false);
-    expect(appAsks(messages)).toHaveLength(before + RESUME_MAX);
+    expect(appAsks(messages)).toHaveLength(before + chapters);
+  });
 
-    // the person writes: the count starts again, and the next work resumes
-    const again = await sent(cookie, "Thanks, go on");
-    await work(again.token, "tiny_resume", "reset");
-    await finish(again.id);
-    expect(workEnded("rita", "edit:reset", { status: "done" })).toBe(true);
+  it("Stop cancels queued follow-ups and a late completion cannot restart the chat", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Stop after the first chapter");
+    await work(t.token, "tiny_resume", "already");
+    await work(t.token, "tiny_resume", "later");
+    const count = appAsks(await messagesOf(cookie)).length;
+    workEnded("rita", "edit:already", { status: "done" });
+    expect((await app.request("/api/assistant/stop", { method: "POST", ...json({}, { cookie }) })).status).toBe(200);
+    workEnded("rita", "edit:later", { status: "done", resume: "Continue to the next chapter" });
+    const messages = await messagesOf(cookie);
+    expect(appAsks(messages)).toHaveLength(count);
+    expect(messages.at(-1)?.text).toContain("*Stopped.*");
+    expect(messages.at(-1)?.work?.map(w => w.status)).toEqual(["done", "done"]);
+  });
+
+  it("reports a repeated identical failure without retrying forever", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Try to repair the audio");
+    await work(t.token, "tiny_resume", "retry");
+    await finish(t.id);
+    const failure = { status: "failed" as const, detail: "No audio source", resumeOnError: true };
+    workEnded("rita", "edit:retry", failure);
     const next = await claim();
-    expect((await messagesOf(cookie)).at(-2)).toMatchObject({ role: "user", woke: true, text: RESUME_TEXT });
+    expect(next.user).toContain("No audio source");
+    await work(`Bearer ${next.mcp.token}`, "tiny_resume", "retry");
     await finish(next.id);
+    expect(workEnded("rita", "edit:retry", failure)).toBe(true);
+    const messages = await messagesOf(cookie);
+    expect(messages.at(-1)?.status).toBe("done");
+    expect(messages.at(-1)?.work?.[0]).toMatchObject({ status: "failed", detail: "No audio source" });
   });
 
   it("a version's cut card ends only by its own id: the edit's end leaves it, the cut's end takes every version", async () => {
@@ -331,18 +354,16 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     expect(imgChat?.preview ?? "").not.toContain("Revise this cut from Review comments.");
   });
 
-  it("workEnded prepends resumeNote, RESUME_MAX is 8, and internal turns never get asks or bypassPermissions even under macPermissions=allow", async () => {
-    expect(RESUME_MAX).toBe(8);
+  it("preserves resume notes, open-ended turns and the creator's Mac permissions", async () => {
     const cookie = await cookieOf("rita");
     const setPerm = (macPermissions: string) => app.request("/api/work-prefs", { method: "PUT", ...json({ macPermissions }, { cookie }) });
     try {
       expect((await setPerm("allow")).status).toBe(200);
-      // Human turn gets asks + bypassPermissions + 60m timeoutMs
       expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Human turn with allow" }, { cookie }) })).status).toBe(202);
       const humanJob = await claim();
       expect(humanJob.asks).toBe(true);
       expect(humanJob.permissionMode).toBe("bypassPermissions");
-      expect(humanJob.timeoutMs).toBe(60 * 60_000);
+      expect(humanJob.timeoutMs).toBe(0);
       await work(`Bearer ${humanJob.mcp.token}`, "tiny_resume", "rn1");
       await finish(humanJob.id, "Queued.");
 
@@ -353,7 +374,7 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
       expect(resumeJob.user).toContain(RESUME_TEXT);
       expect(resumeJob.asks).toBe(true);
       expect(resumeJob.permissionMode).toBe("bypassPermissions");
-      expect(resumeJob.timeoutMs).toBe(60 * 60_000);
+      expect(resumeJob.timeoutMs).toBe(0);
       await finish(resumeJob.id, "Fixed.");
 
       // startEditTurn keeps Mac tools under allow, and drops asks when macPermissions=ask (manual)
