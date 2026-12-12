@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Device, MacReport, Machine, ProviderSettings } from "../../contracts/providers";
+import { isDefaultHome, type Device, type MacReport, type Machine, type ProviderSettings } from "../../contracts/providers";
 import type { Workspace } from "../../contracts/workspaces";
 import { env } from "./env";
 import { clearSignInChecks, dropOwnSettings, ownSettings, providerSettings, saveSettings } from "./providers";
@@ -365,6 +365,15 @@ export function setDeviceStt(id: string, stt: NonNullable<Device["stt"]>): void 
   tell(d.owner);
 }
 
+// Keep a successful query through light reports and older on-disk Codex snapshots.
+// The ids and the metadata must always come from the same report.
+function keepCatalog<T extends MacReport["drivers"][number] | MacReport["homes"][number]>(row: T, prior?: T): T {
+  if (!prior || (!prior.models?.length && !prior.modelInfo?.length)) return row;
+  const stale = row.driver === "codex" && row.modelsCached === true && prior.modelsCached === false;
+  if (!stale && (row.models?.length || row.modelInfo?.length)) return row;
+  return { ...row, models: prior.models, modelInfo: prior.modelInfo, modelsCached: prior.modelsCached };
+}
+
 /** A device's report (the Mac relay `report`). */
 export function saveReport(id: string, r: MacReport, version?: string): void {
   const d = find(id);
@@ -386,27 +395,17 @@ export function saveReport(id: string, r: MacReport, version?: string): void {
   if (r.machine && cache !== undefined && r.machine.cacheFolder === undefined) r.machine = { ...r.machine, cacheFolder: cache, cacheFolderPicked: picked };
   // preserve live model lists and metadata across light reports (e.g. folder scans that skip probing), unless a driver is gone or signed out
   if (d.report?.drivers?.length) {
-    const prior = new Map(d.report.drivers.map((x) => [x.driver, { models: x.models, modelInfo: x.modelInfo }]));
-    r.drivers = r.drivers.map((x) => {
-      if (!x.installed || x.signedIn === false) return x;
-      const kept = prior.get(x.driver);
-      if (!kept) return x;
-      const models = x.models?.length ? x.models : kept.models;
-      const modelInfo = x.modelInfo?.length ? x.modelInfo : (!x.models?.length ? kept.modelInfo : undefined);
-      return { ...x, ...(models?.length ? { models } : {}), ...(modelInfo?.length ? { modelInfo } : {}) };
-    });
+    const prior = new Map(d.report.drivers.map((x) => [x.driver, x]));
+    r.drivers = r.drivers.map((x) => !x.installed || x.signedIn === false ? x : keepCatalog(x, prior.get(x.driver)));
   }
   if (d.report?.homes?.length) {
-    const prior = new Map(d.report.homes.map((x) => [`${x.driver}\0${x.home}`, { models: x.models, modelInfo: x.modelInfo }]));
+    const key = (x: MacReport["homes"][number]) => `${x.driver}\0${x.home}`;
+    const prior = new Map(d.report.homes.map((x) => [key(x), x]));
     const driverState = new Map(r.drivers.map((x) => [x.driver, x]));
     r.homes = r.homes.map((x) => {
       const ds = driverState.get(x.driver);
-      if (ds && (!ds.installed || ds.signedIn === false)) return x;
-      const kept = prior.get(`${x.driver}\0${x.home}`);
-      if (!kept) return x;
-      const models = x.models?.length ? x.models : kept.models;
-      const modelInfo = x.modelInfo?.length ? x.modelInfo : (!x.models?.length ? kept.modelInfo : undefined);
-      return { ...x, ...(models?.length ? { models } : {}), ...(modelInfo?.length ? { modelInfo } : {}) };
+      if (ds && (!ds.installed || (ds.signedIn === false && (x.driver !== "codex" || isDefaultHome(x.driver, x.home))))) return x;
+      return keepCatalog(x, prior.get(key(x)));
     });
   }
   // a CLI installed, signed in, on another plan, or with a new model list is a change setup shows, and so is the app's new version; the machine's

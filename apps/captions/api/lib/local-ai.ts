@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult } from "../../contracts/local-ai";
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
-import { addInstanceTo, DRIVERS, EFFORTS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
+import { addInstanceTo, DRIVERS, EFFORTS, MAX_REPORTED_MODELS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
 import { checkInstance } from "../providers";
 import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveSettings } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
@@ -1053,7 +1053,7 @@ export function parseAcpCatalogFromSession(created: unknown): ModelInfo[] {
     if (efforts && efforts.length) info.efforts = efforts;
     if (modes.length > 1) info.modes = modes;
     out.push(info);
-    if (out.length >= 200) break;
+    if (out.length >= MAX_REPORTED_MODELS) break;
   }
   return out;
 }
@@ -1134,7 +1134,7 @@ export function parseOpencodeModels(output: string): string[] {
     const s = raw.trim();
     if (!s || !MODEL_RE.test(s) || seen.has(s)) continue;
     seen.add(s);
-    if (seen.size >= 200) break;
+    if (seen.size >= MAX_REPORTED_MODELS) break;
   }
   return [...seen];
 }
@@ -1358,7 +1358,7 @@ export async function connectCli(username: string, id: Driver, home = os.homedir
     if (plain.state === "signin") return { state: "signin", signedIn: false, answered: false, message: plain.message, raw: check.error };
     return { state: plain.state === "plan" ? "plan" : "failed", signedIn: p.signedIn, answered: false, ms: check.ms, message: plain.message, raw: check.error };
   }
-  await saveSettings({ ...next, instances: next.instances.map((i) => (i.id === instId ? { ...i, lastCheck: { ok: true, at: check.at, ms: check.ms, ...(check.note ? { note: check.note } : {}) } } : i)) }, username);
+  await saveSettings({ ...next, instances: next.instances.map((i) => (i.id === instId ? { ...i, lastCheck: { ok: true, at: check.at, ms: check.ms, model: check.model, ...(check.note ? { note: check.note } : {}) } } : i)) }, username);
   // a plan at its limit is connected all the same: the message says when it resets
   return { state: "ready", signedIn: p.signedIn, answered: !check.note, ms: check.ms, ...(check.note ? { message: check.note } : {}) };
 }

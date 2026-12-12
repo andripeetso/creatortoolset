@@ -95,6 +95,20 @@ async function render(el: React.ReactElement) {
 }
 
 describe("JobAiPicker", () => {
+  it.each(["other-model", "", "job-model"])("shows a passing check only for the selected job model (tested %s)", async (model) => {
+    const set = mkSettings({ instances: [mkInst("claude-1", "Claude")] });
+    const host = await render(
+      <JobAiPicker label="Captions AI" sel={{ ...set.default, model: "job-model" }}
+        fallback={set.default} set={set} listModels={() => ["job-model", "other-model"]}
+        checkOf={() => ({ model, at: 1, ms: 1, ok: true })} onChange={vi.fn()} />,
+    );
+    const title = model === "job-model" ? "Ready" : "Not checked yet";
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Captions AI"]')!;
+    expect(trigger.querySelector(`[title="${title}"]`)).toBeTruthy();
+    await act(async () => trigger.click());
+    expect(document.querySelectorAll(`[title="${title}"]`).length).toBeGreaterThan(1);
+  });
+
   it("preserves stored custom models, offers Provider default, and disables Thinking when no provider is selected", async () => {
     const onChange = vi.fn();
     const set = mkSettings({

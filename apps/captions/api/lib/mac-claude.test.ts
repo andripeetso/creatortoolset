@@ -320,7 +320,7 @@ describe("Claude on the Mac", () => {
     const r2 = (await (await post("/wait")).json()) as { id: string };
     await post(`/${r2.id}/fail`, { error: "timed out", timeout: true });
     expect(await recorded).toMatchObject({ kind: "timeout" });
-    await vi.waitFor(() => expect(providerChecks()["workspace:skip_inst"]).toMatchObject({ ok: false }));
+    await vi.waitFor(() => expect(providerChecks()["workspace:skip_inst"]).toMatchObject({ ok: false, model: prov.model }));
   });
 });
 

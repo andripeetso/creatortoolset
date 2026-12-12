@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import type { CliId, ConnectResult, LocalAiRow, LocalAiView, SignInResult } from "@contracts/local-ai";
-import type { Driver } from "@contracts/providers";
+import { DRIVERS, type Driver } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
 import { useCachedLoad } from "@/lib/local-cache";
 import type { InstallProgress } from "@/lib/thisMac";
@@ -15,17 +15,24 @@ import { ListRow, Status } from "./ui";
  * gets only a line saying to install it there and test it. The own-computer install (the local routes below) installs
  * and signs in from the app itself, on the computer it runs on.
  */
-const TOOLS: Partial<Record<Driver, { name: string; install: string; signIn: string }>> = {
-  claude: { name: "Claude Code", install: "curl -fsSL https://claude.ai/install.sh | bash", signIn: "claude" },
-  codex: { name: "Codex", install: "npm install -g @openai/codex", signIn: "codex login" },
-  gemini: { name: "Gemini CLI", install: "npm install -g @google/gemini-cli", signIn: "gemini" },
+const TOOLS: Partial<Record<Driver, { name: string; install: string }>> = {
+  claude: { name: "Claude Code", install: "curl -fsSL https://claude.ai/install.sh | bash" },
+  codex: { name: "Codex", install: "npm install -g @openai/codex" },
+  gemini: { name: "Gemini CLI", install: "npm install -g @google/gemini-cli" },
 };
 
 /** The sign-in command each tool has, for the line that says where to sign in. */
 export const SIGN_IN: Partial<Record<Driver, string>> = { codex: "codex login", claude: "claude", grok: "grok login", gemini: "gemini" };
 
+function signInCommand(driver: Driver, home?: string) {
+  const command = SIGN_IN[driver];
+  const env = DRIVERS.find((d) => d.id === driver)?.homeEnv;
+  if (!command || !env || !home) return command;
+  return `${env}='${home.replaceAll("'", "'\\''")}' ${command}`;
+}
+
 /** The install and sign-in lines for one tool, on its detail page and in the Add provider dialog, when the computer doesn't have it. */
-export function InstallHelp({ driver }: { driver: Driver }) {
+export function InstallHelp({ driver, home }: { driver: Driver; home?: string }) {
   const tool = TOOLS[driver];
   // Antigravity: the Mac app downloads it (Settings → Providers, Install, on any server opened in the Mac app on that computer)
   if (driver === "antigravity") return <p className="text-xs text-muted-foreground">Not installed. Install it from the Mac app on its computer, under Settings → Providers.</p>;
@@ -37,15 +44,15 @@ export function InstallHelp({ driver }: { driver: Driver }) {
       <p>Not installed. Install {tool.name} in Terminal on its computer:</p>
       <Command text={tool.install} />
       <p>
-        Then run <code>{tool.signIn}</code> once to sign in.
+        Then run <code>{signInCommand(driver, home)}</code> once to sign in.
       </p>
     </div>
   );
 }
 
 /** Where to sign in, for a tool on a computer the app can't sign in on for the person. */
-export function SignInHelp({ driver, computer }: { driver: Driver; computer: string }) {
-  const cmd = SIGN_IN[driver];
+export function SignInHelp({ driver, home, computer }: { driver: Driver; home?: string; computer: string }) {
+  const cmd = signInCommand(driver, home);
   return (
     <p className="text-xs text-muted-foreground">
       Sign in on {computer}: run {cmd ? <code>{cmd}</code> : "its sign-in"} once in Terminal.

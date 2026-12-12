@@ -1,6 +1,6 @@
 import "./provider-settings.css";
 import { groupComputers } from "./computers-group";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { ArrowUpRight, Monitor, Plus, RefreshCw } from "lucide-react";
 import {
@@ -63,8 +63,12 @@ export function formatInstallProgress(p: InstallProgress | null | undefined): st
   return "Installing…";
 }
 
+// Reports only inventory built-in tools. Test a custom command when requested.
+const usesReportedTool = (inst: ProviderInstance) => !inst.binaryPath && inst.driver !== "acp";
+
 /** The sign-in and plan in a driver report describe its default login only. */
 function driverForAccount(report: MacReport | null, inst: ProviderInstance) {
+  if (!usesReportedTool(inst)) return undefined;
   const driver = report?.drivers.find((d) => d.driver === inst.driver);
   if (!driver || (!inst.preset && (!inst.home || isDefaultHome(inst.driver, inst.home)))) return driver;
   return { ...driver, signedIn: undefined, plan: undefined };
@@ -102,7 +106,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const [checking, setChecking] = useState<string | null>(null);
   const saveQueue = useRef(Promise.resolve());
   const [refreshingModels, setRefreshingModels] = useState<string | null>(null);
-  const [signingIn, setSigningIn] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState<{ inst: ProviderInstance; scope: Scope; returned?: boolean } | null>(null);
   /** short click cooldown for Sign in (clears on window focus or after 4 s) so closing OAuth/Terminal never locks retry for 3 min */
   const [signInBusy, setSignInBusy] = useState<string | null>(null);
   /** each install that runs, keyed by driver so row, detail, and Add provider share one busy state */
@@ -180,21 +184,15 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   // a tool set up in Terminal on a computer that reports later, so coming back to the window reads again while the page
   // waits for one.
   const waiting = !!view && !view.devices.some((d) => d.online && d.report?.drivers.some((x) => x.installed));
-  const expecting = waiting || !!signingIn;
   useEffect(() => {
-    if (!expecting) return;
-    window.addEventListener("focus", refreshAll);
-    return () => window.removeEventListener("focus", refreshAll);
-  }, [expecting, refreshAll]);
-  useEffect(() => {
-    if (!signingIn || !view) return;
-    const found = view.devices.find((d) => d.id === thisMacDevice())?.report?.drivers.find((d) => d.driver === signingIn);
-    const localRow = localAi?.rows.find((r) => r.id === signingIn);
-    if (found?.signedIn || localRow?.signedIn) {
-      setSigningIn(null);
-      setSignInBusy((cur) => (cur === signingIn ? null : cur));
-    }
-  }, [view, localAi, signingIn]);
+    if (!waiting && !signingIn) return;
+    const focus = () => {
+      refreshAll();
+      setSigningIn((current) => current && { ...current, returned: true });
+    };
+    window.addEventListener("focus", focus);
+    return () => window.removeEventListener("focus", focus);
+  }, [waiting, signingIn, refreshAll]);
   useEffect(() => {
     if (!signingIn) return;
     const t = window.setTimeout(() => setSigningIn(null), 180_000);
@@ -217,11 +215,20 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     const key = `${scopeKey}:${id}`;
     setChecking(key);
     try {
-      const original = editingRef.current?.instances.find((i) => i.id === id);
+      const before = editingRef.current;
+      const original = before?.instances.find((i) => i.id === id);
+      if (!original) return;
       const result: ProviderCheck = await checkProvider(scopeKey as Scope, id);
       const current = editingRef.current?.instances.find((i) => i.id === id);
-      if (!current || !original || original.home !== current.home || original.device !== current.device || original.driver !== current.driver) return;
-      setView((v) => (v ? { ...v, checks: { ...v.checks, [key]: result } } : v));
+      if (!current || original.home !== current.home || original.device !== current.device || original.driver !== current.driver) return;
+      setView((v) => {
+        if (!v) return v;
+        const models = modelsOf(v, current);
+        const tested = effectiveSelection(before, original, models);
+        const selected = effectiveSelection(editingRef.current, current, models);
+        if ((result.model ?? tested.model) !== selected.model || tested.effort !== selected.effort || tested.mode !== selected.mode) return v;
+        return { ...v, checks: { ...v.checks, [key]: result } };
+      });
     } catch (e) {
       saveFailed(msg(e));
     } finally {
@@ -233,7 +240,22 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     const ownSet = !isAdmin || !!view.own?.instances.length;
     const set = ownSet ? view.own : (view.workspace?.settings ?? null);
     const scopeKey = ownSet ? me.username : "workspace";
+    // The driver report describes the default account only. After returning from sign-in,
+    // retry the exact login once, even if its previous sign-in failure is still recent.
+    if (signingIn?.returned) {
+      const { inst, scope } = signingIn;
+      const current = set?.instances.find((i) => i.id === inst.id);
+      const device = view.devices.find((d) => d.id === inst.device);
+      setSigningIn(null);
+      if (scope === scopeKey && current?.enabled && current.driver === inst.driver && current.device === inst.device &&
+          current.home === inst.home && device?.online) {
+        if (device.report) tried.current.set(`${scope}:${inst.id}`, device.report.at);
+        void testOne(scope, inst.id);
+        return;
+      }
+    }
     for (const i of set?.instances ?? []) {
+      if (signingIn?.scope === scopeKey && signingIn.inst.id === i.id) continue;
       const device = view.devices.find((d) => d.id === deviceOf(i));
       const report = device?.report;
       if (!device || !report) continue;
@@ -253,7 +275,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       void testOne(scopeKey, i.id);
       return; // one at a time: the next one starts when this one ends
     }
-  }, [read, view, checking, pending, isAdmin, me, testOne]);
+  }, [read, view, checking, pending, isAdmin, me, testOne, signingIn]);
 
   if (!view && providers.error)
     return (
@@ -304,8 +326,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const localHere = !!localAi?.local;
 
   const reportOf = (i: ProviderInstance) => devices.find((d) => d.id === deviceOf(i))?.report ?? null;
+  const lastCheck = (i: ProviderInstance) => view.checks[`${scope}:${i.id}`];
   const checkOf = (i: ProviderInstance) => {
-    const check = view.checks[`${scope}:${i.id}`];
+    const check = lastCheck(i);
     if (check?.model === undefined || !editing) return check;
     return check.model === effectiveSelection(editing, i, modelsOf(view, i)).model ? check : undefined;
   };
@@ -316,7 +339,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       enabled: i.enabled,
       runs: runsOn(i.driver),
       online: devices.find((d) => d.id === deviceOf(i))?.online ?? true,
-      report: !!reportOf(i),
+      report: !!reportOf(i) && usesReportedTool(i),
       found: driverForAccount(reportOf(i), i),
       reportAt: reportOf(i)?.at,
       check: checkOf(i),
@@ -407,17 +430,20 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     void save(removeInstanceFrom(base, inst.id));
   };
 
-  const runCheck = (inst: ProviderInstance) => testOne(scope, inst.id);
+  const runCheck = (inst: ProviderInstance) => {
+    if (signingIn?.scope === scope && signingIn.inst.id === inst.id) setSigningIn(null);
+    return testOne(scope, inst.id);
+  };
 
   // The Mac app's bridge (TitleBar.swift, handler "signIn") opens the CLI's sign-in (Terminal, or the browser for Muse Code), then the page re-reads.
   const signIn = (inst: ProviderInstance) => {
-    if (signInBusy === inst.driver) return;
+    if (signInBusy === inst.id) return;
     (window as unknown as { webkit?: { messageHandlers?: { signIn?: { postMessage: (m: unknown) => void } } } }).webkit?.messageHandlers?.signIn?.postMessage({
       driver: inst.driver,
       home: inst.home ?? "",
     });
-    setSigningIn(inst.driver);
-    setSignInBusy(inst.driver);
+    setSigningIn({ inst, scope });
+    setSignInBusy(inst.id);
   };
   const onThisMac = (id?: string) => {
     const group = groupFor(id);
@@ -426,20 +452,20 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   };
   // on an own-computer install the app signs in and installs the tool itself (the local routes)
   const signInHere = (inst: ProviderInstance) => {
-    if (signInBusy === inst.driver) return;
-    setSigningIn(inst.driver);
-    setSignInBusy(inst.driver);
+    if (signInBusy === inst.id) return;
+    setSigningIn({ inst, scope });
+    setSignInBusy(inst.id);
     void localSignIn(inst.driver as CliId | "antigravity", inst.home).then(
       (r) => {
         if (!r.ok) {
-          setSigningIn((cur) => (cur === inst.driver ? null : cur));
-          setSignInBusy((cur) => (cur === inst.driver ? null : cur));
+          setSigningIn((cur) => (cur?.inst === inst ? null : cur));
+          setSignInBusy((cur) => (cur === inst.id ? null : cur));
           saveFailed(r.message ?? "Could not start the sign-in.");
         }
       },
       (e) => {
-        setSigningIn((cur) => (cur === inst.driver ? null : cur));
-        setSignInBusy((cur) => (cur === inst.driver ? null : cur));
+        setSigningIn((cur) => (cur?.inst === inst ? null : cur));
+        setSignInBusy((cur) => (cur === inst.id ? null : cur));
         saveFailed(msg(e));
       },
     );
@@ -549,13 +575,15 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     />
   );
 
+  // Keep the wizard mounted while a member's first save replaces the team view.
+  const withDialog = (page: ReactNode) => <>{page}{addDialog}</>;
+
   // ---- a member: what they use, read-only (their own set is the only one they edit) ----
   if (readOnly) {
     const team = view.teamAi;
-    return (
+    return withDialog(
       <Section id="add-provider" title="Providers">
         <Card>
-          {addDialog}
           {team ? (
             <TeamBudgetRow team={team} description="Content Workshop needs an AI provider." onAdd={() => openAdd()} />
           ) : (
@@ -626,7 +654,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     if (sub) navigate("/settings/providers");
   };
 
-  return (
+  return withDialog(
     <div className="provider-settings space-y-8">
       <section className="space-y-2.5" data-settings-row="add-provider">
         <div className="flex min-h-7 items-center justify-between gap-2">
@@ -710,7 +738,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                 onRefreshModels={onDevice(detailInst) ? () => void refreshModels(detailInst) : undefined}
                 refreshingModels={refreshingModels === `${scope}:${detailInst.id}`}
                 onSignIn={startSignIn ? () => startSignIn(detailInst) : undefined}
-                signingIn={signInBusy === detailInst.driver}
+                signingIn={signInBusy === detailInst.id}
                 install={detailStatus.action === "install" && canInstall(detailInst.driver, deviceOf(detailInst)) ? installButton(detailInst) : undefined}
                 onMove={onDevice(detailInst) ? undefined : (id) => patch(detailInst, { device: id })}
                 onRemove={() => remove(detailInst)}
@@ -748,7 +776,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   disabled={!editing}
                   listModels={(i) => modelsOf(view, i)}
                   listModelInfo={(i) => modelInfoOf(view, i)}
-                  checkOf={checkOf}
+                  checkOf={lastCheck}
                   deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
                   onChange={(v) => v && makeDefault(v)}
                 />
@@ -769,7 +797,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                     disabled={!editing}
                     listModels={(i) => modelsOf(view, i)}
                     listModelInfo={(i) => modelInfoOf(view, i)}
-                    checkOf={checkOf}
+                    checkOf={lastCheck}
                     deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
                     onChange={(v) => {
                       if (!editing) return;
@@ -804,7 +832,6 @@ export function ProvidersSection({ sub }: { sub?: string }) {
           </Section>
         </div>
       </div>
-      {addDialog}
     </div>
   );
 }

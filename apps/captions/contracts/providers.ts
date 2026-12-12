@@ -82,6 +82,12 @@ export const launchArgsAllowed = (driver: Driver): boolean => isAcpDriver(driver
  */
 /** an environment variable name the Mac passes on: letters, digits and _, not starting with a digit */
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+export const MAX_REPORTED_MODELS = 200;
+export const MAX_CUSTOM_MODELS = 50;
+export const MAX_FAVORITE_MODELS = 50;
+// A picker can include both custom entries and favorites missing from the current report.
+export const MAX_ORDERED_MODELS = MAX_REPORTED_MODELS + MAX_CUSTOM_MODELS + MAX_FAVORITE_MODELS;
+
 /** a model id (including provider-prefixed slugs like provider/model or provider/model:variant) */
 export const MODEL_RE = /^[A-Za-z0-9._/:-]{1,80}$/;
 /** an agent/session mode id advertised by an ACP or CLI provider (e.g. "build", "plan") */
@@ -280,7 +286,7 @@ export interface Device {
 export interface MacReport {
   at: number;
   /** `signedIn` and `plan`: what the CLI itself says (`claude auth status --json`: its subscriptionType and planTier; `codex login status`), never read from its files. `models`: the live model ids the CLI or ACP agent reported for this Mac; `modelInfo`: rich metadata when available. */
-  drivers: Array<{ driver: Driver; installed: boolean; version?: string; path?: string; signedIn?: boolean; plan?: string; models?: string[]; modelInfo?: ModelInfo[] }>;
+  drivers: Array<{ driver: Driver; installed: boolean; version?: string; path?: string; signedIn?: boolean; plan?: string; models?: string[]; modelInfo?: ModelInfo[]; modelsCached?: boolean }>;
   /** config folders found for a driver, e.g. ~/.claude-work, with each login's live models when known */
   homes: Array<{
     driver: Driver;
@@ -289,6 +295,8 @@ export interface MacReport {
     customEndpoint?: boolean;
     models?: string[];
     modelInfo?: ModelInfo[];
+    /** True for a disk fallback, false for a successful live query. */
+    modelsCached?: boolean;
   }>;
   /** the computer itself: what it is and how busy it was when it reported */
   machine?: Machine;

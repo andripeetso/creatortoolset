@@ -42,7 +42,7 @@ final class MacReportTests: XCTestCase {
         XCTAssertEqual(info.first?["name"] as? String, "New")
         XCTAssertEqual(info.first?["efforts"] as? [String], ["high"])
         try Data(#"{"models":[{"slug":"old","visibility":"list"}]}"#.utf8).write(to: home.appendingPathComponent("models_cache.json"))
-        XCTAssertEqual(homeReport(home: dir, codexInfo: info).first?["models"] as? [String], ["new", "old"])
+        XCTAssertEqual(homeReport(home: dir, drivers: [["driver": "codex", "modelInfo": info, "modelsCached": false]]).first?["models"] as? [String], ["new", "old"])
         XCTAssertEqual(homeReport(home: dir).first?["models"] as? [String], ["old"])
     }
 
@@ -71,11 +71,31 @@ final class MacReportTests: XCTestCase {
         try script.write(to: cli, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let primary = [["id": "personal"]]
-        let cached = homeReport(home: root, codexInfo: primary)
+        let drivers: [[String: Any]] = [["driver": "codex", "modelInfo": primary, "path": cli.path, "modelsCached": false]]
+        let cached = homeReport(home: root, drivers: drivers)
+        XCTAssertEqual(cached.compactMap { $0["modelsCached"] as? Bool }, [false, true])
         XCTAssertEqual(cached.compactMap { $0["models"] as? [String] }, [["personal"], ["cached"]])
-        let fresh = homeReport(home: root, codexInfo: primary, refreshCodexWith: cli.path)
+        let fresh = homeReport(home: root, drivers: drivers, fresh: true)
+        XCTAssertEqual(fresh.compactMap { $0["modelsCached"] as? Bool }, [false, false])
         XCTAssertEqual(fresh.count, 2)
         XCTAssertEqual(fresh.compactMap { $0["models"] as? [String] }, [["personal"], ["work-live"]])
+    }
+
+    func testRefreshReusesDefaultClaudeProbeEvenWhenItReturnedNoModels() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+        let cli = root.appendingPathComponent("claude")
+        let log = root.appendingPathComponent("calls")
+        try "#!/bin/sh\necho called >> \"\(log.path)\"\n".write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        for info in [[["id": "primary"]], []] {
+            let drivers: [[String: Any]] = [["driver": "claude", "path": cli.path, "modelInfo": info]]
+            let rows = homeReport(home: root, drivers: drivers, probeModels: true, fresh: true)
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertEqual(rows.first?["models"] as? [String] ?? [], info.compactMap { $0["id"] })
+            XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
+        }
     }
 
     func testRealCodexCatalog() throws {

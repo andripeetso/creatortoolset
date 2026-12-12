@@ -15,6 +15,9 @@ import {
   ENV_NAME_RE,
   MODE_RE,
   MODEL_RE,
+  MAX_CUSTOM_MODELS,
+  MAX_FAVORITE_MODELS,
+  MAX_ORDERED_MODELS,
   SIGN_IN_ERROR_RE,
   runsOn,
   type Device,
@@ -75,17 +78,19 @@ const readJson = <T>(file: string): T | null => {
   }
 };
 
-// one write at a time: two saves from two requests can't interleave the tmp file (as users.ts does)
+// Serialize the read/modify/write as well as the rename. A late result must see any earlier Settings save.
 let writes: Promise<void> = Promise.resolve();
-function writeAtomic(file: string, data: unknown): Promise<void> {
-  const run = writes.then(async () => {
-    await mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${process.pid}`;
-    await writeFile(tmp, JSON.stringify(data, null, 2));
-    await rename(tmp, file);
-  });
+function queueWrite(change: () => Promise<void>): Promise<void> {
+  const run = writes.then(change);
   writes = run.catch(() => {});
   return run;
+}
+
+async function writeAtomic(file: string, data: unknown): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  await writeFile(tmp, JSON.stringify(data, null, 2));
+  await rename(tmp, file);
 }
 
 /** "workspace", "ws:<workspaceId>", or a username (its own). Anything else (a path, a reserved word) has no settings. */
@@ -128,10 +133,12 @@ export const ownSettings = (username: string): ProviderSettings | null => savedF
  * Saves a scope's settings. An instance keeps its last check across saves while it is the same CLI on the same Mac in
  * the same folder (parseSettings drops lastCheck from the page, so a Settings save would lose it otherwise).
  */
-export async function saveSettings(s: ProviderSettings, scope: Scope = "workspace"): Promise<void> {
+export function saveSettings(s: ProviderSettings, scope: Scope = "workspace"): Promise<void> {
+  return queueWrite(() => persistSettings(s, scope));
+}
+
+async function persistSettings(s: ProviderSettings, scope: Scope): Promise<void> {
   if (!validScope(scope)) throw new Error("Not a provider scope");
-  // an instance keeps its last check across saves while it is the same CLI on the same Mac in the same folder
-  // (parseSettings drops lastCheck from the page, so a Settings save would lose it otherwise)
   const prev = savedFor(scope)?.instances ?? [];
   // a preset's endpoint lives in the plug-in: strip it from the instances before they reach the file
   const stored: ProviderSettings = {
@@ -155,9 +162,15 @@ export const saveWorkspaceSettings = (workspaceId: string, s: ProviderSettings):
 export async function dropWorkspaceSettings(workspaceId: string): Promise<void> {
   const scope = workspaceScope(workspaceId);
   if (!validScope(scope)) throw new Error("Not a provider scope");
-  await rm(FILE(scope), { force: true });
-  saved.delete(scope);
-  for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`)) delete checks[k];
+  return dropSettings(scope);
+}
+
+function dropSettings(scope: Scope): Promise<void> {
+  return queueWrite(async () => {
+    await rm(FILE(scope), { force: true });
+    saved.delete(scope);
+    for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`)) delete checks[k];
+  });
 }
 
 /** Setup's "Connected": an enabled instance of this account's own whose last check passed. Survives a restart. */
@@ -165,45 +178,52 @@ export const connectedOwn = (username: string): boolean => (ownSettings(username
 
 export async function dropOwnSettings(username: string): Promise<void> {
   if (!validScope(username) || username === "workspace" || WS_SCOPE_RE.test(username)) throw new Error("Not a provider scope");
-  await rm(FILE(username), { force: true });
-  saved.delete(username);
-  for (const k of Object.keys(checks)) if (k.startsWith(`${username}:`)) delete checks[k];
+  return dropSettings(username);
 }
 
 export const providerChecks = () => checks;
 
 /** A recorded call outcome stands this long before a call with the same result rewrites the saved file. */
 const NOTE_MS = 10 * 60_000;
+type CheckedLogin = Pick<ProviderInstance, "device" | "driver" | "home" | "model">;
 
 /**
  * A real AI call's outcome is the instance's check: "Answered" or the plain failure. Written only when it changed, or the
  * saved one is older than NOTE_MS, so a busy AI does not rewrite the settings file on every call.
  */
-export async function noteCallOutcome(scope: Scope, instance: string, ok: boolean, error?: string, note?: string): Promise<void> {
+export async function noteCallOutcome(scope: Scope, instance: string, ok: boolean, error?: string, note?: string, run?: CheckedLogin): Promise<void> {
   const key = `${scope}:${instance}`;
   const savedCheck = (scope === "workspace" ? providerSettings() : savedFor(scope))?.instances.find((i) => i.id === instance)?.lastCheck;
   const prev = checks[key] ?? savedCheck;
-  const sameResult = prev?.ok === ok && (prev.note ?? "") === (note ?? "") && (ok || (checks[key]?.error ?? "") === (error ?? "").slice(0, 300));
+  const sameResult = prev?.ok === ok && prev.model === run?.model && (prev.note ?? "") === (note ?? "") && (ok || (checks[key]?.error ?? "") === (error ?? "").slice(0, 300));
   if (prev && sameResult && Date.now() - prev.at < NOTE_MS) return;
-  await recordCheck(key, { ok, ms: 0, at: Date.now(), ...(error ? { error: error.slice(0, 300) } : {}), ...(note ? { note } : {}) });
+  await recordCheck(key, { ok, ms: 0, at: Date.now(), model: run?.model, ...(error ? { error: error.slice(0, 300) } : {}), ...(note ? { note } : {}) }, run);
 }
 /** Keeps a check (Settings shows it) and, on the instance it was for, its `lastCheck` (kept across restarts). */
-export async function recordCheck(key: string, c: ProviderCheck): Promise<void> {
-  checks[key] = c;
-  const at = key.lastIndexOf(":");
-  const scope: Scope = at < 0 ? "workspace" : key.slice(0, at);
-  const id = at < 0 ? key : key.slice(at + 1);
-  const s = scope === "workspace" ? providerSettings() : savedFor(scope);
-  if (!s?.instances.some((i) => i.id === id)) return;
-  const was = s.instances.find((i) => i.id === id)?.lastCheck;
-  const instances = s.instances.map((i) => (i.id === id ? { ...i, lastCheck: { ok: c.ok, at: c.at, ms: c.ms, ...(c.model !== undefined ? { model: c.model } : {}), ...(c.note ? { note: c.note.slice(0, 200) } : {}) } } : i));
-  await saveSettings({ ...s, instances }, scope);
-  // an AI that starts or stops answering, or meets its plan's limit, is what Settings, setup and Home show; a same result again is not news. The
-  // team's AI is shown to the admins only (api/providers.ts viewFor), so they are the ones told
-  // a plan's limit reached or over (the note) is news too
-  if (was?.ok === c.ok && (was.note ?? "") === (c.note ?? "")) return;
-  if (scope === "workspace" || WS_SCOPE_RE.test(scope)) announceAdmins("providers");
-  else announce(scope, "providers");
+export function recordCheck(key: string, c: ProviderCheck, login?: CheckedLogin, tested?: Omit<Selection, "instance">): Promise<void> {
+  return queueWrite(async () => {
+    const at = key.lastIndexOf(":");
+    const scope: Scope = at < 0 ? "workspace" : key.slice(0, at);
+    const id = at < 0 ? key : key.slice(at + 1);
+    const s = scope === "workspace" ? providerSettings() : savedFor(scope);
+    const current = s?.instances.find((i) => i.id === id);
+    if (!s || !current) return;
+    if (login && (login.driver !== current.driver || login.device !== current.device || login.home !== current.home)) return;
+    if (tested) {
+      const models = current.model === undefined && s.default.instance !== id ? modelsFor(current) : [];
+      const selected = effectiveSelection(s, current, models);
+      if (tested.model !== selected.model || tested.effort !== selected.effort || tested.mode !== selected.mode) return;
+    }
+    const was = current.lastCheck;
+    const lastCheck = { ok: c.ok, at: c.at, ms: c.ms, model: c.model, ...(c.note ? { note: c.note.slice(0, 200) } : {}) };
+    const instances = s.instances.map((i) => i.id === id ? { ...i, lastCheck } : i);
+    checks[key] = c;
+    await persistSettings({ ...s, instances }, scope);
+    // Refresh Settings, setup and Home only for a change in model, availability or plan limit.
+    if (was?.ok === c.ok && was.model === c.model && (was.note ?? "") === (c.note ?? "")) return;
+    if (scope === "workspace" || WS_SCOPE_RE.test(scope)) announceAdmins("providers");
+    else announce(scope, "providers");
+  });
 }
 
 /**
@@ -235,7 +255,9 @@ export function clearSignInChecks(deviceId: string, owner: string, drivers: Read
         instances: instances.map((i) => (i.preset ? { ...i, baseUrl: undefined } : i)),
       };
       saved.set(scope, stored);
-      void writeAtomic(FILE(scope), stored).catch(() => {});
+      void queueWrite(async () => {
+        if (saved.get(scope) === stored) await writeAtomic(FILE(scope), stored);
+      }).catch(() => {});
     }
   }
 }
@@ -387,9 +409,10 @@ const isLocalInstance = (inst: ProviderInstance, allowServerLocal = true): boole
   (serverKind() === "mac" || (allowServerLocal && serverKind() === "server" && inst.driver === "antigravity" && !inst.binaryPath)) &&
   (!inst.device || isThisMachine(inst.device));
 
-/** Rich model metadata an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback, plus customModels. */
+/** Rich model metadata an instance offers (sync): account catalog or local cache, then driver fallback, plus customModels. */
 export function modelInfoFor(inst: ProviderInstance, opts: { allowServerLocal?: boolean } = {}): ModelInfo[] {
   const reported = reportModelInfoFor(inst);
+  if (inst.driver === "codex" && reported.length) return withCustomModelInfo(reported, inst);
   if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
     const own = localModelInfoCached(inst);
     if (own.length) return withCustomModelInfo(own, inst);
@@ -398,7 +421,7 @@ export function modelInfoFor(inst: ProviderInstance, opts: { allowServerLocal?: 
   return withCustomModelInfo((DRIVER_MODELS[inst.driver] ?? []).map((id) => ({ id })), inst);
 }
 
-/** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback, plus customModels. */
+/** The models an instance offers (sync): account catalog or local cache, then driver fallback, plus customModels. */
 export function modelsFor(inst: ProviderInstance, opts: { allowServerLocal?: boolean } = {}): string[] {
   return modelInfoFor(inst, opts).map((m) => m.id);
 }
@@ -407,10 +430,10 @@ export function modelsFor(inst: ProviderInstance, opts: { allowServerLocal?: boo
  * Rich live models an instance offers (async): for a remote paired Mac, what its report sent; on this Mac's server,
  * probes the CLI/ACP agent directly (5-min cached, zero tokens) so pickers get real names, sub-providers, efforts & modes.
  */
-export async function liveModelInfoFor(inst: ProviderInstance, opts: { force?: boolean; freshReport?: boolean; allowServerLocal?: boolean } = {}): Promise<ModelInfo[]> {
+export async function liveModelInfoFor(inst: ProviderInstance, opts: { force?: boolean; allowServerLocal?: boolean } = {}): Promise<ModelInfo[]> {
   const reported = reportModelInfoFor(inst);
-  // The Mac just asked the selected Codex login directly. A shared disk cache can still describe an older catalog.
-  if (opts.freshReport && inst.driver === "codex" && reported.length) {
+  // The Mac keeps the last live catalog for this login. The disk cache may still be older.
+  if (inst.driver === "codex" && reported.length) {
     return withCustomModelInfo(reported, inst);
   }
   if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
@@ -522,10 +545,10 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
       }
       return seen.size ? [...seen] : undefined;
     };
-    const customModels = parseModelList(i.customModels, 50, "custom model names");
-    const hiddenModels = parseModelList(i.hiddenModels, 200, "hidden model names");
-    const favoriteModels = parseModelList(i.favoriteModels, 50, "favorite model names");
-    const modelOrder = parseModelList(i.modelOrder, 200, "ordered model names");
+    const customModels = parseModelList(i.customModels, MAX_CUSTOM_MODELS, "custom model names");
+    const hiddenModels = parseModelList(i.hiddenModels, MAX_ORDERED_MODELS, "hidden model names");
+    const favoriteModels = parseModelList(i.favoriteModels, MAX_FAVORITE_MODELS, "favorite model names");
+    const modelOrder = parseModelList(i.modelOrder, MAX_ORDERED_MODELS, "ordered model names");
     instances.push({
       id: i.id,
       driver: i.driver as Driver,

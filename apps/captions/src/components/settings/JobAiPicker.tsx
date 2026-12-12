@@ -499,7 +499,7 @@ export function JobAiPicker({
   const curModels = inst ? listModels(inst) : [];
   const curInfoMap = (inst && infoMaps.get(inst.id)) || new Map<string, ModelInfo>();
   const resolvedCur = inst ? effectiveSelection(set, inst, curModels) : { model: cur.model, effort: cur.effort, mode: cur.mode };
-  const shownModel = cur.model || resolvedCur.model;
+  const shownModel = cur.model ?? resolvedCur.model;
   const shownInfo = shownModel ? curInfoMap.get(shownModel) : undefined;
   const shownSub = shownModel ? modelSubProvider(shownModel, shownInfo) : undefined;
   const shownEffort = cur.effort || resolvedCur.effort;
@@ -508,7 +508,12 @@ export function JobAiPicker({
   const activeModes = shownInfo?.modes ?? [...curInfoMap.values()].find((m) => m.modes?.length)?.modes ?? [];
   const onKey = !!ownKey?.on;
   const explicit = !onKey && (isDefaultRow || !!sel);
-  const curCheck = inst ? checkOf?.(inst) : undefined;
+  const checkForSelection = checkOf && ((i: ProviderInstance) => {
+    const check = checkOf(i);
+    const model = i.id === cur.instance ? shownModel : effectiveSelection(set, i, listModels(i)).model;
+    return check?.model === model ? check : undefined;
+  });
+  const curCheck = inst ? checkForSelection?.(inst) : undefined;
 
   const fallbackInst = fallback ? set.instances.find((i) => i.id === fallback.instance) : undefined;
   const fallbackEffective = fallback && fallbackInst
@@ -637,7 +642,7 @@ export function JobAiPicker({
           instances={visibleInstances}
           selected={activeTab}
           hasFavorites={hasFavorites}
-          checkOf={checkOf}
+          checkOf={checkForSelection}
           deviceNameOf={deviceNameOf}
           onSelect={(next) => {
             setRailTab(next);
@@ -653,7 +658,7 @@ export function JobAiPicker({
           visibleInstances={visibleInstances}
           listModels={listModels}
           infoMaps={infoMaps}
-          checkOf={checkOf}
+          checkOf={checkForSelection}
           deviceNameOf={deviceNameOf}
           showDefaultModelOption
           defaultModelLabel="Provider default"

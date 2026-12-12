@@ -30,20 +30,34 @@ describe("Codex's model list follows the login on this Mac", () => {
     writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "cached", visibility: "list" }] }));
     const { device } = pairDevice("alex", "Studio");
     saveReport(device.id, {
-      at: Date.now(), drivers: [{ driver: "codex", installed: true, models: ["live"] }], homes: [],
+      at: Date.now(), drivers: [{ driver: "codex", installed: true, modelsCached: false, models: ["live"] }], homes: [],
       machine: { cpus: 8, memGb: 16, host: os.hostname() },
     });
     const inst = { ...codex, device: device.id };
-    expect(await liveModelInfoFor(inst, { freshReport: true })).toEqual([{ id: "live" }]);
+    expect(await liveModelInfoFor(inst)).toEqual([{ id: "live" }]);
     expect(reportModelsFor({ ...inst, home })).toEqual([]);
-    expect(await liveModelInfoFor({ ...inst, home }, { freshReport: true })).toEqual([{ id: "cached" }]);
+    expect(await liveModelInfoFor({ ...inst, home })).toEqual([{ id: "cached" }]);
     saveReport(device.id, {
-      at: Date.now(), drivers: [{ driver: "codex", installed: true, models: ["live"] }],
-      homes: [{ driver: "codex", home, models: ["work"] }],
+      at: Date.now(), drivers: [{ driver: "codex", installed: true, modelsCached: false, models: ["live"] }],
+      homes: [{ driver: "codex", home, modelsCached: false, models: ["work"] }],
       machine: { cpus: 8, memGb: 16, host: os.hostname() },
     });
-    expect(await liveModelInfoFor({ ...inst, home }, { freshReport: true })).toEqual([{ id: "work" }]);
+    expect(await liveModelInfoFor({ ...inst, home })).toEqual([{ id: "work" }]);
     expect(reportModelsFor(inst)).toEqual(["live"]);
+    for (const fallback of [{}, { modelsCached: true, models: ["older"] }]) {
+      saveReport(device.id, {
+        at: Date.now(), drivers: [{ driver: "codex", installed: true, ...fallback }],
+        homes: [{ driver: "codex", home, ...fallback }],
+        machine: { cpus: 8, memGb: 16, host: os.hostname() },
+      });
+      expect(modelsFor(inst)).toEqual(["live"]);
+      expect(await liveModelsFor({ ...inst, home })).toEqual(["work"]);
+    }
+    saveReport(device.id, {
+      at: Date.now(), drivers: [{ driver: "codex", installed: true, signedIn: false }],
+      homes: [{ driver: "codex", home, modelsCached: false, models: ["new"] }],
+    });
+    expect(await liveModelsFor({ ...inst, home })).toEqual(["new"]);
   });
 
   it("offers the listed slugs by priority, skipping hidden ones, and never the fallback", () => {

@@ -144,7 +144,11 @@ describe("ProviderDetail", () => {
     const inst: ProviderInstance = { id: "codex", driver: "codex", name: "Codex", enabled: true, device: "mac1" };
     const status = { tone: "attention" as const, text: "Not signed in", action: "sign-in" as const };
     expect(detail(inst, { status, onSignIn: () => {} })).toContain(">Sign in<");
-    expect(detail(inst, { status })).not.toContain(">Sign in<");
+    expect(detail(inst, { status, onSignIn: () => {} })).toContain(">Test<");
+    const remote = detail({ ...inst, home: "/Users/me/.codex-work folder" }, { status });
+    expect(remote).not.toContain(">Sign in<");
+    expect(remote).toContain(">Test<");
+    expect(remote).toContain("CODEX_HOME=&#x27;/Users/me/.codex-work folder&#x27; codex login");
     const busy = detail(inst, { status, onSignIn: () => {}, signingIn: true });
     expect(busy).toContain(">Signing in…<");
     expect(busy).toContain('disabled=""');

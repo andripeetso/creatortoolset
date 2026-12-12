@@ -10,9 +10,9 @@ const { devicesApp } = await import("./devices");
 const { macUsageSince, relayRoutes, streamMacClaude, MacClaudeError } = await import("./lib/mac-claude");
 const { providersApp } = await import("./providers");
 const { deviceForToken, deviceOf, pairDevice } = await import("./lib/devices");
-const { ownSettings, parseSettings, providerSettings, saveSettings } = await import("./lib/providers");
+const { noteCallOutcome, ownSettings, parseSettings, providerChecks, providerSettings, saveSettings } = await import("./lib/providers");
 const { createUser } = await import("./users");
-import type { ProviderSettings } from "../contracts/providers";
+import type { ProviderSettings, ProvidersView } from "../contracts/providers";
 import type { SessionUser } from "./users";
 import type { AuthVars } from "./auth";
 
@@ -57,6 +57,61 @@ beforeAll(async () => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("provider settings and in-flight tests", () => {
+  it.each(["login", "model", "effort", "name"])("retains a change to the %s made during a provider test", async (change) => {
+    as({ username: "alex", role: "admin" });
+    const set = workspace();
+    await saveSettings(set);
+    const wait = relay(alex.token, "/wait");
+    const test = app.request("/api/providers/workspace/claude_work/check", { method: "POST" });
+    const req = (await (await wait).json()) as { id: string };
+    const next = workspace();
+    if (change === "login") next.instances[0]!.home = "/Users/me/.claude-new";
+    if (change === "effort") next.default.effort = "low";
+    if (change === "name") next.instances[0]!.name = "Renamed";
+    if (change === "model") next.default.model = "another-model";
+    const save = saveSettings(next);
+    await relay(alex.token, `/${req.id}/done`, { text: "ready" });
+    expect(await (await test).json()).toMatchObject({ ok: true });
+    await save;
+    const view = (await (await app.request("/api/providers")).json()) as ProvidersView;
+    expect(view.workspace?.settings).toMatchObject(next);
+    const check = view.checks["workspace:claude_work"];
+    if (change === "name") expect(check).toMatchObject({ ok: true, model: set.default.model, text: "ready" });
+    else expect(check).toBeUndefined();
+  });
+
+  it("records job outcomes by model and ignores a late failure from the previous login", async () => {
+    const settings = workspace();
+    const run = { ...settings.instances[0]!, model: "first" };
+    const key = `workspace:${run.id}`;
+    await saveSettings(settings);
+    await noteCallOutcome("workspace", run.id, true, undefined, undefined, run);
+    await noteCallOutcome("workspace", run.id, true, undefined, undefined, { ...run, model: "second" });
+    expect(providerChecks()[key]?.model).toBe("second");
+    const save = saveSettings(workspace({ instances: [{ ...run, home: "/Users/me/.claude-new" }] }));
+    await noteCallOutcome("workspace", run.id, false, "Late error", undefined, run);
+    await save;
+    expect(providerChecks()[key]).toBeUndefined();
+    expect(providerSettings().instances[0]?.lastCheck).toBeUndefined();
+  });
+
+  it("can reorder a full report with custom models and missing favorites", () => {
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `model-${i}`);
+    const parse = (lists: Partial<ProviderSettings["instances"][number]>) =>
+      parseSettings(workspace({ instances: [{ ...hub, device: alex.device.id, ...lists }] }));
+    for (const length of [199, 200, 201, 299, 300]) {
+      const order = ids(length);
+      expect(parse({ modelOrder: order, hiddenModels: order }).instances[0]?.modelOrder).toEqual(order);
+    }
+    expect(() => parse({ modelOrder: ids(301) })).toThrow();
+    for (const name of ["customModels", "favoriteModels"]) {
+      expect(() => parse({ [name]: ids(50) })).not.toThrow();
+      expect(() => parse({ [name]: ids(51) })).toThrow();
+    }
+  });
 });
 
 describe("routing: whose providers answer an account's job", () => {

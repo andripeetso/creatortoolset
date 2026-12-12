@@ -6,6 +6,8 @@ import {
   driverFields,
   ENV_NAME_RE,
   MODEL_RE,
+  MAX_CUSTOM_MODELS,
+  MAX_FAVORITE_MODELS,
   type Effort,
   type ModelInfo,
   type ProviderCheck,
@@ -172,21 +174,22 @@ export function ProviderDetail({
           title="Status"
           description={statusLine}
           control={
-            status.action === "sign-in" && onSignIn ? (
-              <Button size="sm" variant="outline" disabled={signingIn} onClick={onSignIn}>
-                {signingIn ? "Signing in…" : "Sign in"}
-              </Button>
-            ) : status.action === "install" ? (
-              install
-            ) : !status.action || status.action === "test" ? (
-              <Button size="sm" variant="outline" disabled={!canTest || checking} title={testTitle} onClick={onTest}>
-                {checking ? "Testing…" : "Test"}
-              </Button>
-            ) : undefined
+            status.action === "install" ? install : (
+              <div className="flex items-center gap-2">
+                {status.action === "sign-in" && onSignIn && (
+                  <Button size="sm" variant="outline" disabled={signingIn} onClick={onSignIn}>
+                    {signingIn ? "Signing in…" : "Sign in"}
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" disabled={!canTest || checking} title={testTitle} onClick={onTest}>
+                  {checking ? "Testing…" : "Test"}
+                </Button>
+              </div>
+            )
           }
         >
-          {status.action === "install" && !install && <InstallHelp driver={inst.driver} />}
-          {status.action === "sign-in" && !onSignIn && <SignInHelp driver={inst.driver} computer={computer ?? "its computer"} />}
+          {status.action === "install" && !install && <InstallHelp driver={inst.driver} home={inst.home} />}
+          {status.action === "sign-in" && !onSignIn && <SignInHelp driver={inst.driver} home={inst.home} computer={computer ?? "its computer"} />}
           {status.tone !== "neutral" && check && !check.ok && check.error && (
             <details className="text-xs text-muted-foreground" open={status.action === "test" && check.error.length <= 125}>
               <summary className="cursor-pointer">Error details{check.model ? ` · ${modelName(check.model)}` : ""}</summary>
@@ -228,7 +231,6 @@ export function ProviderDetail({
               value={selection.model}
               models={visibleModelsForPicker(models, inst, [selection.model])}
               infoById={infoById}
-              allowToolDefault
               onChange={chooseModel}
             />
           }
@@ -336,13 +338,11 @@ export function ModelPicker({
   value,
   models,
   infoById,
-  allowToolDefault,
   onChange,
 }: {
   value: string;
   models: string[];
   infoById: ReadonlyMap<string, ModelInfo>;
-  allowToolDefault: boolean;
   onChange: (model: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -393,14 +393,12 @@ export function ModelPicker({
           <CommandInput value={query} onValueChange={setQuery} placeholder="Search or enter model ID…" />
           <CommandList className="max-h-72">
             <CommandEmpty>{typed && !MODEL_RE.test(typed) ? "Invalid model ID" : "No models found"}</CommandEmpty>
-            {allowToolDefault && (
-              <CommandGroup>
-                <CommandItem value="tool default" onSelect={() => pick("")}>
-                  <span className="flex-1 truncate text-muted-foreground">Tool default</span>
-                  <Check className={cn("size-3.5 shrink-0", !!value && "invisible")} />
-                </CommandItem>
-              </CommandGroup>
-            )}
+            <CommandGroup>
+              <CommandItem value="tool default" onSelect={() => pick("")}>
+                <span className="flex-1 truncate text-muted-foreground">Tool default</span>
+                <Check className={cn("size-3.5 shrink-0", !!value && "invisible")} />
+              </CommandItem>
+            </CommandGroup>
             {groups.map((g, idx) => (
               <CommandGroup key={g.provider ?? `g-${idx}`} heading={g.label}>
                 {g.models.map((m) => {
@@ -594,7 +592,7 @@ function ProviderModelsManager({
             {allHidden ? "Show all" : "Hide all"}
           </Button>
         )}
-        <Button size="xs" variant="outline" disabled={customList.length >= 50 || draft !== null} onClick={() => { setDraft(""); setModelError(""); }}>
+        <Button size="xs" variant="outline" disabled={customList.length >= MAX_CUSTOM_MODELS || draft !== null} onClick={() => { setDraft(""); setModelError(""); }}>
           <Plus /> Add model
         </Button>
       </div>
@@ -645,7 +643,8 @@ function ProviderModelsManager({
                     <button
                       type="button"
                       aria-label={isFav ? `Remove ${id} from favorites` : `Favorite ${id}`}
-                      title={isFav ? "Remove from favorites" : "Add to favorites"}
+                      disabled={!isFav && favSet.size >= MAX_FAVORITE_MODELS}
+                      title={isFav ? "Remove from favorites" : favSet.size >= MAX_FAVORITE_MODELS ? "Remove a favorite to add another" : "Add to favorites"}
                       onClick={() => toggleFavorite(id)}
                       className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                     >

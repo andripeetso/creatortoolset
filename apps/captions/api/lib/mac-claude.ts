@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { DRIVERS, EFFORTS, MODE_RE, differentProviderAdvice, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope } from "../../contracts/providers";
+import { DRIVERS, EFFORTS, MAX_REPORTED_MODELS, MODE_RE, differentProviderAdvice, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope } from "../../contracts/providers";
 import type { DeviceHint } from "../../contracts/devices";
 import { isLimitNotice, limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
 import { env, keepsOverRestart } from "./env";
@@ -116,6 +116,8 @@ export interface MacOpts {
   timeoutMs?: number;
   /** When true, do not record a failing call outcome in provider checks (used on intermediate failover attempts). */
   skipFailOutcome?: boolean;
+  /** Provider tests persist their own timed result once the selected login and model are verified. */
+  skipOutcome?: boolean;
 }
 
 /** Human-readable CLI label for a provider driver, defaulting to "Claude". */
@@ -572,7 +574,7 @@ export function streamMacClaude(
 }
 
 type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "permissionMode" | "keep" | "timeoutMs" | "skipFailOutcome">;
-type Hooks = Pick<MacOpts, "onStep" | "onAsk" | "onSession" | "onBackground">;
+type Hooks = Pick<MacOpts, "onStep" | "onAsk" | "onSession" | "onBackground" | "skipOutcome">;
 
 /** The promise of one request's answer: a new one waits for its Mac, one taken up after a restart (`claimed`) is already with it. */
 function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, onDelta: (text: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, hooks: Hooks): Promise<string> {
@@ -618,9 +620,9 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
     };
     // the instance this call went through, if any: its outcome is recorded as that instance's check
     const noteOutcome = (ok: boolean, error?: string, note?: string) => {
-      if (!ok && r.skipFailOutcome) return;
+      if (hooks.skipOutcome || (!ok && r.skipFailOutcome)) return;
       const p = r.provider;
-      if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note).catch(() => {});
+      if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note, { ...p, model: askedModel(r) }).catch(() => {});
     };
     const onAbort = () => r.fail(new MacClaudeError("Stopped", "stopped"));
     const tickMs = r.timeoutMs !== undefined ? Math.min(5_000, Math.max(50, Math.floor(timeoutMs / 2))) : 5_000;
@@ -883,7 +885,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
         const s = m.trim();
         if (MODEL_RE.test(s) && !seen.has(s)) {
           seen.add(s);
-          if (seen.size >= 200) break;
+          if (seen.size >= MAX_REPORTED_MODELS) break;
         }
       }
       return seen.size ? [...seen] : undefined;
@@ -921,7 +923,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
         }
         if (o.legacy === true) entry.legacy = true;
         out.push(entry);
-        if (out.length >= 200) break;
+        if (out.length >= MAX_REPORTED_MODELS) break;
       }
       return out.length ? out : undefined;
     };

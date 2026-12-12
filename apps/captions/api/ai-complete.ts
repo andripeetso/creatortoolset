@@ -483,7 +483,7 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
     if (primaryFailRecorded || mac.skipFailOutcome) return;
     if (p.scope && p.instance && (err.kind === "failed" || err.kind === "timeout")) {
       primaryFailRecorded = true;
-      void noteCallOutcome(p.scope, p.instance, false, err.message).catch(() => {});
+      void noteCallOutcome(p.scope, p.instance, false, err.message, undefined, { ...p, model: mac.model || p.model }).catch(() => {});
     }
   };
 

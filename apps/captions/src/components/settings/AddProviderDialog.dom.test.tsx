@@ -45,6 +45,28 @@ const findButton = (text: string) =>
 const click = async (text: string) => act(async () => { findButton(text)!.click(); });
 
 describe("AddProviderDialog interactive behaviour", () => {
+  it("does not add or sign in when an installation finishes after Cancel", async () => {
+    let finish!: (result: true) => void;
+    const install = new Promise<true>((resolve) => { finish = resolve; });
+    const onAdd = vi.fn();
+    const onClose = vi.fn();
+    const signIn = vi.fn();
+    await act(async () => {
+      root!.render(
+        <AddProviderDialog deviceName="Studio Mac" initialDriver="codex" instances={[]}
+          report={{ at: 1, drivers: [{ driver: "codex", installed: false }], homes: [] }}
+          onClose={onClose} onAdd={onAdd} signInFor={() => signIn} canInstall={() => true} onInstall={() => install} />,
+      );
+    });
+    await click("Next");
+    await click("Install and add");
+    await click("Cancel");
+    expect(onClose).toHaveBeenCalledOnce();
+    await act(async () => { finish(true); });
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(signIn).not.toHaveBeenCalled();
+  });
+
   it("keeps the dialog open and routes errors cleanly when the user switches tools mid-install", async () => {
     let finishInstall!: (v: true | string) => void;
     const onInstall = vi.fn(() => new Promise<true | string>((r) => (finishInstall = r)));

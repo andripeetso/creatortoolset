@@ -85,6 +85,95 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     expect(search).toBe("");
   });
 
+  async function openSettings(role: "team" | "admin", overrides: object, respond: (url: string, init?: RequestInit) => Promise<Response | undefined>) {
+    const view = {
+      workspace: null, own: null, using: "none", checks: {}, models: {}, usage: [], limits: [],
+      devices: [{ ...mac, report: { ...mac.report, drivers: [{ driver: "codex", installed: true, signedIn: false }] } }],
+      ...overrides,
+    };
+    const setup = { local: true, rows: [] };
+    const catalog = { drivers: [{ id: "codex", label: "Codex", featured: true, runs: true, devices: [] }] };
+    useAuth.setState({ required: true, me: { username: "sam", role, cloud: false, off: [] }, kind: "mac" });
+    putCached("sam", "/api/providers", view);
+    putCached("sam", "/api/setup/ai", setup);
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) =>
+      await respond(url, init) ?? Response.json(url === "/api/providers" ? view : url === "/api/setup/ai" ? setup :
+        url === "/api/providers/drivers" ? catalog : { tools: null, plan: null, detected: null, done: true, have: [], mcpTo: [] }));
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+    await act(async () => {
+      root!.render(createElement(MemoryRouter, { initialEntries: ["/settings/providers"] }, createElement(ProvidersSection, {})));
+    });
+    return view;
+  }
+
+  const clickButton = (text: string) => act(async () => {
+    Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === text || (text === "Codex" && b.textContent?.includes(text)))!.click();
+  });
+
+  it("keeps a member's first Add and sign in open through the save, then signs in once", async () => {
+    let finish!: () => void;
+    const saving = new Promise<void>((resolve) => { finish = resolve; });
+    const login = vi.fn();
+    const view = await openSettings("team", {}, async (url, init) => {
+      if (url === "/api/providers/own") {
+        await saving;
+        return Response.json({ ...view, own: JSON.parse(String(init?.body)), using: "own" });
+      }
+      if (url === "/api/setup/ai/signin") {
+        login(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true });
+      }
+    });
+    for (const step of ["Add provider", "Codex", "Next", "Next", "Add and sign in"]) await clickButton(step);
+    expect(dialog()).toContain("Saving");
+    expect(login).not.toHaveBeenCalled();
+    await act(async () => { finish(); });
+    expect(dialog()).toBe("");
+    expect(login).toHaveBeenCalledExactlyOnceWith({ id: "codex" });
+  });
+
+  it("rechecks the selected sign-in on return even when the default account was already signed in", async () => {
+    const inst = { id: "work", driver: "codex", name: "Work", enabled: true, device: mac.id, home: "/Users/me/.codex-work" };
+    const settings = { instances: [inst], default: { instance: inst.id, model: "work-model", effort: "high" }, jobs: {} };
+    const calls: string[] = [];
+    await openSettings("admin", {
+      workspace: { settings, editable: true }, using: "workspace",
+      devices: [{ ...mac, report: { at: Date.now(), drivers: [{ driver: "codex", installed: true, signedIn: true }], homes: [] } }],
+      checks: { "workspace:work": { at: Date.now(), ok: false, model: "work-model", error: "Not signed in", ms: 1 } },
+    }, async (url, init) => {
+      if (url === "/api/setup/ai/signin") {
+        calls.push(JSON.parse(String(init?.body)).home);
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith("/check")) {
+        calls.push(url);
+        return Response.json({ at: Date.now(), model: "work-model", ok: true, ms: 10 });
+      }
+    });
+    await clickButton("Sign in");
+    expect(calls).toEqual([inst.home]);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(calls).toEqual([inst.home, "/api/providers/workspace/work/check"]);
+    expect(document.querySelector(".provider-editor")?.textContent).not.toContain("Needs sign-in");
+  });
+
+  it("offers a manual test for a custom command missing from the built-in tool report", async () => {
+    const inst = { id: "custom", driver: "acp", name: "Agent", enabled: true, device: mac.id, acp: { command: "agent", args: [] } };
+    const settings = { instances: [inst], default: { instance: inst.id, model: "", effort: "high" }, jobs: {} };
+    const tests: string[] = [];
+    await openSettings("admin", { workspace: { settings, editable: true }, using: "workspace" }, async (url) => {
+      if (url.endsWith("/check")) {
+        tests.push(url);
+        return Response.json({ at: Date.now(), model: "", ok: true, ms: 10 });
+      }
+    });
+    expect(document.querySelector(".provider-editor")?.textContent).not.toContain("Not installed");
+    expect(tests).toEqual([]);
+    await clickButton("Test");
+    expect(tests).toEqual(["/api/providers/workspace/custom/check"]);
+  });
+
   it("merges a slow install's add into the latest provider set instead of overwriting a provider added meanwhile", async () => {
     const dev = {
       ...mac,

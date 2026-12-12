@@ -196,6 +196,12 @@ export function AddProviderDialog({
   // A long install may finish while the person is setting up another account.
   const draft = useRef(0);
   const mounted = useRef(true);
+  // Switching to another draft lets an install finish. Explicit cancellation abandons its pending add.
+  const cancelled = useRef(false);
+  const cancel = () => {
+    cancelled.current = true;
+    onClose();
+  };
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -286,12 +292,13 @@ export function AddProviderDialog({
     const target = driver;
     const current = draft.current;
     const inst = buildInstance({ driver, home: chosenHome, name: label, device: "", takenIds: instances.map((i) => i.id), command });
-    const active = () => mounted.current && current === draft.current;
+    const active = () => mounted.current && !cancelled.current && current === draft.current;
     setError(null);
     setSaving((s) => ({ ...s, [target]: true }));
     try {
       if (installFirst) {
         const result = await onInstall!(target);
+        if (cancelled.current) return;
         if (result !== true) throw new Error(result);
       }
       const next = { ...inst, model: selected, effort, ...(preset && { preset: preset.id }) };
@@ -302,6 +309,7 @@ export function AddProviderDialog({
         signIn?.(saved);
       }
     } catch (e) {
+      if (cancelled.current) return;
       if (active()) setError(msg(e));
       else onBackgroundError?.(msg(e));
     } finally {
@@ -310,7 +318,7 @@ export function AddProviderDialog({
   };
 
   return (
-    <SettingsDialog open onOpenChange={(open) => !open && onClose()}>
+    <SettingsDialog open onOpenChange={(open) => !open && cancel()}>
       <SettingsDialogContent className="max-h-[90dvh] gap-0 overflow-hidden p-0 sm:max-w-[38rem]">
         <form className="flex max-h-[90dvh] min-w-0 flex-col" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
           <DialogHeader className="gap-1 px-5 pt-5">
@@ -392,7 +400,7 @@ export function AddProviderDialog({
               <>
                 <div className="divide-y rounded-lg border">
                   <Row title="Model" control={
-                    <ModelPicker value={selected} models={models} infoById={infoById} allowToolDefault
+                    <ModelPicker value={selected} models={models} infoById={infoById}
                       onChange={(id) => { setModel(id); setEffort("recommended"); }} />
                   } />
                   {efforts.length > 0 && <Row title="Thinking" control={
@@ -400,7 +408,7 @@ export function AddProviderDialog({
                       options={efforts.map((e) => ({ value: e, label: effortLabel(e) }))} />
                   } />}
                 </div>
-                {missing && !installFirst && <InstallHelp driver={driver} />}
+                {missing && !installFirst && <InstallHelp driver={driver} home={chosenHome} />}
                 {installFirst && <p className="text-sm text-muted-foreground">{toolLabel} will be installed on {deviceName}{signIn ? " and sign-in will open" : ""}.</p>}
                 {needsLogin && !missing && !signIn && SIGN_IN[driver] && (
                   <p className="text-sm text-muted-foreground">To sign in on {deviceName}, run <code>{SIGN_IN[driver]}</code> in Terminal.</p>
@@ -411,7 +419,7 @@ export function AddProviderDialog({
           {(error || catalogError) && <p role="alert" className="px-5 pb-3 text-sm text-destructive">{error ?? catalogError}</p>}
           <DialogFooter className="flex-row items-center border-t px-5 py-3">
             {step > 0 && <Button type="button" variant="ghost" className="mr-auto" onClick={() => go(step - 1)}>Back</Button>}
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={cancel}>Cancel</Button>
             <Button type="submit" disabled={!catalog || (step === 2 && busy)}>
               {step < 2 ? "Next" : installLabel ?? (busy ? "Saving…" : installFirst ? "Install and add" : signIn ? "Add and sign in" : "Add provider")}
             </Button>

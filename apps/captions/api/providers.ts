@@ -163,6 +163,7 @@ export async function checkInstance(scope: Scope, inst: ProviderInstance, s: Pro
   try {
     const text = await streamMacClaude("Answer with one word.", "Reply with just: ready", undefined, () => {}, undefined, {
       label: "Provider check",
+      skipOutcome: true,
       provider: { instance: inst.id, driver: inst.driver, home: inst.home, model, effort, device, scope, ...runFields(inst, selection) },
     });
     check = { ok: true, ms: Date.now() - started, model, text: text.trim().slice(0, 80), at: Date.now() };
@@ -173,10 +174,7 @@ export async function checkInstance(scope: Scope, inst: ProviderInstance, s: Pro
         ? { ok: true, ms: Date.now() - started, model, note: limitLine(error), at: Date.now() }
         : { ok: false, ms: Date.now() - started, model, error, at: Date.now() };
   }
-  const current = instanceIn(scope, inst.id);
-  if (current && current.driver === inst.driver && current.device === inst.device && current.home === inst.home) {
-    await recordCheck(`${scope}:${inst.id}`, check);
-  }
+  await recordCheck(`${scope}:${inst.id}`, check, inst, selection);
   return check;
 }
 
@@ -203,6 +201,6 @@ providersApp.post("/:scope/:id/models/refresh", async (c) => {
   if (!current || current.driver !== inst.driver || current.device !== inst.device || current.home !== inst.home) {
     return c.json({ error: "The provider changed. Refresh its models again." }, 409);
   }
-  const info = await liveModelInfoFor(current, { force: true, freshReport, allowServerLocal: scope === "workspace" || findAdmin(scope) });
+  const info = await liveModelInfoFor(current, { force: true, allowServerLocal: scope === "workspace" || findAdmin(scope) });
   return c.json({ models: info.map((m) => m.id), modelInfo: info, requestedRemote: freshReport });
 });
