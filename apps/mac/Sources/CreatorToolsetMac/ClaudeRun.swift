@@ -622,6 +622,16 @@ func prepareFolder(_ req: RelayRequest, work: URL, tmp: URL, emptyFolder: URL? =
     if folder && req.files["sessions/INDEX.md"] != nil { system += piecesNote }
     // the assistant's folder keeps what's in it, and is synced on a turn with no file too, so no link stays there either
     if folder || req.workdir != nil { try syncFolder(cwd, req.files, prune: req.workdir == nil) }
+    if req.asks, req.mcp != nil, let job = Bundle.main.url(forResource: "assistant-job", withExtension: "py") {
+        system += """
+
+        For custom long commands use python3 "\(job.path)" JOB.json --output FILE [--output FILE] -- PROGRAM ARGS.
+        Put JOB.json in the project's persistent working directory. For remote work copy the script there and run it on that computer.
+        It waits for its child, logs output and saves the exit result. Read status with the same script and JOB.json alone.
+        Reuse that job file on reconnect. Check its log and outputs before using --retry for a failed or interrupted job.
+        A completed command still needs media and delivery checks. Never wait on a process name.
+        """
+    }
     return (cwd, system)
 }
 
