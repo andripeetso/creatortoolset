@@ -6,6 +6,7 @@ import { isLimitLine, isLimitNotice, limitResetAt } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
 import { LinkedText, ReplyText } from "@/components/ReplyText";
 import { Button } from "@/components/ui/button";
+import { ChatSurface } from "@/components/ui/chat-surface";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { chatAddInPlace, chatWhereTheyAre } from "@/pages/library/Import";
 import { Input } from "@/components/ui/input";
@@ -1335,7 +1336,7 @@ export function AssistantDock() {
               </div>
             ));
 
-  return (
+  const panel = (
     <section
       ref={cardRef}
       aria-label="Assistant"
@@ -1366,7 +1367,7 @@ export function AssistantDock() {
             ),
       )}
       // --chat-w is the layout's width on <html> (lib/chat-mode.ts): the panel follows a drag of its edge at once
-      style={chatMode ? { ...tint, width: "var(--chat-w)" } : place.mode === "dock" ? { ...tint, width: DOCK_W } : tint}
+      style={chatMode ? { width: "var(--chat-w)" } : place.mode === "dock" ? { ...tint, width: DOCK_W } : tint}
       onDragOver={(e) => {
         // the Media Library's clips or folders (only the type list is readable while dragging) or files from the computer
         const clips = e.dataTransfer.types.includes(CLIP_CARDS);
@@ -1752,6 +1753,7 @@ export function AssistantDock() {
       {chatMode && !layout.full && <ChatEdge />}
     </section>
   );
+  return <ChatSurface.Provider value={chatMode}>{panel}</ChatSurface.Provider>;
 }
 
 /**

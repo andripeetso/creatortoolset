@@ -231,8 +231,7 @@ function VideoPicker({
  * In feedback mode the box writes on the video on the right, so the dropdown shows that video and picking another one
  * opens it on the right.
  *
- * Feedback mode wears the workspace's colour through --workspace-tint (index.css): the chat side turns the violet
- * classes grey (tailwind.config.js), and this mode has to stand out.
+ * The filled header distinguishes feedback from a message even in chat mode's neutral palette.
  */
 export function FeedbackBar({ messages, notes }: { messages?: AssistantMessage[]; notes?: { fresh: string[]; told: string[] } }) {
   const count = useFeedback((s) => s.count);

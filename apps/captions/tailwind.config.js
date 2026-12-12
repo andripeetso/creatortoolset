@@ -7,8 +7,8 @@ const plugin = require("tailwindcss/plugin")
  * turns 950-600, accent backgrounds and borders 800-950 turn 200-50. Dark keeps Tailwind's own values. Accents
  * 500-700 and solid accent fills 50-400 are the same in both. zinc-925 sits between 900 and 950 (old #101014 panels).
  */
-/** The chat side in chat mode: the list of chats and the open chat. */
-const CHAT_SIDE = ":is([data-chat-side], [data-chat-panel])"
+/** The chat list, conversation and overlays opened from either. */
+const CHAT_SIDE = ":is([data-chat-side], [data-chat-panel], [data-chat-overlay])"
 const themed = (() => {
   const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(" ")
   const mirror = { 50: 950, 100: 900, 200: 800, 300: 700, 400: 600, 500: 500, 600: 400, 700: 300, 800: 200, 900: 100, 950: 50 }
@@ -48,7 +48,13 @@ const themed = (() => {
   // The chat side in chat mode wears neutral greys, never a colour, whatever the workspace or the person's own colour
   // (owner, 11-19: a violet chat beside a green workspace clashed)
   for (const [sel, isDark] of [[":root", false], [".dark", true]]) {
-    const v = {}
+    // Inherited colours have already resolved against the workspace on <html>.
+    // Resolve them again here from the same neutral shades as the chat controls.
+    const v = {
+      "--tint": "rgb(var(--violet-600))",
+      "--tint-text": "rgb(var(--t-violet-400))",
+      "--workspace-tint": "var(--tint)",
+    }
     const pick = (n, m) => rgb(colors.zinc[isDark ? n : m])
     for (const n of shades) v[`--violet-${n}`] = pick(n, n)
     for (const n of [50, 100, 200, 300, 400]) v[`--t-violet-${n}`] = pick(n, mirror[n])

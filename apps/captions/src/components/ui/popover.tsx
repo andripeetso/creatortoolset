@@ -4,6 +4,7 @@ import * as React from "react"
 import * as PopoverPrimitive from "@radix-ui/react-popover"
 
 import { cn } from "@/lib/utils"
+import { useChatOverlay } from "./chat-surface"
 
 function Popover({
   ...props
@@ -27,6 +28,7 @@ function PopoverContent({
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Content
         data-slot="popover-content"
+        data-chat-overlay={useChatOverlay()}
         align={align}
         sideOffset={sideOffset}
         className={cn(

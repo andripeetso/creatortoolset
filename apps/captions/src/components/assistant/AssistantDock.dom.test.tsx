@@ -56,6 +56,7 @@ function openMenuItem(bubble: HTMLButtonElement, label: string) {
 it("Hide until restart takes the bubble away, and Chat Mode brings it back", async () => {
   const bubble = await mountDock({ id: "r", role: "assistant", text: "Hello", at: 2, status: "done" });
   const hide = openMenuItem(bubble()!, "Hide until restart");
+  expect(hide.closest("[data-chat-overlay]")).toBeNull();
   await act(async () => hide.click());
   expect(bubble()).toBeNull();
   await act(async () => useChatMode.setState({ on: true }));
@@ -612,6 +613,9 @@ it("forwards chat id and newly picked model when clicking Retry on a failed repl
   await act(async () => pickerBtn!.click());
   const codexTab = document.querySelector<HTMLButtonElement>('button[role="tab"][aria-label="Codex"]');
   expect(codexTab).not.toBeNull();
+  // The picker is mounted outside the neutral chat panel, beside workspace menus.
+  expect(codexTab!.closest("[data-chat-panel]")).toBeNull();
+  expect(codexTab!.closest("[data-chat-overlay]")).not.toBeNull();
   await act(async () => codexTab!.click());
   const modelItem = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) => el.textContent?.includes("GPT 6 Luna"));
   expect(modelItem).not.toBeUndefined();
