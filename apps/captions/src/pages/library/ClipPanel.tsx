@@ -296,7 +296,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const changeBlur = async (on: boolean) => {
     await setAssetBlur(libraryId, a.id, on ? "yes" : "no", a.versionId).then(({ versionId }) => {
       setReread((n) => n + 1);
-      if (versionId) undoable(on ? "photo blurred" : "photo kept as filmed", async () => {
+      if (versionId) undoable(on ? "photo blurred" : "photo kept as shot", async () => {
         await setAssetBlur(libraryId, a.id, on ? "no" : "yes", versionId);
         setReread((n) => n + 1);
       });
@@ -387,7 +387,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
         {a.blur === "yes" && !fixed && mayKeepAsFilmed && faceBlur && (
           <DropdownMenuItem onSelect={() => void changeBlur(false)}>
             <ScanFace className="h-4 w-4" />
-            Keep as filmed
+            Keep as shot
           </DropdownMenuItem>
         )}
         {a.blur === "no" && !fixed && faceBlur && (

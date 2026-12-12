@@ -425,7 +425,7 @@ try {
       at = "Blurring library, the page";
       await pickLibrary(LIB.blur);
       await shot(`5-library`);
-      for (const [title, words] of [["No faces clip", "No faces found"], ["Kept clip", "Kept as filmed"]]) {
+      for (const [title, words] of [["No faces clip", "No faces found"], ["Kept clip", "Kept as shot"]]) {
         await page.locator("button[data-state]", { hasText: title }).first().click();
         await page.waitForTimeout(2500);
         const text = await lines(page.locator("body"));

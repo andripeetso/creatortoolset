@@ -284,7 +284,7 @@ export function FolderSettingsDialog({
               <Checkbox className="mt-0.5" checked={blurs} onCheckedChange={(v) => setBlurs(v === true)} />
               <span className="flex flex-col gap-0.5">
                 <span className="font-medium">Blur faces</span>
-                <span className="text-xs text-zinc-500">Off keeps every clip in this folder as filmed, later ones too.</span>
+                <span className="text-xs text-zinc-500">Off keeps every clip in this folder as shot, including clips added later.</span>
               </span>
             </label>
           )}
