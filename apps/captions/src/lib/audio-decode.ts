@@ -122,7 +122,12 @@ export async function decodeAudioFile(
       onProgress?.(Math.max(0, Math.min(1, progress)), "Preparing audio");
     };
 
-    await conversion.execute();
+    try {
+      await conversion.execute();
+    } catch (cause) {
+      if (cause instanceof Error && cause.name === "AbortError") throw cause;
+      throw new Error("Could not decode the audio track", { cause });
+    }
     if (!sampleCount) throw new Error("The audio track was empty");
     log(`execute complete samples=${sampleCount}`);
 

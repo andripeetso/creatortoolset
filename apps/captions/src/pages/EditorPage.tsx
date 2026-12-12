@@ -787,7 +787,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
       if (reservation && !reservation.current()) return;
       const made = await createEmpty({
         name: name.trim() || undefined, sources,
-        ...(reservation ? { complete: true, firstAttempt: reservation.attempt } : {}),
+        ...(reservation ? { complete: true, sourceNames: [...picked.values()], firstAttempt: reservation.attempt } : {}),
       });
       if (reservation) {
         const { current, write } = reservation;

@@ -42,6 +42,7 @@ interface RecoveryClip {
 export interface RecoveryProject {
   /** Keep original playback and the title path on a resumed first project. */
   firstPreview?: boolean;
+  firstImport?: StudioSnapshot["firstImport"];
   firstLanguage?: string;
   version: number;
   updatedAt: number;
@@ -122,13 +123,16 @@ export function buildRecoveryProject(
     const { videoUrl: _videoUrl, status: _status, ...info } = clip;
     void _videoUrl;
     void _status;
+    if (state.previewProject === state.projectId && ["extracting", "loading", "transcribing"].includes(clip.status.phase)) {
+      info.captionIssue = "Captioning was interrupted.";
+    }
     clips.push({ info, slot });
   }
   if (!clips.length) return null;
   return {
     version: VERSION,
     ...(state.previewProject === state.projectId ? {
-      firstPreview: true, firstLanguage: state.firstLanguage,
+      firstPreview: true, firstLanguage: state.firstLanguage, firstImport: state.firstImport,
     } : {}),
     updatedAt: Date.now(),
     projectId: state.projectId,
@@ -409,7 +413,7 @@ async function putSourceFile(clipId: string, file: File): Promise<void> {
 
 async function getSourceFile(clipId: string): Promise<File | null> {
   const opfsFile = await getSourceFileFromOpfs(clipId).catch(() => null);
-  return opfsFile ?? getSourceFileFromIndexedDb(clipId);
+  return opfsFile?.size ? opfsFile : getSourceFileFromIndexedDb(clipId);
 }
 
 const backedUpFiles = new Map<string, File>();
@@ -529,6 +533,15 @@ function saveRecoveryNow(): void {
   }
 }
 
+/** Start the source backup before navigating or awaiting Home. A forced quit skips beforeunload. */
+export function checkpointFirstVideo() {
+  const s = useStudio.getState();
+  if (!s.projectId || s.previewProject !== s.projectId) return;
+  if (recoveryTimer) clearTimeout(recoveryTimer);
+  recoveryTimer = null;
+  saveRecoveryNow();
+}
+
 let recoveryTimer: number | null = null;
 
 function scheduleRecoverySave(): void {
@@ -568,7 +581,7 @@ async function attachRecoveredSourceFiles(
   await Promise.all(
     project.clips.map(async ({ info }) => {
       const file = await getSourceFile(info.id).catch(() => null);
-      if (file) files.set(info.id, file);
+      if (file?.size) files.set(info.id, new File([file], info.name, { type: file.type, lastModified: file.lastModified }));
     }),
   );
   if (!files.size || useStudio.getState().projectId !== project.projectId) {
@@ -609,7 +622,7 @@ async function restoreRecoveryProject(
     return false;
   }
   const clips: ClipInfo[] = project.clips.map(({ info, slot }) => {
-    const transcribed = slot.words.length > 0 || slot.cues.length > 0;
+    const transcribed = slot.words.length > 0 || slot.cues.length > 0 || !!(project.firstPreview && info.transcribed);
     const proxyUrl = `/api/projects/${project.projectId}/clips/${info.id}/video`;
     return {
       ...info,
@@ -693,6 +706,7 @@ async function restoreRecoveryProject(
     scriptCheckError: null,
     previewProject: project.firstPreview ? project.projectId : undefined,
     firstLanguage: project.firstLanguage,
+    firstImport: project.firstImport,
     status: active.status,
     setupPending: project.setupPending,
     // "saving" is what has the autosave send this copy (persist.ts)
@@ -838,6 +852,7 @@ export async function initLocalRecovery(): Promise<boolean> {
           before.id !== clip.id ||
           before.name !== clip.name ||
           before.transcribed !== clip.transcribed ||
+          before.captionIssue !== clip.captionIssue ||
           before.done !== clip.done ||
           before.status.phase !== clip.status.phase ||
           before.uploadState !== clip.uploadState ||
@@ -855,6 +870,8 @@ export async function initLocalRecovery(): Promise<boolean> {
       state.autoCadence !== previous.autoCadence ||
       state.script !== previous.script ||
       state.setupPending !== previous.setupPending ||
+      state.firstImport !== previous.firstImport ||
+      state.firstLanguage !== previous.firstLanguage ||
       clipsChanged ||
       state.activeClipId !== previous.activeClipId ||
       state.words !== previous.words ||
@@ -870,6 +887,10 @@ export async function initLocalRecovery(): Promise<boolean> {
     if (changed) {
       previousRecovery = buildRecoveryProject(state);
       scheduleRecoverySave();
+      if (previousRecovery?.firstPreview && previousRecovery.firstImport) {
+        // Preserve edits even if the process exits inside the normal debounce.
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(previousRecovery)); } catch { /* IndexedDB still saves */ }
+      }
     }
   });
   window.addEventListener("beforeunload", saveRecoveryNow);

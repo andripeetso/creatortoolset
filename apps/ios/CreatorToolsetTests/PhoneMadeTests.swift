@@ -344,8 +344,9 @@ private func writeNoise(
             }
             progressed = true
         }
+        // The writer can hold video until it receives the last audio packet.
+        // Each input signals its own capacity and has its own timestamp counter.
         if let audioInput, let audioFormatDesc, !audioMarkedFinished,
-           (audioFrame <= videoFrame || videoMarkedFinished),
            audioInput.isReadyForMoreMediaData {
             let audioOffset = audioFrame * audioSamplesPerFrame
             let byteCount = audioSamplesPerFrame * MemoryLayout<Int16>.size

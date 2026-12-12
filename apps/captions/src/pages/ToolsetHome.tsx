@@ -2,8 +2,9 @@ import { Fragment, useEffect, useState, type CSSProperties } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
 import { ArrowRight, ChevronRight, Lock, ScreenShare, Star, X, type LucideIcon } from "lucide-react";
 import { firstDestination, type FirstTask } from "@contracts/first-task";
+import { useStudio } from "@/lib/store";
 import { firstWriter } from "@/lib/first-task";
-import { canChange, canUse, canUseTile, useMe, type Me } from "@/lib/auth";
+import { canChange, canUse, canUseTile, useAuth, useMe, type Me } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { isPhoneHub } from "@/lib/mobile";
 import { shownTools, useOpenTool, withPluginTiles, type Tool as HomeTool } from "@/lib/tools";
@@ -96,12 +97,20 @@ export default function ToolsetHome() {
   const setup = useSetup((s) => s.view);
   // a plain browser is for viewing: nothing is set up there (the tiles the person hid stay hidden: `setup`)
   const view = me?.viewOnly ? null : setup;
+  const imported = useStudio((s) => s.firstImport);
+  const clipProject = useStudio((s) => s.previewProject === s.projectId ? s.projectId : null);
+  const pending = view?.first;
+  const interrupted = pending?.pending && imported && pending.attempt === imported.attempt && clipProject
+    ? { kind: "captions" as const, id: clipProject, sample: imported.sample } : null;
   const load = useSetup((s) => s.load);
   // Home's tiles are all but the ones switched off under Settings → Tools (contracts onHome). Tiles wait for the
   // setup to load (or to fail: a guest has none, and then nothing is hidden), so a hidden tile is never drawn and dropped.
   // Every tile waits, Finals and a plug-in's too: drawn alone on a first visit, they jumped to their place when the rest came.
   const [loaded, setLoaded] = useState(false);
   const known = loaded || setup !== null;
+  // A quit can leave the cached shortcut one import behind the recovered edit.
+  // In that case let the existing refresh settle before offering the old project.
+  const shortcutReady = loaded || !imported || (!pending?.pending && pending?.attempt === imported.attempt);
   const shownOnHome = (t: HomeTile) => known && onHome(setup?.hidden, t);
   useEffect(() => {
     if (!me) return;
@@ -261,10 +270,10 @@ export default function ToolsetHome() {
             </Button>
           </div>
         )}
-        {view && !phone && !setupUp && (!beat || beat === "all") &&
+        {view && shortcutReady && !phone && !setupUp && (!beat || beat === "all") &&
           (view.first?.workspace ?? null) === (project?.id ?? null) &&
           (view.first?.task || !setupFinished(view)) && (
-            <ContinueWork key={project?.id} task={view.first?.task ?? null} />
+            <ContinueWork key={project?.id} task={interrupted ?? view.first?.task ?? null} recover={!!interrupted} />
           )}
 
         {/* the boxed groups (Plan, Make, Distribute) in a row with arrows between, then Extras: quieter, a centred label */}
@@ -403,7 +412,7 @@ function Badge({ n, means }: { n: number; means?: (n: number) => string }) {
   );
 }
 
-function ContinueWork({ task }: { task: FirstTask | null }) {
+function ContinueWork({ task, recover }: { task: FirstTask | null; recover: boolean }) {
   const navigate = useNavigate();
   const me = useMe();
   const [error, setError] = useState(false);
@@ -415,12 +424,32 @@ function ContinueWork({ task }: { task: FirstTask | null }) {
     task.kind === "edit" ? "Continue your edit" : task.kind === "write" ? "Continue your script" :
     task.kind === "ideas" ? "Find ideas" : task.kind === "library" ? "Choose clips" : task.kind === "connect" ? "From my phone" :
     task.kind === "social" ? "Social accounts" : task.kind === "account" ? "Account" : "Connect your AI";
+  const resume = async () => {
+    const first = useSetup.getState().view?.first;
+    if (!first?.pending || task?.kind !== "captions" || first.attempt !== useStudio.getState().firstImport?.attempt) return;
+    const current = () => me?.username === useAuth.getState().me?.username &&
+      first.workspace === useWorkspace.getState().currentProjectId && useStudio.getState().projectId === task.id;
+    setBusy(true);
+    setError(false);
+    try {
+      // The original window may have finished this same write after Home opened.
+      // Read the winner on a conflict or lost reply. Never replay a stale choice.
+      try { await useSetup.getState().save({ first: { ...first, pending: false, task } }); }
+      catch { if (current()) await useSetup.getState().load(); }
+      if (!current()) return;
+      const saved = useSetup.getState().view?.first;
+      if (saved && saved.attempt === first.attempt && saved.workspace === first.workspace && !saved.pending &&
+          saved.task?.kind === "captions" && saved.task.id === task.id) navigate(firstDestination(saved.task));
+      else setError(true);
+    } finally { setBusy(false); }
+  };
   const dismiss = async () => {
     setBusy(true);
     try { await (await firstWriter())(null); } catch { setError(true); } finally { setBusy(false); }
   };
   return <div className="mb-4 flex w-full items-center gap-3 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm">
-    <button className="flex flex-1 items-center gap-2 text-left font-medium" onClick={() => {
+    <button className="flex flex-1 items-center gap-2 text-left font-medium" disabled={busy} onClick={() => {
+      if (recover) return void resume();
       const kind = task?.kind;
       if (kind === "social" || kind === "agents" || kind === "account" || kind === "own") openSetupAt(kind, true);
       else navigate(firstDestination(task ?? { kind: "start" }));

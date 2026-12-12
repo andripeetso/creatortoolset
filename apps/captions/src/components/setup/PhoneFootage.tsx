@@ -49,7 +49,7 @@ export function PhoneFootage() {
     try {
       const { attempt, current, write } = await begin(clip.versionId);
       if (!current()) return;
-      const made = await createEmpty({ sources: [clip.versionId], complete: true, firstAttempt: attempt });
+      const made = await createEmpty({ sources: [clip.versionId], sourceNames: [clip.title], complete: true, firstAttempt: attempt });
       const task = { kind: "edit" as const, id: made.id, draft: made.draft };
       if (current() && await write(task) && current()) navigate(firstDestination(task), { replace: true });
     } catch (e) { setError(e instanceof Error ? e.message : "The clip isn’t ready. Check the upload on your phone."); }

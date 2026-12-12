@@ -28,6 +28,18 @@ describe("captionThisVideo", () => {
     expect(transcribeAudio).not.toHaveBeenCalled();
   });
 
+  it("sizes the first look for the displayed frame without changing a chosen look", () => {
+    const wide = { w: 640, h: 360, duration: 5 };
+    const file = video("scene.mp4");
+    captionThisVideo(file, { noSound: true, dimensions: { ...wide, h: 640, w: 360 } });
+    const portrait = useStudio.getState().style;
+    captionThisVideo(file, { noSound: true, dimensions: wide });
+    expect(useStudio.getState().style.fontSizePct).toBeGreaterThan(portrait.fontSizePct);
+    expect(useStudio.getState().duration).toBe(5);
+    captionThisVideo(file, { noSound: true, dimensions: wide, style: portrait });
+    expect(useStudio.getState().style.fontSizePct).toBe(portrait.fontSizePct);
+  });
+
   it("opens the video and transcribes it on this device with nothing to press", async () => {
     const fetched = vi.fn(async () => new Response("{}", { status: 404 }));
     vi.stubGlobal("fetch", fetched);

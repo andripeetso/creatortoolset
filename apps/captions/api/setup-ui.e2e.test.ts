@@ -1,7 +1,7 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -10,6 +10,8 @@ import type { Browser, BrowserContext, Page } from "playwright-chromium";
 // Build first. SETUP_E2E=1 CT_SCRATCH_DIR=<external scratch> CHROME_PATH=<chromium> vitest run api/setup-ui.e2e.test.ts
 // Exercise the real bundled server, persistence, media pipeline and a simulated Mac account bridge.
 const enabled = process.env.SETUP_E2E === "1";
+const media = process.env.SETUP_MEDIA_DIR;
+let results: string | undefined;
 const secret = randomUUID();
 let dir = "", baseURL = "";
 let app: ChildProcess | undefined;
@@ -18,6 +20,7 @@ let page: Page;
 // A playable but unchanged source is also an export failure. Check the length,
 // a visible edit and audible samples on clips that have sound.
 function checkOutput(source: string, out: string, sound: boolean, at = 1) {
+  if (results) copyFileSync(out, path.join(results, path.basename(out)));
   const duration = (file: string) => Number(execFileSync("ffprobe", [
     "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file,
   ], { encoding: "utf8" }));
@@ -29,13 +32,37 @@ function checkOutput(source: string, out: string, sound: boolean, at = 1) {
   const before = pixels(source);
   const after = pixels(out);
   expect(after.length).toBe(270 * 480);
-  expect(after.filter((p, i) => Math.abs(p - before[i]) > 60).length).toBeGreaterThan(80);
+  expect(before.length).toBe(after.length);
+  // A title or caption should change a small region. Turning or cropping the
+  // whole image would also pass a one-sided "different pixels" assertion.
+  const changed = after.filter((p, i) => Math.abs(p - before[i]) > 60).length;
+  expect(changed).toBeGreaterThan(80);
+  expect(changed).toBeLessThan(after.length * 0.20);
   if (sound) {
     const audio = execFileSync("ffmpeg", ["-v", "error", "-i", out, "-vn", "-ac", "1", "-ar", "8000", "-f", "u8", "-"]);
     expect(audio.some((v) => Math.abs(v - 128) > 2)).toBe(true);
   }
 }
+// Focusing a line seeks the player to the exact start of that line. Sample two
+// frames inside it, since the literal one-second mark can be between captions.
+async function insideFirstLine() {
+  const line = page.getByLabel("Caption 1", { exact: true });
+  await line.blur();
+  await line.focus();
+  const start = await page.locator("video").first().evaluate((v: HTMLVideoElement) => v.currentTime);
+  return start + 0.08;
+}
+
 const button = (name: string) => page.getByRole("button", { name, exact: true });
+// Close the page without beforeunload so only work already persisted survives.
+async function reopen(missingVideo = false) {
+  await page.close({ runBeforeUnload: false });
+  page = await context.newPage();
+  page.setDefaultTimeout(12_000);
+  page.on("pageerror", (error) => console.error(error.message));
+  if (missingVideo) await page.route("**/api/projects/*/clips/*/video*", (r) => r.fulfill({ status: 404 }));
+  await go("/");
+}
 const go = async (url: string) => { await page.goto(url, { waitUntil: "domcontentloaded" }); };
 const logIn = async (ctx: BrowserContext) => {
   const login = await ctx.request.post("/api/auth/login", { data: { username: "admin", password: secret } });
@@ -48,6 +75,10 @@ beforeAll(async () => {
   const scratch = process.env.CT_SCRATCH_DIR;
   if (!scratch) throw new Error("Set CT_SCRATCH_DIR on the external drive.");
   dir = mkdtempSync(path.join(scratch, "video-"));
+  if (media) {
+    results = mkdtempSync(path.join(scratch, "first-video-output-"));
+    console.log("Test exports", results);
+  }
   const listener = createServer().listen(0, "127.0.0.1");
   await once(listener, "listening");
   const port = (listener.address() as { port: number }).port;
@@ -136,7 +167,11 @@ describe.skipIf(!enabled).sequential("first video", () => {
     expect((await current()).revision).toBe(0);
   }, 30_000);
 
-  it("edits the bundled sample, saves a playable file with sound, then resumes the same project", async () => {
+  it("edits the bundled sample without a model download, saves it with sound and resumes it", async ({ onTestFinished }) => {
+    const external = (url: URL) => /^https?:$/.test(url.protocol) &&
+      (url.origin !== baseURL || url.pathname.startsWith("/api/hf/"));
+    await page.route(external, (route) => route.abort());
+    onTestFinished(() => page.unroute(external));
     await go("/");
     await page.getByText("Make your first video").waitFor();
     await page.getByRole("button", { name: /Try a sample/ }).click();
@@ -238,11 +273,13 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await button("Keep editing").click();
   }, 30_000);
 
-  it("orders two clips and opens one manual edit without a provider", async () => {
+  it("orders three clips, trims and undoes, then reopens and exports a manual edit without a provider", async () => {
     await go("/?setup=start");
     const second = path.join(dir, "second.mp4");
     execFileSync("ffmpeg", ["-loglevel", "error", "-i", "public/Dawn.mp4", "-t", "3", "-vf", "scale=270:480,pad=854:480:292:0", "-c:v", "libx264", "-c:a", "copy", second]);
-    await page.getByLabel("Video files").setInputFiles(["public/Dawn.mp4", second]);
+    const third = path.join(dir, "third.mp4");
+    execFileSync("ffmpeg", ["-loglevel", "error", "-ss", "4", "-i", "public/Dawn.mp4", "-t", "2", "-vf", "scale=480:854,crop=480:480", "-c:v", "libx264", "-c:a", "aac", third]);
+    await page.getByLabel("Video files").setInputFiles(["public/Dawn.mp4", second, third]);
     await button("Move up second.mp4").click();
     expect(await page.getByRole("listitem").first().innerText()).toContain("second.mp4");
     await page.getByText(/The whole picture fits/).waitFor();
@@ -259,13 +296,56 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await button("Play first cut").click();
     const data = await (await context.request.get("/api/editor/" + first.task.id + "/drafts/v1")).json();
     expect(data.timeline.width).toBeGreaterThan(data.timeline.height);
-    expect(data.timeline.tracks.V1.items).toHaveLength(2);
-    expect(data.timeline.tracks.A1.items).toHaveLength(2);
+    expect(data.timeline.tracks.V1.items).toHaveLength(3);
+    expect(data.timeline.tracks.A1.items).toHaveLength(3);
     expect(data.timeline.tracks.V1.items[0].len).toBeLessThan(data.timeline.tracks.V1.items[1].len);
+    const timeline = "/api/editor/" + first.task.id + "/drafts/v1";
+    const missing = await context.request.post("/api/editor/empty", { data: {
+      sources: ["absent"], complete: true, sourceNames: ["lost-shot.mp4"],
+    } });
+    expect(missing.status()).toBe(404);
+    expect((await missing.json()).error).toContain("lost-shot.mp4");
+    await button("Play first cut").click();
+    await button("Trim end here").click();
+    const undo = button("Undo");
+    expect(await undo.isEnabled()).toBe(true);
+    await undo.click();
+    expect(await undo.isDisabled()).toBe(true);
+    await button("Redo").click();
+    const saving = page.waitForResponse((r) => r.url().endsWith(timeline + "/timeline") && r.request().method() === "PUT");
+    await button("Export MP4").click();
+    expect((await saving).ok()).toBe(true);
+    const saved = await (await context.request.get(timeline)).json();
+    const items = saved.timeline.tracks.V1.items;
+    expect(items[0].len).toBeLessThan(data.timeline.tracks.V1.items[0].len);
+    expect(items.map((i: { src: string }) => i.src)).toEqual(data.timeline.tracks.V1.items.map((i: { src: string }) => i.src));
+    for (const [i, item] of items.entries()) {
+      expect(item.rec).toBe(i ? items[i - 1].rec + items[i - 1].len : 0);
+      expect(saved.timeline.tracks.A1.items[i]).toMatchObject({ rec: item.rec, len: item.len });
+    }
     await go("/");
     await button("Continue your edit").click();
     await page.waitForURL("**/editor/" + first.task.id + "/v1?first=1");
-  }, 40_000);
+    const mp4 = page.getByRole("link", { name: "Download MP4", exact: true });
+    await mp4.waitFor({ timeout: 90_000 }).catch(async (e) => {
+      const edit = await (await context.request.get("/api/editor/" + first.task.id)).json();
+      throw new Error(JSON.stringify(edit.jobs).slice(-650) + " " + (await page.locator("body").innerText()).slice(0, 300), { cause: e });
+    });
+    const pending = page.waitForEvent("download");
+    await mp4.click();
+    const cut = path.join(dir, "cut.mp4");
+    await (await pending).saveAs(cut);
+    if (results) copyFileSync(cut, path.join(results, "cut.mp4"));
+    const { streams, format } = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", cut], { encoding: "utf8" }));
+    expect(streams).toEqual(expect.arrayContaining([expect.objectContaining({ codec_type: "audio" }), expect.objectContaining({ codec_type: "video" })]));
+    const last = items.at(-1);
+    expect(Math.abs(Number(format.duration) - (last.rec + last.len) / saved.timeline.fps)).toBeLessThan(0.2);
+    execFileSync("ffmpeg", ["-v", "error", "-xerror", "-i", cut, "-f", "null", "-"]);
+    for (const item of items.slice(1)) {
+      const audio = execFileSync("ffmpeg", ["-v", "error", "-ss", String(item.rec / saved.timeline.fps - 0.2), "-i", cut, "-t", "0.4", "-vn", "-ac", "1", "-ar", "8000", "-f", "u8", "-"]);
+      expect(audio.some((v) => Math.abs(v - 128) > 2)).toBe(true);
+    }
+  }, 140_000);
 
   it("creates a writing project without requiring AI", async () => {
     await go("/?setup=start");
@@ -281,6 +361,29 @@ describe.skipIf(!enabled).sequential("first video", () => {
     expect(await button("Open setup checklist").count()).toBe(0);
   }, 30_000);
 
+  it.skipIf(!process.env.SPOKEN_CLIP)("keeps the original and a title edit usable when the speech model is unavailable", async ({ onTestFinished }) => {
+    await page.route("**/api/hf/**", (r) => r.abort());
+    onTestFinished(() => page.unroute("**/api/hf/**"));
+    await go("/?setup=start");
+    const request = page.waitForRequest("**/api/hf/**");
+    await page.getByLabel("Video files").setInputFiles(process.env.SPOKEN_CLIP!);
+    await request;
+    await page.getByText(/Captioning stopped/).waitFor({ timeout: 30_000 });
+    await button("Retry").waitFor();
+    await button("Play").click();
+    await button("Pause").waitFor();
+    await button("Add a title").click();
+    await page.locator("textarea:focus").fill("Daybreak");
+    await page.getByText("Full clip", { exact: false }).first().click();
+    await button("Export MP4").click();
+    const download = page.waitForEvent("download", { timeout: 60_000 });
+    await button("Export on this computer").click();
+    const out = path.join(dir, "title-with-sound.mp4");
+    await (await download).saveAs(out);
+    checkOutput(process.env.SPOKEN_CLIP!, out, true, 1.2);
+    await button("Keep editing").click();
+  }, 110_000);
+
   it.skipIf(!process.env.SPOKEN_CLIP)("edits a spoken clip while keeping the original playable", async () => {
     await go("/?setup=start");
     await page.getByLabel("Video files").setInputFiles(process.env.SPOKEN_CLIP!);
@@ -294,12 +397,13 @@ describe.skipIf(!enabled).sequential("first video", () => {
     expect(await line.inputValue()).toMatch(/today/i);
     await line.fill("Today we are making");
     await line.press("Enter");
+    const at = await insideFirstLine();
     await button("Export MP4").click();
     const pending = page.waitForEvent("download", { timeout: 60_000 });
     await button("Export on this computer").click();
     const out = path.join(dir, "speech.mp4");
     await (await pending).saveAs(out);
-    checkOutput(process.env.SPOKEN_CLIP!, out, true);
+    checkOutput(process.env.SPOKEN_CLIP!, out, true, at);
     await go("/");
     await button("Continue your video").click();
     await button("Check the words").click();
@@ -351,22 +455,57 @@ describe.skipIf(!enabled).sequential("first video", () => {
   it("returns to the phone source from Home and allows switching to a local clip", async () => {
     await go("/?setup=start");
     await button("Start another way").click();
-    let arrived = false;
-    const uploads = "**/api/library/*/assets?*phone=mine*";
-    await page.route(uploads, async (r) => {
-      const clip = { kind: "video", state: "ready", width: 540 };
-      const earlier = { ...clip, id: "old", versionId: "old", title: "Earlier upload", addedAt: 10 };
-      const next = { ...clip, id: "new", versionId: "new", title: "Latest upload", addedAt: 11 };
-      await r.fulfill({ json: { items: arrived ? [next, earlier] : [earlier] } });
-    });
+    const list = page.waitForResponse((r) => r.url().includes("/assets?phone=mine"));
     await button("From my phone").click();
-    await page.getByText("Earlier upload").first().waitFor();
+    expect((await list).ok()).toBe(true);
     expect(await page.getByText("Just uploaded").count()).toBe(0);
-    arrived = true;
-    await page.getByRole("dialog").getByRole("button", { name: "Refresh", exact: true }).first().click();
-    await page.getByText("Just uploaded").first().waitFor();
-    expect(await page.getByText("Latest upload").first().locator("..").textContent()).toContain("Just uploaded");
-    await page.unroute(uploads);
+    // Use a real, isolated phone session and the resumable upload API. No mocked library rows.
+    const link = await context.request.post("/api/auth/pairing-links", { data: { deviceType: "mobile" } });
+    expect(link.status()).toBe(200);
+    const phone = await browser.newContext({ baseURL });
+    try {
+      const token = await phone.request.post("/oauth/token", { form: {
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: (await link.json()).credential,
+        subject_token_type: "urn:creatortoolset:params:oauth:token-type:server-bootstrap",
+        requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        client_device_type: "mobile", client_label: "Test phone",
+      } });
+      expect(token.status()).toBe(200);
+      const headers = { Authorization: "Bearer " + (await token.json()).access_token, "x-ct-origin": "phone" };
+      const { libraries } = await (await phone.request.get("/api/library", { headers })).json();
+      const pathToClip = path.join(dir, "arrival.mp4");
+      execFileSync("ffmpeg", ["-loglevel", "error", "-ss", "1", "-i", "public/Dawn.mp4", "-t", "3", "-c:v", "libx264", "-c:a", "aac", pathToClip]);
+      const bytes = readFileSync(pathToClip);
+      const start = await phone.request.post("/api/library/" + libraries[0].id + "/uploads", {
+        headers, data: { filename: "arrival.mp4", size: bytes.length },
+      });
+      expect(start.status()).toBe(201);
+      const url = "/api/library/uploads/" + (await start.json()).id;
+      for (const offset of [0, Math.floor(bytes.length / 2)]) {
+        const write = await phone.request.patch(url, {
+          headers: { ...headers, "upload-offset": String(offset) },
+          data: bytes.subarray(offset, offset ? bytes.length : Math.floor(bytes.length / 2)),
+        });
+        expect(write.ok(), "Upload part " + offset).toBe(true);
+      }
+      const finish = await phone.request.post(url + "/finish", { headers });
+      expect(finish.ok()).toBe(true);
+      const { versionId } = await finish.json();
+      await page.getByRole("dialog").getByRole("button", { name: "Refresh", exact: true }).first().click();
+      const arrival = page.getByText(/^arrival(\.mp4)?$/).first().locator("..");
+      await arrival.getByText("Just uploaded").waitFor();
+      await arrival.getByRole("button", { name: "Edit video" }).waitFor();
+      expect((await current()).task.kind).toBe("connect");
+      await arrival.getByRole("button", { name: "Edit video" }).click();
+      await page.waitForURL(/\/editor\/[^/]+\/v1/);
+      const edit = (await current()).task;
+      const draft = await (await context.request.get("/api/editor/" + edit.id + "/drafts/v1")).json();
+      expect(draft.timeline.tracks.V1.items[0].src).toBe(versionId);
+    } finally { await phone.close(); }
+    await go("/?setup=start");
+    await button("Start another way").click();
+    await button("From my phone").click();
     await button("Choose another source").waitFor();
     expect((await current()).task.kind).toBe("connect");
     await page.getByRole("dialog").getByRole("button", { name: "Done", exact: true }).click();
@@ -374,6 +513,89 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await button("Choose another source").click();
     await page.getByLabel("Video files").waitFor({ state: "attached" });
   }, 30_000);
+
+  it("reopens the same import after losing the shortcut save and reconnects a missing file", async ({ onTestFinished }) => {
+    onTestFinished(() => page.unrouteAll({ behavior: "wait" }));
+    const video = path.join(dir, "reconnect.mp4");
+    execFileSync("ffmpeg", ["-loglevel", "error", "-i", "public/Dawn.mp4", "-t", "3", "-an", "-c:v", "copy", video]);
+    await go("/?setup=start");
+    let claimed!: () => void;
+    const intercepted = new Promise<void>((resolve) => { claimed = resolve; });
+    await page.route("**/api/setup", async (r) => {
+      if (r.request().method() === "PUT" && r.request().postDataJSON().first?.task?.kind === "captions"
+        && !r.request().postDataJSON().first.pending) { await r.abort(); claimed(); return; }
+      await r.continue();
+    });
+    await page.getByLabel("Video files").setInputFiles(video);
+    await intercepted;
+    expect((await current()).pending).toBe(true);
+    await reopen(true);
+    // The server saves the recovered shortcut but the reply is lost.
+    let lost = false;
+    await page.route("**/api/setup", async (r) => {
+      if (lost || r.request().method() !== "PUT") return r.continue();
+      lost = true;
+      expect((await r.fetch()).ok()).toBe(true);
+      await r.abort();
+    });
+    await button("Continue your video").click();
+    await page.getByLabel("Find missing files").waitFor({ state: "attached" }).catch(async (error) => {
+      throw new Error(page.url() + " " + (await page.locator("body").innerText()).slice(-600) + JSON.stringify(await current()), { cause: error });
+    });
+    expect(lost).toBe(true);
+    const task = (await current()).task;
+    await page.getByLabel("Find missing files").setInputFiles("public/Dawn.mp4");
+    await page.getByText(/Choose the original reconnect/).waitFor();
+    await page.getByLabel("Find missing files").setInputFiles(video);
+    await button("Play").click();
+    await button("Pause").waitFor();
+    expect((await current()).task).toEqual(task);
+    await reopen();
+    await button("Continue your video").click().catch(async (error) => {
+      throw new Error(page.url() + " " + (await page.locator("body").innerText()).slice(0, 500) + JSON.stringify(await current()), { cause: error });
+    });
+    await button("Add a title").waitFor();
+    expect((await current()).task).toEqual(task);
+  }, 45_000);
+
+  it.skipIf(!process.env.SPOKEN_CLIP)("restores a stopped transcription and an unfinished export without repeating either", async () => {
+    await go("/?setup=start");
+    await page.getByLabel("Video files").setInputFiles(process.env.SPOKEN_CLIP!);
+    await page.getByText("Style example", { exact: true }).waitFor();
+    const first = (await current()).task;
+    await reopen();
+    await button("Continue your video").click();
+    await page.getByText("Captioning was interrupted.").waitFor();
+    expect(await page.getByText("Open another project?", { exact: true }).count()).toBe(0);
+    await button("Retry").click();
+    await button("Play from first caption").waitFor({ timeout: 120_000 });
+    await button("Check the words").click();
+    const line = page.getByLabel("Caption 1", { exact: true });
+    await line.fill("A corrected line");
+    await line.press("Enter");
+    await button("Export MP4").click();
+    await button("Export on this computer").click();
+    await page.waitForFunction(() => Object.keys(localStorage).some((k) => k.startsWith("first-video-export:")));
+    await reopen();
+    await button("Continue your video").click();
+    await page.getByText(/last export wasn’t confirmed/).waitFor();
+    await button("Check the words").click();
+    expect(await page.getByLabel("Caption 1", { exact: true }).inputValue()).toBe("A corrected line");
+    expect((await current()).task).toEqual(first);
+    const at = await insideFirstLine();
+    await button("Export MP4").click();
+    const download = page.waitForEvent("download", { timeout: 60_000 });
+    await button("Export on this computer").click();
+    const out = path.join(dir, "resumed.mp4");
+    await (await download).saveAs(out);
+    checkOutput(process.env.SPOKEN_CLIP!, out, true, at);
+    await button("Keep editing").click();
+    await reopen();
+    await button("Continue your video").click();
+    await button("Play from first caption").waitFor();
+    expect(await page.getByText(/last export wasn’t confirmed/).count()).toBe(0);
+    expect((await current()).task).toEqual(first);
+  }, 200_000);
 
   it("protects preference changes from a second window with a stale copy", async () => {
     const url = "/api/work-prefs";
@@ -383,6 +605,63 @@ describe.skipIf(!enabled).sequential("first video", () => {
     expect((await context.request.put(url, { headers, data: { job: "edit" } })).status()).toBe(412);
     expect((await (await context.request.get(url)).json()).job).toBe("write");
   });
+
+  // Separate user-like media checks from the default short onboarding run.
+  for (const kind of ["voice", "es", "rotate", "quiet", "tones", "noise", "damaged", "long"]) {
+    it.skipIf(!media)("checks the first result on " + kind, async () => {
+      const source = path.join(media!, kind + ".mp4");
+      await go("/?setup=start");
+      const picker = page.getByLabel("Video files");
+      await picker.waitFor({ state: "attached" });
+      const started = Date.now();
+      await picker.setInputFiles(source);
+      await button("Play").waitFor({ timeout: 25_000 });
+      if (kind === "damaged") {
+        await page.getByText(/sound didn’t decode/).waitFor().catch(async (error) => {
+          throw new Error((await page.locator("body").innerText()).slice(-550), { cause: error });
+        });
+        expect(await page.getByText(/has no audio track/).count()).toBe(0);
+        await button("Choose another video").click();
+        await picker.waitFor({ state: "attached" });
+        return;
+      }
+      await page.waitForFunction(() => Array.from(document.querySelectorAll("video")).some((v) => v.readyState >= 2));
+      const frame = Date.now() - started;
+      const play = button("Play from first caption");
+      const title = button("Add a title");
+      await play.or(title).first().waitFor({ timeout: 160_000 });
+      const ready = Date.now() - started;
+      const speech = ["voice", "es", "rotate"].includes(kind);
+      console.log("First result", kind, { frame, ready, captions: await play.isVisible() });
+      let at = 1;
+      if (speech) {
+        expect(await play.isVisible()).toBe(true);
+        await button("Check the words").click();
+        const transcript = await page.getByLabel(/^Caption \d+$/).evaluateAll((inputs) => inputs.map((i) => (i as HTMLInputElement).value).join(" "));
+        expect(transcript).toMatch(kind === "voice" ? /today/i : /hoy|buenos|vídeo|video/i);
+        await button("Highlight").click();
+        at = await insideFirstLine();
+      } else {
+        expect(await title.isVisible(), "No invented dialogue in " + kind).toBe(true);
+        await title.click();
+        await page.locator("textarea:focus").fill("Daybreak");
+        await page.getByText("Full clip", { exact: false }).first().click();
+      }
+      await button("Export MP4").click();
+      const download = page.waitForEvent("download", { timeout: 100_000 });
+      await button("Export on this computer").click();
+      const out = path.join(dir, kind + "-edited.mp4");
+      await (await download).saveAs(out);
+      console.log("Saved", kind, Date.now() - started);
+      checkOutput(source, out, kind !== "quiet", at);
+      const probe = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", out], { encoding: "utf8" }));
+      const video = probe.streams.find((s: { codec_type: string }) => s.codec_type === "video");
+      const audio = probe.streams.find((s: { codec_type: string }) => s.codec_type === "audio");
+      expect(Math.abs(Number(video.duration) - Number(audio.duration))).toBeLessThan(0.15);
+      expect([video.width, video.height]).toEqual(kind === "rotate" ? [640, 360] : ["quiet", "tones", "noise"].includes(kind) ? [540, 960] : [360, 640]);
+      await button("Keep editing").click();
+    }, 300_000);
+  }
 
   it("keeps a signed-in plain browser view-only", async () => {
     const plain = await browser.newContext({ baseURL });

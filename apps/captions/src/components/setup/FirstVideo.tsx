@@ -6,9 +6,10 @@ import { firstDestination, type FirstTask } from "@contracts/first-task";
 import { canChange, type Me, useAuth } from "@/lib/auth";
 import { firstWriter, newAttempt } from "@/lib/first-task";
 import { assemble, sampleWords, shapeOf, type Shape } from "@/lib/first-video";
-import { captionThisVideo, isEditorBusy, useStudio } from "@/lib/store";
+import { captionThisVideo, isEditorBusy, probeVideoDims, useStudio, type VideoDimensions } from "@/lib/store";
 import { soundTrack } from "@/lib/audio-decode";
 import { confirmDiscardUnsavedProject } from "@/lib/persistence-guard";
+import { checkpointFirstVideo } from "@/lib/local-recovery";
 import { flushPendingSave } from "@/lib/persist";
 import { useWorkspace } from "@/lib/workspace";
 import { createDocument, createProject, createSession } from "@/lib/workshop";
@@ -99,6 +100,7 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
       const expected = (await opened.current)?.first;
       if (!live()) return;
       let file = selected[0];
+      let dimensions: VideoDimensions | null = null;
       if (choice === "caption" || choice === "sample") {
         if (isEditorBusy(useStudio.getState())) throw new Error("Finish the current captions before starting another video.");
         if (!(await confirmDiscardUnsavedProject("Start a new video")) || !live()) return;
@@ -109,7 +111,8 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
           file = new File([await res.blob()], "Dawn.mp4", { type: "video/mp4" });
         }
         if (!file || !live()) return;
-        await readable(file);
+        dimensions = await probeVideoDims(file);
+        if (!dimensions) throw new Error("This video couldn’t open. Choose another file or convert it to MP4.");
       }
       if (!live()) return;
       if (!workspace && !useWorkspace.getState().projects.length && canChange(me, "workshop")) {
@@ -124,8 +127,10 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
         const sample = choice === "sample";
         const noSound = !sample && await soundTrack(file!) === "absent";
         if (!live()) return;
-        if (!captionThisVideo(file!, { words: sample ? sampleWords() : undefined, noSound, style, script: sample ? undefined : script }))
+        if (!captionThisVideo(file!, { dimensions, words: sample ? sampleWords() : undefined, noSound, style, script: sample ? undefined : script }))
           throw new Error("Choose a video file.");
+        useStudio.setState({ firstImport: { attempt: id, sample } });
+        checkpointFirstVideo();
         task = { kind: "captions", id: useStudio.getState().projectId!, sample };
       } else if (choice === "cut") {
         const made = await assemble(selected, framing, setBusy, live, id);
@@ -232,20 +237,4 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     </DialogContent>
   </Dialog>;
-}
-
-async function readable(file: File) {
-  const video = document.createElement("video");
-  const url = URL.createObjectURL(file);
-  try {
-    await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => video.videoWidth && video.videoHeight ? resolve() : video.onerror?.(new Event("error"));
-      video.onerror = () => reject(new Error("This video couldn’t open. Choose another file or convert it to MP4."));
-      video.preload = "metadata";
-      video.src = url;
-    });
-  } finally {
-    video.removeAttribute("src");
-    URL.revokeObjectURL(url);
-  }
 }

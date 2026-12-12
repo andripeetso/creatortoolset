@@ -58,3 +58,19 @@ export function useFirstCreation(open = true) {
     return { attempt, current, write };
   };
 }
+
+// A stopped renderer cannot report its last write. Only a confirmed or explicitly
+// cancelled attempt clears its own marker. Never start another export on reopen.
+const exportKey = (project: string) => "first-video-export:" + project;
+export function exportUnconfirmed(project: string) {
+  try { return !!localStorage.getItem(exportKey(project)); } catch { return false; }
+}
+
+export function trackFirstExport(project: string) {
+  const id = newAttempt();
+  const key = exportKey(project);
+  try { localStorage.setItem(key, id); } catch { /* optional recovery notice */ }
+  return () => {
+    try { if (localStorage.getItem(key) === id) localStorage.removeItem(key); } catch { /* unavailable */ }
+  };
+}

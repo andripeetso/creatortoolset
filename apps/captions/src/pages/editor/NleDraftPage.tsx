@@ -37,10 +37,11 @@ import {
   type NativeViewport,
 } from "@/lib/native-editor";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
-import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, nlePending, nleReply, saveTimeline, type EditorDraft, type NleAsk } from "@/lib/editor";
+import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, nlePending, nleReply, reviewDraft, saveTimeline, type EditorDraft, type NleAsk } from "@/lib/editor";
 import { onImported } from "@/lib/import-queue";
 import { listAssets, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
+import { canReveal, revealReviewFile } from "@/pages/library/clip";
 import { fromNle, toNle } from "@/lib/nle/draft";
 import type { NleTimeline } from "@/lib/nle/model";
 import { localSourcesSummary } from "@/lib/nle/relink";
@@ -148,6 +149,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const savedTimelineJsonRef = useRef<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [requesting, setRequesting] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
   const control = useRef<NleControl | null>(null);
   const [liveTl, setLiveTl] = useState<NleTimeline | null>(null);
@@ -771,6 +773,23 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     undoable("version deleted", () => markVersion(id, name, { trashed: false }));
   });
 
+  const exportCut = async () => {
+    if (requesting || saving || making || !editable) return;
+    if (localCount) return openIngestFunnel("manual");
+    setRequesting(true);
+    try {
+      // A save already queues the render. A clean hand cut has never been rendered.
+      if (unsaved || nativeDirty) {
+        if (inNativeMode) await handleNativeSave();
+        else await control.current?.save();
+      } else {
+        const result = await reviewDraft(id, name);
+        if (draftRef.current === draft) edit.set(result);
+      }
+    } catch (error) { toast.error(message(error)); }
+    finally { setRequesting(false); }
+  };
+
   const downloadTimeline = (format: TimelineFormat) => {
     const go = () => {
       const a = document.createElement("a");
@@ -801,9 +820,21 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           )}
         </>
       ) : title}>
-        {editable && params.has("first") && !inNativeMode && initial && (
-          <Button type="button" size="sm" onClick={() => control.current?.playFirstCut?.()}>Play first cut</Button>
-        )}
+        {editable && params.has("first") && (showNative || initial) && <>
+          {!inNativeMode && <>
+            <Button type="button" size="sm" variant="outline" onClick={() => control.current?.playFirstCut?.()}>Play first cut</Button>
+            <Button type="button" size="sm" variant="outline" title="Keep the clip up to the playhead and close the gap"
+              onClick={() => control.current?.trimEndHere?.()}>Trim end here</Button>
+          </>}
+          {filed && !unsaved && !nativeDirty && !making && !saving && !requesting ? (
+            filedLocal && filed.local && canReveal()
+              ? <Button size="sm" onClick={() => void revealReviewFile(filed.assetId, filed.n, filed.local!).then((problem) => {
+                  if (problem) toast.error(problem, { action: { label: "Open in Review", onClick: () => navigate(`/review/${filed.assetId}?v=${filed.n}`) } });
+                })}>Show in Finder</Button>
+              : <Button asChild size="sm"><a href={`/api/review/assets/${filed.assetId}/v/${filed.n}/download`} download>Download MP4</a></Button>
+          ) : <Button type="button" size="sm" disabled={!!making || requesting || saving || nativeSaving}
+            onClick={() => void exportCut()}>{making || requesting || saving || nativeSaving ? "Preparing MP4…" : "Export MP4"}</Button>}
+        </>}
         {editable && localCount > 0 && (
           <Button
             type="button"

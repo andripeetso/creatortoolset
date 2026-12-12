@@ -63,5 +63,5 @@ export async function assemble(files: File[], shape: Shape | undefined, show: (s
   }
   check();
   show("Putting the clips in order…");
-  return createEmpty({ sources: [...versions], shape, complete: true, firstAttempt });
+  return createEmpty({ sources: [...versions], sourceNames: files.map((f) => f.name), shape, complete: true, firstAttempt });
 }

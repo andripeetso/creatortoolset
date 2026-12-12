@@ -11,6 +11,17 @@ const stored = (saveState: "idle" | "saving" | "saved" | "error", status: Transc
   buildRecoveryProject({ ...useStudio.getState(), projectId: "p1", serverProjectReady: true, activeClipId: "c1", clips, saveState, status })!;
 
 describe("this browser's stored copy of a project", () => {
+  it("remembers the import and offers retry without marking a running clip as complete", () => {
+    const firstImport = { attempt: "arrival", sample: false };
+    const during = buildRecoveryProject({
+      ...useStudio.getState(), projectId: "p1", previewProject: "p1", firstImport,
+      activeClipId: clip.id, clips: [{ ...clip, status: { phase: "transcribing", progress: 30 } }],
+    })!;
+    expect(during.firstImport).toEqual(firstImport);
+    expect(during.clips[0].info).toMatchObject({ captionIssue: "Captioning was interrupted.", transcribed: false });
+    expect(stored("saved").clips[0].info.captionIssue).toBeUndefined();
+  });
+
   it("says whether the page had changes the server had not taken when it was written", () => {
     expect(stored("saved").unsynced).toBe(false);
     expect(stored("idle").unsynced).toBe(false);

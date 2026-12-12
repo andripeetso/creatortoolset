@@ -7,7 +7,7 @@ import { freshHist, histChange, histGo, histRedo, histUndo, type Hist } from "@/
 import {
   addSource, blade, clipOfPart, editTracks, endOf, find, freeTrack, isVideo, lengthOf, linkTogether,
   loopNext, loopPart, markedPart, markerAt, markersCsv, markersOf, NO_MARKS, place, removeMarker, setItems, setMarker, setTrack, sourceTimeline,
-  timecode, toSaved, unlink, withKeys, type Gap, type Marks, type NleItem, type NleSource, type NleTimeline, type PlaceMode,
+  timecode, toSaved, trim, unlink, withKeys, type Gap, type Marks, type NleItem, type NleSource, type NleTimeline, type PlaceMode,
 } from "@/lib/nle/model";
 import { activeVideoClipRefsAt, COMMANDS, runAll, stateView, type NleRun, type NleState, type StateViewOptions } from "@/lib/nle/commands";
 import { nlePending, nleReply, type NleAsk } from "@/lib/editor";
@@ -115,6 +115,7 @@ export interface NleSide {
 
 export interface NleControl {
   playFirstCut?: () => void;
+  trimEndHere?: () => void;
   /** a clip from the bin laid at the playhead on V1 (or the In mark) */
   put: (d: NleDrop) => void;
   /** one or more clips laid sequentially at a lane's drop point as a single undo step; returns the frame the last clip ends at */
@@ -1059,6 +1060,16 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     return Object.keys(cur.tracks).find((k) => !cur.tracks[k]?.locked) ?? null;
   }, []);
   if (control) control.current = {
+    trimEndHere: () => {
+      const current = latest.current.hist.now;
+      const frame = Math.round(tln.now() * fps);
+      const clip = current.tracks.V1?.items.find((i) => i.rec < frame && frame < endOf(i));
+      if (!clip?._k) return void toast("Move the playhead inside the clip you want to shorten.");
+      tln.play(false);
+      const next = trim(current, clip._k, "tail", frame - endOf(clip), true);
+      if (next === current) return void toast("Check the locked tracks before trimming.");
+      commit(next, "Trim end here");
+    },
     playFirstCut: () => {
       const join = latest.current.hist.now.tracks.V1?.items[1]?.rec ?? 0;
       srcT.play(false);

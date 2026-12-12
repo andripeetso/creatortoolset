@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router";
+import { trackFirstExport } from "@/lib/first-task";
 import { askSavePlace, canSaveExportChunked, canAskSavePlace, openMacExport, tellRecorder } from "@/lib/mac-record";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -461,6 +462,7 @@ export function ExportDialog({ onClose, first = false }: { onClose: () => void; 
         filename: `${name}-captioned.mp4`,
         codec: format === "hevc" ? "h265" : "h264",
         fps,
+        preserveFrameRate: first && !useStudio.getState().fpsManual,
         spec: renderSpecOf(d),
         onProgress: setLocalProgress,
       });
@@ -518,6 +520,7 @@ export function ExportDialog({ onClose, first = false }: { onClose: () => void; 
   const doExport = async () => {
     setBusy(true);
     setError(null);
+    const finish = first && useLocalRender && projectId ? trackFirstExport(projectId) : undefined;
     try {
       if (!batch || !activeClipId) {
         await exportOne(activeClipId!, base);
@@ -563,6 +566,7 @@ export function ExportDialog({ onClose, first = false }: { onClose: () => void; 
       if (controller.current?.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      finish?.();
       controller.current = null;
       setBusy(false);
     }

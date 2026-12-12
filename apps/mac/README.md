@@ -141,6 +141,15 @@ and opens `http://127.0.0.1:43128` once `/api/health` answers (polled every 200 
    opens a manual edit. **Start another way** offers the Media Library, phone, writing and connections.
    **Explore Home** skips setup. Home can reopen the current workspace’s first project. Appearance,
    work preferences and provider setup stay available separately, and opening a project link goes straight to it.
+   - For one clip, check the words or add a title. **Try captions** lets you choose a language and retry
+     if the first pass missed speech. **Export MP4** → **Export on this computer** opens the save panel.
+     Leave **Show in Finder after saving** on to locate the finished file.
+   - For several clips, arrange them before opening Editor. In the timeline, play the first cut,
+     trim at the playhead and use Undo to restore it. **Export MP4** saves the edit and prepares its
+     video. Once ready, use **Show in Finder** for a local render or **Download MP4** for a server copy.
+   - After an interruption, continue the video from Home. If asked, choose the original file under
+     **Find missing files**. Check the destination if the last export was unconfirmed. Reopening the
+     project does not start another export.
 
 The optional account sign-in is not part of this: the server on your Mac works without one.
 

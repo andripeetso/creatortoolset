@@ -1,10 +1,10 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { canChange, useMe } from "@/lib/auth";
-import { getClipSnapshot, playerRef, useStudio, isEditorBusy } from "@/lib/store";
+import { getClipSnapshot, playerRef, playOriginalFile, probeVideoDims, useStudio, isEditorBusy } from "@/lib/store";
 import { flushPendingSave } from "@/lib/persist";
 import { assemble, shapeOf } from "@/lib/first-video";
-import { useFirstCreation } from "@/lib/first-task";
+import { exportUnconfirmed, useFirstCreation } from "@/lib/first-task";
 import { firstDestination } from "@contracts/first-task";
 import { Button } from "@/components/ui/button";
 
@@ -17,6 +17,21 @@ export function FirstPreview({ sample, original, compare, full }: {
   const cues = useStudio((s) => s.cues);
   const texts = useStudio((s) => s.texts);
   const status = useStudio((s) => s.status);
+  const projectId = useStudio((s) => s.projectId);
+  const clip = useStudio((s) => s.clips.find((c) => c.id === s.activeClipId));
+  const [missing, setMissing] = useState(false);
+  useEffect(() => {
+    const video = playerRef.video;
+    if (!video) return;
+    const check = () => setMissing(!!video.error);
+    check();
+    video.addEventListener("error", check);
+    video.addEventListener("loadedmetadata", check);
+    return () => {
+      video.removeEventListener("error", check);
+      video.removeEventListener("loadedmetadata", check);
+    };
+  }, [clip?.videoUrl]);
   const script = useStudio((s) => s.script);
   const duration = useStudio((s) => s.duration);
   const w = useStudio((s) => s.sourceWidth);
@@ -31,9 +46,28 @@ export function FirstPreview({ sample, original, compare, full }: {
   const [lang, setLang] = useState(() => useStudio.getState().firstLanguage ?? "");
   const caption = cues.findIndex((c) => c.end > now);
   const active = useRef<HTMLInputElement>(null);
-  const issue = useStudio((s) => s.clips.find((c) => c.id === s.activeClipId)?.captionIssue);
+  const issue = clip?.captionIssue;
+  const reconnect = async (source: File) => {
+    if (!clip || doing) return;
+    setDoing("Checking video…");
+    setError("");
+    try {
+      const size = await probeVideoDims(source);
+      const state = useStudio.getState();
+      // A refreshed proxy URL can change its query while we check the original.
+      if (state.projectId !== projectId || state.activeClipId !== clip.id ||
+          state.videoUrl?.split("?")[0] !== clip.videoUrl.split("?")[0]) return;
+      if (!size) return setError("This file couldn’t play. Choose a readable video.");
+      if ((clip.duration && Math.abs(clip.duration - size.duration) > 0.25) ||
+          (clip.sourceWidth && (size.w !== clip.sourceWidth || size.h !== clip.sourceHeight)) ||
+          (clip.originalBytes && source.size !== clip.originalBytes))
+        return setError("The picture, length or file size differs. Choose the original " + clip.name + ".");
+      if (playOriginalFile(clip.id, source)) setMissing(false);
+    } catch { setError("This file couldn’t open. Choose the original video."); }
+    finally { setDoing(""); }
+  };
   const message = status.phase === "error" ? status.message : issue ?? "";
-  const silent = useStudio((s) => s.clips.find((c) => c.id === s.activeClipId)?.noSound) || /no audio track/i.test(message);
+  const silent = clip?.noSound || /no audio track/i.test(message);
   const decoding = !silent && /decode|audio track|unsupported.*audio/i.test(message);
   const play = (from?: number) => {
     const video = playerRef.video;
@@ -73,8 +107,19 @@ export function FirstPreview({ sample, original, compare, full }: {
       <h2 className="text-lg font-semibold">{original || !cues.length && !texts.length ? "Original" : "Preview"}</h2>
       <p className="text-xs text-zinc-400">Full clip · {duration.toFixed(1)} s · {w} × {h}{silent ? " · No audio track" : decoding ? " · Check audio" : " · Original sound"}</p>
     </div>
+    {projectId && exportUnconfirmed(projectId) && <p role="status">The last export wasn’t confirmed. Check the destination before exporting again.</p>}
+    {missing && clip && <div className="grid gap-2 rounded-lg border border-amber-400/40 p-3">
+      <p role="alert" className="break-words">Can’t play {clip.name}. Your edits are still here.</p>
+      {file && !clip.videoUrl.startsWith("blob:") && <Button disabled={!!doing} onClick={() => void reconnect(file)}>Use saved original</Button>}
+      <label className="cursor-pointer underline">Find missing files<input aria-label="Find missing files" type="file" hidden accept="video/*,.mov,.mkv,.m4v"
+        disabled={!!doing} onChange={(event) => {
+          const source = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (source) void reconnect(source);
+        }} /></label>
+    </div>}
     <div className="flex flex-wrap gap-2">
-      <Button variant="outline" onClick={() => play()}>{playing ? "Pause" : "Play"}</Button>
+      <Button variant="outline" disabled={missing} onClick={() => play()}>{playing ? "Pause" : "Play"}</Button>
       <Button variant="outline" aria-pressed={original} onClick={() => compare(!original)} disabled={!cues.length && !texts.length}>{original ? "Show edit" : "Compare original"}</Button>
       <Button variant="ghost" onClick={() => { compare(false); useStudio.getState().undoEdit(); }} disabled={busy}>Undo</Button>
     </div>
@@ -119,7 +164,7 @@ export function FirstPreview({ sample, original, compare, full }: {
     </>}
     {!busy && !cues.length && <>
       <p role="status">{silent ? "This video has no audio track." : decoding ? "The sound didn’t decode. Try a different file or convert the audio first." :
-        message ? "Captioning stopped. Check your connection or try again." : status.phase === "idle" ? "Ready to add words." : "No speech was found. Your sound stays in the video."}</p>
+        issue === "Captioning was interrupted." ? issue : message ? "Captioning stopped. Check your connection or try again." : status.phase === "idle" ? "Ready to add words." : "No clear speech detected. Your sound stays in the video."}</p>
       <Button disabled={!duration} onClick={() => {
         playerRef.video?.pause();
         compare(false);
@@ -138,7 +183,7 @@ export function FirstPreview({ sample, original, compare, full }: {
       {doing && <p role="status">{doing}</p>}
     </>}
     {!busy && !!cues.length && issue && <p role="alert">The replacement didn’t finish. Your captions are unchanged. {issue}</p>}
-    {!sample && !silent && !busy && <details>
+    {!sample && !silent && !busy && <details open={!!issue || undefined}>
       <summary className="cursor-pointer text-zinc-400">{cues.length ? "Change language" : "Try captions"}</summary>
       <select aria-label="Spoken language" className="my-2 block w-full rounded bg-zinc-800 p-2" value={lang} onChange={(e) => setLang(e.target.value)}>
         <option value="">Workspace languages</option>

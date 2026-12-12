@@ -8,6 +8,7 @@ import {
   type ProjectSaveState,
 } from "./persistence-status";
 import { extractAudio } from "./audio";
+import { hasSpeechActivity } from "./speech-activity";
 import { serverWaveUrl } from "./waveform";
 import { alignDocumentTokens } from "./align";
 import { applyMasterToClip } from "./applyMaster";
@@ -212,6 +213,18 @@ export function clipRenderData(clipId: string) {
     width: clip.sourceWidth,
     height: clip.sourceHeight,
   };
+}
+
+/** Mount a recovered original only on request. The proxy is safer for large codecs. */
+export function playOriginalFile(id: string, file: File): boolean {
+  const state = useStudio.getState();
+  if (state.activeClipId !== id || !state.clips.some((c) => c.id === id)) return false;
+  if (getClipSnapshot(id)?.file !== file && !retainClipSourceFile(id, file)) return false;
+  const videoUrl = URL.createObjectURL(file);
+  if (state.videoUrl?.startsWith("blob:")) URL.revokeObjectURL(state.videoUrl);
+  updateClipInfo(id, { videoUrl });
+  useStudio.setState({ videoUrl, importedFile: file, playing: false });
+  return true;
 }
 
 /** Retain/re-attach an original File for resumable upload and local export. */
@@ -487,6 +500,8 @@ function newProjectId(): string {
 interface StudioState {
   /** Allow original playback while the first local transcript is being prepared. */
   previewProject?: string;
+  /** A local import can outlive the window sending its Home shortcut. */
+  firstImport?: { attempt: string; sample: boolean };
   firstLanguage?: string;
 
   videoUrl: string | null;
@@ -1139,14 +1154,13 @@ function releaseClip(id: string): void {
  * no decode). Null when the browser can't read the codec (ProRes/HEVC);
  * the server's upload probe fills those in later.
  */
-function probeVideoDims(
-  blob: Blob,
-): Promise<{ w: number; h: number; duration: number } | null> {
+export type VideoDimensions = { w: number; h: number; duration: number };
+export function probeVideoDims(blob: Blob): Promise<VideoDimensions | null> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(blob);
     const v = document.createElement("video");
     let settled = false;
-    const done = (r: { w: number; h: number; duration: number } | null) => {
+    const done = (r: VideoDimensions | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -1327,7 +1341,7 @@ async function transcribeClip(id: string): Promise<boolean> {
     }
     if (isActive()) useStudio.setState({ transcribeNote: null });
     let note: string | undefined;
-    if (s.previewProject === s.projectId && pcm.every((sample) => Math.abs(sample) < 0.0001)) {
+    if (s.previewProject && s.previewProject === s.projectId && clip.status.phase === "extracting" && !replacing && !hasSpeechActivity(pcm)) {
       words = [];
     } else if (isCloud(model)) {
       console.log(
@@ -1426,7 +1440,7 @@ async function transcribeClip(id: string): Promise<boolean> {
  * The model is this run's only: no engine choice is stored, so a person's own choice and the cloud default stay.
  * The AI cadence pass is off for this project, so the words are the end: its card, lock and Stop are a second job.
  */
-export function captionThisVideo(file: File, first?: { words?: Word[]; noSound?: boolean; style?: CaptionStyle; script?: string }): boolean {
+export function captionThisVideo(file: File, first?: { dimensions?: VideoDimensions | null; words?: Word[]; noSound?: boolean; style?: CaptionStyle; script?: string }): boolean {
   if (!prepareImport([file]).length) return false;
   const st = useStudio.getState();
   st.importFiles([file]);
@@ -1435,13 +1449,18 @@ export function captionThisVideo(file: File, first?: { words?: Word[]; noSound?:
   const id = useStudio.getState().activeClipId!;
   if (first) {
     const slot = clipSlots.get(id)!;
-    const style: CaptionStyle = first.style ?? { ...DEFAULT_STYLE, fontFamily: "Inter ExtraBold", fontSizePct: 3.6,
-      uppercase: false, animation: "none", boxY: 73, boxW: 84, boxH: 12, wordsPerCaption: 0, outlineWidth: 4 };
+    // Font size and box height are percentages of the displayed height.
+    // A wide shot has much less height when watched at phone width.
+    const size = first.dimensions;
+    const wide = size && size.w > size.h;
+    const style: CaptionStyle = first.style ?? { ...DEFAULT_STYLE, fontFamily: "Inter ExtraBold", fontSizePct: wide ? 5.4 : 3.6,
+      uppercase: false, animation: "none", boxY: 73, boxW: 84, boxH: wide ? 18 : 12, wordsPerCaption: 0, outlineWidth: 4 };
     slot.style = style;
     useStudio.setState({ style, previewProject: useStudio.getState().projectId!, script: first.script?.slice(0, MAX_SCRIPT_CHARS) ?? "" });
+    if (size) st.setVideoMeta(size.w, size.h, size.duration);
     if (first.words) {
       const words = first.words;
-      const cues = segmentCues(words, style, 540, 960);
+      const cues = segmentCues(words, style, size?.w ?? 540, size?.h ?? 960);
       Object.assign(slot, { words, cues, originalWords: words.map((w) => ({ ...w })) });
       useStudio.setState({ words, cues });
       updateClipInfo(id, { transcribed: true });
@@ -1579,6 +1598,7 @@ export const useStudio = create<StudioState>((rawSet, get) => {
       fpsManual: false,
       projectId: newProjectId(),
       previewProject: undefined,
+      firstImport: undefined,
       firstLanguage: undefined,
       serverProjectReady: false,
       serverRevision: 0,

@@ -616,11 +616,22 @@ editorApp.post("/empty", async (c) => {
   if (shape === undefined) return c.json({ error: "shape is wide, tall or square", code: "invalid" }, 400);
   let built: ReturnType<typeof clipsTimeline> | null = null;
   if (sources.length) {
-    if (!(await editSources(user.username, sources))) return clipsNotFound(c, user.username, sources);
+    const names = Array.isArray(b.sourceNames) ? b.sourceNames : [];
+    const label = (id: string) => {
+      const index = sources.indexOf(id);
+      const title = names[index];
+      return typeof title === "string" && title.trim() ? title : "Clip " + (index + 1);
+    };
+    if (!(await editSources(user.username, sources))) {
+      if (!b.complete) return clipsNotFound(c, user.username, sources);
+      const missing = await missingClips(user.username, sources);
+      return c.json({ error: "Check access to " + (missing.length ? missing : sources).map(label).join(", ") + ".", code: "no_clip" }, 404);
+    }
     built = clipsTimeline("", sources);
     // not read yet: a moment later it works; read, with nothing to lay (a broken/empty file): it never will
     if (b.complete === true && built.skipped) {
-      const error = built.unread ? "The Media Library is still reading your clips. Try again in a moment." : "Some clips couldn’t be read. Check each video and try again.";
+      const skipped = sources.filter((id) => !Object.hasOwn(built!.timeline.sources, id)).map(label).join(", ");
+      const error = built.unread ? "The Media Library is still reading " + skipped + ". Try again in a moment." : "Check " + skipped + ". The video couldn’t be read.";
       return c.json({ error, code: "conflict" }, 409);
     }
     if (!built.placed)

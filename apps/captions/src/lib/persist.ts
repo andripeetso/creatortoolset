@@ -406,17 +406,21 @@ function applyServerProject(id: string, p: ProjectData, keep?: StudioSnapshot): 
       if (c.videoUrl.startsWith("blob:")) URL.revokeObjectURL(c.videoUrl);
     }
   }
-  const urls = new Map(keep?.clips.map((c) => [c.id, c.videoUrl]));
+  const previous = new Map(keep?.clips.map((c) => [c.id, c]));
   const slots = new Map<string, ClipSnapshot>();
   const clips: ClipInfo[] = p.clips.map((cm) => {
     slots.set(cm.id, clipSlotFromServer(cm));
-    const transcribed =
-      (cm.words?.length ?? 0) > 0 || (cm.cues?.length ?? 0) > 0;
+    const local = previous.get(cm.id);
+    const transcribed = (cm.words?.length ?? 0) > 0 || (cm.cues?.length ?? 0) > 0;
     return {
+      // A newer proxy can arrive before we reattach the original after a quit.
+      // The server doesn't know why the local caption pass stopped.
+      ...(!transcribed && local && keep?.previewProject === id
+        ? { captionIssue: local.captionIssue, noSound: local.noSound } : {}),
       id: cm.id,
       name: cm.name ?? p.name,
       // the address the player already has, so the video is not loaded again under the person
-      videoUrl: urls.get(cm.id) ?? `/api/projects/${id}/clips/${cm.id}/video`,
+      videoUrl: local?.videoUrl ?? `/api/projects/${id}/clips/${cm.id}/video`,
       duration: cm.duration ?? 0,
       sourceWidth: cm.srcWidth ?? 0,
       sourceHeight: cm.srcHeight ?? 0,
@@ -1595,6 +1599,12 @@ async function switchToProxy(
   const s = useStudio.getState();
   const clip = s.clips.find((c) => c.id === clipId);
   if (!clip || clip.videoUrl !== fromUrl) return;
+  // A guided preview already has a playable original, including one the user
+  // just reconnected after a proxy failed. Don't reset playback to that proxy.
+  if (s.previewProject === projectId && s.activeClipId === clipId && fromUrl.startsWith("blob:") && !playerRef.video?.error) {
+    if (clip.proxyWait) patchClip(clipId, { proxyWait: undefined });
+    return;
+  }
   // Replacing the active <video> source reloads the media element and briefly
   // remeasures the preview. Never do that underneath a processing state: wait
   // for a short, stable idle window so late status transitions cannot make the

@@ -39,6 +39,7 @@ export interface LocalVideoExportOptions {
   codec: LocalVideoCodec;
   spec: CaptionRenderSpec;
   fps: number;
+  preserveFrameRate?: boolean;
   onProgress?: (progress: number) => void;
   openFile?: () => Promise<{ write(bytes: Uint8Array): Promise<void>; close(): Promise<void>; abort(): Promise<void> }>;
   signal?: AbortSignal;
@@ -496,7 +497,7 @@ export async function exportCaptionedVideoLocal(
       video: {
         codec: codec === "h265" ? "hevc" : "avc",
         quality: new Quality({ bitrate, bitrateMode: "variable" }),
-        frameRate: fps > 0 ? fps : undefined,
+        frameRate: !options.preserveFrameRate && fps > 0 ? fps : undefined,
         forceTranscode: true,
         allowRotationMetadata: false,
         processedWidth: spec.width,
