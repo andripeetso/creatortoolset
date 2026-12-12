@@ -774,6 +774,27 @@ final class RelayTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: seen.path))   // it never started
     }
 
+    func testCodexCanRelaunchItselfFromASymlinkedInstall() throws {
+        let dir = temp()
+        let executable = dir.appendingPathComponent("codex-current")
+        let link = dir.appendingPathComponent("codex")
+        // The help check works through either path. Only the real path works inside the sandbox.
+        let script = """
+        #!/bin/sh
+        if [ "$1" = sandbox ]; then echo --permission-profile; exit 0; fi
+        cat >/dev/null
+        [ "$0" = '\(realPath(dir.path))/codex-current' ] || exit 71
+        case "$*" in *--ignore-user-config*creator-toolset-folder*) ;; *) exit 1 ;; esac
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"ready"}}'
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: executable.lastPathComponent)
+        let req = request(#"{"id":"check","driver":"codex","system":"One word","user":"Reply ready","effort":"low"}"#)
+        let answer = try runAnswer(req, try requestOptions(req), cli: link.path, work: dir, send: { _ in true }, step: { _ in })
+        XCTAssertEqual(answer.text, "ready")
+    }
+
     func testAnOpenCodeRunGetsRulesThatKeepItInItsFolder() throws {
         func parsed(_ text: String?) throws -> [String: Any] {
             try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(text).utf8)) as? [String: Any])

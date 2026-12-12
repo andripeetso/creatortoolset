@@ -447,6 +447,9 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
 func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
                  watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
+    // Codex re-executes itself inside its folder sandbox to read instructions. On macOS a
+    // Homebrew symlink there fails with exit 71. Probe and launch the same real executable.
+    let cli = cli.hasPrefix("/") ? realPath(cli) : cli
     let fm = FileManager.default
     let folder = !req.files.isEmpty || !req.session.isEmpty
     let tmp = fm.temporaryDirectory.appendingPathComponent("relay-\(UUID().uuidString)")
