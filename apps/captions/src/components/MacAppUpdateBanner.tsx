@@ -14,9 +14,9 @@ import { hasThisMac, tell, type ThisMacState } from "@/components/settings/ThisM
 // writing proxies to the internal disk in its place. It also answers where a clip's kept proxy is (Show proxy in Finder)
 // 0.44.0: it draws the AI Editor's editor inside the window, under the page; an older one gets the page's own editor
 // 0.64.0: it writes an export to the place picked itself, in parts; an older one saves through the page's download, which ends at 4 GB
-// the release after 0.69.0 (raise to it in that release's commit, its number is not known before): "record-send" lets a
-// library that reads files where they are read a recording sent to the Editor; an older one leaves the editor with MEDIA NOT FOUND
-export const MIN_MAC_APP: string = "0.64.0";
+// 0.70.0: "record-send" lets a library that reads files where they are read a recording sent to the Editor.
+// An older app leaves the editor with MEDIA NOT FOUND.
+export const MIN_MAC_APP: string = "0.70.0";
 
 /** a < b for dotted versions ("0.9.1" < "0.15.0"). A Mac app from before it reported its version counts as "0"; "dev" builds are never old. */
 export function olderThan(a: string | undefined, b: string): boolean {
