@@ -73,6 +73,7 @@ final class ConsentTests: XCTestCase {
     }
 
     func testTheAssistantsQuestionsAreAnsweredHereUntilThisMacLetsTheServerAnswer() {
+        XCTAssertTrue(ConsentWords.askTrust("studio.example.com").1.contains("Settings → Assistant → Command approvals"))
         var answers = [false, true, true]
         var titles: [String] = []
         let consent = Consent(host: "studio.example.com", store: ConsentStore(defaults: defaults)) { title, _, _, _ in

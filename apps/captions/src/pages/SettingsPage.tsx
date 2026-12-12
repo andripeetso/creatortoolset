@@ -6,7 +6,7 @@ import { Dialog, DialogClose, DialogContent, DialogPortal, DialogTitle } from "@
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { MacSettingsNavigation } from "@/components/settings/MacSettingsNavigation";
-import { macSettingsDestination, providerSearchHits } from "@/components/settings/mac-settings";
+import { macSearchIndex, macSettingsDestination } from "@/components/settings/mac-settings";
 import "@/components/settings/mac-settings.css";
 import { PAGE_BODIES } from "@/components/settings/pages";
 import { AccountAvatar } from "@/components/settings/AccountSection";
@@ -15,14 +15,14 @@ import { PageActionContext, PageTitleContext, SaveMark } from "@/components/sett
 import { resetWorkspacePick } from "@/components/settings/workspace-pick";
 import { pluginOfSection, WithPluginWorkspaces } from "@/components/settings/PluginWorkspaces";
 import { webPlugins } from "@/plugins.gen";
-import { searchSettings, type SearchHit } from "@/components/settings/search";
+import { searchSettings, SETTINGS_SEARCH_INDEX, type SearchHit } from "@/components/settings/search";
 import { hasThisMac, useMacRecorder } from "@/components/settings/ThisMacSection";
 import { useToolPages } from "@/components/settings/ToolsSection";
 import { TOOL_ICONS } from "@/components/setup/ToolNeeds";
 import { HOME_TILE_NAMES, isHomeTile } from "@contracts/tools";
 import { logout, hasTeam, signsIn, useAuth, useMe } from "@/lib/auth";
 import { cn } from "@/lib/utils";
-import { readCached } from "@/lib/local-cache";
+import { useProviders } from "@/lib/providers";
 import { lockPageScroll } from "@/lib/page-scroll-lock";
 
 const inDock = (t: EventTarget | null) => t instanceof Element && !!t.closest("[data-assistant-dock]");
@@ -64,6 +64,8 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
 
   const contentRef = useRef<HTMLDivElement>(null);
   const desktop = ctx.mac;
+  const needle = query.trim();
+  const { data: searchProviders } = useProviders(desktop && !!needle);
   const destination = desktop ? macSettingsDestination(section, hash) : null;
   const redirect = destination && destination !== pathname + search ? destination + hash : null;
   const previousPath = useRef(pathname);
@@ -154,13 +156,10 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
   const title = tool ? HOME_TILE_NAMES[tool] : current.id === "plugin" && sub ? (webPlugins.find((p) => p.id === sub)?.name ?? sub) : current.title;
 
   const navList = withToolPages(navListFor(ctx), toolPages.map((t) => ({ id: t, title: HOME_TILE_NAMES[t], icon: t === "record" ? ScreenShare : TOOL_ICONS[t] })));
-  const needle = query.trim();
   const titles = new Map(entries.map((s) => [s.id, s.title]));
   if (desktop) for (const tile of toolPages) titles.set(`tools/${tile}`, HOME_TILE_NAMES[tile]);
-  const hits = needle ? searchSettings(needle, titles, undefined, signsIn(required, me), ctx.mac, macRecorder, ctx.team && ctx.admin, ctx.mac && !ctx.team) : [];
-  if (desktop && needle) {
-    hits.push(...providerSearchHits(needle, readCached(me?.username, "/api/providers"), ctx.admin));
-  }
+  const index = desktop && needle ? macSearchIndex(SETTINGS_SEARCH_INDEX, searchProviders, ctx.admin) : SETTINGS_SEARCH_INDEX;
+  const hits = needle ? searchSettings(needle, titles, index, signsIn(required, me), ctx.mac, macRecorder, ctx.team && ctx.admin, ctx.mac && !ctx.team) : [];
   const activeIdx = Math.min(active, Math.max(hits.length - 1, 0));
   const name = me?.name ?? me?.username ?? "";
   const initial = (name.trim()[0] ?? "?").toUpperCase();

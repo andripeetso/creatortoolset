@@ -12,6 +12,7 @@ import { ApprovalCards } from "./ApprovalCards";
 let root: Root;
 afterEach(() => {
   act(() => root.unmount());
+  delete document.documentElement.dataset.macThisMac;
   document.body.innerHTML = "";
   setDialogHost(null);
   vi.unstubAllGlobals();
@@ -38,7 +39,8 @@ function button(label: string): HTMLButtonElement {
   return b;
 }
 
-it("Allow all asks for confirmation and does nothing when cancelled", async () => {
+it.each(["Assistant", "General"])("Allow all points to %s and does nothing when cancelled", async (section) => {
+  if (section === "Assistant") document.documentElement.dataset.macThisMac = "1";
   const asks: DialogAsk[] = [];
   setDialogHost((ask) => {
     asks.push(ask);
@@ -51,7 +53,7 @@ it("Allow all asks for confirmation and does nothing when cancelled", async () =
   await act(async () => button("Allow all").click());
 
   expect(asks).toHaveLength(1);
-  expect(asks[0].body).toContain("Settings → General → Command approvals");
+  expect(asks[0].body).toContain(`Settings → ${section} → Command approvals`);
   expect(fetchSpy).not.toHaveBeenCalled();
   expect(button("Allow all")).toBeTruthy();
 });

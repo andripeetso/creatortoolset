@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { ProvidersView } from "@contracts/providers";
-import { macSettingsBlocks, macSettingsDestination, providerSearchHits } from "./mac-settings";
+import { DEFAULT_SETTINGS, type ProvidersView } from "@contracts/providers";
+import { macSearchIndex, macSettingsBlocks, macSettingsDestination } from "./mac-settings";
 import { navListFor, resolveSection } from "./nav";
-import { searchSettings } from "./search";
+import { searchSettings, SETTINGS_SEARCH_INDEX } from "./search";
 
 describe("Mac settings navigation", () => {
   const mac = { mac: true, team: true, admin: true };
@@ -29,19 +29,37 @@ describe("Mac settings navigation", () => {
     expect(macSettingsDestination("general", "#confirm-deletes")).toBeNull();
   });
 
-  it("searches the editable provider list by computer, driver and name", () => {
-    const instance = { id: "one", name: "Writing", driver: "claude", device: "mac" };
+  const search = (query: string, view: ProvidersView | null, admin: boolean) =>
+    searchSettings(query, new Map([["providers", "Providers"]]), macSearchIndex(SETTINGS_SEARCH_INDEX, view, admin), false, true);
+
+  it("ranks account names ahead of keywords and searches only the editable list", () => {
+    const instance = { id: "one", name: "Writing", driver: "claude", device: "mac", enabled: true } as const;
     const view = {
       devices: [{ id: "mac", name: "Studio" }],
       workspace: { settings: { instances: [instance] } },
       own: null,
     } as unknown as ProvidersView;
-    expect(providerSearchHits("studio CLAUDE", view, true)).toEqual([
+    expect(search("studio CLAUDE", view, true)).toEqual([
       { section: "providers", sub: "one", title: "Writing", sectionTitle: "Providers › Studio" },
     ]);
-    expect(providerSearchHits("writing", view, false)).toEqual([]);
-    view.own = { instances: [{ ...instance, name: "Personal" }] } as ProvidersView["own"];
-    expect(providerSearchHits("writing", view, true)).toEqual([]);
-    expect(providerSearchHits("personal", view, false)[0].sub).toBe("one");
+    expect(search("writing", view, false)).toEqual([]);
+    view.own = { ...DEFAULT_SETTINGS, instances: [{ ...instance, name: "Claude" }] };
+    expect(search("writing", view, true)).toEqual([]);
+    expect(search("claude", view, false)[0].sub).toBe("one");
+    expect(search("claude", view, false).some((hit) => hit.id === "add-provider")).toBe(true);
+  });
+
+  it("only offers the provider tabs this account can open", () => {
+    const view = { devices: [], own: null, workspace: { settings: DEFAULT_SETTINGS } } as unknown as ProvidersView;
+    for (const query of ["AI by job", "Default", "Usage", "Plan"]) {
+      expect(search(query, view, true)).toEqual([]);
+    }
+    view.devices.push({ id: "mac", name: "Studio", online: true, owner: "sam", createdAt: 1, lastSeen: 1 });
+    expect(search("usage", view, false)).toEqual([]);
+    expect(search("usage", view, true)[0].id).toBe("usage-page");
+    expect(search("AI by job", view, true)).toEqual([]);
+    view.own = { ...DEFAULT_SETTINGS, instances: [{ id: "one", name: "Claude", driver: "claude", enabled: true }] };
+    expect(search("AI by job", view, false)[0].id).toBe("tool-ai");
+    expect(search("default", view, false)[0].id).toBe("default-ai");
   });
 });

@@ -14,6 +14,8 @@ import type { SettingsPageId } from "./nav";
 
 export interface SearchRow {
   section: SettingsPageId;
+  /** A more specific location for a result, such as the computer that runs a provider. */
+  sectionTitle?: string;
   /** The page under the section the row is on (a tool's page under Tools: "record"). */
   sub?: string;
   id: string;
@@ -235,7 +237,7 @@ export function searchSettings(
     const sectionTitle = sections.get(section);
     const shown =
       !r.needs || (r.needs === "mac" ? macApp : r.needs === "this-mac" ? thisMac : r.needs === "mac-recorder" ? macApp && macRecorder : r.needs === "server-admin" ? serverAdmin : signInRequired);
-    if (sectionTitle !== undefined && shown) rows.push({ ...r, section, sectionTitle });
+    if (sectionTitle !== undefined && shown) rows.push({ ...r, section, sectionTitle: r.sectionTitle ?? sectionTitle });
   }
   // a section by its own title (plug-in sections have no rows in the index)
   for (const [section, title] of sections) rows.push({ section: section as SettingsPageId, id: "", title, sectionTitle: title });

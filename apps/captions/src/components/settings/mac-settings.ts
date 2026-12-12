@@ -1,5 +1,5 @@
 import type { ProvidersView } from "@contracts/providers";
-import type { SearchHit } from "./search";
+import type { SearchRow } from "./search";
 import type { SettingsEntry } from "@/lib/plugin";
 import { navBlocks } from "./nav";
 
@@ -36,19 +36,32 @@ export function macSettingsDestination(section: string, hash: string) {
   return null;
 }
 
-/** The same personal or shared set as Providers, from this account's warmed list. Search never starts a test. */
-export function providerSearchHits(query: string, view: ProvidersView | null, admin: boolean): SearchHit[] {
-  if (!view || !query.trim()) return [];
-  const set = admin && !view.own?.instances.length ? view.workspace?.settings : view.own;
-  if (!set) return [];
-  const words = query.toLowerCase().trim().split(/\s+/);
-  return set.instances.flatMap((instance) => {
-    const computer = view.devices.find((d) => d.id === instance.device)?.name;
-    const terms = [instance.name, instance.driver, computer].join(" ").toLowerCase();
-    if (!words.every((word) => terms.includes(word))) return [];
-    return [{
-      section: "providers", sub: encodeURIComponent(instance.id), title: instance.name,
-      sectionTitle: computer ? `Providers › ${computer}` : "Providers",
-    }];
+/** An admin without personal providers edits the server's set. Members only edit their own. */
+export function providerPages(view: ProvidersView, admin: boolean) {
+  const toOwn = !admin || !!view.own?.instances.length;
+  const editing = toOwn ? view.own : (view.workspace?.settings ?? null);
+  const readOnly = !admin && !view.own;
+  const usage = !readOnly && view.devices.length > 0;
+  return { toOwn, editing, readOnly, usage, jobs: usage && !!editing?.instances.length };
+}
+
+/** Put accounts in the search index before ranking, alongside the rows available on this Mac. */
+export function macSearchIndex(index: readonly SearchRow[], view: ProvidersView | null, admin: boolean): SearchRow[] {
+  const pages = view && providerPages(view, admin);
+  const rows = index.filter((r) => {
+    if (r.section !== "providers") return true;
+    if (jobRows.has(r.id)) return pages?.jobs;
+    if (usageRows.has(r.id)) return pages?.usage;
+    return true;
   });
+  if (view && pages?.usage) {
+    for (const instance of pages.editing?.instances ?? []) {
+      const computer = view.devices.find((d) => d.id === instance.device)?.name;
+      rows.push({
+        section: "providers", sub: encodeURIComponent(instance.id), id: "", title: instance.name,
+        sectionTitle: computer ? `Providers › ${computer}` : "Providers", keywords: [instance.driver],
+      });
+    }
+  }
+  return rows;
 }

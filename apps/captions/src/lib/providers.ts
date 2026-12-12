@@ -38,7 +38,7 @@ export const getProviders = () => fetch("/api/providers").then((r) => json<Provi
  * saved copy at once, read again when the AIs or the computers change (it carries both). `own`: this window's own saves
  * count too, so the read after a save is never the one that was already on its way before it.
  */
-export const useProviders = () => useCachedLoad<ProvidersView>("/api/providers", getProviders, { topic: ["providers", "devices"], own: true });
+export const useProviders = (enabled = true) => useCachedLoad<ProvidersView>(enabled ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
 
 /** Admins: the workspace's set (answers the admins, background work, and the team while shared). */
 export const saveWorkspace = (settings: ProviderSettings) =>

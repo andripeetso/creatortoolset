@@ -4,6 +4,7 @@ import type { AssistantApproval } from "@contracts/assistant";
 import { answerApproval } from "@/lib/assistant";
 import { confirmDialog } from "@/lib/dialogs";
 import { useWorkPrefs } from "@/lib/setup";
+import { hasThisMac } from "@/components/settings/ThisMacSection";
 import { cn } from "@/lib/utils";
 
 /**
@@ -39,7 +40,7 @@ function Approval({ a }: { a: AssistantApproval }) {
   const allowAll = async () => {
     const ok = await confirmDialog({
       title: "Allow all Mac commands?",
-      body: "Future commands and file changes in all chats will run on your Mac without asking. You can change this anytime in Settings → General → Command approvals.",
+      body: `Future commands and file changes in all chats will run on your Mac without asking. You can change this anytime in Settings → ${hasThisMac() ? "Assistant" : "General"} → Command approvals.`,
       ok: "Allow all",
     });
     if (!ok) return;

@@ -34,6 +34,7 @@ import { ProviderDetail } from "./ProviderDetail";
 import { ProviderInstanceCard, providerStatus, withInstance, type ProviderStatus } from "./ProviderInstanceCard";
 import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, useLocalAi } from "./AiSetup";
 import { hasThisMac } from "./ThisMacSection";
+import { providerPages } from "./mac-settings";
 import { LocalModelRow } from "./LocalModelRow";
 import { YourPlan } from "./UsageSection";
 import { ownKeySet, useMyKeys } from "./MyKeysSection";
@@ -242,9 +243,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   }, [setView]);
   useEffect(() => {
     if (!read || !view || !me || checking || pending) return;
-    const ownSet = !isAdmin || !!view.own?.instances.length;
-    const set = ownSet ? view.own : (view.workspace?.settings ?? null);
-    const scopeKey = ownSet ? me.username : "workspace";
+    const { toOwn, editing: set } = providerPages(view, isAdmin);
+    const scopeKey = toOwn ? me.username : "workspace";
     // The driver report describes the default account only. After returning from sign-in,
     // retry the exact login once, even if its previous sign-in failure is still recent.
     if (signingIn?.returned) {
@@ -299,13 +299,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     );
 
   const devices = view.devices;
-  // the team's AI answers a member who has none of their own; it is shown, not edited
-  const readOnly = !isAdmin && !view.own;
-  // The page edits the set that answers this account: its own when it has one (an admin's own answers it first, so the
-  // team's set would look empty); otherwise an admin edits the team's. A member's own set is the only one they edit.
-  const toOwn = !isAdmin || (view.own?.instances.length ?? 0) > 0;
-  const editing: ProviderSettings | null = toOwn ? view.own : (view.workspace?.settings ?? null);
-  const shown: ProviderSettings | null = editing ?? (readOnly ? (view.workspace?.settings ?? null) : null);
+  const { toOwn, editing, readOnly, jobs: hasJobs, usage: hasUsage } = providerPages(view, isAdmin);
   const scope: Scope = toOwn ? me.username : "workspace";
   // the set the server shares (it runs the admins' jobs and the background work) is named, so it is not taken for the admin's own
   const title = team && !toOwn ? "Server providers" : "Providers";
@@ -593,6 +587,25 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   // Keep the wizard mounted while a member's first save replaces the team view.
   const withDialog = (page: ReactNode) => <>{page}{addDialog}</>;
 
+  // A bookmark can outlive the last provider or computer. Keep both old row links focusable.
+  const page = desktop && !sub ? params.get("view") : null;
+  if ((page === "jobs" && !hasJobs) || (page === "usage" && !hasUsage)) {
+    const jobsPage = page === "jobs";
+    const setup = !devices.length ? "Add a computer" : "Add a provider";
+    return withDialog(
+      <Section id={jobsPage ? "tool-ai" : "usage-page"} title={jobsPage ? "AI by job" : "Plan and usage"}>
+        <Card>
+          <Row
+            id={jobsPage ? "default-ai" : "your-plan"}
+            title={!devices.length ? "No computer connected" : "No provider configured"}
+            description={jobsPage ? `${setup} to choose which AI handles each job.` : `${setup} to see your plan and usage.`}
+            control={<Button asChild size="sm" variant="outline"><Link replace to="/settings/providers">Set up providers</Link></Button>}
+          />
+        </Card>
+      </Section>,
+    );
+  }
+
   // ---- a member: what they use, read-only (their own set is the only one they edit) ----
   if (readOnly) {
     const team = view.teamAi;
@@ -728,7 +741,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       ) : (
         <div className="space-y-3 p-6 text-sm text-muted-foreground">
           <p>{sub ? "Provider not found" : `No providers added on ${tabDevice?.name ?? "this computer"}.`}</p>
-          {sub && <Button asChild size="sm" variant="outline"><Link to="/settings/providers">Back</Link></Button>}
+          {sub && !desktop && <Button asChild size="sm" variant="outline"><Link to="/settings/providers">Back</Link></Button>}
         </div>
       )}
     </div>
@@ -747,16 +760,15 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   );
   const jobs = (
     <>
-      {shown && shown.instances.length > 0 && (
+      {editing && editing.instances.length > 0 && (
         <div>
           <Section id="tool-ai" title={desktop ? "Job assignments" : "AI by job"}>
             <Card>
               <PickRow
                 id="default-ai"
                 title="Default"
-                sel={shown.default}
-                set={shown}
-                disabled={!editing}
+                sel={editing.default}
+                set={editing}
                 listModels={(i) => modelsOf(view, i)}
                 listModelInfo={(i) => modelInfoOf(view, i)}
                 checkOf={lastCheck}
@@ -768,22 +780,20 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   key={j.id}
                   title={j.label}
                   recommend={j.recommend}
-                  sel={shown.jobs[j.id]}
-                  fallback={shown.default}
-                  set={shown}
+                  sel={editing.jobs[j.id]}
+                  fallback={editing.default}
+                  set={editing}
                   ownKey={
                     // once they added their own key, and never Content Workshop, which has no API-key path
-                    editing && ownAnthropicKey && j.id !== "workshop"
+                    ownAnthropicKey && j.id !== "workshop"
                       ? { on: toOwn && !!editing.keyJobs?.includes(j.id), pick: () => void saveMine({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
                       : undefined
                   }
-                  disabled={!editing}
                   listModels={(i) => modelsOf(view, i)}
                   listModelInfo={(i) => modelInfoOf(view, i)}
                   checkOf={lastCheck}
                   deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
                   onChange={(v) => {
-                    if (!editing) return;
                     const jobs = { ...editing.jobs };
                     if (v) jobs[j.id] = v;
                     else delete jobs[j.id];
@@ -830,19 +840,33 @@ export function ProvidersSection({ sub }: { sub?: string }) {
         </div>,
       );
     }
-    const page = params.get("view");
-    const hasJobs = !!shown?.instances.length;
-    const active = page === "usage" || (page === "jobs" && hasJobs) ? page : "providers";
+    const active = page === "usage" || page === "jobs" ? page : "providers";
+    const refreshStatus = async () => {
+      setReadingStatus(true);
+      try {
+        // A report covers every account on the computer. Wait for all reports, even if one computer fails.
+        const reports = await Promise.allSettled(groups.map(async ({ records }) => {
+          const target = editing?.instances.find((i) => records.some((r) => r.online && r.id === deviceOf(i)));
+          if (!target) return;
+          return refreshProviderModels(scope, target.id);
+        }));
+        await refreshProviders();
+        const missed = groups.filter((_, i) => {
+          const report = reports[i];
+          return report.status === "rejected" || report.value?.requestedRemote === false;
+        });
+        if (missed.length) saveFailed(`No new report from ${missed.map((g) => g.primary.name).join(", ")}.`);
+      } catch (e) {
+        saveFailed(msg(e));
+      } finally {
+        setReadingStatus(false);
+      }
+    };
     return withDialog(
       <div className="mac-providers">
         {active === "providers" && (
           <PageAction>
-            <Button size="sm" variant="ghost" disabled={readingStatus || !!pending}
-              onClick={() => {
-                setReadingStatus(true);
-                void refreshProviders().catch((e) => saveFailed(msg(e))).finally(() => setReadingStatus(false));
-              }}
-            >
+            <Button size="sm" variant="ghost" disabled={readingStatus || !!pending} onClick={refreshStatus}>
               <RefreshCw className={cn("size-3.5", readingStatus && "animate-spin")} />
               {readingStatus ? "Refreshing…" : "Refresh status"}
             </Button>
@@ -991,7 +1015,6 @@ function PickRow({
   sel,
   fallback,
   set,
-  disabled,
   listModels,
   listModelInfo,
   checkOf,
@@ -1009,7 +1032,6 @@ function PickRow({
   /** a job's fallback: the Default it uses when it has no pick */
   fallback?: Selection;
   set: ProviderSettings;
-  disabled?: boolean;
   listModels: (i: ProviderInstance) => string[];
   listModelInfo?: (i: ProviderInstance) => ModelInfo[];
   checkOf: (i: ProviderInstance) => ProviderCheck | undefined;
@@ -1028,7 +1050,6 @@ function PickRow({
           sel={sel}
           fallback={fallback}
           set={set}
-          disabled={disabled}
           listModels={listModels}
           listModelInfo={listModelInfo}
           checkOf={checkOf}
