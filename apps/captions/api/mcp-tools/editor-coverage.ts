@@ -5,11 +5,25 @@ const kinds = ["video", "still", "graphic", "gap"];
 const seconds = { type: "number", exclusiveMinimum: 0 };
 export const coverageTool: ToolDef = {
   name: "editor_coverage",
-  description: "Check a proposed picture sequence before cutting, even without an edit. Reports missing visuals, generated material, returning sources and replayed source seconds. Inspect actual content separately.",
+  description: "Check a proposed picture sequence before cutting, even without an edit. Reports missing visuals, generated material, returning sources and replayed source seconds. Include narration pauses to find missing or late visual cues. Inspect actual content separately.",
   inputSchema: {
     type: "object",
     properties: {
       target_s: { ...seconds, description: "Length to cover, including pauses." },
+      pauses: {
+        type: "array",
+        description: "Narration pauses from the voice track, in seconds on the edited timeline. Include pauses still missing a visual idea.",
+        items: {
+          type: "object",
+          properties: {
+            at: { type: "number", minimum: 0 },
+            duration_s: seconds,
+            focus: { type: "string", description: "What the viewer can watch or read during this pause, including a purposeful hold." },
+            cue_s: { type: "number", minimum: 0, description: "Timeline time when the detail becomes visible. It may already be on screen." },
+          },
+          required: ["at", "duration_s"],
+        },
+      },
       shots: {
         type: "array",
         description: "One sequence in playback order. Use gap for missing or unsuitable pictures.",
@@ -34,7 +48,24 @@ export const coverageTool: ToolDef = {
 const positive = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
 const round = (s: number) => +s.toFixed(3);
 
-export function coverageOfPlan({ target_s, shots }: Args) {
+function pauseNotes(pauses: unknown, target: number) {
+  if (!Array.isArray(pauses)) throw new ToolError("Give pauses as a list.");
+  const notes = [];
+  for (const [i, pause] of pauses.entries()) {
+    const { at, duration_s, focus, cue_s } = pause ?? {};
+    if (!Number.isFinite(at) || at < 0 || !positive(duration_s) || at + duration_s > target + 1e-6)
+      throw new ToolError(`Pause ${i + 1} needs a start and a positive duration within the video.`);
+    if (cue_s !== undefined && (!Number.isFinite(cue_s) || cue_s < 0))
+      throw new ToolError(`Pause ${i + 1} needs a nonnegative cue_s on the timeline.`);
+    if (typeof focus !== "string" || !focus.trim())
+      notes.push({ at, duration_s, need: "Choose what to watch or read during this pause." });
+    else if (cue_s === undefined || cue_s >= at + duration_s - 1e-6)
+      notes.push({ at, duration_s, focus, need: cue_s === undefined ? "Mark when this becomes visible." : "Bring this into the pause before speech resumes." });
+  }
+  return notes;
+}
+
+export function coverageOfPlan({ target_s, shots, pauses }: Args) {
   if (!positive(target_s) || !Array.isArray(shots)) throw new ToolError("Give a positive target_s and the shots in playback order.");
   const pictures: Picture[] = [];
   const gaps: { at: number; need: string; duration_s: number }[] = [];
@@ -65,6 +96,7 @@ export function coverageOfPlan({ target_s, shots }: Args) {
   if (target_s - at > 1e-6) gaps.push({ at: round(at), need: "Unplanned ending", duration_s: round(target_s - at) });
   return {
     planned_s: round(at), gaps, graphic_s: round(graphicS), generated_s: round(generatedS), generated_at: generated,
+    ...(pauses === undefined ? {} : { pause_notes: pauseNotes(pauses, target_s) }),
     ...pictureUse(pictures),
   };
 }

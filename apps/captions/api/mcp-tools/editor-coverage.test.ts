@@ -4,11 +4,30 @@ import { timelineReplays } from "../editor/picture-use";
 import { editorAgentTools } from "./editor-agent";
 import type { ToolContext } from "./types";
 
-const check = (target_s: number, shots: unknown[]) =>
-  editorAgentTools.handlers.editor_coverage!({ target_s, shots }, {} as ToolContext);
+const check = (target_s: number, shots: unknown[], pauses?: unknown) =>
+  editorAgentTools.handlers.editor_coverage!({ target_s, shots, pauses }, {} as ToolContext);
 const video = (in_s: number, duration_s: number) => ({ kind: "video", source: "river", in_s, duration_s });
 
 describe("planning pictures before a render", () => {
+  it("finds neglected pauses even on a full timeline and accepts earlier holds and timed reveals", async () => {
+    const shots = [video(0, 45)];
+    const pause = { at: 30, duration_s: 2, focus: "Read the question" };
+    expect(await check(45, shots, [
+      { at: 10, duration_s: 1 },
+      { ...pause, at: 16 },
+      { ...pause, at: 21, cue_s: 20 },
+      { ...pause, cue_s: 32 },
+      { ...pause, at: 38, cue_s: 38.2 },
+    ])).toMatchObject({ gaps: [], pause_notes: [
+      { at: 10, need: expect.stringContaining("watch or read") },
+      { at: 16, need: expect.stringContaining("when") },
+      { at: 30, need: expect.stringContaining("before speech resumes") },
+    ] });
+    expect(await check(45, shots)).not.toHaveProperty("pause_notes");
+    await expect(check(45, shots, [{ ...pause, at: 44 }])).rejects.toThrow("within the video");
+    await expect(check(45, shots, [{ ...pause, cue_s: -2 }])).rejects.toThrow("cue_s");
+  });
+
   it("distinguishes fresh sections from replays, counting overlapping prior uses only once", async () => {
     const shots = [video(6, 2), video(0, 4), video(4, 2), video(2, 5), video(0, 9)];
     expect(await check(22, shots)).toMatchObject({

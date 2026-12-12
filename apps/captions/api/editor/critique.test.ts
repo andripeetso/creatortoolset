@@ -732,6 +732,9 @@ describe("the look's parts", () => {
     expect(critiqueSystem(doc)).toMatch(/long .*holds/i);
     expect(critiqueSystem(doc)).toMatch(/fade-to-black/i);
     expect(critiqueSystem(doc)).toMatch(/moody|low-light/i);
+    expect(critiqueSystem(doc)).toContain("during each narration pause");
+    expect(critiqueSystem(doc)).toContain("interrupt reading");
+    expect(critiqueSystem(vlog)).not.toContain("during each narration pause");
     expect(critiqueSystem(vlog)).toMatch(/handheld|POV/i);
     expect(critiqueSystem(vlog)).toMatch(/ambient/i);
     expect(critiqueSystem(vis)).toMatch(/speech-free visualizer|do NOT expect spoken dialogue/i);

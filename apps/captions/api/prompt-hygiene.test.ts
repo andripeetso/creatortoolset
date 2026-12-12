@@ -57,6 +57,8 @@ describe("Prompt hygiene (REM-03)", () => {
       expect(guide).toContain("comment and approval before");
       expect(guide).toContain("visual treatments for the same moment");
       expect(guide).toContain("editor_coverage");
+      expect(guide).toContain("Give every narration pause a visual purpose");
+      expect(guide).toContain("Keep framing steady while people read");
       expect(guide).toContain("request specific material");
       expect(guide).toContain("unrequested AI imagery");
       expect(guide).toContain("uninterrupted run");

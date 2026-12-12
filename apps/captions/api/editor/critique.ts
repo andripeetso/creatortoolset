@@ -818,6 +818,7 @@ export function critiqueSystem(policy?: EditPolicy): string {
   }
   if (policy.format === "documentary") {
     rules.push("Documentary format: respect chronological storytelling, atmospheric/moody low-light scenes, and long observational holds.");
+    rules.push("When timing evidence is available, check what draws attention during each narration pause. Flag a reveal that arrives too late to read, or zooms that reverse direction or interrupt reading. A reaction or a held detail can give a pause its purpose. Never infer motion or speech timing from a single frame.");
   } else if (policy.format === "vlog_pov") {
     rules.push("Vlog/POV format: natural handheld motion, ambient silence, and chronological real-time moments are expected — only flag truly accidental pocket/floor shots or broken cuts.");
   } else if (policy.format === "visualizer_graphic") {
