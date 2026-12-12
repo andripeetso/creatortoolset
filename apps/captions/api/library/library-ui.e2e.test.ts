@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 // The one browser smoke test for /library. It starts the app's own Vite server in this process and runs one headless
-// Chrome (the installed Google Chrome: Playwright's bundled Chromium has no H.264). It runs alone:
+// Chrome or system Chromium with H.264 support. It runs alone:
 //   LIBRARY_E2E=1 CT_SCRATCH_DIR=<a scratch folder on a big disk> \
 //     pnpm -s exec vitest run api/library/library-ui.e2e.test.ts
 // Everything it writes (data, fixture) lives under CT_SCRATCH_DIR and is removed at the end.
@@ -35,6 +35,8 @@ beforeAll(async () => {
   mkdirSync(scratch, { recursive: true });
   dir = mkdtempSync(path.join(scratch, "library-ui-"));
   process.env.DATA_DIR = path.join(dir, "data");
+  process.env.CT_SERVER = "mac";
+  process.env.CT_LOCAL = "1";
   mkdirSync(process.env.DATA_DIR, { recursive: true });
   const { libraryDb } = await import("./db");
   libraryDb()
@@ -67,7 +69,7 @@ beforeAll(async () => {
   stopWorker = startLibraryWorker();
 
   const { chromium } = await import("playwright-chromium");
-  browser = await chromium.launch({ channel: "chrome", headless: true });
+  browser = await chromium.launch(existsSync("/usr/bin/chromium") ? { executablePath: "/usr/bin/chromium" } : { channel: "chrome" });
 }, 120_000);
 
 afterAll(async () => {
@@ -79,32 +81,49 @@ afterAll(async () => {
 });
 
 describe.skipIf(!enabled)("Media Library in the browser", () => {
-  it("uploads a clip, sees its card become ready, plays the preview, searches, and fits a phone", async () => {
+  it("sets up the library, uploads a clip, sees its card become ready, plays the preview, searches, and fits a phone", async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
     await page.addInitScript(() => localStorage.setItem("ct-setup-dismissed", "1")); // setup's Not now: its window would cover the page
     await page.goto(new URL("/library", base).toString());
 
-    // the empty library's first screen (the top bar's tool name sits inside its menu button, so it is not a heading)
-    await page.getByText("Where are your videos?").waitFor({ timeout: 60_000 });
+    await page.getByRole("heading", { name: "Let's set up the Media Library" }).waitFor({ timeout: 60_000 });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await page.getByRole("heading", { name: "Review your library" }).waitFor();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+    await page.getByRole("combobox", { name: "Organization" }).selectOption("own");
+    const indexOnly = page.getByRole("button", { name: "Index only", exact: true });
+    if (await indexOnly.isVisible()) await indexOnly.click();
+    const saved = page.waitForResponse((r: Any) => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/setup") && r.ok());
+    await page.getByRole("button", { name: "Finish setup" }).click();
+    await saved;
+    const setupAt = performance.now();
+    await page.setViewportSize({ width: 1280, height: 800 });
 
-    await page.locator('input[type="file"]').setInputFiles(fixture);
+    await page.getByRole("button", { name: "Choose files" }).waitFor();
+    const feedback = Math.round(performance.now() - setupAt);
+    const picker = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Choose files" }).click();
+    await (await picker).setFiles(fixture);
+    const start = performance.now();
+    await page.getByRole("button", { name: "Add", exact: true }).click();
     const card = page.getByRole("button", { name: /Tiny Acrobatics clip/ });
     await card.waitFor({ timeout: 30_000 });
+    const firstCard = Math.round(performance.now() - start);
     await until(async () => (await card.getAttribute("data-state")) === "ready", 60_000, "the card to be ready");
     await until(async () => (await card.locator("img").evaluate((i: Any) => i.naturalWidth)) > 0, 20_000, "the thumbnail");
 
     await card.click();
     const video = page.locator("video");
     await video.waitFor();
-    const time: number = await video.evaluate(async (v: Any) => {
+    await video.evaluate(async (v: Any) => {
       v.muted = true;
       await v.play();
-      await new Promise((done) => setTimeout(done, 700));
-      return v.currentTime;
     });
-    expect(time).toBeGreaterThan(0);
+    await until(() => video.evaluate((v: Any) => v.currentTime > 0 && v.videoWidth > 0), 10_000, "playback");
+    console.info("Media Library timings (ms)", { feedback, firstCard, playback: Math.round(performance.now() - start) });
     await page.keyboard.press("Escape");
     await page.getByRole("dialog").waitFor({ state: "hidden" });
 

@@ -139,7 +139,7 @@ const ownClaim = (table: JobTable, claim: string | null | undefined): { sql: str
 export const takingClips = new Set<string>();
 
 /** What the last walk of each watch folder found, by `${libraryId}\0${folder}` (watch.ts writes it): its media files and how many are still to be taken in. */
-export const folderWalks = new Map<string, { files: number; adding: number; failed?: number }>();
+export const folderWalks = new Map<string, { files: number; adding: number; failed?: number; counts?: import("../../contracts/library").ScanCounts }>();
 
 /**
  * The folders each library's watch walks, by library id: its Source media rows on this computer and its Finals folders

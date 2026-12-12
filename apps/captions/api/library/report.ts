@@ -129,6 +129,7 @@ export function parseReportFolders(v: unknown): ReportFolder[] {
     }
     out.push({
       id: o.id,
+      ...(o.scanCounts === true ? { scanCounts: true } : {}),
       state: o.state as FolderState,
       ...(typeof o.disk === "string" ? { disk: o.disk.slice(0, 200) } : {}),
       ...(typeof o.scan === "string" ? { scan: o.scan.slice(0, 80) } : {}),
@@ -440,7 +441,7 @@ function inOne(d: ReturnType<typeof db>, f: () => void): void {
 }
 
 /** One folder's page of a listing from computer `device`: place rows written, the files no version matched answered. */
-async function applyFolder(dev: Device, folder: StorageFolder, libraries: FolderLibrary[], r: ReportFolder, now: number, index: ReportAnswer["index"], touched: Set<string>, keepOut: string[], filmed: ReportAnswer["filmed"], media: StorageFolder[], settle: Set<string>, copies: () => Set<string>): Promise<void> {
+async function applyFolder(dev: Device, folder: StorageFolder, libraries: FolderLibrary[], r: ReportFolder, now: number, index: ReportAnswer["index"], touched: Set<string>, keepOut: string[], filmed: ReportAnswer["filmed"], media: StorageFolder[], settle: Set<string>, copies: () => Set<string>, counts: { excluded: number }): Promise<void> {
   const d = db();
   const device = dev.id;
   const libs = libraries.map((l) => l.id);
@@ -476,6 +477,7 @@ async function applyFolder(dev: Device, folder: StorageFolder, libraries: Folder
       // a file one of the library's copies wrote is never left out, whatever folder it went into
       const out = leftOutBy(media, f.path, device) && !copies().has(f.path);
       if (out || notFootage(rel, editorDirs) || keepOut.some((k) => inside(f.path, k) !== null)) {
+        counts.excluded++;
         // indexed here before this rule: the clip leaves the library through the trash once the listing is read whole, unless
         // a copy of it is found elsewhere (never while in Review or shared); the file on the computer stays
         // a locate-only library is never trashed into
@@ -580,6 +582,7 @@ async function applyFolder(dev: Device, folder: StorageFolder, libraries: Folder
 /** A report's folders from computer `dev`: the folders it holds, matched; the files that match nothing answered. */
 export async function applyReport(dev: Device, folders: ReportFolder[], now = Date.now(), reads = false): Promise<ReportAnswer> {
   const index: ReportAnswer["index"] = [];
+  const counts = { excluded: 0 };
   // only a computer that says it reads when files were filmed is asked (contracts/places.ts ReportV2.filmed)
   const filmed: ReportAnswer["filmed"] = reads ? [] : undefined;
   // a report with no folders still settles what waits on this computer (one with no Media folders any more)
@@ -598,7 +601,7 @@ export async function applyReport(dev: Device, folders: ReportFolder[], now = Da
     const folder = st.folders.find((f) => f.id === r.id && f.origin.host === dev.id);
     if (!folder || useOf(folder) !== "media") continue;
     const of = await librariesOf(dev.owner, folder);
-    await applyFolder(dev, folder, of, r, now, index, touched, keepOut, filmed, media, settle, copies);
+    await applyFolder(dev, folder, of, r, now, index, touched, keepOut, filmed, media, settle, copies, counts);
   }
   const waitAdded = [...(leftWaiting.get(dev.id)?.keys() ?? [])].some((a) => !waitingBefore.has(a));
   // the clips waiting on this computer's other folders: settled once every one of its Media folders has listed since
@@ -622,7 +625,7 @@ export async function applyReport(dev: Device, folders: ReportFolder[], now = Da
   if (changes) for (const l of hideLeft(dev.id, dev.owner, now, media)) touched.add(l);
   for (const l of await settleSilent(now)) touched.add(l);
   for (const l of touched) libraryChanged(l);
-  return { ok: true, index, ...(filmed?.length ? { filmed } : {}) };
+  return { ok: true, index, ...(filmed?.length ? { filmed } : {}), ...(folders.some(f => f.scanCounts) ? counts : {}) };
 }
 
 /**

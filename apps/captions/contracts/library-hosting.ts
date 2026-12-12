@@ -5,7 +5,7 @@ export interface HostingInventory {
   server: string;
   originals: ObjectCount;
   proxies: ObjectCount;
-  temporary: { files: number; bytes: number };
+  temporary: { files: number; bytes: number; verified?: number };
   linked: number;
   cached: number;
   originalsStore: string;

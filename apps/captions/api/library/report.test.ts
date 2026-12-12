@@ -45,6 +45,16 @@ describe("location agents: the computers report, the server records", () => {
     expect(folders).toHaveLength(1);
     expect(folders[0]).toMatchObject({ path: DIR, use: "media" });
     const folder = folders[0]!.id;
+    const endpoint = "/api/devices/relay/folders";
+    const { cursor } = await (await app.request(endpoint + "?scans=1", { headers: auth })).json() as { cursor: number };
+    expect(Number.isSafeInteger(cursor)).toBe(true);
+    const waiting = app.request(endpoint + "/wait?after=" + cursor, { headers: auth });
+    const changed = await app.request(`/api/devices/storage/folders/${folder}/leave-out`, {
+      method: "PUT", headers: { ...json, cookie }, body: JSON.stringify({ leaveOut: ["Outtakes"] }),
+    });
+    expect(changed.status).toBe(200);
+    expect(await (await waiting).json()).toEqual({ changed: true });
+    expect((await app.request(endpoint + "/wait?after=bad", { headers: auth })).status).toBe(400);
     const file = { path: `${DIR}/a.mp4`, bytes: 1000, mtime: 1_700_000_000_000, quick: quick(1) };
     const report = (body: object) => app.request("/api/devices/relay/report", { method: "POST", headers: auth, body: JSON.stringify({ reportVersion: 2, ...body }) });
 
@@ -96,7 +106,7 @@ describe("location agents: the computers report, the server records", () => {
     await app.request("/api/devices/storage/folders", { method: "POST", headers: { ...json, cookie }, body: JSON.stringify({ role: "footage", host: device.id, path: root }) });
     const folder = ((await (await app.request("/api/devices/relay/folders", { headers: auth })).json()) as { folders: { id: string; path: string }[] }).folders.find((f) => f.path === root)!.id;
     const report = (files: object[]) =>
-      app.request("/api/devices/relay/report", { method: "POST", headers: auth, body: JSON.stringify({ reportVersion: 2, folders: [{ id: folder, state: "ok", scan: `s${Math.random()}`, complete: true, files }] }) });
+      app.request("/api/devices/relay/report", { method: "POST", headers: auth, body: JSON.stringify({ reportVersion: 2, folders: [{ id: folder, state: "ok", scanCounts: true, scan: `s${Math.random()}`, complete: true, files }] }) });
     const f = (p: string, n: number) => ({ path: `${root}/${p}`, bytes: 100 + n, mtime: 1_700_000_000_000, quick: quick(100 + n) });
     const draft = f("Hard Edit_edit/drafts/Hard Edit_V1A_D1.camera.mp4", 1);
 
@@ -108,6 +118,7 @@ describe("location agents: the computers report, the server records", () => {
 
     const r = (await (await report([draft, f("Hard Edit_edit/MG/flash.mov", 2), f("song.m4a.tmp.m4a", 3), f("raw/clip.mp4", 4)])).json()) as { index: { path: string }[] };
     expect(r.index).toEqual([{ folder, path: `${root}/raw/clip.mp4` }]);
+    expect(r).toMatchObject({ excluded: 3 });
     expect(trashed()).not.toBeNull();
 
     // the same draft, now behind a live share link: it stays in the library, and the file is still left alone

@@ -17,6 +17,7 @@ import { mergeStudio, replacedIds, studioRows, type HostLookup } from "./lib/stu
 import { resolveDevice } from "./library/whereis";
 import { keptApp } from "./kept";
 import { libraryDb } from "./library/db";
+import { notifyReader } from "./library/scan-notices";
 import { repointFolders } from "./library/place-rows";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { allSharedProjects, inProjectOf, projectOf } from "./lib/project-of";
@@ -291,6 +292,11 @@ const thisComputer = (c: C, host: string) => host === THIS_COMPUTER && !isCloud(
  * (library/report.ts applyReport) writes the place rows whereIs reads. The server never opens that path, never watches it.
  */
 const readHere = (user: string, host: string) => host === THIS_COMPUTER || (isThisMachine(host) && watchAllowed(user));
+
+function refreshFootage(user: string, host: string) {
+  if (readHere(user, host)) scanSoon();
+  else if (host) notifyReader(host);
+}
 
 /** The workspace a folder is in, as a page names it: its own, the first brand's for one from before (project-of.ts), or EVERY_WORKSPACE. */
 type Named = (f: StorageFolder) => string | undefined;
@@ -627,7 +633,7 @@ export async function withFolderPlan(c: C, plan: FolderPlan, apply: (change: Fol
       if (staged) await rm(stagedFile(user), { force: true });
     }
     if (published) {
-      if (roles.has("footage") && readHere(user, host)) scanSoon();
+      if (roles.has("footage")) refreshFootage(user, host);
       for (const role of roles) folderMade(user, role, workspace, host);
     }
     return response;
@@ -698,6 +704,7 @@ storageApp.patch("/folders/:id", async (c) => {
   });
   if (!out) return c.json({ error: "Not found" }, 404);
   await unwatch(user, f.origin.path, was, now);
+  if (f.role === "footage") refreshFootage(user, f.origin.host);
   return c.json(shown(out, here, user, named));
 });
 
@@ -726,6 +733,7 @@ storageApp.put("/folders/:id/leave-out", async (c) => {
     return st;
   });
   if (!out) return c.json({ error: "Not found" }, 404);
+  refreshFootage(user, out.folders.find((f) => f.id === id)!.origin.host);
   const { mine: here, named } = await scopeOf(c);
   return c.json(shown(out, here, user, named));
 });
@@ -776,7 +784,7 @@ storageApp.post("/folders/:id/re-point", async (c) => {
   if (watched) {
     await unwatch(user, f.origin.path, was, await readersOf(user, of, out.folders, f.origin));
     scanSoon();
-  }
+  } else if (f.role === "footage") notifyReader(f.origin.host);
   return c.json(shown(out, here, user, named));
 });
 
@@ -802,5 +810,6 @@ storageApp.delete("/folders/:id", async (c) => {
     const of = await projectOf(u);
     await unwatch(user, out.gone.origin.path, await readersOf(user, of, out.before, out.gone.origin), await readersOf(user, of, out.st.folders, out.gone.origin));
   }
+  if (out.gone.role === "footage") refreshFootage(user, out.gone.origin.host);
   return c.json(shown(out.st, here, user, named));
 });

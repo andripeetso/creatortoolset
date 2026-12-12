@@ -998,7 +998,7 @@ export const listsHere = (media: StorageFolder[], host: string): StorageFolder[]
 /** `media`'s Folders left out are checked on computer `o.host` (none: every computer's path); `o.dropped`, when given, gets
  *  the files they kept out (leaveWatched's moved-in check); a file one of the library's copies wrote (`o.copies`) is never
  *  left out. */
-export async function filesIn(root: string, keepOut: string[] = [], media: StorageFolder[] = [], o: { dropped?: string[]; copies?: Set<string>; host?: string } = {}): Promise<string[]> {
+export async function filesIn(root: string, keepOut: string[] = [], media: StorageFolder[] = [], o: { dropped?: string[]; copies?: Set<string>; host?: string; counts?: { excluded: number } } = {}): Promise<string[]> {
   // Some Node releases descend into directory symlinks during recursive readdir.
   // Decide which directories to enter before enumerating their contents.
   const dirs = [root], seen: string[] = [];
@@ -1014,9 +1014,11 @@ export async function filesIn(root: string, keepOut: string[] = [], media: Stora
   }
   const editorDirs = editorDirsOf(seen.map((p) => path.relative(root, p)));
   return seen.filter((p) => {
-    if (notFootage(path.relative(root, p), editorDirs) || keepOut.some((k) => inside(p, k))) return false;
-    if (!leftOutBy(media, p, o.host) || o.copies?.has(p)) return true;
-    o.dropped?.push(p);
+    if (!notFootage(path.relative(root, p), editorDirs) && !keepOut.some((k) => inside(p, k))) {
+      if (!leftOutBy(media, p, o.host) || o.copies?.has(p)) return true;
+      o.dropped?.push(p);
+    }
+    if (o.counts) o.counts.excluded++;
     return false;
   });
 }
@@ -1287,6 +1289,7 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
     // files come in as the owner who added the folder, while the library is still theirs; never as anyone else
     if (!libraryRole(f.addedBy, libraryId)) continue;
     let files: string[];
+    const counts = { known: 0, indexed: 0, excluded: 0, settling: 0 };
     const folderKey = `${libraryId}\0${f.path}`;
     try {
       // a Finals folder (f.projects) is read in its projects' subfolders, which may sit in an Exports folder: nothing is kept out there
@@ -1295,7 +1298,7 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
       if (!copies && lists.some((m) => m.leaveOut?.length)) copies = copyFilesOn([THIS_COMPUTER, ...listDevices((d) => isThisMachine(d.id)).map((d) => d.id)]);
       // the lists are known whether or not the folder can be read: one away still has its clips judged (kept, hidden)
       if (!media.length && lists.length) [media, host] = [lists, here];
-      files = await filesIn(f.path, f.projects ? [] : await keepOutOf(f.addedBy), lists, { dropped: pass.dropped, copies, host: here });
+      files = await filesIn(f.path, f.projects ? [] : await keepOutOf(f.addedBy), lists, { dropped: pass.dropped, copies, host: here, counts });
       for (const p of files) pass.live.add(p);
       pass.read.push(f.path);
       if (f.projects) pass.finals.push(f.path);
@@ -1314,7 +1317,7 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
     let adding = 0, failed = 0;
     const count = (n: number) => {
       adding = n;
-      walked.set(folderKey, { files: files.length, adding, ...(failed ? { failed } : {}) });
+      walked.set(folderKey, { files: files.length, adding, counts: { ...counts }, ...(failed ? { failed } : {}) });
     };
     const waiting = new Set<string>();
     const { stats: fileStats } = await batchStatByFolder(files);
@@ -1329,28 +1332,35 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
       const key = `${libraryId}\0${file}`;
       if (!seen) pass.unseen.add(`${size}:${mtime}`);
       if (seen && seen.size === size && seen.mtime === mtime) {
+        counts.known++;
         pending.delete(key);
 
         continue;
       }
-      if (size > 0) waiting.add(file);
+      if (!size) {
+        pending.delete(key);
+        if (!f.projects) { settling.add(file); counts.settling++; }
+        continue;
+      }
+      waiting.add(file);
       const p = pending.get(key);
       if (!p || p.size !== size || p.mtime !== mtime) pending.set(key, { size, mtime, since: now });
     }
-    count(waiting.size);
-    // the count first (a folder just chosen says at once how many clips it holds), then the files as each comes in
-    if (!before || before.files !== files.length || before.adding !== adding) tell(libraryId);
     const settled: { file: string; key: string; size: number; mtime: number }[] = [];
     for (const file of waiting) {
       const key = `${libraryId}\0${file}`;
       const p = pending.get(key);
       if (!p || now - p.since < settleFor(p)) {
-        if (!f.projects) settling.add(file);
+        if (!f.projects) { settling.add(file); counts.settling++; }
         continue;
       }
       pending.delete(key);
       settled.push({ file, key, size: p.size, mtime: p.mtime });
     }
+    count(waiting.size);
+    if (!before || before.files !== files.length || before.adding !== adding ||
+        before.counts?.excluded !== counts.excluded || before.counts?.known !== counts.known ||
+        before.counts?.settling !== counts.settling) tell(libraryId);
     // takeFile hashes concurrently before the serialized commit. Don't make the first
     // playable file wait for every other hash (or evict early entries from the cache).
     if (settled.length) {
@@ -1362,7 +1372,7 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
             took++;
             if (!f.projects) result.took++;
           }
-
+          counts.indexed++;
         } catch (e) {
           failed++;
 

@@ -170,6 +170,38 @@ class Scan(unittest.TestCase):
         self.reads.append(p)
         return helper.quick_print(p)
 
+    def test_reader_reloads_only_when_the_server_notifies_it(self):
+        h = Fake()
+        h.scan_cursor = 2
+        def call(method, url, **kw):
+            if url.endswith("after=2"):
+                return {"changed": True}
+            self.assertIn("folders?scans=1", url)
+            h.stop = True
+            return {"cursor": 3, "folders": [folder(self.d)], "revisions": {"f1": "r3"}}
+        h.call = call
+        h.listen_for_scans()
+        self.assertEqual(h.scan_cursor, 3)
+        self.assertEqual(h.server_folders[0]["revision"], "r3")
+        self.assertTrue(h.rescan.is_set())
+
+    def test_reports_completed_counts_without_indexing_zero_length_files(self):
+        from unittest.mock import patch
+        h = Fake([dict(folder(self.d), revision="rev")])
+        path = os.path.join(self.d, "sample.mp4")
+        def post(method, url, body=None, **kw):
+            if url.endswith("/report"):
+                return {"excluded": 1, "index": [{"folder": "f1", "path": path}]}
+            h.sent.append(body)
+            if body["phase"] == "finish":
+                h.stop = True
+        h.call = post
+        h.rescan.set()
+        page = {"state": "ok", "files": [{"path": path, "bytes": 0}, {"path": "known", "bytes": 2}, {"path": "skip", "bytes": 2}]}
+        with patch.object(helper, "scan_pages", return_value=[page]), patch.object(h, "save_cache"), patch.object(h, "base", return_value={}):
+            h.scans()
+        self.assertEqual(h.sent[-1]["counts"], dict(known=1, indexed=0, settling=1, excluded=1))
+
     def test_request_revisits_only_the_changed_folder(self):
         from unittest.mock import patch
         h = Fake([folder(self.d, "one"), folder(self.d, "two")])
@@ -188,6 +220,18 @@ class Scan(unittest.TestCase):
         with patch.object(helper, "scan_pages", scan), patch.object(h, "save_cache"), patch.object(helper, "mount_rows", return_value=[]):
             h.scans()
         self.assertEqual(seen, ["one", "two", "one"])
+
+    def test_slow_fingerprints_report_before_the_walk_finishes(self):
+        from unittest.mock import patch
+        with patch.object(helper.time, "monotonic", side_effect=lambda: len(self.reads)):
+            pages = helper.scan_pages(folder(self.d), {}, {}, set(), quick=self.quick, pause=0)
+            first = next(pages)
+            self.assertEqual(len(self.reads), 2)
+            self.assertNotIn("complete", first)
+            rest = list(pages)
+        self.assertTrue(rest[-1]["complete"])
+        self.assertEqual([p["page"] for p in [first] + rest], [0, 1, 2, 3])
+        self.assertEqual(sum(len(p["files"]) for p in [first] + rest), 7)
 
     def test_pages_share_a_scan_and_complete_on_the_last(self):
         old, helper.PAGE = helper.PAGE, 3

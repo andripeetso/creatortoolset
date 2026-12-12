@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
-import type { LibraryScan } from "../../contracts/library";
+import type { LibraryScan, ScanCounts } from "../../contracts/library";
 import { storageOf } from "../devices-storage";
+import { notifyReader } from "./scan-notices";
 import { deviceOf } from "../lib/devices";
 import { libraryChanged } from "./access";
 import { libraryDb } from "./db";
@@ -40,9 +41,10 @@ export async function requestScan(owner: string, library: string, folder: string
       `INSERT INTO folder_scans (library_id, folder_id, computer, revision, run, requested, started, updated)
     VALUES (?, ?, ?, ?, '', ?, 0, ?) ON CONFLICT(library_id, folder_id, computer) DO UPDATE SET
     revision=excluded.revision, run='', requested=excluded.requested, started=0, updated=excluded.updated,
-    found=0, failed=0, finished=NULL, last_success=CASE WHEN revision=excluded.revision THEN last_success END`,
+    found=0, failed=0, details=NULL, finished=NULL, last_success=CASE WHEN revision=excluded.revision THEN last_success END`,
     )
     .run(library, f.id, f.origin.host, scanKey(f), now, now);
+  notifyReader(f.origin.host);
   libraryChanged(library);
   return true;
 }
@@ -62,6 +64,11 @@ export async function recordScan(d: Device, input: Record<string, unknown>) {
     (phase !== "start" && phase !== "index" && phase !== "finish")
   )
     return false;
+  const counts = input.counts as ScanCounts | undefined;
+  if (counts !== undefined && (!counts ||
+      ![counts.known, counts.indexed, counts.excluded, counts.settling].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      counts.known + counts.indexed + counts.excluded + counts.settling > Number(found))) return false;
+  const details = counts ? JSON.stringify({ known: counts.known, indexed: counts.indexed, excluded: counts.excluded, settling: counts.settling }) : null;
   const f = (await storageOf(d.owner)).folders.find((x) => x.id === folder && x.origin.host === d.id && x.role === "footage");
   if (!f) return false;
   const libs = (await librariesOf(d.owner, f, false)).filter((l) => !l.locate);
@@ -78,22 +85,23 @@ export async function recordScan(d: Device, input: Record<string, unknown>) {
         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(library_id, folder_id, computer) DO UPDATE SET
         run=excluded.run, revision=excluded.revision, started=excluded.started, updated=excluded.updated,
         requested=CASE WHEN revision=excluded.revision THEN requested END,
-        found=0, failed=0, finished=NULL, last_success=CASE WHEN revision=excluded.revision THEN last_success END
+        found=0, failed=0, details=NULL, finished=NULL, last_success=CASE WHEN revision=excluded.revision THEN last_success END
         WHERE run<>excluded.run OR revision<>excluded.revision`,
             )
             .run(l.id, folder, d.id, config, run, now, now)
         : db
             .prepare(
-              `UPDATE folder_scans SET found=?, failed=?, updated=?, finished=?,
+              `UPDATE folder_scans SET found=?, failed=?, details=?, updated=?, finished=?,
           last_success=CASE WHEN ? THEN ? ELSE last_success END
           WHERE library_id=? AND folder_id=? AND computer=? AND revision=? AND run=? AND finished IS NULL AND found<=?`,
             )
             .run(
               Number(found),
               Number(failed),
+              details,
               now,
               phase === "finish" ? now : null,
-              Number(phase === "finish" && !failed),
+              Number(phase === "finish" && !failed && !counts?.settling),
               now,
               l.id,
               folder,
@@ -114,16 +122,18 @@ export async function recordScan(d: Device, input: Record<string, unknown>) {
 export function scanOf(library: string, f: StorageFolder): LibraryScan {
   const row = libraryDb()
     .prepare(
-      `SELECT found, failed, finished, updated, requested, started, last_success AS lastSuccess
+      `SELECT found, failed, details, finished, updated, requested, started, last_success AS lastSuccess
     FROM folder_scans WHERE library_id=? AND folder_id=? AND computer=? AND revision=?`,
     )
-    .get(library, f.id, f.origin.host, scanKey(f)) as Pick<LibraryScan, "found" | "failed" | "finished" | "updated" | "lastSuccess"> | undefined;
+    .get(library, f.id, f.origin.host, scanKey(f)) as (Pick<LibraryScan, "found" | "failed" | "finished" | "updated" | "requested" | "started" | "lastSuccess"> & { details: string | null }) | undefined;
+  const { details, ...status } = row ?? {};
   return {
     folder: f.id,
     host: f.origin.host,
     name: f.origin.path.split("/").filter(Boolean).pop() ?? f.name,
     computer: deviceOf(f.origin.host)?.name ?? "your computer",
     access: f.folderState,
-    ...row,
+    ...status,
+    ...(details ? { counts: JSON.parse(details) as ScanCounts } : {}),
   };
 }

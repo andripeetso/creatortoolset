@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,7 @@ const mount = (ask: ImportAsk) => {
   act(() =>
     root!.render(
       <MemoryRouter>
-        <ImportChoices ask={ask} />
+        <StrictMode><ImportChoices ask={ask} /></StrictMode>
       </MemoryRouter>,
     ),
   );
@@ -127,6 +127,22 @@ describe("the sheet of one add", () => {
     expect(done).toHaveBeenCalledWith(null);
   });
 
+  it("releases a folder returned after the sheet closed", async () => {
+    const done = vi.fn();
+    const release = vi.fn();
+    const picked = { path: "/Volumes/SSD/Late", existed: true };
+    let finish!: (folder: typeof picked) => void;
+    const pending = new Promise<typeof picked>((resolve) => { finish = resolve; });
+    mount({ id: 11, count: 1, start: { blur: false, proxy: true }, blurOffered: false, proxyOffered: true,
+      outside: 1, onPickCopyFolder: () => pending, onReleaseCopyFolder: release, done });
+    await act(async () => [...document.querySelectorAll("button")].find((b) => b.textContent === "Choose folder")!.click());
+    await act(async () => root!.unmount());
+    root = undefined;
+    await act(async () => finish(picked));
+    expect(release).toHaveBeenCalledWith(picked);
+    expect(done).toHaveBeenCalledExactlyOnceWith(null);
+  });
+
   it("unmounting before Add or Cancel releases an inline-picked folder and resolves done(null)", async () => {
     const done = vi.fn();
     const onReleaseCopyFolder = vi.fn();
@@ -143,7 +159,8 @@ describe("the sheet of one add", () => {
       done,
     });
     await act(async () => [...document.querySelectorAll("button")].find((b) => b.textContent === "Choose folder")!.click());
-    act(() => root!.unmount());
+    expect(done).not.toHaveBeenCalled();
+    await act(async () => root!.unmount());
     root = undefined;
     expect(onReleaseCopyFolder).toHaveBeenCalledWith({ path: "/Volumes/SSD/NavAway", existed: true });
     expect(done).toHaveBeenCalledWith(null);

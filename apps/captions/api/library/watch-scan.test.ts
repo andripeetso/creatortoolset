@@ -51,6 +51,8 @@ describe("POST /:id/watch/scan", () => {
     expect(await (await scan("owner-s")).json()).toEqual({ added: 0, settling: 0 });
     writeFileSync(path.join(watched, "tiny-roll.mp4"), "x");
     expect(await (await scan("owner-s")).json()).toEqual({ added: 0, settling: 1 });
+    const status = await (await app.request("/api/library/lib_s/watch", { headers: { "x-user": "owner-s" } })).json();
+    expect(status).toMatchObject({ folders: [{ counts: { known: 0, indexed: 0, excluded: 0, settling: 1 } }] });
   });
 
   it("a file removed while it settles stops counting as settling", async () => {
@@ -58,6 +60,19 @@ describe("POST /:id/watch/scan", () => {
     expect(await (await scan("owner-s")).json()).toEqual({ added: 0, settling: 2 });
     rmSync(path.join(watched, "gone-roll.mp4"));
     expect(await (await scan("owner-s")).json()).toEqual({ added: 0, settling: 1 });
+  });
+
+  it("counts an empty file as still copying without starting an import", async () => {
+    const before = await (await scan("owner-s")).json() as { settling: number };
+    const empty = path.join(watched, "starting.mp4");
+    writeFileSync(empty, "");
+    try {
+      expect(await (await scan("owner-s")).json()).toMatchObject({ added: 0, settling: before.settling + 1 });
+      const status = await (await app.request("/api/library/lib_s/watch", { headers: { "x-user": "owner-s" } })).json();
+      expect(status).toMatchObject({ folders: [{ counts: { settling: before.settling + 1 }, adding: before.settling }] });
+    } finally {
+      rmSync(empty);
+    }
   });
 
   it("batches stat() calls by parent folder, skipping missing folders and absent files without per-file syscalls", async () => {

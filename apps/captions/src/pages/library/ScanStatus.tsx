@@ -1,14 +1,29 @@
 import { useState } from "react";
 import { requestFolderScan } from "@/lib/library";
 import { thisMacDevice } from "@/lib/providers";
-import type { LibraryScan, WatchStatus } from "@contracts/library";
+import type { LibraryScan, ScanCounts, WatchStatus } from "@contracts/library";
 import type { StorageFolder } from "@contracts/storage";
 import { Button } from "@/components/ui/button";
+
+export function scanSummary(found: number, counts: ScanCounts, failed = 0) {
+  return [
+    found.toLocaleString() + " found",
+    counts.known && counts.known.toLocaleString() + " already known",
+    counts.indexed && counts.indexed.toLocaleString() + " indexed",
+    counts.excluded && counts.excluded.toLocaleString() + " excluded",
+    counts.settling && counts.settling.toLocaleString() + " waiting for files to finish copying",
+    failed && failed.toLocaleString() + (failed === 1 ? " problem" : " problems"),
+  ].filter(Boolean).join(" · ");
+}
 
 export function readerLine(s: LibraryScan): string {
   if (s.access === "needs_ok") return `Allow ${s.computer} to read ${s.name}`;
   if (s.access === "disk_away") return `Connect the drive with ${s.name} to ${s.computer}`;
   if (s.access === "not_found") return `${s.name} is missing on ${s.computer}`;
+  if (s.counts && s.found) {
+    const action = !s.finished ? `Reading ${s.name} on ${s.computer}` : s.failed ? `Check ${s.name} on ${s.computer}` : `${s.name} on ${s.computer}`;
+    return action + " · " + scanSummary(s.found, s.counts, s.failed);
+  }
   if (s.failed) return `${s.computer} couldn’t finish reading ${s.name} · ${s.failed} ${s.failed === 1 ? "problem" : "problems"}`;
   if (s.requested && !s.started) return `Scan requested · Waiting for ${s.computer} to read ${s.name}`;
   if (!s.updated) return `Waiting for ${s.computer} to read ${s.name}`;
@@ -62,7 +77,7 @@ export function ScanStatus({
 }) {
   const readers = watch?.scans ?? [];
   const issue = readers.find((s) => s.failed || (s.access && s.access !== "ok"));
-  const active = issue ?? readers.find((s) => !s.finished);
+  const active = issue ?? readers.find((s) => !s.finished || s.counts?.settling);
   const local = watch?.folders ?? [];
   const missing = local.find((f) => !f.found || f.failed);
   const fallback = sources[0];

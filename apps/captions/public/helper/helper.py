@@ -457,6 +457,8 @@ class Helper:
         self.cache = read_json(SCANS) or {}  # scan_pages's cache
         self.cache_lock = threading.Lock()
         self.rescan = threading.Event()
+        self.folder_lock = threading.Lock()
+        self.scan_cursor = None
         self.last_machine = {}
         self.lock = threading.Lock()  # one claim at a time, and the download state
         self.getting = set()  # downloading now, or failed and waiting to try again
@@ -706,8 +708,13 @@ class Helper:
             c["disks"] = self.known
             write_config(c)
         self.call("POST", "/api/devices/relay/report", self.base())
+        with self.folder_lock:
+            self.refresh_folders()
+
+    def refresh_folders(self):
         try:
             response = self.call("GET", "/api/devices/relay/folders?scans=1") or {}
+            self.scan_cursor = response.get("cursor")
             got = response.get("folders") or []
             for row in got:
                 if isinstance(row, dict):
@@ -719,6 +726,27 @@ class Helper:
         self.server_folders = got
         if changed:
             self.rescan.set()
+
+    def listen_for_scans(self):
+        while not self.stop:
+            cursor = self.scan_cursor
+            if cursor is None:
+                time.sleep(3)
+                continue
+            try:
+                answer = self.call("GET", "/api/devices/relay/folders/wait?after=" + str(cursor), timeout=40)
+                if answer and answer.get("changed"):
+                    with self.folder_lock:
+                        if self.scan_cursor == cursor:
+                            self.refresh_folders()
+                    if self.scan_cursor == cursor:
+                        time.sleep(3)
+                elif not answer or "changed" not in answer:
+                    time.sleep(3)
+            except Removed:
+                raise
+            except Exception:
+                time.sleep(3)
 
     def folders(self):
         return listed(self.server_folders, read_config())
@@ -740,24 +768,39 @@ class Helper:
             for f in [f for f in folders if f["id"] in requested]:
                 run = uuid.uuid4().hex
                 found, failed = 0, 0
+                counts = dict(known=0, indexed=0, excluded=0, settling=0)
+                last_update = time.monotonic()
                 def progress(phase):
+                    nonlocal last_update
+                    last_update = time.monotonic()
                     if f.get("revision"):
                         self.safe(self.call, "POST", "/api/devices/relay/library-scan",
                                   {"folder": f["id"], "revision": f["revision"], "run": run,
-                                   "phase": phase, "found": found, "failed": failed})
+                                   "phase": phase, "found": found, "failed": failed, "counts": dict(counts)})
                 progress("start")
                 for page in scan_pages(f, self.cache, self.known, mounted):
                     found += len(page.get("files", []))
                     failed += len(page.get("unreadable", [])) + int(page.get("state") != "ok")
                     progress("index")
+                    page["scanCounts"] = True
                     r = self.safe(self.call, "POST", "/api/devices/relay/report", {**self.base(), "folders": [page]}, timeout=120)
                     if not isinstance(r, dict) or not isinstance(r.get("index"), list):
                         failed += 1
                         continue
-                    for x in r["index"]:
-                        if isinstance(x, dict) and x.get("folder") == f["id"] and isinstance(x.get("path"), str):
-                            if not self.safe(self.index, f, x["path"]):
-                                failed += 1
+                    listed = {x["path"]: x["bytes"] for x in page.get("files", [])}
+                    requests = {x["path"] for x in r["index"] if isinstance(x, dict) and x.get("folder") == f["id"] and x.get("path") in listed}
+                    excluded = r.get("excluded", 0)
+                    counts["excluded"] += excluded
+                    counts["known"] += max(0, len(listed) - excluded - len(requests))
+                    for file in sorted(requests):
+                        if listed[file] == 0:
+                            counts["settling"] += 1
+                        elif self.safe(self.index, f, file):
+                            counts["indexed"] += 1
+                        else:
+                            failed += 1
+                        if time.monotonic() - last_update >= 2:
+                            progress("index")
                     if self.stop:
                         return
                 self.save_cache()
@@ -823,6 +866,7 @@ class Helper:
         threading.Thread(target=self.work, daemon=True).start()
         threading.Thread(target=self.copy_work, daemon=True).start()
         threading.Thread(target=self.safe, args=(self.scans,), daemon=True).start()
+        threading.Thread(target=self.safe, args=(self.listen_for_scans,), daemon=True).start()
         log(f"Creator Toolset helper {VERSION} for {self.server}, models in {MODELS},", "graphics card:", (gpu() or ["none"])[0])
         reported, failures = 0.0, 0
         while not self.stop:
@@ -994,6 +1038,9 @@ def scan_pages(f, cache, known, mounted, quick=quick_print, pause=QUICK_PAUSE_S)
         yield {"id": f["id"], "state": state, **({"disk": disk} if disk else {})}
         return
     files, unreadable, dirs = [], [], [top]
+    # Fingerprinting a cold page can take minutes. Send partial pages while
+    # the disk is busy so indexing and progress can start during the walk.
+    page_started = time.monotonic()
     while dirs:
         d = dirs.pop()
         got = first if d == top else soon(lambda d=d: list(os.scandir(d)), SCAN_DIR_S)
@@ -1024,9 +1071,10 @@ def scan_pages(f, cache, known, mounted, quick=quick_print, pause=QUICK_PAUSE_S)
             cache[e.path] = c
             seen.add(e.path)
             files.append({"path": host(e.path), "bytes": size, "mtime": mtime, **({"quick": c[2]} if c[2] else {}), **({"sha256": c[3]} if c[3] else {})})
-            if len(files) == PAGE:
+            if len(files) == PAGE or time.monotonic() - page_started >= 2:
                 yield {"id": f["id"], "state": "ok", "scan": scan, "page": page, "files": files, **({"unreadable": unreadable} if unreadable else {})}
                 files, unreadable, page = [], [], page + 1
+                page_started = time.monotonic()
     for k in [k for k in list(cache) if under(k, top) is not None and k not in seen]:
         cache.pop(k, None)
     yield {"id": f["id"], "state": "ok", "scan": scan, "page": page, "complete": True, "files": files, **({"unreadable": unreadable} if unreadable else {})}

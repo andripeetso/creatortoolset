@@ -37,13 +37,13 @@ function inventory(id: string, owner: boolean, visible: string | null): HostingI
   const db = libraryDb();
   const { storage_kind } = db.prepare("SELECT storage_kind FROM libraries WHERE id = ?").get(id) as { storage_kind: string };
   const place = (kind: string) => kind === "s3" ? "S3 bucket" : kind === "bunny" ? "Bunny Storage" : "Server disk";
-  const counts = db.prepare(`SELECT COUNT(v.source_path) AS linked, COUNT(r.version_id) AS files,
+  const counts = db.prepare(`SELECT COUNT(v.source_path) AS linked, COUNT(r.version_id) AS files, COUNT(r.verified_at) AS verified,
       COALESCE(SUM(r.bytes), 0) AS bytes, COALESCE(SUM(EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id
         AND p.kind = 'proxy' AND p.state IN ('verified','found'))), 0) AS cached
     FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
     LEFT JOIN phone_receipts r ON r.version_id = v.id AND r.removed_at IS NULL
     WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
-    AND (? IS NULL OR v.id IN (SELECT value FROM json_each(?)))`).get(id, visible, visible) as { linked: number; files: number; bytes: number; cached: number };
+    AND (? IS NULL OR v.id IN (SELECT value FROM json_each(?)))`).get(id, visible, visible) as { linked: number; files: number; verified: number; bytes: number; cached: number };
   const jobs = { queued: 0, running: 0, stopped: 0, failed: 0 };
   if (owner) {
     const rows = db.prepare(`SELECT j.state, COUNT(*) AS n FROM library_upload_work w JOIN jobs j ON j.id = w.job_id
@@ -55,7 +55,7 @@ function inventory(id: string, owner: boolean, visible: string | null): HostingI
   return {
     owner, server: serverNameOf(serverKind()) ?? "This server",
     originals: storedObjects(id, "original", false, visible), proxies: storedObjects(id, "proxy", false, visible),
-    temporary: { files: counts.files, bytes: counts.bytes }, linked: counts.linked, cached: counts.cached,
+    temporary: { files: counts.files, bytes: counts.bytes, verified: counts.verified }, linked: counts.linked, cached: counts.cached,
     originalsStore: place(storage_kind), proxiesStore: place(proxyPlace(id)?.kind ?? storage_kind),
     jobs: owner ? jobs : null,
   };

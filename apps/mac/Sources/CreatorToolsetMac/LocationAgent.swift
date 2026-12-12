@@ -155,6 +155,7 @@ final class LocationAgent: @unchecked Sendable {
     func stop() {
         lock.withLock { stopped = true }
         queue.async { [weak self] in
+            self?.scanWait?.cancel()
             self?.checkFolders?.cancel()
             self?.retryFolders?.cancel()
             self?.watch?.stop()
@@ -240,9 +241,66 @@ final class LocationAgent: @unchecked Sendable {
     // explicit request wakes the reader, an unchanged reply never wakes a disk.
     private var observedRevisions: [String: String] = [:]
     private var checkFolders: DispatchWorkItem?
+    private var scanWait: URLSessionDataTask?
+    private var waitID = UUID()
+
+    // The request is asynchronous so disk changes and manual scans can still
+    // use the serial queue. Older servers keep the periodic folder check.
+    private func listen(after cursor: Int?) {
+        scanWait?.cancel()
+        scanWait = nil
+        waitID = UUID()
+        guard watching, !isStopped, let cursor,
+              let url = URL(string: "/api/devices/relay/folders/wait?after=\(cursor)", relativeTo: base) else { return }
+        let id = waitID
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 40)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("CreatorToolsetMac/\(appVersion)", forHTTPHeaderField: "User-Agent")
+        scanWait = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode
+            self?.queue.async { [weak self] in
+                guard let self, !self.isStopped, id == self.waitID else { return }
+                if status == 401 { self.stop(); return }
+                guard status == 200, let data,
+                      let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let changed = answer["changed"] as? Bool else {
+                    self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        guard let self, id == self.waitID else { return }
+                        self.listen(after: cursor)
+                    }
+                    return
+                }
+                if changed { self.pass(changesOnly: true) }
+                else { self.listen(after: cursor) }
+            }
+        }
+        scanWait?.resume()
+    }
     private var retryFolders: DispatchWorkItem?
     private var pendingRetries = Set<String>()
     private var scanBackoff: TimeInterval = 60
+
+    struct ScanCounts {
+        private var listed = 0
+        private var excluded = 0
+        private var requested = Set<String>()
+        var indexed = Set<String>()
+        var settling = Set<String>()
+        var failed = Set<String>()
+
+        mutating func page(files: Int, excluded: Int, requests: [String], firstPass: Bool) {
+            if firstPass {
+                listed += files
+                self.excluded += excluded
+            }
+            requested.formUnion(requests)
+        }
+
+        var body: [String: Int] {
+            ["known": max(0, listed - excluded - requested.count), "indexed": indexed.count,
+             "excluded": excluded, "settling": settling.count]
+        }
+    }
 
     static func changedFolders(_ current: [String: String], since previous: [String: String]) -> Set<String> {
         Set(current.keys.filter { current[$0] != previous[$0] })
@@ -266,6 +324,7 @@ final class LocationAgent: @unchecked Sendable {
             checkFolders = check
             queue.asyncAfter(deadline: .now() + 90, execute: check)
         }
+        listen(after: response?["cursor"] as? Int)
         if changesOnly && !retrying && revisions == observedRevisions { return }
         var requested = Self.changedFolders(revisions, since: observedRevisions)
         if retrying { requested.formUnion(pendingRetries) }
@@ -307,9 +366,13 @@ final class LocationAgent: @unchecked Sendable {
             pendingRetries.remove(f.id)
             if isStopped { return }
             let run = UUID().uuidString
+            var totals = ScanCounts()
+            var lastUpdate = 0.0
             func progress(_ phase: String, found: Int = 0, failed: Int = 0) {
                 guard let rev = revisions[f.id], !isStopped else { return }
-                let body: [String: Any] = ["folder": f.id, "revision": rev, "run": run, "phase": phase, "found": found, "failed": failed]
+                lastUpdate = ProcessInfo.processInfo.systemUptime
+                let body: [String: Any] = ["folder": f.id, "revision": rev, "run": run, "phase": phase,
+                                           "found": found, "failed": failed + totals.failed.count, "counts": totals.body]
                 if (try? api.call("POST", "/api/devices/relay/library-scan", body, tries: 2, timeout: 30))?.status != 200 { pendingRetries.insert(f.id) }
             }
             progress("start")
@@ -324,39 +387,54 @@ final class LocationAgent: @unchecked Sendable {
             let listing = Self.list(f.path, places: places)
             var files = listing.files.map { var x = $0; x.quick = cache.quick(x); return x }
             var failures = listing.unreadable.count
-            var indexed = Set<String>()
             progress("index", found: files.count)
             // Index each page as soon as it arrives. The fingerprint pass can ask
             // for the same path again, but can never count it twice.
-            func sendPages(_ batch: [ListedFile]) {
+            func sendPages(_ batch: [ListedFile], firstPass: Bool) {
                 for page in Self.pages(id: f.id, files: batch, unreadable: listing.unreadable, scan: UUID().uuidString) {
                     if isStopped { return }
-                    guard let requests = report(head, page) else {
+                    guard let answer = report(head, page) else {
                         failures += 1
                         pendingRetries.insert(f.id)
                         continue
                     }
-                    for i in requests where i.folder == f.id && !indexed.contains(i.path) {
+                    let requests = answer.index.filter { $0.folder == f.id }
+                    let listed = page["files"] as? [[String: Any]] ?? []
+                    totals.page(files: listed.count, excluded: answer.excluded, requests: requests.map(\.path), firstPass: firstPass)
+                    let empty = Set(listed.compactMap { item -> String? in
+                        (item["bytes"] as? Int64) == 0 ? item["path"] as? String : nil
+                    })
+                    for i in requests where !totals.indexed.contains(i.path) {
                         if isStopped { return }
-                        if indexFile(folder: i.folder, path: i.path, blur: i.blur, cache: cache) { indexed.insert(i.path) }
-                        else { failures += 1; pendingRetries.insert(f.id) }
+                        if empty.contains(i.path) { totals.settling.insert(i.path); continue }
+                        if indexFile(folder: i.folder, path: i.path, blur: i.blur, cache: cache) {
+                            totals.indexed.insert(i.path)
+                            totals.failed.remove(i.path)
+                        } else { totals.failed.insert(i.path) }
+                        if ProcessInfo.processInfo.systemUptime - lastUpdate >= 2 {
+                            progress("index", found: batch.count, failed: failures)
+                        }
+                    }
+                    if ProcessInfo.processInfo.systemUptime - lastUpdate >= 2 {
+                        progress("index", found: batch.count, failed: failures)
                     }
                 }
             }
-            sendPages(files)
+            sendPages(files, firstPass: true)
             var any = false
-            for (n, file) in files.enumerated() where file.quick == nil {
+            for (n, file) in files.enumerated() where file.quick == nil && file.bytes > 0 {
                 if isStopped { return }
                 if let known = cache.quick(file) {
                     files[n].quick = known
                 } else {
                     files[n].quick = cache.read(file, places: places)
-                    if files[n].quick == nil { failures += 1 }
+                    if files[n].quick == nil { totals.failed.insert(file.path) }
                     Thread.sleep(forTimeInterval: 0.05)
                 }
                 any = any || files[n].quick != nil
             }
-            if any { sendPages(files) }
+            if any { sendPages(files, firstPass: false) }
+            if !totals.failed.isEmpty || !totals.settling.isEmpty { pendingRetries.insert(f.id) }
             progress("finish", found: files.count, failed: failures)
         }
         for i in filmedAsked {
@@ -366,9 +444,11 @@ final class LocationAgent: @unchecked Sendable {
     }
 
     /// One report call with one folder; the files the server wants indexed.
-    private func report(_ head: [String: Any], _ folder: [String: Any]) -> [(folder: String, path: String, blur: Bool)]? {
+    private func report(_ head: [String: Any], _ folder: [String: Any]) -> (index: [(folder: String, path: String, blur: Bool)], excluded: Int)? {
         var body = head
-        body["folders"] = [folder]
+        var page = folder
+        page["scanCounts"] = true
+        body["folders"] = [page]
         guard let r = try? api.call("POST", "/api/devices/relay/report", body, tries: 2, timeout: 60), r.status == 200,
               let o = try? JSONSerialization.jsonObject(with: r.data) as? [String: Any], let list = o["index"] as? [[String: Any]] else { return nil }
         let pairs = { (l: [[String: Any]]) in l.compactMap { x -> (folder: String, path: String, blur: Bool)? in
@@ -376,7 +456,7 @@ final class LocationAgent: @unchecked Sendable {
             return (folder: f, path: p, blur: x["blur"] as? Bool ?? false)
         } }
         filmedAsked += pairs(o["filmed"] as? [[String: Any]] ?? []).map { (folder: $0.folder, path: $0.path) }
-        return pairs(list)
+        return (pairs(list), o["excluded"] as? Int ?? 0)
     }
 
     /// The known files a report asked when they were filmed (ReportAnswer.filmed), answered after the scan.

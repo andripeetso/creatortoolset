@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -423,7 +423,44 @@ describe("verified phone handoff", () => {
     await resumePhoneDeliveries(LIB);
     expect(await main.claim()).toBeUndefined();
     expect(await dropOriginal(id)).toBe(false);
+
+    // Restore the removed object using only the verified survivor. The store can consume its input.
+    const restore = path.join(root, "restore.mp4");
+    copyFileSync(at, restore);
+    await blobs.put(original, restore);
+    expect(sha(readFileSync(await blobs.localCopy(original), "utf8"))).toBe(sha(bytes));
+    await blobs.delete(original);
+    expect(readFileSync(at, "utf8")).toBe(bytes);
   });
+
+  it("keeps the staged phone original when the computer runs out of space, then retries once", async () => {
+    const { resumePhoneDeliveries, phoneIntake, queuePhone } = await import("./phone");
+    stored("none");
+    const bytes = "phone original waiting for disk space";
+    const sent = await upload("Full.mp4", bytes, PHONE, { blur: false });
+    const id = sent.versionId!;
+    const original = version(id).source_key;
+    d.prepare("UPDATE jobs SET state='done' WHERE version_id=?").run(id);
+    await resumePhoneDeliveries(LIB);
+    main.online();
+    const save = vi.spyOn(await import("../work/files"), "keepIn")
+      .mockRejectedValueOnce(Object.assign(new Error("No space left on disk"), { code: "ENOSPC" }));
+    try {
+      await main.takes();
+      expect(save).toHaveBeenCalledOnce();
+    } finally {
+      save.mockRestore();
+    }
+    expect(phoneIntake(sent.assetId!, id)).toMatchObject({ step: "failed" });
+    expect(version(id).source_key).toBe(original);
+    expect(readFileSync(await blobs.localCopy(original), "utf8")).toBe(bytes);
+    await queuePhone(id, true);
+    await main.takes();
+    expect(readFileSync(path.join(main.imports, "Full.mp4"), "utf8")).toBe(bytes);
+    expect(await blobs.stat(original)).toBeFalsy();
+    expect(await main.claim()).toBeUndefined();
+  });
+
   it("requests a new full check after a scan while processing, then releases the temporary copy", async () => {
     const { resumePhoneDeliveries } = await import("./phone");
     stored("none");
@@ -547,12 +584,24 @@ describe("reader receipts", () => {
     expect(lastSuccess).toBeGreaterThan(0);
     expect(scanOf("lib_two", folder).lastSuccess).toBeUndefined();
     expect(await requestScan("tinyacrobatics", "lib_two", folder.id)).toBe(false);
+    const { waitForScan, scanCursor } = await import("./scan-notices");
+    const after = scanCursor(main.id);
+    const abort = new AbortController();
+    const other = waitForScan(sams.id, scanCursor(sams.id), abort.signal);
+    const wake = waitForScan(main.id, after, abort.signal);
     expect(await requestScan("tinyacrobatics", LIB, folder.id)).toBe(true);
+    expect(await wake).toBe(true);
+    expect(await waitForScan(main.id, after, abort.signal)).toBe(true);
+    abort.abort();
+    expect(await other).toBe(false);
     expect(scanOf(LIB, folder)).toMatchObject({ started: 0, lastSuccess });
     expect(await recordScan(mac, { ...start, phase: "finish", found: 12 })).toBe(false);
     const next = { ...start, revision: readerKey(folder), run: "second" };
     await recordScan(mac, next);
-    await recordScan(mac, { ...next, phase: "index", found: 2 });
+    const counts = { known: 1, indexed: 0, excluded: 1, settling: 0 };
+    expect(await recordScan(mac, { ...next, phase: "index", found: 1, counts })).toBe(false);
+    await recordScan(mac, { ...next, phase: "index", found: 2, counts });
+    expect(scanOf(LIB, folder).counts).toEqual(counts);
     await recordScan(mac, { ...start, phase: "finish", found: 10 });
     expect(scanOf(LIB, folder)).toMatchObject({ found: 2, finished: null, lastSuccess });
     await recordScan(mac, { ...next, phase: "finish", found: 2, failed: 1 });

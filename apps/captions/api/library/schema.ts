@@ -925,4 +925,6 @@ export const MIGRATIONS: string[] = [
    CREATE INDEX shares_original_version ON shares(original_version) WHERE original_version IS NOT NULL;`,
   HOSTING_SCHEMA,
   PHONE_SCHEMA,
+  `CREATE TABLE scan_notices (computer TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
+   ALTER TABLE folder_scans ADD COLUMN details TEXT;`,
 ];

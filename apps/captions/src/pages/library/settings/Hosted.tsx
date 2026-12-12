@@ -125,7 +125,10 @@ function Inventory({ library, workspace }: InventoryProps) {
     <>
       <Row title="Stored originals" description={`${data.server} · ${data.originalsStore}`} control={observed(data.originals)} />
       <Row title="Stored proxies" description={data.proxiesStore} control={observed(data.proxies)} />
-      {data.temporary.files > 0 && <Row title="From iPhone" description="Waiting for a verified copy on a computer" control={`${files(data.temporary.files)} · ${size(data.temporary.bytes)}`} />}
+      {data.temporary.files > 0 && <Row title="From iPhone" description={data.temporary.verified === undefined ? "Temporary copies on the server" : [
+        data.temporary.verified > 0 && `${files(data.temporary.verified)} verified on a computer · Temporary copies still on the server`,
+        data.temporary.files > data.temporary.verified && `${files(data.temporary.files - data.temporary.verified)} waiting for verification`,
+      ].filter(Boolean).join(" · ")} control={`${files(data.temporary.files)} · ${size(data.temporary.bytes)}`} />}
       {data.linked > 0 && <Row title="Read from folders" description="No extra storage used" control={files(data.linked)} />}
       {data.cached > 0 && <Row title="Proxies on computers" control={files(data.cached)} />}
       {error && <Row title="Showing the last check" control={<Button size="sm" variant="outline" onClick={() => void refresh()}>Retry</Button>} />}

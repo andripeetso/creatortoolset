@@ -10,7 +10,7 @@ import { canChange, useMe } from "@/lib/auth";
 import { confirmDialog } from "@/lib/dialogs";
 import { cn } from "@/lib/utils";
 import { useLiveStatus } from "./useLiveStatus";
-import { readerLine, RequestScan } from "./ScanStatus";
+import { readerLine, RequestScan, scanSummary } from "./ScanStatus";
 import { healthOf, Made } from "./settings/Made";
 
 const n = (x: number) => x.toLocaleString();
@@ -69,6 +69,10 @@ function LibraryHealth({ library, watch, onSettings, onOpenClip, onChange }: { l
           {s && (
             <>
               <Row title="Indexed" description={watch?.folders.length ? `${files(s.clips)} · ${n(found)} found in folders` : files(s.clips)} />
+              {watch?.folders.filter(f => !f.projects && (f.counts || f.failed)).map(f => (
+                <Row key={f.path} title={f.path.split(/[\\/]/).pop() || f.path}
+                  description={f.counts ? scanSummary(f.files + f.counts.excluded, f.counts, f.failed) : "Check the drive and folder access"} />
+              ))}
               {watch?.scans?.map(scan => <Row key={scan.folder} title={scan.name} description={readerLine(scan)}
                 control={scan.host && !library.readOnly && me && canChange(me, "media") ? <RequestScan id={library.id} reader={scan} /> : undefined}
                 status={scan.lastSuccess ? <span className="text-xs text-muted-foreground">{new Date(scan.lastSuccess).toLocaleString()}</span> : undefined} />)}

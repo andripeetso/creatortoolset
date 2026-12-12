@@ -64,6 +64,14 @@ it.each(["member", "viewOnly"])("shows a %s the inventory without mutations", as
   expect(button("Upload missing files")).toBeUndefined();
 });
 
+it.each([0, 1, 2])("separates verification from temporary retention for %i verified copies", async verified => {
+  call.mockResolvedValue({ ...inventory, temporary: { files: 2, bytes: 300, verified } });
+  await render();
+  const text = document.body.textContent!;
+  expect(text.includes("verified on a computer")).toBe(verified > 0);
+  expect(text.includes("waiting for verification")).toBe(verified < 2);
+});
+
 it("ignores a late preview after switching libraries", async () => {
   let finish!: (p: HostingPreview) => void;
   call.mockResolvedValueOnce(inventory).mockReturnValueOnce(new Promise<HostingPreview>((resolve) => { finish = resolve; })).mockResolvedValue(inventory);

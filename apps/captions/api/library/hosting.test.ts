@@ -177,5 +177,9 @@ it("keeps an iPhone receipt distinct from a hosted original and a cached proxy",
   db.prepare("INSERT INTO phone_receipts (version_id, source_key, bytes) VALUES ('phone', ?, 8)").run(key);
   db.prepare("INSERT INTO version_places (version_id, device, kind, folder_id, path, state, source, confirmed_at, checked_at) VALUES ('phone','mac','proxy','','','verified','work-claim',1,1)").run();
   expect(whereIs("phone")?.server).toEqual({ original: false, proxy: false, temporary: true });
-  expect(await inventory()).toMatchObject({ originals: { files: 0 }, proxies: { files: 0 }, temporary: { files: 1, bytes: 8 }, cached: 1 });
+  expect(await inventory()).toMatchObject({ originals: { files: 0 }, proxies: { files: 0 }, temporary: { files: 1, bytes: 8, verified: 0 }, cached: 1 });
+  db.prepare("UPDATE phone_receipts SET verified_at=1 WHERE version_id='phone'").run();
+  expect((await inventory()).temporary).toEqual({ files: 1, bytes: 8, verified: 1 });
+  db.prepare("UPDATE phone_receipts SET removed_at=2 WHERE version_id='phone'").run();
+  expect((await inventory()).temporary).toEqual({ files: 0, bytes: 0, verified: 0 });
 });

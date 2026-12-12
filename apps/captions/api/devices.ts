@@ -22,6 +22,7 @@ import { claimTranscript, declareModels, heldAudio, heldProxy, isComputerModel, 
 import { claimCutout, cutoutFailed, cutoutSent, cutoutWaits, heldCutout } from "./lib/cutouts";
 import { relayRoutes } from "./lib/mac-claude";
 import { aliasDevice } from "./library/whereis";
+import { scanCursor, waitForScan } from "./library/scan-notices";
 import { readerKey, recordScan } from "./library/scans";
 import { filmedForDevice, indexForDevice, relayFolders } from "./library/report";
 import { parseFilmed, parseOnMac } from "./library/on-mac";
@@ -104,12 +105,25 @@ devicesApp.use("/relay/*", async (c, next) => {
 devicesApp.get("/relay/folders", async (c) => {
   const d = deviceCaller(c);
   if (!d) return c.json({ error: "Unauthorized" }, 401);
+  // Sample before reading the folder list. A request arriving during that read
+  // makes the next wait return immediately, even if the list was already stale.
+  const cursor = c.req.query("scans") && d.owner !== "workspace" ? scanCursor(d.id) : undefined;
   const folders = await relayFolders(d);
   if (!c.req.query("scans") || d.owner === "workspace") return c.json({ folders });
   const st = await storageOf(d.owner);
   const revisions = Object.fromEntries(st.folders.filter(f => f.origin.host === d.id && f.role === "footage" &&
     folders.some(row => row.id === f.id && row.path === f.origin.path)).map(f => [f.id, readerKey(f)]));
-  return c.json({ folders, revisions });
+  c.header("Cache-Control", "no-store");
+  return c.json({ folders, revisions, cursor });
+});
+
+devicesApp.get("/relay/folders/wait", async (c) => {
+  const d = deviceCaller(c);
+  if (!d || d.owner === "workspace") return c.json({ error: "Unauthorized" }, 401);
+  const after = Number(c.req.query("after"));
+  if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "Missing scan cursor" }, 400);
+  c.header("Cache-Control", "no-store");
+  return c.json({ changed: await waitForScan(d.id, after, c.req.raw.signal) });
 });
 
 devicesApp.post("/relay/library-scan", async (c) => {

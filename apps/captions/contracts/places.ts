@@ -264,6 +264,7 @@ export interface ReportFile {
 
 /** One folder in a report: its state and (state ok) a page of its listing. */
 export interface ReportFolder {
+  scanCounts?: boolean;
   /** the Settings → Folders folder id (GET /api/devices/relay/folders) */
   id: string;
   state: FolderState;
@@ -302,6 +303,7 @@ export interface ReportV2 {
 /** The answer: the files that match no version in the folder's libraries. The agent indexes each where it is
  *  (POST /api/devices/relay/index) and the next report finds them. */
 export interface ReportAnswer {
+  excluded?: number;
   ok: true;
   /** blur: a library of the folder has Blur faces on: the agent sends the file's full SHA-256 and no card picture or strip */
   index: Array<{ folder: string; path: string; blur?: true }>;
@@ -338,6 +340,8 @@ export interface RelayFolder {
 }
 export interface RelayFoldersAnswer {
   folders: RelayFolder[];
+  revisions?: Record<string, string>;
+  cursor?: number;
 }
 
 /** whereIs: one computer's places for one version. */

@@ -31,6 +31,16 @@ final class LocationAgentTests: XCTestCase {
 
     private var footage: String { root.appendingPathComponent("Footage").path }
 
+    func testTwoPassScanCountsFilesOnlyOnce() {
+        var totals = LocationAgent.ScanCounts()
+        totals.page(files: 5, excluded: 1, requests: ["a", "b", "c"], firstPass: true)
+        totals.indexed.insert("a")
+        totals.page(files: 5, excluded: 1, requests: ["a", "b", "c"], firstPass: false)
+        totals.indexed.formUnion(["a", "b"])
+        totals.settling.insert("c")
+        XCTAssertEqual(totals.body, ["known": 1, "indexed": 2, "settling": 1, "excluded": 1])
+    }
+
     func testRequestOnlyIncludesNewOrChangedFolders() {
         let before = ["unchanged": "a", "asked": "b", "removed": "c"]
         XCTAssertEqual(LocationAgent.changedFolders(before, since: before), [])

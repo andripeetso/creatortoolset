@@ -79,15 +79,20 @@ function Sheet({ ask }: { ask: ImportAsk }) {
   const [where, setWhere] = useState<"copy" | "here">("copy");
   const [pickedFolder, setPickedFolder] = useState<PickedCopyFolder | undefined>(undefined);
   const [folderError, setFolderError] = useState<string | null>(null);
-  const liveRef = useRef<{ picked?: PickedCopyFolder; settled: boolean }>({ settled: false });
+  const liveRef = useRef<{ picked?: PickedCopyFolder; settled: boolean; mounted: boolean }>({ settled: false, mounted: false });
   liveRef.current.picked = pickedFolder;
   useEffect(() => {
     const state = liveRef.current;
+    state.mounted = true;
     return () => {
-      if (state.settled) return;
-      state.settled = true;
-      if (state.picked) ask.onReleaseCopyFolder?.(state.picked);
-      ask.done(null);
+      state.mounted = false;
+      // Strict Mode immediately reattaches effects. Only a real departure cancels the import.
+      queueMicrotask(() => {
+        if (state.mounted || state.settled) return;
+        state.settled = true;
+        if (state.picked) ask.onReleaseCopyFolder?.(state.picked);
+        ask.done(null);
+      });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- unmount-only cleanup when navigating away (e.g. Face Blur settings link)
   }, []);
@@ -103,11 +108,16 @@ function Sheet({ ask }: { ask: ImportAsk }) {
     setFolderError(null);
     const res = await ask.onPickCopyFolder();
     if (!res) return;
+    if (!liveRef.current.mounted || liveRef.current.settled) {
+      if ("path" in res) ask.onReleaseCopyFolder?.(res);
+      return;
+    }
     if ("error" in res) {
       setFolderError(res.error);
       return;
     }
     if (pickedFolder && pickedFolder.path !== res.path) ask.onReleaseCopyFolder?.(pickedFolder);
+    liveRef.current.picked = res;
     setPickedFolder(res);
     setWhere("copy");
   };

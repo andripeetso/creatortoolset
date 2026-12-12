@@ -767,8 +767,16 @@ export interface WatchFolder {
   projects?: Record<string, string>;
 }
 
-/** GET /api/library/:id/watch. `allowed` is false on a hosted server: it cannot see the folders on your computer. */
+/** One folder pass. Indexed counts successful index requests, including matches to existing clips. */
+export interface ScanCounts {
+  known: number;
+  indexed: number;
+  excluded: number;
+  settling: number;
+}
+
 export interface LibraryScan {
+  counts?: ScanCounts;
   folder: string;
   host?: string;
   requested?: number | null;
@@ -783,13 +791,14 @@ export interface LibraryScan {
   lastSuccess?: number | null;
 }
 
+/** GET /api/library/:id/watch. `allowed` is false on a hosted server: it cannot see the folders on your computer. */
 export interface WatchStatus {
   scans?: LibraryScan[];
   allowed: boolean;
   /** where a folder's files are copied when the person keeps a copy (their Library folder's Footage on this computer); "~/" is the home folder */
   copyTo?: string;
   /** `files`: the media files the last look at the folder found; `adding`: how many of them are still to be taken in. */
-  folders: (WatchFolder & { found: boolean; imported: number; files: number; adding: number; scanned?: boolean; failed?: number })[];
+  folders: (WatchFolder & { found: boolean; imported: number; files: number; adding: number; scanned?: boolean; failed?: number; counts?: ScanCounts })[];
   missing: number; // versions whose original is gone from its folder
 }
 
