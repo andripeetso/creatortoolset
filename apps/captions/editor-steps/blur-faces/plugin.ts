@@ -25,7 +25,8 @@ import { importTarget } from "../../contracts/storage";
 import { writeJsonAtomic } from "../../api/library/media/run";
 import { libraryAccount, originalClipOf } from "../../api/library/routes";
 import { inAskedWorkspace, libraryChanged, libraryRole, mainSourceFor, mayWrite } from "../../api/library/access";
-import { originalOf } from "../../api/library/blur-mirror";
+import { carryPhotoDescription, originalOf } from "../../api/library/blur-mirror";
+import { indexAsset } from "../../api/library/query";
 import { deleteVersions } from "../../api/library/trash";
 import { EXAMPLE_JPEG } from "./example";
 import { checkMade, HEX64, recordCopy } from "./copy";
@@ -505,6 +506,11 @@ function withAutoReadDb<T>(fn: (db: DatabaseSync) => T, fallback: T): T {
 export function initAutoStore(): void {
   const db = autoDb();
   releaseStale(Date.now(), db);
+  // A previous build left failed corrections behind after the person chose the original.
+  for (const row of db.prepare("SELECT version_id FROM blur_auto_jobs WHERE correction IS NOT NULL AND state = 'failed'").all()) {
+    const id = String(row.version_id);
+    if (!correctionSource(id)) db.prepare("DELETE FROM blur_auto_jobs WHERE version_id = ? AND state = 'failed'").run(id);
+  }
 }
 
 const getAutoJob = (versionId: string): AutoJob | undefined => {
@@ -971,10 +977,43 @@ export const autoJobs = {
       // linked as the blurred render only for the library's own account (its Mac, its trust); else a clip of its own
       const trusted = j.owner === libraryAccount(j.libraryId);
       const r = await recordCopy(j.libraryId, j.owner, device, m, trusted ? j.sha256 : undefined);
-      if (photo && "duplicateOf" in r && r.duplicateOf === photo.asset) return stopCorrection("The same faces were blurred");
+      let replacement = "versionId" in r ? r.versionId : undefined;
+      if (photo) {
+        if (!held(device, n)) return { error: "Not found", status: 404 };
+        const db = libraryDb();
+        // The duplicate check covers the whole asset. An earlier correction may match even
+        // though the copy on screen does not. Only reuse a render of this exact original.
+        if ("duplicateOf" in r && r.duplicateOf === photo.asset) {
+          const match = db.prepare(`SELECT id FROM asset_versions WHERE asset_id = ? AND blurred_of = ? AND bytes = ?
+            AND (full_sha256 = ? OR sha256 = ? OR ((full_sha256 IS NULL OR ? IS NULL) AND quick = ?)) LIMIT 1`)
+            .get(photo.asset, photo.sha, m.size, m.sha256 ?? null, m.sha256 ?? null, m.sha256 ?? null, m.quick) as { id: string } | undefined;
+          if (!match) return stopCorrection("Could not verify the blurred copy");
+          if (match.id === j.versionId) return stopCorrection("The same faces were blurred");
+          replacement = match.id;
+        }
+        if (replacement) {
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            const changed = db.prepare(`UPDATE assets SET current_version_id = ?, kept_blur_id = NULL
+              WHERE id = ? AND current_version_id = ? AND trashed_at IS NULL AND blur IS NOT 'no'`)
+              .run(replacement, photo.asset, "versionId" in r ? replacement : j.versionId);
+            if (!changed.changes) {
+              db.exec("ROLLBACK");
+              doneHeld(j.versionId, device);
+              return { error: "Not found", status: 404 };
+            }
+            carryPhotoDescription(db, j.versionId, replacement);
+            indexAsset(db, photo.asset);
+            db.exec("COMMIT");
+          } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+          }
+        }
+      }
       // not this clip's blurred version (the copy was taken in as a clip of its own first): failed and kept, so the
       // start-up sweep never queues the original again and piles up copies
-      if (!("versionId" in r) || (trusted && fileBlur(photo?.original ?? j.versionId)?.blurredVersionId !== r.versionId)) {
+      if (!replacement || (trusted && fileBlur(photo?.original ?? j.versionId)?.blurredVersionId !== replacement)) {
         const why = "The blurred copy was added to the Media Library as a clip of its own.";
         if (!failedHeld(j, device, why)) return { error: "Not found", status: 404 };
         return { error: why, status: 409 };
@@ -1124,6 +1163,9 @@ const faceBlur = definePlugin({
     const queue = (e: { libraryId: string; versionId: string; owner: string }) => void queueVersion(e).catch((err: unknown) => console.warn(`[blur-faces] ${(err as Error).message}`));
     onEvent("library.version.probed", queue);
     onEvent("library.version.blur", queue);
+    onEvent("library.version.unblur", ({ libraryId, versionId }) => {
+      autoDb().prepare("DELETE FROM blur_auto_jobs WHERE library_id = ? AND version_id = ? AND correction IS NOT NULL").run(libraryId, versionId);
+    });
     // the owner's Stop holds the automatic covers too, until the switch in Settings → Face Blur turns them on again; a
     // member's Stop leaves them: the hold is the owner's, for every library, and only the owner's switch lifts it.
     // Only with a file of that library waiting or being covered: a Stop with nothing of this to stop switched the covers

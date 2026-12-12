@@ -334,14 +334,16 @@ export const proxyAsked = (v: unknown): ProxyAnswer | null => (v === "yes" || v 
 export const fileProxy = (versionId: string): ProxyAnswer | null =>
   proxyAsked((libraryDb().prepare("SELECT a.proxy FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as { proxy: unknown } | undefined)?.proxy);
 /**
- * One version's blur answer and the blurred render that plays in its place (itself when it is one; else the newest made of
- * its bytes; null: none yet). Undefined: not a Library version. The AI Editor reads it per source.
+ * One version's blur answer and the render that plays in its place. Prefer the selected correction, then
+ * the one kept for Undo, then the newest made from these bytes. The AI Editor reads it per source.
  */
 export function fileBlur(versionId: string): { blur: Blur; blurredVersionId: string | null } | undefined {
   return libraryDb()
     .prepare(
-      `SELECT ${BLUR_SQL} AS blur, CASE WHEN v.blurred_of IS NOT NULL THEN v.id ELSE (SELECT b.id FROM asset_versions b WHERE b.asset_id = a.id
-         AND b.blurred_of IN (v.sha256, v.full_sha256) ORDER BY b.n DESC LIMIT 1) END AS blurredVersionId
+      `SELECT ${BLUR_SQL} AS blur, CASE WHEN v.blurred_of IS NOT NULL THEN v.id ELSE (
+         SELECT b.id FROM asset_versions b JOIN assets owner ON owner.id = b.asset_id
+         WHERE b.asset_id = a.id AND b.blurred_of IN (v.sha256, v.full_sha256)
+         ORDER BY b.id = owner.current_version_id DESC, b.id = owner.kept_blur_id DESC, b.n DESC LIMIT 1) END AS blurredVersionId
        FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
     )
     .get(versionId) as { blur: Blur; blurredVersionId: string | null } | undefined;

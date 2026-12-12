@@ -29,6 +29,12 @@ export function originalOf(db: DatabaseSync, versionId: string): string | undefi
   return (db.prepare(`SELECT original FROM (${PAIRS}) WHERE copy = ? LIMIT 1`).get(versionId) as { original: string } | undefined)?.original;
 }
 
+/** Changing which faces are covered keeps the person's words. Leave the version's AI description intact. */
+export function carryPhotoDescription(db: DatabaseSync, from: string, to: string) {
+  db.prepare(`INSERT OR REPLACE INTO descriptions (version_id, source, text, provider, created_at)
+    SELECT ?, source, text, provider, created_at FROM descriptions WHERE version_id = ? AND source = 'user'`).run(to, from);
+}
+
 // each analysis: its rows by version, the search index filled with it, the job whose result it is. `ai`: the rows a new
 // result replaces (what the person wrote stays); `keep`: copied once, never replaced (their notes from edits)
 const PARTS: { table: string; where?: string; ai?: string; keep?: true; fts?: { table: string; cols: string[] }; job?: string }[] = [

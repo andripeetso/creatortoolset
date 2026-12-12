@@ -132,7 +132,14 @@ export function useHere(library: string | string[] | null, ids: string[], keepLa
     // but still use the Mac's answer when a drive or the server takes longer to respond.
     if (!keepLateAnswer) return answer;
     let timer: ReturnType<typeof setTimeout>;
-    const fallback = new Promise<Here>((resolve) => { timer = setTimeout(() => resolve(show({})), WAIT_MS); });
+    const fallback = new Promise<Here>((resolve) => {
+      timer = setTimeout(() => {
+        // A timeout says nothing about a file we already confirmed. Only the initial
+        // lookup needs an empty answer to let the server copy start.
+        if (n === turn.current) setGot((old) => old?.key === key ? old : { key, here: {} });
+        resolve({});
+      }, WAIT_MS);
+    });
     return Promise.race([answer, fallback]).finally(() => clearTimeout(timer));
   }, [key, keepLateAnswer]);
   useEffect(() => {

@@ -348,6 +348,15 @@ describe("a photo", () => {
   const retry = vi.fn(async () => ({}));
   const show = (check: PlaceCheck | null = original, asset = photo) => act(async () => r.render(<ClipImage asset={asset} fill check={check} retry={retry} />));
 
+  it("does not open a mismatched read via the unchecked local URL", async () => {
+    useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });
+    document.documentElement.dataset.macLocalFiles = "3";
+    vi.stubGlobal("fetch", async () => new Response("replaced", { headers: { "Content-Type": "image/jpeg" } }));
+    await show(original, { ...photo, bytes: 90000, onMac: "Studio" });
+    expect(img().getAttribute("src")).toBe(photo.thumbUrl);
+    expect(host.textContent).toContain("Retry");
+  });
+
   it("reuses the full local photo on reopen and reads a fresh copy after a blur correction", async () => {
     useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });
     document.documentElement.dataset.macLocalFiles = "3";

@@ -28,7 +28,8 @@ vi.mock("../../api/lib/devices", async (real) => {
 
 const { Hono } = await import("hono");
 const { fileBlur, libraryDb, playOf } = await import("../../api/library/db");
-const { saveToLibrary } = await import("../../api/library/routes");
+const { libraryApp, saveToLibrary } = await import("../../api/library/routes");
+const { searchApp } = await import("../../api/library/search");
 const { default: plugin, autoJobs, initAutoStore, outOf, queueVersion, resetAuto, sweep, AUTO_LIMITS } = await import("./plugin");
 
 const dir = process.env.DATA_DIR;
@@ -45,6 +46,8 @@ app.use(async (c, next) => {
   await next();
 });
 app.route("/api/x/blur-faces", plugin.routes!);
+app.route("/api/library", libraryApp);
+app.route("/api/library", searchApp);
 const call = (method: string, url: string, body?: unknown) =>
   app.request(`/api/x/blur-faces${url}`, { method, headers: { "Content-Type": "application/json" }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
 const settings = (s: Record<string, unknown>) => call("PUT", "/settings", { mode: "all", who: "Every child's face", look: "blur", resolution: "1080", bitrate: 20, location: "folder", ...s });
@@ -341,6 +344,63 @@ describe("correcting one photo", () => {
     expect(current()).toBe(copy);
     return { original, copy, current, faces, first, made };
   }
+
+  async function switchBlur(versionId: string, blur: "yes" | "no") {
+    const asset = libraryDb().prepare("SELECT asset_id FROM asset_versions WHERE id = ?").get(versionId)!.asset_id;
+    const r = await app.request(`/api/library/lib_a/assets/${asset}/blur?device=mac-1`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ versionId, blur }),
+    });
+    expect(r.status).toBe(200);
+    return r.json();
+  }
+
+  it("restores an earlier correction, keeping the manual description and the editor on the selected copy", async () => {
+    const { copy, current, faces, made, original } = await photo();
+    const db = libraryDb();
+    const caption = (id: string) => db.prepare("SELECT text FROM descriptions WHERE version_id = ? AND source = 'user'").get(id)?.text;
+    const edit = (text: string) => db.prepare("INSERT OR REPLACE INTO descriptions (version_id, source, text, created_at) VALUES (?, 'user', ?, ?)").run(current(), text, Date.now());
+    const redo = async (quick: string, path: string) => {
+      expect((await correct(current())).status).toBe(200);
+      const job = autoJobs.claim(mac)!;
+      await autoJobs.answer(mac.id, job.id, faces);
+      return autoJobs.answer(mac.id, job.id, { made: { ...made, quick, path } });
+    };
+    edit("My words");
+    expect(await redo(made.quick + "-new", made.path + "-new.jpg")).toEqual({ reply: { ok: true } });
+    expect(current()).not.toBe(copy);
+    expect(caption(current())).toBe("My words");
+    edit("Revised");
+    expect(await redo(made.quick, made.path + "-again.jpg")).toEqual({ reply: { ok: true } });
+    expect(current()).toBe(copy);
+    expect(playOf(original)).toBe(copy);
+    expect(caption(copy)).toBe("Revised");
+    expect(await redo(made.quick, made.path + "-same.jpg")).toMatchObject({ error: "The same faces were blurred" });
+    await switchBlur(copy, "no");
+    expect(caption(original)).toBe("Revised");
+    expect(await switchBlur(original, "yes")).toMatchObject({ card: { versionId: copy, photoPath: expect.stringMatching(/\.jpg$/) } });
+    expect(current()).toBe(copy);
+    const asset = db.prepare("SELECT asset_id FROM asset_versions WHERE id = ?").get(copy)!.asset_id;
+    const clear = await app.request(`/api/library/lib_a/assets/${asset}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ description: "" }),
+    });
+    expect(clear.status).toBe(200);
+    await switchBlur(copy, "no");
+    expect(caption(original)).toBeUndefined();
+  });
+
+  it("clears the failed correction from Settings and the photo after Use original", async () => {
+    plugin.start?.();
+    const { copy, current, faces, original } = await photo();
+    await correct(copy);
+    ai.answer = async () => '{"blur":[]}';
+    await autoJobs.answer(mac.id, autoJobs.claim(mac)!.id, faces);
+    expect((await auto()).failed).toHaveLength(1);
+    await switchBlur(copy, "no");
+    expect(current()).toBe(original);
+    expect((await auto()).failed).toEqual([]);
+    await switchBlur(original, "yes");
+    expect(await status(copy)).toEqual({});
+  });
 
   it("applies one instruction to the original, keeping the current copy until its replacement is ready", async () => {
     const { original, copy, current, first, faces, made } = await photo();

@@ -329,6 +329,54 @@ describe("Show in Finder and action bar", () => {
     expect(document.querySelector('img[src="ctlocal://media/original"]')).toBeNull();
   });
 
+  it("keeps a selected Original during a slow focus refresh", async () => {
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = { ...detail, ...photo, photoPath: path, sourcePath: path };
+    document.documentElement.dataset.macLocalFiles = "3";
+    handlers.mediaAccess = { postMessage: async () => ({ states: { [path]: "here" } }) };
+    await open(false, false, { ...photo, photoPath: path });
+    await pickFile("Original");
+    const src = () => document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src");
+    expect(src()).toBe("ctlocal://media/original");
+    handlers.thisMac.postMessage = () => new Promise(() => {});
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => void window.dispatchEvent(new Event("focus")));
+      await act(async () => void vi.advanceTimersByTime(5100));
+      expect(src()).toBe("ctlocal://media/original");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tries other locations when a second check stalls after focus", async () => {
+    server.detail = new Promise(() => {});
+    document.documentElement.dataset.macLocalFiles = "3";
+    handlers.mediaAccess = { postMessage: () => new Promise(() => {}) };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await open(false, false, { ...photo, photoPath: "/Volumes/footage/photo.jpg" });
+      await act(async () => void window.dispatchEvent(new Event("focus")));
+      await act(async () => void vi.advanceTimersByTime(3100));
+      expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe("ctlocal://media/blurred");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects a different-sized file at the saved local path", async () => {
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = new Promise(() => {});
+    document.documentElement.dataset.macLocalFiles = "3";
+    handlers.mediaAccess = { postMessage: async () => ({ states: { [path]: "here" } }) };
+    mac = { v2: { state: "gone" } };
+    const file = vi.fn(async () => new Response(null, { headers: { "Content-Length": "18" } }));
+    vi.stubGlobal("fetch", file);
+    await open(false, false, { ...photo, bytes: 90000, photoPath: path });
+    expect(file).toHaveBeenCalledWith(localMediaUrl(path), expect.objectContaining({ method: "HEAD" }));
+    expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe(photo.thumbUrl);
+  });
+
   it("opens a known file locally without another location request and rechecks it when the drive reconnects", async () => {
     const path = "/Volumes/footage/Blurred/photo.jpg";
     server.detail = new Promise(() => {});

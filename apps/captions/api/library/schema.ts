@@ -927,4 +927,6 @@ export const MIGRATIONS: string[] = [
   PHONE_SCHEMA,
   `CREATE TABLE scan_notices (computer TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
    ALTER TABLE folder_scans ADD COLUMN details TEXT;`,
+  // A photo can have several corrections. Remember which copy to restore after Keep as shot.
+  `ALTER TABLE assets ADD COLUMN kept_blur_id TEXT;`,
 ];

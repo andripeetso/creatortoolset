@@ -54,6 +54,7 @@ const server = vi.hoisted(() => ({
   /** the library is someone else's, given to look at */
   readOnly: false,
   faceBlur: false, // the Face Blur plug-in on, and this person may keep files as filmed
+  restored: undefined as (Card & { versionId: string; photoPath: string }) | undefined,
   gate: undefined as Promise<void> | undefined,
   /** a test holds every upload until it lets go */
   uploading: undefined as Promise<void> | undefined,
@@ -80,6 +81,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
   },
   setAssetBlur: async (_: string, id: string, blur: string) => {
     server.sent.push(`blur ${id} ${blur}`);
+    if (server.restored) return { blur, versionId: server.restored.versionId, card: server.restored };
     return { blur };
   },
   updateLibrary: async (_: string, patch: { settings: Record<string, unknown> }) => {
@@ -152,7 +154,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
     server.trashed.push(id);
     server.items = (server.items as Card[]).filter((x) => x.id !== id);
   },
-  getAsset: async (_: string, id: string) => ({ jobs: [], ...(server.items as Card[]).find((x) => x.id === id) }),
+  getAsset: async (_: string, id: string) => server.restored ? new Promise(() => {}) : { jobs: [], ...(server.items as Card[]).find((x) => x.id === id) },
   checkUpload: async () => ({ maybe: false }),
   redoMany: async (_: string, kinds: string[], assetIds?: string[], count?: boolean) => {
     server.redone.push({ kinds, ids: assetIds ?? "all", count: !!count });
@@ -212,6 +214,7 @@ beforeEach(() => {
   server.uploaded = [];
   server.readOnly = false;
   server.faceBlur = false;
+  server.restored = undefined;
   server.gate = undefined;
   server.uploading = undefined;
   server.redone = [];
@@ -669,12 +672,40 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     for (const item of ["Open", "Share…", "Download", "Copy link", "Add tag", "Move to trash"]) expect(menu).toContain(item);
   });
 
+  const menuOf = async (host: HTMLElement, i: number) => {
+    await act(async () => void cards(host)[i].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+    return [...document.querySelectorAll('[role="menuitem"]')].find((x) => x.textContent === "Blur faces") as HTMLElement | undefined;
+  };
+
+  it("opens the restored blur from a search result even before the detail arrives", async () => {
+    server.faceBlur = true;
+    server.folders = [{ id: "col_s", name: "Apples", parentId: null, kind: "smart", query: { q: "apples" }, createdBy: "admin" }];
+    const original = { ...clip("one", { kind: "image", blur: "no", thumbUrl: "/clear.jpg" }), versionId: "v1", photoPath: "/Volumes/footage/clear.jpg" };
+    server.items = [original];
+    server.restored = { ...original, versionId: "v2", blur: "yes", photoPath: "/Volumes/footage/blurred.jpg", thumbUrl: "/blurred.jpg" };
+    const states = { [original.photoPath]: "here", [server.restored.photoPath]: "here" };
+    const access = vi.fn(async () => ({ states }));
+    const mac = window as unknown as { webkit?: unknown };
+    mac.webkit = { messageHandlers: { mediaAccess: { postMessage: access }, thisMac: { postMessage: async () => ({ versions: {} }) } } };
+    const d = document.documentElement.dataset;
+    Object.assign(d, { macLocalFiles: "3", macDevice: "dev_mine", macPlaces: "1" });
+    try {
+      const host = await mount("/library?f=col_s");
+      expect(server.searched).toContain("apples");
+      const item = await menuOf(host, 0);
+      await act(async () => item!.click());
+      await click(cards(host)[0]);
+      const { localMediaUrl } = await import("@/lib/local-files");
+      expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe(localMediaUrl(server.restored.photoPath));
+      expect(access).not.toHaveBeenCalledWith({ placesState: { paths: [original.photoPath] } });
+    } finally {
+      delete mac.webkit;
+      for (const key of ["macDevice", "macPlaces", "macLocalFiles"]) delete d[key];
+    }
+  });
+
   it("right-click on a clip kept as filmed offers Blur faces where Face Blur is on, which queues its blur; any other clip has none", async () => {
     server.items = [clip("one", { blur: "no" }), clip("two")];
-    const menuOf = async (host: HTMLElement, i: number) => {
-      await act(async () => void cards(host)[i].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
-      return [...document.querySelectorAll('[role="menuitem"]')].find((x) => x.textContent === "Blur faces") as HTMLElement | undefined;
-    };
     // no Face Blur plug-in: nothing blurs, so nothing offers it
     expect(await menuOf(await mount(), 0)).toBeUndefined();
     act(() => root?.unmount());

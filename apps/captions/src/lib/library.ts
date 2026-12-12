@@ -148,8 +148,21 @@ export const updateAsset = (libraryId: string, assetId: string, patch: { title?:
   send<AssetDetail>(`/api/library/${libraryId}/assets/${assetId}`, "PATCH", patch);
 
 /** A file's blur answer changed later (contracts Blur): yes queues its blur; no only for the owner or an admin. */
-export const setAssetBlur = (libraryId: string, assetId: string, blur: Blur, versionId?: string) =>
-  send<{ blur: Blur; versionId?: string }>(`/api/library/${libraryId}/assets/${assetId}/blur`, "PUT", { blur, versionId });
+export const setAssetBlur = (libraryId: string, assetId: string, blur: Blur, versionId?: string) => {
+  const device = thisMacDevice();
+  return send<{ blur: Blur; versionId?: string; card?: AssetCard }>(
+    `/api/library/${libraryId}/assets/${assetId}/blur${device ? `?device=${encodeURIComponent(device)}` : ""}`, "PUT", { blur, versionId },
+  );
+};
+
+/** Older servers return just a version id. Never reuse the previous file or thumbnail for it. */
+export function afterBlur(a: AssetCard, result: Awaited<ReturnType<typeof setAssetBlur>>): AssetCard {
+  if (result.card) return result.card;
+  const { blur, versionId } = result;
+  if (!versionId || versionId === a.versionId) return { ...a, blur, notBlurred: blur === "yes" ? true : undefined };
+  const { id, libraryId, kind, title, tags, aiTags, state } = a;
+  return { id, libraryId, kind, title, tags, aiTags, state, versionId, versionN: 0, blur };
+}
 
 /** The person's own line for one shot of a clip (empty: the AI's shows again). */
 export const updateShot = (libraryId: string, assetId: string, seg: number, text: string) =>

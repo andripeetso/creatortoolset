@@ -29,7 +29,7 @@ import { assetRef, canSee, facetClauses, libraryGatedByPlugin } from "./sources"
 import { segmentsOf } from "./transcribe";
 import { ratedLine } from "./look";
 import { lookable } from "./shots";
-import { ON_ORIGINAL, originalOf } from "./blur-mirror";
+import { analysedVersion, ON_ORIGINAL, originalOf } from "./blur-mirror";
 import { askedWatch, canWatch, NEEDS_WATCHER, seenOnly, timelineOf } from "./timeline";
 import { MAX_SIGNAL_FRAMES, parseSignal, setUserLine, storeLines, stretchesOf, takeSignal, type StretchLine } from "./stretches";
 
@@ -409,7 +409,15 @@ searchApp.patch("/:id/assets/:assetId", async (c) => {
         description,
         Date.now(),
       );
-    } else if (description === "") d.prepare("DELETE FROM descriptions WHERE version_id = ? AND source = 'user'").run(a.current_version_id);
+    } else if (description === "") {
+      // A manual caption travels with a photo through blur corrections. Clearing it must
+      // also clear the copies, or choosing a previous blur would bring the caption back.
+      if (a.kind === "image") {
+        const original = originalOf(d, a.current_version_id) ?? a.current_version_id;
+        d.prepare(`DELETE FROM descriptions WHERE source = 'user' AND version_id IN (
+          SELECT v.id FROM asset_versions v WHERE v.asset_id = ? AND ${analysedVersion()} = ?)`).run(assetId, original);
+      } else d.prepare("DELETE FROM descriptions WHERE version_id = ? AND source = 'user'").run(a.current_version_id);
+    }
     indexAsset(d, assetId);
     d.exec("COMMIT");
   } catch (e) {

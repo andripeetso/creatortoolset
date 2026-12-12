@@ -10,7 +10,7 @@ import { awayLine, pickSource, proxySource, useHere, type Source } from "@/lib/h
 import { listLibraries } from "@/lib/library";
 import { askMediaFolder, commonFolder, fastLocalUrl } from "@/lib/local-files";
 import { localThumb } from "@/lib/local-thumbs";
-import { forgetPhoto, photoKey, readPhoto } from "@/lib/photo-cache";
+import { forgetPhoto, photoKey, PhotoSizeMismatch, readPhoto } from "@/lib/photo-cache";
 import { macPlaces, placesConnect } from "@/lib/thisMac";
 import { placeLine } from "@/lib/wording";
 import { cn } from "@/lib/utils";
@@ -508,19 +508,21 @@ export function ClipImage({ asset: a, fill, check, retry, onLocalLoad }: {
     }
     let live = true;
     let url: string | undefined;
-    void readPhoto(key, disk).then((blob) => {
+    void readPhoto(key, disk, local ? a.bytes : undefined).then((blob) => {
       if (!live) return;
       url = URL.createObjectURL(blob);
       setMemory({ key, url });
-    }).catch(() => {
+    }).catch((error) => {
+      if (!live) return;
+      if (error instanceof PhotoSizeMismatch) setFailed((f) => [...f, disk, fastLocalUrl(disk)]);
       // Some Mac app versions can display the URL but cannot read it with fetch.
-      if (live) setMemory({ key });
+      setMemory({ key });
     });
     return () => {
       live = false;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [key, disk, attempt]);
+  }, [key, disk, local, a.bytes, attempt]);
   const reading = !!key && memory?.key !== key;
   const copy = key && memory?.key === key ? memory.url : undefined;
   // An indexed file has no server source. Asking for it would always return "on_mac".

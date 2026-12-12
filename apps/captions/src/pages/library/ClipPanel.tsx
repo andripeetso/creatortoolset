@@ -14,12 +14,13 @@ import { BLUR_WORDS, blurState, faceBlurOn, useFaceBlurAuto } from "./face-blur"
 import { FixFaceBlur } from "./FixFaceBlur";
 import { clipHref } from "./folders";
 import { fmtBytes } from "@/lib/exports";
-import { alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, retryUpload, setAssetBlur, updateAsset, updateShot, useLibraryChanges } from "@/lib/library";
+import { afterBlur, alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, retryUpload, setAssetBlur, updateAsset, updateShot, useLibraryChanges } from "@/lib/library";
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
 import type { PlaceCheck, PlaceWord } from "@contracts/places";
 import { localMediaFiles, localMediaUrl, placesState } from "@/lib/local-files";
+import { matchesPhotoSize } from "@/lib/photo-cache";
 import { thisMacDevice } from "@/lib/providers";
 import { canReveal, clock, day, factsOf, original, photoVersion, revealClip, revealsAnywhere, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
 import { ClipImage, ClipPlayer, FileAccess } from "./ClipPlayer";
@@ -72,6 +73,7 @@ type Props = {
   onPrev?: () => void;
   onNext?: () => void;
   onLocalPhotoLoad?: () => void;
+  onPhotoChanged?: (card: AssetCard) => void;
 };
 
 /** Typing, and the player (Video.js's skin seeks and plays with ← → and Space there), keep their keys: the clip stays. */
@@ -82,7 +84,7 @@ export function ClipPanel(props: Props) {
   return <Panel key={props.asset.id} {...props} />;
 }
 
-function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayKeepAsFilmed, moveTo, onTrash, onMove, onSaved, onError, onPrev, onNext, onLocalPhotoLoad }: Props) {
+function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayKeepAsFilmed, moveTo, onTrash, onMove, onSaved, onError, onPrev, onNext, onLocalPhotoLoad, onPhotoChanged }: Props) {
   const media = useRef<(HTMLVideoElement & HTMLAudioElement) | null>(null);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
   const [reread, setReread] = useState(0);
@@ -146,13 +148,22 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     const versionId = a.versionId;
     const path = photoPath;
     let turn = 0;
+    let timer: ReturnType<typeof setTimeout>;
     const ask = async () => {
       const n = ++turn;
+      clearTimeout(timer);
+      // Try the other locations if this drive stalls, including on a focus or disk change.
+      timer = setTimeout(() => {
+        if (n === turn) setPhoto((old) => old?.versionId === versionId && old.path === path ? old : { versionId, path });
+      }, 3000);
       const answer = await placesState([path]);
       if (turn !== n) return;
       const state = answer?.states[path];
+      const matches = state === "here" && await matchesPhotoSize(path, a.bytes);
+      if (turn !== n) return;
+      clearTimeout(timer);
       let check: PlaceCheck | undefined;
-      if (state === "here") {
+      if (state === "here" && matches) {
         check = { state, path, url: localMediaUrl(path) };
       } else if (state === "needs_ok" || state === "not_granted") {
         const folder = path.slice(0, path.lastIndexOf("/")) || "/";
@@ -163,10 +174,6 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       setPhoto({ versionId, path, check });
     };
     void ask();
-    // Still look for another copy if the drive stops responding. Accept a late local answer.
-    const timer = setTimeout(() => {
-      if (turn === 1) setPhoto((old) => old?.versionId === versionId && old.path === path ? old : { versionId, path });
-    }, 3000);
     window.addEventListener("mac-places", ask);
     window.addEventListener("focus", ask);
     return () => {
@@ -175,7 +182,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       window.removeEventListener("mac-places", ask);
       window.removeEventListener("focus", ask);
     };
-  }, [a.versionId, photoPath, lookup]);
+  }, [a.versionId, a.bytes, photoPath, lookup]);
   // the player's Allow folder and Connect buttons, drawn under where the clip is
   const [playerButtons, setPlayerButtons] = useState<HTMLDivElement | null>(null);
 
@@ -186,7 +193,12 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     const before = edits.current;
     getAsset(libraryId, asset.id)
       .then((d) => {
-        if (live && before === edits.current) setDetail(d);
+        if (!live || before !== edits.current) return;
+        setDetail(d);
+        if (d.kind === "image" && d.versionId !== asset.versionId) {
+          const { versions, jobs, collections, sourcePath, transcript, timeline, shots, timelineSeenOnly, ...card } = d;
+          onPhotoChanged?.(card);
+        }
       })
       .catch(() => {}) // keep the last good detail during a server interruption
       .finally(() => {
@@ -294,13 +306,26 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const move = (id: string | null) => void onMove(id).then(() => setReread((n) => n + 1));
   // the file's blur answer (contracts Blur): turning it on queues the blur; off needs no second ask (owner, 2026-12-01)
   const changeBlur = async (on: boolean) => {
-    await setAssetBlur(libraryId, a.id, on ? "yes" : "no", a.versionId).then(({ versionId }) => {
+    const apply = async (before: AssetCard, blur: "yes" | "no") => {
+      const result = await setAssetBlur(libraryId, before.id, blur, before.versionId);
+      const card = afterBlur(before, result);
+      if (before.kind === "image") {
+        edits.current++;
+        if (result.versionId) {
+          setDetail(null);
+          setPicked(undefined);
+        }
+        onPhotoChanged?.(card);
+      }
       setReread((n) => n + 1);
-      if (versionId) undoable(on ? "photo blurred" : "photo kept as shot", async () => {
-        await setAssetBlur(libraryId, a.id, on ? "no" : "yes", versionId);
-        setReread((n) => n + 1);
-      });
-    }, (e) => onError(message(e)));
+      return result.versionId ? card : null;
+    };
+    try {
+      const next = await apply(a, on ? "yes" : "no");
+      if (next) undoable(on ? "photo blurred" : "photo kept as shot", async () => { await apply(next, on ? "no" : "yes"); });
+    } catch (error) {
+      onError(message(error));
+    }
   };
   // a quarter turn each press: the player, the thumbnail and the strip show it so (api/library/turn.ts)
   const rotate = (by: 90 | 270) => void updateAsset(libraryId, a.id, { turn: ((a.turn ?? 0) + by) % 360 }).then(saved, (e) => onError(message(e)));
@@ -341,7 +366,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     }
     // A verified location can be the only answer, even after a pick. Check it again on
     // this Mac without waiting for another server lookup or opening a different version.
-    if (selectedId !== a.versionId || (await placesState([path]))?.states[path] !== "here") return false;
+    if (selectedId !== a.versionId || (await placesState([path]))?.states[path] !== "here" || !(await matchesPhotoSize(path, a.bytes))) return false;
     setPhoto({ versionId: selectedId, path, check: { state: "here", path, url: localMediaUrl(path) } });
     return true;
   };
@@ -786,7 +811,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     <ClipImage
       key={selectedId}
       onLocalLoad={onLocalPhotoLoad}
-      asset={showOriginal ? { ...a, versionId: selectedId, thumbUrl: undefined, photoPath: undefined } : a}
+      asset={showOriginal ? { ...a, versionId: selectedId, bytes: filmed.bytes, thumbUrl: undefined, photoPath: undefined } : a}
       fill={win}
       check={selectedCheck ?? (macPlaces() && !here ? null : undefined)}
       retry={() => {

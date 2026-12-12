@@ -22,7 +22,7 @@ import { libraryMade, makeMissing, retryFailed, retryUnreadable, stopBroll, stop
 import { changePhoneDestination, phoneStatus, registerPhone, startPhoneDelivery } from "./phone";
 import { storedOriginal, serverProxy } from "./availability";
 import { blobs, rememberObject, BLUR_SQL, blursFaces, fileBlur, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
-import { originalOf } from "./blur-mirror";
+import { carryPhotoDescription, originalOf } from "./blur-mirror";
 import { estimate, libraryStatus, progress } from "./estimate";
 import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
@@ -46,7 +46,7 @@ import { similar } from "./similar";
 import { assetRef, canSee, sourceById, SourceRefusal, sourcesVisibleTo } from "./sources";
 import { externalAssetRef, externalRefById } from "./refs";
 import { offlineApp } from "../work/offline";
-import { buildAssetQuery, indexAsset, macPlace, markHere, pageOf, parseSearch, type CardRow } from "./query";
+import { buildAssetQuery, CARD, indexAsset, macPlace, markHere, pageOf, parseSearch, toCard, type CardRow } from "./query";
 import { ancestorRoll, fileRoll, rollFolder } from "./roll";
 // watch.ts imports from this file too: its functions are only called inside handlers, never while the files load
 import { IMPORT_WAIT_MS, takeFile, watchAllowed } from "./watch";
@@ -1831,8 +1831,8 @@ async function blurAll(libraryId: string): Promise<void> {
 }
 
 /**
- * PUT /api/library/:id/assets/:assetId/blur { blur: "yes" | "no" } → { blur }: a file's blur answer changed later (contracts
- * Blur). Anyone who may change the file can switch it on or off.
+ * PUT /api/library/:id/assets/:assetId/blur { blur: "yes" | "no", versionId? } → { blur, versionId?, card? }.
+ * A switch to a different photo version returns its card as seen from the caller's computer.
  */
 libraryApp.put("/:id/assets/:assetId/blur", async (c) => {
   const user = c.get("user");
@@ -1856,16 +1856,42 @@ libraryApp.put("/:id/assets/:assetId/blur", async (c) => {
       versionId = originalOf(db(), current) ?? current;
     }
   }
-  const changed = db().prepare("UPDATE assets SET blur = ?, blur_note = NULL, current_version_id = ? WHERE id = ? AND current_version_id = ? AND trashed_at IS NULL")
-    .run(blur, versionId, assetId, current);
-  if (!changed.changes) return stale();
-  if (versionId !== current) indexAsset(db(), assetId);
+  const d = db();
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    const changed = d.prepare(`UPDATE assets SET blur = ?, blur_note = NULL, current_version_id = ?,
+        kept_blur_id = CASE WHEN ? <> current_version_id THEN ? ELSE kept_blur_id END
+        WHERE id = ? AND current_version_id = ? AND trashed_at IS NULL`)
+      .run(blur, versionId, versionId, blur === "no" ? current : null, assetId, current);
+    if (!changed.changes) {
+      d.exec("ROLLBACK");
+      return stale();
+    }
+    if (versionId !== current) {
+      carryPhotoDescription(d, current, versionId);
+      indexAsset(d, assetId);
+    }
+    d.exec("COMMIT");
+  } catch (error) {
+    d.exec("ROLLBACK");
+    throw error;
+  }
   if (blur === "yes") emitEvent("library.version.blur", { libraryId, versionId, owner: a.created_by });
   else {
+    if (versionId !== current) emitEvent("library.version.unblur", { libraryId, versionId: current });
     await settleHeldOf(assetId);
     followUpload(versionId);
   }
-  return c.json({ blur, ...(versionId !== current ? { versionId } : {}) });
+  if (versionId === current) return c.json({ blur });
+  // Return the new card with the switch. A slow details request must never leave the old
+  // thumbnail or the original's local path attached to a restored blur.
+  const row = d.prepare(`SELECT ${CARD} FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+    WHERE a.id = ? AND v.id = ? AND a.trashed_at IS NULL`).get(assetId, versionId) as CardRow | undefined;
+  if (!row) return stale();
+  const asked = c.req.query("device");
+  const device = asked && deviceOf(asked)?.owner === user.username ? asked : undefined;
+  const [card] = await markHere(d, [toCard(row)], device);
+  return c.json({ blur, versionId, card });
 });
 
 // DELETE /api/library/:id/assets/:assetId → the trash; its share links stop working until it is restored

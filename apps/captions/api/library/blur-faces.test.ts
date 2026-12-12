@@ -437,9 +437,9 @@ describe("each file's blur answer, set at intake or changed later", () => {
     expect(vOf(photo.assetId)).toBe(copy.versionId);
     expect((await set("no", photo.versionId)).status).toBe(409);
     expect(vOf(photo.assetId)).toBe(copy.versionId);
-    expect(await body(set("no", copy.versionId!))).toEqual({ blur: "no", versionId: photo.versionId });
+    expect(await body(set("no", copy.versionId!))).toMatchObject({ blur: "no", versionId: photo.versionId, card: { versionId: photo.versionId, blur: "no" } });
     expect(vOf(photo.assetId)).toBe(photo.versionId);
-    expect(await body(set("yes", photo.versionId))).toEqual({ blur: "yes", versionId: copy.versionId });
+    expect(await body(set("yes", photo.versionId))).toMatchObject({ blur: "yes", versionId: copy.versionId, card: { versionId: copy.versionId, blur: "yes" } });
     expect(vOf(photo.assetId)).toBe(copy.versionId);
   });
 

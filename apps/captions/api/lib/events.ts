@@ -35,6 +35,8 @@ export interface CoreEvents {
   "library.version.probed": { libraryId: string; versionId: string; owner: string };
   /** A file was marked to blur after it came in (PUT /api/library/:id/assets/:assetId/blur), or a Mac indexed one marked Blur faces (on-mac.ts): Face Blur queues its version. */
   "library.version.blur": { libraryId: string; versionId: string; owner: string };
+  /** Keep as shot supersedes a correction requested for this blurred copy. */
+  "library.version.unblur": { libraryId: string; versionId: string };
   /** The library's Stop: every queued kind taken off the queue; a plug-in's own queue (Face Blur) holds too. */
   "library.stopped": { libraryId: string; by: string };
   /**

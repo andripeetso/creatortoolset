@@ -47,10 +47,10 @@ import {
   retryClips,
   updateAsset,
 } from "@/lib/library";
-import { useCachedLoad } from "@/lib/local-cache";
+import { cachedUrls, putCached, readCached, useCachedLoad } from "@/lib/local-cache";
 import { warmPhoto } from "@/lib/photo-cache";
 import { thisMacBridge } from "@/lib/thisMac";
-import { scanWatchNow, setAssetBlur } from "@/lib/library";
+import { afterBlur, scanWatchNow, setAssetBlur } from "@/lib/library";
 import { canChange, useAuth, useMe } from "@/lib/auth";
 import { faceBlurOn } from "./library/face-blur";
 import { useAddFiles } from "./library/AddFiles";
@@ -296,6 +296,10 @@ export default function LibraryPage() {
   const counts = useCachedLoad<TabCounts>(libId ? `/api/library/${libId}/counts` : null, () => tabCounts(libId!), { own: true });
   // in the sort picked, by the server (api/library/query.ts) across every page; a search keeps its own order, best first
   const shown = items;
+  const previewIndex = preview ? shown.findIndex((a) => a.id === preview.id) : -1;
+  const previousClip = shown[previewIndex - 1];
+  const nextClip = previewIndex < 0 ? undefined : shown[previewIndex + 1];
+  const photoRevision = useRef(0);
   const narrowed = !!term || kind !== "all" || !!roll || Object.values(facets).some((v) => v.length) || !!source || anyFilter(filters);
   // the top-level folders that can be tabs of the Gallery (the A-roll and B-roll folders have their own), and the ones
   // that are: a folder is a tab only when the person made it one (owner, 2026-12-11: a tab for every top-level folder
@@ -357,8 +361,9 @@ export default function LibraryPage() {
     let tries = 0;
     const saved = smart?.query;
     // asked again while the search's English line for the pictures is being written, so its picture hits join the list
-    const run = () =>
-      searchLibrary(libId, words, {
+    const run = (): void => {
+      const revision = photoRevision.current;
+      void searchLibrary(libId, words, {
         facets,
         kind: kind === "all" ? saved?.kind?.[0] : kind,
         collectionId: smart ? undefined : (open ?? undefined),
@@ -368,10 +373,12 @@ export default function LibraryPage() {
       })
         .then((r) => {
           if (!live) return;
+          if (revision !== photoRevision.current) return run();
           setFound(r);
           if (r.picturesPending && ++tries < 6) again = setTimeout(() => void run(), 2500);
         })
         .catch((e) => live && (setFound({ hits: [], meaningGettingReady: false }), setError(message(e))));
+    };
     void run();
     return () => {
       live = false;
@@ -447,7 +454,7 @@ export default function LibraryPage() {
     listAssets(libId, { ...query, cursor })
       .then((page) => {
         if (mine !== seq.current) return;
-        setMore({ key: pageKey, items: [...(extra?.items ?? []), ...page.items], next: page.next });
+        setMore((m) => ({ key: pageKey, items: [...(m?.key === pageKey ? m.items : []), ...page.items], next: page.next }));
       })
       .catch((e) => {
         if (mine === seq.current) setError(message(e));
@@ -607,6 +614,23 @@ export default function LibraryPage() {
   const changeCards = (fix: (all: AssetCard[]) => AssetCard[]) => {
     first.set((p) => p && { ...p, items: fix(p.items) });
     setMore((m) => m && { ...m, items: fix(m.items) });
+  };
+  // A restored blur can be an older version. Replace the file and thumbnail together,
+  // including in search hits and saved views that can open before the detail arrives.
+  const replaceCards = (cards: AssetCard[]) => {
+    if (!cards.length) return;
+    photoRevision.current++;
+    const changed = new Map(cards.map((a) => [a.id, a]));
+    const replace = (a: AssetCard) => changed.get(a.id) ?? a;
+    changeCards((items) => items.map(replace));
+    setPreview((old) => old && replace(old));
+    setFound((s) => s && { ...s, hits: s.hits.map((h) => ({ ...h, asset: replace(h.asset) })) });
+    const user = me?.username;
+    for (const url of cachedUrls(user)) {
+      if (url === pageKey || !url.startsWith(`/api/library/${libId}/assets?view=`)) continue;
+      const page = readCached<AssetPage>(user, url);
+      if (page?.items.some((a) => changed.has(a.id))) putCached(user, url, { ...page, items: page.items.map(replace) });
+    }
   };
   /** `ids` off the view now; the returned call puts them back in their places (in this view's own list, wherever the
    *  page is by then) */
@@ -1024,10 +1048,11 @@ export default function LibraryPage() {
   const blurMany = async (cards: AssetCard[]) => {
     if (!libId) return;
     const lib = libId;
-    const done = (await Promise.all(cards.map((a) => setAssetBlur(lib, a.id, "yes").then(() => a.id, () => null)))).filter((id): id is string => !!id);
+    const done = (await Promise.all(cards.map((a) => setAssetBlur(lib, a.id, "yes", a.versionId)
+      .then((result) => afterBlur(a, result), () => null)))).filter((a): a is AssetCard => !!a);
     if (done.length < cards.length) setError(`Could not blur ${plural(cards.length - done.length)}`);
     picks.clear();
-    changeCards((all) => all.map((x) => (done.includes(x.id) ? { ...x, blur: "yes", notBlurred: true } : x)));
+    replaceCards(done);
   };
   // one clip downloads as its original, several as one zip of theirs; a refusal is said here, never saved as a file
   const download = (cards: AssetCard[]) =>
@@ -1680,13 +1705,12 @@ export default function LibraryPage() {
               mayKeepAsFilmed={!!library?.mayKeepAsFilmed}
               moveTo={moveOptions(collections, into)}
               onTrash={(t) => void trashMany([preview], t)}
-              onPrev={((i) => (i > 0 ? () => openClip(shown[i - 1]!) : undefined))(shown.findIndex((x) => x.id === preview.id))}
-              onNext={((i) => (i >= 0 && i < shown.length - 1 ? () => openClip(shown[i + 1]!) : undefined))(shown.findIndex((x) => x.id === preview.id))}
+              onPrev={previousClip && (() => openClip(previousClip))}
+              onNext={nextClip && (() => openClip(nextClip))}
+              onPhotoChanged={(card) => replaceCards([card])}
               onLocalPhotoLoad={() => {
-                const i = shown.findIndex((x) => x.id === preview.id);
-                if (i < 0) return;
-                warmPhoto(me?.username, shown[i - 1]);
-                warmPhoto(me?.username, shown[i + 1]);
+                warmPhoto(me?.username, previousClip);
+                warmPhoto(me?.username, nextClip);
               }}
               onMove={(id) => move([preview.id], id)}
               onSaved={(a) => {

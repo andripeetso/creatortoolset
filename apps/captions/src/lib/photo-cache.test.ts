@@ -71,6 +71,17 @@ describe("full-size photos on this Mac", () => {
     expect(fetchFile).toHaveBeenCalledTimes(4);
   });
 
+  it.each([-1, 0, 1])("only preloads photos that fit the cache (limit plus %i bytes)", async (delta) => {
+    const size = 64 * 1024 * 1024 + delta;
+    const asset = { ...card, bytes: size };
+    fetchFile.mockResolvedValue({ ok: true, blob: async () => ({ size, type: "image/jpeg" }) } as Response);
+    warmPhoto("tiny", asset);
+    const k = photoKey("tiny", asset, url);
+    if (k) await readPhoto(k, url, size);
+    expect(!!k).toBe(delta <= 0);
+    expect(fetchFile).toHaveBeenCalledTimes(delta <= 0 ? 1 : 0);
+  });
+
   it("evicts least recently viewed photos by byte size and still opens oversized files", async () => {
     const sized = (mb: number) => ({ ok: true, blob: async () => ({ size: mb * 1024 * 1024, type: "image/jpeg" }) }) as Response;
     fetchFile.mockResolvedValue(sized(30));
