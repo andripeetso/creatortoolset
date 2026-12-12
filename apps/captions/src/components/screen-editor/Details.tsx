@@ -29,7 +29,7 @@ export function KeyHistory({ look, player, change, keys }: Props & { keys: KeyBa
         {runs.length > 0 && (
           <div className="max-h-32 space-y-1 overflow-y-auto">
             {runs.map((r) => {
-              const indices = keys.flatMap((k, i) => (k.typing && k.t >= r.start && k.t <= r.end ? [i] : []));
+              const { indices } = r;
               return (
                 <div key={r.start} className={item}>
                   <button type="button" className="flex-1 text-left" onClick={() => player.seek(r.start)}>
@@ -151,13 +151,16 @@ export function ZoomPoints({
   player,
   aim,
   change,
+  selected,
+  setSelected,
 }: {
   zoom: Zoom;
+  selected: number;
+  setSelected: (index: number) => void;
   player: Player;
   aim: (t: number) => { x: number; y: number };
   change: (patch: Partial<Zoom>) => void;
 }) {
-  const [selected, setSelected] = useState(-1);
   const points = zoom.points ?? [];
   const point = points[selected];
   return (
@@ -195,15 +198,15 @@ export function ZoomPoints({
         </div>
         {point && (
           <>
-            {(["x", "y", "scale"] as const).map((field) => (
+            {(["x", "y"] as const).map((field) => (
               <SliderRow
                 key={field}
-                label={{ x: "Horizontal", y: "Vertical", scale: "Depth" }[field]}
+                label={{ x: "Horizontal", y: "Vertical" }[field]}
                 value={point[field]}
-                min={field === "scale" ? 1.2 : 0}
-                max={field === "scale" ? 4 : 1}
-                step={field === "scale" ? 0.1 : 0.005}
-                format={field === "scale" ? (n) => n.toFixed(1) + "×" : pct}
+                min={0}
+                max={1}
+                step={0.005}
+                format={pct}
                 onChange={(v) => change({ points: points.map((p, i) => (i === selected ? { ...p, [field]: v } : p)) })}
               />
             ))}
@@ -211,7 +214,7 @@ export function ZoomPoints({
               tone="danger"
               onClick={() => {
                 change({ points: points.filter((_, i) => i !== selected) });
-                setSelected(-1);
+                setSelected(Math.max(0, selected - 1));
               }}
             >
               Remove keyframe

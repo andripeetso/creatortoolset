@@ -935,6 +935,18 @@ final class Shell: NSObject, ObservableObject {
         case "folder": recorder.pickFolder()
         case "show": recorder.showFolder()
         case "list": pushRecordings()
+        case "saveLook":
+            guard parts.count == 3 else { return }
+            let args = parts[2].split(separator: ":", maxSplits: 1)
+            guard args.count == 2, let run = UUID(uuidString: String(args[0])) else { return }
+            let saved: Bool
+            if let project {
+                do {
+                    try project.writeLook(Data(args[1].utf8))
+                    saved = true
+                } catch { saved = false }
+            } else { saved = false }
+            webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-record-saved', {detail: {run: '\(run.uuidString.lowercased())', saved: \(saved)}}))")
         case "look":
             if let project, parts.count == 3 {
                 do { try project.writeLook(Data(parts[2].utf8)) } catch { AppLog.write("recording look not saved: \(error.localizedDescription)") }
@@ -1136,7 +1148,9 @@ final class Shell: NSObject, ObservableObject {
 
     private func analyzeRecording(_ project: LocalProject, request: String) {
         let args = request.split(separator: ":").map(String.init)
-        guard args.count == 2, UUID(uuidString: args[1]) != nil else { return }
+        guard (2...3).contains(args.count), UUID(uuidString: args[1]) != nil else { return }
+        let track = args.count == 3 ? Int(args[2]) : 0
+        guard let track, track == 0 || track == 1 else { return }
         let key = project.id + ":" + args[1]
         if args[0] == "stop" { recordingAnalyses.removeValue(forKey: key)?.cancel(); return }
         guard let job = RecordingAnalysis.Job(rawValue: args[0]), recordingAnalyses[key] == nil else { return }
@@ -1151,7 +1165,7 @@ final class Shell: NSObject, ObservableObject {
         recordingAnalyses[key] = Task { [weak self] in
             defer { self?.recordingAnalyses[key] = nil }
             do {
-                let data = try await RecordingAnalysis.analyze(job, file: project.screenURL, duration: Double(project.durationMs)/1000, model: model) { part in
+                let data = try await RecordingAnalysis.analyze(job, file: project.screenURL, duration: Double(project.durationMs)/1000, model: model, track: track) { part in
                     Task { @MainActor in push("working", part) }
                 }
                 try Task.checkCancellation()

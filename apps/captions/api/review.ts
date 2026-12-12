@@ -138,7 +138,7 @@ const refsDir = (id: string, n: number) => path.join(versionDir(id, n), "refs");
 /** A screen recording's pointer log from the Mac app (apps/mac Recorder.swift) and the look picked in Review's
  *  Zoom & pointer editor (src/lib/screen-recording.ts): `screen-events.json`, `screen-look.json`. */
 const screenPath = (id: string, n: number, part: "events" | "look") => path.join(versionDir(id, n), `screen-${part}.json`);
-const MAX_SCREEN_BYTES = { events: 32 * 1024 * 1024, look: 256 * 1024 };
+const MAX_SCREEN_BYTES = 32 * 1024 * 1024;
 export const uploadDir = (uid: string) => path.join(ROOT, "uploads", uid);
 const linkPath = (token: string) => path.join(ROOT, "links", token);
 const projectsPath = path.join(ROOT, "projects.json");
@@ -2731,7 +2731,7 @@ reviewApp.put("/assets/:id/v/:n/screen/:part{events|look}", async (c) => {
   if (!v || !version) return c.json({ error: "Not found" }, 404);
   const part = c.req.param("part") as "events" | "look";
   const text = await c.req.text();
-  if (text.length > MAX_SCREEN_BYTES[part]) return c.json({ error: "Too big" }, 413);
+  if (Buffer.byteLength(text) > MAX_SCREEN_BYTES) return c.json({ error: "Too big" }, 413);
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -2757,9 +2757,22 @@ reviewApp.get("/assets/:id/v/:n/screen", async (c) => {
   const n = Number(c.req.param("n"));
   const version = v?.manage ? v.meta.versions.find((x) => x.n === n) : undefined;
   if (!v || !version?.screen) return c.json({ error: "Not found" }, 404);
-  const read = (part: "events" | "look") => readFile(screenPath(v.meta.id, n, part), "utf-8").then(JSON.parse, () => null);
-  const [events, look] = await Promise.all([read("events"), read("look")]);
-  return events ? c.json({ events, look }, 200, { "Cache-Control": "no-store" }) : c.json({ error: "Not found" }, 404);
+  const read = async (part: "events" | "look") => {
+    try {
+      const data = JSON.parse(await readFile(screenPath(v.meta.id, n, part), "utf-8"));
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid recording data");
+      return data;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  try {
+    const [events, look] = await Promise.all([read("events"), read("look")]);
+    return events ? c.json({ events, look }, 200, { "Cache-Control": "no-store" }) : c.json({ error: "Not found" }, 404);
+  } catch {
+    return c.json({ error: "Could not load the saved recording edits" }, 500);
+  }
 });
 
 /** The Mac app's pointer log: sizes and [t, x, y] rows of numbers. */

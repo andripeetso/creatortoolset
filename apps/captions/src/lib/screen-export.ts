@@ -41,6 +41,14 @@ import { frameReader } from "./frame-reader";
 export const QUALITY = { best: 2, high: 1, medium: 0.5, low: 0.25 } as const;
 export type ExportQuality = keyof typeof QUALITY | "custom";
 
+/** Both the dialog and the encoder use the same ordered list of supported audio formats. */
+export async function screenAudioCodec(supported = canEncodeAudio) {
+  for (const codec of ["aac", "opus"] as const) {
+    if (await supported(codec, { numberOfChannels: 2, sampleRate: 48_000 })) return codec;
+  }
+  return null;
+}
+
 /** Chunk size for StreamTarget writes (4 MiB keeps peak JS heap usage small even on long recordings). */
 export const EXPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const OPFS_DIR = "ct-screen-export";
@@ -259,6 +267,8 @@ export async function renderScreenVideo(opts: {
   cursors?: CursorImages;
   events: ScreenEvents;
   look: ScreenLook;
+  /** For separate files, the sound mix changes while caption visibility still follows the editor. */
+  audio?: Pick<ScreenLook, "voice" | "sound">;
   width: number;
   height: number;
   parts?: Span[];
@@ -320,7 +330,7 @@ export async function renderScreenVideo(opts: {
   try {
     camera = cameraInput ? await cameraSource(cameraInput) : null;
     // the sound: what is heard is read from its own track and mixed
-    const heard = heardTracks(look, events);
+    const heard = heardTracks(opts.audio ?? look, events);
     const audioTracks = await input.getAudioTracks();
     const open = async (n: number | null) => {
       const track = n === null ? undefined : audioTracks[n];
@@ -370,7 +380,8 @@ export async function renderScreenVideo(opts: {
           // whole frame then (no zoom, a squeezed camera). The reader cuts the part; without one, and for the camera
           // (small), a bitmap of the frame is cut instead.
           // the camera alone draws no screen: its frame is not read or copied
-          const alone = cameraFor(look,t)?.layout === "only" && !!cam;
+          const alone = cameraFor(look, t)?.layout === "only";
+          if (alone && !cam) throw new Error("Could not read the camera for a camera-only section.");
           const read = !alone && reader !== null && frame instanceof VideoFrame && reader.take(frame);
           const whole = alone || read || !(frame instanceof VideoFrame) ? null : await createImageBitmap(frame);
           const camFrame = cam?.toCanvasImageSource();
@@ -404,13 +415,9 @@ export async function renderScreenVideo(opts: {
     // Some computers decode AAC but cannot encode it. Keep the mix in the MP4 on those computers too.
     let audio: AudioSampleSource | null = null;
     if (voiceReader || soundReader) {
-      for (const codec of ["aac", "opus"] as const) {
-        if (await canEncodeAudio(codec, { numberOfChannels: 2, sampleRate: RATE })) {
-          audio = new AudioSampleSource({ codec, quality: new Quality("high") });
-          break;
-        }
-      }
-      if (!audio) throw new Error("Could not encode the recording’s audio on this computer.");
+      const codec = await screenAudioCodec();
+      if (!codec) throw new Error("Could not encode the recording’s audio on this computer.");
+      audio = new AudioSampleSource({ codec, quality: new Quality("high") });
     }
     if (audio) output.addAudioTrack(audio);
     const stopped = () => {
@@ -532,7 +539,8 @@ async function cameraSource(input: Input) {
         current = next;
         next = (await it.next()).value ?? null;
       }
-      return current;
+      // Camera capture can begin a fraction of a frame after the screen. Hold the first picture until then.
+      return current ?? next;
     },
     async close() {
       current?.close();

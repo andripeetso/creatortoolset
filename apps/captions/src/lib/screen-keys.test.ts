@@ -98,6 +98,16 @@ describe("opening a local take", () => {
     expect(loaded.warning).toBeUndefined();
   });
 
+  it("distinguishes a new take from unreadable masks even when no keys were recorded", async () => {
+    const source = localSource(rec);
+    files(() => new Response(null, { status: 404 }));
+    expect((await source.load()).unreadable).toBeUndefined();
+    for (const response of [() => new Response(null, { status: 500 }), () => new Response("{")]) {
+      files(response);
+      expect(await source.load()).toMatchObject({ unreadable: true, warning: expect.stringContaining("saved edits") });
+    }
+  });
+
   it("hides keys and warns if the saved edit is unreadable", async () => {
     for (const failure of [
       () => { throw new Error("Read interrupted"); },

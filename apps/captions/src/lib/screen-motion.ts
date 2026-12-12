@@ -24,6 +24,12 @@ export const ease = (n: number) => {
   return k * k * (3 - 2 * k);
 };
 
+/** The target pad and main depth slider edit the selected keyframe when one exists. */
+export function editFocus(zoom: Zoom, index: number, patch: Partial<Pick<FocusPoint, "x" | "y" | "scale">>): Partial<Zoom> {
+  if (!zoom.points?.[index]) return { ...patch, ...(patch.x !== undefined ? { tracking: "fixed" as const } : {}) };
+  return { points: zoom.points.map((p, i) => i === index ? { ...p, ...patch } : p) };
+}
+
 export function focusAt(z: Zoom, t: number): FocusPoint | null {
   const points = z.points;
   if (!points?.length) return null;
@@ -110,6 +116,18 @@ export function clearCorner(rect: Rect, t: number, hits: Path, w: number) {
   );
   // Fade between corners instead of sliding a face across the work.
   return { rect: !blocked && k > 0.5 ? alt : rect, alpha: blocked ? 1 - k : Math.abs(1 - 2 * k) };
+}
+
+export function drags(presses: ScreenEvents["clicks"], releases: NonNullable<ScreenEvents["releases"]>): [number, number][] {
+  const out: [number, number][] = [];
+  const ups = releases.map((r) => r[0]).sort((x, y) => x - y);
+  const downs = presses.map((p) => p[0]).sort((x, y) => x - y);
+  let u = 0;
+  downs.forEach((d, i) => {
+    while (u < ups.length && ups[u] < d) u++;
+    if (u < ups.length && ups[u] < (downs[i + 1] ?? Infinity)) out.push([d, ups[u]]);
+  });
+  return out;
 }
 
 export function inSpan<T extends number[]>(path: T[], span: Span) {

@@ -1,4 +1,6 @@
 import type { CameraLook, Rect, ScreenEvents, ScreenLook, Span } from "./screen-recording";
+import { drags } from "./screen-motion";
+import { heardTracks } from "./screen-sound";
 import type { KeyBadge } from "./screen-keys";
 
 export type Word = Span & { text: string };
@@ -25,6 +27,13 @@ export function sceneFor(look: ScreenLook, t: number) {
 }
 export function cameraFor(look: ScreenLook, t: number) {
   return sceneFor(look, t)?.camera ?? look.camera;
+}
+
+/** A transcript follows its recorded track even if the sound settings change later. */
+export function audibleWords(events: Pick<ScreenEvents, "words" | "wordsTrack" | "audio">, look: ScreenLook) {
+  const { voice, sound } = heardTracks(look, events);
+  const track = events.wordsTrack ?? 0;
+  return track === voice || track === sound ? events.words : undefined;
 }
 
 export function editCamera(look: ScreenLook, t: number, patch: Partial<ScreenLook>) {
@@ -65,16 +74,16 @@ export function normalizeEdits(look: ScreenLook, duration: number) {
 }
 
 export function typingParts(keys: KeyBadge[]) {
-  const groups: (Span & { count: number })[] = [];
-  for (const key of keys) {
+  const groups: (Span & { indices: number[] })[] = [];
+  for (const [index, key] of keys.entries()) {
     if (!key.typing) continue;
     const prev = groups.at(-1);
     if (prev && key.t - prev.end < 0.8) {
       prev.end = key.t;
-      prev.count++;
-    } else groups.push({ start: key.t, end: key.t, count: 1 });
+      prev.indices.push(index);
+    } else groups.push({ start: key.t, end: key.t, indices: [index] });
   }
-  return groups.filter((g) => g.count >= 4 && g.end - g.start >= 0.75);
+  return groups.filter((g) => g.indices.length >= 4 && g.end - g.start >= 0.75);
 }
 
 export function sentences(words: Word[]) {
@@ -132,6 +141,18 @@ export function timing(parts: Span[], speeds?: Speed[]) {
 }
 
 export const WAVE_HZ = 20;
+
+/** Keep activity on either enabled track, even if they would cancel in a mix. */
+export function addWaveBlock(wave: number[], offset: number, planes: Float32Array[], rate: number) {
+  const step = rate / WAVE_HZ;
+  for (let i = 0; i < planes[0].length; i += step) {
+    let energy = 0;
+    const end = Math.min(i + step, planes[0].length);
+    for (const channel of planes) for (let k = i; k < end; k++) energy += channel[k] ** 2;
+    const bin = offset + i / step;
+    wave[bin] = Math.max(wave[bin] ?? 0, Math.sqrt(energy / ((end - i) * planes.length)));
+  }
+}
 export function pauses(wave: number[], events: ScreenEvents) {
   const parts: Span[] = [];
   let quiet = -1;
@@ -141,11 +162,17 @@ export function pauses(wave: number[], events: ScreenEvents) {
     ...(events.scrolls ?? []).map((p) => p[0]),
     ...(events.markers ?? []),
   ];
-  for (let i = 1; i < events.moves.length; i++) {
-    const [t, x, y] = events.moves[i],
-      prev = events.moves[i - 1];
-    if (Math.hypot(x - prev[1], y - prev[2]) > 0.008) activity.push(t);
+  // Compare with the last significant position, not the last sample. A slow sweep
+  // has the same displacement at 30 and 60 Hz. A held drag also protects a still section.
+  let anchor = events.moves[0];
+  for (const point of events.moves) {
+    if (Math.hypot(point[1] - anchor[1], point[2] - anchor[2]) > 0.008) {
+      activity.push(point[0]);
+      anchor = point;
+    }
   }
+  const held = drags(events.clicks, events.releases ?? []);
+  let drag = 0;
   activity.sort((a, b) => a - b);
   let index = 0,
     spoken = 0;
@@ -164,7 +191,8 @@ export function pauses(wave: number[], events: ScreenEvents) {
         end = i / WAVE_HZ - 0.28;
       while (activity[index] < start) index++;
       while (words[spoken]?.end <= start) spoken++;
-      if (!(activity[index] <= end) && !(words[spoken]?.start < end)) parts.push({ start, end });
+      while (held[drag]?.[1] <= start) drag++;
+      if (!(activity[index] <= end) && !(words[spoken]?.start < end) && !(held[drag]?.[0] < end)) parts.push({ start, end });
     }
     quiet = -1;
   }
@@ -172,12 +200,14 @@ export function pauses(wave: number[], events: ScreenEvents) {
 }
 
 /** A quiet typing run can be sped up without changing the pitch of narration. */
-export function quietTyping(events: ScreenEvents, wave: number[], rate: number): Speed[] {
+export function quietTyping(events: ScreenEvents, wave: number[] | null, rate: number): Speed[] {
+  // Only a take with no enabled audio (null) can be sped up without a complete waveform.
   return typingParts(events.keys ?? [])
     .filter(
       ({ start, end }) =>
         !events.words?.some((w) => w.start < end && w.end > start) &&
-        !wave.slice(Math.floor(start * WAVE_HZ), Math.ceil(end * WAVE_HZ)).some((n) => n > 0.035),
+        (!wave || (wave.length >= Math.ceil(end * WAVE_HZ) &&
+          !wave.slice(Math.floor(start * WAVE_HZ), Math.ceil(end * WAVE_HZ)).some((n) => n > 0.035))),
     )
     .map(({ start, end }) => ({ start, end, rate }));
 }

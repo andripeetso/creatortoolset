@@ -72,9 +72,10 @@ struct RecordedFocus {
     @MainActor func containsFrontWindow(typing: Bool) -> Bool {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
-        return includes(pid: pid, windows: windows, typing: typing) {
-            let focus = FocusSnapshot.capture()
-            guard !focus.isSecure, let field = focus.element?.ref else { return nil }
+        // A protected field can be in a fully visible window too. Check before either geometry shortcut.
+        let focus = typing ? FocusSnapshot.capture() : nil
+        return includes(pid: pid, windows: windows, typing: typing, protectedField: focus?.isSecure == true) {
+            guard let field = focus?.element?.ref else { return nil }
             var owner: pid_t = 0
             guard AXUIElementGetPid(field, &owner) == .success, owner == pid else { return nil }
             var position: CFTypeRef?, size: CFTypeRef?
@@ -89,7 +90,9 @@ struct RecordedFocus {
         }
     }
 
-    func includes(pid: pid_t, windows: [[String: Any]], typing: Bool, focusedFrame: () -> CGRect? = { nil }) -> Bool {
+    func includes(pid: pid_t, windows: [[String: Any]], typing: Bool, protectedField: Bool = false,
+                  focusedFrame: () -> CGRect? = { nil }) -> Bool {
+        guard !protectedField else { return false }
         guard let front = windows.first(where: {
             ($0[kCGWindowOwnerPID as String] as? pid_t) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
         }) else { return false }

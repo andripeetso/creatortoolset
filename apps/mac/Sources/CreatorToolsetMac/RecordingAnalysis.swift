@@ -6,17 +6,19 @@ enum RecordingAnalysis {
     enum Job: String { case words, covers }
     enum Failure: Error { case model, audio }
 
-    static func analyze(_ job: Job, file: URL, duration: Double, model: String?,
+    static func analyze(_ job: Job, file: URL, duration: Double, model: String?, track: Int,
                         progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
         switch job {
         case .words:
             guard let model else { throw Failure.model }
             guard let ffmpeg = HelperCheckJob.ffmpeg else { throw Failure.audio }
-            // The recorder writes the mic first, or computer audio if there is no mic.
-            let sound = try LookSheets.run(ffmpeg, ["-i", file.path, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"])
+            // The editor chooses an enabled track, including computer sound when the mic is muted.
+            let sound = try LookSheets.run(ffmpeg, ["-i", file.path, "-map", "0:a:\(track)", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"])
             try Task.checkCancellation()
             let heard = try SpeechModels.transcript(model: model, languages: [], samples: WAVReader.pcm16(sound), halt: { Task.isCancelled })
-            return try JSONSerialization.data(withJSONObject: TranscribeJob.body(heard.words, language: heard.language))
+            var result = TranscribeJob.body(heard.words, language: heard.language)
+            result["wordsTrack"] = track
+            return try JSONSerialization.data(withJSONObject: result)
         case .covers:
             let frames = AVAssetImageGenerator(asset: AVURLAsset(url: file))
             frames.appliesPreferredTrackTransform = true

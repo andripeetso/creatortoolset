@@ -122,7 +122,13 @@ final class ProjectTests: XCTestCase {
     func testWriteLookRejectsInvalidJSONAndLargeFiles() throws {
         let project = try LocalProject.create(in: root, at: Date())
         XCTAssertThrowsError(try project.writeLook(Data("{nope".utf8)))
-        XCTAssertThrowsError(try project.writeLook(Data(count: 256 * 1024 + 1)))
+        let longEdit = try JSONSerialization.data(withJSONObject: ["zooms": Array(repeating: ["start": 0, "end": 1], count: 16000)])
+        XCTAssertGreaterThan(longEdit.count, 256 * 1024)
+        try project.writeLook(longEdit)
+        XCTAssertThrowsError(try project.writeLook(Data(count: LocalProject.maxLookBytes + 1))) { error in
+            XCTAssertEqual(error as? LocalProjectError, .lookTooLarge)
+        }
+        XCTAssertEqual(try Data(contentsOf: project.lookURL), longEdit)
         try project.writeLook(Data(#"{"zoom":1.5}"#.utf8))
         XCTAssertTrue(FileManager.default.fileExists(atPath: project.lookURL.path))
     }

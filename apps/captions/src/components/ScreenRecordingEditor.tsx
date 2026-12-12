@@ -35,7 +35,7 @@ import { clearScreenExportError, startScreenExport, stopScreenExport, useScreenE
 import { cameraFor, editCamera, timing } from "@/lib/screen-edit";
 import { EditingTools, useRecordingJob, workspaceStyle } from "./screen-editor/EditingTools";
 import { useWaveform } from "./screen-editor/useWaveform";
-import { soundTracks, splitSound } from "@/lib/screen-sound";
+import { heardTracks, splitSound } from "@/lib/screen-sound";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { canSaveTransparent, tellRecorder, transparentVideoMade } from "@/lib/mac-record";
 import type { ScreenSource } from "@/lib/screen-source";
@@ -228,20 +228,25 @@ export function ScreenRecordingEditor({
   const player = usePlayer({ url: source.url, cameraUrl: source.cameraUrl, look, events, path, duration: meta.duration, width, height, faces: follower, cursors: cursorImages });
   // a recording filed without its length (one that stopped early) takes it from the file
   const duration = meta.duration > 0 ? meta.duration : player.mediaDuration;
-  const tracks = events && soundTracks(events);
-  const audioTrack = tracks?.voice ?? tracks?.sound ?? null;
-  const audioWave = useWaveform(source,duration,audioTrack);
+  const tracks = events && look && heardTracks(look, events);
+  const audioWave = useWaveform(source, duration, tracks?.voice ?? null, tracks?.sound ?? null);
   const workspaceId = source.workspace ?? currentWorkspace() ?? "local";
   const loaded = useRef<{ events: ScreenEvents; look: Partial<ScreenLook> | null } | null>(null);
+  const [retry, setRetry] = useState(0);
+  const [recovery, setRecovery] = useState<ScreenEvents | null>(null);
 
   useEffect(() => {
     let active=true;
     sourceRef.current
       .load()
-      .then(({ events, look, warning }) => {
+      .then(({ events, look, warning, unreadable }) => {
         if (!active) return;
         if (!events) throw new Error("This recording has no pointer log");
         if (warning) setError(warning);
+        if (unreadable) {
+          setRecovery(events);
+          return;
+        }
         loaded.current = { events, look };
         setEvents(events);
         // a window's recording has black corners: read them from a frame, so they are drawn see-through
@@ -250,7 +255,7 @@ export function ScreenRecordingEditor({
       .catch((e: Error) => active && setError(e.message));
     return ()=>{active=false};
     // the url names the recording; a new source for the same one must not reload and lose edits
-  }, [source.url]);
+  }, [source.url, retry]);
 
   // the look needs the length: read it once both are known
   const lookRef = useRef<ScreenLook | null>(null);
@@ -258,7 +263,7 @@ export function ScreenRecordingEditor({
     if (lookRef.current || !loaded.current || !(duration > 0)) return;
     const { events, look } = loaded.current;
     const base = normalizeLook(look, events, duration);
-    const style = !look && sourceRef.current.study ? workspaceStyle(workspaceId) : undefined;
+    const style = !look && sourceRef.current.study ? workspaceStyle(workspaceId, !!sourceRef.current.cameraUrl) : undefined;
     lookRef.current = style ? reframe(base,style,events,duration) : base;
     setLook(lookRef.current);
   }, [events, duration, workspaceId]);
@@ -268,24 +273,37 @@ export function ScreenRecordingEditor({
   const [, setSteps] = useState(0);
   const unsaved = useRef<ScreenLook | null>(null);
   const saver = useRef(0);
+  const writing = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  // Send writes in order. A receipt for an older edit must never clear a newer one.
+  const flush = useCallback(async () => {
+    window.clearTimeout(saver.current);
+    if (writing.current || !unsaved.current) return;
+    writing.current = true;
+    setSaving(true);
+    try {
+      while (unsaved.current) {
+        const next: ScreenLook = unsaved.current;
+        await sourceRef.current.saveLook(next);
+        if (unsaved.current === next) unsaved.current = null;
+        setSaveError("");
+      }
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : "Could not save this edit.");
+    } finally {
+      writing.current = false;
+      setSaving(false);
+    }
+  }, []);
   const keep = useCallback((next: ScreenLook) => {
     lookRef.current = next;
     setLook(next);
     unsaved.current = next;
     window.clearTimeout(saver.current);
-    saver.current = window.setTimeout(() => {
-      unsaved.current = null;
-      sourceRef.current.saveLook(next);
-    }, 700);
-  }, []);
-  // closing within the wait still saves the last change
-  useEffect(
-    () => () => {
-      window.clearTimeout(saver.current);
-      if (unsaved.current) sourceRef.current.saveLook(unsaved.current);
-    },
-    [],
-  );
+    saver.current = window.setTimeout(flush, 700);
+  }, [flush]);
+  useEffect(() => () => { void flush(); }, [flush]);
   const change = useCallback(
     (patch: Partial<ScreenLook>) => {
       const now = lookRef.current;
@@ -500,7 +518,7 @@ export function ScreenRecordingEditor({
       let blob: Blob | undefined;
       let camera: Blob | undefined;
       try {
-        const render = (seen: ScreenLook, size: { width: number; height: number }, step: string) =>
+        const render = (seen: ScreenLook, size: { width: number; height: number }, step: string, audio = seen) =>
           renderScreenVideo({
             url: src.url,
             cameraUrl: src.cameraUrl ?? undefined,
@@ -508,6 +526,7 @@ export function ScreenRecordingEditor({
             cameraFile: src.cameraFile,
             events: curEvents,
             look: seen,
+            audio,
             faces: curFaces,
             cursors: curCursors,
             ...size,
@@ -519,7 +538,8 @@ export function ScreenRecordingEditor({
           });
         // two files: the voice goes with the camera's, the played sound stays with the screen's (splitSound)
         const split = splitSound(curLook, curEvents);
-        blob = await render(apart ? { ...split.screen, scenes:undefined, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
+        blob = await render(apart ? { ...curLook, scenes: undefined, camera: { ...cam, layout: "hidden" } } : curLook,
+          out, "Exporting", apart ? split.screen : curLook);
         if (signal.aborted) return;
         if (camSize) {
           // never past the camera's own resolution: a 1080p camera at 4K is a bigger file with nothing more in it
@@ -692,6 +712,12 @@ export function ScreenRecordingEditor({
         </div>
       )}
 
+      {saveError && (
+        <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-border bg-background px-4 py-2 text-xs">
+          <p className="flex-1 text-red-600 dark:text-red-400">{saveError} Keep this editor open to retry.</p>
+          <Button size="sm" variant="outline" disabled={saving} onClick={flush}>{saving ? "Saving…" : "Retry save"}</Button>
+        </div>
+      )}
       {shownError && look && (
         <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-border bg-background px-4 py-2 text-xs">
           <p className="max-h-24 min-w-0 flex-1 overflow-y-auto text-red-600 [overflow-wrap:anywhere] dark:text-red-400">{shownError}</p>
@@ -740,7 +766,21 @@ export function ScreenRecordingEditor({
             {(!player.ready || !look) && (
               <div className="absolute inset-0 flex items-center justify-center">
                 {playbackError ? (
-                  <p className="text-sm text-red-400">{playbackError}</p>
+                  <div className="max-w-md space-y-3 text-center text-sm" role="alert">
+                    <p className="text-red-400">{playbackError}</p>
+                    {recovery && <p className="text-zinc-300">Starting fresh opens the original. Your next edit will replace the saved changes.</p>}
+                    <div className="flex justify-center gap-2">
+                      {!look && <Button onClick={() => { setRecovery(null); setError(""); setRetry((n) => n + 1); }}>Retry</Button>}
+                      {recovery && (
+                        <Button variant="outline" onClick={() => {
+                          loaded.current = { events: recovery, look: { ...defaultLook(recovery, duration), keyboard: "off" } };
+                          setEvents(recovery);
+                          setError("");
+                          setRecovery(null);
+                        }}>Start fresh</Button>
+                      )}
+                    </div>
+                  </div>
                 ) : (
                   <Loader2 className="h-6 w-6 animate-spin text-zinc-600" />
                 )}
@@ -772,8 +812,8 @@ export function ScreenRecordingEditor({
 
         {look && events && initial && (
           <Inspector
-            tools={<EditingTools workspace={workspaceId} look={look} events={events} duration={duration} player={player} change={change}
-              wave={audioWave.wave} reading={audioWave.busy} hasSound={audioTrack!==null} canStudy={!!source.study && !!mac && !!mac.study} job={job} />}
+            tools={<EditingTools workspace={workspaceId} hasCamera={!!source.cameraUrl} look={look} events={events} duration={duration} player={player} change={change}
+              wave={audioWave.wave} reading={audioWave.busy} waveError={audioWave.error} canStudy={!!source.study && !!mac && !!mac.study} job={job} />}
             tab={tab}
             onTab={(t) => {
               setTab(t);

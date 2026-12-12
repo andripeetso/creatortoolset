@@ -15,11 +15,11 @@ export type ScreenSource = {
   cameraFile?: Blob;
   name: string;
   workspace?: string | null;
-  study?: (job: "words" | "covers", signal: AbortSignal, progress: (part: number) => void) => Promise<Pick<ScreenEvents, "covers" | "words">>;
+  study?: (job: "words" | "covers", signal: AbortSignal, progress: (part: number) => void, track?: number) => Promise<Pick<ScreenEvents, "covers" | "words" | "wordsTrack">>;
   /** The pointer log and the saved look (null until the look is first saved). */
-  load(): Promise<{ events: ScreenEvents | null; look: Partial<ScreenLook> | null; warning?: string }>;
+  load(): Promise<{ events: ScreenEvents | null; look: Partial<ScreenLook> | null; warning?: string; unreadable?: boolean }>;
   /** Keeps the look. The caller debounces. */
-  saveLook(look: ScreenLook): void;
+  saveLook(look: ScreenLook): void | Promise<void>;
   /** The address of the recording's cursor image `i` (events.cursors), where the recording keeps them (a local recording). */
   cursor?(i: number): string;
   /** Where the face is in the camera file, when it was found before (a local recording); null when not. */
@@ -35,7 +35,52 @@ export function reviewSource(assetId: string, version: ReviewVersion, playUrl?: 
     cameraUrl: null,
     name: version.name,
     load: () => getScreenRecording(assetId, version.n),
-    saveLook: (look) => void saveScreenLook(assetId, version.n, look).catch(() => {}),
+    async saveLook(look) {
+      try {
+        await saveScreenLook(assetId, version.n, look);
+      } catch {
+        throw new Error("Could not save the edits in Review.");
+      }
+    },
+  };
+}
+
+const supportsEditReceipts = () => typeof document !== "undefined" && document.documentElement.dataset.macRecordEdits === "1";
+
+function saveLocalLook(id: string, look: ScreenLook) {
+  const data = JSON.stringify(look);
+  if (!supportsEditReceipts()) {
+    if (new Blob([data]).size > 256 * 1024) throw new Error("Update the Mac app to save a large edit.");
+    return postToApp(`record-look:${id}:${data}`);
+  }
+  const run = crypto.randomUUID();
+  return new Promise<void>((resolve, reject) => {
+    const finish = (saved: boolean) => {
+      window.clearTimeout(timer);
+      window.removeEventListener("mac-record-saved", receive);
+      if (saved) resolve();
+      else reject(new Error("Could not save the edits on this Mac."));
+    };
+    const receive = (event: Event) => {
+      const result = (event as CustomEvent).detail;
+      if (result?.run === run) finish(result.saved === true);
+    };
+    const timer = window.setTimeout(() => finish(false), 15000);
+    window.addEventListener("mac-record-saved", receive);
+    try {
+      postToApp(`record-saveLook:${id}:${run}:${data}`);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function unreadableEdit(events: ScreenEvents) {
+  return {
+    events,
+    look: { keyboard: "off" as const },
+    unreadable: true,
+    warning: "Could not load the saved edits." + (events.keys?.length ? " Key presses are hidden." : ""),
   };
 }
 
@@ -47,7 +92,7 @@ export function localSource(rec: LocalRecording): ScreenSource {
     if (!r.ok) throw new Error("Could not open the analysis");
     const data = await r.json();
     if (!Array.isArray(data?.[job])) throw new Error("Could not read the analysis");
-    return { [job]: data[job] };
+    return job === "words" ? { words: data.words, wordsTrack: data.wordsTrack ?? 0 } : { covers: data.covers };
   };
   const faces = () =>
     fetch(file("camera-faces.json"))
@@ -58,7 +103,8 @@ export function localSource(rec: LocalRecording): ScreenSource {
     cameraUrl: rec.camera ? file("camera.mp4") : null,
     name: rec.name,
     workspace: rec.workspace,
-    study(job, signal, progress) {
+    study(job, signal, progress, track = 0) {
+      if (track !== 0 && !supportsEditReceipts()) return Promise.reject(new Error("Update the Mac app to transcribe computer audio separately."));
       const run = crypto.randomUUID();
       return new Promise((resolve, reject) => {
         const clean = () => {
@@ -90,7 +136,7 @@ export function localSource(rec: LocalRecording): ScreenSource {
         if (signal.aborted) return stop();
         window.addEventListener("mac-record-study", receive);
         signal.addEventListener("abort", stop);
-        postToApp(`record-study:${rec.id}:${job}:${run}`);
+        postToApp(`record-study:${rec.id}:${job}:${run}${track ? ":" + track : ""}`);
       });
     },
     async load() {
@@ -111,7 +157,7 @@ export function localSource(rec: LocalRecording): ScreenSource {
         }
       }
       try {
-        const response = await fetch(file("screen-look.json"));
+        const response = await fetch(file("screen-look.json"), { cache: "no-store" });
         if (response.status === 404) return { events, look: null, warning };
         if (!response.ok) throw new Error();
         const look = (await response.json()) as Partial<ScreenLook> | null;
@@ -138,17 +184,10 @@ export function localSource(rec: LocalRecording): ScreenSource {
         }
         return { events, look, warning };
       } catch {
-        // A saved edit can hide typing. Only a new recording should get the original display by default.
-        if (rec.keys)
-          return {
-            events,
-            look: { keyboard: "off" },
-            warning: "Could not load the saved edits. Key presses are hidden. Reopen the recording to try again.",
-          };
-        return { events, look: null };
+        return unreadableEdit(events);
       }
     },
-    saveLook: (look) => postToApp(`record-look:${rec.id}:${JSON.stringify(look)}`),
+    saveLook: (look) => saveLocalLook(rec.id, look),
     faces,
     cursor: (i) => file(`cursor-${i}.png`),
     findFaces(part) {
@@ -191,11 +230,13 @@ export async function openLocalRecording(rec: LocalRecording): Promise<ScreenSou
         throw new Error("This recording's pointer log is missing");
       });
       const events = JSON.parse(await log.text()) as ScreenEvents;
-      const look = await readLocalFile(file("screen-look.json")).then(
-        async (b) => JSON.parse(await b.text()) as ScreenLook,
-        () => null,
-      );
-      return { events, look };
+      try {
+        const blob = await readLocalFile(file("screen-look.json"));
+        const look = JSON.parse(await blob.text());
+        return look && typeof look === "object" && !Array.isArray(look) ? { events, look } : unreadableEdit(events);
+      } catch (error) {
+        return error instanceof Error && error.message.endsWith(": 404") ? { events, look: null } : unreadableEdit(events);
+      }
     },
     close: () => {
       screen.release();

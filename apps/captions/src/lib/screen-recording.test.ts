@@ -1,5 +1,6 @@
+import { timing } from "./screen-edit";
 import { describe, expect, it } from "vitest";
-import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, pointerPress, trackingOf, shadowOf, smoothPointer, sideRects, trimOf, keptParts, keptBefore, piecesOf, togglePiece, joinAt, type ScreenEvents, type ScreenLook } from "./screen-recording";
+import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, pointerPress, trackingOf, shadowOf, smoothPointer, sideRects, trimOf, keptParts, piecesOf, togglePiece, joinAt, type ScreenEvents, type ScreenLook } from "./screen-recording";
 
 const events: ScreenEvents = {
   v: 1,
@@ -145,7 +146,7 @@ describe("screen recording", () => {
     expect(pieces.map((p) => [p.start, p.end, p.cut])).toEqual([[1, 3, false], [3, 6, false], [6, 10, false]]);
     const cuts = togglePiece(look, pieces[1]);
     expect(keptParts({ ...look, cuts }, 15)).toEqual([{ start: 1, end: 3 }, { start: 6, end: 10 }]);
-    expect(keptBefore(keptParts({ ...look, cuts }, 15), 7)).toBe(3);
+    expect(timing(keptParts({ ...look, cuts }, 15)).outAt(7)).toBe(3);
     const cut = piecesOf({ ...look, cuts }, 15)[1];
     expect(cut.cut).toBe(true);
     expect(togglePiece({ cuts }, cut)).toEqual([]);

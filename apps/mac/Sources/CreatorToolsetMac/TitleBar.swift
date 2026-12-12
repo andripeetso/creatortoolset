@@ -492,7 +492,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macEdit = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // the page shows its Record screen buttons only where this app can record (macOS 15+)
         if Recorder.available {
-            scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macRecord = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macRecord = '1'; document.documentElement.dataset.macRecordEdits = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
             // "record-trash:<id>" throws a recording away without asking: the page asks in its own dialog (mac-record.ts)
             scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macRecordTrash = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }

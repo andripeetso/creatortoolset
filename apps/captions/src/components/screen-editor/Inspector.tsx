@@ -19,7 +19,7 @@ import {
   type Zoom,
 } from "@/lib/screen-recording";
 import { cameraFor, editCamera } from "@/lib/screen-edit";
-import { motions } from "@/lib/screen-motion";
+import { editFocus, motions } from "@/lib/screen-motion";
 import { CameraScenes, KeyHistory, ZoomPoints } from "./Details";
 import { clock, zoomSlot } from "@/lib/screen-timeline";
 import { soundTracks } from "@/lib/screen-sound";
@@ -128,7 +128,7 @@ export function Inspector({
         {shown === "pointer" && hasKeys && <KeyHistory look={look} change={change} player={player} keys={events.keys!} />}
         {shown === "pointer" && hasPointer && <PointerTab look={look} initial={initial} change={change} hasCursors={!!events.cursors?.length} />}
         {shown === "zoom" && (
-          <ZoomTab look={look} change={change} events={events} duration={duration} picked={picked} onPick={onPick} player={player} aim={aim} floor={floor} />
+          <ZoomTab key={picked} look={look} change={change} events={events} duration={duration} picked={picked} onPick={onPick} player={player} aim={aim} floor={floor} />
         )}
         {shown === "sound" && <SoundTab look={look} change={change} events={events} />}
         {shown === "camera" && <CameraScenes look={look} change={change} player={player} />}
@@ -320,6 +320,10 @@ function ZoomTab({
   floor: number;
 }) {
   const zoom = picked !== null ? look.zooms[picked] : undefined;
+  const [selected, setSelected] = useState(0);
+  const active = zoom?.points?.[selected] ? selected : 0;
+  const point = zoom?.points?.[active];
+  const hasPoints = look.zooms.some((z) => z.points?.length);
   // where zooms fill the whole frame none is shallower than what covers it: the slider starts there, and the
   // depths shown are the ones seen
   const least = Math.max(1.2, floor);
@@ -346,7 +350,7 @@ function ZoomTab({
   );
   const trackAll = (mode: Tracking) => change({
     follow: mode === "auto" || mode === "pointer" ? mode : mode === "clicks",
-    zooms: look.zooms.map((z) => ({ ...z, tracking: undefined })),
+    zooms: look.zooms.map((z) => z.points?.length ? z : { ...z, tracking: undefined }),
   });
   const add = () => {
     const slot = zoomSlot(look.zooms, player.time(), duration, "start");
@@ -359,6 +363,8 @@ function ZoomTab({
   };
 
   if (zoom && picked !== null) {
+    const target = point ? { ...zoom, ...point } : zoom;
+    const setTarget = (x: number, y: number) => setZoom(editFocus(zoom, active, { x, y }));
     return (
       <>
         <Group>
@@ -370,33 +376,42 @@ function ZoomTab({
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
+          {point && (
+            <p className="text-xs text-zinc-400">
+              Editing the keyframe at {clock(point.t, true)}. Changing tracking removes this zoom’s keyframes.
+            </p>
+          )}
           {least < 4 && (
-            <SliderRow label="Depth" value={depth(zoom)} min={least} max={4} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(scale) => setZoom({ scale })} />
+            <SliderRow label="Depth" value={depth(target)} min={least} max={4} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(scale) => setZoom(editFocus(zoom, active, { scale }))} />
           )}
           {tracking(trackingOf(look, zoom), (mode) => setZoom({ tracking: mode, points: undefined }))}
-          <ZoomPoints key={picked} zoom={zoom} player={player} change={setZoom} aim={aim} />
-          <AimPad look={look} zoom={zoom} player={player} fixed={!hasPointer || trackingOf(look, zoom) === "fixed"} onAim={(x, y) => setZoom({ x, y, tracking: "fixed" })} />
+          <ZoomPoints zoom={zoom} player={player} change={setZoom} aim={aim} selected={active} setSelected={setSelected} />
+          <AimPad look={look} zoom={target} player={player} fixed={!hasPointer || trackingOf(look, zoom) === "fixed"} onAim={setTarget} />
           {(events.moves.length > 0 || events.clicks.length > 0) && (
             <PanelButton
               onClick={() => {
                 const at = aim(player.time());
-                setZoom({ x: at.x, y: at.y, tracking: "fixed" });
+                setTarget(at.x, at.y);
               }}
               title="Look where the pointer is at the playhead"
             >
-              <Crosshair /> Fix on the pointer here
+              <Crosshair /> {point ? "Aim this keyframe at the pointer" : "Fix on the pointer here"}
             </PanelButton>
           )}
         </Group>
         <EveryZoom look={look} change={change}>
-          {hasPointer && look.zooms.length > 1 && (
-            <PanelButton onClick={() => trackAll(trackingOf(look, zoom))}>Use this tracking for every zoom</PanelButton>
+          {hasPointer && look.zooms.some((z) => z !== zoom && !z.points?.length) && (
+            <PanelButton onClick={() => trackAll(trackingOf(look, zoom))}>
+              {hasPoints ? "Apply tracking to zooms without keyframes" : "Use this tracking for every zoom"}
+            </PanelButton>
           )}
         </EveryZoom>
         <Group>
           {look.zooms.length > 1 && (
-            <PanelButton onClick={() => change({ zooms: look.zooms.map((z) => ({ ...z, scale: zoom.scale, generated:false })) })}>
-              Use {depth(zoom).toFixed(1)}× for every zoom
+            <PanelButton onClick={() => change({ zooms: look.zooms.map((z) => ({
+              ...z, scale: target.scale, generated: false, points: z.points?.map((p) => ({ ...p, scale: target.scale })),
+            })) })}>
+              Use {depth(target).toFixed(1)}× for every zoom{hasPoints ? " and keyframe" : ""}
             </PanelButton>
           )}
           <PanelButton
@@ -433,7 +448,10 @@ function ZoomTab({
       </Group>
       {look.zooms.length > 0 && (
         <>
-          <EveryZoom look={look} change={change}>{tracking(trackingOf(look), trackAll)}</EveryZoom>
+          <EveryZoom look={look} change={change}>
+            {tracking(trackingOf(look), trackAll)}
+            {hasPoints && <p className="text-xs text-zinc-400">Tracking applies to zooms without keyframes.</p>}
+          </EveryZoom>
           <Group title="Zooms">
             <PanelButton
               tone="danger"

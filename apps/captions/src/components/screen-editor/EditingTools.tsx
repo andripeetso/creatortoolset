@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Captions, ScanText, X } from "lucide-react";
 import { clock } from "@/lib/screen-timeline";
-import { keptParts, planZooms, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
-import { pauses, quietTyping, sentences, styleOf, typingParts, type Area } from "@/lib/screen-edit";
+import { keptParts, remainingParts, planZooms, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
+import { heardTracks } from "@/lib/screen-sound";
+import { audibleWords, pauses, quietTyping, sentences, styleOf, typingParts, type Area } from "@/lib/screen-edit";
 import { downloadText, slugFilename } from "@/lib/download";
 import type { ScreenSource } from "@/lib/screen-source";
 import type { Player } from "./usePlayer";
@@ -13,6 +14,7 @@ type Edit = (patch: Partial<ScreenLook>) => void;
 type Run = "words" | "covers" | "clean" | "guide";
 type Props = {
   workspace: string;
+  hasCamera: boolean;
   look: ScreenLook;
   events: ScreenEvents;
   duration: number;
@@ -21,7 +23,7 @@ type Props = {
   wave: number[];
   reading: boolean;
   canStudy: boolean;
-  hasSound: boolean;
+  waveError?: boolean;
   job: ReturnType<typeof useRecordingJob>;
 };
 const styleKey = (workspace: string) => "screen-recording-styles:" + workspace;
@@ -35,14 +37,22 @@ function readBook(workspace: string): StyleBook {
   }
   return { names: {} };
 }
-export function workspaceStyle(workspace: string) {
-  const book = readBook(workspace);
-  return book.selected ? book.names[book.selected] : undefined;
+function styleForTake(style: Partial<ScreenLook>, hasCamera: boolean) {
+  return hasCamera ? style : { ...style, camera: undefined };
 }
 
-function addGaps(look: ScreenLook, gaps: { start: number; end: number }[]) {
-  const cuts = look.cuts ?? [];
-  return [...cuts, ...gaps.filter((g) => !cuts.some((c) => c.start <= g.start && c.end >= g.end))];
+export function workspaceStyle(workspace: string, hasCamera: boolean) {
+  const book = readBook(workspace);
+  const style = book.selected && book.names[book.selected];
+  return style ? styleForTake(style, hasCamera) : undefined;
+}
+
+function availableGaps(look: ScreenLook, duration: number, events: ScreenEvents, wave: number[]) {
+  const parts = keptParts(look, duration);
+  const gaps = pauses(wave, { ...events, words: audibleWords(events, look), markers: look.markers ?? events.markers })
+    .filter((g) => parts.some((p) => p.start < g.end && p.end > g.start));
+  const cuts = [...(look.cuts ?? []), ...gaps];
+  return remainingParts({ trim: look.trim, cuts }, duration).length ? gaps : [];
 }
 
 /** Stay mounted while changing inspector tabs. A late answer must never undo newer cuts. */
@@ -61,9 +71,11 @@ export function useRecordingJob(
     },
     [source.url],
   );
-  const run = async (name: Run, props: Pick<Props, "look" | "events" | "wave" | "duration" | "hasSound" | "canStudy">) => {
+  const run = async (name: Run, props: Pick<Props, "look" | "events" | "wave" | "duration" | "waveError" | "canStudy">) => {
     if (abort.current) return;
-    const { look, events, wave, duration, hasSound, canStudy } = props;
+    const { look, events, wave, duration, waveError, canStudy } = props;
+    const tracks = heardTracks(look, events);
+    const track = tracks.voice ?? tracks.sound;
     const control = new AbortController();
     const { signal } = control;
     abort.current = control;
@@ -82,9 +94,9 @@ export function useRecordingJob(
       const patch: Partial<ScreenLook> = {};
       let data: Partial<ScreenEvents> = {};
       let warning = "";
-      if (name === "covers" || name === "words" || (name === "clean" && canStudy && hasSound && !events.words?.length)) {
+      if (name === "covers" || name === "words" || (name === "clean" && canStudy && track !== null && !audibleWords(events, look)?.length)) {
         try {
-          data = await source.study!(name === "covers" ? "covers" : "words", signal, report);
+          data = await source.study!(name === "covers" ? "covers" : "words", signal, report, name === "covers" ? 0 : track ?? 0);
           if (data.words) {
             patch.transcriptReady = true;
             patch.captions = !!data.words.length;
@@ -104,10 +116,14 @@ export function useRecordingJob(
       if (signal.aborted) return;
       if (name === "clean") {
         const current = latest.current ?? look;
-        const input = { ...events, ...data, markers: current.markers ?? events.markers };
-        const gaps = pauses(wave, input);
-        patch.cuts = addGaps(current, gaps);
-        patch.speeds = quietTyping(input, wave, 3);
+        if (look.voice !== current.voice || look.sound !== current.sound) {
+          throw new Error("The audio selection changed. Run cleanup again with the new sound settings.");
+        }
+        const input = { ...events, ...data };
+        input.words = audibleWords(input, current);
+        const gaps = availableGaps(current, duration, input, wave);
+        patch.cuts = [...(current.cuts ?? []), ...gaps];
+        if (!waveError) patch.speeds = quietTyping(input, track === null ? null : wave, 3);
         patch.voicePolish = true;
         patch.autoFrame = true;
         patch.follow = "auto";
@@ -115,7 +131,7 @@ export function useRecordingJob(
         patch.stabilize = true;
         patch.zooms = planZooms(input, duration, { ...current, cuts: patch.cuts });
         if (input.words?.length) patch.captions = true;
-        warning = `${gaps.length} pauses shortened · ${patch.speeds.length} typing runs sped up` + (warning ? " · " + warning : "");
+        warning = `${gaps.length} pauses shortened · ${patch.speeds?.length ?? 0} typing runs sped up` + (warning ? " · " + warning : "");
       }
       update(data, patch);
       setNotice(warning);
@@ -132,7 +148,7 @@ export function useRecordingJob(
 }
 
 const item = "flex items-center gap-2 rounded-lg bg-zinc-900 px-2.5 py-2 text-xs text-zinc-300";
-function Styles({ look, workspace, change }: Props) {
+function Styles({ look, workspace, change, hasCamera }: Props) {
   const [book, setBook] = useState(() => readBook(workspace));
   const [name, setName] = useState("");
   const [error, setError] = useState(false);
@@ -169,7 +185,7 @@ function Styles({ look, workspace, change }: Props) {
       </div>
       {Object.entries(book.names).map(([id, style]) => (
         <div key={id} className={item}>
-          <button className="min-w-0 flex-1 truncate text-left" title="Apply style" onClick={() => change(style)}>
+          <button className="min-w-0 flex-1 truncate text-left" title="Apply style" onClick={() => change(styleForTake(style, hasCamera))}>
             {id}
           </button>
           <button
@@ -334,7 +350,8 @@ function Areas({ look, player, duration, change }: Props) {
 }
 
 function Transcript({ events, look, change, player, duration }: Props) {
-  const lines = useMemo(() => sentences(events.words ?? []), [events.words]);
+  const words = audibleWords(events, look);
+  const lines = useMemo(() => sentences(words ?? []), [words]);
   if (!lines.length) return null;
   const parts = keptParts(look, duration);
   return (
@@ -362,6 +379,7 @@ function Transcript({ events, look, change, player, duration }: Props) {
       <div className="max-h-80 space-y-2 overflow-y-auto">
         {lines.map((line, i) => {
           const cut = !parts.some((p) => line.start >= p.start && line.start < p.end);
+          const last = parts.every((p) => line.start - p.start <= 0.01 && p.end - line.end <= 0.01);
           const mine = (look.cuts ?? []).some((p) => p.start === line.start && p.end === line.end);
           return (
             <div className={item} key={i}>
@@ -378,7 +396,8 @@ function Transcript({ events, look, change, player, duration }: Props) {
               </button>
               <button
                 type="button"
-                disabled={cut && !mine}
+                disabled={(cut || last) && !mine}
+                title={last && !mine ? "Keep at least one section of the recording" : undefined}
                 className="text-violet-300 disabled:opacity-40"
                 onClick={() => {
                   const cuts = look.cuts ?? [];
@@ -400,15 +419,14 @@ function Transcript({ events, look, change, player, duration }: Props) {
 }
 
 export function EditingTools(props: Props) {
-  const { look, change, player, job, events, wave, canStudy, hasSound, reading } = props;
+  const { look, change, player, job, events, wave, canStudy, waveError, reading } = props;
+  const tracks = heardTracks(look, events);
+  const hasSound = (tracks.voice ?? tracks.sound) !== null;
   const [tab, setTab] = useState<"clean" | "details" | "words" | "style">("clean");
   const runs = useMemo(() => typingParts(events.keys ?? []), [events.keys]);
   const gaps = useMemo(
-    () =>
-      pauses(wave, { ...events, markers: look.markers ?? events.markers }).filter(
-        (g) => !look.cuts?.some((c) => c.start <= g.start && c.end >= g.end),
-      ),
-    [wave, events, look.markers, look.cuts],
+    () => availableGaps(look, props.duration, events, wave),
+    [wave, events, look, props.duration],
   );
   const act = (name: Run) => void job.run(name, props);
   return (
@@ -424,6 +442,7 @@ export function EditingTools(props: Props) {
           { id: "style", label: "Styles" },
         ]}
       />
+      {waveError && <p role="status" className="text-xs text-amber-300">Could not read all enabled audio. Cleanup will leave pauses and typing speed unchanged.</p>}
       {job.progress ? (
         <PanelButton onClick={job.stop}>
           Stop {{ words: "transcribing", covers: "scanning", clean: "cleanup", guide: "making guide" }[job.progress.name]}{" "}
@@ -449,7 +468,7 @@ export function EditingTools(props: Props) {
               )
             )}
             <p className="text-xs text-zinc-400">
-              Frame clicks and keep the camera clear of the action{hasSound ? ", with shorter pauses and enhanced speech" : ""}
+              Frame clicks and keep the camera clear of the action{hasSound && !waveError ? ", with shorter pauses and enhanced speech" : ""}
               {canStudy && hasSound ? " and captions" : ""}.
             </p>
             <PanelButton
@@ -473,7 +492,7 @@ export function EditingTools(props: Props) {
             )}
           </Group>
           {gaps.length > 0 && (
-            <PanelButton onClick={() => change({ cuts: addGaps(look, gaps) })}>
+            <PanelButton onClick={() => change({ cuts: [...(look.cuts ?? []), ...gaps] })}>
               Shorten {gaps.length} quiet {gaps.length === 1 ? "pause" : "pauses"}
             </PanelButton>
           )}
@@ -526,7 +545,7 @@ export function EditingTools(props: Props) {
               Transcribe on this Mac
             </PanelButton>
           )}
-          {!hasSound && <p className="text-xs text-zinc-400">No recorded audio</p>}
+          {!hasSound && <p className="text-xs text-zinc-400">No audio is enabled.</p>}
           {hasSound && !canStudy && !events.words && (
             <p className="text-xs text-zinc-400">Open a local recording in the latest Mac app to transcribe.</p>
           )}

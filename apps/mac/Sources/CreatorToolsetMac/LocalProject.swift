@@ -105,9 +105,10 @@ struct LocalProject {
         }
     }
 
-    /// Saves the editor's look. Must be JSON and at most 256 KB.
+    /// Match Review's recording limit. A long take can have thousands of zooms and cuts.
+    static let maxLookBytes = 32 * 1024 * 1024
     func writeLook(_ data: Data) throws {
-        guard data.count <= 256 * 1024 else { throw LocalProjectError.lookTooLarge }
+        guard data.count <= Self.maxLookBytes else { throw LocalProjectError.lookTooLarge }
         guard (try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)) != nil else {
             throw LocalProjectError.lookNotJSON
         }

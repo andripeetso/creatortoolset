@@ -1,11 +1,12 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { clock } from "@/lib/screen-timeline";
-import { exportBitrate, type ExportQuality } from "@/lib/screen-export";
+import { exportBitrate, screenAudioCodec, type ExportQuality } from "@/lib/screen-export";
 import { heardTracks } from "@/lib/screen-sound";
-import { outputSize, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
+import { cameraFor } from "@/lib/screen-edit";
+import { keptParts, outputSize, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
 
 type Size = { width: number; height: number };
 type Way = { label: string; title?: string; run: () => void };
@@ -81,6 +82,17 @@ const SHAPE_NAMES: Record<ScreenLook["shape"], string> = { source: "as recorded"
 const CAMERA_NAMES = { bubble: "bubble", side: "beside", split: "split", only: "alone", hidden: "hidden" } as const;
 const field =
   "h-8 rounded-md border border-zinc-800 bg-zinc-900 px-2 text-xs tabular-nums text-zinc-100 outline-none focus:border-zinc-500 disabled:opacity-50";
+
+export function cameraSummary(look: ScreenLook, duration: number) {
+  const layouts = new Set<string>();
+  for (const part of keptParts(look, duration)) {
+    layouts.add(CAMERA_NAMES[cameraFor(look, part.start)?.layout ?? "bubble"]);
+    for (const scene of look.scenes ?? []) {
+      if (scene.t > part.start && scene.t < part.end) layouts.add(CAMERA_NAMES[scene.camera.layout]);
+    }
+  }
+  return layouts.size > 1 ? "Multiple camera layouts" : `camera ${[...layouts][0]}`;
+}
 
 function Row({ label, title, children }: { label: string; title?: string; children: ReactNode }) {
   return (
@@ -195,6 +207,13 @@ export function ExportDialog({
         : heard.sound !== null
           ? "Mac sound"
           : null;
+  const [codec, setCodec] = useState<"aac" | "opus" | null>();
+  useEffect(() => {
+    if (!sound) return;
+    let active = true;
+    void screenAudioCodec().catch(() => null).then((result) => { if (active) setCodec(result); });
+    return () => { active = false; };
+  }, [sound]);
   const bitrate = exportBitrate(size.width, size.height, settings.fps, settings.quality, settings.mbps);
   // variable bit rate: a screen that stands still comes out well under this
   const mb = Math.max(1, Math.round((bitrate * length) / 8 / 1e6));
@@ -202,7 +221,7 @@ export function ExportDialog({
   const summary = [
     trimmed ? `${clock(length, true)} of ${clock(whole, true)}` : clock(length, true),
     custom ? "custom frame" : `shape ${SHAPE_NAMES[look.shape]}`,
-    ...(hasCamera ? [separate ? "camera as its own file" : `camera ${CAMERA_NAMES[look.camera?.layout ?? "bubble"]}`] : []),
+    ...(hasCamera ? [separate ? "camera as its own file" : cameraSummary(look, whole)] : []),
     ...(clear ? [] : [separate ? `two files, the first up to about ${mb} MB` : `up to about ${mb} MB`]),
   ];
   return (
@@ -328,7 +347,8 @@ export function ExportDialog({
         <section className="space-y-2.5">
           <h3 className="border-b border-zinc-800 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Audio</h3>
           <Row label="Codec">
-            <Fixed>{sound ? "AAC, 48 kHz, stereo" : "No sound"}</Fixed>
+            <Fixed>{!sound ? "No sound" : codec === undefined ? "Checking audio…" : !codec ? "Audio encoding unavailable" :
+              `${codec === "aac" ? "AAC" : "Opus"}, 48 kHz, stereo`}</Fixed>
           </Row>
           {sound && (
             <Row label="Tracks">

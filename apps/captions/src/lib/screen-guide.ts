@@ -1,6 +1,7 @@
 import { ALL_FORMATS, BlobSource, Input, UrlSource, VideoSampleSink } from "mediabunny";
 import { drawFrame, drags, keptParts, pointerPath, type ScreenEvents, type ScreenLook } from "./screen-recording";
-import { timing } from "./screen-edit";
+import { audibleWords, cameraFor, timing } from "./screen-edit";
+import { inSpan } from "./screen-motion";
 import { clock } from "./screen-timeline";
 import type { ScreenSource } from "./screen-source";
 
@@ -8,28 +9,40 @@ export function guideSteps(events: ScreenEvents, look: ScreenLook, duration: num
   const kept = keptParts(look, duration);
   const { outAt } = timing(kept, look.speeds);
   const hidden = new Set(look.hiddenKeys);
-  const releases = new Map(drags(events.clicks, events.releases ?? []));
-  const ups = new Map(events.releases?.map((p) => [p[0], p]));
-  const presses = events.clicks.flatMap(([t, x, y], i) => {
-    if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return [];
-    const prev = events.clicks[i - 1];
-    const twice = prev && t - prev[0] < 0.4 && Math.hypot(x - prev[1], y - prev[2]) < 0.012;
-    const up = ups.get(releases.get(t) ?? -1);
-    const drag = up && Math.hypot(up[1] - x, up[2] - y) > 0.03;
-    const title = events.rightClicks?.some((p) => p[0] === t)
-      ? "Right-click the marked control"
-      : drag
-        ? "Drag from the marked point"
-        : twice
-          ? "Double-click the marked control"
-          : "Click the marked control";
-    return [{ t, title }];
-  });
+  const words = look.captions ? audibleWords(events, look) : undefined;
   const steps: { t: number; title: string; description: string; shot: number; at: number }[] = [];
-  for (const part of kept) {
+  // Clip both the screenshot delay and narration at every transition to a hidden desktop.
+  const visible = kept.flatMap(({ start, end }) => {
+    const spans = [];
+    let from: number | null = cameraFor(look, start)?.layout === "only" ? null : start;
+    for (const scene of look.scenes ?? []) {
+      if (scene.t <= start || scene.t >= end) continue;
+      if (scene.camera.layout === "only") {
+        if (from !== null) spans.push({ start: from, end: scene.t });
+        from = null;
+      } else from ??= scene.t;
+    }
+    if (from !== null) spans.push({ start: from, end });
+    return spans;
+  });
+  for (const part of visible) {
     const inside = (t: number) => part.start <= t && t < part.end;
+    const clicks = inSpan(events.clicks, part).filter(([, x, y]) => x >= 0 && x <= 1 && y >= 0 && y <= 1);
+    const releases = inSpan(events.releases ?? [], part);
+    const ends = new Map(drags(clicks, releases));
+    const ups = new Map(releases.map((p) => [p[0], p]));
+    const presses = clicks.map(([t, x, y], i) => {
+      const prev = clicks[i - 1];
+      const twice = prev && t - prev[0] < 0.4 && Math.hypot(x - prev[1], y - prev[2]) < 0.012;
+      const up = ups.get(ends.get(t) ?? -1);
+      const drag = up && Math.hypot(up[1] - x, up[2] - y) > 0.03;
+      const title = events.rightClicks?.some((p) => p[0] === t)
+        ? "Right-click the marked control"
+        : drag ? "Drag from the marked point" : twice ? "Double-click the marked control" : "Click the marked control";
+      return { t, title };
+    });
     const actions = [
-      ...presses.filter((p) => inside(p.t)),
+      ...presses,
       ...(events.keys ?? []).flatMap((k, i) =>
         !k.typing && look.keyboard !== "off" && !hidden.has(i) && inside(k.t) ? [{ t: k.t, title: "Press " + k.label }] : [],
       ),
@@ -40,8 +53,8 @@ export function guideSteps(events: ScreenEvents, look: ScreenLook, duration: num
       const { t, title } = action;
       const end = Math.min(part.end, actions[i + 1]?.t ?? Infinity, t + 4);
       const description =
-        events.words
-          ?.filter((w) => w.start >= t && w.start < end)
+        words
+          ?.filter((w) => w.start >= t && w.start < end && w.end <= part.end)
           .map((w) => w.text)
           .join(" ") ?? "";
       steps.push({ t, title, description, at: outAt(t), shot: Math.min(t + 0.115, (t + end) / 2) });
@@ -63,7 +76,7 @@ export async function makeScreenGuide(
   progress: (part: number) => void,
 ) {
   const steps = guideSteps(events, look, duration);
-  if (!steps.length) throw new Error("Add a marker or include a click to make a guide.");
+  if (!steps.length) throw new Error("Add a marker or click in a section where the screen is visible.");
   const input = new Input({ source: source.file ? new BlobSource(source.file) : new UrlSource(source.url), formats: ALL_FORMATS });
   try {
     const track = await input.getPrimaryVideoTrack();

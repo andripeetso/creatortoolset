@@ -73,6 +73,20 @@ const up = async (name: string, projectId?: string, bytes = Buffer.from(name)) =
 const patch = (body: unknown) => ({ ...json(body), method: "PATCH" });
 
 describe("review", () => {
+  it("loads a large screen edit and distinguishes an unreadable look from the first open", async () => {
+    const asset = await up("Demo.mp4");
+    const url = `/assets/${asset.id}/v/1/screen`;
+    const put = (part: string, body: unknown) => app.request(`${url}/${part}`, { ...json(body), method: "PUT" });
+    expect((await put("events", { width: 640, height: 360, moves: [], clicks: [] })).ok).toBe(true);
+    expect((await read(app.request(url))).look).toBeNull();
+    const look = { zooms: Array.from({ length: 5000 }, (_, i) => ({ start: i * 3, end: i * 3 + 2, x: 0.1, y: 0.5, scale: 2, generated: true })) };
+    expect(Buffer.byteLength(JSON.stringify(look))).toBeGreaterThan(256 * 1024);
+    expect((await put("look", look)).ok).toBe(true);
+    expect((await read(app.request(url))).look.zooms).toHaveLength(5000);
+    writeFileSync(path.join(dataDir, "review", asset.id, "v1", "screen-look.json"), "null");
+    expect((await app.request(url)).status).toBe(500);
+  });
+
   it("keeps a type the uploader named only as footage, and sends a stored file so it never runs as a page", async () => {
     const bytes = Buffer.from("<script>alert(document.cookie)</script>");
     const init = await read(app.request("/uploads", json({ name: "Clip.mov", mime: "text/html", size: bytes.length })));

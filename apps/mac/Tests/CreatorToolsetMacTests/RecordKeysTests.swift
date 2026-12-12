@@ -57,6 +57,7 @@ final class RecordKeysTests: XCTestCase {
         let target = info(12, rect), other = info(13, rect.offsetBy(dx: 1000, dy: 0))
         for focus in [window, area] {
             XCTAssertTrue(focus.includes(pid: 9, windows: [target, other], typing: true))
+            XCTAssertFalse(focus.includes(pid: 9, windows: [target, other], typing: true, protectedField: true))
             XCTAssertFalse(focus.includes(pid: 9, windows: [other, target], typing: true))
             XCTAssertFalse(focus.includes(pid: 10, windows: [target], typing: true))
         }
@@ -64,6 +65,9 @@ final class RecordKeysTests: XCTestCase {
         XCTAssertFalse(area.includes(pid: 9, windows: [sliver], typing: true) { CGRect(x: 10, y: 5, width: 100, height: 20) })
         let partial = info(13, rect.offsetBy(dx: 400, dy: 0))
         XCTAssertFalse(area.includes(pid: 9, windows: [partial], typing: true))
+        XCTAssertFalse(area.includes(pid: 9, windows: [partial], typing: true, protectedField: true) {
+            CGRect(x: -100, y: 5, width: 100, height: 20)
+        })
         XCTAssertFalse(area.includes(pid: 9, windows: [partial], typing: true) { CGRect(x: -99, y: 5, width: 100, height: 20) })
         XCTAssertTrue(area.includes(pid: 9, windows: [partial], typing: true) { CGRect(x: -100, y: 5, width: 100, height: 20) })
         XCTAssertTrue(area.includes(pid: 9, windows: [partial], typing: false))

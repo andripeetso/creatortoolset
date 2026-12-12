@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  defaultCamera,
   defaultLook,
+  drawFrame,
+  keptParts,
   layout,
   normalizeLook,
   outputSize,
@@ -9,8 +12,8 @@ import {
   type ScreenEvents,
   type ScreenLook,
 } from "./screen-recording";
-import { cameraFor, pauses, quietTyping, sentences, styleOf, timing, typingParts } from "./screen-edit";
-import { clearCorner, endingPoint, focusAt, stabilizePath } from "./screen-motion";
+import { addWaveBlock, audibleWords, cameraFor, pauses, quietTyping, sentences, styleOf, timing, typingParts } from "./screen-edit";
+import { clearCorner, editFocus, endingPoint, focusAt, stabilizePath } from "./screen-motion";
 import { inputLabel } from "./screen-overlays";
 import { guideSteps } from "./screen-guide";
 import { visibleKeys } from "./screen-keys";
@@ -116,6 +119,97 @@ describe("automatic camera", () => {
   });
 });
 describe("screen editing", () => {
+  it("never brings back earlier cuts when the last phrase is removed", () => {
+    const look = { ...defaultLook(empty, 12), trim: { start: 2, end: 10 }, cuts: [{ start: 2, end: 6 }] };
+    for (const start of [6, 6.009, 6.01, 6.011]) {
+      const next = reframe(look, { cuts: [...look.cuts, { start, end: 10 }] }, empty, 12);
+      expect(keptParts(next, 12)).toEqual([{ start: 6, end: start > 6.01 ? start : 10 }]);
+    }
+  });
+
+  it("protects a slow demonstration at both capture rates and a stationary drag", () => {
+    const wave = [...Array(20).fill(0.2), ...Array(60).fill(0), ...Array(20).fill(0.2)];
+    for (const fps of [30, 60]) {
+      const moves = Array.from({ length: 3 * fps + 1 }, (_, i) => at(1 + i / fps, 0.05 + 0.9 * i / (3 * fps)));
+      expect(pauses(wave, { ...empty, moves })).toEqual([]);
+    }
+    expect(pauses(wave, { ...empty, clicks: [at(0.7, 0.2)], releases: [at(4.2, 0.2)] })).toEqual([]);
+  });
+
+  it("keeps system sound under a silent mic and avoids speeding up unverified audio", () => {
+    const wave: number[] = [];
+    const mic = new Float32Array(100).fill(0.25);
+    mic.fill(0, 20, 80);
+    addWaveBlock(wave, 0, [mic], 20);
+    expect(pauses(wave, empty)).toHaveLength(1);
+    addWaveBlock(wave, 0, [new Float32Array(100).fill(0.2)], 20);
+    expect(pauses(wave, empty)).toEqual([]);
+    expect(quietTyping({ ...empty, keys }, wave, 3)).toEqual([]);
+    expect(quietTyping({ ...empty, keys }, [], 3)).toEqual([]);
+    expect(quietTyping({ ...empty, keys }, Array(50).fill(0), 3)).toEqual([]);
+  });
+
+  it("preserves original key indices across shortcuts in a typing run", () => {
+    const events = [...keys.slice(0, 3), { t: 2.5, typing: false, label: "⌘K" }, ...keys.slice(3)];
+    expect(typingParts(events)[0].indices).toEqual([0, 1, 2, 4, 5, 6, 7, 8]);
+  });
+
+  it("keeps guide steps and their screenshots outside camera-only scenes", () => {
+    const events = { ...empty, clicks: [at(1.98, 0.2), at(2.1, 0.4), at(3, 0.4)], markers: [2.6] };
+    const look = { ...defaultLook(events, 6), scenes: [
+      { t: 2, camera: { ...defaultCamera(), layout: "only" as const } },
+      { t: 3, camera: defaultCamera() },
+    ] };
+    const steps = guideSteps(events, look, 6);
+    expect(steps.map((step) => step.t)).toEqual([1.98, 3]);
+    expect(steps[0].shot).toBeLessThan(2);
+    expect(guideSteps(events, { ...look, scenes: [], camera: { ...defaultCamera(), layout: "only" } }, 6)).toEqual([]);
+  });
+
+  it("keeps disabled captions, muted speech and discarded clicks out of guides", () => {
+    const events = { ...empty, audio: ["mic", "system"], clicks: [at(1.9, 0.2), at(2.1, 0.2)],
+      words: [{ start: 2.3, end: 2.7, text: "Speech" }] };
+    const look = { ...defaultLook(events, 6), trim: { start: 2, end: 6 }, captions: true };
+    expect(guideSteps(events, look, 6)[0]).toMatchObject({ title: "Click the marked control", description: "Speech" });
+    expect(guideSteps(events, { ...look, captions: false }, 6)[0].description).toBe("");
+    expect(guideSteps(events, { ...look, voice: false }, 6)[0].description).toBe("");
+    expect(audibleWords({ ...events, wordsTrack: 1 }, { ...look, voice: false })).toEqual(events.words);
+    expect(audibleWords({ ...events, wordsTrack: 1 }, { ...look, sound: false })).toBeUndefined();
+  });
+
+  it.each(["hold", "loop"] as const)("keeps a %s ending inside the vertical crop", (ending) => {
+    const ev = { ...empty, moves: [at(0, 0.15), at(4.3, 0.15), at(4.5, 0.5), at(4.75, 0.92), at(4.97, 0.92)] };
+    const crop = frame(ev, { ...defaultLook(ev, 5), shape: "9:16", fill: true, ending }, 4.96);
+    expect(crop.x).toBeLessThan(1920 * 0.15);
+    expect(crop.x + crop.w).toBeGreaterThan(1920 * 0.2);
+  });
+
+  it("edits the selected keyframe, leaving the other targets alone", () => {
+    const z = { start: 0, end: 5, x: 0.1, y: 0.5, scale: 2, points: [
+      { t: 1, x: 0.1, y: 0.5, scale: 2 }, { t: 2, x: 0.2, y: 0.5, scale: 2 },
+    ] };
+    const next = { ...z, ...editFocus(z, 1, { x: 0.9, y: 0.4, scale: 3 }) };
+    expect(focusAt(next, 1)).toMatchObject(z.points[0]);
+    expect(focusAt(next, 2)).toMatchObject({ x: 0.9, y: 0.4, scale: 3 });
+  });
+
+  it("shows scrolling after idle and keeps a missing camera frame off the desktop", () => {
+    const events: ScreenEvents = { ...empty, moves: [at(0, 0.3)], scrolls: [[3, 0.3, 0.5, 0, -4]] };
+    const ops: string[] = [];
+    const ctx = new Proxy({
+      canvas: { width: 640, height: 360 }, measureText: () => ({ width: 40 }),
+      drawImage: () => ops.push("desktop"), fillText: (s: string) => ops.push(s),
+    }, { get: (o, k) => Reflect.get(o, k) ?? (() => {}) }) as unknown as CanvasRenderingContext2D;
+    const paint = (look: ScreenLook) => drawFrame(ctx, {} as CanvasImageSource, 1920, 1080, 3.11,
+      { ...look, background: "none", shadow: false }, pointerPath(events), [], null, { pointer: { events } });
+    const look = defaultLook(events, 6);
+    paint(look);
+    expect(ops).toContain("Scroll ↓");
+    ops.length = 0;
+    paint({ ...look, camera: { ...defaultCamera(), layout: "only" } });
+    expect(ops).toEqual([]);
+  });
+
   it("uses the same clock for cuts, speed changes and guide timestamps", () => {
     const map = timing(
       [
@@ -130,8 +224,9 @@ describe("screen editing", () => {
   it("identifies sustained typing and protects narration and clicks from automatic shortening", () => {
     const ev = { ...empty, keys };
     expect(typingParts(keys)).toHaveLength(1);
-    expect(quietTyping(ev, [], 3)).toHaveLength(1);
-    expect(quietTyping({ ...ev, words: [{ start: 1, end: 3, text: "Here" }] }, [], 3)).toHaveLength(0);
+    expect(quietTyping(ev, null, 3)).toHaveLength(1);
+    expect(quietTyping(ev, Array(100).fill(0), 3)).toHaveLength(1);
+    expect(quietTyping({ ...ev, words: [{ start: 1, end: 3, text: "Here" }] }, Array(100).fill(0), 3)).toHaveLength(0);
     const wave = [0.32, ...Array(64).fill(0), 0.32];
     expect(pauses(wave, empty)).toHaveLength(1);
     expect(pauses(wave, { ...ev, clicks: [at(1, 0.2)] })).toHaveLength(0);

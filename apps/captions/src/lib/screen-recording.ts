@@ -3,9 +3,9 @@
 // rounded corners and a shadow, in any frame shape. One drawFrame for the live preview and for the export, so what
 // you see is what you get.
 
-import { cameraFor, normalizeEdits, type Cover, type Word, type Edits } from "./screen-edit";
+import { audibleWords, cameraFor, normalizeEdits, type Cover, type Word, type Edits } from "./screen-edit";
 import { drawAreas, drawInputLabel, drawWords, inputLabel } from "./screen-overlays";
-import { clearCorner, ease, endingPoint, focusAt, inSpan, stabilizePath, steadyPath, type FocusPoint, type MotionStyle } from "./screen-motion";
+import { clearCorner, drags, ease, endingPoint, focusAt, inSpan, stabilizePath, steadyPath, type FocusPoint, type MotionStyle } from "./screen-motion";
 import { drawKeys, type KeyBadge, type KeyStyle } from "./screen-keys";
 
 /** The pointer log beside the video: seconds from the first frame, positions 0–1 of the recorded display. */
@@ -19,6 +19,7 @@ export type ScreenEvents = {
   scrolls?: [number, number, number, number, number][];
   markers?: number[];
   words?: Word[];
+  wordsTrack?: number;
   covers?: Cover[];
   /** Only the local editor loads the optional key overlay, separately from the pointer log. */
   keys?: KeyBadge[];
@@ -364,6 +365,12 @@ export type Piece = Span & { cut: boolean };
 
 /** The parts that are played and exported, in order: the trim's kept part less the cuts. Never none. */
 export function keptParts(look: Pick<ScreenLook, "trim" | "cuts">, duration: number): Span[] {
+  const parts = remainingParts(look, duration);
+  return parts.length ? parts : [trimOf(look, duration)];
+}
+
+/** Unlike the legacy playback fallback, a proposed cut must actually leave a playable section. */
+export function remainingParts(look: Pick<ScreenLook, "trim" | "cuts">, duration: number): Span[] {
   const trim = trimOf(look, duration);
   const parts: Span[] = [];
   let at = trim.start;
@@ -374,12 +381,7 @@ export function keptParts(look: Pick<ScreenLook, "trim" | "cuts">, duration: num
     at = Math.max(at, c.end);
   }
   if (trim.end - at > 0.01) parts.push({ start: at, end: trim.end });
-  return parts.length ? parts : [trim];
-}
-
-/** Seconds of the kept parts before the recording's time `t`: where `t` lands in the video made of them. */
-export function keptBefore(parts: Span[], t: number): number {
-  return parts.reduce((sum, p) => sum + Math.max(0, Math.min(t, p.end) - p.start), 0);
+  return parts;
 }
 
 /**
@@ -539,6 +541,7 @@ export function planZooms(events: ScreenEvents, duration: number, edit: Partial<
 
 export function reframe(look: ScreenLook, patch: Partial<ScreenLook>, events: ScreenEvents, duration: number) {
   const next = { ...look, ...patch };
+  if (("cuts" in patch || "trim" in patch) && !remainingParts(next, duration).length) return look;
   if (patch.zooms && patch.zooms.length < look.zooms.length && patch.autoFrame === undefined) next.autoFrame = false;
   if (!patch.zooms && ("trim" in patch || "cuts" in patch || "shape" in patch || "fill" in patch) && look.autoFrame) {
     next.zooms = planZooms(events, duration, next);
@@ -770,17 +773,7 @@ function smoothPath(path: [number, number, number][], window: number, presses: S
 }
 
 /** Each press with the release that ends it, as [press, release] in seconds: a press with no release before the next press is no drag. */
-export function drags(presses: ScreenEvents["clicks"], releases: NonNullable<ScreenEvents["releases"]>): [number, number][] {
-  const out: [number, number][] = [];
-  const ups = releases.map((r) => r[0]).sort((x, y) => x - y);
-  const downs = presses.map((p) => p[0]).sort((x, y) => x - y);
-  let u = 0;
-  downs.forEach((d, i) => {
-    while (u < ups.length && ups[u] < d) u++;
-    if (u < ups.length && ups[u] < (downs[i + 1] ?? Infinity)) out.push([d, ups[u]]);
-  });
-  return out;
-}
+export { drags };
 
 /** The cursor the recording showed at t: an index into `events.cursors`, or null with none logged. */
 export function cursorAt(events: Pick<ScreenEvents, "cursors" | "cursorAt">, t: number): number | null {
@@ -908,6 +901,7 @@ function panFor(path: Path, part: { w: number; h: number }, start: number, end: 
   return () => (track ??= panTrack(path, part, start, end));
 }
 type Motion = { stops: Stop[]; fill?: () => Path; steady?: Path };
+const pathSpans = new WeakMap<Path, Span>();
 const stops = new WeakMap<Path, { key: string; clicks: Path; zooms: Zoom[]; motion: Motion }>();
 
 /**
@@ -928,7 +922,9 @@ function viewStops(look: ScreenLook, path: Path, clicks: Path, g: Geometry): Mot
   const fixed = geometry(look, g.srcW, g.srcH, out.width, out.height, g.camera);
   const list: Stop[] = [];
   const steady = look.follow === "auto" || look.zooms.some(z => z.tracking === "auto") ? steadyPath(path, clicks, ups.get(path) ?? NONE) : path;
+  const section = pathSpans.get(path);
   for (const z of look.zooms) {
+    if (section && (z.end <= section.start || z.start >= section.end)) continue;
     // a zoom too short for a whole way in and out goes in and out faster, turning back half way, and is at rest
     // again at its end; it has no time to move on to anything inside it
     const short = z.end - z.start < 2 * ramp;
@@ -985,6 +981,14 @@ type View = { scale: number; x: number; y: number; k: number };
  */
 function cameraAt(look: ScreenLook, path: Path, t: number, clicks: Path, g: Geometry, pointer: ReturnType<typeof pointerAt>): View {
   const { stops: list, fill, steady } = viewStops(look, path, clicks, g);
+  // Follow the same ending as the visible cursor. A trip to Stop must not pull a portrait crop away.
+  const ending = endingPoint(t, look, path, clicks, ups.get(path) ?? NONE);
+  const follow = (track: Path, part: { w: number; h: number }, planned?: Path) => {
+    const active = planned && !ending ? smoothPointer(planned, t, look.smooth, clicks, ups.get(path)) : pointer;
+    const aim = followTrack(track, ending?.at ?? t, part, active, look.panDuration);
+    if (!ending?.k || !aim || !active) return aim;
+    return { x: aim.x + (active.x - aim.x) * ending.k, y: aim.y + (active.y - aim.y) * ending.k };
+  };
   let depth = 0;
   let x = 0;
   let y = 0;
@@ -1002,8 +1006,7 @@ function cameraAt(look: ScreenLook, path: Path, t: number, clicks: Path, g: Geom
       const frame = stop.zoom && focusAt(stop.zoom, t);
       const d = Math.max(frame?.scale ?? stop.depth, g.cover);
       const part = reach(g, d);
-      const active = stop.planned ? smoothPointer(stop.planned, t, look.smooth, clicks, ups.get(path)) : pointer;
-      const aim = frame || (stop.track && followTrack(stop.track(), t, part, active, look.panDuration)) || stop;
+      const aim = frame || (stop.track && follow(stop.track(), part, stop.planned)) || stop;
       depth += share * d;
       x += share * d * within(aim.x, part.w);
       y += share * d * within(aim.y, part.h);
@@ -1013,7 +1016,7 @@ function cameraAt(look: ScreenLook, path: Path, t: number, clicks: Path, g: Geom
   if (rest > 0) {
     // at rest the whole picture is shown; a frame that is filled shows a part of it, which goes with the pointer
     const part = reach(g, 1);
-    const p = fill ? followTrack(fill(), t, part, steady ? smoothPointer(steady,t,look.smooth,clicks,ups.get(path)) : pointer, look.panDuration) : null;
+    const p = fill ? follow(fill(), part, steady) : null;
     depth += rest;
     x += rest * (p ? within(p.x, part.w) : 0.5);
     y += rest * (p ? within(p.y, part.h) : 0.5);
@@ -1071,6 +1074,14 @@ export function bubbleRect(cam: CameraLook, outW: number, outH: number): Rect {
   };
 }
 
+function displayedPointer(look: ScreenLook, path: Path, clicks: Path, t: number) {
+  const releases = ups.get(path) ?? NONE;
+  const end = endingPoint(t, look, path, clicks, releases);
+  const p = smoothPointer(path, end?.at ?? t, look.smooth, clicks, releases);
+  if (!p || !end?.k) return p;
+  return { x: p.x + (path[0][1] - p.x) * end.k, y: p.y + (path[0][2] - p.y) * end.k };
+}
+
 /**
  * Where the picture sits in the output and which part of the source it shows at t. With a camera in the side layout
  * the screen takes the left part of the frame. `clicks` are the presses the view follows inside a zoom.
@@ -1085,7 +1096,7 @@ export function layout(
   outH: number,
   camera: CameraLook | null = null,
   clicks: ScreenEvents["clicks"] = NONE,
-  pointer = smoothPointer(path, t, look.smooth, clicks),
+  pointer = displayedPointer(look, path, clicks, t),
 ) {
   const g = geometry(look, srcW, srcH, outW, outH, camera);
   return placed(g, cameraAt(look, path, t, clicks, g, pointer));
@@ -1449,7 +1460,7 @@ function drawCamera(
  */
 type LocalInputs = Pick<
   ScreenEvents,
-  "releases" | "scale" | "cursors" | "cursorAt" | "dead" | "keys" | "words" | "covers" | "scrolls" | "rightClicks"
+  "releases" | "scale" | "cursors" | "cursorAt" | "dead" | "keys" | "words" | "wordsTrack" | "audio" | "covers" | "scrolls" | "rightClicks"
 >;
 const prepared = new WeakMap<
   Path,
@@ -1471,8 +1482,9 @@ const prepared = new WeakMap<
 
 /** A deleted scene must not steer the camera, flash a click or contribute text to the next caption. */
 function section(path: Path, clicks: Path, inputs: LocalInputs | undefined, look: ScreenLook, t: number, w: number, h: number) {
+  const captions = inputs && look.captions ? audibleWords(inputs, look) : undefined;
   let memo = prepared.get(path);
-  if (!memo || look.cuts !== memo.cuts || look.trim !== memo.trim || look.stabilize !== memo.stabilize || inputs?.words !== memo.words) {
+  if (!memo || look.cuts !== memo.cuts || look.trim !== memo.trim || look.stabilize !== memo.stabilize || captions !== memo.words) {
     const parts = keptParts(look, look.recordingEnd || look.trim?.end || Infinity);
     const sections = parts.map((part) => {
       const presses = inSpan(clicks, part);
@@ -1480,10 +1492,11 @@ function section(path: Path, clicks: Path, inputs: LocalInputs | undefined, look
       const raw = inSpan(path, part);
       const points = look.stabilize ? stabilizePath(raw, presses, releases, w, h) : raw;
       ups.set(points, releases);
-      const words = inputs?.words?.filter((word) => word.start >= part.start && word.start < part.end);
+      pathSpans.set(points, part);
+      const words = captions?.filter((word) => word.start >= part.start && word.start < part.end);
       return { ...part, path: points, clicks: presses, releases, words };
     });
-    prepared.set(path, (memo = { cuts: look.cuts, trim: look.trim, stabilize: look.stabilize, words: inputs?.words, sections }));
+    prepared.set(path, (memo = { cuts: look.cuts, trim: look.trim, stabilize: look.stabilize, words: captions, sections }));
   }
   return (
     memo.sections.find((s) => s.start <= t && t < s.end) ?? { start: t, end: t, path: NONE, clicks: NONE, releases: NONE, words: undefined }
@@ -1515,7 +1528,8 @@ export function drawFrame(
   const { width: outW, height: outH } = ctx.canvas;
   const short = Math.min(outW, outH);
   cameraRects.delete(ctx.canvas);
-  const chosen = camera ? (cameraFor(seen, t) ?? defaultCamera()) : null;
+  const layoutCamera = cameraFor(seen, t);
+  const chosen = camera ? (layoutCamera ?? defaultCamera()) : null;
   const real = opts.pointer?.events;
   const part = section(path, clicks, real, seen, t, srcW, srcH);
   clicks = part.clicks;
@@ -1537,6 +1551,8 @@ export function drawFrame(
     ctx.fillRect(0, 0, outW, outH);
   }
 
+  // A late or missing camera frame must never reveal the desktop under a camera-only scene.
+  if (!camera && layoutCamera?.layout === "only") return;
   if (camera && cam?.layout === "only") {
     cameraRects.set(ctx.canvas, { x: 0, y: 0, w: outW, h: outH });
     drawCamera(ctx, camera, { x: 0, y: 0, w: outW, h: outH }, { radius: 0, mirror: cam.mirror, short, shadow: false, border: false, cam });
@@ -1545,9 +1561,10 @@ export function drawFrame(
   }
 
   const end = endingPoint(t, look, path, clicks, part.releases);
-  const pointer = (time: number) => smoothPointer(path, time, look.smooth, clicks, part.releases);
-  let p = pointer(end?.at ?? t);
-  if (p && end?.k && path.length) p = { x: p.x + (path[0][1] - p.x) * end.k, y: p.y + (path[0][2] - p.y) * end.k };
+  const pointer = (time: number) => displayedPointer(look, path, clicks, time);
+  const scroll = real?.scrolls?.[indexAt(real.scrolls, t)];
+  const scrolling = scroll && scroll[0] >= part.start && t - scroll[0] <= 0.36;
+  const p = pointer(t) ?? (scrolling ? { x: scroll[1], y: scroll[2] } : null);
   const { box, src, window, corners } = layout(look, path, t, srcW, srcH, outW, outH, cam, clicks, p);
   const radius = look.radius * short * corners;
   const shadow = shadowOf(look);
@@ -1632,7 +1649,8 @@ export function drawFrame(
   const press = pointerPress(t, clicks, part.releases);
   let alpha = 1;
   if (look.hideIdle) {
-    const idle = end?.k ? 0 : Math.min(stillFor(path, t), press.idle);
+    const sinceScroll = scroll && scroll[0] >= part.start ? t - scroll[0] : Infinity;
+    const idle = end?.k ? 0 : Math.min(stillFor(path, t), press.idle, sinceScroll);
     alpha = 1 - Math.min(1, Math.max(0, (idle - (look.idleDelay ?? IDLE)) / 0.4));
   }
   if (p && !look.pointerHidden && alpha > 0 && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) {
