@@ -15,15 +15,18 @@ import type { AnimationStyle } from "../contracts/editor-styles";
 import { animationStyles, carouselApp, carouselStyles } from "./editor/animation-styles";
 import { stylePictures } from "./editor/cards/step";
 import { sourcesWorkspace } from "./editor/store";
-import { frameAt, pictureInto } from "./lib/clip-frame";
+import { frameAt, FRAME_SOON, pictureInto, whenFramed } from "./lib/clip-frame";
+import { canTakeTask, dropQueuedTasks, localInput, taskFor, taskWaitLine } from "./work/tasks";
 import { cutOut, cutoutMissing, NoMac, splitPicture } from "./lib/cutouts";
 import { cleanPages, cleanStyles, coverPage, inWords, isDecorativeChrome, plainPages, slideWords, withFrames } from "./lib/design-check";
 import { STYLE_KINDS, styled } from "../src/lib/design/styles";
-import { pagePictures } from "./lib/design-picture";
+import { pagePictures, type DesignPagesInput, type Look as PageLook } from "./lib/design-picture";
 import { cutOutWithGemini, decomposeWithGemini, editPicture, GeminiKeyError, generateLayeredSvgPicture, generatePicture, hasGeminiKey, imageMime, NanoBananaError, upscaleWithGemini, type RawImage } from "./lib/nano-banana";
 import { smallJpeg } from "./lib/small-jpeg";
 import { FontError, fontFaces } from "./lib/font-file";
-import { env } from "./lib/env";
+import { env, serverKind } from "./lib/env";
+import { devicesForActor, isOnline } from "./lib/devices";
+import { pathOn, type PlaceRow } from "./library/mac-look";
 import { pluginLooks } from "./lib/plugin";
 import { PICTURE_EXT, parsePictureUpload } from "./lib/workshop/pictures";
 import { blobs, libraryDb } from "./library/db";
@@ -273,25 +276,91 @@ async function addPicture(d: Design, bytes: Buffer, ext: string, given?: unknown
 /** How long an AI's call waits for the computer that cuts a video's moment: with the look after it, under the minute a tool call has. */
 const FRAME_WAIT_MS = 15_000;
 
-/** A moment of a library video this account may read, as a JPEG, with the video's title. The frame is copied: a design keeps what it shows, whatever happens to the video. */
-export async function videoFrame(owner: string, version: string, t: number, waitMs = 0): Promise<{ frame: Buffer; title: string }> {
-  const ws = sourcesWorkspace(owner, [version]);
-  if (!ws) throw new DesignError("Not found", 404);
-  const row = libraryDb().prepare("SELECT v.source_key, v.mac_path, v.mac_device, a.title, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(version) as { source_key: string; mac_path: string | null; mac_device: string | null; title: string; library_id: string } | undefined;
-  if (!row) throw new DesignError("Not found", 404);
-  const ms = Math.round(t * 1000);
+/** Persisted with the frame job, so a result can be filed even after the original call or server has gone. */
+type PictureTarget = { owner: string; design: string; version: string; request: string; revision: string };
+const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+// Concurrent picture additions are compatible. Changing the canvas while the computer draws invalidates late results.
+function canvasRevision(d: Design): string {
+  const { updatedAt, pictures, pictureRequests, writer, writerFrom, writerN, ...canvas } = d;
+  return digest(canvas);
+}
+const pictureRef = (design: string, request: string) => `design-picture:${design}:${request}`;
+const changedPicture = "The design changed before the picture arrived. Read the design and request the picture again if it is still needed.";
+const failedPicture = "The computer could not make the picture. Check that the original is connected and readable, then request it again.";
+
+async function attachPicture(target: PictureTarget, bytes: Buffer, ext: string) {
+  return inTurn(`design:${target.design}`, async () => {
+    const d = await read(target.owner, target.design);
+    if (!d || !sourcesWorkspace(target.owner, [target.version])) return;
+    const id = d.pictureRequests?.[target.request];
+    if (id) return { id, was: d.updatedAt, updatedAt: d.updatedAt };
+    if (canvasRevision(d) !== target.revision) return;
+    if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+    const picture = await addPicture(d, bytes, ext);
+    const updatedAt = stamp(d);
+    await save({ ...d, pictureRequests: { ...d.pictureRequests, [target.request]: picture }, updatedAt });
+    return { id: picture, was: d.updatedAt, updatedAt };
+  });
+}
+
+whenFramed("design-picture", async (input) => {
+  await attachPicture(input.data as PictureTarget, await readFile(input.to), "jpg");
+});
+
+type FrameSource = PlaceRow & { title: string };
+
+/** Prefer a connected computer with this original, including a copy it found on a shared drive. */
+async function localFrameSource(owner: string, ws: string, row: FrameSource) {
+  const { foldersForDevice } = await import("./editor/reach");
+  const computers = devicesForActor(owner, ws);
+  const available = (d: typeof computers[number]) => Number(isOnline(d.id) && canTakeTask(d, "frame"));
+  for (const d of computers.sort((a, b) => available(b) - available(a))) {
+    const src = pathOn(d.id, row, foldersForDevice(owner, d));
+    if (src) return { paths: { src }, device: d.id };
+  }
+  return undefined;
+}
+
+/** Always use the task's own source checks. A computer-only photo contributes a rendered JPEG, never its original. */
+async function libraryFrame(owner: string, ws: string, version: string, row: FrameSource, ms: number | null, waitMs: number, target?: PictureTarget) {
+  const local = serverKind() === "mac" ? localInput({ paths: { src: row.source_path ?? row.mac_path } }, "src", owner) : undefined;
+  const src = local ?? await blobs.localCopy(row.source_key).catch(() => undefined);
+  const computer = src ? undefined : await localFrameSource(owner, ws, row);
+  if (!src && !computer) throw new DesignError("The original is missing. Connect its drive or use Find missing files, then request the picture again.", 409);
   const frames = path.join(dirOf(owner), ".frames");
+  const key = digest([version, ms]);
+  const ref = target ? pictureRef(target.design, target.request) : `design:${owner}:${key}`;
   let got: Awaited<ReturnType<typeof frameAt>>;
   try {
-    // the server's copy when it has one; else the computer that holds the original makes it
-    const src = await blobs.localCopy(row.source_key).catch(() => undefined);
-    got = await frameAt(`design:${owner}:${version}:${ms}`, owner, ws, { files: { src }, ...(row.mac_path ? { paths: { src: row.mac_path }, device: row.mac_device ?? undefined } : {}), atMs: ms, to: path.join(frames, `${version}-${ms}.jpg`), prune: frames }, true, waitMs);
+    got = await frameAt(ref, owner, ws, {
+      files: { src },
+      ...computer,
+      atMs: ms ?? 0,
+      ...(ms === null ? { still: true, vf: "scale='min(2560,iw)':-2", q: 2 } : {}),
+      to: path.join(frames, `${key}.jpg`),
+      prune: frames,
+      ...(target ? { then: "design-picture", data: target } : {}),
+    }, true, waitMs);
   } catch (e) {
-    throw new DesignError(`That moment of the video could not be read (${e instanceof Error ? e.message : String(e)})`, 502);
+    if (e instanceof DesignError) throw e;
+    throw new DesignError(failedPicture, 502);
   }
-  // asked again once it is made, it is here at once
-  if ("wait" in got) throw new DesignError(got.wait, 409, { code: "waiting" });
-  return { frame: got.jpeg, title: row.title };
+  if ("wait" in got) {
+    const message = waitMs && !target
+      ? `${got.wait}. No design was created. Continue other work, then retry design_make with the same source. The prepared picture will be reused.`
+      : got.wait;
+    throw new DesignError(message, 409, { code: "waiting" });
+  }
+  return got.jpeg;
+}
+
+/** A moment of a library video this account may read, copied into the design as a JPEG. */
+export async function videoFrame(owner: string, version: string, t: number, waitMs = 0, target?: PictureTarget): Promise<{ frame: Buffer; title: string }> {
+  const ws = sourcesWorkspace(owner, [version]);
+  if (!ws) throw new DesignError("Not found", 404);
+  const row = libraryDb().prepare("SELECT v.id AS version_id, v.source_key, v.source_path, v.mac_path, v.mac_device, v.from_path, v.from_device, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(version) as FrameSource | undefined;
+  if (!row) throw new DesignError("Not found", 404);
+  return { frame: await libraryFrame(owner, ws, version, row, Math.round(t * 1000), waitMs, target), title: row.title };
 }
 
 function photoExt(mime: string | null, bytes: Buffer): "jpg" | "png" | "webp" | null {
@@ -305,22 +374,20 @@ function photoExt(mime: string | null, bytes: Buffer): "jpg" | "png" | "webp" | 
 }
 
 /** A library photo this account may read, copied directly into the design without video frame extraction. */
-export async function libraryPhoto(owner: string, version: string): Promise<{ bytes: Buffer; ext: "jpg" | "png" | "webp"; title: string }> {
+export async function libraryPhoto(owner: string, version: string, waitMs = 0, target?: PictureTarget): Promise<{ bytes: Buffer; ext: "jpg" | "png" | "webp"; title: string }> {
   const ws = sourcesWorkspace(owner, [version]);
   if (!ws) throw new DesignError("Not found", 404);
   const row = libraryDb()
-    .prepare("SELECT v.source_key, v.mime, a.kind, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
-    .get(version) as { source_key: string; mime: string | null; kind: string; title: string } | undefined;
+    .prepare("SELECT v.id AS version_id, v.source_key, v.source_path, v.mac_path, v.mac_device, v.from_path, v.from_device, v.mime, a.kind, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+    .get(version) as (FrameSource & { mime: string | null; kind: string }) | undefined;
   if (!row) throw new DesignError("Not found", 404);
   if (row.kind !== "image") throw new DesignError("That library item is not a photo: give t (seconds) to cut a frame from a video");
   let bytes: Buffer;
   try {
     const src = await blobs.localCopy(row.source_key);
     bytes = await readFile(src);
-  } catch (e) {
-    // read where it is on the person's computer: this server has no copy of it (never the server's own path in the words)
-    if ((e as NodeJS.ErrnoException)?.code === "ENOENT" || /ENOENT/.test(String(e))) throw new DesignError("That photo is read where it is on the user's computer, and this server keeps no copy of it: add it by its file there (media_get gives its local_path; then picture with path)", 409);
-    throw new DesignError(`That library photo could not be read (${e instanceof Error ? e.message : String(e)})`, 502);
+  } catch {
+    return { bytes: await libraryFrame(owner, ws, version, row, null, waitMs, target), ext: "jpg", title: row.title };
   }
   if (bytes.length > DESIGN_LIMITS.pictureBytes) throw new DesignError(`That photo is larger than ${Math.round(DESIGN_LIMITS.pictureBytes / 1_000_000)} MB`);
   const ext = photoExt(row.mime, bytes);
@@ -526,6 +593,7 @@ async function forAi(user: AuthVars["user"], d: Design, lookNamed: string | unde
   return {
     id: d.id,
     name: d.name,
+    updatedAt: d.updatedAt,
     // the app's own, then the person's own; and the weights of each that has more than one
     ...(await (async () => {
       const fonts = [...DESIGN_FONTS.map((f) => f.family), ...(await fontsOf(d.owner)).map((f) => f.family)];
@@ -1284,13 +1352,13 @@ designsApp.post("/", (c) =>
       if (project) d.project = project;
       d.pages = plainPages(slides.map((s) => s.words), d.width, d.height, slides.map((s) => s.id));
     } else if (typeof b.version === "string" && typeof b.t === "number" && Number.isFinite(b.t) && b.t >= 0) {
-      const { frame, title: videoTitle } = await videoFrame(user.username, b.version, b.t);
+      const { frame, title: videoTitle } = await videoFrame(user.username, b.version, b.t, b.wait === true ? FRAME_WAIT_MS : 0);
       const title = typeof b.title === "string" ? b.title : "";
       d.name = named || (title.trim() || videoTitle).slice(0, DESIGN_LIMITS.name);
       d.from = { version: b.version, t: b.t };
       d.pages = [coverPage(await addPicture(d, frame, "jpg"), title, d.width, d.height)];
     } else if (typeof b.version === "string" && b.t === undefined) {
-      const photo = await libraryPhoto(user.username, b.version);
+      const photo = await libraryPhoto(user.username, b.version, b.wait === true ? FRAME_WAIT_MS : 0);
       const title = typeof b.title === "string" ? b.title : "";
       d.name = named || (title.trim() || photo.title).slice(0, DESIGN_LIMITS.name);
       d.from = { version: b.version };
@@ -1363,6 +1431,8 @@ designsApp.put("/:id", (c) =>
 /** A design and its pictures taken away, in its turn: a cut-out or a split finishing meanwhile never brings it back. */
 export const dropDesign = (owner: string, id: string): Promise<void> =>
   inTurn(`design:${id}`, async () => {
+    dropQueuedTasks("frame", pictureRef(id, ""));
+    dropQueuedTasks("design-pages", `${id}:`);
     await rm(fileOf(owner, id), { force: true });
     await rm(picturesOf(owner, id), { recursive: true, force: true });
   });
@@ -1396,53 +1466,86 @@ designsApp.post("/:id/pages", (c) =>
   }),
 );
 // what it made, to look at: the frames named in ?frames=<id>,<id> (else the first ones) as small pictures, with the words that do not fit.
-// Per-frame-range cache avoids thrashing a single .look.json file when alternating between e.g. frames 1–6 and frames 7–12.
 designsApp.get("/:id/look", (c) =>
   answer(c, async () => {
     const d = await mine(c);
+    const since = c.req.query("since");
+    if (since && Number(since) !== d.updatedAt) return { pictures: [], why: "The design changed. Read it again for the current frames." };
     const { pages } = await framesForAi(c.get("user"), d);
     const asked = (c.req.query("frames") ?? "").split(",").map((id) => pages.findIndex((p) => p.id === id && !p.loose) + 1).filter((n) => n > 0);
     const which = [...new Set(asked.length ? asked : pages.flatMap((p, k) => (p.loose ? [] : [k + 1])))].slice(0, LOOK_FRAMES);
     const fonts = Object.fromEntries((await fontsOf(d.owner)).map((f) => [f.family, fontFile(d.owner, f)]));
     const dir = picturesOf(d.owner, d.id);
-    const rangeKey = createHash("sha256")
-      .update(JSON.stringify({ which, pages: which.map((n) => pages[n - 1]), width: d.width, height: d.height, fonts: Object.entries(fonts).sort(), pictures: d.pictures }))
-      .digest("hex")
-      .slice(0, 24);
-    const cacheFile = path.join(dir, `.look-${which.join("-") || "none"}.json`);
-    try {
-      const cached = JSON.parse(await readFile(cacheFile, "utf8")) as { key?: string; result?: Awaited<ReturnType<typeof pagePictures>> };
-      if (cached.key === rangeKey && cached.result && Array.isArray(cached.result.pictures)) return cached.result;
-    } catch {
-      // cache miss or unreadable
-    }
     const result = await pagePictures(d, pages, which, dir, fonts);
-    if (result.pictures.length) {
-      await mkdir(dir, { recursive: true }).catch(() => {});
-      const tmp = `${cacheFile}.${randomBytes(4).toString("hex")}.tmp`;
-      await writeFile(tmp, JSON.stringify({ key: rangeKey, result }))
-        .then(() => rename(tmp, cacheFile))
-        .catch(() => rm(tmp, { force: true }).catch(() => {}));
-    }
+    if ((await mine(c)).updatedAt !== d.updatedAt) return { pictures: [], why: "The design changed during drawing. Read it again for the current frames." };
     return result;
+  }),
+);
+
+/** The task and the window serialize on the same design. A late drawing can never replace a newer preview. */
+export function keepDesignLook(owner: string, input: DesignPagesInput, look: PageLook): Promise<void> {
+  const dir = path.dirname(input.to);
+  const id = path.basename(dir);
+  return inTurn(`design:${id}`, async () => {
+    const d = await read(owner, id);
+    if (!d || d.updatedAt !== input.revision) return;
+    await mkdir(dir, { recursive: true });
+    const tmp = `${input.to}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify({ key: input.key, look }));
+      await rename(tmp, input.to);
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  });
+}
+
+designsApp.get("/:id/pictures/requests/:request", (c) =>
+  answer(c, async () => {
+    const d = await mine(c);
+    const request = c.req.param("request");
+    if (!/^[a-f0-9]{64}$/.test(request)) throw new DesignError("Not found", 404);
+    const id = d.pictureRequests?.[request];
+    if (id) return { id, request };
+    const task = taskFor("frame", pictureRef(d.id, request));
+    if (!task || task.actor !== d.owner) throw new DesignError("Picture request not found. Request it again.", 404);
+    if (task.state === "failed") throw new DesignError(failedPicture, 502);
+    const target = (task.input as { data: PictureTarget }).data;
+    if (task.state === "done" || target.revision !== canvasRevision(d)) throw new DesignError(changedPicture, 409);
+    return { request, wait: taskWaitLine(task) ?? FRAME_SOON };
   }),
 );
 
 designsApp.post("/:id/pictures", (c) =>
   answer(c, async () => {
     const first = await mine(c);
-    if (first.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
     const b = await body(c);
-    // the picture first (a video's moment is cut, a library photo or upload read): then, in the design's turn, onto it as it is now
     let picture: { bytes: Buffer; ext: string; asked?: unknown };
-    if (typeof b.version === "string" && typeof b.t === "number" && Number.isFinite(b.t) && b.t >= 0) {
-      // a moment of a library video (an AI that designs has no file to send): copied in like any other picture
-      // `wait` (the AI's call): a computer cuts it in a few seconds, and an answer of "being made" would only be asked again
-      picture = { bytes: (await videoFrame(first.owner, b.version, b.t, b.wait === true ? FRAME_WAIT_MS : 0)).frame, ext: "jpg" };
-    } else if (typeof b.version === "string" && b.t === undefined) {
-      // a library photo copied directly without video frame extraction
-      const photo = await libraryPhoto(first.owner, b.version);
-      picture = { bytes: photo.bytes, ext: photo.ext };
+    if (typeof b.version === "string") {
+      if (b.t !== undefined && !(typeof b.t === "number" && Number.isFinite(b.t) && b.t >= 0)) throw new DesignError("Give a time in seconds");
+      const request = digest([first.id, b.version, b.t === undefined ? null : Math.round(b.t * 1000)]);
+      const existing = first.pictureRequests?.[request];
+      if (existing) return { id: existing, request, updatedAt: first.updatedAt, was: first.updatedAt };
+      if (first.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+      const target = { owner: first.owner, design: first.id, version: b.version, request, revision: canvasRevision(first) };
+      const waitMs = b.wait === true ? FRAME_WAIT_MS : 0;
+      try {
+        if (b.t !== undefined) await videoFrame(first.owner, b.version, b.t, waitMs, target);
+        else {
+          const photo = await libraryPhoto(first.owner, b.version, waitMs, target);
+          if (photo.bytes.length) {
+            const saved = await attachPicture(target, photo.bytes, photo.ext);
+            if (saved) return { ...saved, request };
+          }
+        }
+      } catch (e) {
+        if (waitMs && e instanceof DesignError && e.more?.code === "waiting") return { request, wait: e.message };
+        throw e;
+      }
+      const now = await mine(c);
+      const id = now.pictureRequests?.[request];
+      if (!id) throw new DesignError(changedPicture, 409);
+      return { id, request, updatedAt: now.updatedAt, was: first.updatedAt };
     } else {
       let sent: ReturnType<typeof parsePictureUpload>;
       try {
@@ -1766,6 +1869,8 @@ designsApp.delete("/:id/pictures/:pid", (c) =>
     return designTurn(c)(async () => {
       const now = await mine(c);
       if (!now.pictures.includes(pid) || JSON.stringify(now.pages).includes(pid)) return { removed: false };
+      if (now.pictureRequests)
+        for (const [key, id] of Object.entries(now.pictureRequests)) if (id === pid) delete now.pictureRequests[key];
       await save({ ...now, pictures: now.pictures.filter((p) => p !== pid), updatedAt: stamp(now) });
       await rm(path.join(picturesOf(now.owner, now.id), pid), { force: true });
       return { removed: true };

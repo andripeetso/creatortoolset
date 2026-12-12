@@ -16,7 +16,7 @@ import { everyLayer } from "../../src/lib/design/tree";
  * Best effort. A drawing that takes too long or a crash give no pictures and one line saying why: the design is saved
  * either way. Drawn on the person's Mac, the answer waits for it (DRAW_WAIT_MS): an AI that is told "look again in a
  * minute" after every change designs without ever seeing a frame. Only a Mac that does not come in that time gives no
- * pictures yet; the next look has them (kept beside the design's pictures in `.look.json` while the pages are the same).
+ * pictures yet; the next look has them (kept by frame range and design revision).
  */
 
 /**
@@ -38,6 +38,8 @@ export interface PagePicture {
 }
 export interface Look {
   pictures: PagePicture[];
+  /** A request still waiting for its drawing. A failed drawing has a reason alone. */
+  pending?: string;
   /** why there are none */
   why?: string;
 }
@@ -53,6 +55,7 @@ export interface DesignPagesInput {
   png?: { scale: number };
   key: string;
   to: string;
+  revision?: number;
 }
 
 export const NO_BROWSER = "No pictures of the pages: this server has no browser to draw them with yet";
@@ -84,25 +87,28 @@ export async function pagePictures(d: Design, pages: DesignPage[], which: number
             files[`font-${face.family}`] = fonts[face.family]!;
           }
     }
-  const input = { width: d.width, height: d.height, pages: asked, fonts: [...families], files, ...(png ? { png } : {}) };
+  const input = { revision: d.updatedAt, width: d.width, height: d.height, pages: asked, fonts: [...families], files, ...(png ? { png } : {}) };
   const key = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-  // a PNG is kept apart: the AI's next look still finds its own
-  const kept = path.join(dir, png ? ".png-look.json" : ".look.json");
+  // Different frame ranges can finish in either order. Each keeps just its own latest revision.
+  const range = `${png ? "png-" : ""}look-${which.join("-") || "none"}`;
+  const kept = path.join(dir, `.${range}.json`);
   const drawn = async () => (await readFile(kept, "utf8").then(JSON.parse, () => null)) as { key?: string; look?: Look } | null;
   const was = await drawn();
   // a drawing that failed is tried again at the next look: only pictures are kept as the answer
   if (was?.key === key && was.look?.pictures.length) return was.look;
   const by = Date.now() + DRAW_WAIT_MS;
   for (let again = false; ; again = true) {
-    const r = await startTask<DesignPagesInput, Look>("design-pages", d.id, d.owner, null, { ...input, key, to: kept });
+    const r = await startTask<DesignPagesInput, Look>("design-pages", `${d.id}:${range}`, d.owner, null, { ...input, key, to: kept });
     if (r.state === "done") return r.result;
     // no computer can take it now: its line says so, and there is nothing to wait for
-    if (r.line) return { pictures: [], why: `No pictures of the pages yet: ${r.line}` };
-    if ((await awaitTask(r.id, Math.max(0, by - Date.now()))) === "waiting") return { pictures: [], why: DRAWING };
+    if (r.line) return { pictures: [], pending: key, why: `No pictures of the pages yet: ${r.line}` };
+    const state = await awaitTask(r.id, Math.max(0, by - Date.now()));
+    if (state === "waiting") return { pictures: [], pending: key, why: DRAWING };
+    if (state === "failed") return { pictures: [], why: "The drawing failed. Check that the computer can read the pictures, then request a new preview." };
     // drawn, or tried and not drawn: the computer's own words for why (design-pages.ts apply keeps both)
     const now = await drawn();
     if (now?.key === key && now.look) return now.look;
     // what ended was another look's drawing (one was running, or a look asked beside this one took its place): this one's turn, once
-    if (again) return { pictures: [], why: DRAWING };
+    if (again) return { pictures: [], why: "The frames changed during drawing. Read the design again for the current frames." };
   }
 }

@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Browser } from "playwright-chromium";
@@ -87,7 +87,8 @@ async function draw(input: DesignPagesInput, dir: string, file: (name: string) =
       return { pictures: [], why: FETCHING };
     }
     if (said.includes("playwright-chromium")) return { pictures: [], why: NO_BROWSER };
-    return { pictures: [], why: late ? "No pictures of the pages: drawing them took too long" : `No pictures of the pages: ${said.split("\n")[0]!.slice(0, 200)}` };
+    if (/ENOENT|not found/i.test(said)) return { pictures: [], why: "A picture or font is missing. Check the frame’s sources before drawing it again." };
+    return { pictures: [], why: late ? "No pictures of the pages: drawing them took too long" : "The drawing failed. Check the frame’s pictures and fonts, then request a new preview." };
   } finally {
     clearTimeout(timer);
     await browser?.close().catch(() => {});
@@ -112,7 +113,6 @@ taskKind<DesignPagesInput, Look>("design-pages", {
   },
   // kept for the look that waits for it, and the next: with no pictures, why (that look says it; the one after draws again)
   async apply(t, look) {
-    await mkdir(path.dirname(t.input.to), { recursive: true });
-    await writeFile(t.input.to, JSON.stringify({ key: t.input.key, look }));
+    await (await import("../../designs")).keepDesignLook(t.actor, t.input, look);
   },
 });

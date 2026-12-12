@@ -48,6 +48,17 @@ describe("a look at a design drawn on the person's computer", () => {
     expect(await pagePictures(d, pages, [1], dir)).toEqual(drawn);
   });
 
+  it("does not retry a failed drawing or return a previous revision as the new one", async () => {
+    computerDraws(drawn);
+    await pagePictures({ ...d, updatedAt: 1 }, pages, [1], dir);
+    startTask.mockResolvedValueOnce({ state: "queued", id: 8 });
+    awaitTask.mockResolvedValueOnce("failed");
+    const next = await pagePictures({ ...d, updatedAt: 2 }, pages, [1], dir);
+    expect(next.pictures).toEqual([]);
+    expect(next.why).toMatch(/failed/i);
+    expect(startTask).toHaveBeenCalledTimes(2);
+  });
+
   it("takes its own turn when the drawing that ended was another look's", async () => {
     computerDraws(drawn, "another look's key");
     computerDraws(drawn);
@@ -57,7 +68,7 @@ describe("a look at a design drawn on the person's computer", () => {
 
   it("never waits for a computer that cannot take it, and says so when one is too busy to come", async () => {
     startTask.mockResolvedValueOnce({ state: "queued", id: 7, line: "Waiting for your computer" });
-    expect(await pagePictures(d, pages, [1], dir)).toEqual({ pictures: [], why: "No pictures of the pages yet: Waiting for your computer" });
+    expect(await pagePictures(d, pages, [1], dir)).toEqual({ pictures: [], pending: expect.any(String), why: "No pictures of the pages yet: Waiting for your computer" });
     expect(awaitTask).not.toHaveBeenCalled();
     startTask.mockResolvedValueOnce({ state: "queued", id: 7 });
     awaitTask.mockResolvedValueOnce("waiting");

@@ -1,6 +1,5 @@
 import { DESIGN_FORMATS, type Design, type DesignAnswer, type DesignListed } from "../../contracts/design";
 import { findLayer } from "../../src/lib/design/tree";
-import { FRAME_SOON } from "../lib/clip-frame";
 import { pictureAt, pictureBody } from "../picture-link";
 import { saveStyle } from "./editor-styles";
 import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, when } from "./types";
@@ -13,8 +12,8 @@ import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, whe
 // carousel slide's words held. The person sees the frames change in the open designer and takes it back with ⌘Z.
 
 type Frame = Args & { id: string; n: number };
-type ForAi = Args & { id: string; name: string; frames: Frame[]; look?: { name: string; brief?: string; pictures: Array<{ what: string; jpeg: string }>; more?: string } | string };
-type Look = { pictures: Array<{ page: number; jpeg: string; spills: string[]; drawn?: string[] }>; why?: string };
+type ForAi = Args & { id: string; name: string; updatedAt: number; frames: Frame[]; look?: { name: string; brief?: string; pictures: Array<{ what: string; jpeg: string }>; more?: string } | string };
+type Look = { pending?: string; pictures: Array<{ page: number; jpeg: string; spills: string[]; drawn?: string[] }>; why?: string };
 type Image = { text: string; jpeg: string };
 
 const enc = (v: unknown) => encodeURIComponent(String(v));
@@ -23,9 +22,9 @@ const about = (origin: string, d: { id: string; name: string }, frames: number) 
 const unnamed = (d: { name: string }) => (/^untitled\b/i.test(d.name.trim()) ? { unnamed: `The design is still called "${d.name}": give it a short name for what is on it (design_update with id and name).` } : {});
 
 /** The frames as they are drawn: each as a picture the AI is shown (six at a time), and the words that do not fit their box. Where no picture can be made, the answer says why. */
-async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], only?: readonly string[]): Promise<{ said: Args; images: Image[] }> {
+async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], since: number, only?: readonly string[]): Promise<{ said: Args; images: Image[] }> {
   const ask = only?.length ? frames.filter((f) => only.includes(f.id)) : frames;
-  const look = await ctx.json<Look>(`${at}/look?frames=${ask.map((f) => enc(f.id)).join(",")}`).catch((): Look => ({ pictures: [], why: "No pictures of the frames could be made" }));
+  const look = await ctx.json<Look>(`${at}/look?since=${since}&frames=${ask.map((f) => enc(f.id)).join(",")}`).catch((): Look => ({ pictures: [], why: "No pictures of the frames could be made" }));
   const named = (n: number) => {
     const f = frames.find((x) => x.n === n);
     return `Frame ${n}${f ? ` (id ${f.id})` : ""}`;
@@ -38,6 +37,7 @@ async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], only
     said: {
       ...(spills.length ? { does_not_fit: spills } : {}),
       ...(drawn.length ? { as_drawn: drawn } : {}),
+      ...(look.pending ? { preview_pending: look.pending } : {}),
       ...(look.pictures.length ? {} : { no_pictures: look.why ?? "No pictures of the frames could be made" }),
       ...(missed.length ? { not_pictured: `Six frames are pictured at a time. To see the others, call design_get with this id and frames: ${JSON.stringify(missed)}` } : {}),
     },
@@ -61,7 +61,7 @@ export const designTools: ToolModule = {
       name: "design_get",
       description:
         "The Designer: the user's designs, each a canvas of frames (still pictures: carousel slides, covers, thumbnails; nothing here moves) made of layers they edit by hand. With no id it lists them. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture; outline: true gives ids, kinds, names and words only, no pictures (a big design).",
-      inputSchema: { type: "object", properties: { id: str, look: str, frames: { type: "array", items: str }, outline: { type: "boolean" } } },
+      inputSchema: { type: "object", properties: { id: str, look: str, picture_request: str, frames: { type: "array", items: str }, outline: { type: "boolean" } } },
     },
     {
       name: "design_make",
@@ -89,13 +89,17 @@ export const designTools: ToolModule = {
           !d.from ? "" : `${"session" in d.from ? "a Workshop piece" : d.from.t === undefined ? "a library photo" : "a video"}${d.madeFrom ? `: ${d.madeFrom}` : ""}`;
         return { designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })) };
       }
+      if (typeof a.picture_request === "string") {
+        const result = await ctx.json<{ id?: string; wait?: string }>(`/api/designs/${enc(a.id)}/pictures/requests/${enc(a.picture_request)}`);
+        return result.id ? { id: a.id, picture_added: result.id } : { id: a.id, picture_pending: a.picture_request, wait: result.wait };
+      }
       const at = `/api/designs/${enc(a.id)}`;
       const read = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`);
       const look = typeof read.look === "object" ? read.look : null;
       const asked = Array.isArray(a.frames) ? a.frames.map(String) : [];
       if (a.outline === true)
         return { id: read.id, name: read.name, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
-      const drawn = await seen(ctx, at, read.frames, asked);
+      const drawn = await seen(ctx, at, read.frames, read.updatedAt, asked);
       // asked for some frames: those alone, as they are and as they are drawn (the rest was read before)
       if (asked.length) return { id: read.id, name: read.name, frames: read.frames.filter((f) => asked.includes(f.id)), ...drawn.said, _images: drawn.images };
       return {
@@ -126,7 +130,7 @@ export const designTools: ToolModule = {
         piece
           ? { format: a.format ?? (hasCustomSize ? "custom" : "portrait"), ...size, session: a.session, doc: a.doc, ...(a.name ? { name: a.name } : {}) }
           : a.version
-            ? { format: a.format ?? (hasCustomSize ? "custom" : "cover"), ...size, version: a.version, ...(hasT ? { t: a.t } : {}), ...(a.title ? { title: a.title } : {}), ...(a.name ? { name: a.name } : {}) }
+            ? { format: a.format ?? (hasCustomSize ? "custom" : "cover"), ...size, version: a.version, wait: true, ...(hasT ? { t: a.t } : {}), ...(a.title ? { title: a.title } : {}), ...(a.name ? { name: a.name } : {}) }
             : { format: a.format ?? "custom", ...size, blank: true, name: a.name, pages: a.pages },
       );
       return about(ctx.origin, d, d.pages.length);
@@ -159,13 +163,12 @@ export const designTools: ToolModule = {
           if ("command" in from) return { id: a.id, run: from.command, then: "Run this command as it is in your shell: it answers picture_added, the picture's id in this design, for an image layer in your next change. Nothing else of this call was done. The link works for an hour." };
           picture = (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", pictureBody(from.bytes))).id;
         } else {
-          // a video's moment is cut by the user's computer: the call waits for it, and says what to do when it did not come
-          picture = (
-            await ctx.json<{ id: string }>(`${at}/pictures`, "POST", { ...picArg, wait: true }).catch((e: unknown) => {
-              if (e instanceof Error && e.message.includes(FRAME_SOON)) throw new ToolError(`${e.message}, and it is not here yet: carry on with the rest and call this again in a little while (once made it is kept, and comes at once). Nothing was changed.`);
-              throw e;
-            })
-          ).id;
+          const result = await ctx.json<{ id: string; request?: string; wait?: string }>(`${at}/pictures`, "POST", { ...picArg, wait: true });
+          if (result.wait) return {
+            id: a.id, picture_pending: result.request, wait: result.wait,
+            then: "The computer will add it to this design if the canvas is unchanged. Continue other work. When you need it, call design_get with id and picture_request set to picture_pending. Do not sleep or poll the design. Frames and layer changes in this call have not been applied.",
+          };
+          picture = result.id;
         }
       }
       const added = picture ? { picture_added: picture, ...pictureExtra } : {};
@@ -209,7 +212,7 @@ export const designTools: ToolModule = {
       const { design, notes, touched, wrote, named: renamed } = await ctx.json<DesignAnswer & { touched: string[]; wrote: { frame: string; isNew: boolean; layers: string[] }[]; named?: Record<string, string> }>(`${at}/pages`, "POST", { frames: a.frames, changes: changes ?? a.changes, sizes: a.sizes, fill: a.fill, styles: a.styles });
       // the layers lying loose on the canvas are no frame
       const frames = design.pages.flatMap((p, k) => (p.loose ? [] : [{ id: p.id, n: k + 1 }]));
-      const drawn = await seen(ctx, at, frames, touched);
+      const drawn = await seen(ctx, at, frames, design.updatedAt, touched);
       // each frame written, with the layers this call wrote in it (a frame given whole: all of them)
       const changed = wrote.map((w) => ({ frame: w.frame, n: frames.find((f) => f.id === w.frame)?.n, ...(w.isNew ? { new: true } : {}), layers: w.layers }));
       return { ...about(ctx.origin, design, frames.length), ...added, ...(a.styles ? { styles: design.styles ?? {} } : {}), changed, ...(renamed && Object.keys(renamed).length ? { named: renamed } : {}), ...(notes.length ? { notes } : {}), ...unnamed(design), ...drawn.said, ...(drawn.images.length ? { _images: drawn.images } : {}) };

@@ -21,6 +21,12 @@ describe("a frame a computer makes for an answer that needs it now", () => {
     expect(await frameAt("r", "tinyacrobatics", null, input, false, 60_000)).toEqual({ jpeg: Buffer.from("jpeg") });
   });
 
+  it("distinguishes a failed job from one still running", async () => {
+    startTask.mockResolvedValue({ state: "queued", id: 3 });
+    awaitTask.mockResolvedValueOnce("failed");
+    await expect(frameAt("r", "tinyacrobatics", null, input, false, 15_000)).rejects.toMatchObject({ code: "EXTRACTION_FAILED" });
+  });
+
   it("is not waited for when no computer can take it, or when the computer did not come in time", async () => {
     awaitTask.mockReset();
     startTask.mockResolvedValueOnce({ state: "queued", id: 3, line: "Waiting for your computer" });

@@ -136,6 +136,30 @@ describe("the Designer's tools", () => {
     expect((await tool(nicoKey, "design_make", { version: "ver_t", t: 1 })).error).toBe(true);
   });
 
+  it("a late picture names one request that the assistant can check without waiting on a drawing", async () => {
+    const { writeServerWork, readServerWork } = await import("../work/server-work");
+    const { taskTick } = await import("../work/tasks");
+    const before = readServerWork();
+    writeServerWork({ on: false });
+    try {
+      const { id } = (await tool(anaKey, "design_make", { format: "thumbnail", pages: 2 })).out;
+      const picture = { version: "ver_t", t: 0.248 };
+      const pending = await tool<{ picture_pending: string; wait: string }>(anaKey, "design_update", { id, picture });
+      expect(pending.out.wait).toMatch(/computer/i);
+      const args = { id, picture_request: pending.out.picture_pending };
+      expect((await tool(anaKey, "design_get", args)).out).toMatchObject({ picture_pending: args.picture_request });
+      expect((await tool(nicoKey, "design_get", args)).error).toBe(true);
+      writeServerWork({ on: true });
+      await taskTick();
+      const answer = (await tool(anaKey, "design_get", args)).out;
+      expect(answer.picture_added).toMatch(/\.jpg$/);
+      expect((await tool(anaKey, "design_update", { id, picture })).out.picture_added).toBe(answer.picture_added);
+      expect((await tool<Read>(anaKey, "design_get", { id })).out.pictures).toHaveLength(1);
+    } finally {
+      writeServerWork(before ?? { on: false });
+    }
+  });
+
   it("a picture file the AI made on its own computer goes into the design by a link, as the account, and only a picture", async () => {
     const made = await tool(anaKey, "design_make", { format: "thumbnail", name: "Tiny Acrobatics thumbnail" });
     const asked = await tool<{ run: string; then: string }>(anaKey, "design_update", { id: made.out.id, picture: { path: "/Users/ana/Final exports/crop.png" } });

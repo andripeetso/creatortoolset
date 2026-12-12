@@ -74,12 +74,18 @@ export const FRAME_SOON = "Your computer is making it now";
  * `waitMs`: how long to wait for a computer that is about to make it (a caller that needs it in this answer).
  */
 export async function frameAt(ref: string, actor: string, workspace: string | null, input: FrameInput, cached = false, waitMs = 0): Promise<{ jpeg: Buffer } | { wait: string }> {
-  if (cached && existsSync(input.to) && (await stat(input.to)).size) return { jpeg: await readFile(input.to) };
+  if (cached && existsSync(input.to) && (await stat(input.to)).size) {
+    if (input.then) await framed(input);
+    return { jpeg: input.then ? Buffer.alloc(0) : await readFile(input.to) };
+  }
   if (!(input.files.src && existsSync(input.files.src)) && !input.paths?.src) throw new ClipFrameError("NO_VIDEO", "Recording media is missing.");
   const r = await startTask("frame", ref, actor, workspace, input);
   if (r.state === "queued") {
     // no computer can take it now (its line says so): nothing to wait for
-    if (r.line || !waitMs || (await awaitTask(r.id, waitMs)) !== "done" || !existsSync(input.to)) return { wait: r.line ?? FRAME_SOON };
+    if (r.line || !waitMs) return { wait: r.line ?? FRAME_SOON };
+    const state = await awaitTask(r.id, waitMs);
+    if (state === "waiting") return { wait: FRAME_SOON };
+    if (state === "failed" || (!input.then && !existsSync(input.to))) throw new ClipFrameError("EXTRACTION_FAILED", "The computer could not make that picture.");
     return { jpeg: input.then ? Buffer.alloc(0) : await readFile(input.to) };
   }
   // a frame with a `then` was taken by its tool's step already

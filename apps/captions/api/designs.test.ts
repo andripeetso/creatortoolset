@@ -151,6 +151,97 @@ describe("designs: a cover or a thumbnail from a video's moment", () => {
     expect(thumb.pages[0]!.layers).toHaveLength(1);
   }, 60_000);
 
+  it("previews that finish out of order cannot replace a newer draw or recreate a deleted design", async () => {
+    const { keepDesignLook } = await import("./designs");
+    const d = (await call<Design>("POST", "/api/designs", { format: "thumbnail", blank: true })).body;
+    const current = (await call<Design>("PUT", `/api/designs/${d.id}`, { name: "New" })).body;
+    const stale = await call("GET", `/api/designs/${d.id}/look?since=${d.updatedAt}&frames=p1`);
+    expect(stale.body).toMatchObject({ pictures: [], why: expect.stringMatching(/changed/i) });
+    const to = path.join(dataDir, "designs", d.owner, d.id, ".look-1.json");
+    const keep = (revision: number, key: string) => keepDesignLook(d.owner,
+      { width: d.width, height: d.height, pages: [], fonts: [], files: {}, key, revision, to }, { pictures: [] });
+    await keep(current.updatedAt, "new");
+    await keep(d.updatedAt, "old");
+    expect(JSON.parse(readFileSync(to, "utf8")).key).toBe("new");
+    await call("DELETE", `/api/designs/${d.id}`);
+    await keep(current.updatedAt, "late");
+    expect(existsSync(path.dirname(to))).toBe(false);
+  });
+
+  it("attaches each delayed frame once and discards results for changed or deleted designs", async () => {
+    const { writeServerWork } = await import("./work/server-work");
+    const { taskTick } = await import("./work/tasks");
+    const blank = async () => (await call<Design>("POST", "/api/designs", { format: "thumbnail", blank: true, pages: 2 })).body;
+    const [d, changed, gone] = await Promise.all([blank(), blank(), blank()]);
+    const ask = (target: Design, t: number) =>
+      call<{ request: string; wait?: string; id?: string }>("POST", `/api/designs/${target.id}/pictures`, { version: "ver_v", t, wait: true });
+    const status = (target: Design, request: string, who?: string) =>
+      call("GET", `/api/designs/${target.id}/pictures/requests/${request}`, undefined, who);
+    writeServerWork({ on: false });
+    try {
+      const a = await ask(d, 0.123);
+      expect(a.body.wait).toMatch(/one of your computers/i);
+      expect(a.body.request).toBeTruthy();
+      expect((await ask(d, 0.1231)).body.request).toBe(a.body.request);
+      expect((await status(d, a.body.request, "robin")).status).toBe(404);
+      const b = await ask(d, 0.456);
+      const stale = await ask(changed, 0.789);
+      await ask(gone, 0.321);
+      await call("PUT", `/api/designs/${changed.id}`, { pages: [{ ...changed.pages[0], background: "#ff0000" }] });
+      await call("DELETE", `/api/designs/${gone.id}`);
+      writeServerWork({ on: true });
+      for (let i = 0; i < 4; i++) await taskTick();
+      const got = (await status(d, a.body.request)).body;
+      const second = (await status(d, b.body.request)).body;
+      expect(got.id).toMatch(/\.jpg$/);
+      expect(second.id).toMatch(/\.jpg$/);
+      expect(got.id).not.toBe(second.id);
+      expect((await ask(d, 0.123)).body.id).toBe(got.id);
+      expect((await call<Design>("GET", `/api/designs/${d.id}`)).body.pictures).toEqual([got.id, second.id]);
+      expect((await status(changed, stale.body.request)).body.error).toMatch(/changed/i);
+      expect((await call<Design>("GET", `/api/designs/${changed.id}`)).body.pictures).toEqual([]);
+      expect((await call("GET", `/api/designs/${gone.id}`)).status).toBe(404);
+    } finally {
+      writeServerWork({ on: true });
+    }
+  }, 30_000);
+
+  it("a photo held only by its computer is read there and attached when the computer connects", async () => {
+    const { WORK_V } = await import("../contracts/work");
+    const { claimTask, runTaskJob, taskWorkApp } = await import("./work/tasks");
+    const { client } = await import("./work/computer");
+    const { deviceOf, setDeviceWork, revokeDevice } = await import("./lib/devices");
+    const pc = pairDevice("jordan", "Photo Mac");
+    const other = pairDevice("jordan", "Other Mac");
+    const photo = path.join(dataDir, "sun.png");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=320x240", "-frames:v", "1", photo]);
+    libraryDb().exec("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_sun', 'lib_j', 'image', 'Sun', 'jordan', 0)");
+    libraryDb().prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, mac_path, mac_device, bytes, sha256, state, created_by, created_at) VALUES ('ver_sun', 'ast_sun', 1, 'mac:ver_sun', ?, ?, ?, 'sha-sun', 'ready', 'jordan', 0)").run(photo, pc.device.id, readFileSync(photo).length);
+    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true })).body;
+    const at = `/api/designs/${d.id}/pictures`;
+    const pending = await call("POST", at, { version: "ver_sun", wait: true });
+    expect(pending.body.wait).toMatch(/computer/i);
+    expect(JSON.stringify(pending.body)).not.toContain(dataDir);
+    setDeviceWork(pc.device.id, { v: WORK_V, steps: [], tasks: ["frame"] });
+    try {
+      setDeviceWork(other.device.id, { v: WORK_V, steps: [], tasks: ["frame"] });
+      expect(claimTask(deviceOf(other.device.id)!)).toBeNull();
+      setDeviceWork(other.device.id, { v: WORK_V, steps: [] });
+      const task = claimTask(deviceOf(pc.device.id)!);
+      expect(task?.input).toMatchObject({ files: {}, paths: { src: photo }, still: true });
+      const relay = new Hono().route("/api/devices/relay/work/task", taskWorkApp);
+      const opts = { server: "http://server.test", token: pc.token, beatMs: 20, fetch: (u: string, i?: RequestInit) => Promise.resolve(relay.request(u, i)) };
+      expect(await runTaskJob(task!, client(opts), opts)).toBe("done");
+      const got = (await call("GET", `${at}/requests/${pending.body.request}`)).body;
+      expect(got.id).toMatch(/\.jpg$/);
+      expect((await call("POST", at, { version: "ver_sun" })).body.id).toBe(got.id);
+      await expect(blobs.localCopy("mac:ver_sun")).rejects.toThrow();
+    } finally {
+      await revokeDevice(pc.device.id);
+      await revokeDevice(other.device.id);
+    }
+  }, 30_000);
+
   it("allows any size or custom dimensions for a video frame, and refuses unreadable videos or invalid times", async () => {
     expect((await call("POST", "/api/designs", { format: "portrait", version: "ver_v", t: 1 })).status).toBe(200);
     const custom = await call<Design>("POST", "/api/designs", { format: "custom", w: 1920, h: 1080, version: "ver_v", t: 1 });

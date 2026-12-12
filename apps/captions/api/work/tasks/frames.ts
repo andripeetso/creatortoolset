@@ -121,6 +121,7 @@ taskKind<FrameInput, Record<string, never>>("frame", {
   serve: (t, name) => (name === "src" ? (t.input as FrameInput).files.src : undefined),
   // a computer that has neither the server's copy to download nor the file itself cannot make it
   can: (d, t) => !!t.input.files.src || d.id === t.input.device,
+  canRunOnServer: (t) => !!t.input.files.src,
   async run(input, ctx) {
     const src = await ctx.file("src");
     await frameInto(src, safeMs(input.atMs), path.join(ctx.dir, "frame.jpg"), input, ctx.signal);

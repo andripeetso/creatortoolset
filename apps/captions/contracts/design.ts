@@ -673,6 +673,8 @@ export interface Design extends Omit<DesignSummary, "pages"> {
   styles?: DesignStyles;
   /** the ids of the pictures in its folder */
   pictures: string[];
+  /** A library picture can arrive after the call that asked for it. Request digest → its one attached picture. */
+  pictureRequests?: Record<string, string>;
   /** the animation style whose brief and pictures the AI last designed it from (contracts/editor-styles.ts) */
   look?: string;
   createdAt: number;
