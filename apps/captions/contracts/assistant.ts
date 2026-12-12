@@ -70,6 +70,10 @@ export interface AssistantMessage {
   took?: number;
   /** What the reply did on the way, one line per tool it used ("Looking through Review"), shown as it works. */
   steps?: string[];
+  /** The current step and the last change the app saw. Connection checks never advance these times. */
+  progress?: { started: number; changed: number; count: number; result?: string; completed?: string };
+  /** A Resume message names the interrupted reply. A later attempt has its own reply id. */
+  resumeOf?: string;
   /** What the reply started or opened that the user can look at (a Workshop session, an edit, a link): a card each. */
   work?: AssistantWork[];
   /** Things the reply asked to do on the user's Mac (a command, a file change, a read outside its folder): Allow / Deny each. */
@@ -135,6 +139,9 @@ export interface AssistantWork {
   /** stopped: it ended before it finished (a Stop, a cancel, a delete, a server restart), so nothing runs any more. */
   status: "running" | "done" | "failed" | "stopped";
   detail?: string;
+  /** When a background task began and last reported a change. */
+  started?: number;
+  changed?: number;
   /** What the chat does once this work ends done (workEnded): the tool's text. Kept on the saved card; the page never gets it. */
   resume?: string;
 }
@@ -255,6 +262,8 @@ export interface AssistantTurnInput {
   later?: true;
   /** Retry: the chat's last question is asked again in place, its failed reply dropped, instead of a new message. */
   again?: true;
+  /** Resume this interrupted reply after checking its existing work. */
+  resumeOf?: string;
   /** Which of the user's open Review comments this message takes to the AI (the view's `openNotes`): absent = the ones no
    *  message took yet, false = none (the box's tick off), "all" = those and the ones already sent, again. */
   comments?: false | "all";
@@ -413,6 +422,8 @@ export interface AssistantView {
   /** Whether that AI has Creator Toolset's tools (Claude Code, Codex, Gemini CLI and Grok; the others answer from the message). */
   tools: boolean;
   messages: AssistantMessage[];
+  /** The interrupted reply that can be resumed in this chat. */
+  resumable?: string;
   /** Earlier conversations, newest first. */
   past: AssistantPast[];
   pending: AssistantPending | null;

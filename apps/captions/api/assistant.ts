@@ -51,6 +51,7 @@ import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
 import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
+import { jobStatus, latestJob, resumeNote, statusQuestion, stepLabel } from "./assistant-progress";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantMessageAi, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
@@ -603,6 +604,7 @@ interface TurnInput {
   later?: true;
   /** Retry: ask the chat's last question again in place (TurnInput `again`). */
   again?: true;
+  resumeOf?: string;
   /** Sent with the box's "Send with comments" tick off (the body's `comments: false`). */
   noComments?: true;
   /** The comments already sent go again with this message (the body's `comments: "all"`). */
@@ -661,6 +663,8 @@ function parseTurn(raw: unknown): TurnInput {
     throw new Error(`Add up to ${MAX_CLIPS} library clips at a time.`);
   const clipIds = [...new Set((b.clips ?? []) as string[])];
   const refInputs = parseRefs(b.refs);
+  if (b.resumeOf !== undefined && (typeof b.resumeOf !== "string" || !b.resumeOf || b.again || text !== "Resume" || images.length || pasted.length || fileIds.length || uploadIds.length || paths.length || local.length || clipIds.length || refInputs.length))
+    throw new Error("Choose the interrupted reply to resume.");
   if (b.again !== true && !text && !images.length && !pasted.length && !fileIds.length && !uploadIds.length && !paths.length && !local.length && !clipIds.length && !refInputs.length) throw new Error("Write a message, or add a picture or pasted text.");
   const c = (b.context && typeof b.context === "object" ? b.context : null) as Record<string, unknown> | null;
   const where = c && capped(c.path, CONTEXT_CAPS.path);
@@ -676,7 +680,7 @@ function parseTurn(raw: unknown): TurnInput {
       }
     : undefined;
   const ai = b.ai === null ? null : b.ai === undefined ? undefined : readSelection(b.ai);
-  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], refInputs, refs: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(b.comments === false ? { noComments: true as const } : b.comments === "all" ? { allComments: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
+  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], refInputs, refs: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(typeof b.resumeOf === "string" ? { resumeOf: b.resumeOf } : {}), ...(b.comments === false ? { noComments: true as const } : b.comments === "all" ? { allComments: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
 }
 
 /** A turn's `ai`, checked for shape (its model goes to the AI program as an argument); whose AI it is, sendTurn checks. */
@@ -815,14 +819,30 @@ function messageOf(username: string, id: string): AssistantMessage | undefined {
 }
 
 /** A tool the reply is using, as a line under it (mcp.ts). */
-export function noteStep(username: string, turn: string, step: string, tool?: string): void {
+export function noteStep(username: string, turn: string, label: string, tool?: string) {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
   // an active multi-step turn keeps its MCP job token alive past JOB_TOKEN_MS (throttled to 1 write/min in auth.ts)
   touchJobTokens(turn);
   const steps = (m.steps ??= []);
+  const step = stepLabel(label);
+  const previous = m.progress;
+  const now = Date.now();
+  const repeated = steps.at(-1) === step;
+  const progress: NonNullable<AssistantMessage["progress"]> = m.progress = repeated && previous ? { ...previous } : {
+    started: now, changed: now, count: (previous?.count ?? steps.length) + 1, completed: previous?.completed,
+  };
+  // Only the latest call can report here. Repeated polls with the same answer aren't progress.
+  const finish = (result: string, completed = false) => {
+    const current = messageOf(username, turn);
+    if (current?.status !== "thinking" || current.progress !== progress || progress.result === result) return;
+    progress.result = result;
+    if (completed) progress.completed = step;
+    progress.changed = Date.now();
+    saveSoon(username, turn);
+  };
   // waiting for the writer calls the same tool again and again: one line; keep the latest 120 steps so long turns stay visible
-  if (steps.at(-1) === step) return;
+  if (repeated) return finish;
   if (steps.length >= 120) steps.splice(0, steps.length - 119);
   steps.push(step);
   const chat = chatWith(load(username), turn);
@@ -830,6 +850,7 @@ export function noteStep(username: string, turn: string, step: string, tool?: st
   const toolName = tool?.trim() || (sep > 0 && sep < 40 ? step.slice(0, sep).trim() : step.split(/\s+/)[0] ?? "step");
   recordLedgerTool(chat, toolName, step);
   saveSoon(username, turn);
+  return finish;
 }
 
 /**
@@ -890,6 +911,12 @@ export function noteWork(
     ...(opts?.resumeOnError ? { resumeOnError: true } : {}),
   };
   const wasRunning = had?.status === "running";
+  const changed = !had || had.status !== card.status || had.detail !== card.detail;
+  if (changed && m.progress) m.progress.changed = Date.now();
+  if (card.kind === "background" && changed) {
+    extra.started = had?.started ?? Date.now();
+    extra.changed = Date.now();
+  }
   if (had) Object.assign(had, { status: card.status, detail: card.detail, ...extra });
   else if (!onlyUpdate && (work.length < 20 || card.kind === "background")) work.push({ ...card, ...extra });
   else if (!pendingChanged) return;
@@ -1161,6 +1188,7 @@ export function workEnded(
     const texts = ended.flatMap((w) => (w.resume ? [w.resume] : []));
     const cardWantsErrorResume = ended.some((w) => !!w.resumeOnError);
     for (const w of ended) {
+      if (w.kind === "background") w.changed = Date.now();
       Object.assign(w, { status: storedStatus, ...(end.detail ? { detail: end.detail } : {}), ...(end.href ? { href: end.href } : {}) });
       if (w.kind === "background") forgetBackground(conv, w.id);
       delete w.resume;
@@ -1962,12 +1990,14 @@ function view(username: string, admin: boolean, chat?: Chat): AssistantView {
   const fallback = routeOf(username, admin);
   const route = own || fallback;
   const notes = noteSplit(username, c.messages);
+  const job = latestJob(c.messages);
   return {
     id: chat?.id ?? conv.id!,
     provider: providerOf(route),
     aiName: route?.instance.name ?? "",
     tools: hasTools(route),
-    messages: enrichMessages((chat ?? conv).messages.slice(-80)),
+    messages: enrichMessages(c.messages.slice(-80)).map((m) => m.steps?.some((s) => s !== stepLabel(s)) ? { ...m, steps: m.steps.map(stepLabel) } : m),
+    ...(job?.resumable && !replyWorking(c) ? { resumable: job.reply.id } : {}),
     ...(notes.fresh.length || notes.told.length ? { openNotes: notes } : {}),
     // a chat made by POST /chats shows here once it has a message
     past: chat ? [] : (conv.past ?? []).filter((p) => p.messages.length).map((p) => ({ id: p.id, title: p.title ?? titleOf(p.messages), at: p.messages.at(-1)?.at ?? 0, count: p.messages.length, ...(working(p) ? { working: true as const } : {}), ...(isSettled(conv, p) ? { settled: true as const } : {}) })),
@@ -2749,6 +2779,18 @@ async function clearStrandedPendingRevisions(editId: string): Promise<void> {
   }
 }
 
+/** A delayed chunk may arrive after the user stopped the reply or after the final answer. */
+function replyDelta(username: string, id: string, stop: AbortController, text: string): void {
+  if (stop.signal.aborted || runsOf(username).get(id) !== stop) return;
+  const m = messageOf(username, id);
+  if (m?.status !== "thinking" || m.text === text) return;
+  m.text = text;
+  const now = Date.now();
+  if (m.progress) m.progress.changed = now;
+  else m.progress = { changed: now, started: m.started ?? m.at, count: m.steps?.length ?? 0 };
+  saveSoon(username, id);
+}
+
 /** A reply being written: it fills in as its answer streams, then its status says how it ended. */
 async function runReply(username: string, replyId: string, answer: (run: { cancel: AbortSignal; onAsk: (ask: MacAsk) => MacAskStatus; onDelta: (text: string) => void }) => Promise<string>): Promise<void> {
   const stop = new AbortController();
@@ -2760,12 +2802,9 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     const text = await answer({
       cancel: stop.signal,
       onAsk: (ask) => approvalFor(username, replyId, ask),
-      onDelta: (t) => {
-        const m = messageOf(username, replyId);
-        if (m) m.text = t;
-        saveSoon(username, replyId);
-      },
+      onDelta: (t) => replyDelta(username, replyId, stop, t),
     });
+    if (stop.signal.aborted) throw new Error("Stopped.");
     Object.assign(messageOf(username, replyId) ?? {}, { status: "done", text, error: undefined });
   } catch (e) {
     const m = messageOf(username, replyId);
@@ -3300,6 +3339,18 @@ function startHeld(
     return false;
   }
   reply.ai = aiOf(route);
+  // Recheck the job after the queue, even across a server restart.
+  if (!h.fromTurn && asked.resumeOf) {
+    const job = latestJob(list.slice(0, list.indexOf(asked)));
+    if (!job?.resumable || job.reply.id !== asked.resumeOf) {
+      reply.status = "done";
+      reply.text = job ? jobStatus(job) : "I can’t verify any earlier work in this chat.";
+      delete reply.ai;
+      sayLater(username, reply.id);
+      return false;
+    }
+    h.fit = resumeNote(job, marks(username, job.original, true));
+  }
   const images = (asked.images ?? []).flatMap((im) => {
     const f = imageFile(username, im.id);
     return f ? [{ name: im.name, type: f.type, data: readFileSync(f.file).toString("base64"), bytes: Buffer.alloc(0) }] : [];
@@ -3582,12 +3633,9 @@ export async function runInChat(
       background: true,
       cancel: stop.signal,
       ...(session ? { session } : {}),
-      onDelta: (t) => {
-        const m = messageOf(username, reply.id);
-        if (m) m.text = t;
-        saveSoon(username, reply.id);
-      },
+      onDelta: (t) => replyDelta(username, reply.id, stop, t),
     });
+    if (stop.signal.aborted) throw new Error("Stopped.");
     Object.assign(messageOf(username, reply.id) ?? {}, { status: "done", text });
     return { chat: chatId, text };
   } catch (e) {
@@ -3786,6 +3834,13 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   // read after the last await: a New chat meanwhile swaps what the open chat is
   const chat = target();
   if (!chat) return c.json({ error: "Chat not found" }, 404);
+  if (input.resumeOf) {
+    // Idempotent across double clicks, delivery retries and reconnects. Never look outside the named chat.
+    const job = latestJob(chat.messages);
+    if (chat.messages.some((m) => m.resumeOf === input.resumeOf) || (job?.reply.id === input.resumeOf && job.live))
+      return c.json(view(u.username, u.role === "admin", chat));
+    if (job?.reply.id !== input.resumeOf || !job.resumable || replyWorking(chat)) return c.json({ error: "This reply can no longer be resumed." }, 409);
+  }
   // Retry: the question is asked again as it stands, not said a second time; the failed reply goes only when it holds
   // nothing (a card of work it started, its steps or a question stay)
   const failed = chat.messages.at(-1);
@@ -3803,7 +3858,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   chat.workspace ??= ws;
   // and is back at work in it: a chat put away till later is no longer away
   chat.snooze = undefined;
-  if (again && !failed!.work?.length && !failed!.steps?.length && !failed!.action) chat.messages.pop();
+  if (again && !statusQuestion(again) && !failed!.work?.length && !failed!.steps?.length && !failed!.action) chat.messages.pop();
   const prevReply = [...chat.messages].reverse().find((m) => m.role === "assistant");
   if (prevReply && !prevReply.ai && (prevRoute.instance.id !== replyRoute.instance.id || prevRoute.selection.model !== replyRoute.selection.model)) {
     prevReply.ai = aiOf(prevRoute);
@@ -3813,6 +3868,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     id: randomUUID(),
     role: "user",
     text: input.text,
+    ...(input.resumeOf ? { resumeOf: input.resumeOf } : {}),
     at: now,
     ...(images.length ? { images } : {}),
     ...(input.pasted.length ? { pasted: input.pasted.map((p) => p.name) } : {}),
@@ -3823,9 +3879,20 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.clips.length ? { clips: input.clips } : {}),
     ...(input.refs.length ? { refs: input.refs } : {}),
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
-    // the open Review comments it takes to the AI: the ones no message took yet, and on purpose the others again
-    ...noteStamp(u.username, chat.messages, input),
   };
+  // A status check makes no AI request and must leave unread Review comments for the next real instruction.
+  if (statusQuestion(asked)) {
+    // Respond now, even while the foreground turn is running. No command goes on its queue.
+    const active = chat.messages.findIndex((m) => m.status === "thinking" && !m.wait);
+    const job = latestJob(active === -1 ? chat.messages : chat.messages.slice(0, active + 1));
+    const text = job ? jobStatus(job) : "I can’t verify any earlier work in this chat.";
+    if (!again) chat.messages.push(asked);
+    chat.messages.push({ id: randomUUID(), role: "assistant", text, at: now + 1, status: "done" });
+    save(u.username);
+    tell(u.username, asked.id);
+    return c.json(view(u.username, u.role === "admin", chatId === undefined ? undefined : chat), 202);
+  }
+  if (!again) Object.assign(asked, noteStamp(u.username, chat.messages, input));
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);
   const effectiveContext = input.context ?? chatContextOf(chat);

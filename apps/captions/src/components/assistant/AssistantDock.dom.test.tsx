@@ -520,6 +520,42 @@ it("renders boxed provider errors and inline model swap dividers between turns",
   expect(full.indexOf("Continue on Gemini")).toBeGreaterThan(full.indexOf("Context handoff"));
 });
 
+it("shows the complete interim text, last real change and a separate Resume after a status check", async () => {
+  useChatMode.setState({ on: true });
+  const started = Date.now() - 80_000;
+  const reply = { id: "work", role: "assistant", status: "thinking", text: "Making both thumbnails now.", started, at: started, steps: ["Designing"], progress: { count: 3, started, changed: started, result: "Waiting for a preview" } };
+  const messages: object[] = [{ role: "user", id: "u", text: "Make two thumbnails", at: started }, reply];
+  const view = { id: "tiny", chats: true, provider: "claude", aiName: "Claude", tools: true, messages, past: [], pending: null, navigate: null, resumable: undefined as string | undefined };
+  const sent: object[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (String(url) === "/api/assistant") return Response.json(view);
+    if (String(url) === "/api/assistant/chats/tiny/turn") {
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json(view);
+    }
+    return new Response(null, { status: 404 });
+  });
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+  expect(document.body.textContent).toContain("Making both thumbnails now.");
+  expect(document.body.textContent).toContain("Step 3");
+  expect(document.body.textContent).toContain("Waiting for a preview");
+  expect(document.body.textContent).toContain("Waiting for an update");
+  expect(document.body.textContent).toContain("Last change");
+  Object.assign(reply, { text: "Making both thumbnails now.\n\n*Stopped.*", status: "done" });
+  messages.push({ role: "user", id: "check", text: "status?", at: Date.now() }, { role: "assistant", id: "answer", status: "error", text: "Could not get status", at: Date.now() });
+  view.resumable = "work";
+  await act(async () => { for (const refresh of topicListeners.get("assistant") ?? []) refresh(); });
+  const button = (name: string) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === name);
+  expect(button("Retry")).toBeDefined();
+  expect(document.body.textContent).toContain("Work started separately may still be running");
+  await act(async () => button("Resume")!.click());
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ text: "Resume", resumeOf: "work" });
+  expect(sent[0]).not.toHaveProperty("again");
+});
+
 it("forwards chat id and newly picked model when clicking Retry on a failed reply", async () => {
   useChatMode.setState({ on: true });
   const claude = { instance: "claude", driver: "claude", model: "claude-opus-5-5", name: "Claude Code" };

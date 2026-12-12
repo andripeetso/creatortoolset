@@ -175,7 +175,12 @@ export function AssistantDock() {
   const [cite, setCite] = useState<ReturnType<typeof citeAt>>(null);
   const readAloud = useReadAloud();
   const real = !!me;
-  const [view, setView] = useState<AssistantView | null>(null);
+  const [view, applyView] = useState<AssistantView | null>(null);
+  const readNumber = useRef(0);
+  const setView = useCallback((next: AssistantView) => {
+    readNumber.current++;
+    applyView(next);
+  }, []);
   /** Each video upload of this window, by its chip's key: Stop and a chip's X end it. */
   const uploads = useRef(new Map<string, Upload>());
   /** The sends this window answered, by their reply's id (null: it told the server the file isn't here), and how far each is. */
@@ -241,8 +246,9 @@ export function AssistantDock() {
   // in between would put the chat up first, in the old layout, so it waits
   const landing = useRef({ on: false, missed: false });
   const load = useCallback(async () => {
+    const read = ++readNumber.current;
     const r = await getAssistant();
-    if (!r.ok) return;
+    if (!r.ok || read !== readNumber.current) return;
     if (landing.current.on) return void (landing.current.missed = true);
     setView(r.data);
     useAssistant.getState().set({ connected: r.data.provider !== "none" });
@@ -272,7 +278,8 @@ export function AssistantDock() {
   }, [chatMode]);
 
   const last = view?.messages.at(-1);
-  const viewThinking = last?.status === "thinking";
+  // A status check can answer immediately beneath an active reply. Stop still belongs to that reply.
+  const viewThinking = !!view?.messages.some((m) => m.status === "thinking");
   const thinking = !activeDraft && viewThinking;
   // background work started by a reply (an edit, an export) still running after the reply itself finished
   const processing = !activeDraft && !viewThinking && !!view?.messages.some((m) => m.work?.some((w) => w.status === "running"));
@@ -462,7 +469,7 @@ export function AssistantDock() {
   // the current project's colour, like the home page's tools (violet when Settings → Appearance turns it off)
   const tint = { "--tint": "rgb(var(--violet-600))" } as React.CSSProperties; // the project's colour (data-tint on <html>)
 
-  const send = async (it: Omit<Queued, "id">, again?: true): Promise<boolean> => {
+  const send = async (it: Omit<Queued, "id">, action?: true | { resumeOf: string }): Promise<boolean> => {
     stopSpeaking();
     unlockAudio();
     setBusy(true);
@@ -474,9 +481,10 @@ export function AssistantDock() {
       // a new chat is filed in the workspace picked for it (a chat that has one keeps it)
       ...(targetWs ? { workspace: targetWs } : {}),
       ...(it.ai !== undefined ? { ai: it.ai } : {}),
-      ...(again ? { again } : {}),
+      ...(action === true ? { again: true as const } : action),
     };
     // a message goes to the chat it was written in, even when another one is open by now
+    const sentAt = readNumber.current;
     const r = it.chat && viewRef.current?.chats ? await sendTurnTo(it.chat, input) : await sendTurn(input);
     setBusy(false);
     // the server has the chat's AI now: its view says it from here on
@@ -485,7 +493,8 @@ export function AssistantDock() {
     if (r.ok) {
       // sent again on purpose, once: a message that failed and went back to the box keeps the tick
       if (it.comments === "all") useFeedback.setState({ resend: false });
-      if (r.data.id === openId.current) setView(r.data);
+      if (r.data.id === openId.current && sentAt !== readNumber.current) void load();
+      else if (r.data.id === openId.current) setView(r.data);
       else reloadChats();
     } else {
       const shown = !it.chat || (!useChatDrafts.getState().activeDraftId && openId.current === it.chat);
@@ -1568,6 +1577,10 @@ export function AssistantDock() {
                 // the newest reply a usage limit stopped is said by the bar over the message box, older ones by a card in
                 // the chat, never as an error (owner, 11-14: "the inside the chat error makes it feel broken")
                 const quiet = quietLimit(all, i);
+                const resumeOf = view.resumable;
+                const resume = resumeOf && !quiet && !me?.viewOnly && !thinking && !busy && i === all.length - 1
+                  ? () => void send({ chat: view.id, text: "Resume" }, { resumeOf })
+                  : undefined;
                 // the last reply failed or was cut off (a restart, the Mac gone): send the question again in place
                 let askAt = i - 1;
                 while (askAt >= 0 && all[askAt]!.role === "assistant" && all[askAt]!.status === "error") askAt--;
@@ -1606,7 +1619,7 @@ export function AssistantDock() {
                 return (
                   <Fragment key={m.id}>
                     {swap && <ModelSwapDivider from={swap.from} to={swap.to} providersView={providersView} />}
-                    <Message m={m} onRetry={retry} onChoose={choose} onFolder={folder} onView={setView} sending={sendState[m.id]} onCancelSend={() => cancelSend(m.id)} onBranch={branch} waiting={waiting} quiet={quiet} served={served} />
+                    <Message m={m} onRetry={retry} onResume={resume} onChoose={choose} onFolder={folder} onView={setView} sending={sendState[m.id]} onCancelSend={() => cancelSend(m.id)} onBranch={branch} waiting={waiting} quiet={quiet} served={served} />
                   </Fragment>
                 );
               })}
@@ -1806,6 +1819,7 @@ function internalLabel(text: string): string {
 export function Message({
   m,
   onRetry,
+  onResume,
   onChoose,
   onFolder,
   onView,
@@ -1820,6 +1834,7 @@ export function Message({
   /** Finished edit cards a draft card took the place of (servedWork): not drawn. */
   served?: Set<AssistantWork>;
   onRetry?: () => void;
+  onResume?: () => void;
   onChoose?: (text: string) => void;
   onFolder?: () => void;
   onView: (v: AssistantView) => void;
@@ -1956,6 +1971,14 @@ export function Message({
     );
   const steps = m.steps ?? [];
   const working = m.status === "thinking";
+  const clock = (
+    <p className={cn("w-fit text-xs text-muted-foreground tabular-nums", !steps.length && !m.text && "ct-shimmer")}>
+      Working for <WorkingFor since={m.started ?? m.at} changed={m.progress?.changed ?? (!m.text ? m.started ?? m.at : undefined)} />
+      {!!m.progress?.count && <> · Step {m.progress.count}</>}
+    </p>
+  );
+  const outcome = m.progress?.result && (working || m.status === "error" || m.text.endsWith("*Stopped.*"))
+    ? <p className="text-xs text-muted-foreground">{m.progress.result}</p> : null;
   // a reply waiting for its videos or its turn hasn't started: its line is under the message it answers
   if (working && !m.text && m.wait && !steps.length && !m.send) return null;
   const needsMacSend = !!m.send && !thisMacBridge();
@@ -1963,13 +1986,9 @@ export function Message({
     return (
       <div className="space-y-1">
         {/* a reply waiting for its videos or its turn, or sending a file, isn't working yet: its own line says so */}
-        {!m.wait && !(m.send && (sending || needsMacSend)) && (
-          // before the first step this line is all there is: the light runs through it
-          <p className={cn("w-fit text-xs text-muted-foreground tabular-nums", !steps.length && "ct-shimmer")}>
-            Working for <WorkingFor since={m.started ?? m.at} />
-          </p>
-        )}
+        {!m.wait && !(m.send && (sending || needsMacSend)) && clock}
         <Steps steps={steps.map((label) => ({ label }))} working={!m.wait && !(m.send && (sending || needsMacSend))} />
+        {outcome}
         <WorkCards work={m.work} hidden={served} />
         <VideoCards media={m.media} />
         <ShownPictures images={m.images} />
@@ -2003,15 +2022,16 @@ export function Message({
         )}
       </div>
     );
-  const again = onRetry && (
-    <button
-      type="button"
-      onClick={onRetry}
-      className="mt-1.5 flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:text-[var(--tint)]"
-      title="Send the last message again"
-    >
-      <RotateCcw className="size-3.5" /> Retry
-    </button>
+  const action = "flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:text-[var(--tint)]";
+  const again = (onRetry || onResume) && (
+    <div className="mt-1.5 flex flex-wrap gap-2">
+      {onRetry && <button type="button" onClick={onRetry} className={action} title="Send the last message again">
+        <RotateCcw className="size-3.5" /> Retry
+      </button>}
+      {onResume && <button type="button" onClick={onResume} className={action} title="Check existing work and continue the interrupted request">
+        Resume
+      </button>}
+    </div>
   );
   const errLine = m.error ?? m.text;
   const endedAt = (m.started ?? m.at) + (m.took ?? 0);
@@ -2029,12 +2049,9 @@ export function Message({
     );
   return (
     <div className={cn("group/msg max-w-[94%] leading-relaxed", enter, "motion-safe:slide-in-from-bottom-1")}>
-      {working && (
-        <p className="text-xs text-muted-foreground tabular-nums">
-          Working for <WorkingFor since={m.started ?? m.at} />
-        </p>
-      )}
+      {working && clock}
       <Steps steps={steps.map((label) => ({ label }))} working={working && !!steps.length} took={m.took} />
+      {outcome}
       <WorkCards work={m.work} hidden={served} />
       <VideoCards media={m.media} />
       <ShownPictures images={m.images} />
@@ -2078,6 +2095,9 @@ export function Message({
         </>
       )}
       <ActionCard action={m.action} />
+      {m.text.endsWith("*Stopped.*") && !!steps.length && !m.work?.length && (
+        <p className="mt-1 text-xs text-muted-foreground">The reply stopped. Work started separately may still be running.</p>
+      )}
       {again}
       {onFolder && (
         <button

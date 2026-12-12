@@ -144,8 +144,16 @@ function BackgroundCard({ w }: { w: AssistantWork }) {
           <Icon className="size-3.5" />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium text-foreground">{w.title}</span>
+          <span className="block truncate text-sm font-medium text-foreground">{w.status === "running" ? w.title : "Background work"}</span>
           {w.detail && <span className="block truncate text-xs text-muted-foreground">{w.detail}</span>}
+          {w.status === "running" && w.started && (
+            <span className="block text-xs tabular-nums text-muted-foreground">
+              <WorkingFor since={w.started} changed={w.changed ?? w.started} />
+            </span>
+          )}
+          {(w.status === "stopped" || w.status === "failed") && (
+            <span className="block text-xs text-muted-foreground">Work started separately may still be running.</span>
+          )}
         </span>
         {w.status === "running" && (
           <button
@@ -259,7 +267,7 @@ export function duration(ms: number) {
 }
 
 /** How long it has been working, ticking: "1m 3s" at the top of a reply, `compact` "57s", "4m", "1h 5m" in Earlier chats. */
-export function WorkingFor({ since, compact = false }: { since: number; compact?: boolean }) {
+export function WorkingFor({ since, compact = false, changed }: { since: number; compact?: boolean; changed?: number }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -268,5 +276,7 @@ export function WorkingFor({ since, compact = false }: { since: number; compact?
   // the server's clock and this one can differ: never below zero
   const ms = Math.max(0, now - since);
   const m = Math.floor(ms / 60_000);
+  if (changed && now - changed >= 30_000)
+    return <>{duration(ms)} · Waiting for an update · Last change {duration(now - changed)} ago</>;
   return <>{!compact || m < 1 ? duration(ms) : m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`}</>;
 }

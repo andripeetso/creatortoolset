@@ -2038,7 +2038,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
   } else {
     handler = tools(call, auth, origin, user, ctx.sure)[name];
   }
-  if (turn) noteStep(user.username, turn, stepFor(name, normArgs, plugged.steps), name);
+  const finishStep = turn ? noteStep(user.username, turn, stepFor(name, normArgs, plugged.steps), name) : undefined;
   try {
     if (!handler) throw new ToolError(`Unknown tool ${name}.`);
     const off = plug ? await offHere(user, plugged.from.get(name)!) : null;
@@ -2052,6 +2052,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
     // a tool that needs the person first answers ACTION_NEEDED (library gate, downloads): the card shows it, the reply stops
     const action = result && typeof result === "object" && ACTION_NEEDED in result ? ((result as Args)[ACTION_NEEDED] as ActionNeeded) : null;
     if (action) {
+      finishStep?.("Waiting for you");
       if (turn) noteAction(user.username, turn, action);
       return { content: [{ type: "text", text: JSON.stringify({ [ACTION_NEEDED]: action, stop: ACTION_STOP[action.kind] }) }] };
     }
@@ -2070,8 +2071,14 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
     // an AI app outside the dock draws some answers as a card (mcp-cards.ts): its data rides beside the text, for the card alone
     // (never for a plug-in's answer to a tool of the same name: its answer is its own shape)
     const card = !turn && !confirmed && !plug && !isJob(auth) && hasCard(name) ? cardFor(name, normArgs, answerOf(result, content), origin, mediaLinks(auth.get("authorization"), user.username, origin)) : null;
+    // A call can succeed before its work finishes. No raw tool output belongs in a progress label.
+    if (said.picture_pending) finishStep?.("Waiting for the picture");
+    else if (said.no_pictures) finishStep?.("Waiting for a preview");
+    else if (said.picture_added) finishStep?.("Picture added", true);
+    else finishStep?.("Step answered", true);
     return card ? { content, _meta: { card } } : { content };
   } catch (e) {
+    finishStep?.(e instanceof Asked ? "Waiting for confirmation" : "Could not complete this step");
     if (e instanceof Asked)
       return { content: [{ type: "text", text: `Asked the user: "${e.message}" Nothing has been changed. It is done when they press Yes on the card under your reply: say that you asked, end your reply and wait.` }] };
     return { content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }], isError: true };

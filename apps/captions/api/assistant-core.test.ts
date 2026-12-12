@@ -254,6 +254,63 @@ describe("a tool asks before it deletes", () => {
   });
 });
 
+describe("progress and recovery", () => {
+  it("retains a whole interim sentence, counts changes once, and ignores a stopped call's later updates", async () => {
+    const cookie = await cookieOf("ana");
+    const t = await turn(cookie, "Make two thumbnails");
+    const send = (kind: string, body: unknown) => app.request(`/api/devices/relay/${t.job.id}/${kind}`, { method: "POST", ...json(body, { authorization: `Bearer ${mac.token}` }) });
+    await send("text", { text: "Making" });
+    await send("text", { text: "Making both thumbnails now." });
+    await send("step", { label: "Command: cat /home/example/private" });
+    const first = (await viewOf(cookie)).messages.at(-1)!;
+    expect(first).toMatchObject({ status: "thinking", text: "Making both thumbnails now.", steps: ["Running a command"], progress: { count: 1 } });
+    await send("step", { label: "Command: cat /home/example/private" });
+    await send("text", { text: first.text });
+    expect((await viewOf(cookie)).messages.at(-1)!.progress).toEqual(first.progress);
+    await tool(t.token, "tiny_prefs");
+    await tool(t.token, "tiny_wipe");
+    expect((await viewOf(cookie)).messages.at(-1)?.progress).toMatchObject({ count: 3, completed: "Checking the tiny things", result: "Could not complete this step" });
+    const status = await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "status?" }, { cookie }) });
+    const snapshot = await status.json() as AssistantView;
+    expect(snapshot.messages.at(-1)).toMatchObject({ status: "done", text: expect.stringContaining("The reply is still open") });
+    expect(snapshot.messages.filter((m) => m.status === "thinking").map((m) => m.id)).toEqual([first.id]);
+    await app.request("/api/assistant/stop", { method: "POST", ...json({ reply: first.id }, { cookie }) });
+    await send("text", { text: "This late chunk must stay out of the stopped reply." });
+    const stopped = await viewOf(cookie);
+    expect(stopped.messages.find((m) => m.id === first.id)?.text).toBe("Making both thumbnails now.\n\n*Stopped.*");
+    expect(stopped.resumable).toBe(first.id);
+  });
+
+  it("answers status without a provider run and resumes the original task once by reply id", async () => {
+    const cookie = await cookieOf("ana");
+    const t = await turn(cookie, "Finish the tiny film");
+    await tool(t.token, "tiny_card", { id: "checkpoint", status: "done" });
+    await app.request(`/api/devices/relay/${t.job.id}/fail`, { method: "POST", ...json({ error: "Computer disconnected" }, { authorization: `Bearer ${mac.token}` }) });
+    await vi.waitFor(async () => expect((await viewOf(cookie)).messages.at(-1)?.status).toBe("error"));
+    const { id, resumable } = await viewOf(cookie);
+    expect(resumable).toBeTruthy();
+    const post = (data: unknown) => app.request(`/api/assistant/chats/${id}/turn`, { method: "POST", ...json(data, { cookie }) });
+    const status = await (await post({ text: "status?" })).json() as AssistantView;
+    expect(status.messages.at(-1)).toMatchObject({ status: "done", text: expect.stringContaining("1 of 1 tasks reported completion") });
+    expect(status.resumable).toBe(resumable);
+    expect((await post({ text: "Resume", resumeOf: "stale" })).status).toBe(409);
+    const again = () => post({ text: "Resume", resumeOf: resumable });
+    const pair = await Promise.all([again(), again()]);
+    expect(pair.map((r) => r.status).sort()).toEqual([200, 202]);
+    const resumed = await claim();
+    expect(resumed.user).toContain("Finish the tiny film");
+    expect(resumed.user).toContain("edit:checkpoint:new (done)");
+    expect(resumed.user).toContain("continue only the missing steps");
+    await finish(resumed.id);
+    await vi.waitFor(async () => expect((await viewOf(cookie)).messages.at(-1)?.status).toBe("done"));
+    expect((await again()).status).toBe(200);
+    const after = await viewOf(cookie);
+    expect(after.resumable).toBeUndefined();
+    expect(after.messages.filter((m) => m.resumeOf === resumable)).toHaveLength(1);
+    expect(after.messages.find((m) => m.id === resumable)?.status).toBe("error");
+  });
+});
+
 describe("Retry", () => {
 
   it("keeps a failed reply that holds a card of work it started, and still says the question once even if retried twice", async () => {
