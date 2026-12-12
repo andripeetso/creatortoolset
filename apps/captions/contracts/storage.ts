@@ -173,6 +173,27 @@ export const STORAGE_SCHEMA = 3;
 export interface StorageState {
   schemaVersion?: number;
   folders: StorageFolder[];
+  /** Per account, workspace and computer. Keep a removed folder's id until another is deliberately selected. */
+  importFolders?: { workspace: string; host: string; folderId: string }[];
+  /** Changes to configuration only. A reader's report must not invalidate an open folder picker. */
+  folderVersion?: number;
+  /** Receipt for the last folder-only save, including its reviewed and resulting revisions. */
+  lastFolderSave?: string;
+}
+
+/** The configured source, even when its disk is away. Callers with a scoped list can include reachable shares.
+ * Legacy configurations used workspace-specific sources before shared ones, in registration order. */
+export function selectedImportFolder(st: StorageState, host: string, workspace = "", eligible?: StorageFolder[]): StorageFolder | undefined {
+  const rows = (eligible ?? st.folders.filter((f) => f.origin.host === host && folderIn(f, (w) => (w ?? "") === workspace))).filter((f) => f.role === "footage");
+  const choice = st.importFolders?.find((x) => x.workspace === workspace && x.host === host);
+  if (choice) return rows.find((f) => f.id === choice.folderId);
+  return rows.find((f) => f.workspace !== EVERY_WORKSPACE) ?? rows[0];
+}
+
+/** A missing or disconnected selection must never redirect new copies to the next drive. */
+export function importDestination(st: StorageState, host: string, workspace?: string, eligible?: StorageFolder[]): StorageFolder | undefined {
+  const f = selectedImportFolder(st, host, workspace, eligible);
+  return f && !f.error && !f.missing && (!f.folderState || f.folderState === "ok") ? f : undefined;
 }
 
 /** Whether a Library's own Footage/ was a Media folder: only for one made before 2026-11-17, where setup and card copies
@@ -255,6 +276,14 @@ export interface AddFolderBody {
   make?: boolean;
 }
 
+/** One reviewed change to an account's folders on a computer. A destination can be changed without adding a row. */
+export interface FolderPlan {
+  expectedRevision?: string;
+  host: string;
+  rows: Omit<AddFolderBody, "host">[];
+  preferredPath?: string;
+}
+
 /** `workspaces`: the ones it is in (one or more), null = every workspace. `workspace`: one id or null, from before.
  *  An Exports folder takes the workspaces it is given off the Exports folder that had them (api/devices-storage.ts). */
 export type MoveFolderBody = { workspaces: string[] | null } | { workspace: string | null };
@@ -262,6 +291,8 @@ export type MoveFolderBody = { workspaces: string[] | null } | { workspace: stri
 /** GET /api/devices/storage: the account's folders, plus the disks of the server's own computer when the server runs on
  *  one (CT_LOCAL=1, the owner's Mac). On a hosted server it is empty, so no one sees another machine's disks. */
 export interface StorageView extends StorageState {
+  revision?: string;
+  importWorkspace?: string;
   serverDisks: Disk[];
   /** The account's computers (device ids) that are the machine this server runs on, where the server may read the
    *  person's folders: a folder added on one joins the Media Library, so the page shows what a big one takes first. */

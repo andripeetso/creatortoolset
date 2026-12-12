@@ -1,14 +1,16 @@
 import { Hono, type Context } from "hono";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
+import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { EVERY_WORKSPACE, FOLDER_LABELS, LEAVE_OUT_MAX, libraryBase, parseLeaveOut, STORAGE_ROLES, STORAGE_SCHEMA, THIS_COMPUTER, exportsOf, folderIn, okFolderPath, type StorageFolder, type StorageState, type StorageView } from "../contracts/storage";
+import { EVERY_WORKSPACE, FOLDER_LABELS, LEAVE_OUT_MAX, libraryBase, parseLeaveOut, STORAGE_ROLES, STORAGE_SCHEMA, THIS_COMPUTER, selectedImportFolder, type FolderPlan, exportsOf, folderIn, okFolderPath, type StorageFolder, type StorageState, type StorageView } from "../contracts/storage";
 import type { AuthVars } from "./auth";
+import { mayChange } from "./users";
 import { actionCard, type FolderAsk } from "../contracts/library";
 import { deviceOf, isThisMachine, listDevices } from "./lib/devices";
 import { env, isCloud } from "./lib/env";
-import { addWatchFolder, removeWatchFolder, watchAllowed } from "./library/watch";
+import { addWatchFolder, removeWatchFolder, scanSoon, watchAllowed } from "./library/watch";
 import { inside, localDisks, mediaFolders, migrateStorage, mountOf, parseStorageFile, readsInto, storageFilePath, withMounts } from "./lib/storage";
 import { mergeStudio, replacedIds, studioRows, type HostLookup } from "./lib/studio-folders";
 import { resolveDevice } from "./library/whereis";
@@ -16,7 +18,7 @@ import { keptApp } from "./kept";
 import { libraryDb } from "./library/db";
 import { repointFolders } from "./library/place-rows";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
-import { inProjectOf, projectOf } from "./lib/project-of";
+import { allSharedProjects, inProjectOf, projectOf } from "./lib/project-of";
 import { ownedProjects, sharedProjects } from "./lib/workshop/workspace";
 import { ensureLibrary, setupNeeded } from "./library/access";
 import { workspaceById } from "./lib/workspaces";
@@ -27,6 +29,7 @@ import { writeJsonAtomic } from "./lib/write-json";
  * Settings → Folders (contracts/storage.ts), mounted at /api/devices/storage by devices.ts:
  *   GET    /                        → StorageView (this account's folders, and the server's own disks when CT_LOCAL=1);
  *                                     ?all=1: every workspace's folders
+ *   POST   /plan                    → apply reviewed changes and an optional import destination in one revision
  *   POST   /folders   {role, host, path} → use a folder as a Media folder (role "footage"; this computer's also go on the
  *                                          Library's watch list), as the workspace's Projects folder (role "projects": in
  *                                          place of the one it had), or as its Exports folder (role "library": exactly that
@@ -45,6 +48,7 @@ import { writeJsonAtomic } from "./lib/write-json";
 
 type C = Context<{ Variables: AuthVars }>;
 const file = (user: string) => storageFilePath(env.dataDir, user);
+const stagedFile = (user: string) => `${file(user)}.setup`;
 
 /** Writes queue per account, so two requests never read the same list and lose one change. */
 const chains = new Map<string, Promise<unknown>>();
@@ -54,10 +58,8 @@ function chained<T>(user: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-/**
- * No file yet, or a file that is not valid JSON: an empty list (parseStorageFile logs the bad one). A file from before
- * schema 2 is moved on read (lib/storage.ts migrateStorage) and written back in the account's queue.
- */
+/** Until the settings transaction commits, readers keep the last working snapshot. */
+const pending = new Map<string, StorageState>();
 /** The account's file as text, or "{}" when there is none. Any other read error throws: the empty list would be saved over it. */
 const readRaw = (user: string) =>
   readFile(file(user), "utf-8").catch((e: NodeJS.ErrnoException) => {
@@ -66,18 +68,15 @@ const readRaw = (user: string) =>
   });
 
 async function readStorage(user: string): Promise<StorageState> {
+  const active = pending.get(user);
+  if (active) return structuredClone(active);
   const raw = await readRaw(user);
   const parsed = parseStorageFile(raw);
   // nothing to migrate: the first folder saved onto it is written as the current schema, so no read rewrites it later
   if (!parsed.folders.length) return { ...parsed, schemaVersion: STORAGE_SCHEMA };
   const here = listDevices((d) => d.owner === user && isThisMachine(d.id))[0]?.id;
-  const { st, changed } = migrateStorage(parsed, here, resolveDevice);
-  if (changed) void chained(user, async () => {
-    const now = parseStorageFile(await readRaw(user));
-    const again = migrateStorage(now, here, resolveDevice);
-    if (again.changed) await writeStorage(user, again.st);
-  }).catch((e: unknown) => console.warn(`[devices-storage] schema 2 not saved: ${e instanceof Error ? e.message : e}`));
-  return st;
+  // Resolve older computer ids in memory. Persist on the next write, never on a read.
+  return migrateStorage(parsed, here, resolveDevice).st;
 }
 
 /**
@@ -100,12 +99,14 @@ export async function importStudioFile(file: string, fallbackOwner: string, prep
   const byOwner = studioRows(studio.folders, lookup, fallbackOwner);
   for (const [owner, rows] of byOwner) {
     await chained(owner, async () => {
-      const st = await readStorage(owner);
+      const st = await changingStorage(owner);
       const before = st.folders;
       st.folders = mergeStudio(before, rows);
+      const replaced = replacedIds(before, st.folders);
+      for (const choice of st.importFolders ?? []) choice.folderId = replaced.get(choice.folderId) ?? choice.folderId;
       await writeStorage(owner, st);
       // a row merged into the studio's: its files' place rows are that folder's now
-      repointFolders(replacedIds(before, st.folders));
+      repointFolders(replaced);
     });
   }
   await rename(file, `${file}.migrated`);
@@ -193,7 +194,7 @@ export function updateFolder(user: string, id: string, fn: (f: StorageFolder) =>
 /** Changes an account's list as one queued write (a plug-in's Settings → Folders routes use it): `fn` edits the list in place. */
 export function changeStorage(user: string, fn: (st: StorageState) => void | "keep"): Promise<StorageState> {
   return chained(user, async () => {
-    const st = await readStorage(user);
+    const st = await changingStorage(user);
     if (fn(st) === "keep") return st;
     await writeStorage(user, st);
     return st;
@@ -217,6 +218,7 @@ export async function workspaceStorageFolders(user: string, has: (ws?: string) =
     drop: () =>
       chained(user, async () => {
         const st = await readStorage(user);
+        if (st.importFolders) st.importFolders = st.importFolders.filter((x) => !has(x.workspace));
         st.folders = st.folders.flatMap((f) => {
           const l = left(f);
           if (!l) return [f];
@@ -321,10 +323,10 @@ async function readersOf(user: string, of: ((own?: string) => string) | null, fo
 }
 
 /** Puts a folder on the watch list of one workspace's Library ("" = the account has no workspace). The refusal, or null. */
-async function watchIn(user: string, folderPath: string, workspace: string): Promise<string | null> {
-  if (!workspace) return addWatchFolder(user, folderPath);
+async function watchIn(user: string, folderPath: string, workspace: string, pending = 0): Promise<string | null> {
+  if (!workspace) return addWatchFolder(user, folderPath, undefined, undefined, pending);
   const library = await ensureLibrary(user, workspace);
-  return library ? addWatchFolder(user, folderPath, library) : null;
+  return library ? addWatchFolder(user, folderPath, library, undefined, pending) : null;
 }
 
 /**
@@ -379,14 +381,16 @@ storageApp.get("/", async (c) => {
   // ?all=1: every workspace's folders (setting up another computer: it helps with all of them), with `copied`
   const all = c.req.query("all") === "1";
   const scope = await scopeOf(c);
-  const st = shown(await readStorage(u.username), all ? () => true : scope.mine, u.username, scope.named);
+  const config = await readStorage(u.username);
+  const st = shown(config, all ? () => true : scope.mine, u.username, scope.named);
+  if (!all && st.importFolders) st.importFolders = st.importFolders.filter((x) => x.workspace === (scope.workspace ?? ""));
   const lib = exportsOf(st.folders);
   const reported = lib ? deviceOf(lib.origin.host)?.report?.machine?.disks ?? [] : [];
   const libraryPath = lib && !reported.length ? lib.origin.path : undefined;
   const local = !isCloud() && u.role === "admin";
   // which of this account's computers is this machine: a folder added on it goes into the Library (the page asks first when it is big)
   const here = watchAllowed(u.username) ? listDevices((d) => !!mine(c, d.id) && isThisMachine(d.id)).map((d) => d.id) : [];
-  const view: StorageView = { ...st, serverDisks: local ? await localDisks(libraryPath) : [], here, copies: keepsCopies(scope.workspace ?? u.username), ...(all ? { copied: await copiedFolders(u, st.folders) } : {}) };
+  const view: StorageView = { ...st, importWorkspace: scope.workspace ?? "", revision: folderRevision(config), serverDisks: local ? await localDisks(libraryPath) : [], here, copies: keepsCopies(scope.workspace ?? u.username), ...(all ? { copied: await copiedFolders(u, st.folders) } : {}) };
   return c.json(view);
 });
 
@@ -404,82 +408,240 @@ async function insideLine(u: AuthVars["user"], f: StorageFolder, of: ((own?: str
 
 /** POST /folders' work, for the request `c` (its account and workspace): Quick setup adds its rows through it too. */
 export async function addFolder(c: C, b: Record<string, unknown> | null): Promise<Response> {
+  // Music is footage in older clients.
+  const role = b?.role === "music" ? "footage" : b?.role;
+  if ((role !== "footage" && role !== "library" && role !== "projects") || !okFolderPath(b?.path)) return c.json({ error: "Needs a computer and a folder" }, 400);
+  return saveFolders(c, { host: str(b.host, 120), rows: [{ role, path: b.path, make: b.make === true }] }, true);
+}
+
+/** Only durable configuration affects the revision. Reports update reach, state, error and checkedAt while the picker is open. */
+export function folderRevision(st: StorageState): string {
+  const folders = st.folders.map((f) => [f.id, f.role, f.origin.host, f.origin.path, f.workspace, f.workspaces, f.leaveOut, f.make, f.mountPath, f.copyTo]);
+  const choices = st.importFolders?.map((x) => [x.workspace, x.host, x.folderId]);
+  return createHash("sha256").update(JSON.stringify([st.folderVersion ?? 0, folders, choices ?? []])).digest("hex");
+}
+
+/** Freeze the previous effective choice before editing a list, including workspaces using only a shared source.
+ * A removed id remains an explicit missing destination until the owner picks another source. */
+async function rememberChoices(user: string, st: StorageState): Promise<void> {
+  const sources = st.folders.filter((f) => f.role === "footage");
+  if (!sources.length) return;
+  const [owned, shared, of] = await Promise.all([ownedProjects(user), allSharedProjects(user), projectOf({ username: user } as AuthVars["user"])]);
+  const ids = of ? [...owned, ...shared].map((x) => x.id) : [""];
+  for (const workspace of ids) {
+    const rows = sources.filter((f) => folderIn(f, of ? (w) => of(w) === workspace : null));
+    for (const host of new Set(rows.map((x) => x.origin.host))) {
+      if (st.importFolders?.some((x) => x.workspace === workspace && x.host === host)) continue;
+      const choice = selectedImportFolder(st, host, workspace, rows.filter((f) => f.origin.host === host));
+      if (choice) (st.importFolders ??= []).push({ workspace, host, folderId: choice.id });
+    }
+  }
+}
+
+async function changingStorage(user: string): Promise<StorageState> {
+  const st = await readStorage(user);
+  await rememberChoices(user, st);
+  return st;
+}
+
+export interface FolderChange {
+  before: StorageState;
+  after: StorageState;
+  publish: (stageOnly?: boolean) => Promise<void>;
+  activate: () => void;
+  rollback: () => Promise<void>;
+}
+
+/** Recover one interrupted setup only while the same revision is still on disk. */
+export function restoreFolderPlan(user: string, expectedRevision: string, snapshot: StorageState): Promise<boolean> {
+  return chained(user, async () => {
+    await rm(stagedFile(user), { force: true });
+    if (folderRevision(await readStorage(user)) !== expectedRevision) return false;
+    await writeStorage(user, snapshot);
+    return true;
+  });
+}
+
+type Scope = Awaited<ReturnType<typeof scopeOf>>;
+
+function registerRow(st: StorageState, role: FolderPlan["rows"][number]["role"], host: string, p: string, make: boolean, scope: Scope, of: Awaited<ReturnType<typeof projectOf>>): void {
+  const { mine: here, workspace } = scope;
+  // the same folder on this computer is already another workspace's (Media or Projects): it serves this one too, one row
+  // and one marker, so the computer finds it for both (two rows for one folder: the marker names one, the other is never found)
+  const twin = workspace && of && role !== "library" ? st.folders.find((f) => !here(f) && f.role === role && f.origin.host === host && f.origin.path === p) : undefined;
+  const twinIn = twin && of ? placesOf(twin, of) : null;
+  if (twin && twinIn && workspace) {
+    if (role === "projects") st.folders = leaveRows(st.folders, (f) => here(f) && f.role === "projects" && f.origin.host === host, workspace, of);
+    st.folders = st.folders.map((f) => (f.id === twin.id ? placedIn(f, [...twinIn, workspace]) : f));
+    return;
+  }
+  // one Projects folder per workspace on each computer: the one this computer had is replaced (its files stay); another
+  // computer's is never touched (a helper's folder card once took the Mac's own, 2026-11-20)
+  // (a row it shares with other workspaces stays theirs)
+  if (role === "projects") st.folders = leaveRows(st.folders, (f) => here(f) && f.role === "projects" && f.origin.host === host, workspace, of);
+  // the workspace's Exports comes off the folder that had it; with no workspaces there is one Exports folder. One per
+  // workspace across computers: Finals and the chat read the workspace's one (exportsOf)
+  if (role === "library") {
+    // one folder is one Exports record (one marker): another workspace's folder picked here gets this workspace too
+    const had = workspace && of && st.folders.find((f) => f.role === "library" && f.origin.host === host && f.origin.path === p);
+    const places = had && placesOf(had, of);
+    if (had && places) {
+      st.folders = exportsTakeOver(st.folders.map((f) => (f === had ? placedIn(f, [...places, workspace]) : f)), had.id, [workspace], of);
+      return;
+    }
+    st.folders = workspace && of ? exportsTakeOver(st.folders, "", [workspace], of) : st.folders.filter((f) => f.role !== "library");
+  }
+  // the share its drive is on that computer, so another computer can be told how to connect it (never a password)
+  const mount = mountOf(p, deviceOf(host)?.report?.machine?.disks);
+  // Projects and Exports are made when missing (setup's default may not be there yet); a Media folder only when asked
+  // (`make`: setup's default Library folder, made by the computer it is on)
+  st.folders.push({ id: randomUUID(), role, name: p.split("/").filter(Boolean).pop() ?? p, origin: { host, path: p }, make: role !== "footage" || make, createdAt: Date.now(), reach: {}, ...(workspace ? { workspace } : {}), ...(mount ? { mount } : {}) });
+}
+
+/** Shared registration for Setup, Quick setup and Settings. No row is published during validation. */
+export async function withFolderPlan(c: C, plan: FolderPlan, apply: (change: FolderChange) => Promise<Response>, replay?: () => Response | undefined, mode: "setup" | "settings" | "legacy" = "setup"): Promise<Response> {
   const u = c.get("user");
   const user = u.username;
-  // "music" from an older app is footage: the Media Library sorts songs and sound effects itself
-  // the three uses (Media, Projects, Exports); "music" from an older app is footage; "finals" is no use any more (Finals reads Exports)
-  const role: "footage" | "library" | "projects" | undefined = b?.role === "music" ? "footage" : b?.role === "footage" || b?.role === "library" || b?.role === "projects" ? b.role : undefined;
-  // "this computer" (setup's Folders step) is the paired computer this server runs on, when there is one (schema 2)
-  const asked = str(b?.host, 120);
-  const host = asked === THIS_COMPUTER ? (listDevices((d) => d.owner === user && isThisMachine(d.id))[0]?.id ?? asked) : asked;
-  const raw = b?.path;
-  if (!role || !host || !okFolderPath(raw) || !(thisComputer(c, host) || mine(c, host))) return c.json({ error: "Needs a computer and a folder" }, 400);
-  // "~/…" on this computer is its home folder: stored as the full path, so it matches the scan's list; another computer's stays "~/…"
-  const local = asked === THIS_COMPUTER || isThisMachine(host);
-  const p = (local && (raw === "~" || raw.startsWith("~/")) ? path.join(os.homedir(), raw.slice(1)) : raw).replace(/(.)\/+$/, "$1");
-  const [{ mine: here, workspace, named }, of] = await Promise.all([scopeOf(c), projectOf(u)]);
-  // a folder inside one of this workspace's Media folders is in the Media Library already
-  const all = (await readStorage(user)).folders;
-  const outer = role === "footage" && all.find((f) => here(f) && f.role === "footage" && f.origin.host === host && readsInto(p, f.origin.path));
-  if (outer) return c.json({ error: `That folder is already in ${outer.name}` }, 400);
-  // never Media inside any Projects or Exports folder (the AI Editor's own output), nor inside another workspace's Media folder
-  const owner = role === "footage" && all.find((f) => f.origin.host === host && (f.role === "footage" ? !here(f) && readsInto(p, f.origin.path) : inside(p, f.origin.path) !== null));
-  if (owner) return c.json({ error: await insideLine(u, owner, of) }, 400);
-  // setup's scratch default is made here, before its row is checked; only under ~/Movies/Creator Toolset on this computer
-  if (role === "footage" && b?.make === true && local && !!inside(p, path.join(os.homedir(), "Movies", "Creator Toolset"))) {
-    try {
-      await mkdir(p, { recursive: true });
-    } catch {
-      return c.json({ error: "That folder could not be made on this computer" }, 400);
+  const legacy = mode === "legacy";
+  return chained(user, async () => {
+    const prior = replay?.();
+    if (prior) return prior;
+    if (!plan || !Array.isArray(plan.rows) || typeof plan.host !== "string") return c.json({ error: "Check the folder list" }, 400);
+    const [scope, of, before] = await Promise.all([scopeOf(c), projectOf(u), readStorage(user)]);
+    const { mine: here, workspace } = scope;
+    const requested = c.req.header("x-ct-workspace");
+    if (!legacy && requested && requested !== workspace) return c.json({ error: "Workspace not found" }, 400);
+    // A folder-only save has one atomic file, so its last receipt can live in the same snapshot.
+    const receipt = (revision: string) => createHash("sha256").update(JSON.stringify([user, workspace, plan, revision])).digest("hex");
+    const revision = folderRevision(before);
+    if (mode === "settings" && before.lastFolderSave === receipt(revision)) return c.json({ ...shown(before, here, user, scope.named), revision });
+    if (plan.expectedRevision !== undefined && plan.expectedRevision !== revision) {
+      return c.json({ error: "Folders changed. Reload and review the folders." }, 409);
     }
-  }
-  // this computer's folders are read by the Library and the AI Editor through its watch list: the path is checked there.
-  // A Finals folder is not footage: only its projects' subfolders are read, into Finals (library/watch.ts watchFinals)
-  if (role === "footage" && (asked === THIS_COMPUTER || readHere(user, host))) {
-    const refused = await addWatchFolder(user, p);
-    if (refused) return c.json({ error: refused }, 400);
-  }
-  const out = await chained(user, async () => {
-    const st = await readStorage(user);
-    if (st.folders.some((f) => here(f) && f.role === role && f.origin.host === host && f.origin.path === p)) return null;
-    // the same folder on this computer is already another workspace's (Media or Projects): it serves this one too, one row
-    // and one marker, so the computer finds it for both (two rows for one folder: the marker names one, the other is never found)
-    const twin = workspace && of && role !== "library" ? st.folders.find((f) => !here(f) && f.role === role && f.origin.host === host && f.origin.path === p) : undefined;
-    const twinIn = twin && of ? placesOf(twin, of) : null;
-    if (twin && twinIn && workspace) {
-      if (role === "projects") st.folders = leaveRows(st.folders, (f) => here(f) && f.role === "projects" && f.origin.host === host, workspace, of);
-      st.folders = st.folders.map((f) => (f.id === twin.id ? placedIn(f, [...twinIn, workspace]) : f));
-      await writeStorage(user, st);
-      return st;
+    const asked = plan.host;
+    const host = asked === THIS_COMPUTER ? (listDevices((d) => d.owner === user && isThisMachine(d.id))[0]?.id ?? asked) : asked;
+    if ((host || plan.rows.length || plan.preferredPath !== undefined) && !(thisComputer(c, host) || mine(c, host))) {
+      return c.json({ error: "Needs a computer and a folder" }, 400);
     }
-    // one Projects folder per workspace on each computer: the one this computer had is replaced (its files stay); another
-    // computer's is never touched (a helper's folder card once took the Mac's own, 2026-11-20)
-    // (a row it shares with other workspaces stays theirs)
-    if (role === "projects") st.folders = leaveRows(st.folders, (f) => here(f) && f.role === "projects" && f.origin.host === host, workspace, of);
-    // the workspace's Exports comes off the folder that had it; with no workspaces there is one Exports folder. One per
-    // workspace across computers: Finals and the chat read the workspace's one (exportsOf)
-    if (role === "library") {
-      // one folder is one Exports record (one marker): another workspace's folder picked here gets this workspace too
-      const had = workspace && of && st.folders.find((f) => f.role === "library" && f.origin.host === host && f.origin.path === p);
-      const places = had && placesOf(had, of);
-      if (had && places) {
-        st.folders = exportsTakeOver(st.folders.map((f) => (f === had ? placedIn(f, [...places, workspace]) : f)), had.id, [workspace], of);
-        await writeStorage(user, st);
-        return st;
+    const local = asked === THIS_COMPUTER || (!!host && isThisMachine(host));
+    const normalize = (raw: string) => {
+      const full = local && (raw === "~" || raw.startsWith("~/")) ? path.join(os.homedir(), raw.slice(1)) : raw;
+      return path.posix.normalize(full.normalize("NFC")).replace(/(.)\/+$/, "$1");
+    };
+    const after = structuredClone(before);
+    await rememberChoices(user, after);
+    const paths = new Set<string>();
+    const roles = new Set<string>();
+    let pendingSources = 0;
+    for (const row of plan.rows) {
+      if (!row || !okFolderPath(row.path) || !["footage", "library", "projects"].includes(row.role) || (row.make !== undefined && typeof row.make !== "boolean")) {
+        return c.json({ error: "Needs a computer and a folder" }, 400);
       }
-      st.folders = workspace && of ? exportsTakeOver(st.folders, "", [workspace], of) : st.folders.filter((f) => f.role !== "library");
+      const { role } = row;
+      const p = normalize(row.path);
+      if (paths.has(p) || (role !== "footage" && roles.has(role))) return c.json({ error: "Choose a separate folder for each use" }, 400);
+      paths.add(p);
+      roles.add(role);
+      const all = after.folders.filter((f) => f.origin.host === host);
+      const exists = all.some((f) => here(f) && f.role === role && normalize(f.origin.path) === p);
+      if (exists && !legacy) continue;
+      if (!legacy && all.some((f) => f.role !== role && normalize(f.origin.path) === p)) return c.json({ error: "Choose a separate folder for each use" }, 400);
+      if (role === "footage") {
+        const outer = all.find((f) => here(f) && f.role === "footage" && readsInto(p, f.origin.path));
+        if (outer) return c.json({ error: `That folder is already in ${outer.name}` }, 400);
+        const owner = all.find((f) => f.role === "footage" ? !here(f) && readsInto(p, f.origin.path) : inside(p, f.origin.path) !== null);
+        if (owner) return c.json({ error: await insideLine(u, owner, of) }, 400);
+        if (!legacy && all.some((f) => f.role === "footage" && readsInto(f.origin.path, p))) return c.json({ error: "That folder contains another Source media folder" }, 400);
+        if (row.make && local && !!inside(p, path.join(os.homedir(), "Movies", "Creator Toolset"))) {
+          try {
+            await mkdir(p, { recursive: true });
+          } catch {
+            return c.json({ error: "That folder could not be made on this computer" }, 400);
+          }
+        }
+        if (asked === THIS_COMPUTER || readHere(user, host)) {
+          const refused = await watchIn(user, p, workspace ?? "", pendingSources);
+          if (refused) return c.json({ error: refused }, 400);
+          pendingSources++;
+        }
+      } else if (!legacy && all.some((f) => f.role === "footage" && inside(f.origin.path, p) !== null)) {
+        return c.json({ error: "Choose a folder outside Source media" }, 400);
+      }
+      if (exists) return c.json({ error: "That folder is already there" }, 400);
+      registerRow(after, role, host, p, row.make === true, scope, of);
     }
-    // the share its drive is on that computer, so another computer can be told how to connect it (never a password)
-    const mount = mountOf(p, deviceOf(host)?.report?.machine?.disks);
-    // Projects and Exports are made when missing (setup's default may not be there yet); a Media folder only when asked
-    // (`make`: setup's default Library folder, made by the computer it is on)
-    st.folders.push({ id: randomUUID(), role, name: p.split("/").filter(Boolean).pop() ?? p, origin: { host, path: p }, make: role !== "footage" || b?.make === true, createdAt: Date.now(), reach: {}, ...(workspace ? { workspace } : {}), ...(mount ? { mount } : {}) });
-    await writeStorage(user, st);
-    return st;
+    after.folders = mediaFolders(after.folders);
+    if (plan.preferredPath !== undefined) {
+      if (!okFolderPath(plan.preferredPath)) return c.json({ error: "Choose a Source media folder for imports" }, 400);
+      const p = normalize(plan.preferredPath);
+      const source = after.folders.find((f) => here(f) && f.role === "footage" && f.origin.host === host && normalize(f.origin.path) === p);
+      if (!source) return c.json({ error: "Choose a Source media folder on this computer" }, 400);
+      const choice = after.importFolders?.find((x) => x.workspace === (workspace ?? "") && x.host === host);
+      if (choice) choice.folderId = source.id;
+      else (after.importFolders ??= []).push({ workspace: workspace ?? "", host, folderId: source.id });
+    }
+    await rememberChoices(user, after);
+    const changed = revision !== folderRevision(after);
+    if (changed) after.folderVersion = (before.folderVersion ?? 0) + 1;
+    if (mode === "settings" && changed) after.lastFolderSave = receipt(folderRevision(after));
+    let staged = false;
+    let published = false;
+    // Setup calls activate immediately before COMMIT, without an await in between. Synchronous readers
+    // (editor and task placement) continue to read the previous file throughout validation and staging.
+    const activate = () => {
+      if (!staged) return;
+      renameSync(stagedFile(user), file(user));
+      staged = false;
+      published = true;
+    };
+    const publish = async (stageOnly = false) => {
+      if (!changed || published || staged) return;
+      pending.set(user, before);
+      if (stageOnly) {
+        await writeJsonAtomic(stagedFile(user), after, 2);
+        staged = true;
+      } else {
+        await writeStorage(user, after);
+        published = true;
+      }
+    };
+    const rollback = async () => {
+      if (staged) await rm(stagedFile(user), { force: true });
+      staged = false;
+      if (published) await writeStorage(user, before);
+      published = false;
+    };
+    let response: Response;
+    try {
+      response = await apply({ before, after, publish, activate, rollback });
+      if (!response.ok) await rollback();
+    } finally {
+      pending.delete(user);
+      if (staged) await rm(stagedFile(user), { force: true });
+    }
+    if (published) {
+      if (roles.has("footage") && readHere(user, host)) scanSoon();
+      for (const role of roles) folderMade(user, role, workspace, host);
+    }
+    return response;
   });
-  if (out) folderMade(user, role, workspace, host);
-  return out ? c.json(shown(out, here, user, named)) : c.json({ error: "That folder is already there" }, 400);
 }
+
+async function saveFolders(c: C, plan: FolderPlan, legacy: boolean): Promise<Response> {
+  const u = c.get("user");
+  const scope = await scopeOf(c);
+  return withFolderPlan(c, plan, async ({ after, publish }) => {
+    await publish();
+    return c.json({ ...shown(after, scope.mine, u.username, scope.named), revision: folderRevision(after) });
+  }, undefined, legacy ? "legacy" : "settings");
+}
+
+storageApp.post("/plan", async (c) => {
+  const plan = await c.req.json<FolderPlan>().catch(() => null);
+  if (!plan?.expectedRevision) return c.json({ error: "Load folders first" }, 400);
+  if (plan.preferredPath !== undefined && !mayChange(c.get("user"), "media")) return c.json({ error: "This Media Library is read-only" }, 403);
+  return saveFolders(c, plan, false);
+});
 
 /**
  * Which of the account's workspaces a Media or Exports folder is in: `workspaces`, one or more, or null for every
@@ -521,7 +683,7 @@ storageApp.patch("/folders/:id", async (c) => {
     if (refused) return c.json({ error: refused }, 400);
   }
   const out = await chained(user, async () => {
-    const st = await readStorage(user);
+    const st = await changingStorage(user);
     if (!st.folders.some((x) => x.id === id) || clash(st.folders)) return null;
     st.folders = moved(st.folders);
     await writeStorage(user, st);
@@ -593,15 +755,21 @@ storageApp.post("/folders/:id/re-point", async (c) => {
     const st = await readStorage(user);
     const i = st.folders.findIndex((x) => x.id === id);
     if (i < 0) return null;
-    // its state there and a container path were the old path's
-    const { folderState: _s, checkedAt: _c, mountPath: _m, ...rest } = st.folders[i]!;
-    st.folders[i] = { ...rest, name: p.split("/").filter(Boolean).pop() ?? p, origin: { ...rest.origin, path: p } };
+    const previous = st.folders[i]!;
+    if (previous.origin.path !== f.origin.path || previous.origin.host !== f.origin.host) return null;
+    // Reports, access errors and share addresses belonged to the old path. Retain the marker id.
+    const { folderState: _s, checkedAt: _c, mountPath: _m, mount: _a, error: _e, ...rest } = previous;
+    const mount = mountOf(p, deviceOf(f.origin.host)?.report?.machine?.disks);
+    st.folders[i] = { ...rest, name: p.split("/").filter(Boolean).pop() ?? p, origin: { ...rest.origin, path: p }, reach: {}, ...(mount ? { mount } : {}) };
     await writeStorage(user, st);
     return st;
   });
   if (!out) return c.json({ error: "Not found" }, 404);
   libraryDb().prepare("UPDATE version_places SET state = 'unchecked' WHERE device = ? AND folder_id = ? AND state <> 'unchecked'").run(f.origin.host, id);
-  if (watched) await unwatch(user, f.origin.path, was, await readersOf(user, of, out.folders, f.origin));
+  if (watched) {
+    await unwatch(user, f.origin.path, was, await readersOf(user, of, out.folders, f.origin));
+    scanSoon();
+  }
   return c.json(shown(out, here, user, named));
 });
 
@@ -613,7 +781,7 @@ storageApp.delete("/folders/:id", async (c) => {
   const { mine: here, named, workspace } = await scopeOf(c);
   const of = workspace ? await projectOf(u) : null;
   const out = await chained(user, async () => {
-    const st = await readStorage(user);
+    const st = await changingStorage(user);
     const gone = st.folders.find((f) => f.id === id);
     if (!gone) return null;
     const before = st.folders;

@@ -34,7 +34,7 @@ import { footageTarget } from "@/lib/editor";
 import { addRefused, changeFolderItems, getAsset, listLibraries, macIndexOnly, uploadFile } from "@/lib/library";
 import type { Picked } from "@/pages/EditorPage";
 import { clipHref } from "@/pages/library/folders";
-import { sourceRowsHere } from "@/pages/library/Import";
+import { importSourceHere } from "@/pages/library/Import";
 import { openLocalRecording } from "@/lib/screen-source";
 import { useMacRecorder } from "@/components/settings/ThisMacSection";
 
@@ -133,10 +133,9 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: LibrarySave & {
         const message = apart
           ? `${where} keeps its Media Library files on this Mac. Choose where to save this video — the camera will be saved beside it with "(camera)" added, and both will be added to the library.`
           : `${where} keeps its Media Library files on this Mac. Choose where to save this video so it can be added to the library.`;
-        // the import rule (contracts/storage.ts importTarget): it goes to the workspace's first Source media folder here,
-        // with no panel. The panel asks only with no such folder on this Mac, or in a Mac app from before `dir`; a
-        // folder not allowed on this Mac yet, or on a drive that isn't connected, stops with the app's line
-        const dir = importTarget(await sourceRowsHere(workspace).catch(() => []), cfg.recName ?? name) ?? undefined;
+        // A disconnected selection still allows an explicit Save As, never another source by accident.
+        const source = await importSourceHere(workspace).catch(() => undefined);
+        const dir = source ? importTarget([source], cfg.recName ?? name) ?? undefined : undefined;
         return askSavePlace(`${name}.mp4`, {
           reveal: false,
           cameraName: apart ? `${cfg.recName ?? name} (camera).mp4` : undefined,

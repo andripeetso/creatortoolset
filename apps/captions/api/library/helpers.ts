@@ -1,5 +1,5 @@
 import path from "node:path";
-import { EVERY_WORKSPACE, importTarget } from "../../contracts/storage";
+import { EVERY_WORKSPACE, importDestination, importTarget, type StorageFolder } from "../../contracts/storage";
 import { deviceOf } from "../lib/devices";
 import { libraryDb as db } from "./db";
 
@@ -82,18 +82,30 @@ export function downloadName(versionId: string, as?: string): string {
 
 /**
  * Where a save into `lib` lands on each of `username`'s computers that has a folder for it (the import rule): the
- * Imports/<importName, or the day>/ of its first Source media folder there, or for a finished file its Final exports folder.
+ * Imports/<importName, or the day>/ of its selected Source media folder there, or for a finished file its Final exports folder.
  */
 export async function foldersFor(username: string, lib: string, use: "media" | "exports", importName?: string): Promise<Record<string, { id: string; path: string; media?: string }>> {
   const { librariesOf, useOf } = await import("./report");
   const { storageOf } = await import("../devices-storage");
   const folders: Record<string, { id: string; path: string; media?: string }> = {};
-  // the workspace's own folder before one for every workspace, then in list order
-  const all = (await storageOf(username)).folders;
-  for (const f of [...all].sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE))) {
-    if (useOf(f) !== use || folders[f.origin.host] || deviceOf(f.origin.host)?.owner !== username) continue;
+  const st = await storageOf(username);
+  const byHost = new Map<string, StorageFolder[]>();
+  for (const f of st.folders) {
+    const host = f.origin.host;
+    if (useOf(f) !== use || deviceOf(host)?.owner !== username) continue;
     if (!(await librariesOf(username, f, false)).some((l) => l.id === lib)) continue;
-    folders[f.origin.host] = use === "media" ? { id: f.id, path: importTarget([f.origin.path], importName)!, media: f.origin.path } : { id: f.id, path: f.origin.path };
+    byHost.set(host, [...(byHost.get(host) ?? []), f]);
+  }
+  let workspace: string | undefined;
+  if (use === "media" && st.importFolders?.length) {
+    const { libraryWorkspace } = await import("../work/server-work");
+    const { projectOf } = await import("../lib/project-of");
+    workspace = libraryWorkspace(lib) ?? (await projectOf({ username } as import("../users").SessionUser))?.(undefined);
+  }
+  for (const [host, rows] of byHost) {
+    const f = use === "media" ? importDestination(st, host, workspace, rows) : rows.find((r) => r.workspace !== EVERY_WORKSPACE) ?? rows[0];
+    if (!f) continue;
+    folders[host] = use === "media" ? { id: f.id, path: importTarget([f.origin.path], importName)!, media: f.origin.path } : { id: f.id, path: f.origin.path };
   }
   return folders;
 }

@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useState } from "react";
-import { EVERY_WORKSPACE, FOLDER_LABELS, type AddFolderBody, type StorageFolder, type StorageView } from "@contracts/storage";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { EVERY_WORKSPACE, FOLDER_LABELS, type AddFolderBody, type FolderPlan, type StorageFolder, type StorageView } from "@contracts/storage";
 import { LIBRARY_WORDS, levelOf, type LibrarySummary, type WatchStatus } from "@contracts/library";
 import { aboutUsd } from "@/components/LibraryProcessing";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,10 @@ import { Switch } from "@/components/ui/switch";
 import { useCachedLoad } from "@/lib/local-cache";
 import { useProviders } from "@/lib/providers";
 import { getEstimate, getWatch, updateLibrary, useLibraryChanges } from "@/lib/library";
-import { AddFolderDialog, FolderRow, STORAGE_API, call, removeStorageFolder } from "@/components/settings/StorageRows";
+import { AddFolderDialog, FolderRow, ImportDestinations, STORAGE_API, call, removeStorageFolder } from "@/components/settings/StorageRows";
+import { confirmDialog } from "@/lib/dialogs";
+import { saveSetup } from "@/lib/library-setup";
+import { canChange, useMe } from "@/lib/auth";
 import { foldersChanged } from "@/lib/local-files";
 import { thisMacDevice } from "@/lib/providers";
 import { importMake, type PickedFolder } from "@/lib/thisMac";
@@ -19,64 +22,85 @@ type Role = AddFolderBody["role"];
 const ROLES: readonly Role[] = ["footage", "projects", "library"];
 const TIPS: Record<Role, string> = { footage: LIBRARY_WORDS.sourceMediaTip, projects: LIBRARY_WORDS.projectFilesTip, library: LIBRARY_WORDS.finalExportsTip };
 
-/**
- * The workspace's folder rows (UNIFIED-PRD §3.1 Folders): the one folder list of Settings → Folders, for this workspace
- * (the folder records of every computer), in setup's own box (./LibraryFolder.tsx, 11-19 sign-off D1): the Library
- * folder the three are in, Change… picks another (its Source media, Project files and Final exports found there or made,
- * and added as rows); under it the three in a summary, and ⋯ unrolls them into their rows, each with Set…, Add folder…
- * or its menu (StorageRows' own). A folder still being indexed says so under the box, folded or not.
- */
+/** The library parent sets the three defaults. Adding another source leaves the import destination alone.
+ * A moved source is reconnected explicitly so its marker and existing clips stay together. */
 export function OwnerFolders({ library, workspace, onChange, onError }: { library: LibrarySummary; workspace: string | null; onChange: (l: LibrarySummary) => void; onError: (e: string) => void }) {
+  const me = useMe();
+  const editable = !library.readOnly && (!me || canChange(me, "media"));
+  const scope = useMemo(() => ({ active: true }), [workspace, library.id]);
+  const [saving, setSaving] = useState(false);
+  const retry = useRef<{ payload: string; id: string } | null>(null);
   const providers = useProviders();
   const store = useCachedLoad<StorageView>(STORAGE_API, () => call<StorageView>(STORAGE_API, "GET", undefined, workspace), { own: true, workspace: workspace ?? undefined });
   const [adding, setAdding] = useState<Role | null>(null);
   const [unrolled, setUnrolled] = useState<boolean | null>(null);
   useEffect(() => {
     setUnrolled(null);
-  }, [workspace]);
+    setAdding(null);
+    setSaving(false);
+    retry.current = null;
+    scope.active = true;
+    return () => { scope.active = false; };
+  }, [scope]);
   // the folders this server reads, with how many files each still has to take in (a folder added indexes at once)
   const watch = useCachedLoad<WatchStatus>(`/api/library/${library.id}/watch`, () => getWatch(library.id));
-  useLibraryChanges(() => void watch.refresh().catch(() => {}));
+  useLibraryChanges(() => {
+    void watch.refresh().catch(() => {});
+    void store.refresh().catch(() => {});
+  });
   const defaults = library.settings.defaultFolders !== false;
   const refresh = () => {
     void store.refresh().catch(() => {});
     void providers.refresh().catch(() => {});
+    void watch.refresh().catch(() => {});
   };
-  const setDefaults = (on: boolean) =>
-    updateLibrary(library.id, { settings: { defaultFolders: on } })
-      .then(onChange)
-      .catch((e: unknown) => onError(e instanceof Error ? e.message : String(e)));
   const inWorkspace = (f: StorageFolder) => !workspace || f.workspace === EVERY_WORKSPACE || f.workspace === workspace || !!f.workspaces?.includes(workspace);
-  // another Library folder: snap up if a subfolder like Source media was picked, make missing subfolders, re-point a
-  // missing Source media row on this computer if present so existing clips relink, then register the three rows
+  const savePlan = async (folders: FolderPlan, defaultFolders?: boolean) => {
+    if (!scope.active || !editable) return;
+    const request = {
+      workspace, expectedSettings: library.settings, folders,
+      settings: defaultFolders === undefined ? {} : { defaultFolders },
+    };
+    const payload = JSON.stringify(request);
+    if (retry.current?.payload !== payload) retry.current = { payload, id: crypto.randomUUID() };
+    const updated = await saveSetup(library.id, { operationId: retry.current.id, ...request });
+    if (!scope.active) return;
+    retry.current = null;
+    onChange(updated);
+  };
   const moveTo = async (rawPicked: PickedFolder) => {
+    if (!scope.active || saving || !editable) return;
+    setSaving(true);
+    const created: string[] = [];
     try {
       const picked = libraryRootOf(rawPicked);
-      const host = store.data?.here?.[0] ?? thisMacDevice();
+      const host = thisMacDevice() ?? store.data?.here?.[0];
       if (!host) throw new Error(LIBRARY_WORDS.folderInMacApp);
-      // a Mac app from before has no such ask (and sends no names): the first copy into them makes them
-      if (picked.children) await importMake(picked.path, missingIn(picked.children)).catch((e: unknown) => {
-        if (!/latest Mac app|Not an import/i.test(e instanceof Error ? e.message : String(e))) throw e;
+      const rows = layoutIn(picked.path, picked.children).map(({ use, path }) => ({ role: use, path }));
+      const paths = rows.map((row) => `${FOLDER_LABELS[row.role]} → ${row.path}`).join("\n");
+      const approved = await confirmDialog({
+        title: "Change library folder?",
+        body: `${paths}\n\nNew imports go into ${rows[0]!.path}/Imports. Existing source folders stay connected. No files move.`,
+        ok: "Change folder",
       });
-      const allHostSources = (store.data?.folders ?? []).filter((f) => f.role === "footage" && f.origin.host === host);
-      const currentSources = allHostSources.filter(inWorkspace);
-      for (const l of layoutIn(picked.path, picked.children)) {
-        if (l.use === "footage") {
-          const dead = currentSources.find((f) => f.folderState === "not_found");
-          if (dead && !allHostSources.some((f) => f.origin.path === l.path)) {
-            await call(`${STORAGE_API}/folders/${encodeURIComponent(dead.id)}/re-point`, "POST", { path: l.path }, workspace ?? undefined);
-            continue;
-          }
-        }
-        await call(`${STORAGE_API}/folders`, "POST", { role: l.use, host, path: l.path }, workspace ?? undefined).catch((e: unknown) => {
-          if (!/already/i.test(e instanceof Error ? e.message : String(e))) throw e;
-        });
+      if (!approved || !scope.active) return;
+      if (picked.children) {
+        const made = await importMake(picked.path, missingIn(picked.children));
+        if (!scope.active) return;
+        created.push(...made.made);
+        if (made.failed.length) throw new Error(made.failed.map((x) => `${x.name} — ${x.error}`).join(". "));
       }
+      await savePlan({ host, rows, preferredPath: rows[0]!.path, expectedRevision: store.data?.revision }, true);
+      if (!scope.active) return;
       foldersChanged();
       refresh();
-      if (!defaults) await setDefaults(true);
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (!scope.active) return;
+      const reason = e instanceof Error ? e.message : String(e);
+      onError(created.length ? `${reason}. Folders created on disk — ${created.join(", ")}. Try again.` : reason);
+      refresh();
+    } finally {
+      if (scope.active) setSaving(false);
     }
   };
   if (!store.data) return <Card>{store.error ? <ErrorRow title="Could not load folders" retry={refresh} /> : <LoadingRow />}</Card>;
@@ -92,7 +116,7 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
   const projects = exportsFolder && folders.find((f) => f.role === "projects" && f.origin.host === exportsFolder.origin.host);
   const shared = projects && exportsFolder && parent(projects) === parent(exportsFolder) ? parent(projects) : undefined;
   const base = shared && exportsFolder && sources.some((f) => f.origin.host === exportsFolder.origin.host && parent(f) === shared) ? shared : undefined;
-  // auto-unroll when any folder needs attention (not found, needs OK, drive away) so Re-point / Remove are immediately visible
+  // Auto-unroll when any folder needs attention so Reconnect and Remove are immediately visible.
   const hasProblem = folders.some((f) => !!f.error || (!!f.folderState && f.folderState !== "ok"));
   const open = unrolled ?? hasProblem;
 
@@ -111,8 +135,8 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
     <Card>
       <LibraryFolderBox
         path={base}
-        onPick={(p) => void moveTo(p)}
-        head={base ? LIBRARY_WORDS.foldersInIt : LIBRARY_WORDS.foldersInUse}
+        onPick={editable && !saving ? (p) => void moveTo(p) : undefined}
+        head={saving ? "Saving folders…" : base ? LIBRARY_WORDS.foldersInIt : LIBRARY_WORDS.foldersInUse}
         lines={ROLES.map((role) => {
           const mine = folders.filter((f) => f.role === role);
           return { use: role as "footage" | "projects" | "library", folder: mine.length ? mine.map(nameOf).join(", ") : LIBRARY_WORDS.notSet };
@@ -126,7 +150,7 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
             path={f.origin.path}
             count={count}
             off={levelOf(library.settings) === "off"}
-            onCancel={() => void removeStorageFolder(f.id).then(refresh, (e: unknown) => onError(e instanceof Error ? e.message : String(e)))}
+            onCancel={() => void removeStorageFolder(f.id, workspace).then(() => { foldersChanged(); refresh(); }, (e: unknown) => onError(e instanceof Error ? e.message : String(e)))}
           />
         ))}
       >
@@ -147,19 +171,20 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
                   ) : undefined
                 }
                 control={
-                  <Button size="sm" variant="outline" onClick={() => setAdding(role)}>
+                  <Button size="sm" variant="outline" disabled={saving || !editable} onClick={() => setAdding(role)}>
                     {buttonFor(role)}
                   </Button>
                 }
               />
               {mine.map((f) => (
                 // Source media stays changeable (the folders added); the default Project files and Final exports rows are fixed while all three are the Library folder's
-                <FolderRow key={f.id} folder={f} devices={devices} onChanged={refresh} locked={defaults && role !== "footage"} />
+                <FolderRow key={f.id} folder={f} workspace={workspace} devices={devices} onChanged={refresh} locked={defaults && role !== "footage"} />
               ))}
             </Fragment>
           );
         })}
       </LibraryFolderBox>
+      <ImportDestinations storage={store.data} devices={devices} workspace={workspace} savePlan={savePlan} onChanged={refresh} />
       <Row
         title={LIBRARY_WORDS.copyImports.label}
         tip={LIBRARY_WORDS.copyImports.tip}
@@ -185,8 +210,8 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
           here={store.data.here}
           workspace={workspace}
           onChanged={refresh}
-          // a Project files or Final exports folder picked by itself: these are no longer the default ones, so not locked
-          onAdded={() => adding !== "footage" && defaults && void setDefaults(false)}
+          revision={store.data.revision}
+          savePlan={(plan) => savePlan(plan, adding === "footage" ? undefined : false)}
         />
       )}
     </Card>

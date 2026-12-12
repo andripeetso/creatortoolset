@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { EVERY_WORKSPACE, LEAVE_OUT_MAX, THIS_COMPUTER, connectFor, exportsOf, folderIn, type AddFolderBody, type Disk, type MoveFolderBody, type StorageFolder, type StorageState, type StorageView } from "@contracts/storage";
+import { EVERY_WORKSPACE, LEAVE_OUT_MAX, THIS_COMPUTER, connectFor, exportsOf, folderIn, importDestination, selectedImportFolder, type FolderPlan, type AddFolderBody, type Disk, type MoveFolderBody, type StorageFolder, type StorageState, type StorageView } from "@contracts/storage";
 import type { ProvidersView } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,6 +8,8 @@ import { DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
 import { chooseFolderOnMac, macImports, pairThisMac, thisMacBridge, thisMacState, type ThisMacState } from "@/lib/thisMac";
 import { askMediaFolder, folderGrant, foldersChanged, macReadFolders } from "@/lib/local-files";
+import { canChange, useMe } from "@/lib/auth";
+import { confirmDialog } from "@/lib/dialogs";
 import { thisMacDevice } from "@/lib/providers";
 import { timeAgo } from "@/lib/exports";
 import { WORDS, diskAway, onComputer, uncheckedOn } from "@/lib/wording";
@@ -36,11 +38,11 @@ export const STORAGE_API = "/api/devices/storage";
 export const STORAGE_ALL = `${STORAGE_API}?all=1`;
 export const getStorage = () => call<StorageView>(STORAGE_API);
 // a new folder goes to the workspace the call works in; one is moved or removed by its id, whatever workspace it is in
-const addStorageFolder = (b: AddFolderBody, workspace?: string | null) => call<StorageState>(`${STORAGE_API}/folders`, "POST", b, workspace);
+const saveFolderPlan = (plan: FolderPlan, workspace?: string | null) => call<StorageState>(`${STORAGE_API}/plan`, "POST", plan, workspace);
 const moveStorageFolder = (id: string, workspaces: string[] | null) => call<StorageState>(`${STORAGE_API}/folders/${encodeURIComponent(id)}`, "PATCH", { workspaces } satisfies MoveFolderBody);
 export const leaveOutOfFolder = (id: string, leaveOut: string[]) => call<StorageState>(`${STORAGE_API}/folders/${encodeURIComponent(id)}/leave-out`, "PUT", { leaveOut });
-export const removeStorageFolder = (id: string) => call<StorageState>(`${STORAGE_API}/folders/${encodeURIComponent(id)}`, "DELETE");
-const repointStorageFolder = (id: string, path: string) => call<StorageState>(`${STORAGE_API}/folders/${encodeURIComponent(id)}/re-point`, "POST", { path });
+export const removeStorageFolder = (id: string, workspace?: string | null) => call<StorageState>(`${STORAGE_API}/folders/${encodeURIComponent(id)}`, "DELETE", undefined, workspace);
+const repointStorageFolder = (id: string, path: string, workspace?: string | null) => call<StorageState>(`${STORAGE_API}/folders/${encodeURIComponent(id)}/re-point`, "POST", { path }, workspace);
 
 /** The drives a computer reported (its system disk, external drives, network shares). Empty until it reports one. */
 export const disksOf = (d: Computer): Disk[] => d.report?.machine?.disks ?? [];
@@ -224,6 +226,7 @@ export function Storage({ devices, storage, onChanged, w }: { devices: Computer[
         {ORDER.map((role) => (
           <FolderList key={role} role={role} storage={storage} inUse searchable {...shared} />
         ))}
+        <ImportDestinations storage={storage} devices={devices} workspace={w?.id ?? storage.importWorkspace} onChanged={onChanged} />
       </Card>
     );
   }
@@ -255,11 +258,72 @@ export function Storage({ devices, storage, onChanged, w }: { devices: Computer[
             {ORDER.filter((role) => g.id !== null || g.folders.some((f) => f.role === role)).map((role) => (
               <FolderList key={role} role={role} storage={{ ...storage, folders: g.folders }} forWorkspace={g.id} searchable={i === 0} {...shared} />
             ))}
+            {g.id && <ImportDestinations storage={storage} devices={devices} workspace={g.id} onChanged={onChanged} />}
           </Card>
         </Section>
       ))}
     </div>
   );
+}
+
+/** One destination per computer. The source list above remains independent, including shared sources. */
+export function ImportDestinations({ storage, devices, workspace, onChanged, savePlan }: {
+  storage: StorageView; devices: Computer[]; workspace?: string | null; onChanged: () => void; savePlan?: (plan: FolderPlan) => Promise<void>;
+}) {
+  const me = useMe();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const scope = useRef(0);
+  useEffect(() => {
+    setError("");
+    setSaving(false);
+    return () => { scope.current++; };
+  }, [workspace]);
+  const sources = storage.folders.filter((f) => f.role === "footage" && (!workspace || folderIn(f, (id) => id === workspace)));
+  const save = async (f: StorageFolder) => {
+    const current = scope.current;
+    setSaving(true);
+    setError("");
+    try {
+      const plan: FolderPlan = { host: f.origin.host, rows: [], preferredPath: f.origin.path, expectedRevision: storage.revision };
+      if (savePlan) await savePlan(plan);
+      else await saveFolderPlan(plan, workspace);
+      if (scope.current !== current) return;
+      foldersChanged();
+      onChanged();
+    } catch (x) {
+      if (scope.current === current) setError(msg(x));
+    } finally {
+      if (scope.current === current) setSaving(false);
+    }
+  };
+  return <>
+    {[...new Set(sources.map((f) => f.origin.host))].map((host) => {
+      const rows = sources.filter((f) => f.origin.host === host);
+      const chosen = selectedImportFolder(storage, host, workspace ?? undefined, rows);
+      const available = importDestination(storage, host, workspace ?? undefined, rows);
+      const computer = nameOf(devices, rows[0]!);
+      const path = chosen?.origin.path;
+      return (
+        <Row key={host} title="New imports" description={computer}
+          tip="Copies and recordings go into Imports inside this folder. Existing files stay where they are."
+          status={<>
+            {path && <span className="[overflow-wrap:anywhere]">{path}/Imports</span>}
+            {!available && <Status tone="attention">{chosen ? "Reconnect this folder or choose another" : "Choose a folder for new imports"}</Status>}
+          </>}
+          control={(!chosen || rows.length > 1) && (!me || canChange(me, "media")) && (
+            <SettingsSelect label={`New imports on ${computer}`} disabled={saving} value={chosen?.id ?? "choose"}
+              options={[...(!chosen ? [{ value: "choose", label: "Choose folder" }] : []), ...rows.map((f) => ({ value: f.id, label: f.origin.path }))]}
+              onValueChange={(id) => {
+                const folder = rows.find((f) => f.id === id);
+                if (folder && id !== chosen?.id) void save(folder);
+              }} />
+          )}
+        />
+      );
+    })}
+    {error && <Row title="Could not change folder" status={<Status tone="broken">{error}</Status>} />}
+  </>;
 }
 
 type ReadList = { folders: string[]; reads: string[] };
@@ -394,9 +458,9 @@ function FolderList({ role, storage, devices, serverDisks, w, onChanged, forWork
         }
       />
       {mine.map((f) => (
-        <FolderRow key={f.id} folder={f} devices={devices} w={w} onChanged={onChanged} />
+        <FolderRow key={f.id} folder={f} devices={devices} w={w} workspace={forWorkspace ?? w?.id} onChanged={onChanged} />
       ))}
-      <AddFolderDialog open={open} onOpenChange={setOpen} role={role} devices={devices} serverDisks={serverDisks} here={storage.here} w={w} workspace={forWorkspace} onChanged={onChanged} />
+      <AddFolderDialog revision={storage.revision} open={open} onOpenChange={setOpen} role={role} devices={devices} serverDisks={serverDisks} here={storage.here} w={w} workspace={forWorkspace} onChanged={onChanged} />
     </>
   );
 }
@@ -406,7 +470,7 @@ function FolderList({ role, storage, devices, serverDisks, w, onChanged, forWork
  * two or more workspaces: which one saves where), and its menu: Show in Finder (on this Mac), Workspaces (any of them, or
  * all), Remove.
  */
-export function FolderRow({ folder: f, devices, w, onChanged, locked }: { folder: StorageFolder; devices: Computer[]; w?: SettingsWorkspace; onChanged: () => void; /** a default folder: only Show in Finder */ locked?: boolean }) {
+export function FolderRow({ folder: f, devices, w, workspace, onChanged, locked }: { folder: StorageFolder; workspace?: string | null; devices: Computer[]; w?: SettingsWorkspace; onChanged: () => void; /** a default folder: only Show in Finder */ locked?: boolean }) {
   const exports = f.role === "library";
   const tagged = !!w?.all || (exports && !!w?.many);
   const [picking, setPicking] = useState(false);
@@ -415,16 +479,24 @@ export function FolderRow({ folder: f, devices, w, onChanged, locked }: { folder
   const [problem, setProblem] = useState<string | null>(null);
   // the buttons work on this Mac's own folders, in the Mac app's window, and only when pressed (no prompt opens by itself)
   const mine = !!thisMacDevice() && f.origin.host === thisMacDevice();
-  const press = (run: () => Promise<unknown>) => async () => {
+  const generation = useRef(0);
+  useEffect(() => {
+    setBusy(false);
+    setProblem(null);
+    return () => { generation.current++; };
+  }, [workspace, f.id, f.origin.host, f.origin.path]);
+  const press = (run: (active: () => boolean) => Promise<unknown>) => async () => {
+    const start = generation.current;
+    const active = () => start === generation.current;
     setBusy(true);
     setProblem(null);
     try {
-      await run();
-      onChanged();
+      await run(active);
+      if (active()) onChanged();
     } catch (x) {
-      setProblem(msg(x));
+      if (active()) setProblem(msg(x));
     } finally {
-      setBusy(false);
+      if (active()) setBusy(false);
     }
   };
   const allow = mine && f.folderState === "needs_ok" && (
@@ -434,11 +506,19 @@ export function FolderRow({ folder: f, devices, w, onChanged, locked }: { folder
   );
   const repoint = mine && f.folderState === "not_found" && macImports() && (
     <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={busy}
-      onClick={press(async () => {
+      onClick={press(async (active) => {
         const path = await chooseFolderOnMac();
-        if (path) await repointStorageFolder(f.id, path);
+        if (!active() || !path) return;
+        const approved = await confirmDialog({
+          title: "Reconnect folder?",
+          body: `${f.origin.path} → ${path}\n\nExisting clips will use this folder. No files move.`,
+          ok: "Reconnect",
+        });
+        if (!active() || !approved) return;
+        await repointStorageFolder(f.id, path, workspace);
+        if (active()) foldersChanged();
       })}>
-      Re-point
+      Reconnect…
     </Button>
   );
   return (
@@ -476,7 +556,7 @@ export function FolderRow({ folder: f, devices, w, onChanged, locked }: { folder
                     label: "Remove",
                     destructive: true,
                     confirm: { title: `Remove ${f.name}?`, body: removeBody(f, w), ok: "Remove" },
-                    onSelect: () => removeStorageFolder(f.id).then(onChanged),
+                    onSelect: () => removeStorageFolder(f.id, workspace).then(() => { foldersChanged(); onChanged(); }),
                   },
                 ]),
           ]}
@@ -627,7 +707,8 @@ const NEW_MAC = "this-mac:new";
  * A folder the person already has, as a Media folder, on a drive of one of the account's computers. With two or more
  * workspaces the first field is the workspace it is for: the one Settings shows, else the window's.
  */
-export function AddFolderDialog({ open, onOpenChange, role, devices, serverDisks, w, workspace: forWorkspace, onChanged, onAdded }: {
+export function AddFolderDialog({ open, onOpenChange, role, devices, serverDisks, w, workspace: forWorkspace, onChanged, onAdded, revision, savePlan }: {
+  revision?: string; savePlan?: (plan: FolderPlan) => Promise<void>;
   open: boolean; onOpenChange: (o: boolean) => void; role: AddFolderBody["role"]; devices: Computer[]; serverDisks?: Disk[]; here?: string[]; w?: SettingsWorkspace;
   /** the workspace the folder is for, when the page names one (Library settings' own) */ workspace?: string | null;
   onChanged: () => void; /** only after a folder was added (onChanged also runs while a network share is looked at) */ onAdded?: () => void;
@@ -649,7 +730,9 @@ export function AddFolderDialog({ open, onOpenChange, role, devices, serverDisks
     setPath("");
     setTyping(false);
     setErr(null);
-    void thisMacState().then(setMac);
+    let active = true;
+    void thisMacState().then((state) => { if (active) setMac(state); });
+    return () => { active = false; };
   }, [open]);
   const unpaired = !!mac?.pairs && !mac.paired;
   const hosts = [...(unpaired ? [{ id: NEW_MAC, name: mac.computer ?? "This Mac" }] : []), ...devices];
@@ -661,28 +744,46 @@ export function AddFolderDialog({ open, onOpenChange, role, devices, serverDisks
   // a folder on this Mac is chosen in its own panel: no drive list, no path to type (owner, 2026-11-23)
   const here = macImports() && (host === NEW_MAC || host === thisMacDevice());
 
+  const scope = useRef(0);
+  useEffect(() => {
+    setBusy(false);
+    setErr(null);
+    setPath("");
+    return () => { scope.current++; };
+  }, [open, workspace, host]);
+  const pick = async () => {
+    const current = scope.current;
+    try {
+      const picked = await chooseFolderOnMac();
+      if (picked && current === scope.current) setPath(picked);
+    } catch (e) {
+      if (current === scope.current) setErr(msg(e));
+    }
+  };
   const submit = async () => {
     const p = path.trim();
     if (!p) return setErr("Needs a folder");
+    const current = scope.current;
     setBusy(true);
     setErr(null);
-    const add = async () => {
-      try {
-        const on = host === NEW_MAC ? (await pairThisMac())?.device : host;
-        if (!on) throw new Error("This Mac could not be added to this server");
-        await addStorageFolder({ role, host: on, path: p }, workspace);
-        foldersChanged();
-        onOpenChange(false);
-        onChanged();
-        onAdded?.();
-      } catch (x) {
-        setErr(msg(x));
-      }
-    };
     try {
-      await add();
+      const on = host === NEW_MAC ? (await pairThisMac())?.device : host;
+      if (scope.current !== current) return;
+      if (!on) throw new Error("This Mac could not be added to this server");
+      const expectedRevision = host !== NEW_MAC && revision ? revision : (await call<StorageView>(STORAGE_API, "GET", undefined, workspace)).revision;
+      if (scope.current !== current) return;
+      const plan: FolderPlan = { host: on, rows: [{ role, path: p }], expectedRevision };
+      if (savePlan) await savePlan(plan);
+      else await saveFolderPlan(plan, workspace);
+      if (scope.current !== current) return;
+      foldersChanged();
+      onOpenChange(false);
+      onChanged();
+      onAdded?.();
+    } catch (x) {
+      if (scope.current === current) setErr(msg(x));
     } finally {
-      setBusy(false);
+      if (scope.current === current) setBusy(false);
     }
   };
 
@@ -701,7 +802,7 @@ export function AddFolderDialog({ open, onOpenChange, role, devices, serverDisks
           {here && !typing ? (
             <div className="flex flex-col gap-2">
               <div className="flex min-w-0 items-center gap-3">
-                <Button type="button" variant="outline" className="shrink-0" onClick={() => void chooseFolderOnMac().then((p) => p && setPath(p))}>
+                <Button type="button" variant="outline" className="shrink-0" onClick={() => void pick()}>
                   Choose folder
                 </Button>
                 <span className={cn("min-w-0 truncate text-sm", path ? "text-foreground" : "text-muted-foreground")} title={path || undefined}>

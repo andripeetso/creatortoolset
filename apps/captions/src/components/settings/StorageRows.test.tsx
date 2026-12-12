@@ -35,6 +35,18 @@ describe("Storage rows", () => {
 describe("every workspace's folders (Settings on All workspaces)", () => {
   const workspaces = [{ id: "ws-a", name: "Tiny Acrobatics" }, { id: "ws-b", name: "Tiny Swimmers" }];
   const songs: StorageFolder = { id: "f_9", role: "footage", name: "Songs", origin: { host: "dev_1", path: "/Volumes/Footage SSD/Songs" }, make: false, createdAt: 0, reach: {} };
+  it("shows the chosen imports path and asks for an explicit replacement when that source is gone", () => {
+    const away: StorageFolder = { ...songs, id: "away", origin: { host: "dev_1", path: "/Volumes/External" }, folderState: "disk_away" };
+    const render = (folders: StorageFolder[]) => renderToStaticMarkup(
+      <Storage devices={[mac]} storage={{ ...view(folders), importFolders: [{ host: "dev_1", workspace: "", folderId: "away" }] }} onChanged={() => {}} />,
+    );
+    const offline = render([songs, away]);
+    expect(offline).toContain("/Volumes/External/Imports");
+    expect(offline).toContain("Reconnect this folder or choose another");
+    const missing = render([songs]);
+    expect(missing).toContain("Choose a folder for new imports");
+    expect(missing).not.toContain("/Volumes/Footage SSD/Songs/Imports");
+  });
   // the workspace tag itself is not asserted: it reads the workspace store, which a static render sees empty
   const shown = (w: Partial<SettingsWorkspace>, folders: StorageFolder[]) => {
     const all = { id: null, all: true, workspaces, many: true, cacheKey: "*", name: () => "", ...w } as unknown as SettingsWorkspace;

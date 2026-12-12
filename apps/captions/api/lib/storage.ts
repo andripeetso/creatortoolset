@@ -16,7 +16,17 @@ export function parseStorageFile(raw: string): StorageState {
     const v = JSON.parse(raw) as Partial<StorageState> | null;
     const schema = typeof v?.schemaVersion === "number" ? v.schemaVersion : undefined;
     const folders = Array.isArray(v?.folders) ? mediaFolders(finalsAsExports((schema ?? 0) >= 3 ? v.folders : withOwnFootage(v.folders))) : [];
-    return { ...(schema !== undefined ? { schemaVersion: schema } : {}), folders };
+    const importFolders = Array.isArray(v?.importFolders)
+      ? v.importFolders.filter((x) => typeof x?.workspace === "string" && typeof x.host === "string" && typeof x.folderId === "string")
+      : [];
+    const version = v?.folderVersion;
+    return {
+      ...(schema !== undefined ? { schemaVersion: schema } : {}),
+      folders,
+      ...(importFolders.length ? { importFolders } : {}),
+      ...(typeof version === "number" && Number.isSafeInteger(version) ? { folderVersion: version } : {}),
+      ...(typeof v?.lastFolderSave === "string" ? { lastFolderSave: v.lastFolderSave } : {}),
+    };
   } catch (e) {
     console.warn(`[devices-storage] storage file unreadable, treated as empty: ${e instanceof Error ? e.message : e}`);
     return { folders: [] };
@@ -132,7 +142,16 @@ export function migrateStorage(st: StorageState, thisDevice: string | undefined,
     out.push(g);
   }
   const one = oneRowPerFolder(out);
-  return { st: { ...st, schemaVersion: STORAGE_SCHEMA, folders: one }, changed: changed || one.length !== out.length };
+  // A re-registered computer or a merged marker must retain the same destination.
+  const importFolders = st.importFolders?.map((choice) => {
+    const h = host(choice.host);
+    const prior = out.find((f) => f.id === choice.folderId);
+    const same = prior && one.find((f) => f.origin.host === prior.origin.host && f.origin.path === prior.origin.path && f.role === prior.role);
+    const folderId = same?.id ?? choice.folderId;
+    if (choice.host !== h || folderId !== choice.folderId) changed = true;
+    return { ...choice, host: h, folderId };
+  });
+  return { st: { ...st, schemaVersion: STORAGE_SCHEMA, folders: one, ...(importFolders ? { importFolders } : {}) }, changed: changed || one.length !== out.length };
 }
 
 /** The disk a path is on, read by the server (statfs). A path that does not exist yet (a Library not made) is read at its
