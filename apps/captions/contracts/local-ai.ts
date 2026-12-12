@@ -9,6 +9,12 @@ import type { Driver } from "./providers";
 
 export type CliId = "claude" | "codex" | "gemini";
 
+/** Installed programs with an update path. Custom commands are never passed to the updater. */
+const UPDATABLE = ["claude", "codex", "gemini", "antigravity", "opencode", "grok", "cursor", "musecode"] as const;
+export type UpdateId = typeof UPDATABLE[number];
+export const canUpdateProgram = (id: unknown): id is UpdateId =>
+  typeof id === "string" && (UPDATABLE as readonly string[]).includes(id);
+
 /**
  * The vendors' own install lines: the last-resort Copy only (setup installs with the vendor's route itself, api/lib/
  * local-ai.ts installCli). Fixed text, nothing typed in. Codex's and Gemini's lines need Node.js.

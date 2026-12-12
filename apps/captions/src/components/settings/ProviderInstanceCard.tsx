@@ -4,7 +4,7 @@ import { ChevronRight, Terminal } from "lucide-react";
 import { noPlanLine, PLANS, planFromCli } from "@contracts/plans";
 import { DRIVERS, type Driver, type MacReport, type ProviderCheck, type ProviderInstance, type ProviderSettings } from "@contracts/providers";
 import { Switch } from "@/components/ui/switch";
-import { SIGN_IN_ERROR_RE } from "@/lib/providers";
+import { failedCheckReason } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { hasProviderLogo, ProviderLogo } from "./ProviderLogos";
 import { Status, StatusDot } from "./ui";
@@ -45,10 +45,9 @@ export function providerStatus(o: {
     if (noPlan) return { tone: "attention", text: noPlan };
     // the plain reason is in the detail; a sign-in problem gets its fix on the row
     // "Authentication required": Antigravity with no Google sign-in in its profile; "not signed in": the Mac app's own words
-    const signIn = SIGN_IN_ERROR_RE.test(o.check.error ?? "");
-    const computer = /did not pick up|is offline|stopped answering/i.test(o.check.error ?? "");
-    if (signIn && !computer) return { tone: "attention", text: "Needs sign-in", action: "sign-in" };
-    return { tone: "broken", text: computer ? "Computer offline" : "Test failed", action: "test" };
+    const text = failedCheckReason(o.check);
+    if (text === "Needs sign-in") return { tone: "attention", text, action: "sign-in" };
+    return { tone: "broken", text, action: "test" };
   }
   // it works, with something to know (a plan limit and when it resets): said plainly, nothing to press
   if (o.check?.ok && o.check.note) return { tone: "neutral", text: o.check.note };
@@ -101,7 +100,7 @@ export function ProviderInstanceCard({
     <Switch checked={inst.enabled} onCheckedChange={onToggle} aria-label={`Use ${inst.name}`} />
   ));
   if (desktop && href) {
-    const text = checking ? "Testing…" : status.text || (!inst.enabled ? "Off" : tested ? "Tested" : "Not tested");
+    const text = checking ? "Testing…" : status.text || (!inst.enabled ? "Off" : tested ? "Ready" : "Not tested");
     return (
       <div className="mac-provider-row">
         <Link to={href} replace>
@@ -111,7 +110,7 @@ export function ProviderInstanceCard({
               {inst.name}
               {isDefault && <span className="mac-provider-default">Default</span>}
             </span>
-            <span className="text-xs text-muted-foreground">{model}</span>
+            <span className="text-xs text-muted-foreground">{model}{version && ` · v${version}`}</span>
           </span>
           <span className="mac-provider-status">
             {!checking && status.tone !== "neutral" ? <Status tone={status.tone}>{text}</Status> : text}

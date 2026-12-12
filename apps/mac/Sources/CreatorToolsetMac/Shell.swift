@@ -354,7 +354,7 @@ final class Shell: NSObject, ObservableObject {
             // app runs its installer itself; a tool installed is reported to the open server at once
             if let id = aiInstallAsk(ask) {
                 guard let folder = LocalServer.folder else { return done(["ok": false, "problem": "Could not install it here."]) }
-                return AiInstall.shared.run(id, folder: folder) { [weak self] reply, finish in
+                return AiInstall.shared.run(id, update: ask.hasPrefix("ai-update:"), folder: folder) { [weak self] reply, finish in
                     if reply["ok"] as? Bool == true, let runner = self?.runner {
                         runner.reportNow {
                             finish()
@@ -374,7 +374,7 @@ final class Shell: NSObject, ObservableObject {
                 guard agreed else { return done(self.thisMacState()) }
                 Task { done(await self.startThisMac()) }
             }
-            case "ai-install-progress": done(AiInstall.shared.progress)
+            case "ai-install-progress": done(AiInstall.shared.progress.merging(["canUpdate": true]) { _, new in new })
             case "access": Task { done(await self.accessFromOtherDevices()) }
             case "access:off": Task { done(self.thisMacState(problem: await self.setOtherDevices(false))) }
             // setup's Add this computer: the same link as the Servers menu's; answers once it is done (linked) or not

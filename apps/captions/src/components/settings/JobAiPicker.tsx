@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, Star } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Settings2, Star } from "lucide-react";
+import { Link } from "react-router";
 import { toast } from "sonner";
 import {
   MODEL_RE,
@@ -24,6 +25,7 @@ import {
   modelInfoOf,
   modelName,
   modelSubProvider,
+  failedCheckReason,
   modelsOf,
   saveOwn,
   saveWorkspace,
@@ -40,6 +42,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
 
+function healthLabel(enabled: boolean, check?: ProviderCheck) {
+  if (!enabled) return "Off";
+  if (!check) return "Not tested";
+  if (!check.ok) return failedCheckReason(check);
+  return check.note ? "Plan limit" : "Ready";
+}
+
 export function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: boolean }) {
   const tone = !enabled
     ? "bg-muted-foreground/40"
@@ -51,9 +60,9 @@ export function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: 
   const title = !enabled
     ? "Provider is turned off"
     : check?.ok === true
-      ? "Ready"
+      ? check.note || "Ready"
       : check?.ok === false
-        ? check.error || "Last check failed"
+        ? check.error || failedCheckReason(check)
         : "Not checked yet";
   return <span className={cn("inline-block size-1.5 shrink-0 rounded-full", tone)} title={title} />;
 }
@@ -111,7 +120,8 @@ export function ProviderRail({
         const active = selected === i.id;
         const dev = deviceNameOf?.(i);
         const check = checkOf?.(i);
-        const tip = [i.name, dev, !i.enabled ? "(off)" : ""].filter(Boolean).join(" · ");
+        const status = checkOf ? healthLabel(i.enabled, check) : undefined;
+        const tip = [i.name, dev, status ?? (!i.enabled ? "Off" : ""), i.enabled && (check?.error || check?.note)].filter(Boolean).join(" · ");
         return (
           <Tip key={i.id} label={tip} side="left" delay={0}>
             <button
@@ -119,16 +129,21 @@ export function ProviderRail({
               role="tab"
               aria-selected={active}
               aria-label={i.name}
+              aria-description={status}
               onClick={() => onSelect(i.id)}
               className={cn(
-                "relative flex size-8 items-center justify-center rounded-md transition-colors hover:bg-accent",
+                "relative flex min-h-8 w-8 items-center justify-center rounded-md transition-colors hover:bg-accent",
+                checkOf && "py-1",
                 active && "bg-accent",
                 !i.enabled && "opacity-50",
               )}
             >
               {active && <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />}
               <ProviderLogo driver={i.driver} className="size-4" />
-              <span data-provider-name className="hidden truncate">{i.name}</span>
+              <span data-provider-name className="hidden min-w-0">
+                <span className="block truncate leading-4">{i.name}</span>
+                {status && <span className="block truncate text-[11px] leading-4 opacity-80">{status}</span>}
+              </span>
               {checkOf && (
                 <span className="absolute bottom-1 right-1">
                   <HealthDot check={check} enabled={i.enabled} />
@@ -271,6 +286,7 @@ export function ModelListPane({
   showLegacy,
   onToggleLegacy,
   topGroups,
+  footer,
 }: {
   placeholder: string;
   query: string;
@@ -291,6 +307,7 @@ export function ModelListPane({
   showLegacy: boolean;
   onToggleLegacy: () => void;
   topGroups?: ReactNode;
+  footer?: ReactNode;
 }) {
   const typed = query.trim();
   const isSearching = typed.length > 0;
@@ -349,7 +366,7 @@ export function ModelListPane({
             <span className="flex items-center gap-1.5">
               {checkOf && <HealthDot check={check} enabled={i.enabled} />}
               <span className="truncate">{sub ? `${i.name} · ${sub}` : i.name}</span>
-              {!i.enabled && <span className="text-[10px] font-normal opacity-70">(off)</span>}
+              {(checkOf || !i.enabled) && <span className="shrink-0 text-[11px] font-normal">{healthLabel(i.enabled, check)}</span>}
               {dev && <span className="ml-auto truncate text-[10px] font-normal opacity-60">{dev}</span>}
             </span>
           );
@@ -435,6 +452,7 @@ export function ModelListPane({
           </CommandGroup>
         )}
       </CommandList>
+      {footer}
     </Command>
   );
 }
@@ -596,6 +614,7 @@ export function JobAiPicker({
             type="button"
             disabled={disabled}
             aria-label={label}
+            aria-description={inst && !onKey ? healthLabel(inst.enabled, curCheck) : undefined}
             title={inst ? `${inst.name}${shownModel ? ` · ${formatSummary(shownModel, shownInfo)}` : ""} · ${effortLabel(shownEffort)}${shownMode ? ` · ${shownMode}` : ""}` : label}
             className={cn("flex h-6 max-w-48 min-w-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/80 px-2 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-40", className)}
           >
@@ -658,6 +677,13 @@ export function JobAiPicker({
         />
         <ModelListPane
           placeholder="Search providers & models…"
+          footer={compact && isDefaultRow && (
+            <Link to="/settings/providers" onClick={() => setOpen(false)}
+              className="flex shrink-0 items-center gap-2 border-t px-3 py-2 text-xs font-medium hover:bg-accent focus-visible:bg-accent">
+              <Settings2 className="size-3.5" /> Manage providers
+              <ChevronRight className="ml-auto size-3.5 opacity-60" />
+            </Link>
+          )}
           query={query}
           onQueryChange={setQuery}
           activeTab={activeTab}

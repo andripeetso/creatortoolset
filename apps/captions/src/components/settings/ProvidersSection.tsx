@@ -2,9 +2,10 @@ import "./provider-settings.css";
 import { groupComputers } from "./computers-group";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
-import { ArrowLeft, ArrowUpRight, Monitor, Plus, RefreshCw } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Download, Monitor, Plus, RefreshCw, Stethoscope } from "lucide-react";
 import {
   addInstanceTo,
+  DRIVERS,
   JOBS,
   isDefaultHome,
   type MacReport,
@@ -20,9 +21,9 @@ import {
   type Scope,
   type Selection,
 } from "@contracts/providers";
-import type { CliId } from "@contracts/local-ai";
+import { canUpdateProgram, type CliId, type UpdateId } from "@contracts/local-ai";
 import { hasTeam, useAuth } from "@/lib/auth";
-import { aiInstallProgressOnMac, installAiOnMac, type InstallProgress } from "@/lib/thisMac";
+import { aiInstallProgressOnMac, installAiOnMac, updateAiOnMac, type InstallProgress } from "@/lib/thisMac";
 import { autoTestDue, checkProvider, deviceOf, effectiveSelection, modelDisplayName, modelInfoOf, modelsOf, refreshProviderModels, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -32,7 +33,7 @@ import { AddProviderDialog, instanceId } from "./AddProviderDialog";
 import { JobAiPicker } from "./JobAiPicker";
 import { ProviderDetail } from "./ProviderDetail";
 import { ProviderInstanceCard, providerStatus, withInstance, type ProviderStatus } from "./ProviderInstanceCard";
-import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, useLocalAi } from "./AiSetup";
+import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, localUpdate, useLocalAi } from "./AiSetup";
 import { hasThisMac } from "./ThisMacSection";
 import { providerPages } from "./mac-settings";
 import { LocalModelRow } from "./LocalModelRow";
@@ -110,6 +111,11 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   }, [params, setParams, view, me, isAdmin]);
   const [readingStatus, setReadingStatus] = useState(false);
   const [checking, setChecking] = useState<string | null>(null);
+  const [batch, setBatch] = useState<{ running?: "test" | "update"; text: string; issues?: string[] } | null>(null);
+  const batching = !!batch?.running;
+  const targets = useRef<{ scope: Scope; view: ProvidersView; tests: ProviderInstance[]; updates: UpdateId[] } | null>(null);
+  useEffect(() => () => { targets.current = null; }, []);
+  useEffect(() => setBatch(null), [me?.username]);
   const saveQueue = useRef(Promise.resolve());
   const [refreshingModels, setRefreshingModels] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState<{ inst: ProviderInstance; scope: Scope; returned?: boolean } | null>(null);
@@ -120,6 +126,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const installingRef = useRef<Map<string, Promise<true | string>>>(new Map());
   // the Mac app installs an AI on this Mac for a window on any server (a Mac app from before it could, or a browser: no)
   const [macInstall, setMacInstall] = useState(false);
+  const [macUpdate, setMacUpdate] = useState(false);
   // an install can take an hour: what it switches on or adds afterwards goes through the page's latest set, not the one it started with
   const patchLatest = useRef<(inst: ProviderInstance, p: Partial<ProviderInstance>) => void>(() => {});
   const addLatest = useRef<(deviceId: string, inst: ProviderInstance) => Promise<ProviderInstance>>(async (_, inst) => inst);
@@ -155,6 +162,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     void aiInstallProgressOnMac().then((p) => {
       if (cancelled) return;
       setMacInstall(!!p);
+      setMacUpdate(!!p?.canUpdate);
       const active = p?.active;
       if (!active || installingRef.current.has(active)) return;
       // An install started before this tab mounted: show live progress and keep the button disabled until it finishes.
@@ -217,7 +225,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
 
   // One test at a time, by itself: an AI with nothing on record (or failed since the computer last reported) on an online
   // computer that has the tool. Each AI is tried once per report; a failure waits five minutes before it is tried again.
-  const testOne = useCallback(async (scopeKey: string, id: string) => {
+  const testOne = useCallback(async (scopeKey: string, id: string, bulk = false) => {
     const key = `${scopeKey}:${id}`;
     setChecking(key);
     try {
@@ -227,22 +235,26 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       const result: ProviderCheck = await checkProvider(scopeKey as Scope, id);
       const current = editingRef.current?.instances.find((i) => i.id === id);
       if (!current || !sameProviderLaunch(original, current)) return;
-      setView((v) => {
-        if (!v) return v;
+      if (bulk && (targets.current?.scope !== scopeKey || !targets.current.tests.some((i) => i.id === id))) return;
+      const matches = (v: ProvidersView) => {
         const models = modelsOf(v, current);
         const tested = effectiveSelection(before, original, models);
         const selected = effectiveSelection(editingRef.current, current, models);
-        if ((result.model ?? tested.model) !== selected.model || tested.effort !== selected.effort || tested.mode !== selected.mode) return v;
-        return { ...v, checks: { ...v.checks, [key]: result } };
-      });
+        return (result.model ?? tested.model) === selected.model && tested.effort === selected.effort && tested.mode === selected.mode;
+      };
+      if (bulk && targets.current && !matches(targets.current.view)) return;
+      setView((v) => v && matches(v) ? { ...v, checks: { ...v.checks, [key]: result } } : v);
+      if (!result.ok) return result.error || "Test failed. Open the provider for details.";
+      return result.note ? { note: result.note } : true;
     } catch (e) {
-      saveFailed(msg(e));
+      if (!bulk) saveFailed(msg(e));
+      return msg(e);
     } finally {
       setChecking(null);
     }
   }, [setView]);
   useEffect(() => {
-    if (!read || !view || !me || checking || pending) return;
+    if (!read || !view || !me || checking || pending || batching) return;
     const { toOwn, editing: set } = providerPages(view, isAdmin);
     const scopeKey = toOwn ? me.username : "workspace";
     // The driver report describes the default account only. After returning from sign-in,
@@ -279,7 +291,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       void testOne(scopeKey, i.id);
       return; // one at a time: the next one starts when this one ends
     }
-  }, [read, view, checking, pending, isAdmin, me, testOne, signingIn]);
+  }, [read, view, checking, pending, isAdmin, me, testOne, signingIn, batching]);
 
   if (!view && providers.error)
     return (
@@ -440,6 +452,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   };
 
   const runCheck = (inst: ProviderInstance) => {
+    setBatch(null);
     if (signingIn?.scope === scope && signingIn.inst.id === inst.id) setSigningIn(null);
     return testOne(scope, inst.id);
   };
@@ -487,8 +500,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     if (localHere && isLocalCli(driver)) return signInHere;
     if (thisMacDevice() && SIGN_IN_DRIVERS.includes(driver)) return signIn;
   };
-  /** Runs one install (keyed by driver); deduplicates concurrent clicks and awaits fresh report before clearing busy state. */
-  const runInstall = (driver: Driver): Promise<true | string> => {
+  /** One installer per program. An update never adds a provider or changes its settings. */
+  const runInstall = (driver: Driver, update = false): Promise<true | string> => {
     const inflight = installingRef.current.get(driver);
     if (inflight) return inflight;
     const id = driver as CliId | "antigravity";
@@ -501,16 +514,20 @@ export function ProvidersSection({ sub }: { sub?: string }) {
           ? window.setInterval(() => void progress().then((p) => setInstalls((s) => (driver in s ? { ...s, [driver]: p } : s)), () => {}), 500)
           : 0;
       try {
-        const result = localHere
-          ? await localInstall(id).then((r) => r.ok || (r.message ?? "Could not install it."))
-          : await installAiOnMac(id);
-        await Promise.all([refreshProviders().catch(() => {}), ...(localHere ? [refreshLocal().catch(() => {})] : [])]);
-        return result;
+        if (update) {
+          if (!canUpdateProgram(driver)) return "Use the program’s own updater.";
+          if (!localHere) return await updateAiOnMac(driver);
+          const r = await localUpdate(driver);
+          return r.ok || (r.message ?? "Could not update it.");
+        }
+        if (!localHere) return await installAiOnMac(id);
+        const r = await localInstall(id);
+        return r.ok || (r.message ?? "Could not install it.");
       } catch (e) {
-        await Promise.all([refreshProviders().catch(() => {}), ...(localHere ? [refreshLocal().catch(() => {})] : [])]);
         return msg(e);
       } finally {
         window.clearInterval(poll);
+        await Promise.allSettled([refreshProviders(), ...(localHere ? [refreshLocal()] : [])]);
         installingRef.current.delete(driver);
         setInstalls(({ [driver]: _, ...rest }) => rest);
       }
@@ -527,7 +544,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   };
   const installLabel = (driver: string) => (driver in installs ? formatInstallProgress(installs[driver]) : undefined);
   const installButton = (inst: ProviderInstance) => (
-    <Button size="sm" variant="outline" disabled={inst.driver in installs} onClick={() => void installHere(inst)}>
+    <Button size="sm" variant="outline" disabled={batching || inst.driver in installs} onClick={() => void installHere(inst)}>
       {installLabel(inst.driver) ?? "Install"}
     </Button>
   );
@@ -712,7 +729,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
           status={detailStatus}
           check={checkOf(detailInst)}
           checking={checking === `${scope}:${detailInst.id}`}
-          canTest={!!devices.find((d) => d.id === deviceOf(detailInst))?.online && checking === null && !pending}
+          canTest={!!devices.find((d) => d.id === deviceOf(detailInst))?.online && checking === null && !pending && !batching}
           models={modelsOf(view, detailInst)}
           modelInfo={modelInfoOf(view, detailInst)}
           selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
@@ -828,6 +845,75 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     </div>
   );
 
+  // Test every login, but update a shared executable just once, on the Mac running this window.
+  const enabled = !readOnly && !me.viewOnly ? editing?.instances.filter((i) => i.enabled) ?? [] : [];
+  const tests = enabled.filter((i) => runsOn(i.driver) && devices.some((d) => d.id === deviceOf(i) && d.online) &&
+    driverForAccount(reportOf(i), i)?.installed !== false);
+  const updates = [...new Set(enabled.filter((i) => desktop && usesReportedTool(i) && onThisMac(i.device) &&
+    reportOf(i)?.drivers.some((d) => d.driver === i.driver && d.installed)).map((i) => i.driver).filter(canUpdateProgram))];
+  targets.current = { scope, view, tests, updates };
+  const busy = batching || !!checking || !!pending || readingStatus || !!refreshingModels || Object.keys(installs).length > 0;
+  const canUpdate = updates.length > 0 && (localHere || macUpdate);
+  const testing = enabled.find((i) => checking === `${scope}:${i.id}`);
+  const runAll = async (action: "test" | "update") => {
+    if (busy) return;
+    const items = action === "test" ? tests : updates;
+    const issues: string[] = [];
+    const limits: string[] = [];
+    let passed = 0;
+    let skipped = action === "test" ? enabled.length - tests.length : 0;
+    for (const [index, item] of items.entries()) {
+      const latest = targets.current;
+      if (!latest || latest.scope !== scope) return;
+      const update = typeof item === "string";
+      if (update ? !latest.updates.includes(item) : !latest.tests.some((i) => i.id === item.id && sameProviderLaunch(i, item))) {
+        skipped++;
+        continue;
+      }
+      const name = update ? DRIVERS.find((d) => d.id === item)?.label ?? item : item.name;
+      setBatch({ running: action, text: `${update ? "Updating" : "Testing"} ${name} · ${index + 1} of ${items.length}` });
+      if (!update) {
+        const report = reportOf(item);
+        if (report) tried.current.set(`${scope}:${item.id}`, report.at);
+      }
+      const result = update ? await runInstall(item, true) : await testOne(scope, item.id, true);
+      if (result === true) passed++;
+      else if (result === undefined) skipped++;
+      else if (typeof result === "object") limits.push(`${name} · ${result.note}`);
+      else issues.push(`${name} · ${result}`);
+    }
+    if (targets.current?.scope !== scope) return;
+    const text = [
+      action === "test" ? `${passed} passed` : `${passed} up to date`,
+      issues.length && `${issues.length} failed`, limits.length && `${limits.length} at limit`, skipped && `${skipped} skipped`,
+    ].filter(Boolean).join(" · ");
+    const summary = action === "update" ? `${text}. Use Test all to check connections.` : text;
+    setBatch({ text: [summary, ...limits].join(" · "), issues });
+  };
+  const actions = enabled.length > 0 && (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
+      <Button size="sm" variant="outline" disabled={busy || !tests.length}
+        title="One short request per active provider on an online computer" onClick={() => void runAll("test")}>
+        <Stethoscope className="size-3.5" /> Test all
+      </Button>
+      {canUpdate && (
+        <Button size="sm" variant="outline" disabled={busy}
+          title={updates.map((id) => DRIVERS.find((d) => d.id === id)?.label ?? id).join(", ")} onClick={() => void runAll("update")}>
+          <Download className="size-3.5" /> Update all
+        </Button>
+      )}
+      <div role="status" className="min-w-0 flex-1 basis-48 text-xs text-muted-foreground">
+        {batch?.text ?? (testing ? `Testing ${testing.name}…` : !tests.length ? "No providers available to test." :
+          canUpdate ? "Tests send one short request per provider. Updates run on this Mac." : "Tests send one short request per provider.")}
+      </div>
+      {!!batch?.issues?.length && (
+        <ul className="basis-full space-y-1 text-xs text-destructive [overflow-wrap:anywhere]">
+          {batch.issues.map((issue, i) => <li key={i}>{issue}</li>)}
+        </ul>
+      )}
+    </div>
+  );
+
   // On the Mac, one list across computers. A provider owns the whole page while editing it.
   if (desktop) {
     if (sub) {
@@ -866,7 +952,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       <div className="mac-providers">
         {active === "providers" && (
           <PageAction>
-            <Button size="sm" variant="ghost" disabled={readingStatus || !!pending} onClick={refreshStatus}>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={refreshStatus}>
               <RefreshCw className={cn("size-3.5", readingStatus && "animate-spin")} />
               {readingStatus ? "Refreshing…" : "Refresh status"}
             </Button>
@@ -879,6 +965,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
         </nav>
         {active === "jobs" ? jobs : active === "usage" ? usage : (
           <div className="space-y-6" data-settings-row="add-provider">
+            {actions}
             {groups.map(({ primary, records }) => {
               const rows = (editing?.instances ?? []).filter((i) => records.some((d) => d.id === deviceOf(i)));
               const online = records.some((d) => d.online);
@@ -889,7 +976,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                     {!online && <Status tone="attention">Offline</Status>}
                   </span>}
                   action={
-                    <Button size="sm" variant="outline" onClick={() => setAdding({ computer: primary.id })}>
+                    <Button size="sm" variant="outline" disabled={batching} onClick={() => setAdding({ computer: primary.id })}>
                       <Plus className="size-4" /> Add provider
                     </Button>
                   }
@@ -918,13 +1005,14 @@ export function ProvidersSection({ sub }: { sub?: string }) {
           </div>
           <Button
             variant="ghost" size="xs" className="text-muted-foreground" aria-label="Refresh provider status"
-            title="Refresh provider status" aria-busy={!!refreshingModels} disabled={!!refreshingModels}
+            title="Refresh provider status" aria-busy={!!refreshingModels} disabled={busy}
             onClick={() => refreshTarget ? void refreshModels(refreshTarget) : refreshAll()}
           >
             <RefreshCw className={cn("size-3.5", refreshingModels && "animate-spin")} />
             {refreshingModels ? "Refreshing…" : lastReport ? `Checked ${fmtAgo(lastReport)}` : "Refresh"}
           </Button>
         </div>
+        {actions}
         {groups.length > 1 && (
           <Tabs value={tabDevice?.id ?? ""} onValueChange={onTab}>
             <TabsList aria-label="Computers" className="h-auto max-w-full flex-wrap justify-start">

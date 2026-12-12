@@ -4,7 +4,7 @@ import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, 
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult } from "../../contracts/local-ai";
+import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult, type UpdateId } from "../../contracts/local-ai";
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
 import { addInstanceTo, DRIVERS, effectiveSelection, EFFORTS, isDefaultHome, MAX_REPORTED_MODELS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
 import { probeInstance } from "../providers";
@@ -299,7 +299,7 @@ export function plainError(raw: string): { state: "signin" | "missing" | "failed
 
 /** Homebrew installs update with brew; anything else with npm. */
 export function codexUpdateCommand(bin: string, real = bin): string {
-  return /\/Cellar\/|\/Caskroom\//.test(real) || bin.startsWith("/opt/homebrew/") ? "brew upgrade codex" : "npm install -g @openai/codex@latest";
+  return /\/Cellar\/|\/Caskroom\//.test(real) || (bin.startsWith("/opt/homebrew/") && !real.includes("/node_modules/")) ? "brew upgrade codex" : "npm install -g @openai/codex@latest";
 }
 
 /** The `~/.claude-*` folders that hold a Claude sign-in (existence only; the CLI reads its own files). */
@@ -653,8 +653,16 @@ async function installCodex(): Promise<Failed | null> {
     if (failed) return failed;
     mkdirSync(localBin(), { recursive: true });
     const target = path.join(localBin(), "codex");
-    copyFileSync(path.join(dir, `codex-${triple}`), target);
-    chmodSync(target, 0o755);
+    // Replace the executable in one rename. A running copy, or a link to a different install, stays intact.
+    const staged = mkdtempSync(path.join(localBin(), ".codex-"));
+    try {
+      const next = path.join(staged, "codex");
+      copyFileSync(path.join(dir, `codex-${triple}`), next);
+      chmodSync(next, 0o755);
+      renameSync(next, target);
+    } finally {
+      rmSync(staged, { recursive: true, force: true });
+    }
     return null;
   } catch (e) {
     return { message: `Couldn't install ${NAMES.codex}. Try again.`, raw: errText(e) };
@@ -1467,17 +1475,46 @@ export async function addMcp(username: string, id: CliId, mcpTo: CliId[], port: 
   return { result: { ok: true, added: [id], failed: [] }, mcpTo: [...others, id] };
 }
 
-/** Codex too old to take an address: its own update (brew or npm, as it was installed), run here. */
-export async function updateCli(id: CliId): Promise<SignInResult> {
-  if (id !== "codex") return { ok: false, message: `${NAMES[id]} doesn't need an update here.` };
-  const p = await probe(id, true);
-  if (!p.found || !p.bin) return { ok: false, message: MISSING };
-  const out = await run("/bin/zsh", ["-lc", codexUpdateCommand(p.bin, p.real)], { env: { ...process.env, PATH: toolPath(p.bin) }, timeout: STEP_MS });
-  forgetCli(id);
-  // the copy is a new one now: ask it again what it is and what it takes
-  shellSaid.delete(id);
-  versions.delete(p.bin);
-  codexUrl = undefined;
-  if (out.code !== 0) return { ok: false, message: "Codex didn't update. Try again.", raw: tailOf(out) };
-  return (await probe(id, true)).supportsUrl ? { ok: true, message: "Codex is updated." } : { ok: false, message: "Codex updated, but it is still too old for this." };
+/** Update the copy the computer actually runs. Only the program id comes from the page. */
+export async function updateCli(id: UpdateId): Promise<SignInResult> {
+  const name = nameOf(id);
+  const success = { ok: true, message: `${name} is updated.` };
+  if (id === "antigravity") {
+    const installed = agyInstalled();
+    if (!installed) return { ok: false, message: "Install Antigravity from Providers to manage its updates." };
+    return installed.version === AGY_VERSION ? success : installCli(id);
+  }
+  const bin = isCli(id) ? (await probe(id, true)).bin : (await otherAis()).find((a) => a.id === id)?.bin;
+  if (!bin) return { ok: false, message: MISSING };
+  const real = safeReal(bin) ?? bin;
+  if (real.includes(".app/Contents/")) return { ok: false, message: `Update the app that includes ${name}, then test again.` };
+  const vendor = VENDOR_AIS[id];
+  if (vendor && bin !== vendor.bin(os.homedir())) return { ok: false, message: `Update ${name} with its original installer.` };
+  if (vendor || (id === "gemini" && bin === geminiBin()) ||
+      (id === "codex" && bin === path.join(localBin(), id) && real === bin)) {
+    versions.delete(bin);
+    if (id === "codex") codexUrl = undefined;
+    return installCli(id);
+  }
+
+  const brew = /\/(Cellar|Caskroom)\//.test(real);
+  const command = id === "codex" ? codexUpdateCommand(bin, real)
+    : id === "gemini" ? (brew ? "brew upgrade gemini-cli" : "npm install -g @google/gemini-cli@latest")
+    : id === "claude" && brew ? "brew upgrade claude-code"
+    : id === "claude" && real.includes("/node_modules/") ? "npm install -g @anthropic-ai/claude-code@latest"
+    : undefined;
+  const env = { ...process.env, PATH: toolPath(bin) };
+  const out = command
+    ? await run("/bin/zsh", ["-lc", command], { env, timeout: STEP_MS })
+    : await run(bin, [id === "opencode" ? "upgrade" : "update"], { env, timeout: STEP_MS });
+  shellSaid.clear();
+  versions.delete(bin);
+  if (isCli(id)) forgetCli(id);
+  if (id === "codex") codexUrl = undefined;
+  if (id === "claude") clearClaudeModelsCache();
+  if (id === "opencode") clearOpencodeModelsCache();
+  if (out.code !== 0) return { ok: false, message: `${name} didn't update. Try its own updater.`, raw: tailOf(out) };
+  if ((await versionOut(bin)).code !== 0) return { ok: false, message: `${name} didn't start after updating. Reinstall it.` };
+  if (id === "codex" && !(await probe(id, true)).supportsUrl) return { ok: false, message: "Codex updated, but it is still too old for this." };
+  return success;
 }

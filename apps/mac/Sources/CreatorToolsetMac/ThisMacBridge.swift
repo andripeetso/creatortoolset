@@ -316,9 +316,12 @@ extension Shell {
     }
 }
 
-/// "ai-install:<claude|codex|gemini|antigravity>" from Settings → Providers on a server that is not this Mac: the AI's
-/// id; nil for anything else. "ai-install-progress" (in thisMacAsks) answers { done, total } while it runs.
+/// Settings → Providers can install or update a known program on this Mac, never supply a command or path.
 func aiInstallAsk(_ ask: String) -> String? {
+    if ask.hasPrefix("ai-update:") {
+        let id = String(ask.dropFirst("ai-update:".count))
+        return ["claude", "codex", "gemini", "antigravity", "opencode", "grok", "cursor", "musecode"].contains(id) ? id : nil
+    }
     guard ask.hasPrefix("ai-install:") else { return nil }
     let id = String(ask.dropFirst("ai-install:".count))
     return ["claude", "codex", "gemini", "antigravity"].contains(id) ? id : nil
@@ -369,7 +372,7 @@ final class AiInstall: @unchecked Sendable {
         return p
     }
 
-    func run(_ id: String, folder: URL, done: @escaping ([String: Any], @escaping () -> Void) -> Void) {
+    func run(_ id: String, update: Bool, folder: URL, done: @escaping ([String: Any], @escaping () -> Void) -> Void) {
         lock.lock()
         if running { lock.unlock(); return done(["ok": false, "problem": "An install is running. Try again when it ends."], {}) }
         running = true
@@ -378,7 +381,7 @@ final class AiInstall: @unchecked Sendable {
         lock.unlock()
         let p = Process()
         p.executableURL = folder.appendingPathComponent("bin/node")
-        p.arguments = ["dist/install.js", id]
+        p.arguments = ["dist/install.js", id] + (update ? ["update"] : [])
         p.currentDirectoryURL = folder
         var env = ProcessInfo.processInfo.environment.filter { ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL"].contains($0.key) }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"

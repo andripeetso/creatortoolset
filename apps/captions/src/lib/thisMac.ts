@@ -2,6 +2,7 @@
 // in a browser there is none and the functions answer null.
 
 import { currentWorkspace } from "@/lib/current-workspace";
+import type { UpdateId } from "@contracts/local-ai";
 import type { PlacesCheckAnswer, PlacesCheckAsk, PlacesConnectAnswer, PlacesConnectAsk, PlacesSearchAsk, PlacesSearchState } from "@contracts/places";
 
 /** `device`: this Mac's device id on the open server, once paired (null before that). */
@@ -215,18 +216,27 @@ export async function installInMacAi(app: "claude" | "codex", key: string): Prom
  * runs the installer itself (ThisMacBridge.swift AiInstall). true = installed; a sentence = why not.
  */
 export async function installAiOnMac(id: "claude" | "codex" | "gemini" | "antigravity"): Promise<true | string> {
+  return runInstaller(`ai-install:${id}`, "install");
+}
+
+export function updateAiOnMac(id: UpdateId): Promise<true | string> {
+  return runInstaller(`ai-update:${id}`, "update");
+}
+
+async function runInstaller(ask: string, action: "install" | "update"): Promise<true | string> {
   const bridge = thisMacBridge();
-  if (!bridge) return "Open this page in the Mac app to install it.";
+  if (!bridge) return `Open this page in the Mac app to ${action} it.`;
+  const failed = `Could not ${action} it. Try again.`;
   try {
-    const r = ((await bridge.postMessage(`ai-install:${id}`)) ?? {}) as unknown as { ok?: boolean; problem?: string };
-    return r.ok === true ? true : r.problem || "Could not install it. Try again.";
+    const r = ((await bridge.postMessage(ask)) ?? {}) as unknown as { ok?: boolean; problem?: string };
+    return r.ok === true ? true : r.problem || failed;
   } catch {
-    return "Could not install it. Try again.";
+    return failed;
   }
 }
 
 export type InstallPhase = "downloading" | "extracting" | "checking";
-export type InstallProgress = { done: number; total: number; phase?: InstallPhase; active?: string };
+export type InstallProgress = { done: number; total: number; phase?: InstallPhase; active?: string; canUpdate?: boolean };
 const INSTALL_PHASES = new Set<string>(["downloading", "extracting", "checking"]);
 
 /**
@@ -238,11 +248,11 @@ export async function aiInstallProgressOnMac(): Promise<InstallProgress | null> 
   const bridge = thisMacBridge();
   if (!bridge) return null;
   try {
-    const r = ((await bridge.postMessage("ai-install-progress")) ?? {}) as unknown as { done?: unknown; total?: unknown; phase?: unknown; active?: unknown };
+    const r = ((await bridge.postMessage("ai-install-progress")) ?? {}) as unknown as { done?: unknown; total?: unknown; phase?: unknown; active?: unknown; canUpdate?: unknown };
     if (typeof r.done !== "number" || typeof r.total !== "number") return null;
     const phase = typeof r.phase === "string" && INSTALL_PHASES.has(r.phase) ? (r.phase as InstallPhase) : undefined;
     const active = typeof r.active === "string" && r.active ? r.active : undefined;
-    return { done: r.done, total: r.total, ...(phase ? { phase } : {}), ...(active ? { active } : {}) };
+    return { done: r.done, total: r.total, canUpdate: r.canUpdate === true, ...(phase ? { phase } : {}), ...(active ? { active } : {}) };
   } catch {
     return null;
   }

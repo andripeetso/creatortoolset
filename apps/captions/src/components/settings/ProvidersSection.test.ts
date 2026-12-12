@@ -60,6 +60,8 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
 
   afterEach(() => {
     act(() => root?.unmount());
+    delete document.documentElement.dataset.macThisMac;
+    delete document.documentElement.dataset.macDevice;
     document.body.innerHTML = "";
     clearLocalCache();
     vi.unstubAllGlobals();
@@ -163,6 +165,72 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     await act(async () => { window.dispatchEvent(new Event("focus")); });
     expect(calls).toEqual([inst.home, "/api/providers/workspace/work/check"]);
     expect(document.querySelector(".provider-editor")?.textContent).not.toContain("Needs sign-in");
+  });
+
+  it("tests each enabled login in order, keeps going after a failure and skips offline computers", async () => {
+    const first = { id: "one", driver: "codex", name: "First", enabled: true, device: mac.id, model: "" };
+    const offline = { ...mac, id: "d2", name: "Other", online: false };
+    const instances = [first, { ...first, id: "off", enabled: false }, { ...first, id: "two", name: "Second" }, { ...first, id: "away", device: offline.id }];
+    const own = { instances, default: { instance: first.id, model: "", effort: "high" }, jobs: {} };
+    const calls: string[] = [];
+    let finish!: () => void;
+    const report = { ...mac.report, drivers: [{ driver: "codex", installed: true, signedIn: false }] };
+    await openSettings("team", { own, using: "own", devices: [{ ...mac, report }, offline] }, async (url) => {
+      if (!url.endsWith("/check")) return;
+      calls.push(url);
+      if (url.includes("/one/")) {
+        await new Promise<void>((done) => { finish = done; });
+        return Response.json({ ok: false, ms: 40, at: Date.now(), error: "Authentication required", model: "" });
+      }
+      return Response.json({ ok: true, ms: 40, at: Date.now(), model: "" });
+    });
+    await clickButton("Test all");
+    expect(calls).toEqual(["/api/providers/sam/one/check"]);
+    expect(document.body.textContent).toContain("Testing First");
+    expect(Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("Test all"))?.disabled).toBe(true);
+    await act(async () => finish());
+    expect(calls).toEqual(["/api/providers/sam/one/check", "/api/providers/sam/two/check"]);
+    expect(document.body.textContent).toContain("1 passed · 1 failed · 1 skipped");
+    expect(document.body.textContent).toContain("First · Authentication required");
+  });
+
+  it.each([true, false])("updates each program once on this Mac, without touching custom or remote programs (local server %s)", async (local) => {
+    document.documentElement.dataset.macThisMac = "1";
+    document.documentElement.dataset.macDevice = mac.id;
+    const first = { id: "one", driver: "codex", name: "First", enabled: true, device: mac.id };
+    const instances = [first, { ...first, id: "two" }, { ...first, id: "other", driver: "opencode" },
+      { ...first, id: "custom", driver: "claude", binaryPath: "/custom/claude" }, { ...first, id: "away", device: "d2", driver: "gemini" }];
+    const own = { instances, default: { instance: first.id, model: "", effort: "high" }, jobs: {} };
+    const report = { ...mac.report, drivers: ["codex", "opencode", "claude", "gemini"].map((driver) => ({ driver, installed: true, signedIn: false })) };
+    const calls: string[] = [];
+    const answer = (id: string) => id === "codex" ? { ok: false, message: "Retry later", problem: "Retry later" } : { ok: true };
+    vi.stubGlobal("webkit", { messageHandlers: { thisMac: { postMessage: async (ask: string) => {
+      if (ask === "ai-install-progress") return { done: 0, total: 0, canUpdate: true };
+      calls.push(ask);
+      return answer(ask.split(":")[1]!);
+    } } } });
+    await openSettings("team", { own, using: "own", devices: [{ ...mac, report }, { ...mac, id: "d2", name: "Other", report }] }, async (url, init) => {
+      if (url === "/api/setup/ai") return Response.json({ local, rows: [] });
+      if (init?.method !== "POST") return;
+      const id = JSON.parse(String(init.body)).id;
+      calls.push(`${url}:${id}`);
+      return Response.json(answer(id));
+    });
+    await clickButton("Update all");
+    const prefix = local ? "/api/setup/ai/update" : "ai-update";
+    expect(calls).toEqual([`${prefix}:codex`, `${prefix}:opencode`]);
+    expect(document.body.textContent).toContain("1 up to date · 1 failed");
+    expect(document.body.textContent).toContain("Codex · Retry later");
+  });
+
+  it("separates a reachable login at its plan limit from passing tests and connection failures", async () => {
+    const inst = { id: "codex", driver: "codex", name: "Codex", enabled: true, device: mac.id };
+    const settings = { instances: [inst], default: { instance: inst.id, model: "one", effort: "high" }, jobs: {} };
+    await openSettings("admin", { workspace: { settings, editable: true }, using: "workspace" }, async (url) => {
+      if (url.endsWith("/check")) return Response.json({ ok: true, ms: 35, at: Date.now(), model: "one", note: "Weekly limit reached" });
+    });
+    await clickButton("Test all");
+    expect(document.body.textContent).toContain("0 passed · 1 at limit · Codex · Weekly limit reached");
   });
 
   it("offers a manual test for a custom command missing from the built-in tool report", async () => {

@@ -17,7 +17,8 @@ describe("providerStatus", () => {
     expect(providerStatus({ ...base, found: { driver: "codex", installed: false } })).toEqual({ tone: "attention", text: "Not installed", action: "install" });
     // switched off and not installed: still says so (it can't be switched on before it is installed)
     expect(providerStatus({ ...base, enabled: false, found: { driver: "codex", installed: false } }).action).toBe("install");
-    expect(providerStatus({ ...base, found: signedIn, check: { ok: false, ms: 0, error: "Timed out", at: 1 } })).toEqual({ tone: "broken", text: "Test failed", action: "test" });
+    expect(providerStatus({ ...base, found: signedIn, check: { ok: false, ms: 0, error: "Timed out", at: 1 } })).toEqual({ tone: "broken", text: "Request failed", action: "test" });
+    expect(providerStatus({ ...base, found: signedIn, check: { ok: false, ms: 20, error: "Timed out", at: 1 } }).text).toBe("Test failed");
     // a computer that did not pick the request up is not the AI failing
     expect(providerStatus({ ...base, found: signedIn, check: { ok: false, ms: 0, error: "Sam's Mac did not pick up the request", at: 1 } }).text).toBe("Computer offline");
     // a failure about signing in gets its fix on the row
@@ -133,6 +134,7 @@ describe("ProviderDetail", () => {
       { status: { tone: "broken" as const, text: "Test failed", action: "test" as const } },
     );
     expect(failed).toContain(">Test<");
+    expect(failed).toContain("send a short request with the selected model");
     const answered = detail(
       { id: "codex", driver: "codex", name: "Codex", enabled: true, device: "mac1" },
       { check: { ok: true, ms: 3700, model: "claude-opus-5-5", at: Date.now() - 180_000 } },

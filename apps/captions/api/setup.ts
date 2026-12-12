@@ -28,7 +28,7 @@ import {
 } from "./users";
 import { viaTunnel, type AuthVars } from "./auth";
 import { MY_KEYS } from "../contracts/service-keys";
-import type { CliId, LocalAiView, SignInResult } from "../contracts/local-ai";
+import { canUpdateProgram, type CliId, type LocalAiView, type SignInResult } from "../contracts/local-ai";
 import type { Driver } from "../contracts/providers";
 import { isTool, TOOLS, type Have, type SetupView, type Tool, HOME_TILES, isHomeTile, type HomeTile } from "../contracts/tools";
 import { isPlan, type PlanId } from "../contracts/plans";
@@ -276,8 +276,8 @@ setupApp.post("/ai/remove", (c) => {
 
 setupApp.post("/ai/update", async (c) => {
   if (!ownComputer(c.get("user"))) return c.json({ ok: false, message: MAC_ONLY }, 403);
-  const id = cliOf(((await c.req.json().catch(() => null)) as { id?: unknown } | null)?.id);
-  if (!id) return c.json({ error: "Pick Claude Code or Codex" }, 400);
+  const id = ((await c.req.json().catch(() => null)) as { id?: unknown } | null)?.id;
+  if (!canUpdateProgram(id)) return c.json({ error: "Pick a program this Mac can update" }, 400);
   return c.json(await updateCli(id));
 });
 

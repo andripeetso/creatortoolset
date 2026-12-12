@@ -657,6 +657,29 @@ describe("Creator Toolset in each CLI", () => {
     expect(findUser("ana")?.aiKeys?.length).toBe(before);
   });
 
+  it("updates an installed native Claude and verifies the program starts again", async () => {
+    const calls = world(["claude"], claudeVersion);
+    expect(await local.updateCli("claude")).toMatchObject({ ok: true });
+    expect(calls).toContain("/fake/bin/claude update");
+    expect(calls.at(-1)).toBe("/fake/bin/claude --version");
+  });
+
+  it("uses OpenCode's updater and reports an unsuccessful upgrade", async () => {
+    const calls: string[] = [];
+    local.setRunnerForTests(async (file, args) => {
+      calls.push([file, ...args].join(" "));
+      return file === "/bin/zsh" ? { stdout: "/fake/bin/opencode\n", stderr: "", code: 0 } : { stdout: "", stderr: "Upgrade failed", code: 1 };
+    });
+    expect(await local.updateCli("opencode")).toMatchObject({ ok: false, raw: "Upgrade failed" });
+    expect(calls.at(-1)).toBe("/fake/bin/opencode upgrade");
+  });
+
+  it("does not install a missing program during an update", async () => {
+    const calls = world([], () => undefined);
+    expect(await local.updateCli("gemini")).toMatchObject({ ok: false });
+    expect(calls.join(" ")).not.toContain("npm install");
+  });
+
   it("Update runs Codex's own update here, then Codex takes the address", async () => {
     let updated = false;
     const calls = world(["codex"], (_f, args) => {

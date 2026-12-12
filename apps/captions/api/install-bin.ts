@@ -1,20 +1,22 @@
-// Install for an AI provider on This Mac while the Mac app's window shows another server, so its own server is not
-// running (built to dist/install.js; the Mac app runs it, AiInstall.swift). The same install as Settings → Providers on
-// This Mac (installCli): one JSON line a second with Antigravity's download so far, then one with the answer.
-import { installCli } from "./lib/local-ai";
+// The Mac app runs dist/install.js for installs and updates while its window shows another server.
+// Use the same operations as Settings → Providers on This Mac and stream Antigravity download progress.
+import { installCli, updateCli } from "./lib/local-ai";
+import { canUpdateProgram } from "../contracts/local-ai";
 import { agyProgress } from "./lib/antigravity";
-import type { Driver } from "../contracts/providers";
 
 const id = process.argv[2] ?? "";
-if (!["claude", "codex", "gemini", "antigravity"].includes(id)) {
-  console.log(JSON.stringify({ ok: false, message: "Not an AI this Mac installs." }));
+const operation = process.argv[3] === "update"
+  ? canUpdateProgram(id) && updateCli(id)
+  : ["claude", "codex", "gemini", "antigravity"].includes(id) && installCli(id);
+if (!operation) {
+  console.log(JSON.stringify({ ok: false, message: "This Mac cannot install or update that program." }));
   process.exit(2);
 }
 const tick = setInterval(() => {
   const p = agyProgress();
   if (p) console.log(JSON.stringify(p));
 }, 400);
-const r = await installCli(id as Driver).catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }));
+const r = await operation.catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }));
 clearInterval(tick);
 console.log(JSON.stringify({ ok: r.ok, message: r.message }));
 process.exit(r.ok ? 0 : 1);

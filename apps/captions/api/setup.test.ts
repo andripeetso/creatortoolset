@@ -194,6 +194,9 @@ describe("your AI on this computer: only the owner's account, on a server that r
     who = { username: "owner", role: "admin", cloud: true, off: [] };
     process.env.CT_SERVER = "mac";
     expect((await post("/api/setup/ai/connect", { id: "rm -rf" })).status).toBe(400);
+    for (const id of ["acp", "constructor", "codex:extra", null]) {
+      expect((await post("/api/setup/ai/update", { id })).status).toBe(400);
+    }
     // install and sign-in take only the AIs setup installs: never a name the list's object only inherits
     for (const id of ["toString", "constructor", "opencode"]) {
       expect((await post("/api/setup/ai/install", { id })).status).toBe(400);
@@ -208,6 +211,7 @@ describe("your AI on this computer: only the owner's account, on a server that r
     try {
       expect(await (await app.request("/api/setup/ai")).json()).toEqual({ local: false, rows: [] });
       expect((await post("/api/setup/ai/install", { id: "antigravity" })).status).toBe(403);
+      expect((await post("/api/setup/ai/update", { id: "opencode" })).status).toBe(403);
     } finally {
       delete process.env.CT_SERVER;
     }

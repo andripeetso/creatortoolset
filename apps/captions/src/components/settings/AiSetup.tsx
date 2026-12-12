@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
-import type { CliId, ConnectResult, LocalAiRow, LocalAiView, SignInResult } from "@contracts/local-ai";
+import type { CliId, ConnectResult, LocalAiRow, LocalAiView, SignInResult, UpdateId } from "@contracts/local-ai";
 import { DRIVERS, type Driver } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -109,6 +109,7 @@ export const useLocalAi = () => useCachedLoad<LocalAiView>("/api/setup/ai", getL
 export const localSignIn = (id: LocalId, home?: string) => call<SignInResult>("/api/setup/ai/signin", "POST", { id, ...(home ? { home } : {}) });
 /** Antigravity's download is about 100 MB: an hour before a slow connection gives up. */
 export const localInstall = (id: LocalId) => call<SignInResult>("/api/setup/ai/install", "POST", { id }, 61 * 60_000);
+export const localUpdate = (id: UpdateId) => call<SignInResult>("/api/setup/ai/update", "POST", { id }, 61 * 60_000);
 /** Antigravity's download so far, while Install runs. */
 export const localInstallProgress = () => call<InstallProgress>("/api/setup/ai/progress", "GET");
 /** Deletes the Antigravity program the app downloaded (its sign-in stays). */

@@ -110,9 +110,9 @@ export function ProviderDetail({
   const modes = selectedInfo?.modes ?? (selection.model ? [] : modelInfo?.find((m) => m.modes?.length)?.modes ?? []);
   const showMode = modes.length > 0 || !!selection.mode;
   const testTitle = `Send one short test question to ${selection.model ? modelDisplayName(selection.model, selectedInfo) : "the tool’s default model"}.`;
-  // what is true when it works: the last test, its model and how long it took
+  // An ordinary request also updates the status. Only a timed test has a duration.
   const answered = check?.ok && !check.note
-    ? `Tested ${fmtAgo(check.at)}${check.model ? ` · ${modelName(check.model)}` : ""}${check.ms > 0 ? ` · ${(check.ms / 1000).toFixed(1)} s` : ""}`
+    ? `${check.ms ? "Tested" : "Last success"} ${fmtAgo(check.at)}${check.model ? ` · ${modelName(check.model)}` : ""}${check.ms > 0 ? ` · ${(check.ms / 1000).toFixed(1)} s` : ""}`
     : undefined;
   const menu: RowMenuItem[] = [
     ...(onDeleteProgram
@@ -139,7 +139,7 @@ export function ProviderDetail({
       {!inst.enabled && !status.action ? "Off" : checking ? (
         "Testing…"
       ) : status.text && status.tone !== "neutral" ? (
-        <Status tone={status.tone}>{status.text}</Status>
+        <Status tone={status.tone}>{status.text}{check && !check.ok && status.action === "test" ? ` · ${fmtAgo(check.at)}` : ""}</Status>
       ) : (
         [status.text || (signedIn ? "Signed in" : ""), answered ?? (status.text ? "" : "Not tested")].filter(Boolean).join(" · ")
       )}
@@ -189,6 +189,13 @@ export function ProviderDetail({
           }
         >
           {status.action === "install" && !install && <InstallHelp driver={inst.driver} home={inst.home} />}
+          {!checking && status.action === "test" && (
+            <p className="text-xs text-muted-foreground">
+              {status.text === "Computer offline"
+                ? "Open the Mac app on that computer, then try Test again."
+                : "Use Test to send a short request with the selected model and refresh this status."}
+            </p>
+          )}
           {status.action === "sign-in" && !onSignIn && <SignInHelp driver={inst.driver} home={inst.home} computer={computer ?? "its computer"} />}
           {status.tone !== "neutral" && check && !check.ok && check.error && (
             <details className="text-xs text-muted-foreground" open={status.action === "test" && check.error.length <= 125}>

@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderInstance, ProviderSettings, ProvidersView } from "@contracts/providers";
 import { useAuth } from "@/lib/auth";
@@ -95,6 +96,26 @@ async function render(el: React.ReactElement) {
 }
 
 describe("JobAiPicker", () => {
+  it("names the status of each login and links to Providers without changing the model", async () => {
+    const settings = mkSettings({ instances: [mkInst("claude-1", "Main"), { ...mkInst("second", "Second"), model: "" }, mkInst("third", "Third")] });
+    providersMock.data = mkView(settings);
+    providersMock.data.checks = {
+      "workspace:claude-1": { ok: false, ms: 0, at: 1, model: settings.default.model, error: "Authentication required" },
+      "workspace:second": { ok: false, ms: 0, at: 1, model: "", error: "Unavailable" },
+    };
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    const host = await render(<MemoryRouter><DefaultAiButton /></MemoryRouter>);
+    await act(async () => host.querySelector("button")!.click());
+    const tabs = Array.from(document.querySelectorAll('[data-provider-rail] [role="tab"]'));
+    expect(tabs.map((t) => t.getAttribute("aria-description"))).toEqual(["Needs sign-in", "Request failed", "Not tested"]);
+    expect(tabs[0]?.textContent).toContain("Needs sign-in");
+    const manage = document.querySelector<HTMLAnchorElement>('a[href="/settings/providers"]')!;
+    expect(manage.textContent).toContain("Manage providers");
+    await act(async () => manage.click());
+    expect(document.querySelector("[data-provider-rail]")).toBeNull();
+    expect(saveWorkspaceMock).not.toHaveBeenCalled();
+  });
+
   it.each(["other-model", "", "job-model"])("shows a passing check only for the selected job model (tested %s)", async (model) => {
     const set = mkSettings({ instances: [mkInst("claude-1", "Claude")] });
     const host = await render(
@@ -375,7 +396,7 @@ describe("JobAiSwitcher", () => {
     useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
     saveWorkspaceMock.mockImplementationOnce((next: ProviderSettings) => Promise.resolve(next));
 
-    const host = await render(<JobAiSwitcher label="Default AI" />);
+    const host = await render(<MemoryRouter><JobAiSwitcher label="Default AI" /></MemoryRouter>);
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Default AI"]')!.click());
     expect(document.body.textContent).not.toContain("Use default");
     const item = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) => el.textContent?.includes("Claude Opus 4.6"))!;

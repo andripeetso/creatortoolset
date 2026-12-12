@@ -5,6 +5,7 @@
 import {
   DRIVER_MODELS,
   EFFORTS,
+  SIGN_IN_ERROR_RE,
   type Effort,
   type ModelInfo,
   type ProviderCheck,
@@ -222,7 +223,14 @@ export const shortSelectionLabel = (s: Selection, name: string, info?: ModelInfo
 /** A failed test is not repeated by itself for this long (the person can press Test at any time). */
 export const RETEST_AFTER_MS = 5 * 60_000;
 
-export { SIGN_IN_ERROR_RE } from "@contracts/providers";
+export { SIGN_IN_ERROR_RE };
+
+/** Real calls also set the dot. Only a timed probe is known to have been a test. */
+export function failedCheckReason(check: ProviderCheck) {
+  if (/did not pick up|is offline|stopped answering/i.test(check.error ?? "")) return "Computer offline";
+  if (SIGN_IN_ERROR_RE.test(check.error ?? "")) return "Needs sign-in";
+  return check.ms ? "Test failed" : "Request failed";
+}
 
 /**
  * Whether Providers tests an AI by itself, once: it is on, runs, its computer is online and has reported the tool as
