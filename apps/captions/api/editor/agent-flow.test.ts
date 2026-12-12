@@ -115,6 +115,11 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     const footageJson = JSON.parse(readFileSync(packFiles.footage, "utf-8")) as { clips: Array<{ localPath?: string }> };
     expect(footageJson.clips[0]?.localPath).toBe(srcFile);
 
+    // A local build can check its proposed picture sequence without creating or rendering a draft.
+    const shot = { kind: "video", source: "v_flow", in_s: 0, duration_s: 1 };
+    const coverage = await mcpCall("editor_coverage", { target_s: 3, shots: [shot, shot] });
+    expect(coverage.parsed).toMatchObject({ replay_s: 1, gaps: [{ at: 2, duration_s: 1 }] });
+
     // 3. render_check passes on good master and fails on solid-black master
     const goodQc = await mcpCall("render_check", { path: goodMaster, timestamps: [0.5] });
     expect(goodQc.isError).toBe(false);

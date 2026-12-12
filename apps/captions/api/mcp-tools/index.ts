@@ -238,6 +238,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   editor_retry: "editor_admin",
   editor_delete: "editor_admin",
   editor_feedback: "editor_admin",
+  editor_coverage: "editor_admin",
   editor_rebuild: "editor_admin",
   editor_answer: "editor_admin",
   editor_step_use: "editor_admin",

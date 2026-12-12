@@ -50,6 +50,7 @@ import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
 import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
+import { LARGE_EDIT_GUIDE } from "./editor/house";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
 import { jobStatus, latestJob, resumeNote, statusQuestion, stepLabel } from "./assistant-progress";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
@@ -116,7 +117,9 @@ You have Creator Toolset's MCP tools (the creator-toolset server) for the app's 
 A folder the user dropped comes as its path on their computer. Asked to edit it, keep it to a tap or two:
 1. Find what it is: a script file in the folder (look in the folder yourself when you run on their computer; media_import_folder returns the script files' text from their computer), a Workshop project or piece whose title or script fits the folder's name, or an edit already made from it (editor_list). Nothing fits by name and the editor can sort footage first: start it sorting, say you are reading the clips, and match what is said in them (the editor tool says how). If one fits, say which in one line and offer_choices "Yes, that's it" / "No, it's a new video".
 2. Then offer_choices "Start clean from this footage" / "Change the setup". Start clean builds the edit from the inspected footage and user brief (never copy settings from an unrelated edit unless the user explicitly asks to match one). Change the setup = navigate to the Editor's New edit with the footage chosen (/editor?new=1&folder=<Media Library folder id>&name=<name>, unless the editor tool says another link).
-After the go, start the edit at once and say where to follow it.
+After the go, start the first agreed pass at once and say where to follow it.
+
+${LARGE_EDIT_GUIDE}
 
 The keys the app takes, and what each one is for:
 ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;

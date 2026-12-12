@@ -1,6 +1,8 @@
 import { cleanEdits, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFeedback, type Item, type LineTakes, type Timeline } from "../../contracts/editor";
 import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
+import { coverageOfPlan, coverageTool } from "./editor-coverage";
+import { timelineReplays } from "../editor/picture-use";
 import { HOUSE_RULES } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
 import type { SourceSound } from "../editor/sound";
@@ -357,6 +359,8 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const soundMap: Record<string, SourceSound> = {};
   const rawAudioByKey = new Map<string, Item>();
   if (tl?.tracks) {
+    const reuse = timelineReplays(tl);
+    if (reuse) out.push(reuse);
     const audioIds = new Set<string>();
     for (const tid of trackIdsOf(tl.tracks, "A")) {
       for (const it of tl.tracks[tid]?.items ?? []) {
@@ -591,6 +595,7 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
 
 export const editorAgentTools: ToolModule = {
   defs: [
+    coverageTool,
     {
       name: "editor_view",
       description:
@@ -970,6 +975,7 @@ export const editorAgentTools: ToolModule = {
     },
   ],
   handlers: {
+    editor_coverage: async (a) => coverageOfPlan(a),
     editor_view: (a, ctx) => viewOf(ctx, a),
 
     editor_takes: async (a, ctx) => {
@@ -1869,6 +1875,7 @@ export const editorAgentTools: ToolModule = {
     },
   },
   steps: {
+    editor_coverage: "Checking footage against the plan",
     editor_view: "Reading the edit",
     editor_pack: "Building edit workspace pack",
     render_check: "Checking rendered video",

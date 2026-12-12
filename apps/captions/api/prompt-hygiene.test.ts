@@ -49,6 +49,16 @@ describe("Prompt hygiene (REM-03)", () => {
     expect(EDITOR_GUIDE).toContain("editor_pack");
   });
 
+  it("guides large edits in passes before committing to a full render, even outside the Editor", () => {
+    for (const guide of [SYSTEM, EDITOR_GUIDE]) {
+      expect(guide).toContain("one representative sequence");
+      expect(guide).toContain("editor_coverage");
+      expect(guide).toContain("request specific material");
+      expect(guide).toContain("unrequested AI imagery");
+      expect(guide).toContain("uninterrupted run");
+    }
+  });
+
   it("forbids procedural local SFX synthesis and closes the editor_critique self-grading loophole", () => {
     expect(MAC_NOTE).not.toContain("to synthesize a local sound effect");
     expect(MAC_NOTE).not.toContain("before synthesizing files locally");

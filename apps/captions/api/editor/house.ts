@@ -5,6 +5,12 @@ import type { EditFormat, EditPolicy } from "../../contracts/editor-policy";
  * Its own module so chat.ts (imported by the assistant) and mcp-tools/editor-agent.ts share one source without a cycle.
  */
 
+/** Shared by the Assistant and external editing clients, including direct local renders. */
+export const LARGE_EDIT_GUIDE = `For an ambitious video (a documentary, many chapters or substantial sourcing), guide the creator in passes from the start, including when rendering locally. Keep routine edits quick.
+- Tell the creator what the available material supports, what is missing and what you will show first. For a first film, propose learning their taste together on one representative sequence before scaling up. Lay out the story and narration, map pictures, cut the sequence, then build by chapter, adding graphics, sound and final checks. Start useful work immediately. Show the sample and ask one concrete question before extending it unless they asked for an uninterrupted run. Record approved pacing, references and exclusions in the project notes so later episodes need fewer checkpoints.
+- Map each claim or beat to inspected material of the right subject, era and version. Check spoken length against usable, distinct source ranges across the whole film. Use editor_coverage on the planned sequence (tools_enable editor_admin if needed), or track sources, in/out times and gaps locally. Check for repeated action across different files too. A filled timeline or a clean render does not establish that the pictures tell the story.
+- If coverage falls short, name the missing scene and where it belongs. Look for evidence first, then request specific material and recommend a shorter cut or a rough cut with clearly marked gaps. Keep working on supported sections. Never pad with loops, unrelated shots, generic cards or unrequested AI imagery. An asset in the library is not permission to use it as historical evidence. Preserve intentional callbacks. Label reconstructions and distinguish them from archival evidence. Report unresolved gaps before calling anything finished.`;
+
 const TOOL_STAGING_GUIDANCE =
   "The user's brief and notes always override defaults and never get blocked by them. When combining several timeline tools in one pass (editor_patch, sfx_add, card_make), pass render: false on the earlier calls to stage the edits, then finish with editor_render once. Use editor_history and editor_restore to inspect or roll back to an earlier saved revision or Review version.";
 
@@ -53,7 +59,7 @@ const FORMAT_CHECKLIST: Record<EditFormat, string> = {
   youtube_long:
     "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean audible mix), chronological/narrative pacing with natural breathing room, sparse B-roll only where it adds visual context (never covering visual reveals), clean lower-thirds/chapter titles and subtle SFX if asked (do NOT force TikTok jump-cuts, punch-ins, or short-form CTA/end-card).",
   documentary:
-    "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean ~-16 LUFS mix), narrative pacing and reflective holds preserved, story-motivated sparse B-roll, atmospheric/cinematic audio transitions, understated lower-thirds only when needed (do NOT force face-hook, punch-ins, CTA, or end card).",
+    "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean ~-16 LUFS mix), evidence matched to each claim and period, unexplained replays and generated stand-ins flagged across chapters, narrative pacing and reflective holds preserved, story-motivated sparse B-roll, atmospheric/cinematic audio transitions, understated lower-thirds only when needed (do NOT force face-hook, punch-ins, CTA, or end card).",
   podcast_interview:
     "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean ~-16 LUFS dialogue mix), natural conversational pacing and clean speaker turns, steady framing without unsolicited B-roll or punch-ins, speaker lower-thirds only if asked (do NOT force face-hook, whoosh SFX, CTA, or end card).",
   screen_demo:

@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vitest";
+import type { Timeline } from "../../contracts/editor";
+import { timelineReplays } from "../editor/picture-use";
+import { editorAgentTools } from "./editor-agent";
+import type { ToolContext } from "./types";
+
+const check = (target_s: number, shots: unknown[]) =>
+  editorAgentTools.handlers.editor_coverage!({ target_s, shots }, {} as ToolContext);
+const video = (in_s: number, duration_s: number) => ({ kind: "video", source: "river", in_s, duration_s });
+
+describe("planning pictures before a render", () => {
+  it("distinguishes fresh sections from replays, counting overlapping prior uses only once", async () => {
+    const shots = [video(6, 2), video(0, 4), video(4, 2), video(2, 5), video(0, 9)];
+    expect(await check(22, shots)).toMatchObject({
+      sources: 1, returning_shots: 4, replay_s: 13, most_used: [{ src: "river", shots: 5 }],
+      replays: [{ at: 8, replay_s: 5 }, { at: 13, replay_s: 8 }],
+    });
+  });
+
+  it("names missing scenes and counts AI and graphics separately from source overlap", async () => {
+    const shots = [
+      { kind: "still", source: "map", duration_s: 3 },
+      { kind: "gap", source: "bridge opening", duration_s: 5 },
+      { ...video(2, 4), generated: true, source_s: 2 },
+      { kind: "graphic", source: "chapter", duration_s: 2 },
+      video(4, 3),
+    ];
+    expect(await check(20, shots)).toMatchObject({
+      planned_s: 17, generated_s: 4, generated_at: [8], graphic_s: 2, sources: 2, replay_s: 0,
+      gaps: [{ at: 3, need: "bridge opening", duration_s: 5 }, { at: 17, need: "Unplanned ending", duration_s: 3 }],
+    });
+  });
+
+  it("reports an empty plan and rejects missing or invalid source times instead of assuming zero", async () => {
+    expect(await check(12, [])).toMatchObject({ gaps: [{ at: 0, duration_s: 12 }] });
+    await expect(check(1, [{ kind: "video", source: "a", duration_s: 1 }])).rejects.toThrow("in_s");
+    await expect(check(1, [video(-1, 2)])).rejects.toThrow("in_s");
+    await expect(check(1, [video(0, 0)])).rejects.toThrow("duration_s");
+  });
+
+  it("checks active video layers across the whole draft in source time", () => {
+    const item = { src: "a", rec: 0, in: 0, len: 50, speed: 2 };
+    const tl = {
+      fps: 25,
+      sources: { a: { w: 1920, fps: 30, dur: 1000 }, photo: { w: 1920, fps: 30, dur: 0 } },
+      tracks: {
+        V1: { items: [item, { ...item, enabled: false }, { ...item, freeze: true }] },
+        V2: { items: [{ ...item, in: 90, rec: 250 }, { ...item, src: "photo" }, { ...item, src: "photo" }] },
+        V3: { items: [item], hidden: true },
+        A1: { items: [item] },
+      },
+    } as unknown as Timeline;
+    expect(timelineReplays(tl)).toContain("1s of earlier source footage");
+    expect(timelineReplays(tl)).toContain("at 10s");
+    tl.tracks.V2.items[0]!.in = 120;
+    expect(timelineReplays(tl)).toBeUndefined();
+  });
+});
