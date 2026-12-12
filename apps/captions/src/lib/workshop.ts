@@ -14,7 +14,8 @@ import type { CarouselLayoutSet } from "./carousel-layout";
 import { pieceMarkdown } from "./workshop-markdown";
 import { pdfText } from "./pdf-text";
 import { forgetCached, putCached, readCached } from "./local-cache";
-import { appendProjectId, projectBody, useWorkspace } from "./workspace";
+import { useAuth } from "./auth";
+import { appendProjectId, projectBody, useWorkspace, WORKSPACE_KEY } from "./workspace";
 
 export interface KnowledgeFile {
   id: string;
@@ -338,8 +339,20 @@ export const getWorkshopAvailability = () =>
 
 export const listProjects = () => fetch("/api/workshop/projects").then((r) => json<WorkshopProject[]>(r));
 export const createProject = async (fields: Partial<ProjectFields>) => {
+  const user = useAuth.getState().me?.username;
+  const before = useWorkspace.getState().currentProjectId;
   const p = await fetch("/api/workshop/projects", jsonInit(fields)).then((r) => json<WorkshopProject>(r));
-  await useWorkspace.getState().load();
+  if (user && user === useAuth.getState().me?.username) {
+    // The server has created the workspace. Keep it even if refreshing the list fails,
+    // so the next setup step cannot create it again.
+    const { projects, currentProjectId, pluginsOff, load } = useWorkspace.getState();
+    putCached(user, WORKSPACE_KEY, {
+      projects: projects.some((item) => item.id === p.id) ? projects : [...projects, p],
+      currentProjectId: currentProjectId === before ? p.id : currentProjectId,
+      pluginsOff,
+    });
+    await load();
+  }
   return p;
 };
 export const patchProject = async (id: string, fields: Partial<ProjectFields>) => {

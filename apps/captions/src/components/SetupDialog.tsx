@@ -224,7 +224,7 @@ export function SetupDialog() {
       // the first workspace is made on the first press, not at the end: the social accounts that follow belong to it.
       // Made once: creating it reloads the list, so the next press finds it
       const name = loaded ? firstProjectName(projects.length) : null;
-      if (name) await createProject({ name }).catch(() => {});
+      if (name) await createProject({ name });
       if (at === path.length - 1) {
         // the last screen: this is the end of setup, and it never opens by itself again
         await save({ tools: toolsWithJob(tools, prefs.job, mine), done: true });
@@ -232,7 +232,7 @@ export function SetupDialog() {
       }
       to(path[at + 1]!);
     } catch {
-      // the last screen's save did not go through: it stays up and says so, instead of a Done that does nothing
+      // Stay on this step if creating the workspace or finishing setup failed.
       saveFailed("Could not save");
     } finally {
       setBusy(false);
