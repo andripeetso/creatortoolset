@@ -17,14 +17,15 @@ import { definePlugin, requireGate } from "../../api/lib/plugin";
 import { pluginOnIn } from "../../api/lib/plugin-workspaces";
 import { projectOf } from "../../api/lib/project-of";
 import { currentWorkspaceId } from "../../api/lib/workspace-scope";
-import type { SessionUser } from "../../api/users";
+import { mayChange, type SessionUser } from "../../api/users";
 import { BLUR_SQL, fileBlur, libraryDb } from "../../api/library/db";
 import { followUpload } from "../../api/library/derived";
 import { pullStored, settleHeld, STORED_ORIGINAL_SQL } from "../../api/library/held";
 import { importTarget } from "../../contracts/storage";
 import { writeJsonAtomic } from "../../api/library/media/run";
-import { libraryAccount } from "../../api/library/routes";
-import { libraryChanged, mainSourceFor } from "../../api/library/access";
+import { libraryAccount, originalClipOf } from "../../api/library/routes";
+import { inAskedWorkspace, libraryChanged, libraryRole, mainSourceFor, mayWrite } from "../../api/library/access";
+import { originalOf } from "../../api/library/blur-mirror";
 import { deleteVersions } from "../../api/library/trash";
 import { EXAMPLE_JPEG } from "./example";
 import { checkMade, HEX64, recordCopy } from "./copy";
@@ -42,6 +43,7 @@ import { reconnectRoutes } from "./reconnect";
  *                                        writes nothing
  *   GET     /api/x/blur-faces/auto       { can, why?, pausedUntil?, running: [versionId], failed: [{ versionId, title, error }] }
  *   POST    /api/x/blur-faces/auto/retry { versionId }   a failed one again
+ *   POST    /api/x/blur-faces/auto/correct { versionId, who }   redo a photo from its original with a one-time instruction
  * Each photo or video indexed on a Mac into the account's built-in Media Library marked Blur faces (contracts Blur "yes") is
  * covered on that Mac where the file is (the device job `faceblur-intake`, deviceJobs below), with the faces the person
  * described, and the copy becomes the clip's blurred version (docs/face-blur-intake-prd.md §3a); the original stays.
@@ -251,6 +253,8 @@ export interface AutoJob {
   sha256?: string;
   /** its Mac could not read it (disk not connected): not offered to that Mac again before this time */
   awayUntil?: number;
+  /** A correction is keyed by the blurred copy being replaced. Its Mac reads the linked original. */
+  correction?: string;
 }
 const autoLegacyFile = () => path.join(env.dataDir, "plugins", "blur-faces", "auto.json");
 const autoBackupFile = () => path.join(env.dataDir, "plugins", "blur-faces", "auto.json.bak");
@@ -307,6 +311,7 @@ interface AutoJobRow {
   error: string | null;
   sha256: string | null;
   away_until: number | null;
+  correction?: string | null;
 }
 
 const rowToJob = (r: AutoJobRow): AutoJob => ({
@@ -326,6 +331,7 @@ const rowToJob = (r: AutoJobRow): AutoJob => ({
   ...(r.error !== null ? { error: r.error } : {}),
   ...(r.sha256 ? { sha256: r.sha256 } : {}),
   ...(r.away_until !== null ? { awayUntil: r.away_until } : {}),
+  ...(r.correction ? { correction: r.correction } : {}),
 });
 
 let autoDbHandle: DatabaseSync | null = null;
@@ -460,6 +466,9 @@ function autoDb(): DatabaseSync {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec(AUTO_DB_SCHEMA);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('blur_auto_jobs') WHERE name = 'correction'").get()) {
+      db.exec("ALTER TABLE blur_auto_jobs ADD COLUMN correction TEXT");
+    }
     autoDbHandle = db;
     autoDbPath = target;
     migrateLegacyAutoJsonIfPresent(db);
@@ -510,6 +519,9 @@ const insertAutoJob = (input: Omit<AutoJob, "n">): boolean => {
   const db = autoDb();
   db.exec("BEGIN IMMEDIATE");
   try {
+    if (input.correction) {
+      db.prepare("DELETE FROM blur_auto_jobs WHERE version_id = ? AND owner = ? AND correction IS NOT NULL AND state = 'failed'").run(input.versionId, input.owner);
+    }
     if (db.prepare("SELECT 1 FROM blur_auto_jobs WHERE version_id = ?").get(input.versionId)) {
       db.exec("COMMIT");
       return false;
@@ -519,8 +531,8 @@ const insertAutoJob = (input: Omit<AutoJob, "n">): boolean => {
     const n = Math.max(1, Number(row?.value) || 1, maxRow.m + 1);
     db.prepare(`
       INSERT INTO blur_auto_jobs
-        (version_id, n, owner, library_id, workspace, title, kind, state, mac, out_dir, device, since, tries, error, sha256, away_until)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (version_id, n, owner, library_id, workspace, title, kind, state, mac, out_dir, device, since, tries, error, sha256, away_until, correction)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.versionId,
       n,
@@ -538,6 +550,7 @@ const insertAutoJob = (input: Omit<AutoJob, "n">): boolean => {
       input.error ?? null,
       input.sha256 ?? null,
       input.awayUntil ?? null,
+      input.correction ?? null,
     );
     db.prepare("INSERT INTO blur_auto_meta (key, value) VALUES ('next', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(n + 1));
     db.exec("COMMIT");
@@ -673,6 +686,59 @@ export async function queueVersion(ev: { libraryId: string; versionId: string; o
   return true;
 }
 
+/** Keep the existing copy current until the replacement is ready. A new version, trash or Keep as filmed cancels the correction. */
+function correctionSource(versionId: string) {
+  const db = libraryDb();
+  const row = db.prepare(
+    `SELECT a.id AS asset, a.library_id AS library, a.title, b.blurred_of AS sha
+     FROM assets a JOIN asset_versions b ON b.id = a.current_version_id AND b.asset_id = a.id
+     WHERE b.id = ? AND a.trashed_at IS NULL AND a.kind = 'image' AND b.blurred_of IS NOT NULL AND ${BLUR_SQL} = 'yes'`,
+  ).get(versionId) as { asset: string; library: string; title: string; sha: string } | undefined;
+  if (!row) return;
+  const original = originalOf(db, versionId);
+  if (original) return { ...row, original };
+}
+
+// One lookup when the photo opens, even on a Mac with thousands of other files queued.
+routes.get("/auto/correct/:versionId", (c) => {
+  const row = withAutoReadDb((db) => db.prepare(
+    "SELECT * FROM blur_auto_jobs WHERE owner = ? AND version_id = ?",
+  ).get(c.get("user").username, c.req.param("versionId")) as AutoJobRow | undefined, undefined);
+  if (!row?.correction) return c.json({});
+  return c.json({ state: row.state, who: row.correction, ...(row.state === "failed" ? { error: row.error } : {}) });
+});
+
+routes.post("/auto/correct", async (c) => {
+  const user = c.get("user");
+  if (!mayChange(user, "media")) return c.json({ error: "Media Library is read-only" }, 403);
+  const owner = user.username;
+  const body = await c.req.json<{ versionId?: unknown; who?: unknown }>().catch(() => null);
+  const pick = checkPick({ who: body?.who, faces: [] });
+  if (typeof pick === "string") return c.json({ error: pick }, 400);
+  const versionId = body?.versionId;
+  if (typeof versionId !== "string") return c.json({ error: "Photo not found" }, 404);
+  const photo = correctionSource(versionId);
+  if (!photo || libraryRole(owner, photo.library) !== "owner" || libraryAccount(photo.library) !== owner ||
+      !(await inAskedWorkspace(user, photo.library)) || !(await mayWrite(owner, photo.library, photo.asset, versionId))) {
+    return c.json({ error: "Photo not found" }, 404);
+  }
+  const workspace = await workspaceOfLibrary(owner, photo.library);
+  if (!(await pluginOnIn(faceBlur, owner, workspace))) return c.json({ error: "Face Blur is off for this workspace" }, 409);
+  const reason = notReady(owner);
+  if (reason) return c.json({ error: reason.why }, 409);
+  const at = placeOnMac(photo.original, owner);
+  if (!at || deviceOf(at.device)?.owner !== owner) return c.json({ error: "Needs the original photo on your Mac" }, 409);
+  const out = (await importsOn(owner, photo.library, at.device)) ?? path.join(path.dirname(at.path), "Blurred");
+  if (correctionSource(versionId)?.original !== photo.original) return c.json({ error: "The photo changed" }, 409);
+  const queued = insertAutoJob({
+    versionId, owner, libraryId: photo.library, workspace, title: photo.title, kind: "image", correction: pick.who,
+    state: "queued", mac: at.device, out, since: Date.now(), tries: 0,
+  });
+  if (!queued) return c.json({ error: "Blur already queued" }, 409);
+  void wakeEditorPolls();
+  return c.json({ ok: true });
+});
+
 /** Where the Mac writes a copy: the library's Blurred folder chosen when it was queued, the original's own folder, or the person's. */
 export function outOf(s: Pick<Settings, "location" | "folder">, queued: string, macPath: string): string {
   if (s.location === "beside") return path.dirname(macPath);
@@ -767,7 +833,7 @@ function noteSha(j: AutoJob, sha: unknown, expectedDevice: string): boolean {
     .run(sha, j.versionId, expectedDevice);
   if (Number(res.changes) === 0) return false;
   j.sha256 = sha;
-  libraryDb().prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ? AND full_sha256 IS NULL").run(sha, j.versionId);
+  if (!j.correction) libraryDb().prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ? AND full_sha256 IS NULL").run(sha, j.versionId);
   return true;
 }
 
@@ -829,19 +895,20 @@ export const autoJobs = {
     const now = Date.now();
     const candidates = (
       autoDb()
-        .prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) ORDER BY n ASC")
+        .prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) ORDER BY correction IS NULL, n ASC")
         .all(device.owner, device.id, now) as unknown as AutoJobRow[]
     ).map(rowToJob);
     for (const j of candidates) {
       // a file deleted since it came in, kept as filmed since (its folder, its own answer), or already blurred is not covered
+      const source = j.correction ? correctionSource(j.versionId)?.original : j.versionId;
       const blur = fileBlur(j.versionId);
-      if (versionGone(j.versionId) || blur?.blur !== "yes" || Boolean(blur.blurredVersionId)) {
+      if (!source || versionGone(j.versionId) || blur?.blur !== "yes" || (!j.correction && blur.blurredVersionId)) {
         done(j);
         void settleHeld(j.versionId).catch((e: unknown) => console.warn(`[blur-faces] ${(e as Error).message}`));
         continue;
       }
       const s = settingsOf(j.owner, j.workspace);
-      if (!s.who.trim()) continue; // Which faces not said for its workspace: it waits (Settings says so)
+      if (!j.correction && !s.who.trim()) continue; // Which faces not said for its workspace: it waits (Settings says so)
       const v = libraryDb()
         .prepare(
           `SELECT COALESCE(
@@ -852,7 +919,7 @@ export const autoJobs = {
              (SELECT path FROM version_places WHERE version_id = asset_versions.id AND device = ? AND kind = 'original' AND state <> 'gone' ORDER BY state = 'verified' DESC, confirmed_at DESC LIMIT 1)
            ) AS mac_path FROM asset_versions WHERE id = ?`,
         )
-        .get(device.id, device.id, device.id, j.versionId) as { mac_path: string | null } | undefined;
+        .get(device.id, device.id, device.id, source) as { mac_path: string | null } | undefined;
       if (!v?.mac_path) continue;
       const claimed = autoDb()
         .prepare("UPDATE blur_auto_jobs SET state = 'running', device = ?, since = ?, away_until = NULL WHERE version_id = ? AND state = 'queued'")
@@ -875,7 +942,22 @@ export const autoJobs = {
       if (!backHeld(j, device, { awayUntil: Date.now() + AUTO_LIMITS.awayMs })) return { error: "Not found", status: 404 };
       return { reply: { ok: true } };
     }
+    const photo = j.correction ? correctionSource(j.versionId) : undefined;
+    const stopCorrection = (error: string) => {
+      if (!failedHeld(j, device, error)) return { error: "Not found", status: 404 };
+      return { error, status: 409, back: true as const };
+    };
+    if (j.correction) {
+      if (!photo || libraryAccount(j.libraryId) !== j.owner || photo.library !== j.libraryId) {
+        doneHeld(j.versionId, device);
+        return { error: "Not found", status: 404 };
+      }
+      if (photo.sha !== (b.made === undefined ? b.sha256 : j.sha256) || originalClipOf(libraryDb(), j.libraryId, photo.sha) !== photo.asset) {
+        return stopCorrection("The original photo changed");
+      }
+    }
     if (typeof b.nothing === "string") {
+      if (photo) return stopCorrection("No faces found");
       noteSha(j, b.sha256, device);
       if (!held(device, n)) return { error: "Not found", status: 404 };
       await keepAsFilmed(j.versionId);
@@ -889,21 +971,28 @@ export const autoJobs = {
       // linked as the blurred render only for the library's own account (its Mac, its trust); else a clip of its own
       const trusted = j.owner === libraryAccount(j.libraryId);
       const r = await recordCopy(j.libraryId, j.owner, device, m, trusted ? j.sha256 : undefined);
+      if (photo && "duplicateOf" in r && r.duplicateOf === photo.asset) return stopCorrection("The same faces were blurred");
       // not this clip's blurred version (the copy was taken in as a clip of its own first): failed and kept, so the
       // start-up sweep never queues the original again and piles up copies
-      if (!("versionId" in r) || (trusted && fileBlur(j.versionId)?.blurredVersionId !== r.versionId)) {
+      if (!("versionId" in r) || (trusted && fileBlur(photo?.original ?? j.versionId)?.blurredVersionId !== r.versionId)) {
         const why = "The blurred copy was added to the Media Library as a clip of its own.";
         if (!failedHeld(j, device, why)) return { error: "Not found", status: 404 };
         return { error: why, status: 409 };
       }
       if (!doneHeld(j.versionId, device)) return { error: "Not found", status: 404 };
+      if (photo) libraryChanged(j.libraryId);
       return { reply: { ok: true } };
     }
     if (typeof b.sha256 !== "string" || !HEX64.test(b.sha256)) return { error: "Send the original's sha256 (64 hex characters).", status: 400 };
     if (!noteSha(j, b.sha256, device)) return { error: "Not found", status: 404 };
-    const p = checkPick({ who: settingsOf(j.owner, j.workspace).who, faces: b.faces });
+    const p = checkPick({ who: j.correction ?? settingsOf(j.owner, j.workspace).who, faces: b.faces });
     if (typeof p === "string") return { error: p, status: 400 };
     const r = await pickFaces(j.owner, p.who, p.faces);
+    if (!held(device, n)) return { error: "Not found", status: 404 };
+    if (photo && correctionSource(j.versionId)?.original !== photo.original) {
+      doneHeld(j.versionId, device);
+      return { error: "Not found", status: 404 };
+    }
     if ("error" in r) {
       // at its usage limit: the file goes back with no try, and the account waits for the limit (or a while)
       if (r.limit) {
@@ -918,7 +1007,7 @@ export const autoJobs = {
       return { error: r.error, status: 409, back: true };
     }
     if (!r.blur.length) {
-      if (!held(device, n)) return { error: "Not found", status: 404 };
+      if (photo) return stopCorrection("No faces matched");
       await keepAsFilmed(j.versionId);
       if (!doneHeld(j.versionId, device)) return { error: "Not found", status: 404 };
     }

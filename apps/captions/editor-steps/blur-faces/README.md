@@ -60,7 +60,7 @@ no, marked as gone over (`blur_note` none): the clip says "No faces found". The 
   (`library.version.blur`), the worker's `library.version.probed`, and a sweep a few seconds after the server starts.
   Queued once per version, only for a file with a path on a Mac (`mac_path`, `mac_device`), never for a file marked no,
   one with a blurred version already, or a file made from another.
-- **Queue:** `<data dir>/plugins/blur-faces/auto.json`, a map by version id. A done file is dropped from it.
+- The queue lives in `<data dir>/plugins/blur-faces/auto.db`. Each version has at most one job, removed on completion.
 - **Claim:** the device job `faceblur-intake`, only by the Mac that indexed the file, only while the account has an AI
   provider and Which faces is said, and not while it is paused. Options: `media`, `path` (the original on that Mac),
   `out` (the library's `Imports/Blurred` on that Mac, else `Blurred/` beside the original) and the style.
@@ -71,6 +71,16 @@ no, marked as gone over (`blur_note` none): the clip says "No faces found". The 
 - **Where it shows:** Settings → Face Blur → New Media Library files, only when something is wrong: "Needs the Mac app",
   "Needs an AI provider", "Needs Which faces", "Paused until 14:00", and the files that failed, with Retry.
   `GET /api/x/blur-faces/auto` → `{ can, why?, pausedUntil?, running, failed }`, `POST /api/x/blur-faces/auto/retry`.
+
+## Correcting one photo
+
+In Media Library, open a blurred photo and choose **Fix face blur**. Edit the instruction and choose **Update blur**.
+The Mac scans the original again. The existing copy stays visible until the replacement is ready. If no faces match,
+the current blur stays in place. Choose **Retry** to change the instruction or **Use original** to show the photo
+with all faces visible. The workspace's **Which faces** setting stays the same.
+
+`POST /api/x/blur-faces/auto/correct` takes the current blurred `versionId` and `who`.
+`GET /api/x/blur-faces/auto/correct/:versionId` returns the owner's pending correction or an empty object.
 
 ## Blurred copies made before
 

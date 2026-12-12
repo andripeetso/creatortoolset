@@ -428,6 +428,21 @@ describe("each file's blur answer, set at intake or changed later", () => {
     expect(d.prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = 'send'").get((await body(onMac("lib_kids", "Kept reel.mov", { blur: false }))).versionId)).toBeUndefined();
   });
 
+  it("switches a photo to the original only by an explicit choice on that copy and restores the blur without losing either file", async () => {
+    const hash = sha("photo-original");
+    const photo = await body(onMac("lib_kids", "Portrait.jpg", { sha256: hash }));
+    const copy = await sendBlurred("lib_kids", "Portrait blurred.jpg", "portrait-copy", hash);
+    const set = (blur: string, versionId: string) =>
+      app.request(`/api/library/lib_kids/assets/${photo.assetId}/blur`, { ...json({ blur, versionId }), method: "PUT" });
+    expect(vOf(photo.assetId)).toBe(copy.versionId);
+    expect((await set("no", photo.versionId)).status).toBe(409);
+    expect(vOf(photo.assetId)).toBe(copy.versionId);
+    expect(await body(set("no", copy.versionId!))).toEqual({ blur: "no", versionId: photo.versionId });
+    expect(vOf(photo.assetId)).toBe(photo.versionId);
+    expect(await body(set("yes", photo.versionId))).toEqual({ blur: "yes", versionId: copy.versionId });
+    expect(vOf(photo.assetId)).toBe(copy.versionId);
+  });
+
   it("changing blur later queues Face Blur on 'yes' without deleting existing proxies", async () => {
     const { onEvent } = await import("../lib/events");
     const queued: string[] = [];

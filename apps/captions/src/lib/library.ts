@@ -148,7 +148,8 @@ export const updateAsset = (libraryId: string, assetId: string, patch: { title?:
   send<AssetDetail>(`/api/library/${libraryId}/assets/${assetId}`, "PATCH", patch);
 
 /** A file's blur answer changed later (contracts Blur): yes queues its blur; no only for the owner or an admin. */
-export const setAssetBlur = (libraryId: string, assetId: string, blur: Blur) => send<{ blur: Blur }>(`/api/library/${libraryId}/assets/${assetId}/blur`, "PUT", { blur });
+export const setAssetBlur = (libraryId: string, assetId: string, blur: Blur, versionId?: string) =>
+  send<{ blur: Blur; versionId?: string }>(`/api/library/${libraryId}/assets/${assetId}/blur`, "PUT", { blur, versionId });
 
 /** The person's own line for one shot of a clip (empty: the AI's shows again). */
 export const updateShot = (libraryId: string, assetId: string, seg: number, text: string) =>

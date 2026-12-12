@@ -16,6 +16,7 @@ import { noBrowserMenu } from "./SpaceMenu";
 // server elsewhere, opened in the Mac app on the computer that blurred it. One chain: Original → Blurred → Proxy.
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@/plugins.gen", () => ({ webPlugins: [{ id: "blur-faces" }] }));
 
 const ORIGINAL = "/Volumes/footage/2025/beach.mov";
 const BLURRED = "/Volumes/footage/Imports/Blurred/beach.mp4";
@@ -94,7 +95,7 @@ afterEach(async () => {
   delete (window as unknown as { webkit?: unknown }).webkit;
   for (const k of ["macDevice", "macReveal", "macPlaces", "macLocalFiles"]) delete document.documentElement.dataset[k];
   vi.unstubAllGlobals();
-  useAuth.setState({ kind: "mac" });
+  useAuth.setState({ kind: "mac", me: null });
 });
 
 async function open(inTrash = false, readOnly = false, asset = card) {
@@ -104,7 +105,7 @@ async function open(inTrash = false, readOnly = false, asset = card) {
       <MemoryRouter>
         <Sheet open>
           <SheetContent onContextMenu={noBrowserMenu}>
-            <ClipPanel libraryId="lib" asset={asset} startAt={0} inTrash={inTrash} readOnly={readOnly} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
+            <ClipPanel libraryId="lib" asset={asset} startAt={0} inTrash={inTrash} readOnly={readOnly} mayKeepAsFilmed moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
           </SheetContent>
         </Sheet>
       </MemoryRouter>,
@@ -233,6 +234,71 @@ describe("the File row", () => {
 describe("Show in Finder and action bar", () => {
   const button = (label: string) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
   const photo: AssetCard = { ...card, kind: "image", thumbUrl: "/thumb.jpg", onMac: "Studio", proxy: undefined };
+
+  it("sends an editable face correction for this photo only, once, even during refreshes", async () => {
+    server.detail = { ...detail, ...photo, blur: "yes" };
+    useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });
+    const request = deferred();
+    const posted: unknown[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === "/api/x/blur-faces/auto/correct") {
+        posted.push(JSON.parse(String(init?.body)));
+        return request.promise;
+      }
+      return Response.json(posted.length && url.endsWith("/correct/v2") ? { state: "running" } : {});
+    });
+    await open(false, false, photo);
+    await act(async () => button("Fix face blur")!.click());
+    const input = document.querySelector("textarea")!;
+    expect(input.value).toContain("Leave adults");
+    const who = "Leave both adults clear. Blur only the child.";
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, who);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      server.changed();
+    });
+    await act(async () => button("Update blur")!.click());
+    expect(button("Queuing")?.disabled).toBe(true);
+    expect(posted).toEqual([{ versionId: "v2", who }]);
+    await act(async () => request.resolve(Response.json({ ok: true })));
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Updating face blur");
+    server.detail = { ...detail, ...photo, versionId: "v3", blur: "yes", versions: [{ ...detail.versions[0], id: "v3" }] };
+    await act(async () => server.changed());
+    expect(button("Fix face blur")).toBeDefined();
+    expect(posted).toHaveLength(1);
+  });
+
+  it("keeps face corrections out of a read-only photo", async () => {
+    server.detail = { ...detail, ...photo, blur: "yes" };
+    useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });
+    await open(false, true, photo);
+    expect(button("Fix face blur")).toBeUndefined();
+  });
+
+  it("leaves an empty pick covered until Use original, and keeps the instruction available for Retry", async () => {
+    server.detail = { ...detail, ...photo, blur: "yes" };
+    useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/correct/v2")) return Response.json({ state: "failed", error: "No faces matched", who: "Only the child on the right" });
+      if (init?.method === "PUT") {
+        writes.push(JSON.parse(String(init.body)));
+        server.detail = { ...detail, ...photo, blur: "no", versionId: "v1" };
+        return Response.json({ blur: "no" });
+      }
+      return Response.json({});
+    });
+    await open(false, false, photo);
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("No faces matched");
+    expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe("ctlocal://media/blurred");
+    await act(async () => button("Retry")!.click());
+    expect(document.querySelector("textarea")?.value).toBe("Only the child on the right");
+    await act(async () => button("Cancel")!.click());
+    expect(writes).toEqual([]);
+    await act(async () => button("Use original")!.click());
+    expect(writes).toEqual([{ blur: "no", versionId: "v2" }]);
+    expect(document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src")).toBe("ctlocal://media/original");
+  });
 
   it("keeps one description and the open editor through library changes", async () => {
     server.detail = { ...detail, ...photo, description: { source: "ai", text: "On the beach" } };

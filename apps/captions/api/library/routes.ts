@@ -21,7 +21,8 @@ import { expandCollection } from "./collections";
 import { libraryMade, makeMissing, retryFailed, retryUnreadable, stopBroll, stopQueued, unreadableOf } from "./made";
 import { changePhoneDestination, phoneStatus, registerPhone, startPhoneDelivery } from "./phone";
 import { storedOriginal, serverProxy } from "./availability";
-import { blobs, rememberObject, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
+import { blobs, rememberObject, BLUR_SQL, blursFaces, fileBlur, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
+import { originalOf } from "./blur-mirror";
 import { estimate, libraryStatus, progress } from "./estimate";
 import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
@@ -1837,20 +1838,34 @@ libraryApp.put("/:id/assets/:assetId/blur", async (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
   const assetId = c.req.param("assetId");
-  const blur = ((await c.req.json().catch(() => null)) as { blur?: unknown } | null)?.blur;
+  const body = await c.req.json<{ blur?: unknown; versionId?: unknown }>().catch(() => null);
+  const blur = body?.blur;
   if (blur !== "yes" && blur !== "no") return c.json({ error: "blur is yes or no", code: "invalid" }, 400);
-  const a = db().prepare("SELECT created_by, current_version_id FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL").get(assetId, libraryId) as
-    | { created_by: string; current_version_id: string }
+  const a = db().prepare("SELECT kind, created_by, current_version_id FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL").get(assetId, libraryId) as
+    | { kind: string; created_by: string; current_version_id: string }
     | undefined;
   if (!a || !(await mayAdd(user, libraryId)) || !(await mayWrite(user.username, libraryId, assetId, a.current_version_id))) return c.json({ error: "Not found", code: "not_found" }, 404);
-  // a person's answer: whatever note the file had (no face found, left as it was) no longer says why
-  db().prepare("UPDATE assets SET blur = ?, blur_note = NULL WHERE id = ?").run(blur, assetId);
-  if (blur === "yes") emitEvent("library.version.blur", { libraryId, versionId: a.current_version_id, owner: a.created_by });
+  const stale = () => c.json({ error: "The clip changed", code: "stale" }, 409);
+  if (body?.versionId !== undefined && body.versionId !== a.current_version_id) return stale();
+  // An explicit Keep as filmed on a photo must switch the picture too. Keep both versions so Blur faces can restore it.
+  const current = a.current_version_id;
+  let versionId = current;
+  if (a.kind === "image") {
+    if (blur === "yes") versionId = fileBlur(current)?.blurredVersionId ?? current;
+    else if (body?.versionId === current && (libraryRole(user.username, libraryId) || user.role === "admin")) {
+      versionId = originalOf(db(), current) ?? current;
+    }
+  }
+  const changed = db().prepare("UPDATE assets SET blur = ?, blur_note = NULL, current_version_id = ? WHERE id = ? AND current_version_id = ? AND trashed_at IS NULL")
+    .run(blur, versionId, assetId, current);
+  if (!changed.changes) return stale();
+  if (versionId !== current) indexAsset(db(), assetId);
+  if (blur === "yes") emitEvent("library.version.blur", { libraryId, versionId, owner: a.created_by });
   else {
     await settleHeldOf(assetId);
-    followUpload(a.current_version_id);
+    followUpload(versionId);
   }
-  return c.json({ blur });
+  return c.json({ blur, ...(versionId !== current ? { versionId } : {}) });
 });
 
 // DELETE /api/library/:id/assets/:assetId → the trash; its share links stop working until it is restored

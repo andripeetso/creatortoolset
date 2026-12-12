@@ -11,6 +11,7 @@ import { SheetTitle } from "@/components/ui/sheet";
 import { canChange, hasTeam, useAuth, useMe } from "@/lib/auth";
 import { useWorkspace } from "@/lib/workspace";
 import { BLUR_WORDS, blurState, faceBlurOn, useFaceBlurAuto } from "./face-blur";
+import { FixFaceBlur } from "./FixFaceBlur";
 import { clipHref } from "./folders";
 import { fmtBytes } from "@/lib/exports";
 import { alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, retryUpload, setAssetBlur, updateAsset, updateShot, useLibraryChanges } from "@/lib/library";
@@ -267,7 +268,13 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const move = (id: string | null) => void onMove(id).then(() => setReread((n) => n + 1));
   // the file's blur answer (contracts Blur): turning it on queues the blur; off needs no second ask (owner, 2026-12-01)
   const changeBlur = async (on: boolean) => {
-    await setAssetBlur(libraryId, a.id, on ? "yes" : "no").then(() => setReread((n) => n + 1), (e) => onError(message(e)));
+    await setAssetBlur(libraryId, a.id, on ? "yes" : "no", a.versionId).then(({ versionId }) => {
+      setReread((n) => n + 1);
+      if (versionId) undoable(on ? "photo blurred" : "photo kept as filmed", async () => {
+        await setAssetBlur(libraryId, a.id, on ? "no" : "yes", versionId);
+        setReread((n) => n + 1);
+      });
+    }, (e) => onError(message(e)));
   };
   // a quarter turn each press: the player, the thumbnail and the strip show it so (api/library/turn.ts)
   const rotate = (by: 90 | 270) => void updateAsset(libraryId, a.id, { turn: ((a.turn ?? 0) + by) % 360 }).then(saved, (e) => onError(message(e)));
@@ -433,6 +440,9 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
         <div className="flex items-start gap-2">{title}</div>
       )}
       <DescriptionBox key={a.versionId} libraryId={libraryId} asset={a} readOnly={fixed} onSaved={saved} onError={onError} />
+      {faceBlur && !fixed && mayKeepAsFilmed && canChange(me, "media") && a.kind === "image" && a.blur === "yes" && current?.blurred && current.of && (
+        <FixFaceBlur key={`blur-${a.versionId}`} versionId={a.versionId} onDone={() => setReread((n) => n + 1)} onKeep={() => changeBlur(false)} />
+      )}
       <WhatHappens
         key={`shots-${a.versionId}`}
         libraryId={libraryId}

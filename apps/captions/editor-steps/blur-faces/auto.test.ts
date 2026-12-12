@@ -10,10 +10,10 @@ process.env.DATA_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? proce
 process.env.LIBRARY_DISK_RESERVE_GB = "0";
 delete process.env.APP_SECRET;
 
-const ai = vi.hoisted(() => ({ configured: true, answer: async (): Promise<string> => '{"blur": []}' }));
+const ai = vi.hoisted(() => ({ configured: true, answer: async (_question: string): Promise<string> => '{"blur": []}' }));
 vi.mock("../../api/ai-vision", () => ({
   anyVisionConfigured: () => ai.configured,
-  completeVisionWithFallback: async (_s: string, _u: string, _i: unknown[], _sig: unknown, parse: (t: string) => unknown) => ({ value: parse(await ai.answer()), provider: "test" }),
+  completeVisionWithFallback: async (_s: string, question: string, _i: unknown[], _sig: unknown, parse: (t: string) => unknown) => ({ value: parse(await ai.answer(question)), provider: "test" }),
 }));
 const macs = vi.hoisted(() => ({ online: new Set<string>(["mac-1"]), kinds: ["faceblur-intake"] as string[] }));
 vi.mock("../../api/lib/devices", async (real) => {
@@ -319,6 +319,96 @@ describe("the Mac that has the file", () => {
     }
     expect(autoJobs.waits("ana", "mac-1")).toBe(false);
     expect((await auto()).failed.at(-1)?.error).toMatch(/three times/);
+  });
+});
+
+describe("correcting one photo", () => {
+  const who = "Blur the child only. Leave the adults clear.";
+  const correct = (versionId: string) => call("POST", "/auto/correct", { versionId, who });
+  const status = async (versionId: string) => (await call("GET", `/auto/correct/${versionId}`)).json();
+  async function photo() {
+    await settings({ who: "Everyone" });
+    const original = await added("jpg");
+    const faces = { ...FACES, sha256: n.toString(16).padStart(64, "0") };
+    const made = { path: `/Volumes/Tiny/Blurred/photo-${n}.jpg`, size: 1234, quick: `blur-${n}` };
+    await queueVersion(event(original));
+    const first = autoJobs.claim(mac)!;
+    ai.answer = async () => '{"blur":["F1"]}';
+    await autoJobs.answer(mac.id, first.id, faces);
+    await autoJobs.answer(mac.id, first.id, { made });
+    const copy = fileBlur(original)!.blurredVersionId!;
+    const current = () => (libraryDb().prepare("SELECT current_version_id AS id FROM assets WHERE id = (SELECT asset_id FROM asset_versions WHERE id = ?)").get(original) as { id: string }).id;
+    expect(current()).toBe(copy);
+    return { original, copy, current, faces, first, made };
+  }
+
+  it("applies one instruction to the original, keeping the current copy until its replacement is ready", async () => {
+    const { original, copy, current, first, faces, made } = await photo();
+    const other = await added("jpg");
+    await queueVersion(event(other));
+    expect((await correct(original)).status).toBe(404);
+    expect((await call("POST", "/auto/correct", { versionId: copy, who: " " })).status).toBe(400);
+    expect((await correct(copy)).status).toBe(200);
+    expect((await correct(copy)).status).toBe(409);
+    expect(await status(copy)).toEqual({ state: "queued", who });
+    await resetAuto();
+    initAutoStore();
+    const job = autoJobs.claim(mac)!;
+    expect(job.options?.path).toMatch(/\.jpg$/);
+    expect(job.options?.path).toBe(first.options?.path);
+    const answer = vi.fn(async (_question: string) => '{"blur":["F1"]}');
+    ai.answer = answer;
+    expect(await autoJobs.answer(mac.id, job.id, faces)).toEqual({ reply: { blur: ["F1"] } });
+    expect(answer.mock.calls[0]![0]).toContain(who);
+    expect(current()).toBe(copy);
+    const replacement = { ...made, path: made.path.replace(".jpg", "-fix.jpg"), quick: made.quick + "-fix" };
+    expect(await autoJobs.answer(mac.id, job.id, { made: replacement })).toEqual({ reply: { ok: true } });
+    expect(current()).not.toBe(copy);
+    expect(current()).toBe(playOf(original));
+    expect((await correct(copy)).status).toBe(404);
+    expect(await status(copy)).toEqual({});
+    const next = autoJobs.claim(mac)!;
+    await autoJobs.answer(mac.id, next.id, FACES);
+    expect(answer.mock.calls[1]![0]).toContain("Everyone");
+  });
+
+  it("keeps the existing blur on an empty match and refuses a different file at the same path", async () => {
+    const { copy, current, original, faces } = await photo();
+    await correct(copy);
+    ai.answer = async () => '{"blur":[]}';
+    expect(await autoJobs.answer(mac.id, autoJobs.claim(mac)!.id, faces)).toMatchObject({ status: 409, back: true });
+    expect((await auto()).failed).toMatchObject([{ versionId: copy, error: "No faces matched" }]);
+    expect((await correct(copy)).status).toBe(200);
+    expect(await autoJobs.answer(mac.id, autoJobs.claim(mac)!.id, FACES)).toMatchObject({ status: 409, error: "The original photo changed" });
+    expect(current()).toBe(copy);
+    expect(answerOf(original)).toBe("yes");
+  });
+
+  it("refuses corrections from a read-only view or a different account", async () => {
+    const { copy } = await photo();
+    const viewer = new Hono<{ Variables: { user: unknown } }>();
+    viewer.use(async (c, next) => {
+      const username = c.req.header("x-as");
+      c.set("user", { username, role: "user", off: [], viewOnly: username === "ana" });
+      await next();
+    });
+    viewer.route("/", plugin.routes!);
+    const post = (username: string) => viewer.request("/auto/correct", { method: "POST", headers: { "x-as": username, "Content-Type": "application/json" }, body: JSON.stringify({ versionId: copy, who }) });
+    expect((await post("ana")).status).toBe(403);
+    expect((await post("other")).status).toBe(404);
+    expect(await status(copy)).toEqual({});
+  });
+
+  it("drops a correction when the photo goes to the trash during the pick", async () => {
+    const { copy, current, faces } = await photo();
+    await correct(copy);
+    ai.answer = async () => {
+      libraryDb().prepare("UPDATE assets SET trashed_at = 1 WHERE current_version_id = ?").run(copy);
+      return '{"blur":["F1"]}';
+    };
+    expect(await autoJobs.answer(mac.id, autoJobs.claim(mac)!.id, faces)).toMatchObject({ status: 404 });
+    expect(current()).toBe(copy);
+    expect(await status(copy)).toEqual({});
   });
 });
 
