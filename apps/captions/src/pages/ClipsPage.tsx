@@ -754,7 +754,7 @@ export default function ClipsPage() {
         </div>
       )}
 
-      {phone && !clipId ? (
+      {phone && !clipId && !editable ? (
         <div className="mb-5 w-[720px] max-w-[92%]">
           <DesktopHint>
             On a phone, recordings can only be watched.
@@ -933,12 +933,13 @@ export default function ClipsPage() {
                   </div>
                 </div>
               ) : (
-                <DropZoneText title="Drop a video, or click to upload" hint="MP4 · MOV · M4V · MKV · WebM" />
+                <DropZoneText title={phone ? "Choose video" : "Choose a video or drop it here"} hint="MP4 · MOV · M4V · MKV · WebM" />
               )}
               <input
                 type="file"
                 accept="video/*,.mkv,.mov,.mp4,.webm,.m4v"
-                className="hidden"
+                aria-label="Choose video"
+                className="sr-only"
                 disabled={uploadPct !== null}
                 onChange={(e) => {
                   const f = e.target.files?.[0];

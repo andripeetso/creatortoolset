@@ -58,12 +58,12 @@ export function MobileImport({
         </div>
       )}
 
-      <label className="flex w-full max-w-xs cursor-pointer items-center justify-center gap-2 rounded-2xl bg-violet-600 py-4 text-base font-semibold text-white active:bg-violet-500">
+      <label className="flex w-full max-w-xs cursor-pointer items-center focus-within:ring-2 focus-within:ring-violet-500 focus-within:ring-offset-2 justify-center gap-2 rounded-2xl bg-violet-600 py-4 text-base font-semibold text-white active:bg-violet-500">
         <Film className="h-5 w-5" /> Choose video
         <input
           type="file"
           accept="video/*"
-          className="hidden"
+          className="sr-only"
           onChange={(e) => {
             const f = e.target.files?.[0];
             if (f) onPick(f, script);

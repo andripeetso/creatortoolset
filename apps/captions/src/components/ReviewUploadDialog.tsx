@@ -140,20 +140,19 @@ export function ReviewUploadDialog({
         }}
       >
         <DialogTitle>{title}</DialogTitle>
-        <DialogDescription className="text-zinc-500">
-          A video's timeline file (OTIO, XML, FCPXML or EDL from Resolve, Premiere or Final Cut) puts its tracks
-          under the player, so comments can point at a clip.
-        </DialogDescription>
         {askName && (
-          <input
-            autoFocus
-            value={name}
-            maxLength={120}
-            placeholder="Project name"
-            onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && start()}
-            className="rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-violet-500"
-          />
+          <div className="grid gap-1.5">
+            <label htmlFor="review-project-name" className="text-sm font-medium">Project name</label>
+            <input
+              autoFocus
+              value={name}
+              maxLength={120}
+              id="review-project-name"
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && start()}
+              className="rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-base outline-none focus:border-violet-500 sm:text-sm"
+            />
+          </div>
         )}
         <button
           type="button"
@@ -164,9 +163,17 @@ export function ReviewUploadDialog({
           )}
         >
           <UploadCloud className="h-6 w-6 text-zinc-500" />
-          <span className="font-medium text-zinc-200">Drop videos and their timeline files here</span>
-          <span className="text-xs text-zinc-500">or click to pick them</span>
+          <span className="font-medium text-zinc-200">{askName ? "Choose videos (optional)" : "Choose videos"}</span>
+          <span className="hidden text-xs text-zinc-500 sm:inline">or drop files here</span>
         </button>
+
+        <DialogDescription className="text-sm text-zinc-400">
+          Add a timeline file if you want comments tied to individual clips.
+        </DialogDescription>
+        <details className="text-xs text-zinc-400">
+          <summary className="cursor-pointer py-1 max-sm:py-3.5">Supported timeline files</summary>
+          <p className="mt-2">OTIO, XML, FCPXML or EDL from Resolve, Premiere or Final Cut.</p>
+        </details>
 
         {rows.map((r) => {
           const off = r.seconds && r.check?.seconds && Math.abs(r.check.seconds - r.seconds) > 1;

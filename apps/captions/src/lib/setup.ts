@@ -101,12 +101,12 @@ export function dismissSetup(): void {
 export const setupDismissed = (): boolean => dismissedThisLoad || read("local", DISMISSED) === "1";
 
 /**
- * Whether the setup window is up: never on a phone (setup happens on the computer); asked for by `?setup=` (Home's
+ * On a phone, only an explicitly opened checklist. On a computer, asked for by `?setup=` (Home's
  * card, Settings); or by itself on a first sign-in (`firstRun`, setupOpensItself) that isn't finished and didn't press
  * Not now.
  */
 export const setupOpen = (view: Pick<SetupView, "done" | "tools"> | null, asked: string | null, at: { firstRun: boolean; phone: boolean }): boolean =>
-  !!view && !at.phone && (asked !== null || (at.firstRun && !setupFinished(view) && !setupDismissed()));
+  !!view && (at.phone ? asked === "check" : asked !== null || (at.firstRun && !setupFinished(view) && !setupDismissed()));
 
 /** Whether the setup window is on screen right now (SetupDialog sets it): the assistant dock and popup stay away only then. */
 export const useSetupShown = create<{ shown: boolean }>(() => ({ shown: false }));

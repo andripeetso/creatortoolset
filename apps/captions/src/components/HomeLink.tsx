@@ -70,9 +70,11 @@ export function ToolsetLogo({ className }: { className?: string }) {
 export function HomeLink({
   className,
   onClick,
+  compactOnPhone,
 }: {
   className?: string;
   onClick?: (e: React.MouseEvent<HTMLAnchorElement>) => void;
+  compactOnPhone?: boolean;
 }) {
   return (
     <Link
@@ -90,9 +92,10 @@ export function HomeLink({
       aria-label="Creator Toolset home"
       // in chat mode the name stands at the top of the chats, so a page's own bar leaves it out (index.css)
       data-home-link
-      className={cn("shrink-0 rounded-md px-1.5 py-1 hover:bg-zinc-500/15", className)}
+      className={cn("inline-flex shrink-0 items-center rounded-md px-1.5 py-1 hover:bg-zinc-500/15 max-sm:min-h-11", className)}
     >
-      <Wordmark />
+      {compactOnPhone && <ToolsetLogo className="size-8 sm:hidden" />}
+      <Wordmark className={compactOnPhone ? "hidden sm:inline" : undefined} />
     </Link>
   );
 }

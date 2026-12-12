@@ -37,7 +37,7 @@ import EditorEditPage from "./pages/EditorEditPage";
 import type { Tool } from "@contracts/tools";
 import { isPublicLibraryPath, isPublicReviewPath, isPublicSharePath } from "@/components/AuthGate";
 import { analyzerHome } from "@/lib/instagram";
-import { isPhoneHub, isPhonePath } from "@/lib/mobile";
+import { isPhoneHub, isPhonePath, toolsetHomePath } from "@/lib/mobile";
 import { watchExports } from "@/lib/exports";
 import { SetupDialog } from "@/components/SetupDialog";
 import { FirstOpen } from "@/components/setup/FirstOpen";
@@ -341,7 +341,7 @@ export default function App() {
     else if (lastModal.current && lastModal.current !== modal) document.documentElement.setAttribute("data-modal-swap", "");
     lastModal.current = modal;
   }, [modal]);
-  const page = inSettings || inProjects || inCommunity || inUsage ? (behind.current ?? { ...location, pathname: "/", search: "", hash: "" }) : location;
+  const page = modal ? (behind.current ?? { ...location, pathname: toolsetHomePath(), search: "", hash: "" }) : location;
   // closing steps back to the page behind, so Back never reopens the modal; opened straight from a URL there is
   // nothing behind it, so it is replaced by that page (or home)
   const closeSettings = () => {
@@ -349,7 +349,7 @@ export default function App() {
     if (behind.current && steps < 0) {
       navigate(steps);
     } else {
-      navigate(behind.current ? behind.current.pathname + behind.current.search + behind.current.hash : "/", { replace: true });
+      navigate(behind.current ? behind.current.pathname + behind.current.search + behind.current.hash : toolsetHomePath(), { replace: true });
     }
   };
   const onMobile = isPhonePath(location.pathname);

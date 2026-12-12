@@ -68,11 +68,11 @@ export function AppBar({
       {/* in chat mode it stands at the top of the chats instead, with the name; the project, Activity and the account
           stand under them (index.css hides a page's own while they show) */}
       {account && me && !isPhoneHub() && <ChatModeButton className="-mr-1" />}
-      <HomeLink onClick={onHome} />
+      <HomeLink onClick={onHome} compactOnPhone={tool !== undefined} />
       <HistoryArrows />
       {/* its own width (flex-auto), so the actions move to a second row before it gets squeezed */}
       {/* data-page-title: the assistant reads "where you are" from it (lib/page-context.ts) */}
-      <nav data-page-title className="flex min-w-0 flex-auto items-center gap-1.5 text-sm font-semibold tracking-tight">
+      <nav data-page-title className="flex min-w-0 flex-auto items-center gap-1.5 text-sm font-semibold tracking-tight max-sm:basis-40">
         {tool !== undefined && <ToolMenu tool={tool} to={to} dim={!!trail} onLeave={onHome} />}
         {trail && (
           <>
@@ -113,7 +113,7 @@ function ToolMenu({ tool, to, dim, onLeave }: {
   const me = useMe();
   const { pathname } = useLocation();
   const openTool = useOpenTool();
-  const name = cn("max-w-[40%] shrink-0 truncate", dim && "text-zinc-500");
+  const name = cn("max-w-full shrink-0 truncate max-sm:min-h-11", dim && "text-zinc-500");
   if (!me) return <h1 className={name}>{tool}</h1>;
   const phone = isPhoneHub();
   const groups = [toolLayout().workflow.flatMap((s) => s.tools), toolLayout().other].map((g) => g.filter((t) => t.can(me))).filter((g) => g.length);

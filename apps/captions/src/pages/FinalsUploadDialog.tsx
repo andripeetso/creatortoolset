@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { AlertCircle, Check, Film, FolderKanban, Image as ImageIcon, Layers, Loader2, Plus, Search, UploadCloud, X } from "lucide-react";
 import type { Piece, PieceKind } from "@contracts/library";
 import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { backdropClose } from "@/components/ui/dialog";
 import { KindTile } from "@/components/workshop/KindTile";
 import { byName, canCopyFinal, defaultPieceId, mediaKindOf, uploadProjectFinalFile } from "@/components/workshop/AddFinalDialog";
@@ -402,7 +403,7 @@ export function FinalsUploadDialog({
           type="button"
           onClick={handleClose}
           aria-label="Close"
-          className="absolute top-4 right-4 rounded-xs p-1 opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="absolute top-4 right-4 rounded-xs p-1 max-sm:top-1.5 max-sm:right-1.5 max-sm:p-3.5 opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <X className="h-4 w-4" />
         </button>
@@ -411,7 +412,7 @@ export function FinalsUploadDialog({
             Upload to Finals
           </h2>
           <p className="mt-1 text-xs text-zinc-500">
-            Choose where these files belong, then drop or browse videos and images.
+            Choose a destination for your videos and images.
           </p>
         </div>
 
@@ -419,78 +420,64 @@ export function FinalsUploadDialog({
           {/* Step 1: Destination */}
           <div className="flex flex-col gap-2.5">
             <span className="text-xs font-medium text-zinc-500">Upload to</span>
-            <div role="tablist" aria-label="Upload destination" className="grid grid-cols-3 gap-1.5">
-              {(
-                [
-                  { id: "project", label: "Project", icon: FolderKanban, disabled: false },
-                  { id: "piece", label: "Existing piece", icon: Layers, disabled: pieces.length === 0 },
-                  { id: "new", label: "New piece", icon: Plus, disabled: false },
-                ] as const
-              ).map(({ id, label, icon: Icon, disabled }) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={target === id}
-                  disabled={busy || disabled}
-                  onClick={() => {
-                    setTarget(id);
-                    setError(null);
+            <Tabs value={target} onValueChange={(value) => { setTarget(value as UploadTarget); setError(null); }}>
+              <TabsList aria-label="Upload destination" className="grid h-auto w-full grid-cols-3">
+                {(
+                  [
+                    { id: "project", label: "Project", icon: FolderKanban, disabled: false },
+                    { id: "piece", label: "Existing piece", icon: Layers, disabled: pieces.length === 0 },
+                    { id: "new", label: "New piece", icon: Plus, disabled: false },
+                  ] as const
+                ).map(({ id, label, icon: Icon, disabled }) => (
+                  <TabsTrigger key={id} value={id} disabled={busy || disabled} className="min-h-11 whitespace-normal px-1 text-center text-xs sm:min-h-8">
+                    <Icon className="hidden sm:block" />
+                    {label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+
+              <TabsContent value="project">
+                <ProjectDestination
+                  sessions={sessions}
+                  sessionsError={sessionsError}
+                  search={projectSearch}
+                  onSearch={setProjectSearch}
+                  sessionId={sessionId}
+                  onSelectSession={setSessionId}
+                  sessionLoading={sessionLoading}
+                  sessionFinals={sessionFinals}
+                  sessionPieces={sessionPieces}
+                  pickedDoc={pickedDoc}
+                  onPickDoc={setDocId}
+                  onSwitchToNew={() => setTarget("new")}
+                  busy={busy}
+                />
+              </TabsContent>
+
+              <TabsContent value="piece">
+                <PieceDestination
+                  pieces={sortedPieces}
+                  search={pieceSearch}
+                  onSearch={setPieceSearch}
+                  selectedId={selectedPiece?.id ?? ""}
+                  onSelect={setPieceId}
+                  busy={busy}
+                />
+              </TabsContent>
+
+              <TabsContent value="new">
+                <NewPieceDestination
+                  label={newLabel}
+                  onLabel={(v) => {
+                    setLabelTouched(true);
+                    setNewLabel(v);
                   }}
-                  className={cn(
-                    "flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors disabled:opacity-40",
-                    target === id
-                      ? "border-violet-500 bg-violet-600/15"
-                      : "border-zinc-500/25 text-zinc-500 hover:border-zinc-400/60",
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{label}</span>
-                </button>
-              ))}
-            </div>
-
-            {target === "project" && (
-              <ProjectDestination
-                sessions={sessions}
-                sessionsError={sessionsError}
-                search={projectSearch}
-                onSearch={setProjectSearch}
-                sessionId={sessionId}
-                onSelectSession={setSessionId}
-                sessionLoading={sessionLoading}
-                sessionFinals={sessionFinals}
-                sessionPieces={sessionPieces}
-                pickedDoc={pickedDoc}
-                onPickDoc={setDocId}
-                onSwitchToNew={() => setTarget("new")}
-                busy={busy}
-              />
-            )}
-
-            {target === "piece" && (
-              <PieceDestination
-                pieces={sortedPieces}
-                search={pieceSearch}
-                onSearch={setPieceSearch}
-                selectedId={selectedPiece?.id ?? ""}
-                onSelect={setPieceId}
-                busy={busy}
-              />
-            )}
-
-            {target === "new" && (
-              <NewPieceDestination
-                label={newLabel}
-                onLabel={(v) => {
-                  setLabelTouched(true);
-                  setNewLabel(v);
-                }}
-                kind={newKind}
-                onKind={setNewKind}
-                busy={busy}
-              />
-            )}
+                  kind={newKind}
+                  onKind={setNewKind}
+                  busy={busy}
+                />
+              </TabsContent>
+            </Tabs>
           </div>
 
           {/* Step 2: Files */}
@@ -541,8 +528,8 @@ export function FinalsUploadDialog({
                 )}
               >
                 <UploadCloud className="h-6 w-6 text-zinc-500" />
-                <span className="font-medium">Drop videos or images here</span>
-                <span className="text-xs text-zinc-500">or click to browse — drop multiple files at once</span>
+                <span className="font-medium">Choose videos or images</span>
+                <span className="hidden text-xs text-zinc-500 sm:inline">or drop files here</span>
               </button>
             ) : (
               <UploadQueueList queue={queue} phase={phase} over={over} onRemove={removeQueued} />

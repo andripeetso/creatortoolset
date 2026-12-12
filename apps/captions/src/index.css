@@ -249,6 +249,15 @@ html:has([data-fills-window]) { overflow-y: hidden; }
    puts it over the end of the list above that box: the list keeps room there, so its last item can be scrolled clear
    of the bubble (a Review video's comments, a Workshop session's chat). */
 html[data-corner-taken]:has(button[data-assistant-dock]) .clears-bubble { padding-bottom: 5rem; }
+/* Keep room to scroll past the assistant inside Chat without forcing the list taller than its panel. */
+html[data-corner-taken]:has(button[data-assistant-dock]) .chat-messages::after {
+  content: "";
+  display: block;
+  height: 5rem;
+}
+@container workshop-chat (height < 320px) {
+  [contenteditable] { min-height: 2.25rem; }
+}
 /* A short message (a toast) stands in the bottom right corner, which is where the assistant's button is by default, and
    it used to lie on top of the button for as long as it showed. While the button is in that corner the message stands
    above it, and above a box that lifted the button (--corner-taken). In the other corners the two are apart already.
@@ -258,14 +267,15 @@ html[data-corner-taken]:has(button[data-assistant-dock]) .clears-bubble { paddin
    ClipView and LibrarySettings let the notice's through) */
 html:has([data-clip-view], [data-library-settings]) [data-sonner-toast] { pointer-events: auto; }
 /* An open clip covers the page: the page behind it is darker and blurred, so its buttons, tags and scrollbars no longer
-   show through, and the assistant's bubble, which stands over every other dialog, steps aside until the clip closes.
+   show through, and the assistant's bubble steps aside until the clip closes.
    Only the clip's own backdrop: a dialog opened over the clip (Share) keeps the usual one. */
 :is([data-slot="dialog-overlay"], [data-slot="sheet-overlay"]):has(+ [data-clip-view]) {
   background-color: rgb(0 0 0 / 0.7);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
 }
-html:has([data-clip-view]) button[data-assistant-dock] { display: none; }
+/* Keep the assistant mounted so a draft survives a modal. The hidden bubble can't take a tap or focus. */
+html:has([data-clip-view], [role="dialog"][aria-modal="true"], [data-slot="dialog-overlay"], [data-slot="sheet-overlay"], [role="alertdialog"]) button[data-assistant-dock] { visibility: hidden; }
 /* A toast never ends on a word alone on its last line: its lines are evened out. */
 [data-sonner-toast] :where([data-title], [data-description]) {
   text-wrap: balance;

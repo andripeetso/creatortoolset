@@ -68,7 +68,7 @@ export function UserMenu({ compact }: { /** The picture alone, where room is sho
           <button
             title={compact ? `Account: ${me.name ?? me.username}` : "Account menu"}
             aria-label="Account menu"
-            className="flex h-7 items-center gap-2 rounded-md border border-border pl-1 pr-2.5 text-xs text-foreground outline-none transition-colors hover:bg-accent data-[state=open]:bg-accent"
+            className="flex h-11 items-center gap-1.5 rounded-md border border-border px-2 sm:h-8 sm:gap-2 text-xs text-foreground outline-none transition-colors hover:bg-accent data-[state=open]:bg-accent"
           >
             <AccountAvatar
               picture={me.picture}

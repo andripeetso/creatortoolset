@@ -351,7 +351,8 @@ function OtherAppRow({ onMade }: { onMade: () => void }) {
       <ListRow
         icon={<KeyRound />}
         title={APPS.other.name}
-        subtitle="An app or a script that takes the server's address and an access key."
+        wrap
+        subtitle="Use the server address and an access key in another app or script."
         actions={
           !shown && (
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void get()}>

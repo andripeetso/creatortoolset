@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Button } from "@/components/ui/button";
 import { Check } from "lucide-react";
 import { ProviderLogo } from "@/components/settings/ProviderLogos";
 import { useAuth } from "@/lib/auth";
@@ -62,10 +63,12 @@ export function AgentsStepView({
   const showHere = !hosted && picked.has(HERE);
   if (!showHere && !shownOthers.length)
     return hosted ? (
-      <p className="text-sm text-muted-foreground">
-        No computers. Download the{" "}
-        <a className="text-foreground underline" href="https://creatortoolset.com/download">Creator Toolset Mac app</a> on the computer you work on to add its AI.
-      </p>
+      <div className="flex flex-col items-start gap-3 rounded-xl border bg-card p-5">
+        <p className="text-sm text-muted-foreground">Install Creator Toolset on the Mac where you use an AI provider.</p>
+        <Button asChild>
+          <a href="https://creatortoolset.com/download">Download the Mac app</a>
+        </Button>
+      </div>
     ) : (
       <p className="text-sm text-muted-foreground">No computer is picked. Go back and pick one to set up its AI.</p>
     );

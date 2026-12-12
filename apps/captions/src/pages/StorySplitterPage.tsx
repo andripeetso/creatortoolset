@@ -317,9 +317,9 @@ export default function StorySplitterPage() {
     setWaiting(null);
   };
   const filePicker = (label: string, className: string) => (
-    <label className={className}>
+    <label className={`${className} focus-within:ring-2 focus-within:ring-violet-500 focus-within:ring-offset-2 focus-within:ring-offset-zinc-950`}>
       <Upload className="h-4 w-4" /> {label}
-      <input type="file" accept="video/*" className="hidden" onChange={(e) => pick(e.target.files)} />
+      <input type="file" accept="video/*" className="sr-only" onChange={(e) => pick(e.target.files)} />
     </label>
   );
 

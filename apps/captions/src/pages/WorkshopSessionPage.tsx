@@ -1322,6 +1322,7 @@ export default function WorkshopSessionPage() {
     <div data-fills-window className="flex h-dvh flex-col bg-zinc-950 text-foreground">
       <AppBar
         tool="Content Workshop"
+        className="sm:h-auto sm:flex-wrap [&_[data-page-title]]:basis-72 [&_[data-page-title]]:grow"
         to={WORKSHOP_HOME}
         trail={
         // as wide as the title (an invisible copy sizes it), so the rest of the bar stays free to drag the Mac window

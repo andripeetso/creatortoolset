@@ -228,8 +228,10 @@ describe("under Originals hosted", () => {
     const failed = vi.spyOn(HTMLMediaElement.prototype, "error", "get").mockReturnValue({ code: 4 } as MediaError);
     await openWith({ state: "ready", jobs: [] });
     await act(async () => {});
-    expect(host.textContent).toContain("Can't play this format here");
     failed.mockRestore();
+    expect(host.textContent).toContain("Can't play this format here");
+    expect(host.querySelector("a[download]")?.textContent).toContain("Download original");
+    expect(host.querySelector(".video-skin")).toBeNull();
   });
 });
 

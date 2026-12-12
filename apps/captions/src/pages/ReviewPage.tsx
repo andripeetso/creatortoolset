@@ -532,7 +532,7 @@ export default function ReviewPage() {
             />
           )}
           {!trash && editable && (
-            <Button size="sm" onClick={() => setAdding({})} className="bg-violet-600 text-white hover:bg-violet-500">
+            <Button size="sm" aria-label="Upload" onClick={() => setAdding({})} className="bg-violet-600 text-white hover:bg-violet-500 max-sm:size-11 max-sm:p-0">
               <UploadCloud /> <span className="hidden sm:inline">Upload</span>
             </Button>
           )}
@@ -578,7 +578,7 @@ export default function ReviewPage() {
         )}
 
         {!project && !trash && (
-          <nav className="mb-5 flex gap-1 text-sm">
+          <nav className="mb-5 flex flex-wrap gap-1 text-sm">
             {[
               { label: "In progress", to: "/review", on: !done && !rejected },
               { label: "Finished", to: "/review?done=1", on: done, count: doneCount },
@@ -589,7 +589,7 @@ export default function ReviewPage() {
                 key={t.to}
                 to={t.to}
                 className={cn(
-                  "rounded-md px-3 py-1.5",
+                  "inline-flex items-center rounded-md px-3 py-1.5 max-sm:min-h-11",
                   t.on ? "bg-zinc-800 text-zinc-100" : "text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200",
                 )}
               >
@@ -641,7 +641,8 @@ export default function ReviewPage() {
           >
             <Film className="h-10 w-10 text-zinc-600" />
             <p className="text-base font-medium text-zinc-200">
-              {project ? `Drop videos into ${project.name}` : "Drop a video here"}
+              <span className="sm:hidden">Choose videos</span>
+              <span className="hidden sm:inline">{project ? `Drop videos into ${project.name}` : "Drop a video here"}</span>
             </p>
           </button>
         ) : (

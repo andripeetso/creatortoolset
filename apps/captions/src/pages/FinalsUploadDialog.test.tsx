@@ -183,9 +183,16 @@ describe("FinalsUploadDialog", () => {
     );
     await act(async () => void Promise.resolve());
 
-    // Switch to "New piece" tab
-    const newTab = [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.includes("New piece")) as HTMLElement;
-    await act(async () => newTab.click());
+    // The next available destination skips Existing piece when the library has none.
+    const tabs = [...document.querySelectorAll<HTMLElement>('[role="tab"]')];
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["Project", "Existing piece", "New piece"]);
+    await act(async () => {
+      tabs[0]!.focus();
+      tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(tabs[2]!.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(tabs[2]);
 
     // Piece name is auto-filled from the first file stem
     const nameInput = document.querySelector('input[aria-label="New piece name"]') as HTMLInputElement;
@@ -237,7 +244,7 @@ describe("FinalsUploadDialog", () => {
     await act(async () => void Promise.resolve());
 
     const newTab = [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.includes("New piece")) as HTMLElement;
-    await act(async () => newTab.click());
+    await act(async () => newTab.focus());
 
     const uploadBtn = findButton("Upload 1 file")!;
     await act(async () => uploadBtn.click());
@@ -290,7 +297,7 @@ describe("FinalsUploadDialog", () => {
     await act(async () => void Promise.resolve());
 
     const pieceTab = [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.includes("Existing piece")) as HTMLElement;
-    await act(async () => pieceTab.click());
+    await act(async () => pieceTab.focus());
 
     const uploadBtn = findButton("Upload 2 files")!;
     await act(async () => {
@@ -345,7 +352,7 @@ describe("FinalsUploadDialog", () => {
     await act(async () => void Promise.resolve());
 
     const pieceTab = [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.includes("Existing piece")) as HTMLElement;
-    await act(async () => pieceTab.click());
+    await act(async () => pieceTab.focus());
 
     const uploadBtn = findButton("Upload 1 file")!;
     await act(async () => uploadBtn.click());

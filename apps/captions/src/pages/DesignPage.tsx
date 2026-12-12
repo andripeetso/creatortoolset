@@ -5,6 +5,8 @@ import { ArrowRight, Brush, Circle, Download, Frame, Hand, ImagePlus, MousePoint
 import { DESIGN_BOOLEANS, DESIGN_LIMITS, type Design, type DesignBoolean, type DesignStyles, type DesignPage as Page, type GroupLayer, type Layer, type Nb3UpscaleSize, type PictureGenerateAnswer, type SplitAnswer, type TextLayer } from "@contracts/design";
 import { STYLE_NAME_MAX, type AnimationStyle, type AnimationStylesView } from "@contracts/editor-styles";
 import { AppBar } from "@/components/AppBar";
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { usePhoneClipLayout } from "@/lib/phone-layout";
 import { CtMark } from "@/components/CtMark";
 import { FramePresets } from "@/components/design/FramePresets";
 import { Inspector, type ExportAs } from "@/components/design/Inspector";
@@ -128,9 +130,42 @@ export function DesignEditor({ id, onDone }: { id: string; onDone: () => void })
   );
 }
 
+// Keep the canvas mounted while either side is open so zoom and selection survive.
+function DesignSide({ name, narrow, open, onOpenChange, children }: {
+  name: "Layers" | "Design";
+  narrow: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  children: React.ReactNode;
+}) {
+  if (!narrow) return children;
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetTrigger className="min-h-11 border-b text-sm font-medium hover:bg-muted">{name}</SheetTrigger>
+      <SheetContent
+        side={name === "Layers" ? "left" : "right"}
+        aria-describedby={undefined}
+        // Focusing Add a frame opens its tooltip and consumes the first Escape.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          (event.currentTarget as HTMLElement).focus();
+        }}
+        className="w-72 max-w-full gap-0 [&>aside]:min-h-0 [&>aside]:w-full [&>aside]:flex-1 [&>nav]:min-h-0 [&>nav]:!w-full [&>nav]:flex-1 [&>nav>[role=separator]]:hidden">
+        <SheetTitle className="px-4 py-3">{name === "Layers" ? "Pages and layers" : name}</SheetTitle>
+        {children}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
 function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   // the layers, the canvas and what is picked side by side: beside the chats (chat mode) the page asks for that much
   usePageNeeds(920);
+  const narrow = usePhoneClipLayout();
+  const [panel, setPanel] = useState<"Layers" | "Design" | null>(null);
+  useEffect(() => {
+    if (!narrow) setPanel(null);
+  }, [narrow]);
   // Read (Settings → Team → Access): the design opens to look at; nothing in it changes, saves or shows a control to change it
   const locked = !canChange(useMe(), "design");
   const lockedNow = useRef(locked);
@@ -1292,6 +1327,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   };
 
   useEffect(() => {
+    if (panel) return;
     const key = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       // words being typed with focus on a button of the style panel: their keys are not the canvas's (Backspace, Delete, the
@@ -1632,7 +1668,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   return (
     <DesignStylesContext.Provider value={stylesCtx}>
     <div
-      className="flex h-screen flex-col"
+      className="flex h-dvh flex-col"
       // a file held over the page is the page's to take: without this the window would open the file instead
       onDragOver={(e) => {
         if (!hasFiles(e)) return;
@@ -1693,10 +1729,12 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
           </Button>
         )}
       </AppBar>
-      <div className="flex min-h-0 flex-1">
-        <LayersPanel pages={shown} at={k} selected={selected} framed={framed} framedIds={framedIds} locked={locked} onPick={pick} onPoint={setPointed} onPage={setPage} onMovePage={movePage} onAddPage={() => addFrame()} onZoomTo={zoomTo} onCarry={carry} menu={menu} renameAsk={renameAsk} />
+      <div className={cn("min-h-0 flex-1", narrow ? "grid grid-cols-2 grid-rows-[auto_minmax(0,1fr)]" : "flex")}>
+        <DesignSide name="Layers" narrow={narrow} open={panel === "Layers"} onOpenChange={(open) => setPanel(open ? "Layers" : null)}>
+          <LayersPanel pages={shown} at={k} selected={selected} framed={framed} framedIds={framedIds} locked={locked} onPick={pick} onPoint={setPointed} onPage={setPage} onMovePage={movePage} onAddPage={() => addFrame()} onZoomTo={zoomTo} onCarry={carry} menu={menu} renameAsk={renameAsk} />
+        </DesignSide>
 
-        <div ref={frame} data-dropping={dropping || undefined} className={cn("relative min-w-0 flex-1 overflow-hidden bg-[#f5f5f5] dark:bg-[#1e1e1e]", dropping && "ring-2 ring-inset ring-[#0d99ff]")}>
+        <div ref={frame} data-dropping={dropping || undefined} className={cn("relative col-span-2 row-start-2 min-w-0 flex-1 overflow-hidden bg-[#f5f5f5] dark:bg-[#1e1e1e]", dropping && "ring-2 ring-inset ring-[#0d99ff]")}>
           {/* messages lie over the canvas, never above it: the canvas never moves under the pointer when one comes or goes.
               In its top right corner, below the top ruler when the rulers show: clear of a frame's name (which drags the
               frame) and of the handles over a picked layer, at the top left where a fitted frame starts */}
@@ -1774,7 +1812,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
             />
           )}
 
-          <div role="toolbar" aria-label="Tools" className={cn("absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-xl border p-1.5 shadow-lg", BAR)}>
+          <div role="toolbar" aria-label="Tools" className={cn("absolute bottom-4 left-1/2 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-xl border p-1.5 shadow-lg", BAR)}>
             {TOOLS.filter(([t]) => !locked || t === "hand").map(([t, label, keys, Icon]) => (
               // the button lets the keys go again, so Space still drags the canvas after a click here
               <Tip key={t} label={label} keys={keys}>
@@ -1810,78 +1848,81 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
           </div>
         </div>
 
-        {/* the frame tool out, or no frame yet: the sizes a frame can be made in; else what is picked */}
-        {tool === "frame" || !page || !here || (page.loose && !picked.length) ? (
-          <FramePresets view={view} locked={locked} onZoom={zoom} onAdd={(size) => (setTool("move"), addFrame(undefined, undefined, size))} />
-        ) : (
-        <Inspector
-          design={design}
-          page={page}
-          at={k}
-          count={frameCount}
-          picked={pickedShown}
-          locked={locked}
-          onPreview={(fn) => {
-            if (locked) return;
-            const next = fn && through(toLetters(fn));
-            setLive(next ? [next] : null);
-          }}
-          onPatch={(fn, merge) => patch(toLetters(fn), merge)}
-          onPage={setPage}
-          onPagePreview={(next) => {
-            if (locked) return;
-            setLive(next ? [next] : null);
-          }}
-          onAlign={align}
-          onDistribute={spread}
-          onTidy={tidied && !locked ? tidyUp : undefined}
-          view={view}
-          onZoom={zoom}
-          framesPicked={framedAt}
-          onExport={(only, as) => void exportPngs(only, as)}
-          cropping={!!cropping}
-          ratio={ratio}
-          onRatio={setRatio}
-          onCrop={(on) => {
-            if (locked) return;
-            setCropping(on && mine.length === 1 ? mine[0]!.id : null);
-          }}
-          onCutOut={() => void cutOut()}
-          onSplit={() => void split()}
-          onEditPicture={() => setStudio("edit")}
-          onExtractObject={() => setStudio("extract")}
-          onDeepSplit={() => setStudio("split")}
-          onUpscale={(tier) => void upscale(tier)}
-          onGroup={() => group()}
-          onUngroup={ungroup}
-          onAutoLayout={autoLayout}
-          onCombine={combineShapes}
-          components={
-            top && (
-              <ComponentSection
-                pages={pages}
-                picked={mine}
-                path={mine[0] ? (pathTo(top.layers, mine[0].id) ?? []) : []}
-                onLayer={onLayer}
-                onMake={makeComponent}
-                onPlace={placeInstance}
-                onGoToMain={goToMain}
-              />
-            )
-          }
-          flow={(() => {
-            const c = top && scope ? findLayer(top.layers, scope) : null;
-            return flows(c) ? c.layout : null;
-          })()}
-          cutting={cutting}
-          colours={colours}
-          onDropper={(take) => {
-            if (locked) return;
-            setDropper({ take });
-          }}
-          onCopySize={copySize}
-        />
-        )}
+        <DesignSide name="Design" narrow={narrow} open={panel === "Design"} onOpenChange={(open) => setPanel(open ? "Design" : null)}>
+          {/* the frame tool out, or no frame yet: the sizes a frame can be made in; else what is picked */}
+          {tool === "frame" || !page || !here || (page.loose && !picked.length) ? (
+            <FramePresets view={view} locked={locked} onZoom={zoom} onAdd={(size) => (setPanel(null), setTool("move"), addFrame(undefined, undefined, size))} />
+          ) : (
+          <Inspector
+            design={design}
+            page={page}
+            at={k}
+            count={frameCount}
+            picked={pickedShown}
+            locked={locked}
+            onPreview={(fn) => {
+              if (locked) return;
+              const next = fn && through(toLetters(fn));
+              setLive(next ? [next] : null);
+            }}
+            onPatch={(fn, merge) => patch(toLetters(fn), merge)}
+            onPage={setPage}
+            onPagePreview={(next) => {
+              if (locked) return;
+              setLive(next ? [next] : null);
+            }}
+            onAlign={align}
+            onDistribute={spread}
+            onTidy={tidied && !locked ? tidyUp : undefined}
+            view={view}
+            onZoom={zoom}
+            framesPicked={framedAt}
+            onExport={(only, as) => void exportPngs(only, as)}
+            cropping={!!cropping}
+            ratio={ratio}
+            onRatio={setRatio}
+            onCrop={(on) => {
+              if (locked) return;
+              setCropping(on && mine.length === 1 ? mine[0]!.id : null);
+            }}
+            onCutOut={() => void cutOut()}
+            onSplit={() => void split()}
+            onEditPicture={() => setStudio("edit")}
+            onExtractObject={() => setStudio("extract")}
+            onDeepSplit={() => setStudio("split")}
+            onUpscale={(tier) => void upscale(tier)}
+            onGroup={() => group()}
+            onUngroup={ungroup}
+            onAutoLayout={autoLayout}
+            onCombine={combineShapes}
+            components={
+              top && (
+                <ComponentSection
+                  pages={pages}
+                  picked={mine}
+                  path={mine[0] ? (pathTo(top.layers, mine[0].id) ?? []) : []}
+                  onLayer={onLayer}
+                  onMake={makeComponent}
+                  onPlace={placeInstance}
+                  onGoToMain={goToMain}
+                />
+              )
+            }
+            flow={(() => {
+              const c = top && scope ? findLayer(top.layers, scope) : null;
+              return flows(c) ? c.layout : null;
+            })()}
+            cutting={cutting}
+            colours={colours}
+            onDropper={(take) => {
+              if (locked) return;
+              setPanel(null);
+              setDropper({ take });
+            }}
+            onCopySize={copySize}
+          />
+          )}
+        </DesignSide>
       </div>
     </div>
     {!locked && (

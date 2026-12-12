@@ -933,7 +933,7 @@ export default function DocumentsPage() {
             <button
               type="button"
               onClick={() => navigate("/documents")}
-              className="mb-4 flex items-center gap-1 text-xs text-zinc-500 hover:text-zinc-200"
+              className="mb-4 flex min-h-6 items-center gap-1 text-xs text-zinc-500 hover:text-zinc-200 max-sm:mb-1 max-sm:min-h-11"
             >
               <ArrowLeft className="h-3.5 w-3.5" /> All guides
             </button>
@@ -968,7 +968,7 @@ export default function DocumentsPage() {
               <button
                 type="button"
                 onClick={() => navigate("/documents")}
-                className="mb-3 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                className="mb-3 flex min-h-6 items-center gap-1 text-xs text-muted-foreground hover:text-foreground max-sm:mb-1 max-sm:min-h-11"
               >
                 <ArrowLeft className="h-3.5 w-3.5" /> All guides
               </button>

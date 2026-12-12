@@ -330,6 +330,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       )}
       {providers && passwords && (!anyProvider || usePassword) && (
       <form onSubmit={submit} className="flex flex-col gap-2">
+        <label htmlFor="login-username" className="text-sm font-medium">Username</label>
         <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 focus-within:border-[var(--tint)]">
           <UserRound className="h-4 w-4 shrink-0 text-muted-foreground" />
           <input
@@ -338,10 +339,11 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
             autoComplete="username"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            placeholder="Username"
-            className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            id="login-username"
+            className="w-full bg-transparent text-base outline-none sm:text-sm"
           />
         </div>
+        <label htmlFor="login-password" className="mt-2 text-sm font-medium">Password</label>
         <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 focus-within:border-[var(--tint)]">
           <Lock className="h-4 w-4 shrink-0 text-muted-foreground" />
           <input
@@ -349,8 +351,8 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="Password"
-            className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            id="login-password"
+            className="w-full bg-transparent text-base outline-none sm:text-sm"
           />
         </div>
         <button

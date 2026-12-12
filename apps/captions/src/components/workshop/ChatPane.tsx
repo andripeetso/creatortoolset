@@ -1,3 +1,4 @@
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExternalLink, Eye, FileText, Globe, Loader2, Mic, Paperclip, Plus, Quote, RotateCcw, ShieldCheck, Telescope, X } from "lucide-react";
 import { ReplyText } from "@/components/ReplyText";
@@ -423,11 +424,11 @@ export function ChatPane({
   const fileSize = (bytes: number) => (bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-transparent">
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-transparent [container:workshop-chat/size]">
       <div
         ref={listRef}
         onMouseUp={onQuote ? pickCite : undefined}
-        className="clears-bubble min-h-0 flex-1 overflow-y-scroll px-3 py-2 bars:pr-1"
+        className="chat-messages min-h-12 flex-1 overflow-y-scroll px-3 py-2 bars:pr-1"
       >
         {cite && onQuote ? (
           <SelectionPill at={cite.at} onDismiss={() => setCite(null)}>
@@ -795,33 +796,33 @@ export function ChatPane({
               e.target.value = "";
             }}
           />
-          <span className="relative">
-            <button type="button" onClick={() => setContextOpen((o) => !o)} className={contextOpen ? chipOn : chipIdle} title="Context" aria-expanded={contextOpen}>
-              <Plus className="h-3.5 w-3.5" /> Context{sources.length ? ` · ${sources.length} source${sources.length === 1 ? "" : "s"}` : ""}{pulledCount ? ` · ${pulledCount} loaded` : ""}
-            </button>
-            {contextOpen && (
-              <span className="absolute bottom-full left-0 z-30 mb-1 flex w-80 flex-col gap-1.5 rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-xl">
-                <span className="text-[10px] text-muted-foreground">In context</span>
-                {sources.length === 0 ? <span className="text-[11px] text-muted-foreground">No sources</span> : null}
-                {sources.map((src) => {
-                  const parts = loaded.find((l) => l.postId === src.id)?.parts ?? [];
-                  return (
-                    <span key={src.id} className="text-[11px] text-muted-foreground">
-                      <span className="font-medium text-foreground">@{src.handle}</span> — on-screen text{parts.filter((p) => p !== "slides").length ? `, ${parts.filter((p) => p !== "slides").map((p) => PART_LABELS[p]).join(", ")}` : ""}
-                    </span>
-                  );
-                })}
-                <span className="text-[10px] leading-relaxed text-muted-foreground">
-                  On-screen text is always included; transcripts and comments are loaded when a message asks for them.
-                </span>
-                {pulledCount ? (
-                  <button type="button" onClick={() => { onResetLoaded(); setContextOpen(false); }} className="self-start rounded-md border border-border px-2 py-0.5 text-[11px] text-foreground hover:bg-muted">
-                    Clear loaded text
-                  </button>
-                ) : null}
+          <Popover open={contextOpen} onOpenChange={setContextOpen}>
+            <PopoverTrigger asChild>
+              <button type="button" className={contextOpen ? chipOn : chipIdle} title="Context">
+                <Plus className="h-3.5 w-3.5" /> Context{sources.length ? ` · ${sources.length} source${sources.length === 1 ? "" : "s"}` : ""}{pulledCount ? ` · ${pulledCount} loaded` : ""}
+              </button>
+            </PopoverTrigger>
+            <PopoverContent side="top" align="start" className="flex max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-1rem)] flex-col gap-1.5 overflow-y-auto p-2">
+              <span className="text-[10px] text-muted-foreground">In context</span>
+              {sources.length === 0 ? <span className="text-[11px] text-muted-foreground">No sources</span> : null}
+              {sources.map((src) => {
+                const parts = loaded.find((l) => l.postId === src.id)?.parts ?? [];
+                return (
+                  <span key={src.id} className="text-[11px] text-muted-foreground">
+                    <span className="font-medium text-foreground">@{src.handle}</span> — on-screen text{parts.filter((p) => p !== "slides").length ? `, ${parts.filter((p) => p !== "slides").map((p) => PART_LABELS[p]).join(", ")}` : ""}
+                  </span>
+                );
+              })}
+              <span className="text-[10px] leading-relaxed text-muted-foreground">
+                On-screen text is always included; transcripts and comments are loaded when a message asks for them.
               </span>
-            )}
-          </span>
+              {pulledCount ? (
+                <button type="button" onClick={() => { onResetLoaded(); setContextOpen(false); }} className="self-start rounded-md border border-border px-2 py-0.5 text-[11px] text-foreground hover:bg-muted">
+                  Clear loaded text
+                </button>
+              ) : null}
+            </PopoverContent>
+          </Popover>
           <button
             type="button"
             onClick={() => (deep ? onDeep(false) : void confirmHeavy("research").then((go) => go && onDeep(true)))}

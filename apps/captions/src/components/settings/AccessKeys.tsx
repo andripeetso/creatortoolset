@@ -15,7 +15,7 @@ const LEVEL_IDS = ["review", "full"] as const;
 
 /** One key per level: a new key of a level replaces the old one (api/users.ts newApiKey). `what`: what the key reaches. */
 const LEVELS: Record<Level, { name: string; what: string }> = {
-  review: { name: "Review only", what: "Review videos and comments, and uploading a cut." },
+  review: { name: "Review only", what: "View videos and comments, and upload cuts." },
   full: { name: "Full access", what: "Workspaces, projects, pieces, chat and Review." },
 };
 
@@ -78,6 +78,7 @@ export function AccessKeysSection() {
             return (
               <ListRow
                 key={level}
+                wrap
                 title={name}
                 subtitle={what}
                 status={k ? [created, k.usedAt ? `last used ${fmtAgo(k.usedAt)}` : "not used"].filter(Boolean).join(" · ") : undefined}
@@ -92,7 +93,7 @@ export function AccessKeysSection() {
                     />
                   ) : (
                     <Button size="sm" variant="outline" disabled={busy === level} onClick={() => void create(level)}>
-                      {busy === level ? "Creating…" : "Create key"}
+                      {busy === level ? "Creating…" : level === "review" ? "Create review key" : "Create full access key"}
                     </Button>
                   )
                 }

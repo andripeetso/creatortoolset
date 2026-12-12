@@ -93,8 +93,7 @@ const PRIMARY = "min-w-28 bg-[var(--tint)] text-white hover:bg-[var(--tint)] hov
  * → connect your AI → what you want to do first (and, to press or leave, what that still needs) → how you work best (in the app, or with an AI app too), then Home. "With an AI app" gets
  * one more screen first, where Creator Toolset is installed in the AI apps on this computer. Leaving the
  * last screen saves `done`; no job to do is asked of her. Not now (the X, the footer link, Escape) hides it for this
- * browser and remembers the screen; Home's card brings it back. A click outside never closes it. Never shown on a
- * phone. The other screens (`?setup=connect`, `folders`, `own`) open alone and close with Done, and so does any path
+ * browser and remembers the screen; Home's card brings it back. A click outside never closes it. On a phone only the checklist opens. The other screens (`?setup=connect`, `folders`, `own`) open alone and close with Done, and so does any path
  * screen opened with `&alone=1` (the assistant's and a tool's Connect your AI open just that one).
  */
 export function SetupDialog() {
@@ -123,7 +122,7 @@ export function SetupDialog() {
   const { data: providers } = useCachedLoad<ProvidersView>(macApp ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
   const self = bridge?.device ?? document.documentElement.dataset.macDevice ?? null;
   const others = (providers?.devices ?? []).filter((d) => d.owner === me?.username && d.id !== self).sort((a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0));
-  // by itself only on a first sign-in (setupOpensItself); Settings → Setup and ?setup= always open it; never on a phone
+  // by itself only on a first sign-in (setupOpensItself); Settings → Setup and ?setup= always open it on a computer
   const firstRun = setupOpensItself({ logins: me?.logins, loaded, projects: projects.length });
   const open = real && !!prefs && setupOpen(view, asked, { firstRun, phone: isPhoneHub() });
   const step: SetupStep = setupStepFromParam(asked) ?? SETUP_PATH[0];
@@ -354,7 +353,7 @@ export function SetupDialog() {
             )}
             {skips && (
               <Button variant="ghost" className="text-muted-foreground" onClick={() => void next()}>
-                Skip
+                Skip for now
               </Button>
             )}
             {!side && !skips && (

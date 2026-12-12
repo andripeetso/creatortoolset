@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 // eslint-disable-next-line react-refresh/only-export-components -- the class goes on drop zones that aren't this component
 export function dropZoneClass(drag: boolean, className?: string) {
   return cn(
-    "flex w-full flex-col items-center justify-center rounded-2xl border-2 border-dashed px-8 py-14 text-center transition-colors",
+    "flex w-full flex-col items-center justify-center rounded-2xl border-2 border-dashed focus-within:ring-2 focus-within:ring-violet-500 focus-within:ring-offset-2 focus-within:ring-offset-zinc-950 px-8 py-14 text-center transition-colors",
     drag
       ? "border-violet-500 bg-violet-500/10"
       : "border-zinc-700 bg-zinc-900/50 hover:border-zinc-500",

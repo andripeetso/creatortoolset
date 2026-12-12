@@ -68,6 +68,7 @@ export function ClipPlayer({
   const [muted, setMuted] = useState(false);
   // the plain address failed: once the lighter copy is made it is asked for again, at a new address (`?r=1`) so the
   // window does not answer from what it kept of the failed one
+  const [playbackError, setPlaybackError] = useState("");
   const [plainFailed, setPlainFailed] = useState(false);
   const retry = plainFailed && copyReady(detail);
   // no server address where the server plays nothing: a clip this computer lacks then has no src (never a 409 request)
@@ -299,6 +300,7 @@ export function ClipPlayer({
     onError: () => {
       if (leave()) return;
       if (!retry) setPlainFailed(true);
+      setPlaybackError(media.current?.error?.message ?? "");
       to("failed");
     },
     onVolumeChange: () => setMuted(!!media.current?.muted),
@@ -316,7 +318,7 @@ export function ClipPlayer({
     return (
       <>
         <audio key={src} ref={bind} src={src || undefined} controls preload="auto" className="w-full" {...events} />
-        {note && <Note note={note} file={original(a, detail)} />}
+        {note && <Note note={note} file={original(a, detail)} error={playbackError} />}
         {awayNote}
         {placed}
       </>
@@ -355,7 +357,8 @@ export function ClipPlayer({
             {...events}
           />
         ) : (
-          <Suspense fallback={null}>
+          // Unmount the skin on failure so its own error dialog cannot cover the recovery actions below.
+          phase !== "failed" && <Suspense fallback={null}>
             <SkinPlayer
               key={src}
               media={bind}
@@ -363,7 +366,7 @@ export function ClipPlayer({
               poster={picture}
               // the clip's strip as preview frames over the bar (api/library thumbs.vtt)
               thumbs={a.spriteUrl ? `/api/library/media/${a.versionId}/thumbs.vtt` : undefined}
-              className={!src || phase === "failed" || awayNote ? "hidden" : "absolute inset-0 h-full w-full"}
+              className={!src || awayNote ? "hidden" : "absolute inset-0 h-full w-full"}
               {...events}
             />
           </Suspense>
@@ -377,7 +380,7 @@ export function ClipPlayer({
         )}
         {(note || awayNote) && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/65 p-6 text-center text-white">
-            {note ? <Note note={note} file={original(a, detail)} /> : awayNote}
+            {note ? <Note note={note} file={original(a, detail)} error={playbackError} /> : awayNote}
           </div>
         )}
         {/* the badge first: it is there before Sound on, which then never moves */}
@@ -495,7 +498,7 @@ function Stuck({ onTry }: { onTry: () => void }) {
   );
 }
 
-function Note({ note, file }: { note: PlayerNote; file: { href: string; name: string } }) {
+function Note({ note, file, error }: { note: PlayerNote; error: string; file: { href: string; name: string } }) {
   if (note === "unknown") return <Loader2 aria-label="Loading" className="h-6 w-6 animate-spin" />;
   if (note === "preparing")
     return (
@@ -506,13 +509,19 @@ function Note({ note, file }: { note: PlayerNote; file: { href: string; name: st
     );
   return (
     <div className="flex flex-col items-center gap-2">
-      <p className="text-sm">Can't play this format here</p>
+      <p role="status" className="text-sm">Can't play this format here</p>
       <Button size="sm" variant="secondary" asChild>
         <a href={file.href} download={file.name}>
           <Download className="h-4 w-4" />
-          Download
+          Download original
         </a>
       </Button>
+      {error && (
+        <details className="max-w-xs text-xs">
+          <summary className="cursor-pointer py-2">Playback details</summary>
+          <p className="max-h-20 overflow-auto break-words">{error}</p>
+        </details>
+      )}
     </div>
   );
 }

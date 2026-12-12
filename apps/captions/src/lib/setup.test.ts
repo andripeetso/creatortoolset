@@ -85,6 +85,12 @@ describe("the first workspace, made on setup's first press", () => {
 
 describe("setupOpen", () => {
   const fresh = { done: false, tools: null };
+  it("honours a checklist link on a phone without starting the welcome flow", () => {
+    const phone = { firstRun: true, phone: true };
+    expect(setupOpen(fresh, "check", phone)).toBe(true);
+    expect(setupOpen(fresh, null, phone)).toBe(false);
+    expect(setupOpen(fresh, "intro", phone)).toBe(false);
+  });
   it("opens by itself only on a first run that isn't finished", () => {
     expect(setupOpen(fresh, null, { firstRun: true, phone: false })).toBe(true);
     expect(setupOpen(fresh, null, { firstRun: false, phone: false })).toBe(false); // a project, or more than one login

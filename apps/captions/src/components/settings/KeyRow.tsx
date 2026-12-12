@@ -124,7 +124,7 @@ export function KeyRow({ id, name, subtitle, where, set, last4, readOnly, readOn
       <RowMenu label={`${name} actions`} items={[...usageItem, { label: "Add key", onSelect: () => setOpen(true) }]} />
     </>
   ) : (
-    <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+    <Button size="sm" variant="outline" className="max-sm:min-h-11" onClick={() => setOpen(true)}>
       Add key
     </Button>
   );
@@ -152,7 +152,7 @@ export function KeyRow({ id, name, subtitle, where, set, last4, readOnly, readOn
 
   return (
     <>
-      <ListRow id={id} title={name} subtitle={subtitle} status={status || usage ? <>{status}{usage}</> : undefined} actions={actions} />
+      <ListRow wrap id={id} title={name} subtitle={subtitle} status={status || usage ? <>{status}{usage}</> : undefined} actions={actions} />
       {service && <KeyUsageDialog service={service} name={name} open={usageOpen} onOpenChange={setUsageOpen} />}
       {budget && <BudgetDialog name={name} b={budget} open={budgetOpen} onOpenChange={setBudgetOpen} saved={() => refresh().catch(() => {})} />}
       {service && canBudget(service) && (

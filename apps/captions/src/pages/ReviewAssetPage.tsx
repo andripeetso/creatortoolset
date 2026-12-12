@@ -71,6 +71,7 @@ import {
   openInCaptionStudio,
   patchReviewAsset,
   reviewApi,
+  REVIEW_NOT_FOUND,
   reviewerName,
   setReviewerName,
   shareUrl,
@@ -164,49 +165,59 @@ export default function ReviewAssetPage() {
     : token
       ? `/api/review/s/${token}`
       : `/api/review/assets/${assetId}`;
+  return <ReviewScreen key={base} base={base} shared={!!(ptoken || token)} />;
+}
+
+function ReviewScreen({ base, shared }: { base: string; shared: boolean }) {
   const api = useMemo(() => reviewApi(base), [base]);
   const [params] = useSearchParams();
   // the video's saved view shows at once; the fetch below refreshes it (signed in: kept on this device, lib/local-cache)
   const shown = useCachedLoad<ReviewView>(base, () => api.get());
   const view = shown.data;
+  const loaded = !!view;
   const setView = shown.set;
   const { refresh: refreshShown } = shown;
-  const [loadError, setLoadError] = useState("");
+  const [retrying, setRetrying] = useState(false);
   // a version picked here wins until the link itself changes
   const [picked, setPicked] = useState<{ n: number; search: string } | null>(null);
   const pickedN = picked?.search === params.toString() ? picked.n : Number(params.get("v")) || null;
   // the words being typed stay through a switch of version (the screen below is made again per version), not onto another video
   const [typed, setTyped] = useState({ base, text: "" });
 
-  const load = useCallback(
-    () =>
-      refreshShown()
-        .then(() => setLoadError(""))
-        .catch((e: Error) => setLoadError(e.message)),
-    [refreshShown],
-  );
+  // The cache reports the first request and each refresh through the same error state.
+  const load = useCallback(() => refreshShown().catch(() => {}), [refreshShown]);
   useEffect(() => {
     // the first load is the hook's. Signed in, change notices keep it live (lib/local-cache); a link opened without
     // this server's stream (a share link's reviewer) asks again every 5 s while shown
-    if (!token && !ptoken) return;
+    if (!shared || !loaded) return;
     const t = window.setInterval(() => {
       if (document.visibilityState === "visible") void load();
     }, 5000);
     return () => window.clearInterval(t);
-  }, [load, token, ptoken]);
+  }, [load, shared, loaded]);
 
   if (!view) {
+    const missing = shown.error === REVIEW_NOT_FOUND;
     return (
-      <div className="flex h-dvh items-center justify-center bg-zinc-950 px-6 text-center text-sm text-zinc-400">
-        {loadError ? (
-          <p>
-            {token || ptoken ? "This review link is turned off or not found. Ask the person who shared it for a new link." : loadError}
-            <br />
-            <Link to="/" className="mt-3 inline-block text-violet-400 hover:underline">
-              Creator Toolset
-            </Link>
-          </p>
-        ) : null}
+      <div className="flex h-dvh flex-col items-center justify-center gap-3 bg-zinc-950 px-6 text-center text-sm text-zinc-300">
+        <p role="status" className="max-w-sm">
+          {!shown.error || retrying ? "Loading review…" : missing
+            ? shared ? "This review link is turned off or not found. Ask the person who shared it for a new link." : REVIEW_NOT_FOUND
+            : "The review didn’t load. Check your connection and try again."}
+        </p>
+        {shown.error && !retrying && (
+          <>
+            {!missing && (
+              <button type="button" className="rounded-md bg-violet-600 px-4 py-3 text-white" onClick={() => {
+                setRetrying(true);
+                void load().finally(() => setRetrying(false));
+              }}>
+                Try again
+              </button>
+            )}
+            <Link to="/" className="py-3 text-violet-400 hover:underline">Creator Toolset</Link>
+          </>
+        )}
       </div>
     );
   }

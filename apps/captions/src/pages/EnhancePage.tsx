@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
 import {
   ArrowLeft,
   AudioLines,
@@ -290,6 +290,13 @@ function SessionView({
   const [mix, setMix] = useState(session.mix ?? 1);
   // Edit enhancement: the engines and "Enhance again", folded away until asked for
   const [editing, setEditing] = useState(false);
+  const needsKey = session.status === "needs_key";
+  const [starting, setStarting] = useState(false);
+  const queued = retryPasses(session, engine, second);
+  // Keep both passes of a waiting run when possible. Show the new choice before starting with a different key.
+  const keepQueued = !editing && needsKey && avail && queued.every((pass) => !pass || !lockReason(pass, avail));
+  const [firstPass, nextPass] = keepQueued ? queued : [engine, second] as const;
+  const canStart = !!avail && !lockReason(firstPass, avail) && (!nextPass || !lockReason(nextPass, avail));
   const [mixOf, setMixOf] = useState(session.id);
   if (mixOf !== session.id) {
     setMixOf(session.id);
@@ -313,13 +320,16 @@ function SessionView({
 
   // a running job's progress arrives as change notices (the page's useCachedLoad)
   const retry = async () => {
+    if (starting) return;
+    setStarting(true);
     setError(null);
     try {
-      const [e, then] = retryPasses(session, engine, second);
-      onChange(await runEnhance(session.id, e, then));
+      onChange(await runEnhance(session.id, firstPass, nextPass));
       setEditing(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -388,8 +398,9 @@ function SessionView({
         <div className="-mt-2 mb-4 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-3">
           <EnginePicker compact avail={avail} value={engine} onChange={setEngine} then={then} onThen={setThen} />
           <button
+            disabled={starting || !canStart}
             onClick={retry}
-            className="mt-3 flex items-center gap-1.5 rounded-md bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
+            className="mt-3 flex disabled:opacity-50 items-center gap-1.5 rounded-md bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
           >
             <AudioLines className="h-3 w-3" /> {session.hasEnhanced ? "Enhance again" : "Enhance"} with{" "}
             {chainLabel({ engine, chain: second ? [engine, second] : [engine] })}
@@ -430,13 +441,25 @@ function SessionView({
         </div>
       )}
 
-      {(session.status === "error" || session.status === "needs_key") && (
+      {needsKey && editable ? (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800 px-3 py-2.5 text-xs">
+          <span>{canStart ? "Ready to enhance" : session.error || "Needs an audio cleanup key"}</span>
+          {canStart ? (
+            <button type="button" className="rounded-md bg-violet-600 px-3 py-2 font-medium text-white" disabled={starting} onClick={retry}>
+              {starting ? "Starting…" : `Start with ${chainLabel({ engine: firstPass, chain: nextPass ? [firstPass, nextPass] : [firstPass] })}`}
+            </button>
+          ) : (
+            <Link className="inline-flex items-center rounded-md border border-zinc-700 px-3 py-2 font-medium max-sm:min-h-11" to="/settings/keys">Add key</Link>
+          )}
+        </div>
+      ) : (session.status === "error" || needsKey) && (
         <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5">
           <span className="min-w-0 text-xs text-red-300">
             {session.error || "Enhancement failed"}
           </span>
           {editable && (
             <button
+              disabled={starting}
               onClick={retry}
               className="flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
             >
@@ -454,6 +477,7 @@ function SessionView({
               Enhancement stopped
             </span>
             <button
+              disabled={starting}
               onClick={retry}
               className="flex shrink-0 items-center gap-1.5 rounded-md bg-violet-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
             >
@@ -512,11 +536,19 @@ export default function EnhancePage() {
   // underneath, and again when a key, a computer or an AI changes (this window's own Settings included)
   const { data: avail } = useCachedLoad<EnhanceAvailability>("enhance/availability", getAvailability, AVAILABILITY_LIVE);
   // the last ones picked, if still offered; else the server's default
-  const pickEngine = (a: EnhanceAvailability): Engine => offered(a).find((e) => e.key === saved(ENGINE_KEY))?.key ?? a.default;
+  const pickEngine = (a: EnhanceAvailability): Engine => {
+    const choices = offered(a);
+    const preferred = saved(ENGINE_KEY);
+    return choices.find((e) => e.key === preferred)?.key
+      ?? choices.find((e) => e.key === a.default)?.key
+      ?? choices[0]?.key
+      ?? a.default;
+  };
   const pickThen = (a: EnhanceAvailability): Engine | null => (a.admin ? (offered(a).find((e) => e.key === saved(THEN_KEY))?.key ?? null) : null);
   const [engine, setEngine] = useState<Engine>(() => (avail ? pickEngine(avail) : "nvidia"));
   const [then, setThen] = useState<Engine | null>(() => (avail ? pickThen(avail) : null));
   const second = avail?.admin && then !== engine ? then : null;
+  const noEngine = !!avail && !offered(avail).length;
   const picked = useRef(!!avail);
   useEffect(() => {
     if (!avail) return;
@@ -527,7 +559,7 @@ export default function EnhancePage() {
       setThen(pickThen(avail));
     } else {
       // a newer answer only replaces a pick that is no longer offered
-      setEngine((cur) => (offered(avail).some((e) => e.key === cur) ? cur : avail.default));
+      setEngine((cur) => (offered(avail).some((e) => e.key === cur) ? cur : pickEngine(avail)));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [avail]);
@@ -609,6 +641,12 @@ export default function EnhancePage() {
               <>
             <div className="mb-3">
               <EnginePicker avail={avail} value={engine} onChange={setEngine} then={then} onThen={setThen} />
+              {noEngine && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 px-3 py-2 text-sm">
+                  <span>Add an NVIDIA or ElevenLabs key to start enhancement.</span>
+                  <Link to="/settings/keys" className="inline-flex items-center rounded-md bg-violet-600 px-3 py-2 font-medium text-white max-sm:min-h-11">Add key</Link>
+                </div>
+              )}
             </div>
             <label
               onDragOver={(e) => {
@@ -631,15 +669,16 @@ export default function EnhancePage() {
               ) : (
                 <>
                   <DropZoneText
-                    title="Drop an audio or video file, or click to upload"
-                    hint="Enhancement starts on upload"
+                    title="Choose audio or video"
+                    hint={noEngine ? "Upload now and start after setup" : avail ? "Enhancement starts on upload" : "Checking available engines…"}
                   />
                 </>
               )}
               <input
                 type="file"
                 accept="audio/*,video/*,.mkv,.mov,.mp4,.webm,.m4v,.mp3,.wav,.m4a,.aac,.flac,.ogg"
-                className="hidden"
+                aria-label="Choose audio or video"
+                className="sr-only"
                 disabled={uploadPct !== null}
                 onChange={(e) => {
                   const f = e.target.files?.[0];

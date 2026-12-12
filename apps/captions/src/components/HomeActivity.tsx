@@ -530,8 +530,8 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
           aria-label={label}
           className={
             showExportPill
-              ? "relative flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-muted-foreground outline-none hover:bg-accent hover:text-foreground data-[state=open]:bg-accent sm:rounded-full sm:border sm:border-border sm:px-2.5 sm:py-1"
-              : "relative rounded-lg p-2 text-muted-foreground outline-none hover:bg-accent hover:text-foreground data-[state=open]:bg-accent"
+              ? "relative flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-muted-foreground sm:min-h-0 sm:min-w-0 outline-none hover:bg-accent hover:text-foreground data-[state=open]:bg-accent sm:rounded-full sm:border sm:border-border sm:px-2.5 sm:py-1"
+              : "relative rounded-lg p-2 text-muted-foreground outline-none max-sm:p-3.5 hover:bg-accent hover:text-foreground data-[state=open]:bg-accent"
           }
         >
           {showExportPill ? (

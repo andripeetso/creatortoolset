@@ -183,15 +183,15 @@ function UsageLimits() {
     <>
       <Row
         id="auto-resume-limited"
-        title="Auto-resume"
-        description="A chat stopped by a usage limit resumes when the limit resets."
-        control={<Switch checked={prefs.autoResume !== false} aria-label="Auto-resume" onCheckedChange={(on) => putPref({ autoResume: on })} />}
+        title="Resume replies"
+        description="Continue the reply when the usage limit resets."
+        control={<Switch checked={prefs.autoResume !== false} aria-label="Resume replies" onCheckedChange={(on) => putPref({ autoResume: on })} />}
       />
       <Row
         id="snooze-limited"
-        title="Limit snooze"
-        description="A chat stopped by a usage limit is snoozed until the limit resets."
-        control={<Switch checked={prefs.snoozeLimited === true} aria-label="Limit snooze" onCheckedChange={(on) => putPref({ snoozeLimited: on })} />}
+        title="Snooze chats"
+        description="Move affected chats to Snoozed until the usage limit resets."
+        control={<Switch checked={prefs.snoozeLimited === true} aria-label="Snooze chats" onCheckedChange={(on) => putPref({ snoozeLimited: on })} />}
       />
     </>
   );

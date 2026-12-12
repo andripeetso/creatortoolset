@@ -230,7 +230,7 @@ export function setReviewerName(name: string) {
 
 // ---------- requests ----------
 
-async function call<T>(url: string, init?: RequestInit): Promise<T> {
+async function call<T>(url: string, init?: RequestInit, missing?: string): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -240,6 +240,7 @@ async function call<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   const j = await res.json().catch(() => null);
+  if (missing && (res.status === 404 || res.status === 410)) throw new Error(missing);
   if (!res.ok) throw new Error(j?.error || `Request failed (${res.status})`);
   return j as T;
 }
@@ -558,10 +559,12 @@ export const clearEarlierVersions = (assetId: string, n: number) =>
 export const openInCaptionStudio = (assetId: string, n: number) =>
   call<{ projectId: string }>(`/api/review/assets/${assetId}/v/${n}/captions`, send("POST"));
 
+export const REVIEW_NOT_FOUND = "Review not found";
+
 /** Everything the review page does, for the owner or a share link. */
 export function reviewApi(base: string) {
   return {
-    get: () => call<ReviewView>(base),
+    get: () => call<ReviewView>(base, undefined, REVIEW_NOT_FOUND),
     media: (v: FileRef, file: "play" | "thumb" | "sprite" | "download") => mediaUrl(base, v, file),
     stem: (v: FileRef, file: string) => mediaUrl(base, v, `stems/${file}`),
     /** The version's timeline (tracks, clips, markers), or 404 when it has none. */

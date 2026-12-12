@@ -183,9 +183,9 @@ function WordsSection({ view, save }: { view: VoiceView; save: Save }) {
           description="Misheard spellings, separated by commas."
           status={missing ? <Status tone="attention">{missing}</Status> : undefined}
           control={
-            <div className="flex items-center gap-2">
-              <Input aria-label="Sounds like" value={like} onChange={(e) => setLike(e.target.value)} className="w-56" />
-              <Button size="sm" variant="outline" onClick={() => void add()}>
+            <div className="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full">
+              <Input aria-label="Sounds like" value={like} onChange={(e) => setLike(e.target.value)} className="min-w-0 sm:w-56" />
+              <Button size="sm" variant="outline" className="max-sm:min-h-11" onClick={() => void add()}>
                 Add word
               </Button>
             </div>

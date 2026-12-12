@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Button } from "@/components/ui/button";
 import { useMe } from "@/lib/auth";
 import { showAssistantNotice, useAssistant } from "@/lib/assistant";
-import { openSetupAt, toolForPath, useSetup, useSetupLive, useSetupShown, useWorkTalk } from "@/lib/setup";
+import { toolForPath, useSetup, useSetupLive, useSetupShown, useWorkTalk } from "@/lib/setup";
 import { ToolNeeds } from "./ToolNeeds";
 
 /** The text the chat path copies (8.2): the same request the assistant's chip sends. */
@@ -64,7 +64,7 @@ export function FirstOpen() {
 
   const fullSetup = () => {
     close();
-    navigate("/settings/setup");
+    navigate("/?setup=check&alone=1");
   };
   const askAssistant = () => {
     const needs = needNames(r.missing);
@@ -74,10 +74,6 @@ export function FirstOpen() {
     });
     close();
   };
-  const connectAi = () => {
-    close();
-    openSetupAt("agents", true);
-  };
 
   return (
     <>
@@ -85,7 +81,7 @@ export function FirstOpen() {
         <DialogContent className="max-h-[min(760px,calc(100dvh-2rem))] w-[min(720px,calc(100vw-2rem))] max-w-none overflow-y-auto sm:max-w-none">
           <DialogTitle>{TOOL_NAMES[shown]}</DialogTitle>
           {notReady ? (
-            <DialogDescription>{`Some of what ${TOOL_NAMES[shown]} needs is not set up.`}</DialogDescription>
+            <DialogDescription className="sr-only">Setup checklist</DialogDescription>
           ) : (
             <DialogDescription>These are optional.</DialogDescription>
           )}
@@ -105,13 +101,9 @@ export function FirstOpen() {
             {notReady ? (
               <>
                 <Button size="sm" variant="ghost" onClick={close}>Close</Button>
-                <Button size="sm" variant="outline" onClick={fullSetup}>Open full setup</Button>
-                {talk !== "chat" && (
-                  connected ? (
-                    <Button size="sm" variant="outline" onClick={askAssistant}>Ask the assistant</Button>
-                  ) : (
-                    <Button size="sm" variant="outline" onClick={connectAi}>Connect your AI</Button>
-                  )
+                <Button size="sm" variant="outline" onClick={fullSetup}>Open setup checklist</Button>
+                {talk !== "chat" && connected && (
+                  <Button size="sm" variant="outline" onClick={askAssistant}>Ask the assistant</Button>
                 )}
               </>
             ) : (

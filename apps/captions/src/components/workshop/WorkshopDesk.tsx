@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Columns2, Maximize2, Rows2, X } from "lucide-react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { DeskIsland } from "./DeskIsland";
 import {
@@ -57,9 +58,8 @@ export function DeskControls({
     overIdRef.current = id;
     setOverId(id);
   };
-  // wraps on a phone: the chips in the bar's action row must not set the row's width (408 px on a 390 px screen)
-  return (
-    <div className="flex max-w-full flex-wrap items-center gap-1 sm:flex-nowrap">
+  const controls = (
+    <div className="flex max-w-full flex-wrap items-center gap-1">
       <button type="button" className={btn(layout.geometry === "stacked" && !layout.focus)} onClick={() => onChange((d) => setGeometry(d, "stacked"))} aria-pressed={layout.geometry === "stacked" && !layout.focus}>
         <Rows2 className="mr-1 inline h-3 w-3" /> Stacked
       </button>
@@ -69,7 +69,7 @@ export function DeskControls({
       <button type="button" className={btn(focused)} onClick={() => onChange((d) => enterFocus(d, "writing"))} aria-pressed={focused} title="Writing only (Esc)">
         <Maximize2 className="mr-1 inline h-3 w-3" /> Focus
       </button>
-      <span className="mx-0.5 h-4 w-px bg-border" />
+      <span className="mx-0.5 hidden h-4 w-px bg-border 2xl:block" />
       <div
         className="flex flex-wrap items-center gap-1 sm:flex-nowrap"
         onDragOver={(e) => {
@@ -161,6 +161,17 @@ export function DeskControls({
         ) : null}
       </div>
     </div>
+  );
+  return (
+    <>
+      <div className="hidden 2xl:block">{controls}</div>
+      <Popover>
+        <PopoverTrigger asChild>
+          <button type="button" className={`${btn(false)} 2xl:hidden`}><Rows2 className="mr-1 size-3" /> Layout</button>
+        </PopoverTrigger>
+        <PopoverContent align="end" className="w-fit max-w-72 p-2">{controls}</PopoverContent>
+      </Popover>
+    </>
   );
 }
 
@@ -320,7 +331,7 @@ function Split({
       nodes.push(<ResizableHandle key={`h-${panelId}`} withHandle className={HANDLE} />);
     }
     nodes.push(
-      <ResizablePanel key={panelId} id={panelId} minSize="16%" className="h-full min-h-0 min-w-0">
+      <ResizablePanel key={panelId} id={panelId} minSize={kind === "stack-v" && panelId === "cowork" ? "280px" : "16%"} className="h-full min-h-0 min-w-0">
         {child}
       </ResizablePanel>,
     );

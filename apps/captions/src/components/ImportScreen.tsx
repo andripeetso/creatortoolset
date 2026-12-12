@@ -467,14 +467,15 @@ export function ImportScreen() {
         className={dropZoneClass(drag, "w-[560px] max-w-[90%] shrink-0 cursor-pointer")}
       >
         <DropZoneText
-          title="Drop videos here, or click to browse"
+          title="Choose videos or drop them here"
           hint="MP4 · WebM · MOV"
         />
         <input
           type="file"
           multiple
           accept="video/*,.mkv,.mov,.mp4,.webm,.m4v"
-          className="hidden"
+          aria-label="Choose videos"
+          className="sr-only"
           onChange={(e) => {
             const files = Array.from(e.target.files ?? []);
             e.target.value = "";

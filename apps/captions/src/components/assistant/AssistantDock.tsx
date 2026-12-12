@@ -1124,7 +1124,7 @@ export function AssistantDock() {
             // which corner it is in, for what else stands in the corners (a toast keeps clear of it, index.css)
             data-corner={corner}
             className={cn(
-              "group pointer-events-auto fixed z-[55] size-14 touch-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+              "group pointer-events-auto fixed z-[45] size-14 touch-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] focus-visible:ring-offset-2 focus-visible:ring-offset-background",
               "motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-50 motion-safe:duration-300",
               BUBBLE_AT[corner],
             )}
@@ -1346,12 +1346,12 @@ export function AssistantDock() {
       data-corner={chatMode ? "chats" : place.mode === "dock" ? "dock" : place.corner}
       data-chat-panel={chatMode || undefined}
       className={cn(
-        // above page dialogs (z-50, Settings among them), under confirms (z-[60], alert-dialog.tsx)
-        "pointer-events-auto fixed z-[55] flex overflow-hidden bg-popover text-popover-foreground",
+        // Page dialogs and sheets sit above the assistant.
+        "pointer-events-auto fixed z-[45] flex overflow-hidden bg-popover text-popover-foreground",
         chatMode ? "flex-row" : "flex-col",
         // in chat mode the chats are part of the window: a dialog (z-50) stands over them as it does over the page
         chatMode
-          ? cn("inset-y-0 left-0 z-[45]", !layout.full && "border-r")
+          ? cn("inset-y-0 left-0", !layout.full && "border-r")
           : place.mode === "dock"
           ? "inset-y-0 right-0 border-l shadow-2xl"
           : cn("h-[min(600px,calc(100dvh-6rem))] w-[min(400px,calc(100vw-2rem))] rounded-2xl border shadow-2xl shadow-black/30", AT[place.corner], ORIGIN[place.corner]),
