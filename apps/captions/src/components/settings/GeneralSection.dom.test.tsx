@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_WORK_PREFS, type WorkPrefs } from "@contracts/work-prefs";
 import { useWorkPrefs } from "@/lib/setup";
-import { GeneralSection } from "./GeneralSection";
+import { AssistantSection, GeneralSection } from "./GeneralSection";
 
 let root: Root | null = null;
 let host: HTMLDivElement | null = null;
@@ -49,6 +49,26 @@ afterEach(async () => {
   host = null;
   useWorkPrefs.setState({ prefs: null });
   vi.unstubAllGlobals();
+});
+
+it("edits usage limits under Assistant and keeps editing preferences under General on Mac", async () => {
+  document.documentElement.dataset.macThisMac = "1";
+  try {
+    await act(async () => root!.render(<MemoryRouter><GeneralSection /></MemoryRouter>));
+    expect(host!.querySelector('[data-settings-row="always-materialize"]')).toBeTruthy();
+    expect(host!.querySelector('[data-settings-row="mac-permissions"]')).toBeNull();
+
+    await act(async () => root!.render(<MemoryRouter><AssistantSection /></MemoryRouter>));
+    expect(host!.querySelector('[data-settings-row="mac-permissions"]')).toBeTruthy();
+    expect(host!.querySelector('[data-settings-row="always-materialize"]')).toBeNull();
+    const toggle = host!.querySelector<HTMLButtonElement>('[aria-label="Snooze chats"]')!;
+    const enabled = toggle.getAttribute("aria-checked") !== "true";
+    await act(async () => toggle.click());
+    expect(putBodies).toEqual([{ snoozeLimited: enabled }]);
+    expect(toggle.getAttribute("aria-checked")).toBe(String(enabled));
+  } finally {
+    delete document.documentElement.dataset.macThisMac;
+  }
 });
 
 describe("GeneralSection timelineMode toggle", () => {

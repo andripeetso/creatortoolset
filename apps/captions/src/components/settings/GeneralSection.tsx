@@ -28,10 +28,17 @@ const size = (bytes: number) =>
 
 /** Settings → General: the switches that have a reader, and this computer's saved lists. */
 export function GeneralSection() {
-  const mac = useThisMac(hasThisMac());
+  const desktop = hasThisMac();
+  const mac = useThisMac(desktop);
+  useEffect(() => void useWorkPrefs.getState().load(), []);
   return (
     <>
-      <Working />
+      <Working desktop={desktop} />
+      {desktop && (
+        <Section title="Setup">
+          <Card><SetupRows /></Card>
+        </Section>
+      )}
       <ScreenRecording mac={canRecordScreen() ? mac : null} />
       <ThisComputer version={mac?.version} />
     </>
@@ -59,7 +66,7 @@ function SetupRows() {
       <Row
         id="setup-reminders"
         title="Setup reminders"
-        description="Shows the Home card and the chat's list while a tool still needs something."
+        description={hasThisMac() ? "Show unfinished setup tasks on Home and in chat." : "Shows the Home card and the chat's list while a tool still needs something."}
         control={<Switch checked={!off.includes("*") && until <= Date.now()} aria-label="Setup reminders" onCheckedChange={(on) => void markSave(hideReminders(on ? [] : ["*"]))} />}
       />
     </>
@@ -67,16 +74,17 @@ function SetupRows() {
 }
 
 /** Switches that already have a reader where they are used (lib/settings.ts). Read at mount; they save at once. */
-function Working() {
+function Working({ desktop }: { desktop: boolean }) {
   const [confirm, setConfirm] = useState(storedConfirmDeletes);
   const [bars, setBars] = useState(storedStatusBars);
   return (
-    <Section title="Working">
+    <Section title={desktop ? "Editing" : "Working"}>
       <Card>
         <Row
           id="confirm-deletes"
           title="Confirm deletes"
-          description="Moving to the trash and deleting a comment are confirmed; a permanent delete always is."
+          tip={desktop ? "Permanent deletions always require confirmation." : undefined}
+          description={desktop ? "Ask before moving items to the trash or deleting comments." : "Moving to the trash and deleting a comment are confirmed; a permanent delete always is."}
           control={
             <Switch
               checked={confirm}
@@ -91,6 +99,7 @@ function Working() {
         <Row
           id="status-colours"
           title="Workshop status colours"
+          description={desktop ? "Show a colour bar beside each project in Content Workshop." : undefined}
           control={
             <Switch
               checked={bars}
@@ -102,27 +111,38 @@ function Working() {
             />
           }
         />
-        <AskFit />
-        <CommandApprovals />
+        {!desktop && <><AskFit /><CommandApprovals /></>}
         <TimelineMode />
-        <UsageLimits />
-        <SetupRows />
+        {!desktop && <><UsageLimits /><SetupRows /></>}
       </Card>
     </Section>
+  );
+}
+
+/** In the Mac app, approvals and limits belong to the assistant, across all workspaces. */
+export function AssistantSection() {
+  useEffect(() => void useWorkPrefs.getState().load(), []);
+  return (
+    <>
+      <Section title="Permissions">
+        <Card><CommandApprovals /><AskFit /></Card>
+      </Section>
+      <Section title="Usage limits">
+        <Card><UsageLimits /></Card>
+      </Section>
+    </>
   );
 }
 
 /** The assistant asks when dropped footage doesn't seem to fit the open workspace (work-prefs askFit; its "Don't ask again" turns it off). */
 function AskFit() {
   const prefs = useWorkPrefs((s) => s.prefs);
-  // read each time the page opens: the chat's "Don't ask again" may have turned it off meanwhile
-  useEffect(() => void useWorkPrefs.getState().load(), []);
   if (!prefs) return null;
   return (
     <Row
       id="ask-fit"
       title="Footage workspace prompt"
-      description="The assistant asks when dropped footage does not fit the open workspace."
+      description={hasThisMac() ? "Ask before adding footage that may belong to another workspace." : "The assistant asks when dropped footage does not fit the open workspace."}
       control={<Switch checked={prefs.askFit !== false} aria-label="Footage workspace prompt" onCheckedChange={(on) => putPref({ askFit: on })} />}
     />
   );
@@ -142,7 +162,7 @@ function CommandApprovals() {
     <Row
       id="mac-permissions"
       title="Command approvals"
-      description="Controls when the assistant asks before running commands or changing files on the computer."
+      description={hasThisMac() ? "Choose when to ask before running commands or changing files." : "Controls when the assistant asks before running commands or changing files on the computer."}
       control={
         <SettingsSelect
           label="Command approvals"
@@ -163,7 +183,7 @@ function TimelineMode() {
     <Row
       id="always-materialize"
       title="Always build editable timeline"
-      description="After an AI edit finishes in Review, automatically run a second pass to split it into full Editor tracks. Off splits only when you click Open in Editor."
+      description={hasThisMac() ? "Prepare tracks as soon as an AI edit finishes in Review." : "After an AI edit finishes in Review, automatically run a second pass to split it into full Editor tracks. Off splits only when you click Open in Editor."}
       control={
         <Switch
           checked={prefs.timelineMode === "always_materialize"}
@@ -235,14 +255,14 @@ export function ThisComputer({ version }: { version?: string }) {
   };
 
   return (
-    <Section title="Creator Toolset">
+    <Section title={hasThisMac() ? "About" : "Creator Toolset"}>
       <Card>
         {version && <Row id="app-version" title="Version" status={`Creator Toolset ${version}`} />}
         <Reports />
         <Row
           id="saved-lists"
           title="Cache"
-          description="Lists saved on this computer so screens open at once."
+          description={hasThisMac() ? "Saved lists help screens open faster." : "Lists saved on this computer so screens open at once."}
           status={size(usage.bytes)}
           control={
             <Button size="sm" variant="outline" onClick={clear} disabled={usage.items === 0}>

@@ -17,7 +17,7 @@ import { WorkspaceDetailsSection } from "./WorkspaceDetailsSection";
 import { MediaLibrarySection } from "./MediaLibrarySection";
 import { SoundEffectsSection } from "./SoundEffectsSection";
 import { ServersSection } from "./ServersSection";
-import { GeneralSection } from "./GeneralSection";
+import { AssistantSection, GeneralSection } from "./GeneralSection";
 import { ToolsSection } from "./ToolsSection";
 import { VoiceSection } from "./VoiceSection";
 import { DictationSection } from "./DictationSettings";
@@ -31,6 +31,7 @@ type PageBody = ComponentType<{ sub?: string }>;
 
 export const PAGE_BODIES: Record<SettingsPageId, PageBody> = {
   general: GeneralSection,
+  assistant: AssistantSection,
   appearance: AppearanceSection,
   tools: ToolsSection,
   folders: FoldersSection,

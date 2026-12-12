@@ -2,7 +2,7 @@ import "./provider-settings.css";
 import { groupComputers } from "./computers-group";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
-import { ArrowUpRight, Monitor, Plus, RefreshCw } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Monitor, Plus, RefreshCw } from "lucide-react";
 import {
   addInstanceTo,
   JOBS,
@@ -33,10 +33,12 @@ import { JobAiPicker } from "./JobAiPicker";
 import { ProviderDetail } from "./ProviderDetail";
 import { ProviderInstanceCard, providerStatus, withInstance, type ProviderStatus } from "./ProviderInstanceCard";
 import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, useLocalAi } from "./AiSetup";
+import { hasThisMac } from "./ThisMacSection";
 import { LocalModelRow } from "./LocalModelRow";
 import { YourPlan } from "./UsageSection";
 import { ownKeySet, useMyKeys } from "./MyKeysSection";
 import { InUse } from "./kit-controls";
+import { PageAction } from "./page-action";
 import { Card, EmptyRow, ErrorRow, LoadingRow, Row, Section, markSave, saveFailed, Status, StatusDot } from "./ui";
 import type { SearchRowId } from "./search";
 
@@ -80,6 +82,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const me = useAuth((s) => s.me);
   const team = useAuth((s) => hasTeam(s.kind));
   const isAdmin = me?.role === "admin";
+  const desktop = hasThisMac();
   const providers = useProviders();
   // their own Anthropic key (never the server's): once added, a job can be switched to it in AI by job
   const { data: myKeys } = useMyKeys();
@@ -104,6 +107,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     if (first && (isAdmin || view.own)) setAdding({ computer: first.id });
     setParams((p) => (p.delete("add"), p), { replace: true });
   }, [params, setParams, view, me, isAdmin]);
+  const [readingStatus, setReadingStatus] = useState(false);
   const [checking, setChecking] = useState<string | null>(null);
   const saveQueue = useRef(Promise.resolve());
   const [refreshingModels, setRefreshingModels] = useState<string | null>(null);
@@ -665,6 +669,219 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     if (sub) navigate("/settings/providers");
   };
 
+  const providerRow = (inst: ProviderInstance) => {
+    const status = statusOf(inst);
+    const model = editing && effectiveSelection(editing, inst, modelsOf(view, inst)).model;
+    return (
+      <ProviderInstanceCard
+        key={inst.id}
+        inst={inst}
+        desktop={desktop}
+        tested={checkOf(inst)?.ok}
+        status={status}
+        checking={checking === `${scope}:${inst.id}`}
+        version={shortVersion(reportOf(inst)?.drivers.find((d) => d.driver === inst.driver)?.version)}
+        selected={detailInst?.id === inst.id}
+        isDefault={editing?.default.instance === inst.id}
+        model={model ? modelDisplayName(model, modelInfoOf(view, inst).find((m) => m.id === model)) : "Tool default"}
+        href={detailOpen(inst)}
+        action={status.action === "install" && canInstall(inst.driver, deviceOf(inst)) ? installButton(inst) : undefined}
+        onToggle={onDevice(inst) ? (on) => patch(inst, { enabled: on }) : undefined}
+      />
+    );
+  };
+
+  const editor = (
+    <div className="provider-editor" key={detailInst?.id ?? tabDevice?.id}>
+      {detailInst && editing && detailStatus ? (
+        <ProviderDetail
+          inst={detailInst}
+          status={detailStatus}
+          check={checkOf(detailInst)}
+          checking={checking === `${scope}:${detailInst.id}`}
+          canTest={!!devices.find((d) => d.id === deviceOf(detailInst))?.online && checking === null && !pending}
+          models={modelsOf(view, detailInst)}
+          modelInfo={modelInfoOf(view, detailInst)}
+          selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
+          isDefault={editing.default.instance === detailInst.id}
+          onMakeDefault={onDevice(detailInst) && detailInst.enabled ? () => {
+            const selection = effectiveSelection(editing, detailInst, modelsOf(view, detailInst));
+            makeDefault({ instance: detailInst.id, ...selection });
+          } : undefined}
+          signedIn={driverForAccount(reportOf(detailInst), detailInst)?.signedIn}
+          computer={devices.find((d) => d.id === detailInst.device)?.name}
+          version={shortVersion(reportOf(detailInst)?.drivers.find((d) => d.driver === detailInst.driver)?.version)}
+          computers={!onDevice(detailInst) ? devices.map((d) => ({ id: d.id, name: d.name })) : undefined}
+          computerNote={!onDevice(detailInst) && deviceOf(detailInst) ? "Computer removed" : undefined}
+          backTo={desktop ? undefined : "/settings/providers"}
+          onChange={(p) => patch(detailInst, p)}
+          onTest={() => void runCheck(detailInst)}
+          onRefreshModels={onDevice(detailInst) ? () => void refreshModels(detailInst) : undefined}
+          refreshingModels={refreshingModels === `${scope}:${detailInst.id}`}
+          onSignIn={startSignIn ? () => startSignIn(detailInst) : undefined}
+          signingIn={signInBusy === detailInst.id}
+          install={detailStatus.action === "install" && canInstall(detailInst.driver, deviceOf(detailInst)) ? installButton(detailInst) : undefined}
+          onMove={onDevice(detailInst) ? undefined : (id) => patch(detailInst, { device: id })}
+          onRemove={() => remove(detailInst)}
+          onDeleteProgram={localHere && onThisMac(detailInst.device) && detailInst.driver === "antigravity" && reportOf(detailInst)?.drivers.find((d) => d.driver === "antigravity")?.installed ? () => void deleteProgram() : undefined}
+        />
+      ) : (
+        <div className="space-y-3 p-6 text-sm text-muted-foreground">
+          <p>{sub ? "Provider not found" : `No providers added on ${tabDevice?.name ?? "this computer"}.`}</p>
+          {sub && <Button asChild size="sm" variant="outline"><Link to="/settings/providers">Back</Link></Button>}
+        </div>
+      )}
+    </div>
+  );
+  const fallbacks = (
+    <>
+      <LocalModelRow />
+      {view.teamAi && (
+        <div>
+          <Card>
+            <TeamBudgetRow team={view.teamAi} description="Used when no AI provider can run." />
+          </Card>
+        </div>
+      )}
+    </>
+  );
+  const jobs = (
+    <>
+      {shown && shown.instances.length > 0 && (
+        <div>
+          <Section id="tool-ai" title={desktop ? "Job assignments" : "AI by job"}>
+            <Card>
+              <PickRow
+                id="default-ai"
+                title="Default"
+                sel={shown.default}
+                set={shown}
+                disabled={!editing}
+                listModels={(i) => modelsOf(view, i)}
+                listModelInfo={(i) => modelInfoOf(view, i)}
+                checkOf={lastCheck}
+                deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
+                onChange={(v) => v && makeDefault(v)}
+              />
+              {JOBS.map((j) => (
+                <PickRow
+                  key={j.id}
+                  title={j.label}
+                  recommend={j.recommend}
+                  sel={shown.jobs[j.id]}
+                  fallback={shown.default}
+                  set={shown}
+                  ownKey={
+                    // once they added their own key, and never Content Workshop, which has no API-key path
+                    editing && ownAnthropicKey && j.id !== "workshop"
+                      ? { on: toOwn && !!editing.keyJobs?.includes(j.id), pick: () => void saveMine({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
+                      : undefined
+                  }
+                  disabled={!editing}
+                  listModels={(i) => modelsOf(view, i)}
+                  listModelInfo={(i) => modelInfoOf(view, i)}
+                  checkOf={lastCheck}
+                  deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
+                  onChange={(v) => {
+                    if (!editing) return;
+                    const jobs = { ...editing.jobs };
+                    if (v) jobs[j.id] = v;
+                    else delete jobs[j.id];
+                    // a pick of a connected AI (or Default) takes the job off the person's own key
+                    void save({ ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== j.id) });
+                  }}
+                />
+              ))}
+            </Card>
+          </Section>
+        </div>
+      )}
+    </>
+  );
+  const usage = (
+    <div>
+      <Section
+        id="usage-page"
+        title={desktop ? "Plan and usage" : "Usage"}
+        action={
+          <Button size="xs" variant="ghost" asChild>
+            <Link to="/usage">
+              {desktop ? "Open usage" : "Open"} <ArrowUpRight className="size-3" />
+            </Link>
+          </Button>
+        }
+      >
+        <Card>
+          <YourPlan />
+        </Card>
+      </Section>
+    </div>
+  );
+
+  // On the Mac, one list across computers. A provider owns the whole page while editing it.
+  if (desktop) {
+    if (sub) {
+      return withDialog(
+        <div className="mac-provider-detail">
+          <Link className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground" to="/settings/providers" replace>
+            <ArrowLeft className="size-4" /> All providers
+          </Link>
+          {editor}
+        </div>,
+      );
+    }
+    const page = params.get("view");
+    const hasJobs = !!shown?.instances.length;
+    const active = page === "usage" || (page === "jobs" && hasJobs) ? page : "providers";
+    return withDialog(
+      <div className="mac-providers">
+        {active === "providers" && (
+          <PageAction>
+            <Button size="sm" variant="ghost" disabled={readingStatus || !!pending}
+              onClick={() => {
+                setReadingStatus(true);
+                void refreshProviders().catch((e) => saveFailed(msg(e))).finally(() => setReadingStatus(false));
+              }}
+            >
+              <RefreshCw className={cn("size-3.5", readingStatus && "animate-spin")} />
+              {readingStatus ? "Refreshing…" : "Refresh status"}
+            </Button>
+          </PageAction>
+        )}
+        <nav aria-label="Provider settings" className="mac-provider-tabs">
+          <Link replace to="/settings/providers" aria-current={active === "providers" ? "page" : undefined}>{title === "Providers" ? "Personal providers" : title}</Link>
+          {hasJobs && <Link replace to="/settings/providers?view=jobs" aria-current={active === "jobs" ? "page" : undefined}>AI by job</Link>}
+          <Link replace to="/settings/providers?view=usage" aria-current={active === "usage" ? "page" : undefined}>Usage</Link>
+        </nav>
+        {active === "jobs" ? jobs : active === "usage" ? usage : (
+          <div className="space-y-6" data-settings-row="add-provider">
+            {groups.map(({ primary, records }) => {
+              const rows = (editing?.instances ?? []).filter((i) => records.some((d) => d.id === deviceOf(i)));
+              const online = records.some((d) => d.online);
+              return (
+                <Section
+                  key={primary.id}
+                  title={<span className="flex items-center gap-2"><Monitor className="size-4 shrink-0" />{primary.name}
+                    {!online && <Status tone="attention">Offline</Status>}
+                  </span>}
+                  action={
+                    <Button size="sm" variant="outline" onClick={() => setAdding({ computer: primary.id })}>
+                      <Plus className="size-4" /> Add provider
+                    </Button>
+                  }
+                >
+                  <Card>{rows.length ? rows.map(providerRow) : <EmptyRow title="No providers" />}</Card>
+                </Section>
+              );
+            })}
+            {orphans.length > 0 && <Section title="Computer removed"><Card>{orphans.map(providerRow)}</Card></Section>}
+            {fallbacks}
+          </div>
+        )}
+      </div>,
+    );
+  }
+
   return withDialog(
     <div className="provider-settings space-y-8">
       <section className="space-y-2.5" data-settings-row="add-provider">
@@ -699,149 +916,18 @@ export function ProvidersSection({ sub }: { sub?: string }) {
         )}
         <div className="provider-panel overflow-hidden rounded-xl border border-border/70 bg-card text-foreground" data-detail={!!sub}>
           <div className="provider-list divide-y divide-border/50 bg-muted/10">
-            {[...listed, ...orphans].map((inst) => {
-              const status = statusOf(inst);
-              const model = editing && effectiveSelection(editing, inst, modelsOf(view, inst)).model;
-              return (
-                <ProviderInstanceCard
-                  key={inst.id}
-                  inst={inst}
-                  status={status}
-                  checking={checking === `${scope}:${inst.id}`}
-                  version={shortVersion(reportOf(inst)?.drivers.find((d) => d.driver === inst.driver)?.version)}
-                  selected={detailInst?.id === inst.id}
-                  isDefault={editing?.default.instance === inst.id}
-                  model={model ? modelDisplayName(model, modelInfoOf(view, inst).find((m) => m.id === model)) : "Tool default"}
-                  href={detailOpen(inst)}
-                  action={status.action === "install" && canInstall(inst.driver, deviceOf(inst)) ? installButton(inst) : undefined}
-                  onToggle={onDevice(inst) ? (on) => patch(inst, { enabled: on }) : undefined}
-                />
-              );
-            })}
+            {[...listed, ...orphans].map(providerRow)}
             <button type="button" onClick={openAdd} className="flex w-full items-center gap-3 px-4 py-3 text-left text-sm text-muted-foreground hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
               <Plus className="size-4" /> Add provider
             </button>
           </div>
-          <div className="provider-editor" key={detailInst?.id ?? tabDevice?.id}>
-            {detailInst && editing && detailStatus ? (
-              <ProviderDetail
-                inst={detailInst}
-                status={detailStatus}
-                check={checkOf(detailInst)}
-                checking={checking === `${scope}:${detailInst.id}`}
-                canTest={!!devices.find((d) => d.id === deviceOf(detailInst))?.online && checking === null && !pending}
-                models={modelsOf(view, detailInst)}
-                modelInfo={modelInfoOf(view, detailInst)}
-                selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
-                isDefault={editing.default.instance === detailInst.id}
-                onMakeDefault={onDevice(detailInst) && detailInst.enabled ? () => {
-                  const selection = effectiveSelection(editing, detailInst, modelsOf(view, detailInst));
-                  makeDefault({ instance: detailInst.id, ...selection });
-                } : undefined}
-                signedIn={driverForAccount(reportOf(detailInst), detailInst)?.signedIn}
-                computer={devices.find((d) => d.id === detailInst.device)?.name}
-                version={shortVersion(reportOf(detailInst)?.drivers.find((d) => d.driver === detailInst.driver)?.version)}
-                computers={!onDevice(detailInst) ? devices.map((d) => ({ id: d.id, name: d.name })) : undefined}
-                computerNote={!onDevice(detailInst) && deviceOf(detailInst) ? "Computer removed" : undefined}
-                backTo="/settings/providers"
-                onChange={(p) => patch(detailInst, p)}
-                onTest={() => void runCheck(detailInst)}
-                onRefreshModels={onDevice(detailInst) ? () => void refreshModels(detailInst) : undefined}
-                refreshingModels={refreshingModels === `${scope}:${detailInst.id}`}
-                onSignIn={startSignIn ? () => startSignIn(detailInst) : undefined}
-                signingIn={signInBusy === detailInst.id}
-                install={detailStatus.action === "install" && canInstall(detailInst.driver, deviceOf(detailInst)) ? installButton(detailInst) : undefined}
-                onMove={onDevice(detailInst) ? undefined : (id) => patch(detailInst, { device: id })}
-                onRemove={() => remove(detailInst)}
-                onDeleteProgram={localHere && onThisMac(detailInst.device) && detailInst.driver === "antigravity" && reportOf(detailInst)?.drivers.find((d) => d.driver === "antigravity")?.installed ? () => void deleteProgram() : undefined}
-              />
-            ) : (
-              <div className="space-y-3 p-6 text-sm text-muted-foreground">
-                <p>{sub ? "Provider not found" : `No providers added on ${tabDevice?.name ?? "this computer"}.`}</p>
-                {sub && <Button asChild size="sm" variant="outline"><Link to="/settings/providers">Back</Link></Button>}
-              </div>
-            )}
-          </div>
+          {editor}
         </div>
       </section>
-
       <div className="provider-overview space-y-8">
-        <LocalModelRow />
-        {view.teamAi && (
-          <div>
-            <Card>
-              <TeamBudgetRow team={view.teamAi} description="Used when no AI provider can run." />
-            </Card>
-          </div>
-        )}
-
-        {shown && shown.instances.length > 0 && (
-          <div>
-            <Section id="tool-ai" title="AI by job">
-              <Card>
-                <PickRow
-                  id="default-ai"
-                  title="Default"
-                  sel={shown.default}
-                  set={shown}
-                  disabled={!editing}
-                  listModels={(i) => modelsOf(view, i)}
-                  listModelInfo={(i) => modelInfoOf(view, i)}
-                  checkOf={lastCheck}
-                  deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
-                  onChange={(v) => v && makeDefault(v)}
-                />
-                {JOBS.map((j) => (
-                  <PickRow
-                    key={j.id}
-                    title={j.label}
-                    recommend={j.recommend}
-                    sel={shown.jobs[j.id]}
-                    fallback={shown.default}
-                    set={shown}
-                    ownKey={
-                      // once they added their own key, and never Content Workshop, which has no API-key path
-                      editing && ownAnthropicKey && j.id !== "workshop"
-                        ? { on: toOwn && !!editing.keyJobs?.includes(j.id), pick: () => void saveMine({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
-                        : undefined
-                    }
-                    disabled={!editing}
-                    listModels={(i) => modelsOf(view, i)}
-                    listModelInfo={(i) => modelInfoOf(view, i)}
-                    checkOf={lastCheck}
-                    deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
-                    onChange={(v) => {
-                      if (!editing) return;
-                      const jobs = { ...editing.jobs };
-                      if (v) jobs[j.id] = v;
-                      else delete jobs[j.id];
-                      // a pick of a connected AI (or Default) takes the job off the person's own key
-                      void save({ ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== j.id) });
-                    }}
-                  />
-                ))}
-              </Card>
-            </Section>
-          </div>
-        )}
-
-        <div>
-          <Section
-            id="usage-page"
-            title="Usage"
-            action={
-              <Button size="xs" variant="ghost" asChild>
-                <Link to="/usage">
-                  Open <ArrowUpRight className="size-3" />
-                </Link>
-              </Button>
-            }
-          >
-            <Card>
-              <YourPlan />
-            </Card>
-          </Section>
-        </div>
+        {fallbacks}
+        {jobs}
+        {usage}
       </div>
     </div>
   );

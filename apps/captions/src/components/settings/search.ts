@@ -1,6 +1,7 @@
 import { MY_KEYS, SERVICE_KEYS, type MyKeyEnv, type ServiceKeyEnv } from "@contracts/service-keys";
 import { SPEECH_USES, SPEECH_USE_NAMES, type SpeechUse } from "@contracts/voice";
 import { HOME_TILES, HOME_TILE_LINES, HOME_TILE_NAMES, type HomeTile } from "@contracts/tools";
+import { assistantRows } from "./mac-settings";
 import type { SettingsPageId } from "./nav";
 
 /**
@@ -230,10 +231,11 @@ export function searchSettings(
   const tokens = q.split(" ");
   const rows: Array<SearchRow & { sectionTitle: string }> = [];
   for (const r of index) {
-    const sectionTitle = sections.get(r.section);
+    const section = macApp && r.section === "general" && assistantRows.has(r.id) && sections.has("assistant") ? "assistant" : r.section;
+    const sectionTitle = sections.get(section);
     const shown =
       !r.needs || (r.needs === "mac" ? macApp : r.needs === "this-mac" ? thisMac : r.needs === "mac-recorder" ? macApp && macRecorder : r.needs === "server-admin" ? serverAdmin : signInRequired);
-    if (sectionTitle !== undefined && shown) rows.push({ ...r, sectionTitle });
+    if (sectionTitle !== undefined && shown) rows.push({ ...r, section, sectionTitle });
   }
   // a section by its own title (plug-in sections have no rows in the index)
   for (const [section, title] of sections) rows.push({ section: section as SettingsPageId, id: "", title, sectionTitle: title });

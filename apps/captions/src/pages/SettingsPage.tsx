@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
-import { ScreenShare, Search, X } from "lucide-react";
+import { ChevronsUpDown, ScreenShare, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogPortal, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { MacSettingsNavigation } from "@/components/settings/MacSettingsNavigation";
+import { macSettingsDestination, providerSearchHits } from "@/components/settings/mac-settings";
+import "@/components/settings/mac-settings.css";
 import { PAGE_BODIES } from "@/components/settings/pages";
 import { AccountAvatar } from "@/components/settings/AccountSection";
 import { navBlocks, navListFor, resolveSection, sectionsFor, withToolPages, type NavContext, type SettingsPageId } from "@/components/settings/nav";
@@ -19,6 +22,7 @@ import { TOOL_ICONS } from "@/components/setup/ToolNeeds";
 import { HOME_TILE_NAMES, isHomeTile } from "@contracts/tools";
 import { logout, hasTeam, signsIn, useAuth, useMe } from "@/lib/auth";
 import { cn } from "@/lib/utils";
+import { readCached } from "@/lib/local-cache";
 import { lockPageScroll } from "@/lib/page-scroll-lock";
 
 const inDock = (t: EventTarget | null) => t instanceof Element && !!t.closest("[data-assistant-dock]");
@@ -58,6 +62,28 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
   const searchRef = useRef<HTMLInputElement>(null);
   const navRef = useRef<HTMLElement>(null);
 
+  const contentRef = useRef<HTMLDivElement>(null);
+  const desktop = ctx.mac;
+  const destination = desktop ? macSettingsDestination(section, hash) : null;
+  const redirect = destination && destination !== pathname + search ? destination + hash : null;
+  const previousPath = useRef(pathname);
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (!desktop || !content) return;
+    const previous = previousPath.current;
+    previousPath.current = pathname;
+    content.scrollTop = 0;
+    // Returning from a long provider list should leave the edited account in view and ready for keyboard navigation.
+    if (pathname === "/settings/providers" && !search && previous.startsWith("/settings/providers/")) {
+      const link = Array.from(content.querySelectorAll<HTMLAnchorElement>(".mac-provider-row a")).find((a) => a.pathname === previous);
+      link?.focus({ preventScroll: true });
+      link?.scrollIntoView({ block: "nearest" });
+    }
+  }, [desktop, pathname, search]);
+  useEffect(() => {
+    if (desktop && query) navRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [desktop, active, query]);
+
   const openSearch = () => {
     setRailOpen(true);
     requestAnimationFrame(() => searchRef.current?.focus());
@@ -73,19 +99,23 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
       const t = e.target as HTMLElement | null;
       const find = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f";
       if (!find && (e.key !== "/" || t?.closest("input, textarea, select, [contenteditable='true']"))) return;
+      if (desktop && t?.closest('[role="dialog"]') && !t.closest("[data-mac-settings]")) return;
       e.preventDefault();
       setRailOpen(true);
-      requestAnimationFrame(() => searchRef.current?.focus());
+      requestAnimationFrame(() => {
+        searchRef.current?.focus();
+        if (desktop && find) searchRef.current?.select();
+      });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [desktop]);
 
   // A search result: scroll its row to the middle, focus it and pulse it once, then clear the #hash so a reload stays put.
   // Retries briefly, since a section's rows can mount a moment after the page opens.
   useEffect(() => {
     const id = decodeURIComponent(hash.slice(1));
-    if (!id) return;
+    if (!id || redirect) return;
     let tries = 0;
     let timer = 0;
     const land = () => {
@@ -104,9 +134,10 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
     };
     land();
     return () => window.clearTimeout(timer);
-  }, [pathname, hash, search, navigate]);
+  }, [pathname, hash, search, navigate, redirect]);
 
   // Old ids, and sections this install or person does not show, go elsewhere (nav.ts)
+  if (redirect) return <Navigate to={redirect} replace />;
   const resolved = resolveSection(section, ctx);
   if (resolved.kind === "redirect") return <Navigate to={resolved.to} replace />;
 
@@ -124,7 +155,12 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
 
   const navList = withToolPages(navListFor(ctx), toolPages.map((t) => ({ id: t, title: HOME_TILE_NAMES[t], icon: t === "record" ? ScreenShare : TOOL_ICONS[t] })));
   const needle = query.trim();
-  const hits = needle ? searchSettings(needle, new Map(entries.map((s) => [s.id, s.title])), undefined, signsIn(required, me), ctx.mac, macRecorder, ctx.team && ctx.admin, ctx.mac && !ctx.team) : [];
+  const titles = new Map(entries.map((s) => [s.id, s.title]));
+  if (desktop) for (const tile of toolPages) titles.set(`tools/${tile}`, HOME_TILE_NAMES[tile]);
+  const hits = needle ? searchSettings(needle, titles, undefined, signsIn(required, me), ctx.mac, macRecorder, ctx.team && ctx.admin, ctx.mac && !ctx.team) : [];
+  if (desktop && needle) {
+    hits.push(...providerSearchHits(needle, readCached(me?.username, "/api/providers"), ctx.admin));
+  }
   const activeIdx = Math.min(active, Math.max(hits.length - 1, 0));
   const name = me?.name ?? me?.username ?? "";
   const initial = (name.trim()[0] ?? "?").toUpperCase();
@@ -133,7 +169,9 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
     setQuery("");
     setRailOpen(false);
     setActive(0);
-    navigate({ pathname: `/settings/${hit.section}${hit.sub ? `/${hit.sub}` : ""}`, hash: hit.id ? `#${hit.id}` : "" }, { replace: true });
+    const target = hit.id ? `#${hit.id}` : "";
+    const page = desktop && !hit.sub && macSettingsDestination(hit.section, target);
+    navigate((page || `/settings/${hit.section}${hit.sub ? `/${hit.sub}` : ""}`) + target, { replace: true });
   };
 
   const onSearchKey = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -148,7 +186,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
 
   // Arrow keys move between the sidebar items (one tab stop for the whole nav)
   const onNavKey = (e: KeyboardEvent<HTMLElement>) => {
-    const items = Array.from(navRef.current?.querySelectorAll<HTMLElement>("[data-nav-item]") ?? []);
+    const items = Array.from(navRef.current?.querySelectorAll<HTMLElement>("[data-nav-item]:not([hidden] *)") ?? []);
     const i = items.indexOf(e.target as HTMLElement);
     if (i < 0) return;
     let next: number;
@@ -163,9 +201,8 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
     items[(next + items.length) % items.length]?.focus();
   };
 
-  // Not modal, so the assistant's dock (above this, AssistantDock.tsx) can be clicked and typed in while Settings is open;
-  // the backdrop is drawn here since a non-modal dialog has none. A click outside still closes Settings, but not one in the
-  // dock or on another layer (a toast, a confirm), and focus moving out never does.
+  // Keep nested dialogs and menus independent from Settings.
+  // The backdrop handles clicks outside the window. Moving focus alone never closes it.
   return (
     <Dialog open modal={false} onOpenChange={(open) => !open && onClose()}>
       <DialogPortal>
@@ -173,6 +210,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
       </DialogPortal>
       <DialogContent
         showCloseButton={false}
+        data-mac-settings={desktop ? "" : undefined}
         aria-describedby={undefined}
         onFocusOutside={(e) => e.preventDefault()}
         onPointerDownOutside={(e) => (inDock(e.target) || inOtherLayer(e.target) || menuOpen()) && e.preventDefault()}
@@ -204,6 +242,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
               railOpen ? "absolute inset-y-0 start-0 z-10 w-full" : "w-14",
             )}
           >
+            {desktop && <div className="mac-settings-name">Settings</div>}
             <button
               type="button"
               aria-label="Search settings"
@@ -212,7 +251,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
             >
               <Search className="size-4" aria-hidden />
             </button>
-            <label className={cn("relative mb-3 block shrink-0", !railOpen && "max-md:hidden")}>
+            <div className={cn("relative mb-3 block shrink-0", desktop && "mac-settings-search", !railOpen && !desktop && "max-md:hidden")}>
               <Search aria-hidden className="pointer-events-none absolute start-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
               <input
                 ref={searchRef}
@@ -230,19 +269,28 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                 placeholder="Search settings"
                 className="h-8 w-full rounded-md border border-border/60 bg-background/50 ps-8 pe-8 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
               />
-              {!needle && (
+              {!(desktop ? query : needle) && (
                 <kbd aria-hidden className="pointer-events-none absolute end-2 top-1/2 -translate-y-1/2 rounded border border-border px-1 text-[11px] text-muted-foreground">
-                  /
+                  {desktop ? "⌘F" : "/"}
                 </kbd>
               )}
-            </label>
+              {desktop && query && (
+                <button type="button" className="absolute right-1 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md hover:bg-muted" aria-label="Clear search" onClick={() => {
+                  setQuery("");
+                  searchRef.current?.focus();
+                }}>
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+            {desktop && <MacSettingsNavigation list={navList} here={here} searching={!!needle} />}
 
             {/* both lists always keep their scrollbar's 8px, in the rail's own right padding (-me-2): nothing moves when one starts to scroll */}
             {needle ? (
               <ul id="settings-results" role="listbox" aria-label="Results" className="-me-2 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-scroll">
                 {hits.map((hit, i) => (
                   <li
-                    key={`${hit.section}#${hit.id ?? ""}`}
+                    key={`${hit.section}/${hit.sub ?? ""}#${hit.id ?? ""}`}
                     id={`settings-result-${i}`}
                     role="option"
                     aria-selected={i === activeIdx}
@@ -251,7 +299,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                     className={cn("cursor-pointer rounded-md px-2.5 py-1.5", i === activeIdx && "bg-sidebar-accent text-sidebar-accent-foreground")}
                   >
                     <div className="truncate text-sm font-medium">{hit.title}</div>
-                    <div className="truncate text-xs text-sidebar-foreground/60">{hit.sectionTitle}</div>
+                    <div className="truncate text-xs text-sidebar-foreground/60">{desktop && !hit.id && hit.title === hit.sectionTitle ? "Settings page" : hit.sectionTitle}</div>
                   </li>
                 ))}
                 {!hits.length && (
@@ -260,7 +308,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   </li>
                 )}
               </ul>
-            ) : (
+            ) : desktop ? null : (
               <div className="-me-2 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-scroll">
                 {navBlocks(navList).map((block, bi) => (
                   <div key={bi} className={cn("flex flex-col gap-0.5", bi > 0 && "mt-4")}>
@@ -307,7 +355,8 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                     className={itemCls(current.id === "account", railOpen)}
                   >
                     <AccountAvatar picture={me?.picture} initial={initial} className="size-5 text-[11px]" />
-                    <span className={cn("min-w-0 truncate", !railOpen && "max-md:sr-only")}>{name}</span>
+                    <span className={cn("min-w-0 truncate", !railOpen && !desktop && "max-md:sr-only")}>{name}</span>
+                    {desktop && <ChevronsUpDown aria-hidden className="ml-auto size-3.5 text-muted-foreground" />}
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent side="top" align="start" className="w-64">
@@ -341,11 +390,11 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
               <DialogTitle className="min-w-0 flex-1 truncate text-sm font-normal">
-                <span className="text-muted-foreground">Settings</span>{" "}
-                <span aria-hidden className="text-muted-foreground/60">
-                  ›
-                </span>{" "}
-                <span className="font-medium text-foreground">{title}</span>
+                {!desktop && <>
+                  <span className="text-muted-foreground">Settings</span>{" "}
+                  <span aria-hidden className="text-muted-foreground/60">›</span>{" "}
+                </>}
+                <span className={desktop ? "text-lg font-semibold tracking-tight" : "font-medium text-foreground"}>{title}</span>
               </DialogTitle>
               <div ref={setActionEl} className="flex shrink-0 items-center gap-2 empty:hidden" />
               <SaveMark page={pathname} />
@@ -363,7 +412,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
             <PageActionContext.Provider value={actionEl}>
               {/* the header above says the page's name once: a section named the same prints no title (kit-rows.tsx Section) */}
               <PageTitleContext.Provider value={title}>
-                <div className="min-h-0 flex-1 overflow-y-scroll">
+                <div ref={contentRef} className={cn("min-h-0 flex-1 overflow-y-scroll", desktop && "mac-settings-content")}>
                   <div className="mx-auto max-w-4xl space-y-8 px-5 pt-6 pb-24 sm:px-6 sm:pb-12">{body}</div>
                 </div>
               </PageTitleContext.Provider>

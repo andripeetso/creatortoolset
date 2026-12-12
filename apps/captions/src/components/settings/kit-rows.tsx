@@ -37,7 +37,7 @@ export function Section({ id, title, action, children, className }: { id?: Searc
 /** A rounded card of rows, with hairlines between its children. Rows, ListRows and EmptyRows go inside. */
 export function Card({ children, className, style }: { children: ReactNode; className?: string; style?: CSSProperties }) {
   return (
-    <div style={style} className={cn("rounded-xl border border-border/60 bg-card/40 text-foreground [&>*+*]:border-t [&>*+*]:border-border/50", className)}>
+    <div data-settings-card style={style} className={cn("rounded-xl border border-border/60 bg-card/40 text-foreground [&>*+*]:border-t [&>*+*]:border-border/50", className)}>
       {children}
     </div>
   );
@@ -111,7 +111,7 @@ export function Row(props: RowProps | LegacyRowProps) {
 
 function RowBody({ id, title, tip, description, status, control, children, className }: RowProps) {
   return (
-    <div data-settings-row={id} className={cn("px-3 py-3 sm:px-4", className)}>
+    <div data-settings-field data-settings-row={id} className={cn("px-3 py-3 sm:px-4", className)}>
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="text-sm font-medium text-foreground">

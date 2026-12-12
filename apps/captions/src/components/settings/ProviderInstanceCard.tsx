@@ -1,13 +1,13 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router";
-import { Terminal } from "lucide-react";
+import { ChevronRight, Terminal } from "lucide-react";
 import { noPlanLine, PLANS, planFromCli } from "@contracts/plans";
 import { DRIVERS, type Driver, type MacReport, type ProviderCheck, type ProviderInstance, type ProviderSettings } from "@contracts/providers";
 import { Switch } from "@/components/ui/switch";
 import { SIGN_IN_ERROR_RE } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { hasProviderLogo, ProviderLogo } from "./ProviderLogos";
-import { StatusDot } from "./ui";
+import { Status, StatusDot } from "./ui";
 
 export interface ProviderStatus {
   /** attention = the person must act (amber, with the button that fixes it); broken = a check failed (red); neutral = a fact or nothing */
@@ -81,7 +81,7 @@ export function ProviderMark({ inst, className }: { inst: ProviderInstance; clas
 
 /** Selection opens the editor. The switch and default marker describe different settings. */
 export function ProviderInstanceCard({
-  inst, status, version, selected, href, action, onToggle, isDefault, model, checking,
+  inst, status, version, selected, href, action, onToggle, isDefault, model, checking, desktop, tested,
 }: {
   inst: ProviderInstance;
   status: ProviderStatus;
@@ -90,11 +90,38 @@ export function ProviderInstanceCard({
   isDefault?: boolean;
   model?: string;
   checking?: boolean;
+  desktop?: boolean;
+  tested?: boolean;
   href?: string;
   action?: ReactNode;
   onToggle?: (on: boolean) => void;
 }) {
   const detail = checking ? "Testing…" : status.text || (inst.enabled ? model || "Not tested" : "Off");
+  const toggle = action ?? (onToggle && (status.action !== "install" || inst.enabled) && (
+    <Switch checked={inst.enabled} onCheckedChange={onToggle} aria-label={`Use ${inst.name}`} />
+  ));
+  if (desktop && href) {
+    const text = checking ? "Testing…" : status.text || (!inst.enabled ? "Off" : tested ? "Tested" : "Not tested");
+    return (
+      <div className="mac-provider-row">
+        <Link to={href} replace>
+          <ProviderMark inst={inst} className="size-5" />
+          <span>
+            <span className="flex flex-wrap items-center gap-x-2 font-medium">
+              {inst.name}
+              {isDefault && <span className="mac-provider-default">Default</span>}
+            </span>
+            <span className="text-xs text-muted-foreground">{model}</span>
+          </span>
+          <span className="mac-provider-status">
+            {!checking && status.tone !== "neutral" ? <Status tone={status.tone}>{text}</Status> : text}
+          </span>
+          <ChevronRight aria-hidden className="size-4 text-muted-foreground" />
+        </Link>
+        {toggle}
+      </div>
+    );
+  }
   const content = (
     <>
       <ProviderMark inst={inst} className="mt-0.5 size-[1.125rem] shrink-0" />
@@ -119,9 +146,7 @@ export function ProviderInstanceCard({
           {content}
         </Link>
       ) : <div className={style}>{content}</div>}
-      {action ?? (onToggle && (status.action !== "install" || inst.enabled) && (
-        <Switch checked={inst.enabled} onCheckedChange={onToggle} aria-label={`Use ${inst.name}`} />
-      ))}
+      {toggle}
     </div>
   );
 }

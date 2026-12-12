@@ -43,7 +43,7 @@ describe("the sidebar blocks", () => {
     expect(blocks.map((b) => b.heading)).toEqual(["You", "Workspace", "Server", "Tool settings"]);
     // the blocks a plug-in's section may join are these (lib/plugin.ts): a block added here is added there
     expect(blocks.map((b) => b.heading)).toEqual([...SETTINGS_GROUPS, PLUGINS_GROUP]);
-    expect(blocks[0].items.map((s) => s.id)).toEqual(["general", "appearance", "tools", "dictation", "devices", "servers", "providers", "own-ai"]);
+    expect(blocks[0].items.map((s) => s.id)).toEqual(["general", "appearance", "tools", "dictation", "devices", "servers", "assistant", "providers", "own-ai"]);
     expect(blocks[1].items.map((s) => s.id)).toEqual(["workspace", "connectors", "folders", "automations", "memory"]);
     expect(blocks[2].items.map((s) => s.id)).toEqual(["policies", "team", "storage", "keys"]);
     expect(blocks[3].items.map((s) => s.id)).toEqual(["library", "voice"]);
