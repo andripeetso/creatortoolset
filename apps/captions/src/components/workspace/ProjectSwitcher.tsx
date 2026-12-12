@@ -1,5 +1,5 @@
 import { Link } from "react-router";
-import { Check, ChevronDown, Plus } from "lucide-react";
+import { Check, ChevronDown, PanelsTopLeft, Plus } from "lucide-react";
 import { isPhoneHub } from "@/lib/mobile";
 import { currentProject, PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
 import {
@@ -29,9 +29,10 @@ export function ProjectSwitcher() {
       <DropdownMenuTrigger asChild>
         <button
           data-project-switcher=""
-          title="Current workspace"
+          title={project ? `Current workspace: ${project.name}` : "Current workspace"}
           className={`flex max-w-[min(14rem,100%)] items-center gap-1.5 h-7 rounded-md border px-2.5 text-xs text-zinc-200 outline-none hover:bg-zinc-900 data-[state=open]:bg-zinc-900 ${project ? PROJECT_COLORS[projectColor(project)].ring : "border-zinc-800"}`}
         >
+          <PanelsTopLeft aria-hidden className="hidden size-4 shrink-0" />
           {/* the project's colour, so the current one shows at a glance */}
           <span className={`h-2 w-2 shrink-0 rounded-full ${project ? PROJECT_COLORS[projectColor(project)].dot : "bg-zinc-600"}`} />
           <span className="min-w-0 truncate">{project?.name ?? "No workspace"}</span>

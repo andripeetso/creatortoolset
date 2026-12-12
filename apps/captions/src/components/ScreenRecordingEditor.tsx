@@ -605,7 +605,7 @@ export function ScreenRecordingEditor({
         <div className="flex min-h-14 items-center gap-3 px-4" data-titlebar>
           <span className="text-sm font-semibold">Zoom & pointer</span>
           <span className="truncate text-xs text-zinc-400">{meta.name}</span>
-          <div className="ml-auto flex items-center gap-2">
+          <div data-bar-actions className="ml-auto flex items-center gap-2">
             {buttons}
             {onClose && (
               <Button size="icon" variant="ghost" onClick={onClose} aria-label="Close">

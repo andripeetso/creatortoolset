@@ -78,6 +78,8 @@ export function ProviderRail({
     <div
       role="tablist"
       aria-label="Providers"
+      aria-orientation="vertical"
+      data-provider-rail
       className="flex w-11 shrink-0 flex-col items-center gap-1 border-r bg-muted/25 p-1"
     >
       {hasFavorites && (
@@ -98,6 +100,7 @@ export function ProviderRail({
                 <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />
               )}
               <Star className="size-4 fill-amber-400 text-amber-400" />
+              <span data-provider-name className="hidden truncate">Favorites</span>
             </button>
           </Tip>
           <div className="my-0.5 w-6 border-b border-border/60" />
@@ -124,6 +127,7 @@ export function ProviderRail({
             >
               {active && <span className="absolute right-0.5 h-4 w-0.5 rounded-full bg-primary" />}
               <ProviderLogo driver={i.driver} className="size-4" />
+              <span data-provider-name className="hidden truncate">{i.name}</span>
               {checkOf && (
                 <span className="absolute bottom-1 right-1">
                   <HealthDot check={check} enabled={i.enabled} />

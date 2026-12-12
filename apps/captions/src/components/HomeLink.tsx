@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, House } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toolsetHomePath } from "@/lib/mobile";
 import { historyDepth, pageAbove, pageStep } from "@/lib/history-depth";
@@ -29,7 +29,7 @@ export function HistoryArrows({ className }: { className?: string }) {
   };
   const button = "rounded-md p-1.5 text-zinc-500 hover:bg-zinc-500/15 hover:text-inherit disabled:opacity-30 disabled:hover:bg-transparent";
   return (
-    <span className={cn("flex shrink-0 items-center gap-0.5", className)}>
+    <span data-history-arrows className={cn("flex shrink-0 items-center gap-0.5", className)}>
       <button type="button" aria-label="Back" title="Back" disabled={!back && !up} onClick={() => void leave(() => (up ? navigate(up, { replace: true }) : navigate(back)))} className={button}>
         <ArrowLeft className="h-4 w-4" />
       </button>
@@ -94,6 +94,7 @@ export function HomeLink({
       data-home-link
       className={cn("inline-flex shrink-0 items-center rounded-md px-1.5 py-1 hover:bg-zinc-500/15 max-sm:min-h-11", className)}
     >
+      <House aria-hidden className="hidden size-4" />
       {compactOnPhone && <ToolsetLogo className="size-8 sm:hidden" />}
       <Wordmark className={compactOnPhone ? "hidden sm:inline" : undefined} />
     </Link>

@@ -7,7 +7,6 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { MacSettingsNavigation } from "@/components/settings/MacSettingsNavigation";
 import { macSearchIndex, macSettingsDestination } from "@/components/settings/mac-settings";
-import "@/components/settings/mac-settings.css";
 import { PAGE_BODIES } from "@/components/settings/pages";
 import { AccountAvatar } from "@/components/settings/AccountSection";
 import { navBlocks, navListFor, resolveSection, sectionsFor, withToolPages, type NavContext, type SettingsPageId } from "@/components/settings/nav";
@@ -210,6 +209,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
       <DialogContent
         showCloseButton={false}
         data-mac-settings={desktop ? "" : undefined}
+        data-mac-window={desktop ? "settings" : undefined}
         aria-describedby={undefined}
         onFocusOutside={(e) => e.preventDefault()}
         onPointerDownOutside={(e) => (inDock(e.target) || inOtherLayer(e.target) || menuOpen()) && e.preventDefault()}

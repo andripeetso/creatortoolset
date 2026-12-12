@@ -1,0 +1,323 @@
+/* The native window reserves its first 92px for the traffic lights. Size the controls
+   against the space left in the bar, including when the chat list is beside it. */
+html.mac-app [data-titlebar] {
+  container: titlebar / inline-size;
+  column-gap: .375rem;
+  box-shadow: inset 0 -1px hsl(var(--foreground) / .08);
+}
+html.mac-app [data-titlebar] :is(button, a):focus-visible {
+  outline: 2px solid var(--tint);
+  outline-offset: -2px;
+}
+html.mac-app [data-titlebar] :is([data-home-link], [data-chat-toggle], [data-history-arrows] button, [data-page-title] > button) {
+  height: 2rem;
+  margin: 0;
+  border-radius: .5rem;
+}
+html.mac-app [data-history-arrows] button { display: grid; place-items: center; }
+html.mac-app [data-titlebar] :is([data-chat-toggle], [data-history-arrows] button) {
+  width: 1.875rem;
+  padding: 0;
+}
+html.mac-app [data-titlebar]:has([data-page-title]:empty) [data-home-link] { margin-inline-end: .375rem; }
+html.mac-app [data-titlebar]:not(:has([data-page-title]:empty)) [data-home-link] {
+  justify-content: center;
+  width: 1.875rem;
+  color: hsl(var(--muted-foreground));
+}
+html.mac-app [data-titlebar]:not(:has([data-page-title]:empty)) [data-home-link] > span { display: none; }
+html.mac-app [data-titlebar]:not(:has([data-page-title]:empty)) [data-home-link] > .lucide-house { display: block; }
+html.mac-app [data-history-arrows] { gap: 0; }
+html.mac-app [data-page-title]:not(:empty) {
+  gap: .25rem;
+  padding-inline-start: .5rem;
+  border-inline-start: 1px solid hsl(var(--foreground) / .13);
+}
+html.mac-app [data-page-title] > button {
+  padding-inline: .5rem;
+  color: hsl(var(--foreground));
+  font-size: .84375rem;
+}
+html.mac-app [data-page-title] > svg { color: hsl(var(--muted-foreground) / .65); }
+html.mac-app [data-bar-trail] {
+  padding-inline: .25rem;
+  font-size: .84375rem;
+  font-weight: 500;
+  letter-spacing: -.01em;
+}
+html.mac-app [data-bar-trail] input:not(:focus) { color: inherit; font-weight: inherit; text-overflow: ellipsis; }
+html.mac-app [data-bar-actions] {
+  min-width: 0;
+  gap: .375rem;
+  white-space: nowrap;
+}
+html.mac-app [data-bar-actions] [data-slot="button"] {
+  height: 2rem;
+  border-radius: .5rem;
+  font-size: .8125rem;
+  box-shadow: none;
+}
+html.mac-app [data-bar-actions] [data-variant="outline"]:not(:hover, [data-state="open"]) {
+  background: hsl(var(--foreground) / .045);
+  border-color: transparent;
+}
+html.mac-app [data-bar-actions] [data-variant="default"] { font-weight: 550; }
+
+/* Page actions stay together. The workspace, provider, inbox and avatar form the trailing group. */
+html.mac-app [data-bar-account] {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: .25rem;
+}
+html.mac-app [data-bar-actions] > :is([data-project-switcher], [data-bar-account]):not(:first-child, [data-project-switcher] ~ [data-bar-account]) {
+  position: relative;
+  margin-inline-start: 1.125rem;
+}
+html.mac-app [data-bar-actions] > :is([data-project-switcher], [data-bar-account]):not(:first-child, [data-project-switcher] ~ [data-bar-account])::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: -.75rem;
+  top: 20%;
+  height: 60%;
+  border-inline-start: 1px solid hsl(var(--foreground) / .13);
+}
+html.mac-app [data-titlebar] :is([data-project-switcher], [data-default-ai] button, [data-user-menu] button, [data-plan-pill], [data-activity]) {
+  height: 2rem;
+  border: 0;
+  border-radius: .5rem;
+  padding-inline: .5rem;
+  font-size: .8125rem;
+  color: hsl(var(--foreground));
+  background: transparent;
+}
+html.mac-app [data-titlebar] :is([data-project-switcher], [data-default-ai] button, [data-user-menu] button, [data-plan-pill], [data-activity]):is(:hover, [data-state="open"]) {
+  background: hsl(var(--foreground) / .075);
+}
+html.mac-app [data-titlebar] [data-project-switcher] { max-width: 10.5rem; }
+html.mac-app [data-titlebar] [data-user-menu] button { gap: .25rem; padding-inline: .375rem; }
+html.mac-app [data-titlebar] [data-user-menu] button > .truncate { display: none; }
+html.mac-app [data-titlebar] [data-user-menu] button > :first-child {
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 50%;
+}
+html.mac-app [data-bar-account] :is([role="status"], [data-activity] .truncate, [data-plan-pill]) { max-width: 8rem; }
+html.mac-app[data-chat-mode] main [data-appbar] { height: auto; flex-wrap: wrap; }
+html.mac-app[data-chat-mode] main [data-page-title]:not(:empty) { flex-basis: 12rem; }
+html.mac-app[data-chat-mode] main [data-bar-actions] { max-width: 100%; flex-wrap: wrap; }
+
+@container titlebar (max-width: 72rem) {
+  html.mac-app [data-titlebar] [data-default-ai] button:has(> svg:first-child) > .truncate,
+  html.mac-app [data-titlebar] [data-activity] .truncate,
+  html.mac-app [data-bar-actions] kbd { display: none; }
+  html.mac-app [data-titlebar] [data-project-switcher] { max-width: 8.75rem; }
+}
+@container titlebar (max-width: 62rem) {
+  html.mac-app [data-bar-actions] > [data-project-switcher]:not(:first-child) > svg:first-child { display: block; }
+  /* Keep the name available to VoiceOver and in the button's tooltip. */
+  html.mac-app [data-bar-actions] > [data-project-switcher]:not(:first-child) .truncate,
+  html.mac-app [data-bar-account] [data-plan-pill] .truncate {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+@container titlebar (max-width: 56rem) {
+  html.mac-app [data-titlebar] [data-project-switcher] { max-width: 7rem; }
+  html.mac-app [data-titlebar] [data-user-menu] button > svg,
+  html.mac-app [data-titlebar] [data-default-ai] button:has(> svg:first-child) > svg:last-child { display: none; }
+  html.mac-app [data-bar-actions] { gap: .25rem; }
+  html.mac-app [data-bar-account] { gap: .125rem; }
+  html.mac-app [data-bar-account] [role="status"] { max-width: 5rem; }
+}
+
+/* The same menu frame and selection treatment for mouse and keyboard navigation.
+   Keep each picker's existing indicator gutters, destructive colors and custom widths. */
+html.mac-app :is(
+  [data-slot="dropdown-menu-content"], [data-slot="dropdown-menu-sub-content"],
+  [data-slot="context-menu-content"], [data-slot="context-menu-sub-content"],
+  [data-slot="popover-content"], [data-slot="select-content"]
+) {
+  border: 1px solid hsl(var(--foreground) / .13);
+  border-radius: .75rem;
+  box-shadow: 0 3px 7px rgb(0 0 0 / .06), 0 12px 36px rgb(0 0 0 / .14);
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+html.mac-app :is([data-slot="dropdown-menu-content"], [data-slot="dropdown-menu-sub-content"],
+  [data-slot="context-menu-content"], [data-slot="context-menu-sub-content"]) {
+  padding: .3125rem;
+  overflow-y: auto;
+}
+:where(html.mac-app) [data-slot="dropdown-menu-content"] {
+  max-height: min(calc(100dvh - 1rem), var(--radix-dropdown-menu-content-available-height, 100dvh));
+}
+:where(html.mac-app) [data-slot="context-menu-content"] {
+  max-height: min(calc(100dvh - 1rem), var(--radix-context-menu-content-available-height, 100dvh));
+}
+html.mac-app :is([data-slot^="dropdown-menu-"], [data-slot^="context-menu-"], [data-slot="select-item"], [data-slot="command-item"]):is(
+  [role^="menuitem"], [role="option"]
+) {
+  min-height: 1.875rem;
+  border-radius: .4375rem;
+  font-size: .8125rem;
+  line-height: 1.125rem;
+  padding-block: .3125rem;
+}
+html.mac-app :is([role^="menuitem"], [data-slot="select-item"])[data-highlighted]:not([data-variant="destructive"]),
+html.mac-app [data-slot="command-item"][data-selected="true"] {
+  background-color: color-mix(in srgb, var(--tint) 14%, hsl(var(--popover)));
+}
+html.mac-app :is([data-slot="dropdown-menu-label"], [data-slot="context-menu-label"], [data-slot="select-label"]) {
+  color: hsl(var(--muted-foreground));
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: .75rem;
+  font-weight: 550;
+}
+html.mac-app :is([data-slot="dropdown-menu-shortcut"], [data-slot="context-menu-shortcut"]) {
+  color: hsl(var(--muted-foreground));
+  letter-spacing: .025em;
+}
+html.mac-app :is([data-slot="dropdown-menu-separator"], [data-slot="context-menu-separator"]) {
+  margin: .3125rem .375rem;
+  background: hsl(var(--foreground) / .1);
+}
+
+/* Panel dialogs, including hand-built upload and editing panels. Leave full-screen
+   viewers, transparent overlays and the controls inside media previews alone. */
+html.mac-app :is([role="dialog"], [role="alertdialog"]).border:not(.rounded-none, [data-slot="popover-content"]),
+html.mac-app [data-mac-window] {
+  border-color: hsl(var(--foreground) / .12);
+  border-radius: 1rem;
+  box-shadow: 0 4px 14px rgb(0 0 0 / .08), 0 22px 64px rgb(0 0 0 / .2);
+}
+html.mac-app :is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="sheet-overlay"]) {
+  background-color: rgb(12 14 20 / .38);
+}
+html.mac-app :is([data-slot="dialog-content"]:has(> [data-slot="dialog-header"]), [data-slot="alert-dialog-content"]):not(.p-0, .overflow-hidden) {
+  max-height: calc(100dvh - 3rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+html.mac-app :is([data-slot="dialog-header"], [data-slot="alert-dialog-header"]) {
+  gap: .375rem;
+}
+html.mac-app [data-slot="dialog-content"]:has(> [data-slot="dialog-close"]) > [data-slot="dialog-header"] {
+  padding-inline-end: 1.5rem;
+}
+html.mac-app :is([data-slot="dialog-header"], [data-slot="alert-dialog-header"]) > :is([data-slot="dialog-title"], [data-slot="alert-dialog-title"]) {
+  font-size: 1.0625rem;
+  line-height: 1.375rem;
+  letter-spacing: -.02em;
+}
+html.mac-app :is([data-slot="dialog-description"], [data-slot="alert-dialog-description"]) {
+  font-size: .84375rem;
+  line-height: 1.25rem;
+}
+html.mac-app :is([data-slot="dialog-footer"], [data-slot="alert-dialog-footer"]) > button {
+  height: 2rem;
+  font-size: .8125rem;
+  border-radius: .5rem;
+}
+html.mac-app :is([data-slot="dialog-close"].absolute, [data-mac-window] header [aria-label="Close"]) {
+  border-radius: 50%;
+  width: 1.75rem;
+  height: 1.75rem;
+  background: hsl(var(--foreground) / .055);
+  color: hsl(var(--foreground));
+}
+html.mac-app :is([data-slot="dialog-close"].absolute, [data-mac-window] header [aria-label="Close"]):hover {
+  background: hsl(var(--foreground) / .12);
+}
+
+html.mac-app [data-review-bar] > h1 { font-size: .84375rem; font-weight: 500; }
+html.mac-app [data-review-bar] > button[aria-haspopup="menu"] {
+  flex-shrink: 0;
+  height: 2rem;
+  border-radius: .5rem;
+}
+@container titlebar (max-width: 66rem) {
+  html.mac-app [data-review-bar] [data-caption-label] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+/* Recorder options use the same selected color and inset groups as Settings. */
+html.mac-app [data-recording-options] [role="tablist"] {
+  background: hsl(var(--background));
+  padding: .5rem;
+  gap: .125rem;
+}
+html.mac-app [data-recording-options] [role="tab"] {
+  padding-inline: .25rem;
+  font-weight: 500;
+  color: hsl(var(--muted-foreground));
+}
+html.mac-app [data-recording-options] [role="tab"][aria-selected="true"] {
+  background: var(--settings-selected);
+  color: white;
+}
+html.mac-app [data-recording-options] [role="tabpanel"] {
+  padding: .75rem;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+html.mac-app [data-recording-options] [role="tabpanel"] > section {
+  margin-block: 0 .75rem;
+  padding: .875rem;
+  border-radius: .75rem;
+  border: 1px solid var(--settings-line);
+  background: hsl(var(--card));
+}
+html.mac-app [data-recording-options] section > :is(h3, label) {
+  color: hsl(var(--foreground));
+  font-weight: 550;
+  font-size: .8125rem;
+}
+html.mac-app [data-recording-options] section > label + p {
+  margin-top: .375rem;
+  line-height: 1.125rem;
+  color: hsl(var(--muted-foreground));
+}
+
+/* The same provider can have several accounts. Give each one a name in both AI pickers. */
+html.mac-app [data-slot="popover-content"]:has(> [data-provider-rail]) {
+  width: 41rem;
+  max-height: min(30rem, var(--radix-popover-content-available-height, 30rem));
+  overflow-y: auto;
+}
+html.mac-app [data-slot="popover-content"] > [data-provider-rail] {
+  width: 10.5rem;
+  gap: .125rem;
+  padding: .5rem;
+  background: var(--settings-rail);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+html.mac-app [data-provider-rail] [role="tab"] {
+  flex-shrink: 0;
+  justify-content: start;
+  width: 100%;
+  gap: .5rem;
+  padding-inline: .5rem;
+  font-size: .8125rem;
+  border-radius: .5rem;
+}
+html.mac-app [data-provider-rail] [data-provider-name] { display: block; flex: 1; text-align: start; }
+html.mac-app [data-provider-rail] [role="tab"] > svg { flex-shrink: 0; }
+html.mac-app [data-provider-rail] [role="tab"][aria-selected="true"] > svg { fill: currentColor; }
+html.mac-app [data-provider-rail] [role="tab"] > .absolute:first-child { display: none; }
+html.mac-app [data-provider-rail] [role="tab"] > .absolute:last-child { position: static; display: flex; }
+html.mac-app [data-provider-rail] [role="tab"][aria-selected="true"] {
+  background: var(--settings-selected);
+  color: white;
+}

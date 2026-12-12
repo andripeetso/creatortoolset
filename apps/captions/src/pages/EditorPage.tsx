@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { canChange, useMe } from "@/lib/auth";
-import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { byProject } from "@/lib/by-project";
 import { useWorkspace } from "@/lib/workspace";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
@@ -358,9 +357,7 @@ function EditorList() {
   if (trash) {
     return (
       <div className="flex min-h-dvh flex-col">
-        <AppBar tool="Editor" to="/editor" trail="Trash">
-          <ProjectSwitcher />
-        </AppBar>
+        <AppBar tool="Editor" to="/editor" trail="Trash" workspace />
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:px-6">
           <EditorTrashView projectId={project} editable={editable} onChanged={() => void list.refresh()} />
         </main>
@@ -371,9 +368,7 @@ function EditorList() {
   const sidebar = <ToolFolderSidebar state={folders} top="All edits" />;
   return (
     <div className="flex min-h-dvh flex-col">
-      <AppBar tool="Editor">
-        {/* the list is the current project's edits, so the project is picked here too, as in the Workshop */}
-        <ProjectSwitcher />
+      <AppBar tool="Editor" workspace>
         {editable && (
           <Button size="sm" variant="outline" onClick={() => setCleanupOpen(true)}>
             <Trash2 className="h-4 w-4" />

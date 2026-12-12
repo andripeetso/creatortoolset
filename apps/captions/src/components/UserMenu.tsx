@@ -53,7 +53,8 @@ export function UserMenu({ compact }: { /** The picture alone, where room is sho
   const [open, setOpen] = useState(false);
   const [reporting, setReporting] = useState(false);
   // the app's servers, asked only while the menu is open (its last answer paints at once)
-  const mac = useThisMac(open && hasThisMac());
+  const desktop = hasThisMac();
+  const mac = useThisMac(open && desktop);
   const servers = mac?.servers ?? [];
   const current = servers.find((v) => v.current);
 
@@ -66,7 +67,7 @@ export function UserMenu({ compact }: { /** The picture alone, where room is sho
       <DropdownMenu open={open} onOpenChange={setOpen}>
         <DropdownMenuTrigger asChild>
           <button
-            title={compact ? `Account: ${me.name ?? me.username}` : "Account menu"}
+            title={compact || desktop ? `Account: ${me.name ?? me.username}` : "Account menu"}
             aria-label="Account menu"
             className="flex h-11 items-center gap-1.5 rounded-md border border-border px-2 sm:h-8 sm:gap-2 text-xs text-foreground outline-none transition-colors hover:bg-accent data-[state=open]:bg-accent"
           >
@@ -85,8 +86,9 @@ export function UserMenu({ compact }: { /** The picture alone, where room is sho
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" collisionPadding={8} className="w-64">
-          <DropdownMenuLabel className="px-2 py-2 font-normal">
-            <span className="block truncate text-xs font-medium text-foreground">
+          <DropdownMenuLabel className="flex items-center gap-2.5 px-2 py-2 font-normal">
+            {desktop && <AccountAvatar picture={me.picture} initial={(me.name || me.username).slice(0, 1)} className="size-8" />}
+            <span className={desktop ? "truncate text-sm font-semibold text-foreground" : "truncate text-xs font-medium text-foreground"}>
               {me.name ?? me.username}
             </span>
           </DropdownMenuLabel>
@@ -99,6 +101,7 @@ export function UserMenu({ compact }: { /** The picture alone, where room is sho
               {servers.map((v) => (
                 <DropdownMenuItem
                   key={v.id}
+                  aria-current={v.current ? "true" : undefined}
                   onSelect={() => { if (!v.current) void switchServer(v, current); }}
                   className="text-xs"
                 >

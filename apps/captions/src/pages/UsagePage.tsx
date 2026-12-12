@@ -149,7 +149,8 @@ export default function UsagePage({ onClose }: { onClose: () => void }) {
       </DropdownMenuContent>
     </DropdownMenu>
   );
-  const sep = (
+  const desktop = hasThisMac();
+  const sep = !desktop && (
     <span aria-hidden className="text-muted-foreground/60">
       ›
     </span>
@@ -157,8 +158,8 @@ export default function UsagePage({ onClose }: { onClose: () => void }) {
 
   const header = (
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b py-1.5 ps-5 pe-3">
-      <DialogTitle className="flex min-w-0 flex-1 items-center gap-1 text-sm font-normal">
-        <span className="font-medium text-foreground">Usage</span>
+      <DialogTitle className={desktop ? "mr-auto text-lg font-semibold tracking-tight" : "text-sm font-medium"}>Usage</DialogTitle>
+      <div data-usage-filters className="flex min-w-0 flex-1 items-center gap-1 text-sm font-normal">
         {sep}
         {pick("Computer", env, "All computers", envs.map((id) => ({ id, label: envName(id) })), (v) => set({ env: v }))}
         {sep}
@@ -175,7 +176,7 @@ export default function UsagePage({ onClose }: { onClose: () => void }) {
             {pick("Workspace", workspace, "All workspaces", workspaces.map((id) => ({ id, label: workspaceName(id) })), (v) => set({ workspace: v }))}
           </>
         )}
-      </DialogTitle>
+      </div>
       <div className="flex items-center gap-2">
         {metric !== "limits" && (
           <Tabs value={String(days)} onValueChange={(v) => set({ range: v === "30" ? null : v })}>
@@ -314,6 +315,7 @@ export default function UsagePage({ onClose }: { onClose: () => void }) {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
+        data-mac-window={desktop ? "usage" : undefined}
         showCloseButton={false}
         aria-describedby={undefined}
         onOpenAutoFocus={(e) => {

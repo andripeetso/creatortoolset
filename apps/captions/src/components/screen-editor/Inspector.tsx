@@ -1,5 +1,6 @@
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react";
 import { AudioLines, Crosshair, Image as ImageIcon, MousePointer2, Plus, Trash2, Video, X, ZoomIn } from "lucide-react";
+import * as Tabs from "@radix-ui/react-tabs";
 import { cn } from "@/lib/utils";
 import {
   BACKGROUNDS,
@@ -84,15 +85,10 @@ export function Inspector({
   if (look.camera && look.camera.layout !== "hidden") camBack.current = look.camera.layout;
 
   return (
-    <aside className="flex w-80 shrink-0 flex-col border-l border-zinc-800">
-      <div role="tablist" aria-label="Look" className="flex gap-1 border-b border-zinc-800 p-2">
+    <Tabs.Root value={shown} onValueChange={(id) => onTab(id as InspectorTab)} data-recording-options className="flex w-80 shrink-0 flex-col border-l border-zinc-800">
+      <Tabs.List aria-label="Look" className="flex gap-1 border-b border-zinc-800 p-2">
         {tabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            role="tab"
-            aria-selected={shown === t.id}
-            onClick={() => onTab(t.id)}
+          <Tabs.Trigger key={t.id} value={t.id}
             className={cn(
               // sized by their names: "Background" needs more room than "Zoom"
               "flex flex-auto flex-col items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-2 text-[11px] transition-colors",
@@ -101,10 +97,10 @@ export function Inspector({
           >
             <t.icon className="h-4 w-4" />
             {t.label}
-          </button>
+          </Tabs.Trigger>
         ))}
-      </div>
-      <div role="tabpanel" className="min-h-0 flex-1 space-y-6 overflow-y-scroll p-4 bars:pr-2">
+      </Tabs.List>
+      <Tabs.Content key={shown} value={shown} className="min-h-0 flex-1 space-y-6 overflow-y-scroll p-4 bars:pr-2">
         {shown === "background" &&
           (hasCamera && look.camera?.layout === "split" ? (
             <p className="text-xs text-zinc-400">Split fills the frame edge to edge, with no background, padding, corners or shadow.</p>
@@ -117,8 +113,8 @@ export function Inspector({
         )}
         {shown === "sound" && <SoundTab look={look} change={change} events={events} />}
         {shown === "camera" && <CameraTab look={look} change={change} faces={faces} ratio={player.ratio() || 16 / 9} back={camBack.current} />}
-      </div>
-    </aside>
+      </Tabs.Content>
+    </Tabs.Root>
   );
 }
 

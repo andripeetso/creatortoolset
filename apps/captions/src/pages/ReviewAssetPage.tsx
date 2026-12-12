@@ -42,6 +42,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { hasThisMac } from "@/components/settings/ThisMacSection";
 import { Picture } from "@/components/Picture";
 import { PictureRulers, RULER, type Guide } from "@/components/PictureRulers";
 import { ChatModeButton } from "@/components/assistant/ChatModeButton";
@@ -1866,6 +1867,12 @@ function Header({
     attachTimeline(asset.id, n, file).then(reload, (e: Error) => setTimelineError(e.message));
   };
   const version = asset.versions.find((v) => v.n === n)!;
+  const desktop = manage && hasThisMac();
+  const canCompare = asset.versions.filter((v) => v.status === "ready" && !v.removed).length > 1;
+  const editableVersion = manage && !locked && version.status === "ready" && !version.removed;
+  const canAttachTimeline = editableVersion && !version.edit && !version.draft;
+  const timelineAction = version.timelineFile ? "Change timeline file" : "Add timeline file";
+  const timelineHint = "OTIO, FCP 7 XML, FCPXML or EDL. Resolve: File → Export → Timeline. Premiere: File → Export → Final Cut Pro XML. Final Cut: File → Export XML (pick Info.fcpxml inside the .fcpxmld).";
   const [materializeOpen, setMaterializeOpen] = useState(false);
   useEffect(() => {
     setMaterializeOpen(false);
@@ -1934,7 +1941,7 @@ function Header({
   return (
     // the app's bar (AppBar) for the owner: logo, Review › this video; a reviewer on a link gets only the way back
     // this bar holds more than any other: beside the chats (chat mode) it wraps to a second row before it runs off the page
-    <header data-titlebar className="flex min-h-14 flex-wrap items-center gap-2 px-3 py-2 sm:h-14 sm:flex-nowrap sm:px-4 chat:h-auto chat:flex-wrap">
+    <header data-titlebar data-review-bar={desktop ? "" : undefined} className="flex min-h-14 flex-wrap items-center gap-2 px-3 py-2 sm:h-14 sm:flex-nowrap sm:px-4 chat:h-auto chat:flex-wrap">
       {manage ? (
         <>
           {/* as in the app's bar: chat mode's one button, first (in chat mode it stands at the top of the chats) */}
@@ -1972,7 +1979,7 @@ function Header({
         <h1
           className={cn("min-w-0 truncate text-sm font-semibold", manage && !locked && "cursor-text rounded px-1 hover:bg-zinc-900")}
           onClick={() => manage && !locked && setRenaming(true)}
-          title={manage && !locked ? "Rename" : undefined}
+          title={desktop ? assetTitle(asset.name) : manage && !locked ? "Rename" : undefined}
         >
           {assetTitle(asset.name)}
         </h1>
@@ -2002,6 +2009,12 @@ function Header({
               {v.n === n && <Check className="h-3.5 w-3.5" />}
             </DropdownMenuItem>
           ))}
+          {desktop && canCompare && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={onCompare}><Columns2 /> Compare versions</DropdownMenuItem>
+            </>
+          )}
           {manage && !locked && (
             <>
               <DropdownMenuSeparator />
@@ -2020,7 +2033,7 @@ function Header({
           Not blurred yet{version.approvedAsFilmed ? " · approved as filmed" : ""}
         </span>
       )}
-      {asset.versions.filter((v) => v.status === "ready" && !v.removed).length > 1 && (
+      {!desktop && canCompare && (
         <button
           onClick={onCompare}
           title="Compare two versions side by side"
@@ -2029,7 +2042,7 @@ function Header({
           <Columns2 className="h-3.5 w-3.5" /> Compare
         </button>
       )}
-      {manage && !locked && version.screen && version.status === "ready" && !version.removed && (
+      {!desktop && editableVersion && version.screen && (
         <button
           onClick={onZoom}
           title="Zooms where you clicked, a smooth pointer, background and frame shape; makes the next version"
@@ -2040,16 +2053,16 @@ function Header({
       )}
       {/* an AI Editor version has its own timeline (the editor's), so no file is added here */}
       {/* not beside the chats (chat mode): there the video and its comments are what the page is for */}
-      {manage && !locked && version.status === "ready" && !version.removed && !version.edit && !version.draft && (
+      {canAttachTimeline && (
         <span className="contents chat:hidden">
-          {version.timelineFile && <span className="truncate text-xs text-zinc-500">Timeline from {version.timelineFile}</span>}
-          <button
+          {!desktop && version.timelineFile && <span className="truncate text-xs text-zinc-500">Timeline from {version.timelineFile}</span>}
+          {!desktop && <button
             onClick={() => timelineInput.current?.click()}
-            title="OTIO, FCP 7 XML, FCPXML or EDL. Resolve: File → Export → Timeline. Premiere: File → Export → Final Cut Pro XML. Final Cut: File → Export XML (pick Info.fcpxml inside the .fcpxmld)."
+            title={timelineHint}
             className="rounded px-1 text-xs text-violet-300 hover:bg-zinc-900 hover:text-violet-200"
           >
-            {version.timelineFile ? "Change timeline file" : "Add timeline file"}
-          </button>
+            {timelineAction}
+          </button>}
           {timelineError && <span className="text-xs text-red-400">{timelineError}</span>}
           <input
             ref={timelineInput}
@@ -2082,7 +2095,7 @@ function Header({
       )}
       {error && <span className="text-xs text-red-400">{error}</span>}
 
-      <div className="ml-auto flex items-center gap-2">
+      <div data-bar-actions className="ml-auto flex items-center gap-2">
         <ApprovalControl asset={asset} manage={manage} locked={locked} approve={(s) => approve(s).catch((e) => setError((e as Error).message))} />
         {isLocalOnThisMac(version as typeof version & { localDeviceId?: string }) && canReveal() && version.status !== "error" ? (
           // made on a computer: its own file, shown in Finder when it is on this Mac (else Review's copy downloads)
@@ -2167,6 +2180,13 @@ function Header({
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
+              {desktop && editableVersion && version.screen && <DropdownMenuItem onSelect={onZoom}>Zoom & pointer</DropdownMenuItem>}
+              {desktop && canAttachTimeline && (
+                <DropdownMenuItem title={timelineHint} className="flex-col items-start gap-0" onSelect={() => timelineInput.current?.click()}>
+                  {timelineAction}…
+                  {version.timelineFile && <span className="max-w-60 truncate text-xs text-muted-foreground">{version.timelineFile}</span>}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onClick={exportCsv}>Export {versionLabel(version)} comments (CSV)</DropdownMenuItem>
               {!locked && <CaptionsMenu asset={asset} n={n} setAsset={setAsset} onError={setError} />}
               {!locked && <DropdownMenuSeparator />}
@@ -2185,7 +2205,7 @@ function Header({
         )}
         {view.user && (
           // phones: the library's header has it; this row is full
-          <span className="hidden sm:contents">
+          <span data-bar-account className="hidden sm:contents">
             <HomeActivity />
             <UserMenu />
           </span>
@@ -2242,7 +2262,7 @@ function CaptionStudioButton({ asset, n, next }: { asset: ReviewAsset; n: number
         }}
       >
         {busy ? <Loader2 className="animate-spin" /> : <Captions />}
-        {busy ? "Preparing…" : "Caption Studio"}
+        <span data-caption-label>{busy ? "Preparing…" : "Caption Studio"}</span>
       </Button>
     </>
   );

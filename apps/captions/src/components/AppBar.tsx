@@ -13,9 +13,12 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
+import { hasThisMac } from "@/components/settings/ThisMacSection";
 import { useMe } from "@/lib/auth";
 import { isPhoneHub, toolsetHomePath } from "@/lib/mobile";
 import { toolLayout, useOpenTool } from "@/lib/tools";
@@ -33,6 +36,7 @@ export function AppBar({
   trail,
   children,
   account = true,
+  workspace = false,
   onHome,
   className,
 }: {
@@ -46,11 +50,14 @@ export function AppBar({
   children?: ReactNode;
   /** Off where the page shows its own (a public share page's sign-in). */
   account?: boolean;
+  /** Show the workspace picker alongside the account in the Mac app. */
+  workspace?: boolean;
   /** Caption Studio saves before it leaves. */
   onHome?: (e: React.MouseEvent<HTMLAnchorElement>) => void;
   className?: string;
 }) {
   const me = useMe();
+  const desktop = hasThisMac();
   return (
     <>
     <header
@@ -72,20 +79,24 @@ export function AppBar({
       <HistoryArrows />
       {/* its own width (flex-auto), so the actions move to a second row before it gets squeezed */}
       {/* data-page-title: the assistant reads "where you are" from it (lib/page-context.ts) */}
-      <nav data-page-title className="flex min-w-0 flex-auto items-center gap-1.5 text-sm font-semibold tracking-tight max-sm:basis-40">
+      <nav data-page-title aria-label="Current tool" className="flex min-w-0 flex-auto items-center gap-1.5 text-sm font-semibold tracking-tight max-sm:basis-40">
         {tool !== undefined && <ToolMenu tool={tool} to={to} dim={!!trail} onLeave={onHome} />}
         {trail && (
           <>
             <ChevronRight className="h-4 w-4 shrink-0 text-zinc-500" />
-            <span className="flex min-w-0 flex-1 items-center truncate">{trail}</span>
+            <span data-bar-trail className="flex min-w-0 flex-1 items-center truncate">
+              {typeof trail === "string" ? <span className="truncate" title={trail}>{trail}</span> : trail}
+            </span>
           </>
         )}
       </nav>
-      <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 sm:shrink-0 sm:flex-nowrap sm:gap-2">
+      <div data-bar-actions className="ml-auto flex flex-wrap items-center justify-end gap-1.5 sm:shrink-0 sm:flex-nowrap sm:gap-2">
+        {workspace && !desktop && <ProjectSwitcher />}
         {children}
+        {workspace && desktop && <ProjectSwitcher />}
         {/* the pill sits on the account button's corner on a phone, so it never takes the bar's room (PlanLimitPill) */}
         {account && (
-          <span className="relative flex items-center gap-1.5 sm:gap-2">
+          <span data-bar-account className="relative flex items-center gap-1.5 sm:gap-2">
             <ImportIndicator />
             <ConnectionPill />
             <DefaultAiButton />
@@ -116,7 +127,11 @@ function ToolMenu({ tool, to, dim, onLeave }: {
   const name = cn("max-w-full shrink-0 truncate max-sm:min-h-11", dim && "text-zinc-500");
   if (!me) return <h1 className={name}>{tool}</h1>;
   const phone = isPhoneHub();
-  const groups = [toolLayout().workflow.flatMap((s) => s.tools), toolLayout().other].map((g) => g.filter((t) => t.can(me))).filter((g) => g.length);
+  const { workflow, other } = toolLayout();
+  const groups = (hasThisMac()
+    ? [...workflow, { stage: "Extras", tools: other }]
+    : [{ stage: "", tools: workflow.flatMap((s) => s.tools) }, { stage: "", tools: other }]
+  ).map(({ stage, tools }) => ({ stage, tools: tools.filter((t) => t.can(me)) })).filter((g) => g.tools.length);
   const here = (path: string) => {
     const base = path.split("?")[0];
     return pathname === base || pathname.startsWith(`${base}/`);
@@ -141,16 +156,18 @@ function ToolMenu({ tool, to, dim, onLeave }: {
             <span className="flex-1">Home</span>
           </Link>
         </DropdownMenuItem>
-        {groups.map((g, i) => (
+        {groups.map(({ stage, tools }, i) => (
           <Fragment key={i}>
             <DropdownMenuSeparator />
-            {g.map((t) => {
+            {stage && <DropdownMenuLabel>{stage}</DropdownMenuLabel>}
+            {tools.map((t) => {
               const current = here(t.to);
               const dest = current && to ? to : phone && t.phoneTo ? t.phoneTo : t.to;
               return (
                 <DropdownMenuItem key={t.to} asChild>
                   <Link
                     to={dest}
+                    aria-current={current ? "page" : undefined}
                     onClick={(e) => {
                       if (!current) onLeave?.(e);
                       openTool(e, dest);

@@ -3,7 +3,6 @@ import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ChevronDown, Clapperboard, FolderOpen, Layers, Loader2, Send, Trash2 } from "lucide-react";
 import { AppBar } from "@/components/AppBar";
-import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -439,8 +438,7 @@ export default function ScreenProjectPage() {
 
   return (
     <div data-fills-window className="flex h-dvh flex-col bg-zinc-950 text-zinc-100">
-      <AppBar tool="Screen Recorder" to="/record" trail={rec?.name}>
-        <ProjectSwitcher />
+      <AppBar tool="Screen Recorder" to="/record" trail={rec?.name} workspace>
         <div ref={setSlot} className="flex items-center gap-2" />
       </AppBar>
       {!rec || !source ? (
