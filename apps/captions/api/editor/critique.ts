@@ -69,13 +69,22 @@ const LINE_TEXT = 100;
 /** Why a look or a fix could not be made, in characters */
 const CANT_MAX = 200;
 
+type ReviewShot = { at: number; dur: number; animated?: boolean; src?: string | EditPlan["shots"][number]["src"] };
+
+// Timeline shots carry a source ID directly. Plan shots wrap it with a source time.
+function sameSourceCut(left: ReviewShot | undefined, right: ReviewShot | undefined, fps: number) {
+  if (!left || !right || Math.round((left.at + left.dur) * fps) !== Math.round(right.at * fps)) return false;
+  const id = ({ src }: ReviewShot) => typeof src === "string" ? src : src && "source" in src ? src.source : undefined;
+  return !!id(left) && id(left) === id(right);
+}
+
 /**
  * Selects which 0-based shot indices to inspect visually when a long cut exceeds MAX_VISION_SHOTS (32 shots / 4 sheets):
  * preserves opening (first 3), closing (last 3), flagged anomalies (measured flaws, render checks, micro-clips),
  * and evenly stratified checkpoints across the full timeline. Returns all indices unchanged for short cuts.
  */
 export function selectCritiqueShots(
-  shots: { at: number; dur: number }[],
+  shots: ReviewShot[],
   opts?: { shown?: (IndexShot | undefined)[]; found?: Found[]; fps?: number; policy?: EditPolicy; maxShots?: number },
 ): number[] {
   const maxShots = Math.max(1, opts?.maxShots ?? MAX_VISION_SHOTS);
@@ -116,6 +125,23 @@ export function selectCritiqueShots(
     for (let i = 0; i < anomalyBudget; i++) {
       const idx = Math.floor((i * (anomalies.length - 1)) / Math.max(1, anomalyBudget - 1));
       picked.add(anomalies[idx]!);
+    }
+  }
+
+  // A sparse sample can skip both sides of every cut in a sequence of page details.
+  // Keep a pair from the longest such run without displacing measured problems.
+  if (opts?.policy?.format === "documentary" && opts.fps && picked.size + 2 <= maxShots) {
+    let run = 0, longest = 0, middle = 0;
+    for (let k = 1; k < n; k++) {
+      run = sameSourceCut(shots[k - 1], shots[k], opts.fps) ? run + 1 : 0;
+      if (run > longest) {
+        longest = run;
+        middle = k - Math.floor(run / 2);
+      }
+    }
+    if (longest) {
+      picked.add(middle - 1);
+      picked.add(middle);
     }
   }
 
@@ -165,7 +191,7 @@ export interface ShotFrameSample {
  *   for animated cards even when 32 shots fill the base budget.
  */
 export function sampleShotFrames(
-  plan: { fps: number; shots: { at: number; dur: number; animated?: boolean }[] },
+  plan: { fps: number; shots: ReviewShot[]; compareCuts?: boolean },
   maxTiles = MAX_VISION_SHEETS * COLS * ROWS,
 ): ShotFrameSample {
   const { fps, shots } = plan;
@@ -267,6 +293,12 @@ export function sampleShotFrames(
       for (let j = 0; j < k; j++) {
         picks.push(Math.round(startF + (j * (endF - startF)) / (k - 1)));
       }
+    }
+    // An inset of even half a second can hide a framing reset behind the next
+    // highlight or camera move. Reuse the edge tiles, keeping the same budget.
+    if (plan.compareCuts) {
+      if (sameSourceCut(shots[idx - 1], s, fps)) picks[0] = a;
+      if (k > 1 && sameSourceCut(s, shots[idx + 1], fps)) picks[k - 1] = a + len - 1;
     }
     let added = 0;
     for (const f of picks) {
@@ -818,6 +850,7 @@ export function critiqueSystem(policy?: EditPolicy): string {
   }
   if (policy.format === "documentary") {
     rules.push("Documentary format: respect chronological storytelling, atmospheric/moody low-light scenes, and long observational holds.");
+    rules.push("Compare the last and first frames across consecutive shot numbers only. On the same page, face or scene, flag a tiny framing reset that reads as a stutter. Suggest holding the frame and changing the highlight, continuing the move, or cutting clearly closer to the next detail. Preserve intentional matches and continuous action.");
     rules.push("When timing evidence is available, check what draws attention during each narration pause. Flag a reveal that arrives too late to read, or zooms that reverse direction or interrupt reading. A reaction or a held detail can give a pause its purpose. Preserve smooth pushes toward a detail. Look for the same visible action across different takes, or a stalled passage followed by rushed steps. Never infer motion or speech timing from a single frame. Only flag competing music when you have audio evidence.");
   } else if (policy.format === "vlog_pov") {
     rules.push("Vlog/POV format: natural handheld motion, ambient silence, and chronological real-time moments are expected — only flag truly accidental pocket/floor shots or broken cuts.");
@@ -953,7 +986,7 @@ export function parseCritique(text: string, shots: number | { at: number; dur: n
 interface LookCut {
   fps: number;
   landscape: boolean;
-  shots: { at: number; dur: number; animated?: boolean }[];
+  shots: ReviewShot[];
   lines: string[];
   song: boolean;
   shown?: (IndexShot | undefined)[];
@@ -1010,7 +1043,7 @@ async function look(
     const sampledShots = pickedIdx.map((k) => cut.shots[k]!);
     const sampledLines = pickedIdx.map((k) => cut.lines[k]!);
     const sampledNumbers = pickedIdx.map((k) => k + 1);
-    const sampled = sampleShotFrames({ fps: cut.fps, shots: sampledShots }, MAX_VISION_SHEETS * COLS * ROWS);
+    const sampled = sampleShotFrames({ fps: cut.fps, shots: sampledShots, compareCuts: policy?.format === "documentary" });
     const sheets = await cutSheets(videoFile, sampled.frames, cut.landscape, dir, MAX_VISION_SHEETS);
     const images = await Promise.all(sheets.map(async (f) => ({ jpegBase64: (await readFile(f)).toString("base64") })));
     const dense = sampled.counts.some((c) => c !== 2);

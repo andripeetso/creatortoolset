@@ -390,6 +390,30 @@ describe("the look at a cut around speech before Review", () => {
 });
 
 describe("the look's parts", () => {
+  it("shows both sides of a documentary cut even when the page moves again after the cut", async () => {
+    const { defaultPolicyFor } = await import("../../contracts/editor");
+    const { selectCritiqueShots } = await import("./critique");
+    const shots = Array.from({ length: 80 }, (_, i) => ({
+      at: i * 3, dur: 3, src: { source: i >= 20 && i <= 23 ? "page" : String(i), inS: 0 },
+    }));
+    const selected = selectCritiqueShots(shots, { fps: 30, maxShots: 10, policy: defaultPolicyFor("documentary") });
+    expect(selected).toHaveLength(10);
+    expect(selected).toEqual(expect.arrayContaining([21, 22]));
+    const plan = { fps: 30, shots: selected.map(i => shots[i]!) };
+    const normal = sampleShotFrames(plan);
+    const edges = sampleShotFrames({ ...plan, compareCuts: true });
+    expect(edges.counts).toEqual(normal.counts);
+    const join = selected.indexOf(22) * 2;
+    expect(edges.frames.slice(join - 1, join + 1)).toEqual([1979, 1980]);
+    expect(normal.frames).not.toContain(1980);
+  });
+
+  it("keeps the normal sample across skipped shots and compares adjacent timeline clips by source ID", () => {
+    const shots = [0, 6, 9].map(at => ({ at, dur: 3, src: "speaker" }));
+    const sampled = sampleShotFrames({ fps: 10, shots, compareCuts: true });
+    expect(sampled.frames).toEqual([8, 21, 68, 89, 90, 111]);
+  });
+
   it("takes two frames inside every multi-frame shot and one frame for a 1-frame shot, always later than the one before", () => {
     const f = shotFrames({ fps: 30, shots: [{ at: 0, dur: 1 }, { at: 1, dur: 0.2 }, { at: 1.2, dur: 1 / 30 }, { at: 1.2 + 1 / 30, dur: 10 }] as EditPlan["shots"] });
     expect(f).toEqual([8, 21, 32, 33, 36, 67, 306]);
@@ -733,6 +757,7 @@ describe("the look's parts", () => {
     expect(critiqueSystem(doc)).toMatch(/fade-to-black/i);
     expect(critiqueSystem(doc)).toMatch(/moody|low-light/i);
     expect(critiqueSystem(doc)).toContain("during each narration pause");
+    expect(critiqueSystem(doc)).toContain("framing reset");
     expect(critiqueSystem(doc)).toContain("interrupt reading");
     expect(critiqueSystem(doc)).toContain("same visible action across different takes");
     expect(critiqueSystem(doc)).toContain("audio evidence");

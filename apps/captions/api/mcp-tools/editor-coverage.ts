@@ -5,7 +5,7 @@ const kinds = ["video", "still", "graphic", "gap"];
 const seconds = { type: "number", exclusiveMinimum: 0 };
 export const coverageTool: ToolDef = {
   name: "editor_coverage",
-  description: "Check a proposed picture sequence before cutting, even without an edit. Reports missing visuals, generated material, returning sources and replayed source seconds. Label visible actions to spot repetition across different takes. Include narration pauses to find missing or late visual cues. Inspect actual content separately.",
+  description: "Check a picture sequence for gaps, generated material, returning sources and replays. Review cut_checks at adjacent uses of the same source, label actions across takes and include pauses to check cue timing. Inspect the actual footage separately.",
   inputSchema: {
     type: "object",
     properties: {
@@ -20,6 +20,7 @@ export const coverageTool: ToolDef = {
             duration_s: seconds,
             focus: { type: "string", description: "What the viewer can watch or read during this pause, including a purposeful hold." },
             cue_s: { type: "number", minimum: 0, description: "Timeline time when the detail becomes visible. It may already be on screen." },
+            read_s: { ...seconds, description: "Time needed from cue_s to read a detail or finish an action before speech resumes. Omit for a beat that can continue under the next line." },
           },
           required: ["at", "duration_s"],
         },
@@ -53,15 +54,19 @@ function pauseNotes(pauses: unknown, target: number) {
   if (!Array.isArray(pauses)) throw new ToolError("Give pauses as a list.");
   const notes = [];
   for (const [i, pause] of pauses.entries()) {
-    const { at, duration_s, focus, cue_s } = pause ?? {};
+    const { at, duration_s, focus, cue_s, read_s } = pause ?? {};
     if (!Number.isFinite(at) || at < 0 || !positive(duration_s) || at + duration_s > target + 1e-6)
       throw new ToolError(`Pause ${i + 1} needs a start and a positive duration within the video.`);
     if (cue_s !== undefined && (!Number.isFinite(cue_s) || cue_s < 0))
       throw new ToolError(`Pause ${i + 1} needs a nonnegative cue_s on the timeline.`);
+    if (read_s !== undefined && !positive(read_s))
+      throw new ToolError(`Pause ${i + 1} needs a positive read_s in seconds.`);
     if (typeof focus !== "string" || !focus.trim())
       notes.push({ at, duration_s, need: "Choose what to watch or read during this pause." });
     else if (cue_s === undefined || cue_s >= at + duration_s - 1e-6)
       notes.push({ at, duration_s, focus, need: cue_s === undefined ? "Mark when this becomes visible." : "Bring this into the pause before speech resumes." });
+    else if (read_s !== undefined && cue_s + read_s > at + duration_s + 1e-6)
+      notes.push({ at, duration_s, focus, short_by_s: round(cue_s + read_s - at - duration_s), need: "Start the cue earlier or simplify it so the beat lands before speech resumes." });
   }
   return notes;
 }
@@ -73,12 +78,18 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
   const generated: number[] = [];
   const actions = new Map<string, { action: string; at: number[]; duration_s: number }>();
   const unlabeled: number[] = [];
+  const cutChecks: { at: number; source: string }[] = [];
+  let previousSource: string | undefined;
   let at = 0, generatedS = 0, graphicS = 0;
   for (const [i, shot] of shots.entries()) {
     const { kind, duration_s, source, in_s, source_s, generated: ai, action } = (shot ?? {}) as Args;
     if (typeof kind !== "string" || !kinds.includes(kind) || !positive(duration_s) || typeof source !== "string" || !source.trim())
       throw new ToolError(`Shot ${i + 1} needs a kind, positive duration_s and source or missing picture description.`);
     const src = source.trim();
+    // A new label or a fresh source range can still leave the framing almost unchanged.
+    // These are comparison points, not defects or instructions to zoom.
+    if (kind !== "gap" && previousSource === src) cutChecks.push({ at: round(at), source: src });
+    previousSource = kind === "gap" ? undefined : src;
     if (kind === "gap") {
       gaps.push({ at: round(at), need: src, duration_s });
     } else {
@@ -107,6 +118,7 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
   if (target_s - at > 1e-6) gaps.push({ at: round(at), need: "Unplanned ending", duration_s: round(target_s - at) });
   return {
     planned_s: round(at), gaps, graphic_s: round(graphicS), generated_s: round(generatedS), generated_at: generated,
+    ...(cutChecks.length ? { cut_checks: cutChecks } : {}),
     ...(actions.size ? {
       repeated_actions: [...actions.values()].filter(group => group.at.length > 1)
         .map(group => ({ ...group, duration_s: round(group.duration_s) })),

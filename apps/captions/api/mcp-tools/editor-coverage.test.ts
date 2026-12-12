@@ -9,6 +9,25 @@ const check = (target_s: number, shots: unknown[], pauses?: unknown) =>
 const video = (in_s: number, duration_s: number) => ({ kind: "video", source: "river", in_s, duration_s });
 
 describe("planning pictures before a render", () => {
+  it("lists the joins to compare on a page even as labels change, without bridging gaps or cutaways", async () => {
+    const page = { kind: "still", source: "history", duration_s: 3 };
+    expect(await check(17, [
+      page, { ...page, action: "First release" }, { ...page, action: "Next release" },
+      { kind: "gap", duration_s: 1, source: "history" }, page, video(0, 1), page,
+    ])).toMatchObject({
+      cut_checks: [{ at: 3, source: "history" }, { at: 6, source: "history" }],
+      replay_s: 0,
+    });
+  });
+
+  it("allows time to read from the actual reveal, including a cue that starts before a pause", async () => {
+    const pause = { at: 8, duration_s: 1.3, focus: "Read the question", read_s: 1.5 };
+    expect(await check(10, [video(0, 10)], [
+      { ...pause, cue_s: 7.8 }, { ...pause, cue_s: 9.28 },
+    ])).toMatchObject({ pause_notes: [{ at: 8, short_by_s: 1.48 }] });
+    await expect(check(10, [video(0, 10)], [{ ...pause, read_s: -1 }])).rejects.toThrow("read_s");
+  });
+
   it("spots the same visible action across fresh takes and reports unlabeled shots separately", async () => {
     const action = "Walking through town";
     const shots = [
