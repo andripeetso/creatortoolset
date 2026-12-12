@@ -6,8 +6,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult } from "../../contracts/local-ai";
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
-import { addInstanceTo, DRIVERS, EFFORTS, MAX_REPORTED_MODELS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
-import { checkInstance } from "../providers";
+import { addInstanceTo, DRIVERS, effectiveSelection, EFFORTS, isDefaultHome, MAX_REPORTED_MODELS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
+import { probeInstance } from "../providers";
 import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveConnection } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
 import { deviceOf, isOnline, listDevices } from "./devices";
@@ -1335,18 +1335,24 @@ export async function connectCli(username: string, id: Driver, home = os.homedir
   if (!device || device.owner !== username || !isOnline(device.id)) return { state: "mac", signedIn: p.signedIn, answered: null, message: MAC_ONLY };
 
   const instId = `local-${id}`;
-  const name = nameOf(id);
-  const inst: ProviderInstance = { id: instId, driver: id, name, enabled: true, device: device.id, ...(p.home ? { home: p.home } : {}) };
+  const cur = ownSettings(username);
+  const folder = p.home && !isDefaultHome(id, p.home) ? p.home : undefined;
+  // Reconnect with the person's program, model and menu choices only for this same login.
+  const existing = cur?.instances.find((i) => i.id === instId && i.driver === id && i.device === device.id && i.home === folder);
+  const inst: ProviderInstance = existing
+    ? { ...existing, enabled: true }
+    : { id: instId, driver: id, name: nameOf(id), enabled: true, device: device.id, ...(folder ? { home: folder } : {}) };
   // the same writer as the Settings page's Add provider: addInstanceTo builds the set, parseSettings checks it.
   // A first AI becomes the default with the first model this login really has (liveModelsFor), not the catalogue's.
-  const cur = ownSettings(username);
   const built = addInstanceTo(cur, inst);
-  const first = (await liveModelsFor(inst))[0];
+  const models = await liveModelsFor(inst);
+  const first = models[0];
   const next = parseSettings(!cur?.default.instance && first ? { ...built, default: { ...built.default, model: first } } : built, username, { trustedFolder: true });
 
   // the check runs before anything is saved: a failed check leaves the saved set, its default included, as it was
   const checked = next.instances.find((i) => i.id === instId)!;
-  const check = await checkInstance(username, checked, next, { save: false });
+  const selection = { instance: instId, ...effectiveSelection(next, checked, models) };
+  const check = await probeInstance(username, checked, selection);
   if (!check.ok) {
     // today's models refuse an old Codex ("requires a newer version of Codex"): the page installs the current one and connects again
     if (id === "codex" && /requires a newer version|not supported when using Codex|model_not_found/i.test(check.error ?? ""))
@@ -1359,7 +1365,7 @@ export async function connectCli(username: string, id: Driver, home = os.homedir
     if (plain.state === "signin") return { state: "signin", signedIn: false, answered: false, message: plain.message, raw: check.error };
     return { state: plain.state === "plan" ? "plan" : "failed", signedIn: p.signedIn, answered: false, ms: check.ms, message: plain.message, raw: check.error };
   }
-  if (!(await saveConnection(username, cur, checked, next.default, check))) {
+  if (!(await saveConnection(username, cur, checked, selection, check))) {
     return { state: "failed", signedIn: p.signedIn, answered: !check.note, ms: check.ms, message: "This provider changed during the test. Check its settings and try again." };
   }
   // a plan at its limit is connected all the same: the message says when it resets

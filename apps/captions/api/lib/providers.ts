@@ -22,6 +22,7 @@ import {
   MAX_ORDERED_MODELS,
   SIGN_IN_ERROR_RE,
   runsOn,
+  sameProviderLaunch,
   type Device,
   type Driver,
   type DriverCatalog,
@@ -32,6 +33,7 @@ import {
   type ModelInfo,
   type ProviderCheck,
   type ProviderInstance,
+  type ProviderLaunch,
   type ProviderSettings,
   type Scope,
   type Selection,
@@ -132,8 +134,7 @@ export const workspaceProviderSettings = (workspaceId: string): ProviderSettings
 export const ownSettings = (username: string): ProviderSettings | null => savedFor(username);
 
 /**
- * Saves a scope's settings. An instance keeps its last check across saves while it is the same CLI on the same Mac in
- * the same folder (parseSettings drops lastCheck from the page, so a Settings save would lose it otherwise).
+ * The page cannot supply a check. Keep the recorded result only while the same program and login are in use.
  */
 export function saveSettings(s: ProviderSettings, scope: Scope = "workspace"): Promise<void> {
   return queueWrite(() => persistSettings(s, scope));
@@ -145,8 +146,8 @@ async function persistSettings(s: ProviderSettings, scope: Scope): Promise<void>
   // a preset's endpoint lives in the plug-in: strip it from the instances before they reach the file
   const stored: ProviderSettings = {
     ...s,
-    instances: s.instances.map((i) => {
-      const was = i.lastCheck ? undefined : prev.find((p) => p.id === i.id && p.driver === i.driver && p.device === i.device && p.home === i.home);
+    instances: asRun(s).instances.map((i) => {
+      const was = i.lastCheck ? undefined : prev.find((p) => p.id === i.id && sameProviderLaunch(p, i));
       const kept = was?.lastCheck ? { ...i, lastCheck: was.lastCheck } : i;
       return kept.preset ? { ...kept, baseUrl: undefined } : kept;
     }),
@@ -165,13 +166,20 @@ function savedCheck({ ok, at, ms, model, note }: ProviderCheck) {
 /** Setup can take a while to test a login. Merge it into the latest set only if that provider is still wanted. */
 export function saveConnection(username: string, before: ProviderSettings | null, inst: ProviderInstance, selection: Selection, check: ProviderCheck): Promise<boolean> {
   return queueWrite(async () => {
+    if (!inst.device || !belongsTo(username, inst.device)) return false;
     const current = ownSettings(username);
-    const target = (s: ProviderSettings | null) => s?.instances.find((i) => i.id === inst.id);
+    const target = (s: ProviderSettings | null) => {
+      const found = s?.instances.find((i) => i.id === inst.id);
+      if (!found) return;
+      const { lastCheck: _, ...settings } = found;
+      return settings;
+    };
     const pick = (s: ProviderSettings | null) => s?.default.instance === inst.id ? s.default : undefined;
     if (!isDeepStrictEqual(target(before), target(current)) || !isDeepStrictEqual(pick(before), pick(current))) return false;
 
     const next = addInstanceTo(current, { ...inst, lastCheck: savedCheck(check) });
-    if (!current?.default.instance && selection.instance === inst.id) next.default = selection;
+    // The old default may have been removed during the check. Use the exact model and effort that answered.
+    if (!current?.default.instance) next.default = selection;
     await persistSettings(next, username);
     checks[`${username}:${inst.id}`] = check;
     return true;
@@ -189,10 +197,44 @@ export async function dropWorkspaceSettings(workspaceId: string): Promise<void> 
 }
 
 function dropSettings(scope: Scope): Promise<void> {
+  return queueWrite(() => removeSettings(scope));
+}
+
+async function removeSettings(scope: Scope): Promise<void> {
+  await rm(FILE(scope), { force: true });
+  saved.delete(scope);
+  for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`)) delete checks[k];
+}
+
+/**
+ * Moves every provider that runs on one of `from` to `to`, or drops them when `to` is null, in the workspace's set and
+ * in `owner`'s own set. A dropped provider that the default or a job points at: the default goes to the first one left,
+ * the job's pick goes (it then uses the default). An account left with no provider loses its own set (it uses the
+ * workspace's again). Read inside the write queue so a connection already being saved is removed too.
+ */
+export function moveProviders(owner: string, from: string[], to: string | null): Promise<void> {
   return queueWrite(async () => {
-    await rm(FILE(scope), { force: true });
-    saved.delete(scope);
-    for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`)) delete checks[k];
+    for (const scope of ["workspace", owner]) {
+      const cur = scope === "workspace" ? providerSettings() : ownSettings(scope);
+      if (!cur || !cur.instances.some((i) => from.includes(i.device ?? ""))) continue;
+      if (to) {
+        await persistSettings({ ...cur, instances: cur.instances.map((i) => (from.includes(i.device ?? "") ? { ...i, device: to, lastCheck: undefined } : i)) }, scope);
+        continue;
+      }
+      const instances = cur.instances.filter((i) => !from.includes(i.device ?? ""));
+      if (instances.length === 0 && scope !== "workspace") {
+        await removeSettings(scope);
+        continue;
+      }
+      const left = (id: string) => instances.some((i) => i.id === id);
+      const next: ProviderSettings = {
+        ...cur,
+        instances,
+        default: left(cur.default.instance) ? cur.default : { instance: instances[0]?.id ?? "", model: "", effort: cur.default.effort },
+        jobs: Object.fromEntries(Object.entries(cur.jobs).filter(([, s]) => s && left(s.instance))),
+      };
+      await persistSettings(next, scope);
+    }
   });
 }
 
@@ -208,7 +250,7 @@ export const providerChecks = () => checks;
 
 /** A recorded call outcome stands this long before a call with the same result rewrites the saved file. */
 const NOTE_MS = 10 * 60_000;
-type CheckedLogin = Pick<ProviderInstance, "device" | "driver" | "home" | "model">;
+type CheckedLogin = ProviderLaunch & Pick<ProviderInstance, "model">;
 
 /**
  * A real AI call's outcome is the instance's check: "Answered" or the plain failure. Written only when it changed, or the
@@ -229,7 +271,7 @@ export function recordCheck(key: string, c: ProviderCheck, options: { login?: Ch
     const s = scope === "workspace" ? providerSettings() : savedFor(scope);
     const current = s?.instances.find((i) => i.id === id);
     if (!s || !current) return;
-    if (login && (login.driver !== current.driver || login.device !== current.device || login.home !== current.home)) return;
+    if (login && !sameProviderLaunch(login, current)) return;
     if (tested) {
       const models = current.model === undefined && s.default.instance !== id ? modelsFor(current) : [];
       const selected = effectiveSelection(s, current, models);

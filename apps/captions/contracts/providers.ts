@@ -176,6 +176,16 @@ export interface AcpCommand {
   args: string[];
 }
 
+export type ProviderLaunch = Pick<ProviderInstance, "driver" | "device" | "home" | "binaryPath" | "launchArgs" | "envNames" | "acp" | "baseUrl">;
+
+/** A check belongs to the program and login that answered. Names and picker preferences can change independently. */
+export function sameProviderLaunch(a: ProviderLaunch, b: ProviderLaunch): boolean {
+  const sameList = (x: string[] = [], y: string[] = []) => x.length === y.length && x.every((v, i) => v === y[i]);
+  return a.driver === b.driver && a.device === b.device && a.home === b.home && a.baseUrl === b.baseUrl &&
+    a.binaryPath === b.binaryPath && a.acp?.command === b.acp?.command && sameList(a.acp?.args, b.acp?.args) &&
+    sameList(a.launchArgs, b.launchArgs) && sameList(a.envNames, b.envNames);
+}
+
 export interface Selection {
   instance: string;
   model: string;

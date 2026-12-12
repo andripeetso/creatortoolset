@@ -110,6 +110,13 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === text || (text === "Codex" && b.textContent?.includes(text)))!.click();
   });
 
+  const typeIn = (label: string, value: string) => act(async () => {
+    const input = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
   it("keeps a member's first Add and sign in open through the save, then signs in once", async () => {
     let finish!: () => void;
     const saving = new Promise<void>((resolve) => { finish = resolve; });
@@ -172,6 +179,33 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     expect(tests).toEqual([]);
     await clickButton("Test");
     expect(tests).toEqual(["/api/providers/workspace/custom/check"]);
+  });
+
+  it("ignores a late test result after the program changes", async () => {
+    const inst = { id: "work", driver: "opencode", name: "Work", enabled: true, device: mac.id, binaryPath: "/opt/bin/one" };
+    const settings = { instances: [inst], default: { instance: inst.id, model: "m", effort: "high" }, jobs: {} };
+    let finish!: (reply: Response) => void;
+    const reply = new Promise<Response>((resolve) => { finish = resolve; });
+    let saved = settings;
+    const view = { workspace: { settings, editable: true }, using: "workspace",
+      devices: [{ ...mac, report: { at: 1, drivers: [{ driver: inst.driver, installed: true }], homes: [] } }],
+      checks: { "workspace:work": { at: 2, ok: true, model: "m", ms: 1 } }, models: { "workspace:work": ["m"] } };
+    await openSettings("admin", view, async (url, init) => {
+      if (url.endsWith("/check")) return reply;
+      if (url === "/api/providers/workspace" && init?.method === "PUT") {
+        saved = JSON.parse(String(init.body));
+        return Response.json(saved);
+      }
+      if (url === "/api/providers") return Response.json({ ...view, workspace: { settings: saved, editable: true }, checks: {}, usage: [], limits: [] });
+    });
+    await clickButton("Test");
+    expect(document.body.textContent).toContain("Testing…");
+    await clickButton("Advanced");
+    await typeIn("Program", "/opt/bin/two");
+    await act(async () => { document.querySelector<HTMLInputElement>('input[aria-label="Program"]')!.blur(); });
+    expect(saved.instances[0]?.binaryPath).toBe("/opt/bin/two");
+    await act(async () => { finish(Response.json({ at: 3, ok: false, model: "m", ms: 1, error: "Old program failed" })); });
+    expect(document.body.textContent).not.toContain("Old program failed");
   });
 
   it("merges a slow install's add into the latest provider set instead of overwriting a provider added meanwhile", async () => {
@@ -296,6 +330,7 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     await act(async () => { button("Move m0 down").click(); });
     expect(saved().modelOrder).toHaveLength(201);
     expect(saved().modelOrder?.slice(0, 2)).toEqual(["m1", "m0"]);
+    await typeIn("Filter models", "0"); // keep both m0 and m50 in view for the star changes
     expect(button("Favorite m50").disabled).toBe(true);
     await act(async () => { button("Remove m0 from favorites").click(); });
     expect(button("Favorite m50").disabled).toBe(false);

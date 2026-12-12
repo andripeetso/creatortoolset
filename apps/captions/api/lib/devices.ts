@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { isDefaultHome, type Device, type MacReport, type Machine, type ProviderSettings } from "../../contracts/providers";
+import { isDefaultHome, type Device, type MacReport, type Machine } from "../../contracts/providers";
 import type { Workspace } from "../../contracts/workspaces";
 import { env } from "./env";
-import { clearSignInChecks, dropOwnSettings, ownSettings, providerSettings, saveSettings } from "./providers";
+import { clearSignInChecks, moveProviders } from "./providers";
+export { moveProviders };
 import { announce } from "./sync";
 import * as workspaces from "./workspaces";
 import { announceAdmins, findUser } from "../users";
@@ -262,35 +263,6 @@ export function renameDevice(id: string, name: string): Device | undefined {
   persist();
   tell(d.owner);
   return strip(d);
-}
-
-/**
- * Moves every provider that runs on one of `from` to `to`, or drops them when `to` is null, in the workspace's set and
- * in `owner`'s own set. A dropped provider that the default or a job points at: the default goes to the first one left,
- * the job's pick goes (it then uses the default). An account left with no provider loses its own set (it uses the
- * workspace's again). Writes go through providers.ts so its cache stays right.
- */
-export async function moveProviders(owner: string, from: string[], to: string | null): Promise<void> {
-  for (const scope of ["workspace", owner]) {
-    const cur = scope === "workspace" ? providerSettings() : ownSettings(scope);
-    if (!cur || !cur.instances.some((i) => from.includes(i.device ?? ""))) continue;
-    if (to) {
-      await saveSettings({ ...cur, instances: cur.instances.map((i) => (from.includes(i.device ?? "") ? { ...i, device: to } : i)) }, scope);
-      continue;
-    }
-    const instances = cur.instances.filter((i) => !from.includes(i.device ?? ""));
-    if (instances.length === 0 && scope !== "workspace") {
-      await dropOwnSettings(scope);
-      continue;
-    }
-    const left = (id: string) => instances.some((i) => i.id === id);
-    const next: ProviderSettings = {
-      instances,
-      default: left(cur.default.instance) ? cur.default : { instance: instances[0]?.id ?? "", model: "", effort: cur.default.effort },
-      jobs: Object.fromEntries(Object.entries(cur.jobs).filter(([, s]) => s && left(s.instance))),
-    };
-    await saveSettings(next, scope);
-  }
 }
 
 /** Revoking deletes the record: its token stops working at once, and the providers that ran on it go with it. */

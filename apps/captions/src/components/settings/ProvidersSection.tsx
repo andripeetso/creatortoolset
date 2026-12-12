@@ -10,6 +10,7 @@ import {
   type MacReport,
   removeInstanceFrom,
   runsOn,
+  sameProviderLaunch,
   type Driver,
   type ModelInfo,
   type ProviderCheck,
@@ -220,7 +221,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       if (!original) return;
       const result: ProviderCheck = await checkProvider(scopeKey as Scope, id);
       const current = editingRef.current?.instances.find((i) => i.id === id);
-      if (!current || original.home !== current.home || original.device !== current.device || original.driver !== current.driver) return;
+      if (!current || !sameProviderLaunch(original, current)) return;
       setView((v) => {
         if (!v) return v;
         const models = modelsOf(v, current);
@@ -247,8 +248,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       const current = set?.instances.find((i) => i.id === inst.id);
       const device = view.devices.find((d) => d.id === inst.device);
       setSigningIn(null);
-      if (scope === scopeKey && current?.enabled && current.driver === inst.driver && current.device === inst.device &&
-          current.home === inst.home && device?.online) {
+      if (scope === scopeKey && current?.enabled && sameProviderLaunch(inst, current) && device?.online) {
         if (device.report) tried.current.set(`${scope}:${inst.id}`, device.report.at);
         void testOne(scope, inst.id);
         return;
@@ -347,10 +347,21 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   };
   if (saves.current === 0) editingRef.current = editing;
 
+  // The workspace save returns settings alone. Drop the old program's check here as well as on the server.
+  const editedView = (v: ProvidersView, settings: ProviderSettings): ProvidersView => {
+    const previous = toOwn ? v.own : v.workspace?.settings;
+    const checks = { ...v.checks };
+    for (const old of previous?.instances ?? []) {
+      const current = settings.instances.find((i) => i.id === old.id);
+      if (!current || !sameProviderLaunch(old, current)) delete checks[`${scope}:${old.id}`];
+    }
+    return toOwn ? { ...v, own: settings, checks } : v.workspace ? { ...v, workspace: { ...v.workspace, settings }, checks } : v;
+  };
+
   // Saves the whole set and shows the change at once. Throws a sentence when it can't save; reverts first.
   const saveSet = async (next: ProviderSettings) => {
     editingRef.current = next;
-    setPending(toOwn ? { ...view, own: next } : view.workspace ? { ...view, workspace: { ...view.workspace, settings: next } } : view);
+    setPending(editedView(view, next));
     saves.current++;
     // A fast second edit already includes the first. Write them in that order too.
     const previous = saveQueue.current;
@@ -360,7 +371,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       await previous;
       if (!toOwn) {
         const saved = await saveWorkspace(next);
-        setView((v) => (v && v.workspace ? { ...v, workspace: { ...v.workspace, settings: saved } } : v));
+        setView((v) => v && editedView(v, saved));
       } else {
         setView(await saveOwn(next));
       }

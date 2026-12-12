@@ -60,14 +60,16 @@ afterEach(() => {
 });
 
 describe("provider settings and in-flight tests", () => {
-  it.each(["login", "model", "effort", "name"])("retains a change to the %s made during a provider test", async (change) => {
+  it.each(["login", "model", "effort", "name", "program"])("retains a change to the %s made during a provider test", async (change) => {
     as({ username: "alex", role: "admin" });
     const set = workspace();
+    if (change === "program") set.instances[0] = { id: hub.id, driver: "opencode", name: "Work", enabled: true, device: alex.device.id, binaryPath: "/opt/bin/one" };
     await saveSettings(set);
     const wait = relay(alex.token, "/wait");
     const test = app.request("/api/providers/workspace/claude_work/check", { method: "POST" });
     const req = (await (await wait).json()) as { id: string };
-    const next = workspace();
+    const next = structuredClone(set);
+    if (change === "program") next.instances[0]!.binaryPath = "/opt/bin/two";
     if (change === "login") next.instances[0]!.home = "/Users/me/.claude-new";
     if (change === "effort") next.default.effort = "low";
     if (change === "name") next.instances[0]!.name = "Renamed";
@@ -81,6 +83,19 @@ describe("provider settings and in-flight tests", () => {
     const check = view.checks["workspace:claude_work"];
     if (change === "name") expect(check).toMatchObject({ ok: true, model: set.default.model, text: "ready" });
     else expect(check).toBeUndefined();
+  });
+
+  it("discards a saved check and late calls when the program arguments change", async () => {
+    const inst = { id: "work", driver: "opencode", enabled: true, name: "Work", device: alex.device.id, launchArgs: ["--profile", "first"] };
+    const settings = workspace({ instances: [inst], default: { instance: inst.id, model: "m", effort: "high" } });
+    const run = { ...inst, model: "m" };
+    await saveSettings(parseSettings(settings));
+    await noteCallOutcome("workspace", inst.id, true, undefined, undefined, run);
+    expect(providerChecks()["workspace:work"]?.ok).toBe(true);
+    await saveSettings(parseSettings({ ...settings, instances: [{ ...inst, launchArgs: ["--profile", "second"] }] }));
+    await noteCallOutcome("workspace", inst.id, false, "Late error", undefined, run);
+    expect(providerChecks()["workspace:work"]).toBeUndefined();
+    expect(providerSettings().instances[0]?.lastCheck).toBeUndefined();
   });
 
   it("records job outcomes by model and ignores a late failure from the previous login", async () => {

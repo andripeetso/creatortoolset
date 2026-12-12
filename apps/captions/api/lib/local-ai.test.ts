@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ProviderCheck } from "../../contracts/providers";
+import type { ProviderCheck, Selection } from "../../contracts/providers";
 
 // Scratch where CT_SCRATCH_DIR says (an external disk), else the system temp folder.
 const scratch = process.env.CT_SCRATCH_DIR ?? os.tmpdir();
@@ -18,19 +18,19 @@ delete process.env.XDG_CONFIG_HOME; // a Linux test machine sets it: sign-ins ar
 // Setup saves passing checks itself. Only simulate the reply from the Mac.
 const mockCheck = vi.hoisted(() => ({
   next: { ok: true, ms: 5, error: undefined as string | undefined, note: undefined as string | undefined },
-  during: vi.fn<() => Promise<void>>(),
+  during: vi.fn<(selection: Selection) => Promise<void>>(),
 }));
 vi.mock("../providers", () => ({
-  checkInstance: async (): Promise<ProviderCheck> => {
-    await mockCheck.during();
-    return { ...mockCheck.next, model: "m", at: Date.now() };
+  probeInstance: async (_scope: string, _inst: unknown, selection: Selection): Promise<ProviderCheck> => {
+    await mockCheck.during(selection);
+    return { ...mockCheck.next, model: selection.model, at: Date.now() };
   },
 }));
 
 const { createUser, findUser } = await import("../users");
-const { pairDevice, touchDevice } = await import("./devices");
+const { pairDevice, revokeDevice, saveReport, touchDevice } = await import("./devices");
 const local = await import("./local-ai");
-const { ownSettings, saveSettings, connectedOwn, routeFor, parseSettings } = await import("./providers");
+const { ownSettings, saveSettings, connectedOwn, noteCallOutcome, routeFor, parseSettings } = await import("./providers");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
 const { plainError, parseClaudeAuth, parseCodexLogin, fallbackCandidates, firstExecutable, codexUpdateCommand, claudeFolders, codexWithKey, claudeMcpAdd, probeCli } = local;
 
@@ -332,7 +332,7 @@ describe("connect your AI", () => {
     expect(set.instances[0]).toEqual(saved);
     if (id === "other") {
       expect(result.state).toBe("ready");
-      expect(set.instances[1]).toMatchObject({ id: "local-claude", lastCheck: { ok: true, model: "m" } });
+      expect(set.instances[1]).toMatchObject({ id: "local-claude", lastCheck: { ok: true, model: "claude-opus-5-5" } });
     } else {
       expect(result.state).toBe("failed");
       expect(set.instances).toHaveLength(1);
@@ -354,6 +354,32 @@ describe("connect your AI", () => {
     expect(r).toEqual({ state: "ready", signedIn: true, answered: true, ms: 11 });
     expect(ownSettings("hal")?.instances).toEqual([expect.objectContaining({ id: "local-codex", driver: "codex", name: "Codex", enabled: true, device: device.id })]);
     expect(connectedOwn("hal")).toBe(true);
+  });
+
+  it("uses the tested model and effort if the other provider is removed during Connect", async () => {
+    const user = "newdefault";
+    const { device } = pairDevice(user, "Studio Mac");
+    touchDevice(device.id);
+    saveReport(device.id, { at: Date.now(), drivers: [{ driver: "codex", installed: true, models: ["live-only"] }], homes: [] });
+    world(["codex"], (_f, args) => args.join(" ") === "login status" ? { stdout: "Logged in using ChatGPT\n" } : undefined);
+    const other = { id: "other", driver: "claude", enabled: true, name: "Other", device: device.id };
+    await saveSettings({ instances: [other], default: { instance: other.id, model: "", effort: "high" }, jobs: {} }, user);
+    mockCheck.during.mockImplementationOnce(() => saveSettings(structuredClone(DEFAULT_SETTINGS), user));
+    const result = await local.connectCli(user, "codex", home, device.id);
+    expect(result.state).toBe("ready");
+    const tested = { instance: "local-codex", model: "live-only", effort: "high" };
+    expect(mockCheck.during).toHaveBeenLastCalledWith(tested);
+    expect(ownSettings(user)?.default).toEqual(tested);
+  });
+
+  it("does not connect a computer removed while the first check was running", async () => {
+    const user = "removedmac";
+    const { device } = pairDevice(user, "Studio Mac");
+    touchDevice(device.id);
+    world(["claude"], (f, args) => args.join(" ") === "auth status --json" ? { stdout: claudeAuth(true) } : claudeVersion(f, args));
+    mockCheck.during.mockImplementationOnce(async () => { await revokeDevice(device.id); });
+    expect((await local.connectCli(user, "claude", home, device.id)).state).toBe("failed");
+    expect(ownSettings(user)).toBeNull();
   });
 
   it("a Codex-only person's connect names a model the login lists, so the AI step's own save of the default is accepted", async () => {
@@ -429,17 +455,23 @@ describe("connect your AI", () => {
     expect(fresh.rows.filter((r) => r.found)).toEqual([expect.objectContaining({ id: "codex", found: true, signedIn: true, version: "codex-cli 0.50.0" })]);
   });
 
-  it("updates the same instance on a second connect, and keeps its check through a Settings save", async () => {
-    const before = ownSettings("fay")!;
+  it("reconnects with saved choices even when a background call finishes during the check", async () => {
+    const user = "reconnect";
+    const { device } = pairDevice(user, "Studio Mac");
+    touchDevice(device.id);
+    const saved = { id: "local-claude", driver: "claude", device: device.id, name: "Work", enabled: true,
+      customModels: ["custom"], favoriteModels: ["custom"], hiddenModels: ["old"], modelOrder: ["custom", "old"], envNames: ["WORK_ENV"] };
+    const selection = { instance: saved.id, model: "custom", effort: "high" as const };
+    await saveSettings({ instances: [saved], default: selection, jobs: {} }, user);
     world(["claude"], (f, args) => (args.join(" ") === "auth status --json" ? { stdout: claudeAuth(true) } : claudeVersion(f, args)));
     mockCheck.next = { ok: true, ms: 9, error: undefined, note: undefined };
-    await local.connectCli("fay", "claude", home, before.instances[0]!.device);
-    expect(ownSettings("fay")?.instances).toHaveLength(1);
+    mockCheck.during.mockImplementationOnce(() => noteCallOutcome(user, saved.id, false, "Timed out", undefined, saved));
+    expect((await local.connectCli(user, "claude", home, device.id)).state).toBe("ready");
+    const again = ownSettings(user)!;
+    expect(again.instances).toMatchObject([{ ...saved, lastCheck: { ok: true, model: "custom" } }]);
     // the Settings page sends its instances back without the check: the saved check stays
-    const again = ownSettings("fay")!;
-    await saveSettings(parseSettings({ instances: again.instances.map(({ lastCheck: _x, ...i }) => i), default: before.default, jobs: {} }, "fay"), "fay");
-    expect(ownSettings("fay")?.instances[0]?.lastCheck?.ok).toBe(true);
-    expect(connectedOwn("fay")).toBe(true);
+    await saveSettings(parseSettings(again, user), user);
+    expect(connectedOwn(user)).toBe(true);
   });
 
   it("reports a failed check in plain words, with the raw text for Details", async () => {

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import type { ModelInfo, ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope } from "../contracts/providers";
+import type { ModelInfo, ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope, Selection } from "../contracts/providers";
 import { effectiveSelection } from "../contracts/providers";
 import type { AuthVars } from "./auth";
 import { limitLine } from "../contracts/plans";
@@ -150,32 +150,34 @@ providersApp.put("/own", async (c) => {
  * One line through the instance's device, like the status check on the Mac: does it answer, with what model, how fast.
  * Settings keeps the result on the instance. Setup saves a passing check with the new connection.
  */
-export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null, { save = true } = {}): Promise<ProviderCheck> {
-  const device = inst.device ?? "";
+export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null): Promise<ProviderCheck> {
   const models = inst.model === undefined && s?.default.instance !== inst.id
     ? await liveModelsFor(inst, { allowServerLocal: scope === "workspace" || findAdmin(scope) })
     : [];
   const selection = effectiveSelection(s, inst, models);
+  const check = await probeInstance(scope, inst, selection);
+  await recordCheck(`${scope}:${inst.id}`, check, { login: inst, tested: selection });
+  return check;
+}
+
+export async function probeInstance(scope: Scope, inst: ProviderInstance, selection: Omit<Selection, "instance">): Promise<ProviderCheck> {
+  const device = inst.device ?? "";
   const { model, effort } = selection;
   const started = Date.now();
   // note: the plan's limit is reached (the sentence with its reset time); the AI is signed in and reachable, so the check passes
-  let check: ProviderCheck;
   try {
     const text = await streamMacClaude("Answer with one word.", "Reply with just: ready", undefined, () => {}, undefined, {
       label: "Provider check",
       skipOutcome: true,
       provider: { instance: inst.id, driver: inst.driver, home: inst.home, model, effort, device, scope, ...runFields(inst, selection) },
     });
-    check = { ok: true, ms: Date.now() - started, model, text: text.trim().slice(0, 80), at: Date.now() };
+    return { ok: true, ms: Date.now() - started, model, text: text.trim().slice(0, 80), at: Date.now() };
   } catch (e) {
     const error = (e instanceof Error ? e.message : String(e)).slice(0, 300);
-    check =
-      e instanceof MacClaudeError && e.kind === "limit"
+    return e instanceof MacClaudeError && e.kind === "limit"
         ? { ok: true, ms: Date.now() - started, model, note: limitLine(error), at: Date.now() }
         : { ok: false, ms: Date.now() - started, model, error, at: Date.now() };
   }
-  if (save) await recordCheck(`${scope}:${inst.id}`, check, { login: inst, tested: selection });
-  return check;
 }
 
 providersApp.post("/:scope/:id/check", async (c) => {
