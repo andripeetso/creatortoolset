@@ -52,6 +52,10 @@ describe("Prompt hygiene (REM-03)", () => {
   it("guides large edits in passes before committing to a full render, even outside the Editor", () => {
     for (const guide of [SYSTEM, EDITOR_GUIDE]) {
       expect(guide).toContain("one representative sequence");
+      expect(guide).toContain("front matter");
+      expect(guide).toContain("Keep the supplied story");
+      expect(guide).toContain("comment and approval before");
+      expect(guide).toContain("visual treatments for the same moment");
       expect(guide).toContain("editor_coverage");
       expect(guide).toContain("request specific material");
       expect(guide).toContain("unrequested AI imagery");

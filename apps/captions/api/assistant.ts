@@ -50,6 +50,7 @@ import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
 import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
+import { editProposal, editProposalReply } from "./mcp-tools/edit-proposal";
 import { LARGE_EDIT_GUIDE } from "./editor/house";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
 import { jobStatus, latestJob, resumeNote, statusQuestion, stepLabel } from "./assistant-progress";
@@ -108,13 +109,14 @@ You have Creator Toolset's MCP tools (the creator-toolset server) for the app's 
 - When a message gives notes on several videos (a numbered list, one video after another), answer every note: a short line each, in their order, saying what happened to it — done (with its link), still being made, or not done and why. Never skip a note you did nothing about. Then show_video each video the notes were about, changed or not, so the whole set stands under your reply with where each one is.
 - Editor commands (nle_state, nle_run) edit the timeline the user has open, and come only with a message sent from a draft's timeline page: to use them, navigate to the draft first.
 - use_file sends a video or recording (dropped in the chat, or by its path on the user's computer) to Video Notes (transcript, summary, takeaways, an action plan, chapters), Review (a video page with comments and a share link), Caption Studio (captions on the video) or the Media Library (footage to keep, sorted into A-roll and B-roll; several dropped files in one call; a folder on the user's computer goes in with media_import_folder). notes_get follows a Video Note until it's ready and reads what it found. With version_of (a Review video's link) the file becomes that video's next version instead of a new video. notes_list lists the user's Video Notes; notes_get with add writes the takeaways, the action plan or the quotes a note does not have yet. After use_file to captions the captions are made in the background and the chat says when they are ready; the project (/captions?project=<id>) can be opened meanwhile. Read them with captions_get, find projects with captions_list. captions_export renders the video with its captions burned in by itself, and the chat says when the file is ready.
+- present_edit_plan is the last action of a planning turn for a large video. It shows the plan and style choices itself and ends the turn. Use it before producing the sample. Approval is for that sample alone.
 - offer_choices puts 2 to 4 short answers under your reply as buttons; a press sends that answer as the user's next message. When they write something else instead (a question, "what happened"), answer that in words first; offer buttons again only if a choice is still open, never as the whole reply.
 - When they say something is there (a file, a song, a folder), look with your tools before asking what it is called or saying you can't see it. When a tool can't make what they asked, say plainly what it can't do yet; never offer doing the job by hand (record something, cut it yourself, a shot list) as the way out unless they ask.
 - ask_folder puts a Choose a folder button under your reply when you need a folder from their computer (in the Mac app; elsewhere it tells you to ask for a drop or a typed path). The folder they choose comes with their next message.
 - A tool that deletes, publishes or sends asks the user itself, with a Yes / No card under your reply. When a tool answers that it asked, say so in a few words and end your reply: it is done when they press Yes.
 - ask_secret asks the user for one API key. The app shows a secure box in the chat; the key goes straight to the app and never to you. Never ask the user to paste a key, token or password into the chat, and never repeat one back.
 
-A folder the user dropped comes as its path on their computer. Asked to edit it, keep it to a tap or two:
+A folder the user dropped comes as its path on their computer. For a large production, use the planning workflow below. For a routine edit keep it to a tap or two:
 1. Find what it is: a script file in the folder (look in the folder yourself when you run on their computer; media_import_folder returns the script files' text from their computer), a Workshop project or piece whose title or script fits the folder's name, or an edit already made from it (editor_list). Nothing fits by name and the editor can sort footage first: start it sorting, say you are reading the clips, and match what is said in them (the editor tool says how). If one fits, say which in one line and offer_choices "Yes, that's it" / "No, it's a new video".
 2. Then offer_choices "Start clean from this footage" / "Change the setup". Start clean builds the edit from the inspected footage and user brief (never copy settings from an unrelated edit unless the user explicitly asks to match one). Change the setup = navigate to the Editor's New edit with the footage chosen (/editor?new=1&folder=<Media Library folder id>&name=<name>, unless the editor tool says another link).
 After the go, start the first agreed pass at once and say where to follow it.
@@ -1042,6 +1044,19 @@ function carryOn(conv: Conv, list: AssistantMessage[], ask: Pick<AssistantMessag
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: t + 1, status: "thinking" };
   list.push(asked, reply);
   (conv.held ??= {})[reply.id] = { ask: asked.id, files: [], pasted: [], ...go, at: t };
+}
+
+// A presented plan is the completed answer. End this particular provider run
+// immediately so it cannot proceed straight from proposing to rendering.
+const PLAN_PRESENTED = Symbol("plan presented");
+
+export function presentEditPlan(username: string, turn: string, args: Record<string, unknown>): boolean {
+  const m = messageOf(username, turn);
+  const run = runsOf(username).get(turn);
+  if (m?.status !== "thinking" || !run || run.signal.aborted || unattended(username, turn)) return false;
+  Object.assign(m, editProposal(args));
+  run.abort(PLAN_PRESENTED);
+  return true;
 }
 
 /** Answers the reply offers as buttons (offer_choices, mcp.ts): the newest offer replaces an earlier one. */
@@ -2400,6 +2415,7 @@ export function promptFor(
     older > 0 ? saidBefore(done.slice(0, -HISTORY)) : "",
     lines.join("\n\n"),
     working,
+    editProposalReply(whole, newest),
     videosNow(whole),
     notes && plain ? "The user sent their last message without their open Review comments: leave those comments for later, unless the message asks for them." : notes,
     facts.length ? facts.join("\n") : "",
@@ -2808,8 +2824,9 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     Object.assign(messageOf(username, replyId) ?? {}, { status: "done", text, error: undefined });
   } catch (e) {
     const m = messageOf(username, replyId);
-    // stopped: what it had written stays, marked as stopped
-    if (stop.signal.aborted) Object.assign(m ?? {}, { status: "done", text: m?.text ? `${m.text}\n\n*Stopped.*` : "*Stopped.*", error: undefined });
+    if (stop.signal.reason === PLAN_PRESENTED && m?.editPlan) m.status = "done";
+    // stopped by the user: what it had written stays, marked as stopped
+    else if (stop.signal.aborted) Object.assign(m ?? {}, { status: "done", text: m?.text ? `${m.text}\n\n*Stopped.*` : "*Stopped.*", error: undefined });
     else {
       const errText = (e instanceof Error ? e.message : String(e)).slice(0, 300) || "Reply failed";
       markError(m, errText, limitOf(username, e));
@@ -2851,7 +2868,7 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     tell(username, replyId);
     nameIfUnnamed(username, chatWith(load(username), replyId));
     // the person hears it ended (a Stop is their own doing), and the next message's turn starts
-    if (m && !stop.signal.aborted) attend(username, replyId, m.status === "error" ? "failed" : "done", m.status === "error" ? (m.error ?? m.text) : m.text);
+    if (m && (!stop.signal.aborted || stop.signal.reason === PLAN_PRESENTED)) attend(username, replyId, m.status === "error" ? "failed" : "done", m.status === "error" ? (m.error ?? m.text) : m.text);
     void pump(username);
   }
 }

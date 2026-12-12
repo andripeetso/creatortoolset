@@ -82,6 +82,8 @@ export interface AssistantMessage {
   media?: AssistantMedia[];
   /** Answers the reply offers as buttons (offer_choices): a press sends that one as the user's message. */
   choices?: string[];
+  /** A proposed edit awaiting feedback. Only the sample is offered for approval. */
+  editPlan?: true;
   /** The reply asks for a folder on the user's computer (ask_folder): in the Mac app a Choose a folder button under it; the chosen folder goes with their next message. */
   folderAsk?: { why: string };
   /** A tool needs the person first (contracts/library.ts ActionNeeded): the chat card under the reply. */

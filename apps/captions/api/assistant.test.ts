@@ -1232,3 +1232,49 @@ describe("enrichMessages symbolic guards & edit-turn pendingRevision cleanup", (
     });
   });
 });
+
+describe("edit planning in the Assistant", () => {
+  it("ends the planning run, takes comments, then approves just the selected sample", async () => {
+    const cookie = await cookieOf("ana");
+    const device = { authorization: `Bearer ${mac.token}` };
+    const send = async (text: string) => {
+      const res = await app.request("/api/assistant/turn", { method: "POST", ...json({ text }, { cookie }) });
+      expect(res.status).toBe(202);
+      const job = await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) });
+      return await job.json() as { id: string; user: string; mcp: { token: string } };
+    };
+    const plan = {
+      story: "Keep all four chapters about the old theatre.",
+      reference: "At 0:14 the camera follows a ticket into the auditorium.",
+      coverage: "The lobby is missing. Ask the projectionist for a picture.",
+      sample: "First twenty seconds with the original voice.",
+      looks: [{ name: "Paper", treatment: "Follow the ticket across an old poster." }, { name: "Film", treatment: "Start inside the auditorium." }],
+    };
+    const first = await send("Make a documentary from my script.");
+    const present = async (token: string, story: string) => {
+      expect((await toolOf(token, "present_edit_plan", { ...plan, story })).error).toBe(false);
+      await vi.waitFor(() => expect(jobTokenUser(`Bearer ${token}`)).toBeNull());
+      const state = await app.request("/api/assistant", { headers: { cookie } });
+      const view = await state.json() as { messages: import("../contracts/assistant").AssistantMessage[] };
+      const m = view.messages.at(-1)!;
+      expect(m).toMatchObject({ editPlan: true, status: "done", choices: ["Approve sample · Paper", "Approve sample · Film", "Revise the plan"] });
+      for (const line of [story, plan.reference, plan.coverage, plan.sample]) expect(m.text).toContain(line);
+      expect(m.text).not.toContain("Stopped");
+    };
+    expect((await toolOf(first.mcp.token, "present_edit_plan", { ...plan, looks: [] })).error).toBe(true);
+    await present(first.mcp.token, plan.story);
+    const change = await send("Use the projectionist’s original introduction.");
+    expect(change.user).toContain("re-present the revised plan");
+    await present(change.mcp.token, "Open with the projectionist.");
+    const spoken = await send("Go with Film for the sample, lighter grain and no flicker. Use my Textures folder.");
+    expect(spoken.user).toContain("lighter grain and no flicker. Use my Textures folder.");
+    expect(spoken.user).toContain("Open with the projectionist.");
+    expect(spoken.user).toContain("approves only the sample, including their refinements");
+    expect(spoken.user).not.toContain("The creator chose the look");
+    await present(spoken.mcp.token, "Open with the projectionist. Keep the grain subtle.");
+    const sample = await send("Approve sample · Film");
+    expect(sample.user).toContain("Open with the projectionist. Keep the grain subtle.");
+    expect(sample.user).toContain("Make only the proposed sample");
+    await app.request(`/api/devices/relay/${sample.id}/done`, { method: "POST", ...json({ text: "Here’s the sample." }, device) });
+  });
+});
