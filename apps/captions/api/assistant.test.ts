@@ -1254,21 +1254,24 @@ describe("edit planning in the Assistant", () => {
     const guide = await toolOf(first.mcp.token, "editor_guide", { brief: "A documentary with an interview" });
     expect(guide.error).toBe(false);
     expect(JSON.parse(guide.text)).toMatchObject({ format: "documentary", workflow: expect.stringContaining("one representative sequence") });
-    const present = async (token: string, story: string) => {
-      expect((await toolOf(token, "present_edit_plan", { ...plan, story })).error).toBe(false);
+    const present = async (token: string, story: string, durations?: { target_s: number; covered_s: number }) => {
+      expect((await toolOf(token, "present_edit_plan", { ...plan, story, ...durations })).error).toBe(false);
       await vi.waitFor(() => expect(jobTokenUser(`Bearer ${token}`)).toBeNull());
       const state = await app.request("/api/assistant", { headers: { cookie } });
       const view = await state.json() as { messages: import("../contracts/assistant").AssistantMessage[] };
       const m = view.messages.at(-1)!;
       expect(m).toMatchObject({ editPlan: true, status: "done", choices: ["Approve sample · Paper", "Approve sample · Film", "Revise the plan"] });
       for (const line of [story, plan.reference, plan.coverage, plan.sample]) expect(m.text).toContain(line);
+      if (durations && durations.covered_s < durations.target_s) expect(m.text).toContain("5:00 of 12:00. That leaves 7:00 to illustrate.");
+      else expect(m.text).not.toContain("to illustrate.");
       expect(m.text).not.toContain("Stopped");
     };
     expect((await toolOf(first.mcp.token, "present_edit_plan", { ...plan, looks: [] })).error).toBe(true);
-    await present(first.mcp.token, plan.story);
+    await present(first.mcp.token, plan.story, { target_s: 720, covered_s: 300 });
     const change = await send("Use the projectionist’s original introduction.");
     expect(change.user).toContain("re-present the revised plan");
-    await present(change.mcp.token, "Open with the projectionist.");
+    expect(change.user).toContain("7:00 to illustrate");
+    await present(change.mcp.token, "Open with the projectionist.", { target_s: 720, covered_s: 720 });
     const spoken = await send("Go with Film for the sample, lighter grain and no flicker. Use my Textures folder.");
     expect(spoken.user).toContain("lighter grain and no flicker. Use my Textures folder.");
     expect(spoken.user).toContain("Open with the projectionist.");

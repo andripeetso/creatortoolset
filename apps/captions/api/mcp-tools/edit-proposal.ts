@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "../../contracts/assistant";
-import { ToolError, type Args, type ToolDef } from "./types";
+import { clock, ToolError, type Args, type ToolDef } from "./types";
 
 /** The same text and answer buttons work in the dock and on the phone. */
 export const editProposalTool: ToolDef = {
@@ -10,8 +10,10 @@ export const editProposalTool: ToolDef = {
     properties: {
       story: { type: "string", description: "Story, script order and estimated or measured runtime. Flag any mismatch." },
       reference: { type: "string", description: "What you saw at specific moments in the reference and what to borrow. If unavailable, say so and offer to analyze one." },
-      coverage: { type: "string", description: "What the footage supports, missing scenes and how to source them." },
-      sample: { type: "string", description: "Exact first sequence, duration and what the viewer will see and hear." },
+      target_s: { type: "integer", minimum: 1, description: "Full runtime in seconds when known." },
+      covered_s: { type: "integer", minimum: 0, description: "Seconds supported by distinct usable visuals at planned pace. Omit if unknown." },
+      coverage: { type: "string", description: "Separate verified material from missing shots. Recommend how to get them or adapt the cut." },
+      sample: { type: "string", description: "Duration, action and sound using verified sources. Label any needed shot and give an available alternative." },
       looks: {
         type: "array", minItems: 1, maxItems: 3,
         items: {
@@ -29,6 +31,16 @@ export const editProposalTool: ToolDef = {
 };
 
 const REVISE = "Revise the plan";
+
+/** A duration estimate can expose a shortage. Enough seconds cannot prove the
+ * right scenes exist, so always keep the director's specific footage notes. */
+function shortfall(target: unknown, covered: unknown): string {
+  if (typeof target !== "number" || typeof covered !== "number" ||
+      !Number.isSafeInteger(target) || !Number.isSafeInteger(covered) || covered < 0 || covered >= target) return "";
+  const time = (seconds: number) => clock(seconds).replace(/\.00$/, "");
+  return `The available pictures cover about ${time(covered)} of ${time(target)}. That leaves ${time(target - covered)} to illustrate.\n\n`;
+}
+
 const line = (value: unknown, field: string) => {
   if (typeof value !== "string" || !value.trim()) throw new ToolError(`Give the plan's ${field}.`);
   return value.trim().replace(/\s+/g, " ");
@@ -45,7 +57,7 @@ export function editProposal(args: Args) {
   const text = [
     `**Edit plan**\n\n${line(args.story, "story")}`,
     `**Reference**\n\n${line(args.reference, "reference notes")}`,
-    `**Footage**\n\n${line(args.coverage, "footage needs")}`,
+    `**Footage**\n\n${shortfall(args.target_s, args.covered_s)}${line(args.coverage, "footage needs")}`,
     `**First sample**\n\n${line(args.sample, "sample")}`,
     ...looks.map(({ name, treatment }, i) => `**${name}${i === 0 && looks.length > 1 ? " (recommended)" : ""}** — ${treatment}`),
     "Choose a look here or in your own words to approve just the sample. You can also suggest changes to the plan. We’ll review the sample before making the full cut.",
