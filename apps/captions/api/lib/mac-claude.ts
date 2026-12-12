@@ -12,7 +12,7 @@ import { env, keepsOverRestart } from "./env";
 import { deviceName, deviceOf as deviceRecord, isOnline, noteMachineId, saveReport, touchDevice } from "./devices";
 import { saveLimits } from "./limits";
 import { leave, onLeave } from "./sync";
-import { MODEL_RE, noteCallOutcome } from "./providers";
+import { instanceIn, MODEL_RE, noteCallOutcome, providerChecks } from "./providers";
 import { okId } from "./workshop/validate";
 import { workspaceScope } from "./workshop/workspace";
 
@@ -581,6 +581,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const timeoutMs = asked.timeoutMs ?? TOTAL_MS;
+    let receivedText = false;
     const r: Req = {
       ...asked,
       onStep: hooks.onStep,
@@ -590,7 +591,19 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       text: "",
       seen: started,
       chain: Promise.resolve(),
-      onDelta,
+      onDelta: (text) => {
+        // A long turn can keep streaming for minutes. Clear a matching failure as soon as a real
+        // answer starts, without treating a heartbeat or a limit notice as a recovery.
+        if (!receivedText && text.trim()) {
+          receivedText = true;
+          const p = r.provider;
+          if (p?.scope && p.instance && !hooks.skipOutcome) {
+            const last = providerChecks()[`${p.scope}:${p.instance}`] ?? instanceIn(p.scope, p.instance)?.lastCheck;
+            if (last?.ok === false && last.model === askedModel(r) && !isLimitNotice(text)) noteOutcome(true);
+          }
+        }
+        return onDelta(text);
+      },
       done: (text, usage, session, background) => {
         end();
         if (usage) {

@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "mac-claude-")); // the usage tally lands here
 const { isOnline, pairDevice } = await import("./devices");
 const { backgroundRoom, driverLabel, macUsageLines, macUsageSince, patienceMs, recordUsage, relayRoutes, streamMacClaude: streamOnMac, usageIn, usageOf } = await import("./mac-claude");
-const { providerChecks, saveSettings } = await import("./providers");
+const { providerChecks, recordCheck, saveSettings } = await import("./providers");
 const { workspaceScope } = await import("./workshop/workspace");
 import type { MacOpts, MacUsage } from "./mac-claude";
 
@@ -300,6 +300,39 @@ describe("Claude on the Mac", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("clears a failed Codex check on the first real reply and ignores a slower test failure", async () => {
+    const { checkInstance } = await import("../providers");
+    const inst = { id: "active", name: "Codex", driver: "codex", enabled: true, device: mac.id };
+    const selection = { instance: inst.id, model: "model-one", effort: "high" as const };
+    const settings = { instances: [inst], default: selection, jobs: {} };
+    const key = "alex:active";
+    await saveSettings(settings, "alex");
+    await recordCheck(key, { ok: false, model: selection.model, ms: 0, at: 1 });
+
+    const slow = checkInstance("alex", inst, settings);
+    const alsoTesting = checkInstance("alex", inst, settings);
+    const probe = await (await post("/wait")).json() as { id: string };
+    const provider = { ...selection, driver: inst.driver, device: mac.id, scope: "alex" };
+    const answer = streamMacClaude("sys", "work", undefined, () => {}, undefined, { provider });
+    const req = await (await post("/wait")).json() as { id: string; user: string };
+    expect(req.user).toBe("work");
+    await post(`/${req.id}/text`, { text: " " });
+    expect(providerChecks()[key].ok).toBe(false);
+    await post(`/${req.id}/text`, { text: "Working on it" });
+    await vi.waitFor(() => expect(providerChecks()[key]).toMatchObject({ ok: true, model: selection.model }));
+    await post(`/${probe.id}/fail`, { error: "Timed out" });
+    expect(await slow).toMatchObject({ ok: true, model: selection.model });
+    expect(await alsoTesting).toEqual(await slow);
+    expect(providerChecks()[key].ok).toBe(true);
+    await post(`/${req.id}/done`, { text: "Finished" });
+    expect(await answer).toBe("Finished");
+    // A later standalone failure still counts.
+    const later = checkInstance("alex", inst, settings);
+    const next = await (await post("/wait")).json() as { id: string };
+    await post(`/${next.id}/fail`, { error: "Unavailable" });
+    expect(await later).toMatchObject({ ok: false });
   });
 
   it("skipFailOutcome suppresses recording failed provider health while normal failures still record it", async () => {

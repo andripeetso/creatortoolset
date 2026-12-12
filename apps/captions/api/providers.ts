@@ -1,11 +1,11 @@
 import { Hono } from "hono";
 import type { ModelInfo, ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope, Selection } from "../contracts/providers";
-import { effectiveSelection } from "../contracts/providers";
+import { autoTestDue, effectiveSelection, isDefaultHome, runsOn, sameProviderLaunch } from "../contracts/providers";
 import type { AuthVars } from "./auth";
 import { limitLine } from "../contracts/plans";
 import { TEAM_AI_TOOLS } from "../contracts/workspaces";
 import { MacClaudeError, requestDeviceReport, streamMacClaude, macUsageLines } from "./lib/mac-claude";
-import { forViewer, isOnline, listDevices } from "./lib/devices";
+import { deviceOf, forViewer, isOnline, listDevices } from "./lib/devices";
 import { deviceIdOf, driverCatalog, dropOwnSettings, instanceIn, liveModelInfoFor, liveModelsFor, ownSettings, parseSettings, providerChecks, providerSettings, recordCheck, routeFor, runFields, saveSettings } from "./lib/providers";
 import { limitsFor, type LimitRef } from "./lib/limits";
 import { hasTeam } from "./lib/env";
@@ -146,6 +146,9 @@ providersApp.put("/own", async (c) => {
   }
 });
 
+// The picker and Settings can notice a failure together, even in different windows.
+const testing = new Map<string, { inst: ProviderInstance; selection: Omit<Selection, "instance">; result: Promise<ProviderCheck> }>();
+
 /**
  * One line through the instance's device, like the status check on the Mac: does it answer, with what model, how fast.
  * Settings keeps the result on the instance. Setup saves a passing check with the new connection.
@@ -155,9 +158,21 @@ export async function checkInstance(scope: Scope, inst: ProviderInstance, s: Pro
     ? await liveModelsFor(inst, { allowServerLocal: scope === "workspace" || findAdmin(scope) })
     : [];
   const selection = effectiveSelection(s, inst, models);
-  const check = await probeInstance(scope, inst, selection);
-  await recordCheck(`${scope}:${inst.id}`, check, { login: inst, tested: selection });
-  return check;
+  const key = `${scope}:${inst.id}`;
+  const running = testing.get(key);
+  if (running && sameProviderLaunch(running.inst, inst) && running.selection.model === selection.model &&
+      running.selection.effort === selection.effort && running.selection.mode === selection.mode) return running.result;
+  const beforeTest = providerChecks()[key];
+  const result = probeInstance(scope, inst, selection).then(async (check) => {
+    const newer = await recordCheck(key, check, { login: inst, tested: selection, beforeTest });
+    return newer ?? check;
+  });
+  testing.set(key, { inst, selection, result });
+  try {
+    return await result;
+  } finally {
+    if (testing.get(key)?.result === result) testing.delete(key);
+  }
 }
 
 export async function probeInstance(scope: Scope, inst: ProviderInstance, selection: Omit<Selection, "instance">): Promise<ProviderCheck> {
@@ -187,6 +202,21 @@ providersApp.post("/:scope/:id/check", async (c) => {
   const inst = instanceIn(scope, c.req.param("id"));
   if (!inst) return c.json({ error: "Provider not found" }, 404);
   const s = scope === "workspace" ? providerSettings() : ownSettings(scope);
+  // Retry only the failure the picker saw. A newer response, a different model, or an
+  // old computer report makes a new prompt unnecessary. Explicit Test still runs immediately.
+  const retry = c.req.query("retry");
+  if (retry !== undefined) {
+    const last = providerChecks()[`${scope}:${inst.id}`] ?? inst.lastCheck;
+    if (!last || last.ok || last.at !== Number(retry) || s?.default.instance !== inst.id ||
+        last.model !== s.default.model || !inst.device || inst.binaryPath || inst.driver === "acp") return c.json(null);
+    const report = deviceOf(inst.device)?.report;
+    const driver = report?.drivers.find((d) => d.driver === inst.driver);
+    const defaultLogin = !inst.preset && (!inst.home || isDefaultHome(inst.driver, inst.home));
+    if (!autoTestDue({
+      enabled: inst.enabled, runs: runsOn(inst.driver), online: isOnline(inst.device), reportAt: report?.at,
+      installed: driver?.installed, signedIn: defaultLogin ? driver?.signedIn : undefined, check: last,
+    })) return c.json(null);
+  }
   return c.json(await checkInstance(scope, inst, s));
 });
 

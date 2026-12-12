@@ -9,11 +9,12 @@ import { DefaultAiButton, JobAiPicker, JobAiSwitcher } from "./JobAiPicker";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const { toastError, saveOwnMock, saveWorkspaceMock, providersMock, keysMock } = vi.hoisted(() => ({
+const { toastError, saveOwnMock, saveWorkspaceMock, retryFailedProvider, providersMock, keysMock } = vi.hoisted(() => ({
   keysMock: { list: [] as { env: string; set: boolean }[] },
   toastError: vi.fn(),
   saveOwnMock: vi.fn(),
   saveWorkspaceMock: vi.fn(),
+  retryFailedProvider: vi.fn(async () => null),
   providersMock: {
     data: null as ProvidersView | null,
     set: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock("@/lib/providers", async (orig) => {
   return {
     ...actual,
     useProviders: () => providersMock,
+    retryFailedProvider,
     saveOwn: saveOwnMock,
     saveWorkspace: saveWorkspaceMock,
   };
@@ -82,6 +84,7 @@ afterEach(() => {
   toastError.mockReset();
   saveOwnMock.mockReset();
   saveWorkspaceMock.mockReset();
+  retryFailedProvider.mockClear();
   providersMock.data = null;
   providersMock.set.mockReset();
   providersMock.refresh.mockReset();
@@ -96,6 +99,32 @@ async function render(el: React.ReactElement) {
 }
 
 describe("JobAiPicker", () => {
+  it("refreshes a failed default on return, retrying only after the backoff and stopping once it recovers", async () => {
+    const settings = mkSettings();
+    const view = mkView(settings);
+    providersMock.data = view;
+    const failure = { ok: false, ms: 0, at: Date.now(), model: settings.default.model, error: "Timed out" };
+    view.checks["workspace:claude-1"] = failure;
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(failure.at);
+    try {
+      const host = await render(<MemoryRouter><DefaultAiButton /></MemoryRouter>);
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+      expect(providersMock.refresh).toHaveBeenCalledTimes(1);
+      expect(retryFailedProvider).not.toHaveBeenCalled();
+      clock.mockReturnValue(failure.at + 5 * 60_000);
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+      expect(retryFailedProvider).toHaveBeenCalledWith("workspace", "claude-1", failure.at);
+      view.checks["workspace:claude-1"] = { ok: true, ms: 0, at: Date.now(), model: settings.default.model };
+      await act(async () => root!.render(<MemoryRouter><DefaultAiButton /></MemoryRouter>));
+      expect(host.querySelector('[title="Ready"]')).toBeTruthy();
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+      expect(retryFailedProvider).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("names the status of each login and links to Providers without changing the model", async () => {
     const settings = mkSettings({ instances: [mkInst("claude-1", "Main"), { ...mkInst("second", "Second"), model: "" }, mkInst("third", "Third")] });
     providersMock.data = mkView(settings);

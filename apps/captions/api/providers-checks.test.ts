@@ -87,6 +87,39 @@ describe("calls completing close together", () => {
   });
 });
 
+describe("retrying a red default in the picker", () => {
+  it("rechecks only the current failure after a newer report and skips another window's stale retry", async () => {
+    const { pairDevice, saveReport, touchDevice } = await import("./lib/devices");
+    const { relayRoutes } = await import("./lib/mac-claude");
+    const { recordCheck } = await import("./lib/providers");
+    const { device } = pairDevice("ana", "Studio");
+    const relay = relayRoutes(() => device.id);
+    const inst = { id: "retry", driver: "codex", name: "Codex", enabled: true, device: device.id };
+    const selection = { instance: inst.id, model: "model-one", effort: "high" as const };
+    const prior = ownSettings("ana")!;
+    await saveSettings({ instances: [...prior.instances, inst], default: selection, jobs: {} }, "ana");
+    const failed = Date.now() - 10 * 60_000;
+    const retry = async (at: number) => (await app.request(`/api/providers/ana/retry/check?retry=${at}`, { method: "POST" })).json();
+    const report = (at: number) => saveReport(device.id, { at, drivers: [{ driver: "codex", installed: true, signedIn: true }], homes: [] });
+    try {
+      touchDevice(device.id);
+      report(failed - 1);
+      await recordCheck("ana:retry", { ok: false, ms: 0, model: selection.model, at: failed });
+      expect(await retry(failed)).toBeNull();
+      report(Date.now());
+      expect(await retry(failed - 1000)).toBeNull();
+      const result = retry(failed);
+      const request = await (await relay.request("/wait", { method: "POST" })).json() as { id: string; model: string };
+      expect(request.model).toBe(selection.model);
+      await relay.request(`/${request.id}/done`, { method: "POST", body: JSON.stringify({ text: "ready" }), headers: { "Content-Type": "application/json" } });
+      expect(await result).toMatchObject({ ok: true, model: selection.model });
+      expect(await retry(failed)).toBeNull();
+    } finally {
+      await saveSettings(prior, "ana");
+    }
+  });
+});
+
 describe("the team's AI", () => {
   // It belongs to no account: the admins are shown it (viewFor), so each of them hears when it starts or stops answering.
   it("tells every admin when its check changes, and nobody when the same result comes again", async () => {

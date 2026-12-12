@@ -262,7 +262,7 @@ export async function noteCallOutcome(scope: Scope, instance: string, ok: boolea
   await recordCheck(key, result, { login: run, fromCall: true });
 }
 /** Keeps a check (Settings shows it) and, on the instance it was for, its `lastCheck` (kept across restarts). */
-export function recordCheck(key: string, c: ProviderCheck, options: { login?: CheckedLogin; tested?: Omit<Selection, "instance">; fromCall?: boolean } = {}): Promise<void> {
+export function recordCheck(key: string, c: ProviderCheck, options: { login?: CheckedLogin; tested?: Omit<Selection, "instance">; beforeTest?: ProviderCheck; fromCall?: boolean } = {}): Promise<ProviderCheck | void> {
   const { login, tested, fromCall } = options;
   return queueWrite(async () => {
     const at = key.lastIndexOf(":");
@@ -276,6 +276,10 @@ export function recordCheck(key: string, c: ProviderCheck, options: { login?: Ch
       const models = current.model === undefined && s.default.instance !== id ? modelsFor(current) : [];
       const selected = effectiveSelection(s, current, models);
       if (tested.model !== selected.model || tested.effort !== selected.effort || tested.mode !== selected.mode) return;
+      // A test that timed out while the same model was already answering must not turn it red again.
+      // Return the winning result to Settings too, since it also paints the response directly.
+      const latest = checks[key];
+      if (!c.ok && latest?.ok && latest !== options.beforeTest && latest.model === c.model) return latest;
     }
     const was = current.lastCheck;
     if (fromCall) {

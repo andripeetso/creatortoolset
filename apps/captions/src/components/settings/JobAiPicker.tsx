@@ -1,9 +1,10 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronRight, Settings2, Star } from "lucide-react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import {
   MODEL_RE,
+  RETEST_AFTER_MS,
   type Effort,
   type JobId,
   type ModelInfo,
@@ -27,6 +28,7 @@ import {
   modelSubProvider,
   failedCheckReason,
   modelsOf,
+  retryFailedProvider,
   saveOwn,
   saveWorkspace,
   shortModelLabel,
@@ -462,6 +464,8 @@ const OWN_KEY = "Anthropic API";
 const OWN_KEY_NOTE = "Your own key";
 
 export interface JobAiPickerProps {
+  /** Only the account's default picker follows up on a failed request. */
+  recovery?: { scope: Scope; refresh: () => Promise<void> };
   label: string;
   sel?: Selection;
   /** Default selection when `sel` is unset (omit for the top-level Default row itself). */
@@ -488,6 +492,7 @@ export interface JobAiPickerProps {
  * sub-provider grouping, hidden-model filtering, legacy folding, and live health dots.
  */
 export function JobAiPicker({
+  recovery,
   label,
   sel,
   fallback,
@@ -537,6 +542,27 @@ export function JobAiPicker({
     return check?.model === model ? check : undefined;
   });
   const curCheck = inst ? checkForSelection?.(inst) : undefined;
+  const failedAt = recovery && !disabled && inst?.enabled && curCheck?.ok === false ? curCheck.at : undefined;
+  const { scope, refresh } = recovery ?? {};
+  const retrying = useRef(false);
+  const revisit = useCallback(() => {
+    if (!scope || !refresh || failedAt === undefined || retrying.current || document.hidden) return;
+    retrying.current = true;
+    // A successful run may already have cleared the dot while this window was asleep.
+    // For an older failure the server also checks for a fresh report before sending a short test.
+    const retry = Date.now() - failedAt >= RETEST_AFTER_MS ? retryFailedProvider(scope, cur.instance, failedAt) : Promise.resolve();
+    void retry.catch(() => {}).then(refresh).catch(() => {}).finally(() => { retrying.current = false; });
+  }, [scope, refresh, cur.instance, failedAt]);
+  useEffect(() => {
+    if (failedAt === undefined) return;
+    if (Date.now() - failedAt >= RETEST_AFTER_MS) revisit();
+    window.addEventListener("focus", revisit);
+    document.addEventListener("visibilitychange", revisit);
+    return () => {
+      window.removeEventListener("focus", revisit);
+      document.removeEventListener("visibilitychange", revisit);
+    };
+  }, [failedAt, revisit]);
 
   const fallbackInst = fallback ? set.instances.find((i) => i.id === fallback.instance) : undefined;
   const fallbackEffective = fallback && fallbackInst
@@ -601,6 +627,7 @@ export function JobAiPicker({
         if (disabled) return;
         setOpen(next);
         if (next) {
+          revisit();
           setRailTab(defaultTab);
         } else {
           setQuery("");
@@ -830,6 +857,7 @@ export function JobAiSwitcher({
   return (
     <JobAiPicker
       compact
+      recovery={job ? undefined : { scope, refresh: providers.refresh }}
       className={className}
       onlyEnabled
       align={align}

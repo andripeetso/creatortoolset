@@ -49,12 +49,12 @@ export const saveWorkspace = (settings: ProviderSettings) =>
 export const saveOwn = (settings: ProviderSettings | null) =>
   fetch("/api/providers/own", jsonInit(settings, "PUT")).then((r) => json<ProvidersView>(r));
 
-/** One short question through the instance's device. `scope` is "workspace" or the account's username. */
-export const checkProvider = (scope: Scope, id: string) =>
-  // a test the computer never answers ends here, so "Testing…" is never the resting state
-  fetch(`/api/providers/${encodeURIComponent(scope)}/${encodeURIComponent(id)}/check`, { method: "POST", signal: AbortSignal.timeout(90_000) }).then((r) =>
-    json<ProviderCheck>(r),
-  );
+/** One short question through the instance's computer. A retry can be skipped if it already recovered. */
+const providerTest = (scope: Scope, id: string, query = "") =>
+  fetch(`/api/providers/${encodeURIComponent(scope)}/${encodeURIComponent(id)}/check${query}`, { method: "POST", signal: AbortSignal.timeout(90_000) });
+export const checkProvider = (scope: Scope, id: string) => providerTest(scope, id).then(json<ProviderCheck>);
+export const retryFailedProvider = (scope: Scope, id: string, at: number) =>
+  providerTest(scope, id, `?retry=${at}`).then(json<ProviderCheck | null>);
 
 /** Re-probes a provider's live model catalog (and wakes a paired Mac to report fresh models). */
 export const refreshProviderModels = (scope: Scope, id: string) =>
@@ -220,9 +220,7 @@ export const shortSelectionLabel = (s: Selection, name: string, info?: ModelInfo
   return s.effort === "recommended" ? base : `${base} ${effortLabel(s.effort)}`;
 };
 
-/** A failed test is not repeated by itself for this long (the person can press Test at any time). */
-export const RETEST_AFTER_MS = 5 * 60_000;
-
+export { autoTestDue, RETEST_AFTER_MS } from "@contracts/providers";
 export { SIGN_IN_ERROR_RE };
 
 /** Real calls also set the dot. Only a timed probe is known to have been a test. */
@@ -230,27 +228,6 @@ export function failedCheckReason(check: ProviderCheck) {
   if (/did not pick up|is offline|stopped answering/i.test(check.error ?? "")) return "Computer offline";
   if (SIGN_IN_ERROR_RE.test(check.error ?? "")) return "Needs sign-in";
   return check.ms ? "Test failed" : "Request failed";
-}
-
-/**
- * Whether Providers tests an AI by itself, once: it is on, runs, its computer is online and has reported the tool as
- * installed (and not signed out), and either nothing is on record, or the last result failed, the computer has reported
- * since and RETEST_AFTER_MS has passed. A tool that is off, not installed, or signed out is never tested: its row says
- * what to do.
- */
-export function autoTestDue(o: {
-  enabled: boolean;
-  runs: boolean;
-  online: boolean;
-  reportAt?: number;
-  installed?: boolean;
-  signedIn?: boolean;
-  check?: { ok: boolean; at: number };
-  now?: number;
-}): boolean {
-  if (!o.enabled || !o.runs || !o.online || o.reportAt === undefined || o.installed !== true || o.signedIn === false) return false;
-  if (!o.check) return true;
-  return !o.check.ok && o.reportAt > o.check.at && (o.now ?? Date.now()) - o.check.at >= RETEST_AFTER_MS;
 }
 
 /**

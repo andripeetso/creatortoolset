@@ -401,6 +401,30 @@ export function parseMachine(v: unknown): Machine | undefined {
   return m;
 }
 
+/** A failed test is not repeated by itself for this long (the person can press Test at any time). */
+export const RETEST_AFTER_MS = 5 * 60_000;
+
+/**
+ * Whether Providers tests an AI by itself, once: it is on, runs, its computer is online and has reported the tool as
+ * installed (and not signed out), and either nothing is on record, or the last result failed, the computer has reported
+ * since and RETEST_AFTER_MS has passed. A tool that is off, not installed, or signed out is never tested: its row says
+ * what to do.
+ */
+export function autoTestDue(o: {
+  enabled: boolean;
+  runs: boolean;
+  online: boolean;
+  reportAt?: number;
+  installed?: boolean;
+  signedIn?: boolean;
+  check?: { ok: boolean; at: number };
+  now?: number;
+}): boolean {
+  if (!o.enabled || !o.runs || !o.online || o.reportAt === undefined || o.installed !== true || o.signedIn === false) return false;
+  if (!o.check) return true;
+  return !o.check.ok && o.reportAt > o.check.at && (o.now ?? Date.now()) - o.check.at >= RETEST_AFTER_MS;
+}
+
 /** A provider's check (POST /api/providers/:id/check): a one-line prompt through the Mac. */
 export interface ProviderCheck {
   ok: boolean;
