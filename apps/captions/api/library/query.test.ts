@@ -39,6 +39,19 @@ const page = (db: DatabaseSync, library: string, query: Parameters<typeof parseS
 const ids = (p: { items: { id: string }[] }) => p.items.map((a) => a.id);
 
 describe("library asset query", () => {
+  it("finds only my phone videos before pagination, even below newer imports", () => {
+    const db = seed();
+    db.exec("UPDATE asset_versions SET origin = 'phone' WHERE id IN ('v_a1','v_a3','v_a4')");
+    const mine = () => {
+      const q = parseSearch({ phone: "mine", kind: "video", limit: "1" }, "owner");
+      const { sql, params, limit } = buildAssetQuery("lib_a", q);
+      return ids(pageOf(db.prepare(sql).all(...params) as unknown as CardRow[], limit));
+    };
+    expect(mine()).toEqual(["a1"]);
+    db.exec("UPDATE asset_versions SET origin = 'phone', created_by = 'other' WHERE id = 'v_a2'");
+    expect(mine()).toEqual(["a1"]);
+    db.close();
+  });
 
   it("a card shows the person's description and carries the AI's with it; the AI's alone shows as the AI's", () => {
     const db = seed();

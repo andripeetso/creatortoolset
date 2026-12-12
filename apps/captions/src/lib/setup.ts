@@ -198,6 +198,7 @@ export const seedSetup = () => {
   prefsAsked = false;
   prefsTag = null;
   pendingPrefs = {};
+  conflictedPrefs = {};
   prefsVersion++;
   useWorkPrefs.setState({ prefs: readCached<WorkPrefs>(me(), PREFS_KEY), pending: false, failed: false });
 };
@@ -285,11 +286,12 @@ let prefsVersion = 0;
 let prefsTag: string | null = null;
 let writes = Promise.resolve();
 let pendingPrefs: Partial<WorkPrefs> = {};
+let conflictedPrefs: Partial<WorkPrefs> = {};
 export const useWorkPrefs = create<WorkPrefsState>((set, get) => ({
   prefs: null,
   pending: false,
   failed: false,
-  retry: () => get().put({}),
+  retry: () => get().put({ ...conflictedPrefs }),
   load: async () => {
     prefsAsked = true;
     const user = me();
@@ -309,6 +311,8 @@ export const useWorkPrefs = create<WorkPrefsState>((set, get) => ({
     for (const key of Object.keys(pendingPrefs) as (keyof WorkPrefs)[]) {
       if (before?.[key] !== pendingPrefs[key]) delete pendingPrefs[key];
     }
+    // A new choice of the same field supersedes the conflict. Unrelated edits never retry it.
+    for (const key of Object.keys(patch) as (keyof WorkPrefs)[]) delete conflictedPrefs[key];
     const changes = pendingPrefs = { ...pendingPrefs, ...patch };
     set({ prefs: { ...(get().prefs ?? DEFAULT_WORK_PREFS), ...changes }, pending: true, failed: false });
     const result = writes.then(async () => {
@@ -318,14 +322,27 @@ export const useWorkPrefs = create<WorkPrefsState>((set, get) => ({
         body: JSON.stringify(changes),
       }).catch(() => null);
       // The next queued save builds on this revision, even if its UI superseded this one already.
-      if (user === me() && (r?.ok || r?.status === 412)) prefsTag = r.headers.get("ETag");
+      if (user === me() && r?.ok) prefsTag = r.headers.get("ETag");
+      if (r?.status === 412 && user === me() && version === prefsVersion) {
+        const latest = await fetch(PREFS_KEY).catch(() => null);
+        const remote = latest && await json<WorkPrefs>(latest).catch(() => null);
+        if (user !== me() || version !== prefsVersion) return false;
+        conflictedPrefs = { ...conflictedPrefs, ...changes };
+        pendingPrefs = {};
+        if (remote) {
+          prefsTag = latest?.headers.get("ETag") ?? r.headers.get("ETag");
+          putCached(user, PREFS_KEY, remote);
+        }
+        set({ prefs: remote ?? get().prefs, pending: false, failed: true });
+        return false;
+      }
       const w = r && await json<WorkPrefs>(r).catch(() => null);
       if (user !== me() || version !== prefsVersion) return false;
       if (w) {
         pendingPrefs = {};
         putCached(user, PREFS_KEY, w);
       }
-      set({ prefs: w ?? get().prefs, pending: false, failed: !w });
+      set({ prefs: w ?? get().prefs, pending: false, failed: !w || Object.keys(conflictedPrefs).length > 0 });
       return !!w;
     });
     writes = result.then(() => {});

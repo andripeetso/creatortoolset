@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { FirstBookmark, FirstTask } from "@contracts/first-task";
 import { TOOLS } from "@contracts/tools";
 import { canUse, useAuth } from "./auth";
@@ -21,8 +22,8 @@ export async function firstWriter(begin?: { attempt: string; expected?: FirstBoo
     const expected = begin.expected;
     if (expected && (expected.workspace === workspace ? expected.revision !== first.revision : first.revision > 0) && first.attempt !== begin.attempt)
       throw new Error("Another window changed the project. Reopen Home.");
-    if (first.attempt !== begin.attempt || first.task?.kind !== "start") {
-      const claim = { ...first, task: { kind: "start" as const }, attempt: begin.attempt };
+    if (first.attempt !== begin.attempt) {
+      const claim = { ...first, task: first.task ?? { kind: "start" as const }, pending: true, attempt: begin.attempt };
       await useSetup.getState().save({ ...finish, first: claim });
       first = { ...claim, revision: first.revision + 1 };
     }
@@ -32,9 +33,28 @@ export async function firstWriter(begin?: { attempt: string; expected?: FirstBoo
     if (!current()) return false;
     if (begin && (task?.kind === "edit" || task?.kind === "write")) {
       const saved = (await useSetup.getState().load())?.first;
-      if (saved?.attempt === begin.attempt && saved.task?.kind === task.kind && saved.task.id === task.id) return !!current();
+      if (!current()) return false;
+      if (saved?.attempt === begin.attempt && !saved.pending && saved.task?.kind === task.kind && saved.task.id === task.id) return true;
     }
-    await useSetup.getState().save({ ...finish, first: { ...reserved, task } });
+    await useSetup.getState().save({ ...finish, first: { ...reserved, task, pending: false, attempt: begin?.attempt } });
     return !!current();
+  };
+}
+
+/** Keep one attempt for a retry of the same selection. Closing or changing accounts
+ * invalidates late callbacks, even if the underlying project was already saved. */
+export function useFirstCreation(open = true) {
+  const last = useRef<{ key: string; attempt: string } | null>(null);
+  useEffect(() => () => { last.current = null; }, [open]);
+  return async (selection: string) => {
+    const user = useAuth.getState().me?.username;
+    const workspace = useWorkspace.getState().currentProjectId;
+    const key = JSON.stringify([user, workspace, selection]);
+    if (last.current?.key !== key) last.current = { key, attempt: newAttempt() };
+    const { attempt } = last.current;
+    const current = () => last.current?.attempt === attempt && user === useAuth.getState().me?.username &&
+      workspace === useWorkspace.getState().currentProjectId;
+    const write = await firstWriter({ attempt });
+    return { attempt, current, write };
   };
 }

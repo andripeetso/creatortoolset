@@ -46,7 +46,7 @@ import { deleteWorkspaceContents, WorkspaceBusy, workspaceContents } from "./lib
 import type { ClaudeSession, ClipRef, FileRef, GenerateInput, ImageRef, PastedRef, TurnStep } from "./lib/workshop/types";
 import { ATTACH_EXT, attachedFile, messageAttachments } from "./lib/workshop/attached";
 import type { AuditMeta, AuditTarget, Chat, ChatMessage, DocKind, Document, DraftKind, DraftMeta, Framework, KnowledgeFile, KnowledgeSource, LoadedSource, Posting, Project, Proposal, ResearchNote, Rule, SessionMeta, SessionStatus, SourcePart } from "./lib/workshop/types";
-import { recordFirstCreation } from "./lib/setup-store";
+import { claimFirstCreation, recordFirstCreation } from "./lib/setup-store";
 import { type AuditInput, LIMITS, okId, parseAuditInput, parseDocCreate, parseDocPatch, parseFrameworkInput, parseGenerateInput, parseLayoutRequest, parseProjectInput, PROJECT_COLORS, parseRuleInput, parseSessionPatch, parseSources, parseTurnInput, VERSION_KEY } from "./lib/workshop/validate";
 import { setSessionStatus, TURN_STOPPED } from "./lib/workshop/types";
 import { readWorkPrefs } from "./work-prefs";
@@ -3181,28 +3181,40 @@ workshopApp.post("/sessions", async (c) => {
     const known = new Set((await postsForUser(sources.map((s) => s.postId), user)).map((p) => p.id));
     // the workspace named, when it is one of this account's (a chat that names another one moves there: resolveProjectId), else the current one
     const projectId = await resolveProjectId(user, patch.projectId);
-    const meta: SessionMeta = {
-      id: randomUUID(),
-      owner: user.username,
-      title: patch.title || "Untitled project",
-      query: patch.query ?? "",
-      status: patch.status ?? "draft",
-      ...(projectId ? { projectId } : {}),
-      sources: sources.filter((s) => known.has(s.postId)),
-      drafts: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    await writeJsonAtomic(sessionMetaPath(meta.id), meta);
-    recordFirstCreation(user.username, projectId, body?.firstAttempt, { kind: "write", id: meta.id });
-    if (patch.notes !== undefined) {
-      // an AI's notes stay the AI's: the Notes document is made now, so its block is marked so (the writer read an
-      // assistant's research there as the author's own notes, 2026-11-14)
-      if (fromAiKey(c)) await ensureDocuments(meta);
-      await writeNotes(meta.id, patch.notes, fromAiKey(c) ? "ai" : "user");
+    const claim = claimFirstCreation(user.username, projectId, body?.firstAttempt);
+    if (claim.kind === "busy") return c.json({ error: "This project is still opening. Try again shortly." }, 409);
+    if (claim.kind === "stale") return c.json({ error: "This choice changed. Reopen Home." }, 409);
+    if (claim.kind === "saved") {
+      const existing = claim.task?.kind === "write" && await ownedSession(claim.task.id, user);
+      if (!existing) return c.json({ error: "Reopen the project from Home." }, 409);
+      return c.json(await sessionRecord(existing, user));
     }
-    if (meta.sources.length) void readProject(projectId ?? "", user).then((p) => transcribeForUser(meta.sources.map((x) => x.postId), user, 0, p?.languages)).catch(() => {});
-    return c.json(await sessionRecord(meta, user), 201);
+    try {
+      const meta: SessionMeta = {
+        id: randomUUID(),
+        owner: user.username,
+        title: patch.title || "Untitled project",
+        query: patch.query ?? "",
+        status: patch.status ?? "draft",
+        ...(projectId ? { projectId } : {}),
+        sources: sources.filter((s) => known.has(s.postId)),
+        drafts: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await writeJsonAtomic(sessionMetaPath(meta.id), meta);
+      recordFirstCreation(user.username, projectId, body?.firstAttempt, { kind: "write", id: meta.id });
+      if (patch.notes !== undefined) {
+        // an AI's notes stay the AI's: the Notes document is made now, so its block is marked so (the writer read an
+        // assistant's research there as the author's own notes, 2026-11-14)
+        if (fromAiKey(c)) await ensureDocuments(meta);
+        await writeNotes(meta.id, patch.notes, fromAiKey(c) ? "ai" : "user");
+      }
+      if (meta.sources.length) void readProject(projectId ?? "", user).then((p) => transcribeForUser(meta.sources.map((x) => x.postId), user, 0, p?.languages)).catch(() => {});
+      return c.json(await sessionRecord(meta, user), 201);
+    } finally {
+      if (claim.kind === "reserved") claim.release();
+    }
   } catch (e) {
     return c.json({ error: errorMessage(e) }, 400);
   }

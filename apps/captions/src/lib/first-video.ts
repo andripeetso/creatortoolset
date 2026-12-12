@@ -1,4 +1,3 @@
-import { firstWriter } from "./first-task";
 import { canChange, useAuth } from "./auth";
 import { createEmpty, footageTarget } from "./editor";
 import { changeFolderItems, getAsset, listLibraries, macIndexOnly, uploadFile } from "./library";
@@ -65,9 +64,4 @@ export async function assemble(files: File[], shape: Shape | undefined, show: (s
   check();
   show("Putting the clips in order…");
   return createEmpty({ sources: [...versions], shape, complete: true, firstAttempt });
-}
-
-export async function rememberEdit(made: { id: string; draft: string }) {
-  const write = await firstWriter();
-  return write({ kind: "edit", id: made.id, draft: made.draft });
 }

@@ -3,7 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { deviceOf } from "../lib/devices";
 import { hasTeam, serverKind } from "../lib/env";
-import { recordFirstCreation } from "../lib/setup-store";
+import { claimFirstCreation, recordFirstCreation } from "../lib/setup-store";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
 import { canStartEditTurn, chatBusy, editChat, isAdminHere, picturesInChat, startEditTurn, unattended } from "../assistant";
@@ -628,43 +628,54 @@ editorApp.post("/empty", async (c) => {
         ? c.json({ error: "These clips are still being read by the Media Library — try again in a moment", code: "conflict" }, 409)
         : c.json({ error: "These clips have no video, image, or sound", code: "invalid" }, 400);
   }
-  const name = typeof b.name === "string" && b.name.trim() ? { name: b.name } : {};
-  const placedSources = built ? Object.keys(built.timeline.sources) : [];
-  let e = placedSources.length
-    ? await createEdit(user.username, { ...name, sources: placedSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId)
-    : await createEdit(user.username, name, viaTool(c), projectId, homeOf(owner));
-  if (!e) return notFound(c);
-  const { perms: createdPerms } = await editWorkspacePerms(user.username, e);
-  if (!mayUse(user, "editor", createdPerms)) {
-    stopEdit(e.id);
-    await purgeEdit(e.id);
-    return c.json(TOOL_OFF, 403);
+  const claim = claimFirstCreation(user.username, projectId, b.firstAttempt);
+  if (claim.kind === "busy") return c.json({ error: "This project is still opening. Try again shortly." }, 409);
+  if (claim.kind === "stale") return c.json({ error: "This choice changed. Reopen Home." }, 409);
+  if (claim.kind === "saved") {
+    if (claim.task?.kind !== "edit") return c.json({ error: "Reopen the project from Home." }, 409);
+    return c.json({ id: claim.task.id, draft: claim.task.draft });
   }
-  if (!mayChange(user, "editor", createdPerms)) {
-    stopEdit(e.id);
-    await purgeEdit(e.id);
-    return c.json(READ_ONLY_ERR, 403);
+  try {
+    const name = typeof b.name === "string" && b.name.trim() ? { name: b.name } : {};
+    const placedSources = built ? Object.keys(built.timeline.sources) : [];
+    let e = placedSources.length
+      ? await createEdit(user.username, { ...name, sources: placedSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId)
+      : await createEdit(user.username, name, viaTool(c), projectId, homeOf(owner));
+    if (!e) return notFound(c);
+    const { perms: createdPerms } = await editWorkspacePerms(user.username, e);
+    if (!mayUse(user, "editor", createdPerms)) {
+      stopEdit(e.id);
+      await purgeEdit(e.id);
+      return c.json(TOOL_OFF, 403);
+    }
+    if (!mayChange(user, "editor", createdPerms)) {
+      stopEdit(e.id);
+      await purgeEdit(e.id);
+      return c.json(READ_ONLY_ERR, 403);
+    }
+    if (placedSources.length > STORE_MAX_SOURCES || mode || policyPatch) {
+      e = {
+        ...e,
+        ...(placedSources.length > STORE_MAX_SOURCES ? { sources: placedSources } : {}),
+        ...(mode ? { mode } : {}),
+        ...(policyPatch ? { policy: resolveEditPolicy({ ...e, policy: policyPatch }) } : {}),
+      };
+      await saveEdit(e);
+    }
+    const size = shape ?? e.size;
+    if (built) {
+      built.timeline.name = `${e.name} v1`;
+      if (size?.w) built.timeline.width = size.w;
+      if (size?.h) built.timeline.height = size.h;
+    }
+    const timeline: Timeline = built?.timeline ?? { name: `${e.name} v1`, fps: 25, width: size?.w ?? 1080, height: size?.h ?? 1920, sources: {}, tracks: emptyTracks(), markers: [] };
+    await saveDraft(e.id, "v1", { timeline, notes: [] });
+    recordFirstCreation(user.username, projectId, b.firstAttempt, { kind: "edit", id: e.id, draft: "v1" });
+    await fileIntoProjects(user.username, () => listFor(user));
+    return c.json({ id: e.id, draft: "v1", ...(built ? { placed: built.placed, ...(built.skipped ? { skipped: built.skipped } : {}) } : {}) }, 201);
+  } finally {
+    if (claim.kind === "reserved") claim.release();
   }
-  if (placedSources.length > STORE_MAX_SOURCES || mode || policyPatch) {
-    e = {
-      ...e,
-      ...(placedSources.length > STORE_MAX_SOURCES ? { sources: placedSources } : {}),
-      ...(mode ? { mode } : {}),
-      ...(policyPatch ? { policy: resolveEditPolicy({ ...e, policy: policyPatch }) } : {}),
-    };
-    await saveEdit(e);
-  }
-  const size = shape ?? e.size;
-  if (built) {
-    built.timeline.name = `${e.name} v1`;
-    if (size?.w) built.timeline.width = size.w;
-    if (size?.h) built.timeline.height = size.h;
-  }
-  const timeline: Timeline = built?.timeline ?? { name: `${e.name} v1`, fps: 25, width: size?.w ?? 1080, height: size?.h ?? 1920, sources: {}, tracks: emptyTracks(), markers: [] };
-  await saveDraft(e.id, "v1", { timeline, notes: [] });
-  await fileIntoProjects(user.username, () => listFor(user));
-  recordFirstCreation(user.username, projectId, b.firstAttempt, { kind: "edit", id: e.id, draft: "v1" });
-  return c.json({ id: e.id, draft: "v1", ...(built ? { placed: built.placed, ...(built.skipped ? { skipped: built.skipped } : {}) } : {}) }, 201);
 });
 
 // where footage picked from this computer is filed (api/editor/ingest.ts); registered before /:id

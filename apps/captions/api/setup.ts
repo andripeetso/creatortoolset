@@ -12,7 +12,8 @@ import { deviceEmbeds } from "./lib/device-embed";
 import { availableEngines } from "./lib/speech";
 import { agyProgress, removeAgy } from "./lib/antigravity";
 import { accountFolder, addMcp, connectCli, installCli, localAiView, planOf, setsUp, signIn, updateCli, CLI_IDS, MAC_ONLY, OTHER_AIS } from "./lib/local-ai";
-import { ownedProjects } from "./lib/workshop/workspace";
+import { pluginsOffIn } from "./lib/plugin-workspaces";
+import { getWorkspace, ownedProjects } from "./lib/workshop/workspace";
 import { ensureLibrary, mediaReady } from "./library/access";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { hasKey } from "./my-keys";
@@ -120,6 +121,18 @@ setupApp.use("*", async (c, next) =>
 
 setupApp.get("/", async (c) => c.json(await view(c.get("user"))));
 
+// Caption Studio and Editor work independently of Content Workshop. Only expose the
+// workspace picker, never Workshop content, when its full workspace route is unavailable.
+setupApp.get("/workspace", async (c) => {
+  const { currentProjectId, projects } = await getWorkspace(c.get("user"));
+  return c.json({
+    currentProjectId,
+    projects: projects.map(({ id, owner, name, color, createdAt, updatedAt }) =>
+      ({ id, owner, name, color, createdAt, updatedAt, audience: "", voice: "", cta: "", notes: "" })),
+    pluginsOff: await pluginsOffIn(projects),
+  });
+});
+
 /**
  * Connect and Agents: this computer (its name, and whether it is on the account through the relay) and the computers
  * that report to this account (devices, with what each one's CLIs report). The relay's account list needs the account
@@ -178,7 +191,7 @@ setupApp.put("/", async (c) => {
     const attempt = b.first.attempt;
     if (attempt !== undefined && (typeof attempt !== "string" || !/^[a-z0-9-]{6,64}$/.test(attempt)))
       return c.json({ error: "Invalid attempt" }, 400);
-    next.first = { ...next.first, [key]: { workspace, revision: revision + 1, task, ...(attempt && task ? { attempt } : {}) } };
+    next.first = { ...next.first, [key]: { workspace, revision: revision + 1, task, ...(attempt && task ? { attempt, pending: b.first.pending === true || task.kind === "start" } : {}) } };
   }
   if (b.tools !== undefined) {
     if (!Array.isArray(b.tools) || !b.tools.every(isTool))

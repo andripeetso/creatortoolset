@@ -154,8 +154,9 @@ export const setAssetBlur = (libraryId: string, assetId: string, blur: Blur) => 
 export const updateShot = (libraryId: string, assetId: string, seg: number, text: string) =>
   send<AssetDetail>(`/api/library/${libraryId}/assets/${assetId}/shots/${seg}`, "PATCH", { text });
 
-export function listAssets(libraryId: string, q: SearchQuery & { cursor?: string; source?: string }): Promise<AssetPage> {
+export function listAssets(libraryId: string, q: SearchQuery & { cursor?: string; source?: string; phone?: "mine" }): Promise<AssetPage> {
   const p = new URLSearchParams();
+  if (q.phone) p.set("phone", q.phone);
   if (q.q) p.set("q", q.q);
   if (q.kind?.length) p.set("kind", q.kind.join(","));
   if (q.collectionId) p.set("collectionId", q.collectionId);

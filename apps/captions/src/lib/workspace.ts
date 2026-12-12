@@ -37,7 +37,10 @@ async function json<T>(res: Response): Promise<T> {
 export const WORKSPACE_KEY = "workshop/workspace";
 /** Every project's Instagram accounts, for Projects (ProjectList.tsx; warm-cache.ts fills it at sign-in). */
 export const PROJECT_ACCOUNTS_KEY = "instagram/accounts?all";
-export const fetchWorkspace = async () => json<Workspace>(await fetch("/api/workshop/workspace"));
+export const fetchWorkspace = async () => {
+  const res = await fetch("/api/workshop/workspace");
+  return json<Workspace>(res.status === 403 ? await fetch("/api/setup/workspace") : res);
+};
 const me = () => useAuth.getState().me?.username ?? null;
 
 /** sessionStorage: the workspace this window was opened for and has since left. The address still says `?ws=`, so a

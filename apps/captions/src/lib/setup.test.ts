@@ -226,6 +226,25 @@ describe("openSetupAt", () => {
 });
 
 describe("preference save ordering", () => {
+  it("does not replay a rejected change when saving an unrelated preference", async () => {
+    const puts: unknown[] = [];
+    vi.stubGlobal("fetch", async (_url: string, req?: RequestInit) => {
+      const headers = { ETag: '"new"' };
+      if (!req) return Response.json({ talk: "both" }, { headers });
+      const patch = JSON.parse(String(req.body));
+      puts.push(patch);
+      if (puts.length === 1) return new Response(null, { status: 412, headers });
+      expect(new Headers(req.headers).get("If-Match")).toBe('"new"');
+      return Response.json({ talk: "both", ...patch }, { headers });
+    });
+    const { put, retry } = useWorkPrefs.getState();
+    expect(await put({ talk: "app" })).toBe(false);
+    expect(useWorkPrefs.getState().prefs?.talk).toBe("both");
+    expect(await put({ job: "write" })).toBe(true);
+    expect(useWorkPrefs.getState().failed).toBe(true);
+    expect(await retry()).toBe(true);
+    expect(puts).toEqual([{ talk: "app" }, { job: "write" }, { talk: "app" }]);
+  });
   it("serializes writes, keeps the last choice, and retries all unconfirmed fields after failure", async () => {
     const puts: unknown[] = [];
     let release!: (value: Response) => void;

@@ -121,6 +121,7 @@ export interface ClipInfo {
   status: TranscribeStatus;
   /** Known absence of a sound track is a valid video, including for title-only edits. */
   noSound?: boolean;
+  captionIssue?: string;
   /** True once the clip has a transcript (words exist). */
   transcribed: boolean;
   /** Upload pipeline: local (unsaved) → uploading → processing → done. */
@@ -1229,46 +1230,12 @@ async function transcribeClip(id: string): Promise<boolean> {
     slot.peaks = slot.peaks ?? s.peaks;
   }
   const setStatus = (status: TranscribeStatus) => setClipPhase(id, status);
-  // re-transcribing? the old transcript is backed up, cleared visibly at
-  // the start of the run, and restored if the run fails
-  let backup: {
-    words: Word[];
-    cues: Cue[];
-    originalWords: Word[] | null;
-    cadenceApplied: boolean;
-    cadenceFit: CadenceFit | null;
-    cadenceDirty: boolean;
-  } | null = null;
+  // A replacement is tentative. Keep the editable words in the store and in local recovery
+  // until a complete result is ready, including if the window closes during the run.
+  const replacing = isActive() ? !!(s.words.length || s.cues.length) : !!(slot.words.length || slot.cues.length);
   try {
-    if (slot.words.length || slot.cues.length) {
-      backup = {
-        words: slot.words,
-        cues: slot.cues,
-        originalWords: slot.originalWords,
-        cadenceApplied: slot.cadenceApplied,
-        cadenceFit: slot.cadenceFit,
-        cadenceDirty: slot.cadenceDirty,
-      };
-      // status first: the autosave only fires on done/idle, so the empty
-      // transcript never reaches the server while the run is in flight
-      setStatus({ phase: "extracting" });
-      slot.words = [];
-      slot.cues = [];
-      slot.cadenceApplied = false;
-      slot.cadenceFit = null;
-      slot.cadenceDirty = false;
-      if (isActive()) {
-        clearEditHistory();
-        cueGen++;
-        useStudio.setState({
-          words: [],
-          cues: [],
-          cadenceApplied: false,
-          cadenceFit: null,
-          cadenceDirty: false,
-        });
-      }
-    }
+    if (replacing) setStatus({ phase: "extracting" });
+    if (clip.captionIssue) updateClipInfo(id, { captionIssue: undefined });
     // caption sizing is aspect-dependent (box capacity = chars per box) —
     // transcribing before the player metadata or the server probe landed
     // would size captions for a guessed 16:9 frame. Probe the dims from
@@ -1371,6 +1338,11 @@ async function transcribeClip(id: string): Promise<boolean> {
     } else {
       words = await inBrowser(pcm, model, setStatus);
     }
+    if (replacing && !words.length && s.previewProject === s.projectId) {
+      updateClipInfo(id, { captionIssue: "No speech was found." });
+      setStatus({ phase: "done" });
+      return false;
+    }
     // re-check the clip still exists (could be removed mid-transcription)
     const cur = useStudio.getState();
     const curClip = cur.clips.find((c) => c.id === id);
@@ -1433,32 +1405,14 @@ async function transcribeClip(id: string): Promise<boolean> {
     if (!isActive()) saveClipHook?.(id);
     return true;
   } catch (e) {
-    // a failed re-transcribe puts the old transcript back
-    if (backup) {
-      const cs = clipSlots.get(id);
-      if (cs) {
-        cs.words = backup.words;
-        cs.cues = backup.cues;
-        cs.originalWords = backup.originalWords;
-        cs.cadenceApplied = backup.cadenceApplied;
-        cs.cadenceFit = backup.cadenceFit;
-        cs.cadenceDirty = backup.cadenceDirty;
-      }
-      if (isActive()) {
-        cueGen++;
-        useStudio.setState({
-          words: backup.words,
-          cues: backup.cues,
-          cadenceApplied: backup.cadenceApplied,
-          cadenceFit: backup.cadenceFit,
-          cadenceDirty: backup.cadenceDirty,
-        });
-      }
+    const message = e instanceof Error ? e.message : String(e);
+    if (s.previewProject && s.previewProject === s.projectId) {
+      // A failed automatic pass must not stop autosave of titles or later corrections.
+      updateClipInfo(id, { captionIssue: message });
+      setStatus({ phase: replacing ? "done" : "idle" });
+    } else {
+      setStatus({ phase: "error", message });
     }
-    setStatus({
-      phase: "error",
-      message: e instanceof Error ? e.message : String(e),
-    });
     console.error(`[cap-transcribe] clip=${id} failed:`, e);
     return false;
   }

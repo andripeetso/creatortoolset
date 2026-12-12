@@ -45,15 +45,6 @@ export const newestSignIn = (accounts: readonly ConnectedAccount[]) => Math.max(
 export const signedInSince = (accounts: readonly ConnectedAccount[], since: number) => accounts.filter((a) => a.via === "login" && a.connectedAt > since);
 
 
-/**
- * The sign-ins this server has its own app for, by the platforms each covers (the login is the platform's own: Meta
- * covers Facebook and Instagram). `viaService`: the ones only the sign-in service could give are left out, since nothing
- * here knows whether they can finish (the service is asked only when a person presses Add on the Social accounts page).
- */
-export function signInItems(logins: Record<LoginKind, boolean>, viaService: readonly LoginKind[] = []): Array<{ id: LoginKind; label: string }> {
-  return LOGINS.filter((l) => logins[l.id] && !viaService.includes(l.id)).map((l) => ({ id: l.id, label: l.label }));
-}
-
 /** An account read from its public page (Apify), not signed in to: the numbers only the platform's sign-in gives are missing. */
 export const NOT_SIGNED_IN = "Not signed in";
 /** The tooltip on a "Not signed in" account: what the platform's sign-in would add. */

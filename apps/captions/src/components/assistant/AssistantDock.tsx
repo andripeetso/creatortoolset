@@ -29,6 +29,7 @@ import {
   useAssistant,
 } from "@/lib/assistant";
 import { toast } from "sonner";
+import { useStudio } from "@/lib/store";
 import { bareNow, keepsOpenedFor, leavesChat, useChatMode, useChatModeKey, useChatModeLayout, washTo } from "@/lib/chat-mode";
 import { historyDepth } from "@/lib/history-depth";
 import { cornerOf, storePlace, storedPlace, type Corner, type Place } from "@/lib/dock-place";
@@ -212,7 +213,15 @@ export function AssistantDock() {
   const { talk } = useWorkTalk();
   const providersView = useProviders().data;
   const setup = useSetup((s) => s.view);
-  const selected = view?.ai ?? view?.defaultAi ?? providersView?.own?.jobs.notes ?? providersView?.own?.default;
+  const chatDrafts = useChatDrafts((s) => s.drafts);
+  const activeDraftId = useChatDrafts((s) => (chatMode ? s.activeDraftId : null));
+  const replyDrafts = useChatDrafts((s) => s.replyDrafts);
+  const activeDraft = activeDraftId ? (chatDrafts.find((d) => d.id === activeDraftId) ?? null) : null;
+  // the AI picked in a chat's message box (null: back to the default), by chat, until a message takes it to the server
+  const [picks, setPicks] = useState<Record<string, Selection | null>>({});
+  const picked = activeDraft ? activeDraft.ai : view && picks[view.id];
+  const chatAi = picked === undefined ? view?.ai : picked ?? undefined;
+  const selected = chatAi ?? view?.defaultAi ?? providersView?.own?.jobs.notes ?? providersView?.own?.default;
   const instance = providersView?.own?.instances.find((i) => i.id === selected?.instance);
   const issue = instance && providersView?.devices && providersView?.checks ? providerIssue(instance, providersView.devices?.find((d) => d.id === instance.device),
     providersView.checks?.[`${me?.username}:${instance.id}`], selected?.model) : null;
@@ -221,7 +230,12 @@ export function AssistantDock() {
   const left = setup ? setupLeft(setup) : [];
   const reminders = useReminders();
   // after the hello, an empty chat keeps the list until everything is set up or Hide is answered
-  const remind = !!setup && !setup.first?.revision && left.length > 0 && remindersOn(setup, reminders);
+  const params = new URLSearchParams(search);
+  const project = useStudio((s) => s.projectId);
+  const task = setup?.first?.task;
+  const guided = params.has("setup") || params.has("first") ||
+    (pathname === "/captions" && task?.kind === "captions" && task.id === project && !params.has("view"));
+  const remind = !!setup && !guided && left.length > 0 && remindersOn(setup, reminders);
   // Hide pressed: the question, then what was answered (its reply stays until the chat is next drawn)
   const [hiding, setHiding] = useState<"ask" | RemindLater | null>(null);
   const { chatBubble } = useAppearance();
@@ -271,10 +285,6 @@ export function AssistantDock() {
     return () => window.removeEventListener("focus", again);
   }, [real, load]);
 
-  const chatDrafts = useChatDrafts((s) => s.drafts);
-  const activeDraftId = useChatDrafts((s) => (chatMode ? s.activeDraftId : null));
-  const replyDrafts = useChatDrafts((s) => s.replyDrafts);
-  const activeDraft = activeDraftId ? (chatDrafts.find((d) => d.id === activeDraftId) ?? null) : null;
   const viewRef = useRef(view);
   viewRef.current = view;
   // local sidebar drafts live in chat mode: exiting chat mode parks any non-empty draft so the floating dock stays on the real chat
@@ -509,8 +519,6 @@ export function AssistantDock() {
     return r.ok;
   };
 
-  // the AI picked in a chat's message box (null: back to the default), by chat, until a message takes it to the server
-  const [picks, setPicks] = useState<Record<string, Selection | null>>({});
   const picksRef = useRef(picks);
   picksRef.current = picks;
   const draft = activeDraft ? activeDraft.draft : view?.id ? (replyDrafts[view.id] ?? EMPTY_DRAFT) : EMPTY_DRAFT;
@@ -768,12 +776,12 @@ export function AssistantDock() {
   useEffect(() => {
     if (handed.length) addPictures(useAssistant.getState().takeImages());
   }, [handed, addPictures]);
-  const connectedNow = connected;
+  const chatting = !!view && view.provider !== "none";
   useEffect(() => {
     const stuck = new Set(queue.filter((q) => held.includes(q.id)).map((q) => q.chat ?? ""));
     const next = queue.find((q) => !stuck.has(q.chat ?? ""));
     // the server queues a message sent while a reply is being written: only a send in flight or a refused one holds this
-    if (!next || !connectedNow || sending.current) return;
+    if (!next || busy || sending.current) return;
     sending.current = true;
     setSendingId(next.id);
     void send(next).then((ok) => {
@@ -784,7 +792,7 @@ export function AssistantDock() {
     });
     // send is a fresh function each render; the queue, the reply and the hold decide when to go
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queue, held, connectedNow]);
+  }, [queue, held, busy]);
   // a reply that needs a file on this Mac on the server (a tool's send, api/assistant.ts askSend): dropped files upload
   // or index directly, and granted-folder files (or post-reload files) probe ctlocal://media/ with Range requests so
   // multi-GB files never buffer in JS memory and failures always settle conv.held instead of stalling
@@ -1312,7 +1320,6 @@ export function AssistantDock() {
   };
   /** The queued messages written in the chat on screen (one from before chats were told apart shows everywhere). */
   const shownQueue = activeDraft ? [] : queue.filter((q) => !q.chat || q.chat === view?.id);
-  const chatting = !!view && view.provider !== "none";
   const empty = chatting && (!!activeDraft || leaving || !view.messages.length);
   const pending = !activeDraft && !leaving && view?.pending;
   const canNew = activeDraft ? hasDraftContent(activeDraft) : !!view?.messages.length && !leaving;
@@ -1376,7 +1383,7 @@ export function AssistantDock() {
         // the Media Library's clips or folders (only the type list is readable while dragging) or files from the computer
         const clips = e.dataTransfer.types.includes(CLIP_CARDS);
         const refs = e.dataTransfer.types.includes(LIBRARY_REFS);
-        if (!connectedNow || (!clips && !refs && !e.dataTransfer.types.includes("Files"))) return;
+        if (!chatting || (!clips && !refs && !e.dataTransfer.types.includes("Files"))) return;
         e.preventDefault();
         if (clips || refs) e.dataTransfer.dropEffect = "copy";
         setDropping(clips ? "clips" : refs ? "refs" : "files");
@@ -1384,20 +1391,20 @@ export function AssistantDock() {
       onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropping(false)}
       onDrop={(e) => {
         setDropping(false);
-        const clips = connectedNow ? readClips(e.dataTransfer) : [];
+        const clips = chatting ? readClips(e.dataTransfer) : [];
         if (clips.length) {
           // by their ids: the clips stay in the library, nothing uploads
           e.preventDefault();
           setDraft((cur) => ({ ...cur, clips: withClips(cur.clips, clips) }));
           return;
         }
-        const refs = connectedNow ? readRefs(e.dataTransfer) : [];
+        const refs = chatting ? readRefs(e.dataTransfer) : [];
         if (refs.length) {
           e.preventDefault();
           setDraft((cur) => ({ ...cur, refs: withRefs(cur.refs, refs) }));
           return;
         }
-        if (!connectedNow || !e.dataTransfer.files.length) return;
+        if (!chatting || !e.dataTransfer.files.length) return;
         e.preventDefault();
         droppedFiles(e.dataTransfer, () => droppedOnMac({ chosen: true })).then(
           (d) => {
@@ -1732,7 +1739,7 @@ export function AssistantDock() {
             aiPicker={
               view && view.provider !== "none" ? (
                 <AiPicker
-                  ai={activeDraft ? (activeDraft.ai !== undefined ? (activeDraft.ai ?? undefined) : view.ai) : view.id in picks ? (picks[view.id] ?? undefined) : view.ai}
+                  ai={chatAi}
                   fallback={view.defaultAi}
                   onChange={(ai) => {
                     if (activeDraft) useChatDrafts.getState().updateDraft(activeDraft.id, { ai });

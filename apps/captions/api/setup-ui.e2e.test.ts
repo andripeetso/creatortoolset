@@ -1,7 +1,7 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -101,6 +101,41 @@ describe.skipIf(!enabled).sequential("first video", () => {
     expect(await page.getByText("Make your first video").count()).toBe(0);
   }, 30_000);
 
+  it("lets a new user leave during the first import, even without Workshop access", async () => {
+    await page.route("**/api/auth/check", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      await route.fulfill({ response, json: { ...data, user: { ...data.user, role: "user", off: ["workshop", "instagram"] } } });
+    });
+    await page.route("**/api/workshop/**", (r) => r.fulfill({ status: 403, json: {} }));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/api/setup", async (r) => {
+      if (r.request().method() !== "PUT") return r.continue();
+      await held;
+      await r.fulfill({ status: 409, json: {} });
+    });
+    try {
+      const auth = page.waitForResponse("**/api/auth/check");
+      await go("/");
+      await auth;
+      await button("Start another way").click();
+      expect(await button("Write a script").count()).toBe(0);
+      const saving = page.waitForRequest((r) => r.url().endsWith("/api/setup") && r.method() === "PUT");
+      await page.getByRole("button", { name: /Try a sample/ }).click();
+      expect((await saving).postDataJSON().first).toMatchObject({ workspace: null, pending: true });
+      await page.keyboard.press("Escape");
+      await page.waitForURL(baseURL + "/");
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+    await page.getByLabel("Video files").waitFor({ state: "detached" });
+    await button("Make a video").waitFor();
+    expect(page.url()).toBe(baseURL + "/");
+    expect((await current()).revision).toBe(0);
+  }, 30_000);
+
   it("edits the bundled sample, saves a playable file with sound, then resumes the same project", async () => {
     await go("/");
     await page.getByText("Make your first video").waitFor();
@@ -147,6 +182,8 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await go("/");
     await button("Continue editing Dawn").click();
     await button("Play from first caption").waitFor();
+    const streamed = path.join(dir, "streamed.mp4");
+    await page.exposeFunction("saveChunk", (data: string) => appendFileSync(streamed, Buffer.from(data, "base64")));
     await page.evaluate(() => {
       const root = document.documentElement.dataset;
       root.macSaveAs = "1";
@@ -157,12 +194,13 @@ describe.skipIf(!enabled).sequential("first video", () => {
       handlers.window = { postMessage: (m: string) => {
         if (m.startsWith("record-save-place:")) window.dispatchEvent(new CustomEvent("mac-save-as", { detail: { ok: ++asks > 1 } }));
       }};
-      handlers.exportSave = { postMessage: async ({ op, id }: { op: string; id?: string }) => {
+      handlers.exportSave = { postMessage: async ({ op, id, data }: { op: string; id?: string; data?: string }) => {
         ops.push(op);
         root.testOps = ops.join(" ");
         if (op === "open") return { id: "save-" + asks };
         if (id !== "save-" + asks) throw new Error("Stale write");
         if (op === "write" && asks === 2) return { error: "No space left" };
+        if (op === "write") await (window as any).saveChunk(data);
         return op === "close" ? { path: "Chosen name.mp4" } : { ok: true };
       }};
     });
@@ -174,6 +212,7 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await button("Retry").click();
     await page.getByText("Chosen name.mp4").waitFor({ timeout: 30_000 });
     expect(await page.locator("html").getAttribute("data-test-ops")).toMatch(/^open write abort open (write )+close$/);
+    checkOutput("public/Dawn.mp4", streamed, true, 1.5);
     await button("Keep editing").click();
   }, 110_000);
 
@@ -208,12 +247,15 @@ describe.skipIf(!enabled).sequential("first video", () => {
     expect(await page.getByRole("listitem").first().innerText()).toContain("second.mp4");
     await page.getByText(/The whole picture fits/).waitFor();
     expect(await page.getByRole("combobox", { name: "Frame" }).inputValue()).toBe("wide");
+    const creating = page.waitForRequest("**/api/editor/empty");
     await button("Open in Editor").click();
     await Promise.race([page.waitForURL(/\/editor\/[^/]+\/v1/), page.getByRole("alert").first().waitFor()]);
     const error = await page.getByRole("alert").allTextContents();
     expect(page.url(), error.join(" ")).toContain("/v1");
     const first = await current();
     expect(first.task).toMatchObject({ kind: "edit", draft: "v1" });
+    const retry = await context.request.post("/api/editor/empty", { data: (await creating).postDataJSON() });
+    expect(await retry.json()).toMatchObject({ id: first.task.id, draft: first.task.draft });
     await button("Play first cut").click();
     const data = await (await context.request.get("/api/editor/" + first.task.id + "/drafts/v1")).json();
     expect(data.timeline.width).toBeGreaterThan(data.timeline.height);
@@ -228,9 +270,13 @@ describe.skipIf(!enabled).sequential("first video", () => {
   it("creates a writing project without requiring AI", async () => {
     await go("/?setup=start");
     await button("Start another way").click();
+    const creating = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/api/workshop/sessions"));
     await button("Write a script").click();
     await page.waitForURL(/\/workshop\/sessions\//);
-    expect((await current()).task.kind).toBe("write");
+    const first = await current();
+    expect(first.task.kind).toBe("write");
+    const retry = await context.request.post("/api/workshop/sessions", { data: (await creating).postDataJSON() });
+    expect(await retry.json()).toMatchObject({ id: first.task.id });
     await button("Use this script").waitFor();
     expect(await button("Open setup checklist").count()).toBe(0);
   }, 30_000);
@@ -262,10 +308,13 @@ describe.skipIf(!enabled).sequential("first video", () => {
 
   it("remembers Explore Home and respects a close during a delayed save", async () => {
     await go("/?setup=start");
+    const before = await current();
     await button("Explore Home").click();
-    await button("Make a video").waitFor();
+    const newVideo = page.getByRole("link", { name: "New video", exact: true });
+    await newVideo.waitFor();
+    expect(await current()).toEqual(before);
     await page.reload();
-    await button("Make a video").click();
+    await newVideo.click();
     let release!: () => void;
     let started!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -280,7 +329,8 @@ describe.skipIf(!enabled).sequential("first video", () => {
     release();
     await page.waitForURL(baseURL + "/");
     await page.unrouteAll({ behavior: "wait" });
-    await button("Make a video").waitFor();
+    await newVideo.waitFor();
+    expect((await current()).task).toEqual(before.task);
     expect(page.url()).toBe(baseURL + "/");
   }, 30_000);
 
@@ -301,7 +351,22 @@ describe.skipIf(!enabled).sequential("first video", () => {
   it("returns to the phone source from Home and allows switching to a local clip", async () => {
     await go("/?setup=start");
     await button("Start another way").click();
+    let arrived = false;
+    const uploads = "**/api/library/*/assets?*phone=mine*";
+    await page.route(uploads, async (r) => {
+      const clip = { kind: "video", state: "ready", width: 540 };
+      const earlier = { ...clip, id: "old", versionId: "old", title: "Earlier upload", addedAt: 10 };
+      const next = { ...clip, id: "new", versionId: "new", title: "Latest upload", addedAt: 11 };
+      await r.fulfill({ json: { items: arrived ? [next, earlier] : [earlier] } });
+    });
     await button("From my phone").click();
+    await page.getByText("Earlier upload").first().waitFor();
+    expect(await page.getByText("Just uploaded").count()).toBe(0);
+    arrived = true;
+    await page.getByRole("dialog").getByRole("button", { name: "Refresh", exact: true }).first().click();
+    await page.getByText("Just uploaded").first().waitFor();
+    expect(await page.getByText("Latest upload").first().locator("..").textContent()).toContain("Just uploaded");
+    await page.unroute(uploads);
     await button("Choose another source").waitFor();
     expect((await current()).task.kind).toBe("connect");
     await page.getByRole("dialog").getByRole("button", { name: "Done", exact: true }).click();
@@ -324,8 +389,10 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await logIn(plain);
     const viewer = await plain.newPage();
     await viewer.goto("/?setup=start");
-    await viewer.waitForLoadState("domcontentloaded");
-    expect(await viewer.getByText("Make your first video").count()).toBe(0);
+    await viewer.getByText("Media Library").first().waitFor({ timeout: 10_000 });
+    expect(await viewer.getByRole("dialog").count()).toBe(0);
+    expect(await viewer.getByLabel("Video files").count()).toBe(0);
+    expect((await plain.request.put("/api/setup", { data: { done: false } })).status()).toBe(403);
     await plain.close();
-  });
+  }, 15_000);
 });

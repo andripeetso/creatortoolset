@@ -8,6 +8,7 @@ vi.mock("./audio", () => ({
   })),
 }));
 
+import { buildRecoveryProject } from "./local-recovery";
 import { extractAudio } from "./audio";
 import {
   enqueueTranscription,
@@ -127,11 +128,47 @@ describe("cloud transcription without a finished source upload", () => {
     useStudio.setState({
       clips: [],
       activeClipId: null,
+      previewProject: undefined,
+      texts: [],
       videoUrl: null,
       words: [],
       cues: [],
       status: { phase: "idle" },
     });
+  });
+
+  it("keeps corrected captions recoverable until a replacement succeeds", async () => {
+    const pcm = new Float32Array([0.5]);
+    seedStudio(pcm);
+    const words = [{ text: "corrected", id: 1, start: 0, end: 0.5 }];
+    const cues = [{ id: 1, start: 0, end: 0.5, words }];
+    loadClipSlots([[CLIP_ID, { ...slot(pcm), words, cues }]]);
+    useStudio.setState({ words, cues, previewProject: "project-1" });
+    let finish!: (r: Response) => void;
+    const waiting = new Promise<Response>((resolve) => { finish = resolve; });
+    vi.stubGlobal("fetch", () => waiting);
+    enqueueTranscription([CLIP_ID]);
+    await vi.waitFor(() => expect(useStudio.getState().status.phase).toBe("transcribing"));
+    expect(buildRecoveryProject(useStudio.getState())?.clips[0].slot).toMatchObject({ words, cues });
+    finish(Response.json({ words: [] }));
+    await vi.waitFor(() => expect(useStudio.getState().status.phase).toBe("done"));
+    expect(useStudio.getState()).toMatchObject({ words, cues });
+    expect(useStudio.getState().clips[0].captionIssue).toBeTruthy();
+    stubCloudFetch();
+    enqueueTranscription([CLIP_ID]);
+    await vi.waitFor(() => expect(useStudio.getState().words[0].text).toBe("hello"));
+    expect(useStudio.getState().clips[0].captionIssue).toBeUndefined();
+  });
+
+  it("lets a title save after first captioning fails", async () => {
+    seedStudio(new Float32Array([0.5]));
+    useStudio.setState({ previewProject: "project-1" });
+    vi.stubGlobal("fetch", async () => Response.json({ error: "Unavailable" }, { status: 400 }));
+    enqueueTranscription([CLIP_ID]);
+    await vi.waitFor(() => expect(useStudio.getState().clips[0].captionIssue).toBeTruthy());
+    expect(useStudio.getState().status.phase).toBe("idle");
+    useStudio.getState().addTextAt(0);
+    expect(buildRecoveryProject(useStudio.getState())?.clips[0].slot.texts).toHaveLength(1);
   });
 
   it("completes from a cached PCM while the upload never advances", async () => {

@@ -3,6 +3,7 @@ import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
+import { useAssistant } from "@/lib/assistant";
 import { useAuth } from "@/lib/auth";
 import { useChatMode } from "@/lib/chat-mode";
 import { persistChatBubble } from "@/lib/settings";
@@ -586,6 +587,7 @@ it("forwards chat id and newly picked model when clicking Retry on a failed repl
       jobs: {},
     },
     devices: [{ id: "mac1", name: "My Mac", online: true }],
+    checks: { "admin:codex": { ok: true, model: "gpt-6-luna", at: Date.now() } },
     models: { "own:claude": ["claude-opus-5-5"], "own:codex": ["gpt-6-luna"] },
     modelInfo: {},
     usage: [],
@@ -607,6 +609,7 @@ it("forwards chat id and newly picked model when clicking Retry on a failed repl
   await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
   await act(async () => void (await new Promise((r) => setTimeout(r, 25))));
 
+  expect(useAssistant.getState().connected).toBe(false);
   // Open AiPicker, switch to Codex, pick gpt-6-luna
   const pickerBtn = document.querySelector<HTMLButtonElement>('button[aria-label^="AI for this chat:"]');
   expect(pickerBtn).not.toBeNull();
@@ -621,6 +624,7 @@ it("forwards chat id and newly picked model when clicking Retry on a failed repl
   expect(modelItem).not.toBeUndefined();
   await act(async () => modelItem!.click());
 
+  expect(useAssistant.getState().connected).toBe(true);
   expect(document.querySelector('[role="separator"]')?.textContent).toContain("Context handoff pending");
 
   const retryBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Retry"));

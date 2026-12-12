@@ -104,7 +104,7 @@ export function indexAsset(db: DatabaseSync, assetId: string): void {
  * Reads the query string of GET /assets. Unknown kinds are dropped; limit is clamped to 1..200. A computer is kept only
  * when it is `username`'s own.
  */
-export function parseSearch(p: Record<string, string | undefined>, username?: string): SearchQuery {
+export function parseSearch(p: Record<string, string | undefined>, username?: string): SearchQuery & { phoneBy?: string } {
   const device = p.device && username && deviceOf(p.device)?.owner === username ? p.device : undefined;
   const num = (v: string | undefined) => (v !== undefined && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : undefined);
   const kind = (p.kind ?? "").split(",").filter((k): k is AssetKind => KINDS.includes(k as AssetKind));
@@ -129,6 +129,7 @@ export function parseSearch(p: Record<string, string | undefined>, username?: st
       : p.here === "1"
         ? { location: "here" as const }
         : {}),
+    ...(p.phone === "mine" && username ? { phoneBy: username } : {}),
     ...(device ? { device, ...(p.missing === "1" ? { missing: true as const } : {}) } : {}),
     ...(num(p.from) !== undefined ? { from: num(p.from) } : {}),
     ...(num(p.to) !== undefined ? { to: num(p.to) } : {}),
@@ -229,12 +230,13 @@ const ON_SERVER = "EXISTS (SELECT 1 FROM asset_versions sv WHERE sv.id = a.curre
 const MISSING = atCurrent(GONE_ON_COMPUTER_SQL);
 
 /** The library's own filters as SQL on `a`, for the list and for search (search.ts): every tag picked, when it was filmed. */
-export function filterClauses(query: SearchQuery): { sql: string; params: (string | number)[] }[] {
+export function filterClauses(query: SearchQuery & { phoneBy?: string }): { sql: string; params: (string | number)[] }[] {
   const kept = query.versions ?? [];
   const keptIn = kept.length ? `a.current_version_id IN (${kept.map(() => "?").join(",")})` : "";
   const hereSql = query.device ? `(${HERE}${keptIn ? ` OR ${keptIn}` : ""})` : keptIn || "0";
   const hereParams = query.device ? [query.device, query.device, ...kept] : [...kept];
   return [
+    ...(query.phoneBy ? [{ sql: "EXISTS (SELECT 1 FROM asset_versions pv WHERE pv.id = a.current_version_id AND pv.origin = 'phone' AND pv.created_by = ?)", params: [query.phoneBy] }] : []),
     ...(query.location === "here" && query.device ? [{ sql: hereSql, params: hereParams }] : []),
     ...(query.location === "here-only" ? [{ sql: `(${hereSql} AND NOT ${ON_SERVER})`, params: hereParams }] : []),
     ...(query.location === "server" ? [{ sql: ON_SERVER, params: [] }] : []),

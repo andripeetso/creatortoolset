@@ -40,7 +40,7 @@ type Choice = "sample" | "caption" | "cut" | "write" | "ideas" | "connect" | "ag
 const link = "rounded px-2 py-1.5 text-sm font-medium text-muted-foreground hover:bg-muted hover:text-foreground";
 const key = (file: File) => file.name + "/" + file.size + "/" + file.lastModified;
 
-export function FirstVideo({ me, ready }: { me: Me; ready: boolean }) {
+export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; onDismiss: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
   const { look: style, script } = (location.state as { look?: CaptionStyle; script?: string } | null) ?? {};
@@ -69,14 +69,19 @@ export function FirstVideo({ me, ready }: { me: Me; ready: boolean }) {
     opened.current = useSetup.getState().load();
     return () => { run.current++; };
   }, []);
-  const leave = async (explore: boolean) => {
+  const leave = async () => {
+    const close = () => {
+      onDismiss();
+      navigate("/", { replace: true });
+    };
     const ticket = ++run.current;
-    if (!explore && (working || done)) { navigate("/", { replace: true }); return; }
+    if (working || done) return close();
     setBusy("Saving…");
     try {
       const write = await firstWriter();
-      if (ticket === run.current && await write({ kind: "start" }) && ticket === run.current) navigate("/", { replace: true });
+      if (ticket === run.current && await write({ kind: "start" }) && ticket === run.current) close();
     } catch {
+      if (ticket !== run.current) return;
       setBusy("");
       setError("Your choice wasn’t saved. Try again.");
     }
@@ -107,7 +112,7 @@ export function FirstVideo({ me, ready }: { me: Me; ready: boolean }) {
         await readable(file);
       }
       if (!live()) return;
-      if (!workspace && !useWorkspace.getState().projects.length) {
+      if (!workspace && !useWorkspace.getState().projects.length && canChange(me, "workshop")) {
         const made = await createProject({ name: "My videos" }, true);
         workspace = made.id;
       }
@@ -141,7 +146,7 @@ export function FirstVideo({ me, ready }: { me: Me; ready: boolean }) {
     } catch (e) {
       if (live()) {
         const first = (await useSetup.getState().load())?.first;
-        if (live() && first?.attempt === id && first.task && first.task.kind !== "start") setResume(first.task);
+        if (live() && first?.attempt === id && !first.pending && first.task && first.task.kind !== "start") setResume(first.task);
       }
       if (live() && !(e instanceof ImportCancelledError)) setError(e instanceof Error ? e.message : "This project didn’t open. Try again.");
     } finally {
@@ -165,7 +170,7 @@ export function FirstVideo({ me, ready }: { me: Me; ready: boolean }) {
     next.splice(j, 0, ...next.splice(i, 1));
     setFiles(next);
   }
-  return <Dialog open onOpenChange={(open) => !open && void leave(false)}>
+  return <Dialog open onOpenChange={(open) => !open && void leave()}>
     <DialogContent onInteractOutside={(e) => e.preventDefault()} className="max-h-[92dvh] gap-5 overflow-y-auto rounded-2xl p-6 sm:max-w-[620px] sm:p-8">
       <div>
         <DialogTitle className="text-2xl font-semibold tracking-tight">{files.length ? "Arrange your clips" : done || style ? "Make a video" : "Make your first video"}</DialogTitle>
@@ -211,7 +216,7 @@ export function FirstVideo({ me, ready }: { me: Me; ready: boolean }) {
           </button>}
           <div className="flex flex-wrap justify-between">
             <button className={link} aria-expanded={other} onClick={() => setOther(!other)}>Start another way <ChevronDown className="inline size-4" /></button>
-            <button className={link} onClick={() => void leave(true)}>Explore Home</button>
+            <button className={link} onClick={() => void leave()}>Explore Home</button>
           </div>
           {(other || (!captions && !cut)) && <div className="grid gap-2 sm:grid-cols-2">
             {cut && <Button variant="outline" onClick={() => void choose("library")}>From Media Library</Button>}

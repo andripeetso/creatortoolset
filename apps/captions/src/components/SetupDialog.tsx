@@ -102,7 +102,8 @@ export function SetupDialog() {
   const self = bridge?.device ?? document.documentElement.dataset.macDevice ?? null;
   const others = (providers?.devices ?? []).filter((d) => d.owner === me?.username && d.id !== self).sort((a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0));
   // by itself only on a first sign-in (setupOpensItself); Settings → Setup and ?setup= always open it on a computer
-  const firstRun = pathname === "/" && !params.size && setupOpensItself({ logins: me?.logins, loaded, projects: projects.length });
+  const [dismissed, setDismissed] = useState<string>();
+  const firstRun = dismissed !== me?.username && pathname === "/" && !params.size && setupOpensItself({ logins: me?.logins, loaded, projects: projects.length });
   const open = real && setupOpen(view, asked, { firstRun, phone: isPhoneHub() });
   const entry = !setupStepFromParam(asked);
   const step: SetupStep = setupStepFromParam(asked) ?? "theme";
@@ -145,7 +146,7 @@ export function SetupDialog() {
   const onConnected = useCallback((on: boolean) => void (on && load()), [load]);
 
   if (!real || !view || !open) return null;
-  if (entry) return <FirstVideo key={me.username} me={me} ready={loaded} />;
+  if (entry) return <FirstVideo key={me.username} me={me} ready={loaded} onDismiss={() => setDismissed(me.username)} />;
   if (!prefs) return null;
   const mine = TOOLS.filter((t) => canUse(me, t));
   const tools = view.tools ?? mine;

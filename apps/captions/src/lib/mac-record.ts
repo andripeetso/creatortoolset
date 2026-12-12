@@ -101,17 +101,8 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/**
- * Streams an exported Blob directly to the queued macOS save destination in 4 MiB chunks via the `exportSave`
- * message handler (macExportSave), avoiding WebKit's `WKDownload` >4 GiB blob limit and 60s object-URL timeout.
- */
-export async function saveExportOnMac(
-  blob: Blob,
-  fileName: string,
-  signal: AbortSignal,
-  onProgress?: (pct: number) => void,
-  chunkBytes = EXPORT_SAVE_CHUNK_BYTES,
-): Promise<string> {
+/** Open the destination picked in the Mac app. Each write waits for the previous chunk to reach disk. */
+export async function openMacExport(fileName: string, signal: AbortSignal) {
   const handler = (
     window as unknown as {
       webkit?: { messageHandlers?: { exportSave?: { postMessage: (body: Record<string, unknown>) => Promise<Record<string, unknown>> } } };
@@ -124,26 +115,49 @@ export async function saveExportOnMac(
   const id = typeof opened?.id === "string" ? opened.id : "";
   if (!id) throw new Error(typeof opened?.error === "string" ? opened.error : "The video could not be saved");
 
-  try {
-    const total = blob.size;
-    onProgress?.(0);
-    for (let offset = 0; offset < total; offset += chunkBytes) {
-      if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
-      const end = Math.min(offset + chunkBytes, total);
-      const bytes = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
-      if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
+  return {
+    async write(bytes: Uint8Array) {
+      signal.throwIfAborted();
       const res = await handler.postMessage({ op: "write", id, data: bytesToBase64(bytes) });
       if (res?.ok !== true) throw new Error(typeof res?.error === "string" ? res.error : "The video could not be saved");
-      onProgress?.(Math.round((end / total) * 100));
+    },
+    async close() {
+      signal.throwIfAborted();
+      const closed = await handler.postMessage({ op: "close", id });
+      if (typeof closed?.path !== "string" || !closed.path) {
+        throw new Error(typeof closed?.error === "string" ? closed.error : "The video could not be saved");
+      }
+      return closed.path;
+    },
+    async abort() {
+      await handler.postMessage({ op: "abort", id }).catch(() => {});
+    },
+  };
+}
+
+/**
+ * Streams an exported Blob directly to the queued macOS save destination in 4 MiB chunks via the `exportSave`
+ * message handler (macExportSave), avoiding WebKit's `WKDownload` >4 GiB blob limit and 60s object-URL timeout.
+ */
+export async function saveExportOnMac(
+  blob: Blob,
+  fileName: string,
+  signal: AbortSignal,
+  onProgress?: (pct: number) => void,
+  chunkBytes = EXPORT_SAVE_CHUNK_BYTES,
+): Promise<string> {
+  const destination = await openMacExport(fileName, signal);
+  try {
+    onProgress?.(0);
+    for (let offset = 0; offset < blob.size; offset += chunkBytes) {
+      signal.throwIfAborted();
+      const end = Math.min(offset + chunkBytes, blob.size);
+      await destination.write(new Uint8Array(await blob.slice(offset, end).arrayBuffer()));
+      onProgress?.(Math.round((end / blob.size) * 100));
     }
-    if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
-    const closed = await handler.postMessage({ op: "close", id });
-    if (typeof closed?.path !== "string" || !closed.path) {
-      throw new Error(typeof closed?.error === "string" ? closed.error : "The video could not be saved");
-    }
-    return closed.path;
+    return await destination.close();
   } catch (err) {
-    await handler.postMessage({ op: "abort", id }).catch(() => {});
+    await destination.abort();
     throw err;
   }
 }

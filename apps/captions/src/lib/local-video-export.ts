@@ -9,6 +9,7 @@ import {
   Output,
   Quality,
   StreamTarget,
+  type StreamTargetChunk,
   type VideoSample,
 } from "mediabunny";
 import { allowHighH264 } from "./h264-level";
@@ -39,7 +40,7 @@ export interface LocalVideoExportOptions {
   spec: CaptionRenderSpec;
   fps: number;
   onProgress?: (progress: number) => void;
-  save?: (video: Blob) => Promise<void>;
+  openFile?: () => Promise<{ write(bytes: Uint8Array): Promise<void>; close(): Promise<void>; abort(): Promise<void> }>;
   signal?: AbortSignal;
 }
 
@@ -413,7 +414,27 @@ export async function exportCaptionedVideoLocal(
   let writable: FileSystemWritableFileStream | null = null;
   let bufferTarget: BufferTarget | null = null;
   let target: StreamTarget | BufferTarget;
-  if (picker && !options.save) {
+  let destination: Awaited<ReturnType<NonNullable<typeof options.openFile>>> | undefined;
+  let writeError: unknown;
+  let stopWriting: (() => void) | undefined;
+  if (options.openFile) {
+    // Fragmented MP4 is append-only. Backpressure keeps the encoded movie out of page memory.
+    let offset = 0;
+    target = new StreamTarget(new WritableStream<StreamTargetChunk>({
+      async write({ position, data }) {
+        if (writeError) return;
+        try {
+          if (!destination || position !== offset) throw new Error("The video could not be written in order.");
+          await destination.write(data);
+          offset += data.byteLength;
+        } catch (error) {
+          // Cancel encoding, but let the muxer finish closing its stream without masking the disk error.
+          writeError = error;
+          stopWriting?.();
+        }
+      },
+    }), { chunked: true, chunkSize: 1024 * 1024 });
+  } else if (picker) {
     const handle = await picker({
       suggestedName: options.filename,
       types: [
@@ -457,7 +478,7 @@ export async function exportCaptionedVideoLocal(
     source: new BlobSource(file),
   });
   const output = new Output({
-    format: new Mp4OutputFormat({ fastStart: picker ? false : "in-memory" }),
+    format: new Mp4OutputFormat({ fastStart: options.openFile ? "fragmented" : picker ? false : "in-memory" }),
     target,
   });
   try {
@@ -497,9 +518,12 @@ export async function exportCaptionedVideoLocal(
         "This browser cannot keep the video's sound; export on the server",
       );
     }
+    options.signal?.throwIfAborted();
+    destination = await options.openFile?.();
     conversion.onProgress = (progress) => onProgress?.(progress);
     const cancel = () => { void conversion.cancel().catch(() => {}); };
     options.signal?.throwIfAborted();
+    stopWriting = cancel;
     options.signal?.addEventListener("abort", cancel, { once: true });
     try {
       await conversion.execute();
@@ -507,16 +531,16 @@ export async function exportCaptionedVideoLocal(
       options.signal?.removeEventListener("abort", cancel);
     }
     options.signal?.throwIfAborted();
+    if (writeError) throw writeError;
+    if (destination) await destination.close();
+    if (bufferTarget?.buffer) downloadBuffer(bufferTarget.buffer, options.filename);
     onProgress?.(1);
-    if (bufferTarget?.buffer) {
-      if (options.save) await options.save(new Blob([bufferTarget.buffer], { type: "video/mp4" }));
-      else downloadBuffer(bufferTarget.buffer, options.filename);
-    }
   } catch (error) {
+    await destination?.abort();
     if (writable && "abort" in writable) {
       await writable.abort(error).catch(() => undefined);
     }
-    throw error;
+    throw writeError ?? error;
   } finally {
     input.dispose();
   }

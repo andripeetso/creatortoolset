@@ -1,5 +1,5 @@
 import { useNavigate } from "react-router";
-import { askSavePlace, canSaveExportChunked, canAskSavePlace, saveExportOnMac, tellRecorder } from "@/lib/mac-record";
+import { askSavePlace, canSaveExportChunked, canAskSavePlace, openMacExport, tellRecorder } from "@/lib/mac-record";
 import { useEffect, useRef, useState } from "react";
 import {
   Captions,
@@ -451,13 +451,12 @@ export function ExportDialog({ onClose, first = false }: { onClose: () => void; 
       await exportCaptionedVideoLocal({
         file,
         signal: stop.signal,
-        save: mac ? async (blob) => {
-          // Reserve a destination only when bytes are ready. The app consumes it on open,
-          // then identifies every write, close and abort by the returned export id.
+        openFile: mac ? async () => {
           if (!await askSavePlace(filename, reveal)) throw new DOMException("Cancelled", "AbortError");
           if (stop.signal.aborted) tellRecorder("save-drop");
           stop.signal.throwIfAborted();
-          path = await saveExportOnMac(blob, filename, stop.signal);
+          const file = await openMacExport(filename, stop.signal);
+          return { ...file, close: async () => { path = await file.close(); } };
         } : undefined,
         filename: `${name}-captioned.mp4`,
         codec: format === "hevc" ? "h265" : "h264",

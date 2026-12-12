@@ -37,6 +37,22 @@ export function write(u: string, s: Saved): void {
   renameSync(`${f}.tmp`, f);
 }
 
+const creating = new Set<string>();
+const pending = (first: FirstBookmark) => first.pending ?? first.task?.kind === "start";
+
+/** Check and reserve synchronously, before either route can create a second project.
+ * Completed attempts survive a lost reply and a server restart in the Home bookmark. */
+export function claimFirstCreation(user: string, workspace: string | null | undefined, attempt: unknown) {
+  if (attempt === undefined) return { kind: "ordinary" } as const;
+  const first = read(user)?.first?.[workspace ?? ""];
+  if (!first || !attempt || first.attempt !== attempt) return { kind: "stale" } as const;
+  if (!pending(first)) return { kind: "saved", task: first.task } as const;
+  const key = JSON.stringify([user, workspace ?? "", attempt]);
+  if (creating.has(key)) return { kind: "busy" } as const;
+  creating.add(key);
+  return { kind: "reserved", release: () => creating.delete(key) } as const;
+}
+
 /** Commit the reference before replying. Losing the response still leaves the project on Home.
  * A newer attempt, another workspace or a dismissal wins over a late creation. */
 export function recordFirstCreation(user: string, workspace: string | undefined | null, attempt: unknown, task: FirstTask) {
@@ -44,6 +60,6 @@ export function recordFirstCreation(user: string, workspace: string | undefined 
   const saved = read(user);
   const key = workspace ?? "";
   const first = saved?.first?.[key];
-  if (!first || first.attempt !== attempt || first.task?.kind !== "start") return;
-  write(user, { ...saved, first: { ...saved?.first, [key]: { ...first, task, revision: first.revision + 1 } } });
+  if (!first || first.attempt !== attempt || !pending(first)) return;
+  write(user, { ...saved, first: { ...saved?.first, [key]: { ...first, task, pending: false, revision: first.revision + 1 } } });
 }

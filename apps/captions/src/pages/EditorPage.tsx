@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { canChange, useMe } from "@/lib/auth";
 import { byProject } from "@/lib/by-project";
+import { useFirstCreation } from "@/lib/first-task";
 import { useWorkspace } from "@/lib/workspace";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { Check, ChevronRight, Clapperboard, Folder, Loader2, PanelLeft, Plus, Trash2 } from "lucide-react";
@@ -775,17 +776,24 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
   };
 
   /** One timeline: empty, or with the picked clips laid on it end to end. */
+  const begin = useFirstCreation(open);
   const empty = async () => {
+    if (busy || (first && (!filmed || !picked.size || adding))) return;
     setBusy(true);
     setError(null);
     try {
       const sources = filmed && picked.size ? [...picked.keys()] : undefined;
-      const made = await createEmpty({ name: name.trim() || undefined, ...(sources ? { sources, ...(first ? { complete: true } : {}) } : {}) });
-      if (made.skipped) toast(made.skipped === 1 ? "1 clip not added" : `${made.skipped} clips not added`);
-      if (first) {
-        const { rememberEdit } = await import("@/lib/first-video");
-        await rememberEdit(made).catch(() => toast("Edit saved. Home didn’t update."));
+      const reservation = first ? await begin(JSON.stringify(sources)) : null;
+      if (reservation && !reservation.current()) return;
+      const made = await createEmpty({
+        name: name.trim() || undefined, sources,
+        ...(reservation ? { complete: true, firstAttempt: reservation.attempt } : {}),
+      });
+      if (reservation) {
+        const { current, write } = reservation;
+        if (!current() || !await write({ kind: "edit", id: made.id, draft: made.draft }) || !current()) return;
       }
+      if (made.skipped) toast(made.skipped === 1 ? "1 clip not added" : `${made.skipped} clips not added`);
       navigate(`/editor/${made.id}/${made.draft}` + (first ? "?first=1" : ""));
     } catch (e) {
       setError(message(e));

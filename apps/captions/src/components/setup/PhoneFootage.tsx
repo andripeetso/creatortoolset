@@ -5,7 +5,7 @@ import { firstDestination } from "@contracts/first-task";
 import { currentProject, useWorkspace } from "@/lib/workspace";
 import { listAssets, listLibraries, useLibraryChanges } from "@/lib/library";
 import { createEmpty } from "@/lib/editor";
-import { firstWriter } from "@/lib/first-task";
+import { useFirstCreation } from "@/lib/first-task";
 import { canChange, useMe } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 
@@ -18,42 +18,49 @@ export function PhoneFootage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef(0);
-  const live = useRef(true);
+  const baseline = useRef<Set<string> | null>(null);
+  const begin = useFirstCreation();
   const read = useCallback(async () => {
     const ticket = ++request.current;
     try {
       const libraries = await listLibraries(workspace?.id);
       if (ticket !== request.current) return;
-      const pages = await Promise.all(libraries.map((l) => listAssets(l.id, { kind: ["video"], sort: "new", limit: 4 })));
+      const pages = await Promise.all(libraries.map((l) =>
+        listAssets(l.id, { phone: "mine", kind: ["video"], sort: "new" })));
       if (ticket !== request.current) return;
-      setClips(pages.flatMap((p) => p.items).sort((a, b) => (b.addedAt ?? 0) - (a.addedAt ?? 0)).slice(0, 4));
+      const videos = pages.flatMap((p) => p.items).sort((a, b) => (b.addedAt ?? 0) - (a.addedAt ?? 0));
+      baseline.current ??= new Set(videos.map((v) => v.versionId));
+      setClips(videos);
+      setError("");
     } catch {
       if (ticket === request.current) setError("Check your connection, then refresh the list.");
     }
-  }, [workspace?.id]);
+  }, [workspace?.id, me?.username]);
   useEffect(() => {
-    live.current = true;
+    baseline.current = null;
+    setClips([]);
     void read();
-    return () => { live.current = false; request.current++; };
+    return () => { request.current++; };
   }, [read]);
   useLibraryChanges(() => void read());
   const open = async (clip: AssetCard) => {
     setBusy(true);
     setError("");
     try {
-      const write = await firstWriter();
-      if (!live.current) return;
-      const made = await createEmpty({ sources: [clip.versionId], complete: true });
+      const { attempt, current, write } = await begin(clip.versionId);
+      if (!current()) return;
+      const made = await createEmpty({ sources: [clip.versionId], complete: true, firstAttempt: attempt });
       const task = { kind: "edit" as const, id: made.id, draft: made.draft };
-      if (live.current && await write(task) && live.current) navigate(firstDestination(task), { replace: true });
-    } catch { setError("The clip isn’t ready. Check the upload on your phone."); }
+      if (current() && await write(task) && current()) navigate(firstDestination(task), { replace: true });
+    } catch (e) { setError(e instanceof Error ? e.message : "The clip isn’t ready. Check the upload on your phone."); }
     finally { setBusy(false); }
   };
   return <section className="mb-4 grid gap-2 rounded-lg border p-4 text-sm">
     <p>On your iPhone, open {workspace?.name ?? "this workspace"} and upload a video to the Media Library. You can follow the upload on your phone.</p>
-    {!!clips.length && <h3 className="font-medium">Recent videos</h3>}
+    {!!clips.length && <h3 className="font-medium">Your iPhone videos</h3>}
     {clips.map((clip) => <div className="flex items-center gap-2" key={clip.versionId}>
       {clip.thumbUrl && <img src={clip.thumbUrl} className="size-10 rounded object-cover" alt="" />}
+      {!baseline.current?.has(clip.versionId) && <span className="font-medium text-emerald-500">Just uploaded</span>}
       <span className="min-w-0 flex-1 truncate">{clip.title}</span>
       {clip.state === "processing" && !clip.width ? "Reading…" : canChange(me, "editor") &&
         <Button size="sm" disabled={busy} onClick={() => void open(clip)}>Edit video</Button>}

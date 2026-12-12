@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { canChange, useMe } from "@/lib/auth";
 import { getClipSnapshot, playerRef, useStudio, isEditorBusy } from "@/lib/store";
 import { flushPendingSave } from "@/lib/persist";
 import { assemble, shapeOf } from "@/lib/first-video";
-import { firstWriter } from "@/lib/first-task";
+import { useFirstCreation } from "@/lib/first-task";
 import { firstDestination } from "@contracts/first-task";
 import { Button } from "@/components/ui/button";
 
@@ -29,14 +29,10 @@ export function FirstPreview({ sample, original, compare, full }: {
   const [doing, setDoing] = useState("");
   const [error, setError] = useState("");
   const [lang, setLang] = useState(() => useStudio.getState().firstLanguage ?? "");
-  const live = useRef(false);
-  useEffect(() => {
-    live.current = true;
-    return () => { live.current = false; };
-  }, []);
   const caption = cues.findIndex((c) => c.end > now);
   const active = useRef<HTMLInputElement>(null);
-  const message = status.phase === "error" ? status.message : "";
+  const issue = useStudio((s) => s.clips.find((c) => c.id === s.activeClipId)?.captionIssue);
+  const message = status.phase === "error" ? status.message : issue ?? "";
   const silent = useStudio((s) => s.clips.find((c) => c.id === s.activeClipId)?.noSound) || /no audio track/i.test(message);
   const decoding = !silent && /decode|audio track|unsupported.*audio/i.test(message);
   const play = (from?: number) => {
@@ -53,17 +49,20 @@ export function FirstPreview({ sample, original, compare, full }: {
     compare(false);
     if (cues.length && !cues.some((c) => c.start <= now && c.end > now)) s.seek(cues[0].start);
   };
+  const begin = useFirstCreation();
   const edit = async (extra: File[]) => {
     if (!file || doing) return;
     setDoing("Opening Editor…");
     setError("");
     try {
-      const write = await firstWriter();
-      if (!live.current) return;
+      const files = [file, ...extra];
+      const { attempt, write, current } = await begin(JSON.stringify(files.map((f) => [f.name, f.size, f.lastModified])));
+      if (!current()) return;
       await flushPendingSave();
-      const made = await assemble([file, ...extra], shapeOf(w, h), setDoing, () => live.current);
+      if (!current()) return;
+      const made = await assemble(files, shapeOf(w, h), setDoing, current, attempt);
       const task = { kind: "edit" as const, id: made.id, draft: made.draft };
-      if (live.current && await write(task) && live.current) navigate(firstDestination(task));
+      if (current() && await write(task) && current()) navigate(firstDestination(task));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Editor didn’t open. Try again.");
     } finally { setDoing(""); }
@@ -138,6 +137,7 @@ export function FirstPreview({ sample, original, compare, full }: {
       </>}
       {doing && <p role="status">{doing}</p>}
     </>}
+    {!busy && !!cues.length && issue && <p role="alert">The replacement didn’t finish. Your captions are unchanged. {issue}</p>}
     {!sample && !silent && !busy && <details>
       <summary className="cursor-pointer text-zinc-400">{cues.length ? "Change language" : "Try captions"}</summary>
       <select aria-label="Spoken language" className="my-2 block w-full rounded bg-zinc-800 p-2" value={lang} onChange={(e) => setLang(e.target.value)}>

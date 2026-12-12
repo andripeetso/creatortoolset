@@ -9,6 +9,8 @@ export interface FirstBookmark {
   workspace: string | null;
   revision: number;
   attempt?: string;
+  /** Keep the previous shortcut while its replacement is importing. */
+  pending?: boolean;
   task: FirstTask | null;
 }
 

@@ -94,7 +94,7 @@ import {
 } from "@/lib/instagram";
 import { AppBar, ToolIntro } from "@/components/AppBar";
 import { openToolSetup } from "@/lib/setup";
-import { firstWriter, newAttempt } from "@/lib/first-task";
+import { useFirstCreation } from "@/lib/first-task";
 import { segmentItem, segmentList } from "@/components/SegmentedTabs";
 import { cn } from "@/lib/utils";
 import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
@@ -1449,22 +1449,23 @@ export default function InstagramPage() {
   const openPost = (id: string, ids: string[] = browseIds) =>
     navigate(`${base}/${id}`, { state: { browse: ids } });
   const firstSearch = new URLSearchParams(location.search).has("first");
+  const beginIdea = useFirstCreation(firstSearch);
   const makeIdea = async (idea: (typeof ideaRows)[number]) => {
     setMakingIdea(idea.id);
     setBoardError("");
     try {
-      const attempt = firstSearch ? newAttempt() : undefined;
-      const write = attempt ? await firstWriter({ attempt }) : undefined;
-      if (currentProjectId !== useWorkspace.getState().currentProjectId) return;
+      const creation = firstSearch ? await beginIdea(idea.id) : null;
+      if ((creation && !creation.current()) || currentProjectId !== useWorkspace.getState().currentProjectId) return;
       const s = await createSession({
-        firstAttempt: attempt,
+        firstAttempt: creation?.attempt,
         title: idea.title,
         notes: idea.description,
         sourceIds: idea.posts.map((p) => p.id),
       });
-      if (write) {
-        if (!await write({ kind: "write", id: s.id })) return;
+      if (creation) {
+        if (!creation.current() || !await creation.write({ kind: "write", id: s.id }) || !creation.current()) return;
         await createDocument(s.id, { kind: "reel" });
+        if (!creation.current()) return;
       }
       if (currentProjectId === useWorkspace.getState().currentProjectId)
         navigate(sessionPath(s.id) + (firstSearch ? "?first=1" : ""));
