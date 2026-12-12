@@ -111,6 +111,23 @@ describe("a card's line about its file", () => {
   });
 });
 
+describe("playback time in the gallery, grid and list", () => {
+  it.each([
+    { kind: "image", durationS: 0.04, expected: null },
+    { kind: "image", durationS: 40, expected: null },
+    { kind: "doc", durationS: 40, expected: null },
+    { kind: "video", durationS: 40, expected: "0:40" },
+    { kind: "audio", durationS: 74, expected: "1:14" },
+    { kind: "video", durationS: undefined, expected: null },
+  ] as const)("shows $expected for $kind with duration $durationS", ({ kind, durationS, expected }) => {
+    const props = { asset: { ...card, kind, durationS }, onOpen: () => {} };
+    for (const view of [<GalleryTile {...props} ownShape />, <AssetTile {...props} ownShape />, <AssetRow {...props} />]) {
+      act(() => root.render(view));
+      expect(host.textContent?.match(/\d+:\d\d/)?.[0] ?? null).toBe(expected);
+    }
+  });
+});
+
 describe("a photo with no picture", () => {
   const photo: AssetCard = { ...card, kind: "image", title: "Cartwheel.heic", durationS: undefined, thumbUrl: undefined, spriteUrl: undefined };
   it("says No picture yet, once, on a photo that is in; nothing while it is being prepared or once it has one", () => {

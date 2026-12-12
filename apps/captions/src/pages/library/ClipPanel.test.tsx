@@ -92,14 +92,14 @@ afterEach(async () => {
   useAuth.setState({ kind: "mac" });
 });
 
-async function open(inTrash = false, readOnly = false) {
+async function open(inTrash = false, readOnly = false, asset = card) {
   await act(async () =>
     r.render(
       // the panel is drawn in the clip's window (ClipView): its title needs one around it
       <MemoryRouter>
         <Sheet open>
           <SheetContent>
-            <ClipPanel libraryId="lib" asset={card} startAt={0} inTrash={inTrash} readOnly={readOnly} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
+            <ClipPanel libraryId="lib" asset={asset} startAt={0} inTrash={inTrash} readOnly={readOnly} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
           </SheetContent>
         </Sheet>
       </MemoryRouter>,
@@ -126,6 +126,34 @@ async function press(name: string) {
 }
 
 describe("the Location menu", () => {
+  it("shows a photo's live folder access, then opens and reveals the selected version", async () => {
+    const photo: AssetCard = { ...card, kind: "image", thumbUrl: "/thumb.jpg", proxy: undefined, onMac: "Studio" };
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = { ...detail, ...photo, sourcePath: path };
+    mac.v2 = { state: "here", path, needs: "access", folder: "/Volumes/footage" };
+    const access = vi.fn(async () => {
+      mac.v2 = { state: "here", path, url: "ctlocal://media/photo" };
+      return { granted: ["/Volumes/footage"] };
+    });
+    (window as unknown as { webkit: { messageHandlers: Record<string, unknown> } }).webkit.messageHandlers.mediaAccess = { postMessage: access };
+    await open(false, false, photo);
+    const source = () => document.querySelector('[aria-label="Show on the whole screen"] img')?.getAttribute("src");
+    expect(source()).toBe("/thumb.jpg");
+    expect(document.querySelector('img[src*="/source"]')).toBeNull();
+    expect(row("Location")?.textContent).toContain("Needs your OK");
+    const allow = [...document.querySelectorAll("button")].find((b) => b.textContent === "Allow folder")!;
+    await act(async () => allow.click());
+    expect(access).toHaveBeenCalledWith({ ask: "/Volumes/footage" });
+    expect(source()).toBe("ctlocal://media/photo");
+    expect(row("Location")?.textContent).toContain("On this computer");
+    await press("Show blurred in Finder");
+    expect(asks.map((a) => JSON.parse(a))).toEqual([{ library: "lib", asset: "a1", version: "v2" }]);
+    await pickFile("Original");
+    expect(source()).toBe("ctlocal://media/original");
+    await pickFile("Blurred");
+    expect(source()).toBe("ctlocal://media/photo");
+  });
+
   it("shows and copies each file on this computer, in the chain's order", async () => {
     await open();
     expect(await menu()).toEqual(["Show original in Finder", "Show blurred in Finder", "Show proxy in Finder", "Copy original path", "Copy blurred path", "Copy proxy path", "Copy link"]);

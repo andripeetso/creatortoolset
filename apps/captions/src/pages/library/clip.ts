@@ -12,6 +12,10 @@ import { allGranted, askMediaFolder, listMediaFolders } from "@/lib/local-files"
 
 export const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
+// A still can report one frame's duration and frame rate.
+export const playbackTime = (a: AssetCard, seconds = a.durationS) =>
+  (a.kind === "video" || a.kind === "audio") && seconds !== undefined ? clock(seconds) : null;
+
 type Shot = NonNullable<AssetDetail["shots"]>[number];
 type Moment = NonNullable<AssetDetail["timeline"]>[number];
 
@@ -34,8 +38,9 @@ export const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { 
 export function factsOf(a: AssetCard): [string, string][] {
   const out: [string, string][] = [];
   if (a.capturedAt) out.push(["Filmed", day(a.capturedAt)]);
-  if (a.durationS !== undefined) out.push(["Length", clock(a.durationS)]);
-  if (a.fps) out.push(["Frame rate", `${+a.fps.toFixed(2)} fps`]);
+  const length = playbackTime(a);
+  if (length) out.push(["Length", length]);
+  if (a.kind === "video" && a.fps) out.push(["Frame rate", `${+a.fps.toFixed(2)} fps`]);
   if (a.width) out.push(["Size", `${a.width}×${a.height}`]);
   if (a.roll) out.push(["Roll", a.roll === "a" ? "A-roll" : "B-roll"]);
   if (a.versionN > 1) out.push(["Version", String(a.versionN)]);
@@ -152,6 +157,9 @@ const revealMark = () => (typeof document === "undefined" ? undefined : document
 /** From '3' the Mac app shows a version the ask names (a clip's original beside its blurred copy), not only the current one. */
 export const revealsVersion = () => Number(revealMark() ?? 0) >= 3;
 
+// A version lets the Mac use its confirmed path for a photo if the server lookup times out.
+export const photoVersion = (a: AssetCard) => a.kind === "image" && revealsVersion() ? a.versionId : undefined;
+
 /** From '2' the Mac app shows a video, sound or picture file in Finder with no folder granted first. */
 export const revealsAnywhere = () => Number(revealMark() ?? 0) >= 2;
 
@@ -169,7 +177,7 @@ async function granted(local: string): Promise<boolean> {
 export async function revealClip(libraryId: string, assetId: string, path?: string, version?: string): Promise<string | null> {
   const bridge = thisMacBridge();
   if (!bridge) return "Needs the Mac app";
-  const local = servedHere() ? undefined : (path ?? (await getAsset(libraryId, assetId).catch(() => null))?.sourcePath);
+  const local = servedHere() || revealsAnywhere() ? undefined : (path ?? (await getAsset(libraryId, assetId).catch(() => null))?.sourcePath);
   if (local && !(await granted(local))) return "";
   const r = ((await bridge.postMessage(`reveal:${JSON.stringify({ library: libraryId, asset: assetId, ...(version ? { version } : {}) })}`).catch(() => null)) ?? {}) as unknown as { ok?: boolean; problem?: string };
   return r.ok ? null : (r.problem ?? "File not found on this Mac");

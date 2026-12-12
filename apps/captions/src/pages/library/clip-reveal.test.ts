@@ -45,6 +45,14 @@ describe("Show in Finder for a clip on a server elsewhere", () => {
     expect(posted.at(-1)).toBe('reveal:{"library":"l1","asset":"a1","version":"v1"}');
   });
 
+  it("lets a Mac that can reveal the version look up the file just once", async () => {
+    vi.stubGlobal("document", { documentElement: { dataset: { macReveal: "3" } } });
+    vi.mocked(getAsset).mockClear();
+    expect(await revealClip("l1", "a1", undefined, "v2")).toBeNull();
+    expect(getAsset).not.toHaveBeenCalled();
+    expect(posted).toEqual(['reveal:{"library":"l1","asset":"a1","version":"v2"}']);
+  });
+
   it("on the server on this Mac asks nothing first", async () => {
     vi.stubGlobal("location", { hostname: "localhost" });
     vi.mocked(askMediaFolder).mockClear();

@@ -8,6 +8,7 @@ import { localThumb } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
 import { Near, ThumbImg } from "./Near";
+import { playbackTime } from "./clip";
 import { stopQuickPlay, useQuickPlay } from "./quick-play";
 
 /** The Media Library's clips as cards and as list rows (LibraryPage.tsx), and their frames before the list is known. */
@@ -109,8 +110,6 @@ export function fileLine(a: AssetCard): string | null {
 }
 const isHere = (a: AssetCard) => !!a.here || a.placeWord?.word === "here" || a.placeWord?.word === "found";
 
-export const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-
 /** The list view's rows before its list is known, their height: nothing moves when the list arrives. */
 export function RowFrame() {
   return (
@@ -209,6 +208,7 @@ export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: 
   const transfer = cardTransferState(a);
   const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
   const notice = fileLine(a);
+  const length = playbackTime(a);
   const hasThumb = !!(a.thumbUrl || drop?.thumb);
   // the pointer's place across the picture while a mouse is over it (touch never scrubs)
   const [at, setAt] = useState<number | null>(null);
@@ -269,9 +269,9 @@ export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: 
         )}
         {heard !== null && <Heard at={heard} />}
         {isHere(a) && <HereMark className="absolute bottom-1.5 left-1.5 rounded bg-black/70 p-1 text-white" />}
-        {a.durationS !== undefined && (
+        {length && (
           <span className="absolute bottom-1.5 right-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[11px] text-white">
-            {clock(a.durationS)}
+            {length}
           </span>
         )}
         {notice ? (
@@ -362,7 +362,7 @@ export function AssetRow({ asset: a, onOpen, drag }: { asset: AssetCard; onOpen:
       {/* Date filmed: the filming date in the file, else its modified time; with neither the clip sorts by when it was added, and the cell stays empty */}
       <span className={cn(cell, COL.filmed)}>{day(a.capturedAt)}</span>
       <span className={cn(cell, COL.added)}>{day(a.addedAt)}</span>
-      <span className="text-right font-mono text-[11px] text-zinc-500">{a.durationS !== undefined ? clock(a.durationS) : ""}</span>
+      <span className="text-right font-mono text-[11px] text-zinc-500">{playbackTime(a)}</span>
       <span className={cn(cell, "text-right", COL.size)}>{a.bytes ? sizeWord(a.bytes) : ""}</span>
       <span className={cn(cell, COL.kind)}>{KIND_WORD[a.kind]}</span>
       <span className={cn(cell, COL.roll)}>{a.roll ? `${a.roll.toUpperCase()}-roll` : ""}</span>

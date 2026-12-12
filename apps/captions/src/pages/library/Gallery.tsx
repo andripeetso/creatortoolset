@@ -6,7 +6,8 @@ import { cn } from "@/lib/utils";
 import { Near, ThumbImg } from "./Near";
 import { cardColumns } from "./views";
 import { stopQuickPlay, useQuickPlay } from "./quick-play";
-import { across, CardStateOverlay, Heard, cardTransferState, clock, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
+import { across, CardStateOverlay, Heard, cardTransferState, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
+import { playbackTime } from "./clip";
 
 /**
  * The Gallery view's clips (LibraryPage.tsx draws the folders' cards above them): big and edge to edge across the open tab. Tall clips stand in one
@@ -70,6 +71,7 @@ export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asse
       }
     : {};
   const tags = [...a.tags].slice(0, 3);
+  const length = playbackTime(a);
   const chipPos = tags.length === 0 ? "top-left" : a.notBlurred ? "bottom-right" : "bottom-left";
   return (
     <button
@@ -117,7 +119,7 @@ export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asse
       {heard !== null && <Heard at={heard} />}
       {/* on the picture's own dark labels: white words in both themes */}
       {tags.length > 0 && (
-        <span className="gallery-tags absolute left-1.5 right-14 top-1.5 flex flex-wrap gap-1 overflow-hidden">
+        <span className={cn("gallery-tags absolute left-1.5 top-1.5 flex flex-wrap gap-1 overflow-hidden", length ? "right-14" : "right-1.5")}>
           {tags.map((t) => (
             <span key={t} className="max-w-full truncate rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-medium text-white">
               {t}
@@ -125,8 +127,8 @@ export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asse
           ))}
         </span>
       )}
-      {a.durationS !== undefined && (
-        <span className="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[11px] text-white">{clock(a.durationS)}</span>
+      {length && (
+        <span className="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[11px] text-white">{length}</span>
       )}
       {transfer && <CardStateOverlay transfer={transfer} position={chipPos} />}
       {a.notBlurred && a.state !== "missing" && a.state !== "failed" && (

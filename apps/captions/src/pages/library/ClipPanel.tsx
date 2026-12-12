@@ -18,10 +18,10 @@ import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
 import type { PlaceWord } from "@contracts/places";
-import { canReveal, clock, day, factsOf, original, revealClip, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
-import { ClipImage, ClipPlayer } from "./ClipPlayer";
+import { canReveal, clock, day, factsOf, original, photoVersion, revealClip, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
+import { ClipImage, ClipPlayer, FileAccess } from "./ClipPlayer";
 import { editorProxy, useHere } from "@/lib/here";
-import { revealProxy } from "@/lib/thisMac";
+import { macPlaces, revealProxy } from "@/lib/thisMac";
 import { ClipShare } from "./ClipShare";
 import { Locate } from "./Locate";
 
@@ -233,11 +233,11 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const maybeFilmed = madeFrom && revealsVersion() ? detail?.versions?.find((v) => v.id === madeFrom && v.path) : undefined;
   // what this computer has of the clip now (the Mac app's places check): its file, its kept proxy, and the original of
   // a blurred copy (only on the computer that made the blur)
-  const [here] = useHere(libraryId, [a.versionId, ...(maybeFilmed ? [maybeFilmed.id] : [])]);
+  const [here, again] = useHere(libraryId, [a.versionId, ...(maybeFilmed ? [maybeFilmed.id] : [])]);
   const check = here?.[a.versionId];
   const filmed = maybeFilmed && here?.[maybeFilmed.id]?.state === "here" ? maybeFilmed : undefined;
   // the clip's proxy where it plays here (this computer's kept one, else the server's) and its size; null: it has none
-  const proxy = editorProxy(a, check, serverPlays);
+  const proxy = playable ? editorProxy(a, check, serverPlays) : null;
   // the clip's own file is on this computer (the Mac app found it; outside the allowed folders the player asks for access)
   const currentHere = check?.state === "here";
   const currentKind: FileKind = current?.blurred || filmed ? "blurred" : "original";
@@ -246,6 +246,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // nothing picked: what the player takes by itself, the clip's own file when it plays here, else its proxy
   const shown = !detail || files.length < 2 ? undefined : picked && files.includes(picked) ? picked : (currentHere && check.url) || !proxy ? currentKind : "proxy";
   const showOriginal = !!filmed && shown === "original";
+  const selectedId = showOriginal ? filmed.id : a.versionId;
+  const selectedCheck = here?.[selectedId];
   const showProxy = !!proxy && shown === "proxy";
   const own = detail?.sourcePath ?? (check?.state === "here" && check.url ? check.path : undefined);
   const path = showOriginal ? filmed.path : own;
@@ -321,7 +323,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const inFolders = detail?.collections ?? [];
   const revealable = a.state !== "missing" && canShowHere;
   const tell = (problem: string | null) => void (problem && onError(problem));
-  const revealFile = (p: string, id?: string) => void revealClip(libraryId, a.id, p, id).then(tell);
+  const revealFile = (p: string, id = photoVersion(a)) => void revealClip(libraryId, a.id, p, id).then(tell);
   // the files on this computer the Location menu shows or copies, in the chain's order: the original of a blurred copy,
   // the clip's own file, and its kept proxy once the Mac app says where that is (an older one names no path: no items)
   const kept = check?.proxyPath;
@@ -337,7 +339,9 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // This Mac's server is this computer: what it holds is here
   const server = kind === "mac" ? placeLine({ word: "here" }) : WORDS.server;
   // where the shown file is: the proxy on this computer or on the server, else the original's place
-  const effectivePlace = !showProxy && currentHere && placeWord?.word !== "needs_ok" ? ({ word: "here" } as const) : placeWord;
+  const effectivePlace = selectedCheck?.state === "here" && selectedCheck.needs === "access" && !showProxy
+    ? ({ word: "needs_ok" } as const)
+    : !showProxy && currentHere && placeWord?.word !== "needs_ok" ? ({ word: "here" } as const) : placeWord;
   const whereLine = showProxy ? (proxy.url.startsWith("/api/") ? server : placeLine({ word: "here" })) : effectivePlace ? placeLine(effectivePlace) : (filesHere[0]?.path ?? server);
   // a server others open has a link to the clip; This Mac's own address opens on this Mac only
   const linkable = hasTeam(kind);
@@ -492,7 +496,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
           The file was moved or renamed, or its drive isn't connected.
         </p>
       )}
-      <div ref={setPlayerButtons} className="empty:hidden" />
+      {a.kind === "image" ? <FileAccess key={selectedId} check={selectedCheck} refresh={again} /> : <div ref={setPlayerButtons} className="empty:hidden" />}
       <Locate libraryId={libraryId} versionId={a.versionId} missing={a.state === "missing"} onMac={!!a.onMac} />
     </div>
   );
@@ -671,7 +675,13 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       media={media}
       startAt={swapAt ?? startAt} onPrev={onPrev} onNext={onNext} onTime={setNow} fill={win} serverPlays={showOriginal ? false : serverPlays} actions={playerButtons} />
   ) : a.kind === "image" ? (
-    <ClipImage key={a.versionId} asset={a} fill={win} />
+    <ClipImage
+      key={selectedId}
+      asset={showOriginal ? { ...a, versionId: selectedId, thumbUrl: undefined } : a}
+      fill={win}
+      check={macPlaces() && !here ? null : selectedCheck}
+      retry={again}
+    />
   ) : (
     win && (
       <div className="flex h-40 w-full items-center justify-center text-zinc-600 md:h-full">

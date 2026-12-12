@@ -2,12 +2,14 @@ import { createPortal } from "react-dom";
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type RefObject } from "react";
 import { ChevronLeft, ChevronRight, Download, Loader2, Volume2 } from "lucide-react";
 import { hostsOriginals, hostsProxies, type AssetCard, type AssetDetail, type LibraryUpload } from "@contracts/library";
+import type { PlaceCheck } from "@contracts/places";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useAuth } from "@/lib/auth";
 import { awayLine, pickSource, proxySource, useHere, type Source } from "@/lib/here";
 import { listLibraries } from "@/lib/library";
 import { askMediaFolder } from "@/lib/local-files";
+import { localThumb } from "@/lib/local-thumbs";
 import { macPlaces, placesConnect } from "@/lib/thisMac";
 import { placeLine } from "@/lib/wording";
 import { cn } from "@/lib/utils";
@@ -223,46 +225,10 @@ export function ClipPlayer({
   const noUpload = !isMac && !!upload?.owner && !hostsProxies(upload.upload) && !hostsOriginals(upload.upload);
   const awayNote = stuck ? <Stuck onTry={() => void again().then(() => setTries((n) => n + 1))} /> : away && <Away line={away} noUpload={noUpload} />;
 
-  // the original is here in a folder the page may not play from yet, or on a share that needs its login: one button
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState("");
-  const press = (run: () => Promise<string | null>) => async () => {
-    setBusy(true);
-    setProblem("");
-    try {
-      const failed = await run();
-      if (failed) return setProblem(failed);
-      take(pick((await again())[a.versionId], a.versionId));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const access = check?.state === "here" && check.needs === "access" ? check : null;
-  const share = check?.state === "away" && check.needs === "connect" ? check.root : undefined;
-  // in the side panel by where the clip is, never over the picture (owner, 2026-11-23)
-  const buttons = (access || share) && (
-    <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-      {access && (
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-7"
-          disabled={busy}
-          title={`Allow access to ${access.root?.name ?? access.folder.split("/").filter(Boolean).pop() ?? access.folder}`}
-          onClick={press(() => askMediaFolder(access.folder).then(() => null))}
-        >
-          Allow folder
-        </Button>
-      )}
-      {share && (
-        <Button size="sm" variant="outline" className="h-7" disabled={busy} onClick={press(() => placesConnect(share.key).then((r) => ("ok" in r ? null : `Could not connect ${share.name}`), () => `Could not connect ${share.name}`))}>
-          Connect
-        </Button>
-      )}
-      {problem && <span>{problem}</span>}
-    </div>
+  const placed = actions && createPortal(
+    <FileAccess check={check} refresh={async () => take(pick((await again())[a.versionId], a.versionId))} />,
+    actions,
   );
-  const placed = buttons && actions ? createPortal(buttons, actions) : null;
   const badge = places && pin && src && phase !== "failed" && !awayNote && (
     <span
       title={pin.badge === "Proxy" ? (awayLine(check) ?? undefined) : undefined}
@@ -422,45 +388,111 @@ export function ClipPlayer({
 /** How often an original on this computer is tried again before the player says it didn't open (with no proxy to play). */
 const ORIGINAL_TRIES = 3;
 
+export function FileAccess({ check, refresh }: { check?: PlaceCheck; refresh: () => Promise<unknown> }) {
+  // the original is here in a folder the page may not play from yet, or on a share that needs its login: one button
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const press = (run: () => Promise<string | null>) => async () => {
+    setBusy(true);
+    setProblem("");
+    try {
+      const failed = await run();
+      if (failed) return setProblem(failed);
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+  const access = check?.state === "here" && check.needs === "access" ? check : null;
+  const share = check?.state === "away" && check.needs === "connect" ? check.root : undefined;
+  // in the side panel by where the clip is, never over the picture (owner, 2026-11-23)
+  return (access || share) && (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+      {access && (
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7"
+          disabled={busy}
+          title={`Allow access to ${access.root?.name ?? access.folder.split("/").filter(Boolean).pop() ?? access.folder}`}
+          onClick={press(() => askMediaFolder(access.folder).then(() => null))}
+        >
+          Allow folder
+        </Button>
+      )}
+      {share && (
+        <Button size="sm" variant="outline" className="h-7" disabled={busy} onClick={press(() => placesConnect(share.key).then((r) => ("ok" in r ? null : `Could not connect ${share.name}`), () => `Could not connect ${share.name}`))}>
+          Connect
+        </Button>
+      )}
+      {problem && <span>{problem}</span>}
+    </div>
+  );
+}
+
 /**
- * A photo in the clip window: its original at full quality (its small picture under it until that is there, and in its
- * place where the window can't show the file). A click shows it on the whole screen; Escape or a click closes that.
- * The original is read from this computer when the Mac app finds it here (a file read in place is never on the server).
+ * Keep the grid's preview on screen, including when zoomed, until this version's full photo loads.
+ * The panel checks the file once for both Location and the picture. A null check means the Mac hasn't answered yet.
  * Right-click keeps the window's own menu (Copy Image), which the library otherwise hides (noBrowserMenu).
  */
-export function ClipImage({ asset: a, fill }: { asset: AssetCard; fill: boolean }) {
+export function ClipImage({ asset: a, fill, check, retry }: { asset: AssetCard; fill: boolean; check: PlaceCheck | null | undefined; retry: () => Promise<unknown> }) {
   const [big, setBig] = useState(false);
-  // the addresses that failed to load: the next one is tried (this computer's file, the server's, then the small picture)
   const [failed, setFailed] = useState<string[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const places = macPlaces();
-  const [here] = useHere(places ? a.libraryId : null, [a.versionId]);
-  const check = here?.[a.versionId];
-  const local = check?.state === "here" && check.url ? check.url : "";
-  // until this computer answers, the small picture shows (the button's background) and nothing is asked of the server
-  const src = places && !here ? "" : ([local, `/api/library/media/${a.versionId}/source`].find((s) => s && !failed.includes(s)) ?? a.thumbUrl ?? "");
-  if (!src && !a.thumbUrl) return null;
+  const [loaded, setLoaded] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const available = (url?: string) => url && !failed.includes(url);
+  const local = check?.state === "here" ? check.url : undefined;
+  const cached = check?.state === "cached" ? check.url : check?.cached;
+  // An indexed file has no server source. Asking for it would always return "on_mac".
+  const server = a.onMac ? undefined : `/api/library/media/${a.versionId}/source`;
+  const src = check === null ? undefined : [local, cached, server].find(available);
+  const preview = [localThumb(a.thumbUrl), a.thumbUrl].find(available);
+  const shown = src && loaded === src ? src : preview;
+  const failedAt = (url: string) => setFailed((f) => [...f, url]);
   const keepMenu = (e: MouseEvent) => e.stopPropagation();
+  const fit = cn("col-start-1 row-start-1 min-h-0 min-w-0 w-full object-contain", fill ? "h-full max-h-[45dvh] md:max-h-none" : "rounded-lg");
+  const tryAgain = async () => {
+    setBusy(true);
+    try {
+      await retry();
+      setFailed([]);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const retryButton = <Button size="sm" variant="outline" disabled={busy} onClick={tryAgain}>Retry</Button>;
+  if (!src && !preview && check !== null)
+    return <div className="flex items-center gap-2 text-sm text-zinc-400">Could not open photo {retryButton}</div>;
   return (
-    <>
+    <div className={cn("relative w-full", fill && "h-full min-h-0")}>
       <button
         type="button"
         aria-label="Show on the whole screen"
         onClick={() => setBig(true)}
-        style={!loaded && a.thumbUrl ? { backgroundImage: `url("${a.thumbUrl}")` } : undefined}
-        className={cn("cursor-zoom-in bg-contain bg-center bg-no-repeat", fill ? "h-full max-h-[45dvh] w-full md:max-h-none" : "w-full")}
+        disabled={!shown}
+        className={cn("grid w-full cursor-zoom-in place-items-center", fill && "h-full max-h-[45dvh] grid-rows-[minmax(0,1fr)] md:max-h-none")}
       >
         {src && (
           <img
+            key={src}
             src={src}
             alt={a.title}
-            onLoad={() => setLoaded(true)}
-            onError={() => setFailed((f) => [...f, src])}
+            onLoad={() => setLoaded(src)}
+            onError={() => failedAt(src)}
             onContextMenu={keepMenu}
-            className={fill ? "h-full w-full object-contain" : "w-full rounded-lg"}
+            className={cn(fit, loaded !== src && "pointer-events-none opacity-0")}
           />
         )}
+        {preview && shown === preview && (
+          <img key={preview} src={preview} alt={a.title} onError={() => failedAt(preview)} onContextMenu={keepMenu} className={fit} />
+        )}
+        {!shown && <Loader2 aria-label="Loading photo" className="col-start-1 row-start-1 h-5 w-5 animate-spin text-zinc-400" />}
       </button>
+      {!src && check !== null && (!check || check.state === "here" && !check.needs) && (server || macPlaces()) && (
+        <div className="absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-md bg-black/75 p-1 pl-2 text-xs text-white">
+          Preview {retryButton}
+        </div>
+      )}
       <Dialog open={big} onOpenChange={setBig}>
         <DialogContent
           showCloseButton={false}
@@ -469,10 +501,10 @@ export function ClipImage({ asset: a, fill }: { asset: AssetCard; fill: boolean 
           className="flex h-dvh w-screen max-w-none cursor-zoom-out items-center justify-center rounded-none border-0 bg-black p-0 sm:max-w-none"
         >
           <DialogTitle className="sr-only">{a.title}</DialogTitle>
-          <img src={src || a.thumbUrl} alt={a.title} onContextMenu={keepMenu} className="max-h-full max-w-full object-contain" />
+          <img src={shown} alt={a.title} onContextMenu={keepMenu} className="max-h-full max-w-full object-contain" />
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }
 

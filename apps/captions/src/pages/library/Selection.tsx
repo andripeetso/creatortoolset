@@ -16,7 +16,7 @@ import {
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { promptDialog } from "@/lib/dialogs";
 import { cn } from "@/lib/utils";
-import { revealClip, revealsHere } from "./clip";
+import { photoVersion, revealClip, revealsHere } from "./clip";
 
 /**
  * Picking several clips in the Media Library (LibraryPage.tsx), as Review picks videos: a plain click still opens a clip,
@@ -367,9 +367,8 @@ export function PickBar({
  * from a phone with no copy here has none, so it is not offered there. `onComputer` alone says only that some computer
  * holds the file, so it does not count. Decided from the card, so the menu never changes once open.
  */
-export function RevealItem({ libraryId, asset, onProblem }: { libraryId: string; asset: Pick<AssetCard, "id" | "placeWord">; onProblem: (p: string) => void }) {
-  const assetId = asset.id;
+export function RevealItem({ libraryId, asset, onProblem }: { libraryId: string; asset: AssetCard; onProblem: (p: string) => void }) {
   // the same test as the panel's button (revealsHere)
   if (!revealsHere(asset.placeWord)) return null;
-  return <ContextMenuItem onSelect={() => void revealClip(libraryId, assetId).then((problem) => problem && onProblem(problem))}>Show in Finder</ContextMenuItem>;
+  return <ContextMenuItem onSelect={() => void revealClip(libraryId, asset.id, undefined, photoVersion(asset)).then((problem) => problem && onProblem(problem))}>Show in Finder</ContextMenuItem>;
 }

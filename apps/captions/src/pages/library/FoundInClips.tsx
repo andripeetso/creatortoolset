@@ -2,7 +2,8 @@ import { useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { SearchHit } from "@contracts/library";
 import { cn } from "@/lib/utils";
-import { clock, frameAt, frameStyle, useStrip } from "./ClipCards";
+import { frameAt, frameStyle, useStrip } from "./ClipCards";
+import { playbackTime } from "./clip";
 
 /** Frame `i` of a clip's strip in a 16:9 box, once the strip is here. */
 function HitFrame({ url, i }: { url: string; i: number }) {
@@ -42,7 +43,8 @@ export function FoundInClips({ hits, words, onOpen }: { hits: SearchHit[]; words
         <div className="flex max-h-96 flex-col gap-0.5 overflow-y-auto px-2 pb-2 [scrollbar-gutter:stable]">
           {hits.map((h, i) => {
             const a = h.asset;
-            const sprite = a.spriteUrl && a.durationS ? a.spriteUrl : undefined;
+            const at = playbackTime(a, h.seconds ?? 0);
+            const sprite = a.kind === "video" && a.durationS ? a.spriteUrl : undefined;
             return (
               <button
                 key={`${a.versionId}-${i}`}
@@ -56,7 +58,7 @@ export function FoundInClips({ hits, words, onOpen }: { hits: SearchHit[]; words
                   ) : (
                     a.thumbUrl && <img src={a.thumbUrl} alt="" loading="lazy" className="absolute inset-0 h-full w-full object-cover" />
                   )}
-                  <span className="absolute bottom-0.5 right-0.5 rounded bg-black/60 px-1 font-mono text-[10px] text-white">{clock(h.seconds ?? 0)}</span>
+                  {at && <span className="absolute bottom-0.5 right-0.5 rounded bg-black/60 px-1 font-mono text-[10px] text-white">{at}</span>}
                 </span>
                 <span className="min-w-0 flex-1 truncate">{shortLine(h.snippet ?? "", words)}</span>
                 <span className="max-w-[35%] shrink-0 truncate text-xs text-zinc-500">{a.title}</span>

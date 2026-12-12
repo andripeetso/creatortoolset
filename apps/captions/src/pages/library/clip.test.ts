@@ -33,6 +33,10 @@ describe("the clip panel's player", () => {
 });
 
 describe("the clip panel's facts and share links", () => {
+  it("keeps a photo's size without treating a single frame as a movie", () => {
+    expect(factsOf({ ...card, kind: "image", durationS: 0.04, fps: 25, width: 1200, height: 1800 })).toEqual([["Size", "1200×1800"]]);
+  });
+
   it("lists the day it was filmed, length, frame rate, size and roll, and a version only past the first", () => {
     const filmed = new Date(2026, 10, 3).getTime();
     const facts = factsOf({ ...card, durationS: 74, fps: 29.97, width: 3840, height: 2160, roll: "b", capturedAt: filmed });

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AssetCard, AssetDetail } from "@contracts/library";
 import type { PlaceCheck } from "@contracts/places";
 import { useAuth } from "@/lib/auth";
+import { localThumb } from "@/lib/local-thumbs";
 import { ClipImage, ClipPlayer } from "./ClipPlayer";
 
 // What the clip window plays when the original is on a computer: here, the original; away, the proxy (lib/here.ts).
@@ -37,6 +38,7 @@ afterEach(async () => {
   host.remove();
   delete (window as unknown as { webkit?: object }).webkit;
   delete document.documentElement.dataset.macPlaces;
+  delete document.documentElement.dataset.macLocalThumbs;
   useAuth.setState({ kind: "server" });
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -338,9 +340,10 @@ describe("the clip's keys", () => {
 });
 
 describe("a photo", () => {
-  const photo: AssetCard = { ...card, kind: "image", thumbUrl: "/thumb.jpg" };
+  const photo: AssetCard = { ...card, kind: "image", thumbUrl: "/thumb.jpg", onMac: undefined };
   const img = () => host.querySelector("button img")!;
-  const show = () => act(async () => r.render(<ClipImage asset={photo} fill />));
+  const retry = vi.fn(async () => ({}));
+  const show = (check: PlaceCheck | null = original, asset = photo) => act(async () => r.render(<ClipImage asset={asset} fill check={check} retry={retry} />));
 
   it("shows this computer's original at full size; failing that, the server's; then the small picture", async () => {
     await show();
@@ -351,16 +354,40 @@ describe("a photo", () => {
     expect(img().getAttribute("src")).toBe("/thumb.jpg");
   });
 
-  it("asks the server for nothing until this computer answers", async () => {
-    post.mockImplementation(() => new Promise(() => {}));
-    await show();
-    expect(host.querySelector("button img")).toBeNull();
+  it("keeps the grid's cached preview while waiting for the Mac, including in full screen, until the original loads", async () => {
+    document.documentElement.dataset.macLocalThumbs = "1";
+    const asset = { ...photo, thumbUrl: "/api/library/media/v1/thumb?v=2" };
+    const preview = localThumb(asset.thumbUrl);
+    await show(null, asset);
+    expect(img().getAttribute("src")).toBe(preview);
+    expect(host.querySelectorAll("img")).toHaveLength(1);
+    await act(async () => host.querySelector("button")!.click());
+    const zoom = () => document.querySelector('[role="dialog"] img')?.getAttribute("src");
+    expect(zoom()).toBe(preview);
+    await show(original, asset);
+    expect(zoom()).toBe(preview);
+    await act(async () => void img().dispatchEvent(new Event("load")));
+    expect(zoom()).toBe("ctlocal://media/a");
+    expect(host.querySelectorAll("img")).toHaveLength(1);
+  });
+
+  it("tries an offline copy before the server and offers a retry if even the preview fails", async () => {
+    await show({ state: "cached", url: "ctlocal://media/offline" });
+    expect(img().getAttribute("src")).toBe("ctlocal://media/offline");
+    for (const src of ["ctlocal://media/offline", "/api/library/media/v1/source", "/thumb.jpg"]) {
+      expect(img().getAttribute("src")).toBe(src);
+      await act(async () => void img().dispatchEvent(new Event("error")));
+    }
+    expect(host.textContent).toContain("Could not open photo");
+    await act(async () => button("Retry")!.click());
+    expect(retry).toHaveBeenCalledOnce();
+    expect(img().getAttribute("src")).toBe("ctlocal://media/offline");
   });
 
   it("right-click on the photo keeps the window's own menu (Copy Image)", async () => {
     let blocked = false;
     host.addEventListener("contextmenu", (e) => void (blocked = e.defaultPrevented));
-    await act(async () => r.render(<div onContextMenu={(e) => e.preventDefault()}><ClipImage asset={photo} fill /></div>));
+    await act(async () => r.render(<div onContextMenu={(e) => e.preventDefault()}><ClipImage asset={photo} fill check={original} retry={retry} /></div>));
     await act(async () => void img().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
     expect(blocked).toBe(false);
   });
