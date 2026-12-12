@@ -131,6 +131,6 @@ describe("local-first ratchets", () => {
       // a press: onClick / onSelect, or a handler named for one; never in an effect
       for (const effect of text.matchAll(/useEffect\(\(\) => \{([\s\S]*?)\n {2}\}, \[/g)) expect(effect[1], f).not.toContain("openSetupAt(");
     }
-    expect(callers).toEqual(["apps/captions/src/components/assistant/AssistantDock.tsx", "apps/captions/src/components/assistant/Welcome.tsx", "apps/captions/src/components/setup/FirstOpen.tsx", "apps/captions/src/components/setup/HelperStep.tsx", "apps/captions/src/lib/setup.ts", "apps/captions/src/pages/ToolsetHome.tsx"]);
+    expect(callers).toEqual(["apps/captions/src/components/assistant/AssistantDock.tsx", "apps/captions/src/components/assistant/Welcome.tsx", "apps/captions/src/components/setup/HelperStep.tsx", "apps/captions/src/lib/setup.ts", "apps/captions/src/pages/ToolsetHome.tsx"]);
   });
 });

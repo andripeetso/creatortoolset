@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // A restart of the server (a deploy) while the Mac writes a reply: the reply goes on in the new process.
 // "Restart" here = every module loaded again over the same DATA_DIR, as a new process would find it. The modules
@@ -11,6 +11,12 @@ const DATA = (process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "assistant-
 process.env.APP_SECRET = "assistant-test-secret";
 
 vi.setConfig({ testTimeout: 30_000 }); // each test loads the whole server twice and waits a second for a save
+
+// The last relay request can still be writing the computer list. A fresh server in the
+// next test shares the directory and process id, so finish that write before it pairs a Mac.
+afterEach(async () => {
+  await (await import("./lib/devices")).devicesSaved();
+});
 
 type View = import("../contracts/assistant").AssistantView;
 type Automation = import("../contracts/automations").Automation;
