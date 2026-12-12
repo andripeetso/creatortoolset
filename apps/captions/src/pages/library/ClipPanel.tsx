@@ -284,7 +284,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // what this computer has of the clip now (the Mac app's places check): its file, its kept proxy, and the original of
   // a blurred copy (only on the computer that made the blur)
   const [here, again] = useHere(libraryId, [a.versionId, ...(maybeFilmed ? [maybeFilmed.id] : [])], a.kind === "image");
-  const check = here?.[a.versionId] ?? (photo?.versionId === a.versionId ? photo.check : undefined);
+  const check = here?.[a.versionId] ?? (photo && photo.versionId === a.versionId ? photo.check : undefined);
   const filmed = maybeFilmed && here?.[maybeFilmed.id]?.state === "here" ? maybeFilmed : undefined;
   // the clip's proxy where it plays here (this computer's kept one, else the server's) and its size; null: it has none
   const proxy = playable ? editorProxy(a, check, serverPlays) : null;
