@@ -85,7 +85,10 @@ final class WheelGlideTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.orderFrontRegardless()
         defer { window.close() }
-        web.loadHTMLString("<body style='margin:0'><div style='height:6000px'></div>", baseURL: nil)
+        // The page's wheel message is accepted only from the main frame of the window's site.
+        let site = try XCTUnwrap(URL(string: "https://example.invalid"))
+        web.site = { site }
+        web.loadHTMLString("<body style='margin:0'><div style='height:6000px'></div>", baseURL: site)
         for _ in 0..<100 where (try? await web.evaluateJavaScript("document.body.scrollHeight") as? Double) ?? 0 < 6000 {
             try await Task.sleep(for: .milliseconds(50))
         }
