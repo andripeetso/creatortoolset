@@ -48,6 +48,7 @@ import {
   updateAsset,
 } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
+import { warmPhoto } from "@/lib/photo-cache";
 import { thisMacBridge } from "@/lib/thisMac";
 import { scanWatchNow, setAssetBlur } from "@/lib/library";
 import { canChange, useAuth, useMe } from "@/lib/auth";
@@ -382,6 +383,8 @@ export default function LibraryPage() {
   const openClip = (a: AssetCard, at = 0) => {
     // a plug-in source's item (external ref) has no library asset to open here yet: its own page holds it
     if (a.id.startsWith("ext_")) return;
+    // Start the Mac's own file read while the panel mounts and checks the drive.
+    warmPhoto(me?.username, a);
     // opened from a search: a video plays from its best moment (hits come best first), what is said, a shot or a timeline moment
     if (!at && searching) at = found?.hits.find((h) => h.asset.id === a.id && h.seconds !== undefined)?.seconds ?? 0;
     setStartAt(at);
@@ -1679,6 +1682,12 @@ export default function LibraryPage() {
               onTrash={(t) => void trashMany([preview], t)}
               onPrev={((i) => (i > 0 ? () => openClip(shown[i - 1]!) : undefined))(shown.findIndex((x) => x.id === preview.id))}
               onNext={((i) => (i >= 0 && i < shown.length - 1 ? () => openClip(shown[i + 1]!) : undefined))(shown.findIndex((x) => x.id === preview.id))}
+              onLocalPhotoLoad={() => {
+                const i = shown.findIndex((x) => x.id === preview.id);
+                if (i < 0) return;
+                warmPhoto(me?.username, shown[i - 1]);
+                warmPhoto(me?.username, shown[i + 1]);
+              }}
               onMove={(id) => move([preview.id], id)}
               onSaved={(a) => {
                 setPreview(a);

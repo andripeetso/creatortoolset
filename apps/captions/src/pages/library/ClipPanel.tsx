@@ -71,6 +71,7 @@ type Props = {
   /** the clip before and after this one in the page's grid (← and →); absent at either end */
   onPrev?: () => void;
   onNext?: () => void;
+  onLocalPhotoLoad?: () => void;
 };
 
 /** Typing, and the player (Video.js's skin seeks and plays with ← → and Space there), keep their keys: the clip stays. */
@@ -81,7 +82,7 @@ export function ClipPanel(props: Props) {
   return <Panel key={props.asset.id} {...props} />;
 }
 
-function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayKeepAsFilmed, moveTo, onTrash, onMove, onSaved, onError, onPrev, onNext }: Props) {
+function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayKeepAsFilmed, moveTo, onTrash, onMove, onSaved, onError, onPrev, onNext, onLocalPhotoLoad }: Props) {
   const media = useRef<(HTMLVideoElement & HTMLAudioElement) | null>(null);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
   const [reread, setReread] = useState(0);
@@ -110,9 +111,17 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const win = useClipView() === "window";
   // where its original is, asked when the clip opens (the card's word until then)
   const [location, setLocation] = useState<{ versionId: string; word: PlaceWord; path?: string }>();
-  const [photo, setPhoto] = useState<{ versionId: string; check: PlaceCheck }>();
+  const [photo, setPhoto] = useState<{ versionId: string; path: string; check?: PlaceCheck }>();
   const [lookup, setLookup] = useState(0);
+  // Cards saved on this Mac have the path for this version. Try it without asking the
+  // server for the same location twice (where and the Mac's library-wide places lookup).
+  const cardPath = a.kind === "image" && thisMacDevice() && localMediaFiles()
+    ? a.photoPath ?? (asset.versionId === a.versionId ? asset.photoPath : undefined)
+    : undefined;
+  const currentPhoto = photo && photo.versionId === a.versionId ? photo : undefined;
+  const localFirst = !!cardPath && !lookup && (!currentPhoto || (currentPhoto.check?.state === "here" && !!currentPhoto.check.url));
   useEffect(() => {
+    if (localFirst) return;
     let live = true;
     const versionId = a.versionId;
     const device = thisMacDevice();
@@ -124,31 +133,48 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       setLocation({ versionId, word, path: file?.state === "verified" || file?.state === "found" ? file.path : undefined });
     }).catch(() => {});
     return () => void (live = false);
-  }, [libraryId, a.versionId, a.kind, lookup]);
+  }, [libraryId, a.versionId, a.kind, lookup, localFirst]);
   const where = location?.versionId === a.versionId ? location : undefined;
   const placeWord = where?.word ?? a.placeWord;
   // The grid, Location and the detail can arrive in any order. Only open this version's file,
   // and only after this Mac checks it. Never substitute the unblurred original for a missing copy.
   const photoPath = a.kind === "image" && thisMacDevice() && localMediaFiles()
-    ? where?.path ?? a.photoPath ?? (asset.versionId === a.versionId ? asset.photoPath : undefined) ?? (placeWord?.word === "here" ? detail?.sourcePath : undefined)
+    ? where?.path ?? cardPath ?? (placeWord?.word === "here" ? detail?.sourcePath : undefined)
     : undefined;
   useEffect(() => {
     if (!photoPath) return;
     const versionId = a.versionId;
-    let live = true;
-    void placesState([photoPath]).then((answer) => {
-      if (!live) return;
-      const state = answer?.states[photoPath];
+    const path = photoPath;
+    let turn = 0;
+    const ask = async () => {
+      const n = ++turn;
+      const answer = await placesState([path]);
+      if (turn !== n) return;
+      const state = answer?.states[path];
+      let check: PlaceCheck | undefined;
       if (state === "here") {
-        setPhoto({ versionId, check: { state, path: photoPath, url: localMediaUrl(photoPath) } });
+        check = { state, path, url: localMediaUrl(path) };
       } else if (state === "needs_ok" || state === "not_granted") {
-        const folder = photoPath.slice(0, photoPath.lastIndexOf("/")) || "/";
-        setPhoto({ versionId, check: { state: "here", path: photoPath, needs: "access", folder } });
+        const folder = path.slice(0, path.lastIndexOf("/")) || "/";
+        check = { state: "here", path, needs: "access", folder };
       } else if (state) {
-        setPhoto({ versionId, check: { state: state === "disk_away" ? "away" : "gone" } });
+        check = { state: state === "disk_away" ? "away" : "gone" };
       }
-    });
-    return () => void (live = false);
+      setPhoto({ versionId, path, check });
+    };
+    void ask();
+    // Still look for another copy if the drive stops responding. Accept a late local answer.
+    const timer = setTimeout(() => {
+      if (turn === 1) setPhoto((old) => old?.versionId === versionId && old.path === path ? old : { versionId, path });
+    }, 3000);
+    window.addEventListener("mac-places", ask);
+    window.addEventListener("focus", ask);
+    return () => {
+      turn++;
+      clearTimeout(timer);
+      window.removeEventListener("mac-places", ask);
+      window.removeEventListener("focus", ask);
+    };
   }, [a.versionId, photoPath, lookup]);
   // the player's Allow folder and Connect buttons, drawn under where the clip is
   const [playerButtons, setPlayerButtons] = useState<HTMLDivElement | null>(null);
@@ -290,8 +316,11 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const maybeFilmed = madeFrom && revealsVersion() ? detail?.versions?.find((v) => v.id === madeFrom && v.path) : undefined;
   // what this computer has of the clip now (the Mac app's places check): its file, its kept proxy, and the original of
   // a blurred copy (only on the computer that made the blur)
-  const [here, again] = useHere(libraryId, [a.versionId, ...(maybeFilmed ? [maybeFilmed.id] : [])], a.kind === "image");
-  const check = here?.[a.versionId] ?? (photo && photo.versionId === a.versionId ? photo.check : undefined);
+  const ids = localFirst ? [] : [a.versionId];
+  if (maybeFilmed) ids.push(maybeFilmed.id);
+  const [here, again] = useHere(libraryId, ids, a.kind === "image");
+  const direct = currentPhoto?.path === photoPath ? currentPhoto?.check : undefined;
+  const check = direct?.state === "here" && direct.url ? direct : here?.[a.versionId] ?? direct;
   const filmed = maybeFilmed && here?.[maybeFilmed.id]?.state === "here" ? maybeFilmed : undefined;
   // the clip's proxy where it plays here (this computer's kept one, else the server's) and its size; null: it has none
   const proxy = playable ? editorProxy(a, check, serverPlays) : null;
@@ -313,7 +342,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     // A verified location can be the only answer, even after a pick. Check it again on
     // this Mac without waiting for another server lookup or opening a different version.
     if (selectedId !== a.versionId || (await placesState([path]))?.states[path] !== "here") return false;
-    setPhoto({ versionId: selectedId, check: { state: "here", path, url: localMediaUrl(path) } });
+    setPhoto({ versionId: selectedId, path, check: { state: "here", path, url: localMediaUrl(path) } });
     return true;
   };
   const showProxy = !!proxy && shown === "proxy";
@@ -756,7 +785,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   ) : a.kind === "image" ? (
     <ClipImage
       key={selectedId}
-      asset={showOriginal ? { ...a, versionId: selectedId, thumbUrl: undefined } : a}
+      onLocalLoad={onLocalPhotoLoad}
+      asset={showOriginal ? { ...a, versionId: selectedId, thumbUrl: undefined, photoPath: undefined } : a}
       fill={win}
       check={selectedCheck ?? (macPlaces() && !here ? null : undefined)}
       retry={() => {

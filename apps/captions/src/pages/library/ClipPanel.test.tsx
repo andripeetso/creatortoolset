@@ -329,6 +329,26 @@ describe("Show in Finder and action bar", () => {
     expect(document.querySelector('img[src="ctlocal://media/original"]')).toBeNull();
   });
 
+  it("opens a known file locally without another location request and rechecks it when the drive reconnects", async () => {
+    const path = "/Volumes/footage/Blurred/photo.jpg";
+    server.detail = new Promise(() => {});
+    mac = {};
+    const post = vi.spyOn(handlers.thisMac, "postMessage");
+    document.documentElement.dataset.macLocalFiles = "3";
+    const access = vi.fn(async () => ({ states: { [path]: "here" } }));
+    handlers.mediaAccess = { postMessage: access };
+    await open(false, false, { ...photo, photoPath: path });
+    const img = () => document.querySelector('[aria-label="Show on the whole screen"] img')!;
+    expect(img().getAttribute("src")).toBe(localMediaUrl(path));
+    expect(post).not.toHaveBeenCalledWith(expect.stringMatching(/^places:check:/));
+    access.mockResolvedValue({ states: { [path]: "disk_away" } });
+    await act(async () => void window.dispatchEvent(new Event("mac-places")));
+    expect(img().getAttribute("src")).toBe(photo.thumbUrl);
+    access.mockResolvedValue({ states: { [path]: "here" } });
+    await act(async () => void window.dispatchEvent(new Event("mac-places")));
+    expect(img().getAttribute("src")).toBe(localMediaUrl(path));
+  });
+
   it("opens the full photo from the grid before the server answers and rechecks the file on Retry", async () => {
     const path = "/Volumes/footage/Blurred/photo.jpg";
     server.detail = new Promise(() => {});

@@ -6,6 +6,7 @@ import type { AssetCard, AssetDetail } from "@contracts/library";
 import type { PlaceCheck } from "@contracts/places";
 import { useAuth } from "@/lib/auth";
 import { localThumb } from "@/lib/local-thumbs";
+import { clearPhotoCache } from "@/lib/photo-cache";
 import { ClipImage, ClipPlayer } from "./ClipPlayer";
 
 // What the clip window plays when the original is on a computer: here, the original; away, the proxy (lib/here.ts).
@@ -39,7 +40,9 @@ afterEach(async () => {
   delete (window as unknown as { webkit?: object }).webkit;
   delete document.documentElement.dataset.macPlaces;
   delete document.documentElement.dataset.macLocalThumbs;
-  useAuth.setState({ kind: "server" });
+  delete document.documentElement.dataset.macLocalFiles;
+  clearPhotoCache();
+  useAuth.setState({ kind: "server", me: null });
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -344,6 +347,28 @@ describe("a photo", () => {
   const img = () => host.querySelector("button img")!;
   const retry = vi.fn(async () => ({}));
   const show = (check: PlaceCheck | null = original, asset = photo) => act(async () => r.render(<ClipImage asset={asset} fill check={check} retry={retry} />));
+
+  it("reuses the full local photo on reopen and reads a fresh copy after a blur correction", async () => {
+    useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });
+    document.documentElement.dataset.macLocalFiles = "3";
+    const file = vi.fn(async () => ({ ok: true, blob: async () => new Blob(["photo"], { type: "image/jpeg" }) }));
+    vi.stubGlobal("fetch", file);
+    const asset = { ...photo, onMac: "Studio" };
+    await show(original, asset);
+    const first = img().getAttribute("src");
+    expect(first).toMatch(/^blob:/);
+    await act(async () => void img().dispatchEvent(new Event("load")));
+    expect(host.textContent).toContain("On this computer");
+    expect(host.querySelectorAll("img")).toHaveLength(1);
+    await act(async () => r.render(null));
+    await show(original, asset);
+    expect(img().getAttribute("src")).toMatch(/^blob:/);
+    expect(img().getAttribute("src")).not.toBe(first);
+    expect(file).toHaveBeenCalledTimes(1);
+    await show(original, { ...asset, versionId: "v3" });
+    expect(file).toHaveBeenCalledTimes(2);
+    expect(file).toHaveBeenCalledWith("ctlocal://media/a", expect.anything());
+  });
 
   it("shows this computer's original at full size; failing that, the server's; then the small picture", async () => {
     await show();

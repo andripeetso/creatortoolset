@@ -10,6 +10,7 @@ import { awayLine, pickSource, proxySource, useHere, type Source } from "@/lib/h
 import { listLibraries } from "@/lib/library";
 import { askMediaFolder, commonFolder, fastLocalUrl } from "@/lib/local-files";
 import { localThumb } from "@/lib/local-thumbs";
+import { forgetPhoto, photoKey, readPhoto } from "@/lib/photo-cache";
 import { macPlaces, placesConnect } from "@/lib/thisMac";
 import { placeLine } from "@/lib/wording";
 import { cn } from "@/lib/utils";
@@ -481,25 +482,64 @@ export function FileAccess({ check, refresh, checkPhoto }: { check?: PlaceCheck;
  * The panel checks the file once for both Location and the picture. A null check means the Mac hasn't answered yet.
  * Right-click keeps the window's own menu (Copy Image), which the library otherwise hides (noBrowserMenu).
  */
-export function ClipImage({ asset: a, fill, check, retry }: { asset: AssetCard; fill: boolean; check: PlaceCheck | null | undefined; retry: () => Promise<unknown> }) {
+export function ClipImage({ asset: a, fill, check, retry, onLocalLoad }: {
+  asset: AssetCard;
+  fill: boolean;
+  check: PlaceCheck | null | undefined;
+  retry: () => Promise<unknown>;
+  onLocalLoad?: () => void;
+}) {
   const [big, setBig] = useState(false);
   const [failed, setFailed] = useState<string[]>([]);
-  const [loaded, setLoaded] = useState<string>();
+  const [loaded, setLoaded] = useState<{ src: string; width: number; height: number }>();
   const [busy, setBusy] = useState(false);
   const available = (url?: string) => url && !failed.includes(url);
   const local = check?.state === "here" ? check.url : undefined;
   const cached = check?.state === "cached" ? check.url : check?.cached;
+  const user = useAuth((s) => s.me?.username);
+  const disk = local ?? cached;
+  const key = photoKey(user, a, disk);
+  const [memory, setMemory] = useState<{ key: string; url?: string }>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!key || !disk) {
+      setMemory(undefined);
+      return;
+    }
+    let live = true;
+    let url: string | undefined;
+    void readPhoto(key, disk).then((blob) => {
+      if (!live) return;
+      url = URL.createObjectURL(blob);
+      setMemory({ key, url });
+    }).catch(() => {
+      // Some Mac app versions can display the URL but cannot read it with fetch.
+      if (live) setMemory({ key });
+    });
+    return () => {
+      live = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [key, disk, attempt]);
+  const reading = !!key && memory?.key !== key;
+  const copy = key && memory?.key === key ? memory.url : undefined;
   // An indexed file has no server source. Asking for it would always return "on_mac".
   const server = a.onMac ? undefined : `/api/library/media/${a.versionId}/source`;
-  const src = check === null ? undefined : [local && fastLocalUrl(local), local, cached, server].find(available);
+  const src = check === null || reading ? undefined : [copy, local && fastLocalUrl(local), local, cached, server].find(available);
   const preview = [localThumb(a.thumbUrl), a.thumbUrl].find(available);
-  const shown = src && loaded === src ? src : preview;
-  const failedAt = (url: string) => setFailed((f) => [...f, url]);
+  const shown = src && loaded?.src === src ? src : preview;
+  const failedAt = (url: string) => {
+    if (key && url === copy) forgetPhoto(key);
+    setFailed((f) => [...f, url]);
+  };
   const keepMenu = (e: MouseEvent) => e.stopPropagation();
   const fit = cn("col-start-1 row-start-1 min-h-0 min-w-0 w-full object-contain", fill ? "h-full max-h-[45dvh] md:max-h-none" : "rounded-lg");
   const tryAgain = async () => {
     setBusy(true);
     try {
+      if (key) forgetPhoto(key);
+      setMemory(undefined);
+      setAttempt((n) => n + 1);
       await retry();
       setFailed([]);
     } finally {
@@ -507,7 +547,7 @@ export function ClipImage({ asset: a, fill, check, retry }: { asset: AssetCard; 
     }
   };
   const retryButton = <Button size="sm" variant="outline" className="text-foreground" disabled={busy} onClick={tryAgain}>Retry</Button>;
-  if (!src && !preview && check !== null)
+  if (!src && !preview && check !== null && !reading)
     return <div className="flex items-center gap-2 text-sm text-zinc-400">Could not open photo {retryButton}</div>;
   return (
     <div className={cn("relative w-full", fill && "h-full min-h-0")}>
@@ -523,10 +563,13 @@ export function ClipImage({ asset: a, fill, check, retry }: { asset: AssetCard; 
             key={src}
             src={src}
             alt={a.title}
-            onLoad={() => setLoaded(src)}
+            onLoad={({ currentTarget }) => {
+              setLoaded({ src, width: currentTarget.naturalWidth, height: currentTarget.naturalHeight });
+              if (src !== server) onLocalLoad?.();
+            }}
             onError={() => failedAt(src)}
             onContextMenu={keepMenu}
-            className={cn(fit, loaded !== src && "pointer-events-none opacity-0")}
+            className={cn(fit, loaded?.src !== src && "pointer-events-none opacity-0")}
           />
         )}
         {preview && shown === preview && (
@@ -534,7 +577,13 @@ export function ClipImage({ asset: a, fill, check, retry }: { asset: AssetCard; 
         )}
         {!shown && <Loader2 aria-label="Loading photo" className="col-start-1 row-start-1 h-5 w-5 animate-spin text-zinc-400" />}
       </button>
-      {!src && check !== null && (!check || check.state === "here" && !check.needs) && (server || macPlaces()) && (
+      {src && loaded?.src === src && src !== server && (
+        <span className="pointer-events-none absolute bottom-2 left-2 rounded-md bg-black/70 px-2 py-1 text-xs text-white">
+          On this computer
+          {loaded.width > 0 && loaded.height > 0 && ` · ${loaded.width}×${loaded.height}`}
+        </span>
+      )}
+      {!src && !reading && check !== null && (!check || check.state === "here" && !check.needs) && (server || macPlaces()) && (
         <div className="absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-md bg-black/75 p-1 pl-2 text-xs text-white">
           Preview {retryButton}
         </div>

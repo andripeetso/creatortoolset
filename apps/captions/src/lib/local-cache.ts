@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState, 
 import { currentWorkspace, onWorkspaceChange, workspaceFor } from "./current-workspace";
 import { useAuth } from "./auth";
 import { openStore } from "./idb";
+import { clearPhotoCache } from "./photo-cache";
 import { boot, onTopic, seqNow, syncReady, topicOf, whenVisible } from "./sync";
 
 /**
@@ -374,6 +375,7 @@ export function forgetCached(prefix: string) {
  */
 export function clearAccountCache(user: string | null | undefined) {
   if (!user) return;
+  clearPhotoCache();
   epoch++;
   const base = `${PREFIX}${encodeURIComponent(user)}|`;
   for (const k of [...mem.keys()]) if (k.startsWith(base)) drop(k);
@@ -381,6 +383,7 @@ export function clearAccountCache(user: string | null | undefined) {
 
 /** Sign-out (and the crash screen's Reload): every account's saved lists go, and a fetch still in flight can't save into the cleared store. */
 export function clearLocalCache(): Promise<void> {
+  clearPhotoCache();
   epoch++;
   versions.clear();
   for (const k of [...mem.keys()]) drop(k);
