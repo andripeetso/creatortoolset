@@ -113,7 +113,13 @@ const up = async (name: string) => {
 const play = (url: string, headers: Record<string, string> = {}) => app.request(url, { headers });
 const copiesOf = (prefix: string) => [...objects.keys()].filter((k) => k.startsWith(`play-copies/${prefix}`));
 
-const pushed = (prefix: string) => until(() => copiesOf(prefix).length > 0);
+const pushed = async (prefix: string) => {
+  // Storage sees the PUT before the server records the copy and finishes its sweep. A restore
+  // during that gap can still find the old push in flight and skip the new one.
+  if (!(await until(() => copiesOf(prefix).length > 0))) return false;
+  await copiesSettled();
+  return copiesOf(prefix).length > 0;
+};
 /** Gone from Storage and from the record (the record is written right after Storage answers the delete). */
 const dropped = (prefix: string) =>
   until(async () => copiesOf(prefix).length === 0 && !(await heldCopies()).some((k) => k.startsWith(`play-copies/${prefix}`)));

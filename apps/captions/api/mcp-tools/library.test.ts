@@ -433,7 +433,18 @@ describe("media_share", () => {
     const view = await opened(all.share_link);
     expect(view.scope).toBe("download");
     expect(view.items.map((i) => i.id).sort()).toEqual(["clip-broll", "clip-long", "clip-talk"]);
-    expect(view.items[0]!.sourceUrl).toBeTruthy();
+    // A download link alone cannot make a library's originals available.
+    for (const item of view.items) expect(item.sourceUrl).toBeUndefined();
+    const db = libraryDb();
+    const { settings } = db.prepare("SELECT settings FROM libraries WHERE id = ?").get(LIB) as { settings: string | null };
+    try {
+      db.prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.upload', 'all') WHERE id = ?").run(LIB);
+      const ready = await opened(all.share_link);
+      expect(ready.items).toHaveLength(3);
+      for (const item of ready.items) expect(item.sourceUrl).toBe(`/api/library/s/${token(all.share_link)}/media/${item.id}-v1/source`);
+    } finally {
+      db.prepare("UPDATE libraries SET settings = ? WHERE id = ?").run(settings, LIB);
+    }
   });
 
   it("refuses what it cannot share, before anything is asked or made", async () => {
