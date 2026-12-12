@@ -65,6 +65,11 @@ function macApp(designer: boolean) {
     },
   };
 }
+const press = async (label: string) => {
+  await act(async () => void [...host!.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+  await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+  await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+};
 const says = (detail: object) => act(async () => void window.dispatchEvent(new CustomEvent("mac-native-designer", { detail })));
 
 let root: Root | undefined;
@@ -116,6 +121,10 @@ describe("where a design opens", () => {
     macApp(true);
     await show(plain);
     expect(host!.textContent).not.toContain("the page's own designer");
+    // converting is for good: nothing is opened there before the person says so
+    expect(host!.textContent).toContain("Open this design in the new Designer?");
+    expect(asks.some((a) => a.startsWith("native-designer:open:"))).toBe(false);
+    await press("Convert and open");
     const opened = asks.find((a) => a.startsWith("native-designer:open:"))!;
     const sent = JSON.parse(opened.slice("native-designer:open:".length)) as { designId: string; rect: object; script?: { steps: Array<{ command: string }>; pictures: string[] } };
     expect(sent.designId).toBe(plain.id);
@@ -131,10 +140,21 @@ describe("where a design opens", () => {
     expect(asks).not.toContain("native-designer:save-quick");
     await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
     expect(asks).toContain("native-designer:save-quick");
+    // changed again while that save was on its way: the Mac app says it is still changed, and it is saved once more
+    await says({ type: "dirty", designId: plain.id, dirty: true });
+    expect(host!.textContent).toContain("Not saved");
+    await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
+    expect(asks.filter((a) => a === "native-designer:save-quick")).toHaveLength(2);
+    await says({ type: "dirty", designId: plain.id, dirty: false });
+    expect(host!.textContent).not.toContain("Not saved");
+    asks.length = 0;
+    await says({ type: "dirty", designId: plain.id, dirty: true });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
     // another design's news is not this page's
     await says({ type: "dirty", designId: "another", dirty: true });
     await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
     expect(asks.filter((a) => a === "native-designer:save-quick")).toHaveLength(1);
+    await says({ type: "dirty", designId: plain.id, dirty: false });
 
     // left with a change not saved yet: saved whole (its frames drawn), then closed
     await says({ type: "dirty", designId: plain.id, dirty: true });
@@ -175,6 +195,25 @@ describe("where a design opens", () => {
     expect(host!.textContent).not.toContain("changed somewhere else");
   });
 
+  it("an old design is opened as before when the person says so, or when converting it fails", async () => {
+    macApp(true);
+    await show(plain);
+    await press("Open as before");
+    expect(host!.textContent).toContain("the page's own designer");
+    expect(asks.some((a) => a.startsWith("native-designer:open:"))).toBe(false);
+    await act(async () => root!.unmount());
+
+    // the engine refused the conversion: the design is still its old self, and opens as it always did
+    const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
+    const real = handler.postMessage;
+    handler.postMessage = async (m: string) => (m.startsWith("native-designer:open:") ? { ok: false, error: "A drawing could not be read." } : real(m));
+    await show(plain);
+    await press("Convert and open");
+    expect(host!.textContent).toContain("A drawing could not be read.");
+    await press("Open as before");
+    expect(host!.textContent).toContain("the page's own designer");
+  });
+
   it("a design the Designer keeps opens there as it is, with no script, and one that could not open says why and can be tried again", async () => {
     macApp(true);
     const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
@@ -185,9 +224,10 @@ describe("where a design opens", () => {
     const first = asks.find((a) => a.startsWith("native-designer:open:"))!;
     expect(first).not.toContain('"script"');
     expect(host!.textContent).toContain("The server did not answer with the design.");
+    // its own document did not open: there is no older self to fall back to
+    expect(host!.textContent).not.toContain("Open as before");
     refuse = false;
-    await act(async () => void [...host!.querySelectorAll("button")].find((b) => b.textContent === "Try again")!.click());
-    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    await press("Try again");
     expect(asks.filter((a) => a.startsWith("native-designer:open:"))).toHaveLength(2);
     expect(host!.textContent).not.toContain("Try again");
   });

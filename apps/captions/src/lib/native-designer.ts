@@ -76,19 +76,7 @@ export async function saveNativeDesigner(frames: boolean | "over"): Promise<{ ok
 /** Takes the server's document in place of the one open in the Designer: what was changed here and not saved goes. */
 export const reloadNativeDesigner = async () => done(await ask("reload"), "The Designer did not open the design");
 
-export const focusNativeDesigner = (): Promise<unknown> => ask("focus");
 export const closeNativeDesigner = (): Promise<unknown> => ask("close");
-
-/**
- * One request to the Designer's own engine, on the open design: `engine.execute {command, params}` runs any command its
- * menus run, `document.inspect` reads the layers, `ui.render` draws them. The Mac app keeps its files to the design's
- * own folder.
- */
-export async function callNativeDesigner<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<{ ok: true; result: T } | { ok: false; error: string }> {
-  const r = await ask(`call:${JSON.stringify({ method, params })}`);
-  const answered = done(r, "The Designer did not answer");
-  return answered.ok ? { ok: true, result: r!.result as T } : answered;
-}
 
 /**
  * The font files a design may be set in, by their address on the server: the app's own (the files this page's own

@@ -360,10 +360,11 @@ one at most once a minute). A crash of the app itself is macOS's report in
   page. `NativeDesignerBridge.swift` answers the page's `native-designer:` asks: `open` fetches the design's own
   document (`GET /api/designs/:id/native`) into a working copy under this app's Application Support and opens it, or
   rebuilds a design that never had one from the commands the page sends; `save` sends the document back, and each
-  frame drawn as a picture; `call` passes a request on to the Designer's control server kept to the design's own
-  folder. A save names the server's save it started from, so a document the assistant or another Mac saved meanwhile
-  is never written over unasked. A working copy with changes that never reached the server is opened again at the
-  next open. `Contents/Helpers/ct-designer` is the same engine from a shell (a program that only calls the library);
+  frame drawn as a picture. Every request names the design's own document, whichever tab is in front in the Designer.
+  A save names the server's save it started from, so a document the assistant or another Mac saved meanwhile is never
+  written over unasked. Beside the working copy is a note of what was last sent (`sent.json`): a copy written after
+  that, or never sent, is opened again at the next open. A large document is sent at most once a minute while it
+  keeps changing, and whole when the page is left. `Contents/Helpers/ct-designer` is the same engine from a shell (a program that only calls the library);
   the AI tools this app runs find it on their `PATH`. `CT_DESIGNER_DYLIB=<full path>` runs a library of your own.
 
 ## The menu bar

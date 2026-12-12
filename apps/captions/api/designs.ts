@@ -92,13 +92,7 @@ async function fontsOf(owner: string): Promise<KeptFont[]> {
   return (list as KeptFont[]).filter((f) => f && FONT_ID.test(f.id) && typeof f.family === "string" && (f.ext === "ttf" || f.ext === "otf"));
 }
 
-async function keepFonts(owner: string, list: KeptFont[]): Promise<void> {
-  await mkdir(fontsDir(owner), { recursive: true });
-  const file = path.join(fontsDir(owner), "index.json");
-  const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
-  await writeFile(tmp, JSON.stringify(list));
-  await rename(tmp, file);
-}
+const keepFonts = (owner: string, list: KeptFont[]): Promise<void> => whole(path.join(fontsDir(owner), "index.json"), JSON.stringify(list));
 
 // one change to a person's fonts at a time: two files added at once would each write the list without the other's
 const fontTurn = new Map<string, Promise<unknown>>();
@@ -137,12 +131,7 @@ async function read(owner: string, id: string): Promise<Design | null> {
 async function save(given: Design, by?: { by: string; n?: number }): Promise<Design> {
   const { writer: _w, writerFrom, writerN: _n, ...rest } = given;
   const d: Design = by ? { ...rest, writer: by.by, ...(writerFrom !== undefined ? { writerFrom } : {}), ...(by.n !== undefined ? { writerN: by.n } : {}) } : rest;
-  await mkdir(dirOf(d.owner), { recursive: true });
-  const file = fileOf(d.owner, d.id);
-  // a file of its own for each save: two at once (a save by hand and an AI's) never write into each other
-  const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
-  await writeFile(tmp, JSON.stringify(d));
-  await rename(tmp, file);
+  await whole(fileOf(d.owner, d.id), JSON.stringify(d));
   return d;
 }
 
@@ -1930,8 +1919,11 @@ const nativeDoc = (d: Pick<Design, "owner" | "id">) => path.join(nativeDir(d), "
 const nativeFrame = (d: Pick<Design, "owner" | "id">, n: number) => path.join(nativeDir(d), `frame-${n}.png`);
 /** How a zip starts: the Designer's document is one. */
 const ZIP_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
-/** Written whole or not at all: a save cut short never leaves half a document where a whole one was. */
-async function whole(file: string, bytes: Buffer): Promise<void> {
+/**
+ * Written whole or not at all: a save cut short never leaves half a file where a whole one was. Through a file of its
+ * own for each write: two at once (a save by hand and an AI's) never write into each other.
+ */
+async function whole(file: string, bytes: Buffer | string): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   await writeFile(tmp, bytes);
@@ -1960,7 +1952,9 @@ designsApp.put("/:id/native", (c) =>
       if (Number.isFinite(since) && d.native && d.native.at > since) throw new Changed(d);
       await whole(nativeDoc(d), bytes);
       const had = d.native?.frames ?? [];
-      const frames = Number.isInteger(count) && count >= 0 && count < had.length ? had.slice(0, count) : had;
+      // as many as it has now: fewer lets the rest go, more are there by name until their pictures come
+      const n = Number.isInteger(count) && count >= 0 ? Math.min(count, DESIGN_LIMITS.nativeFrames) : had.length;
+      const frames = Array.from({ length: n }, (_, i) => had[i] ?? { name: `Frame ${i + 1}`, w: 0, h: 0 });
       for (let i = frames.length; i < had.length; i++) await rm(nativeFrame(d, i), { force: true });
       return save({ ...d, native: { at: Date.now(), size: bytes.length, frames }, updatedAt: stamp(d) });
     });

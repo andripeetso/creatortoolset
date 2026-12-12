@@ -4,7 +4,7 @@ import { DESIGN_LIMITS, type Design } from "@contracts/design";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
-import { nativeScript } from "@/lib/design/native-script";
+import { nativeScript, type NativeScript } from "@/lib/design/native-script";
 import { getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
@@ -67,7 +67,7 @@ export function DesignGate({ id, page }: { id: string; page: () => ReactNode }) 
       </div>
     );
   }
-  if (where === "native") return <NativeDesignPage design={design} />;
+  if (where === "native") return <NativeDesignPage design={design} onOld={() => setWhere("page")} />;
   return design.native ? <NativeFrames design={design} /> : page();
 }
 
@@ -96,15 +96,20 @@ function NativeFrames({ design }: { design: Design }) {
   );
 }
 
-/** A design in the Mac app's Designer: the page is the bar over it, and leaves the rest of the window to the Designer. */
-function NativeDesignPage({ design: first }: { design: Design }) {
+/**
+ * A design in the Mac app's Designer: the page is the bar over it, and leaves the rest of the window to the Designer.
+ * A design made in the page's own designer is converted the first time, for good, so the person is asked first and
+ * shown what will not carry over; `onOld` opens it as before instead.
+ */
+function NativeDesignPage({ design: first, onOld }: { design: Design; onOld: () => void }) {
   const [design, setDesign] = useState(first);
   const [naming, setNaming] = useState<string | null>(null);
   const [phase, setPhase] = useState<"opening" | "open" | "error">("opening");
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  /** What of an older design could not be carried into the Designer, said once when it is first opened there. */
-  const [notes, setNotes] = useState<string[]>([]);
+  /** The commands that rebuild a design the Designer never had (null: it has one; undefined: being worked out). */
+  const [script, setScript] = useState<NativeScript | null | undefined>(first.native ? null : undefined);
+  const [agreed, setAgreed] = useState(false);
   const [saved, setSaved] = useState<"saved" | "unsaved" | "saving">("saved");
   const [exporting, setExporting] = useState(false);
   /** Someone else saved this design since it was opened here (the assistant, another computer): the person picks. */
@@ -125,7 +130,8 @@ function NativeDesignPage({ design: first }: { design: Design }) {
 
   /** Saves the open design. `frames`: also draws each frame as a picture (slower: when leaving and before an export). */
   const save = useCallback(async (frames: boolean | "over"): Promise<boolean> => {
-    setSaved("saving");
+    // a save while designing says nothing of itself: the bar reads "Not saved" until the server has it
+    if (frames !== false) setSaved("saving");
     saving.current = true;
     const r = await saveNativeDesigner(frames);
     saving.current = false;
@@ -135,6 +141,7 @@ function NativeDesignPage({ design: first }: { design: Design }) {
       else setError(r.error);
       return false;
     }
+    if (frames !== false) setSaved(dirty.current ? "unsaved" : "saved");
     setError(null);
     setElsewhere(false);
     return true;
@@ -172,16 +179,27 @@ function NativeDesignPage({ design: first }: { design: Design }) {
     [first.id, takeTheirs],
   );
 
+  // A design the Designer never had is rebuilt there from its frames, once. The person's own fonts first: the script
+  // names each by its family and weight.
+  useEffect(() => {
+    if (first.native) return;
+    let gone = false;
+    void loadOwnFonts().then(() => !gone && setScript(nativeScript(first)));
+    return () => void (gone = true);
+  }, [first]);
+  /** Converting is for good: asked first, unless there is nothing on it to convert. */
+  const asks = !!script && !agreed && first.pages.some((p) => p.layers.length > 0);
+  const ready = script !== undefined && !asks;
+
   // Opens the design in the Designer; leaving saves what is not saved yet, with its frames' pictures, and closes it.
   useEffect(() => {
+    if (!ready) return;
     let gone = false;
     setPhase("opening");
     void (async () => {
-      // the person's own fonts first: the script names each by its family and weight, and the Designer is handed them
+      // the Designer is handed the person's own fonts too
       await loadOwnFonts();
       if (gone) return;
-      // a design the Designer never had is rebuilt there from its frames, once
-      const script = first.native ? null : nativeScript(first);
       const opened = await openNativeDesigner({ designId: first.id, rect: readViewport(slot.current), fonts: designerFonts(ownFonts()), ...(script ? { script: { steps: script.steps, pictures: script.pictures } } : {}) });
       if (gone) return;
       if (!opened.ok) {
@@ -191,7 +209,6 @@ function NativeDesignPage({ design: first }: { design: Design }) {
         setPhase("error");
         return;
       }
-      setNotes(script?.notes ?? []);
       setError(null);
       setPhase("open");
     })();
@@ -202,7 +219,7 @@ function NativeDesignPage({ design: first }: { design: Design }) {
         await closeNativeDesigner();
       })();
     };
-  }, [first, retry, send]);
+  }, [first, retry, send, ready, script]);
 
   useSlotSync(slot, phase === "open", send);
 
@@ -213,7 +230,8 @@ function NativeDesignPage({ design: first }: { design: Design }) {
       if (e.designId !== first.id) return;
       if (e.type === "dirty") {
         dirty.current = e.dirty;
-        setSaved((s) => (e.dirty ? (s === "saving" ? s : "unsaved") : "saved"));
+        // (a whole save on its way keeps its own word until it ends)
+        setSaved((s) => (s === "saving" ? s : e.dirty ? "unsaved" : "saved"));
         clearTimeout(timer);
         if (e.dirty) timer = setTimeout(() => void save(false), SAVE_AFTER_MS);
       } else if (e.type === "saved") {
@@ -303,18 +321,15 @@ function NativeDesignPage({ design: first }: { design: Design }) {
           </Button>
         </div>
       )}
-      {(error || notes.length > 0) && phase !== "error" && (
+      {error && phase !== "error" && (
         <div className="flex items-start gap-3 border-b bg-background px-4 py-2 text-xs">
-          <p className={error ? "min-w-0 flex-1 text-red-600 dark:text-red-400" : "min-w-0 flex-1 text-zinc-500"}>{error ?? `Opened in the Designer. ${notes.join(" ")}`}</p>
+          <p className="min-w-0 flex-1 text-red-600 dark:text-red-400">{error}</p>
           <Button
             size="icon"
             variant="ghost"
             className="h-6 w-6 shrink-0"
             aria-label="Close"
-            onClick={() => {
-              setError(null);
-              setNotes([]);
-            }}
+            onClick={() => setError(null)}
           >
             <X className="h-3.5 w-3.5" />
           </Button>
@@ -322,13 +337,43 @@ function NativeDesignPage({ design: first }: { design: Design }) {
       )}
       {/* the Designer is drawn under the page here: nothing is painted over it */}
       <div ref={slot} data-editor-slot={phase === "open" ? "open" : ""} className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-3${phase === "open" ? "" : " bg-background"}`}>
-        {phase === "opening" && <p className="text-sm text-zinc-500">Opening the design…</p>}
+        {asks && script ? (
+          <div className="flex max-w-lg flex-col gap-3 px-6 text-sm">
+            <p className="font-medium">Open this design in the new Designer?</p>
+            <p className="text-zinc-500">It is converted for the new Designer and stays that way: the designer it was made in can no longer change it.</p>
+            {script.notes.length > 0 && (
+              <ul className="list-disc space-y-1 pl-5 text-zinc-500">
+                {script.notes.map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
+            )}
+            <div className="flex gap-2">
+              <Button size="sm" onClick={() => setAgreed(true)}>
+                Convert and open
+              </Button>
+              <Button size="sm" variant="secondary" onClick={onOld}>
+                Open as before
+              </Button>
+            </div>
+          </div>
+        ) : (
+          phase === "opening" && <p className="text-sm text-zinc-500">Opening the design…</p>
+        )}
         {phase === "error" && (
           <>
             <p className="max-w-md text-center text-sm text-zinc-500">{error ?? "The Designer did not open the design."}</p>
-            <Button size="sm" onClick={() => setRetry((n) => n + 1)}>
-              Try again
-            </Button>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={() => setRetry((n) => n + 1)}>
+                Try again
+              </Button>
+              {/* a design that could not be converted is still its old self */}
+              {script && (
+                <Button size="sm" variant="secondary" onClick={onOld}>
+                  Open as before
+                </Button>
+              )}
+            </div>
           </>
         )}
       </div>

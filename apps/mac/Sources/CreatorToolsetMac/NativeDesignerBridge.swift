@@ -1,6 +1,6 @@
 // The Designer in the main window (apps/designer-native): the page asks ("native-designer:…" on the thisMac handler,
-// src/lib/native-designer.ts) and this opens a design's own document in the embedded Designer, saves it back to the
-// server with each of its frames drawn as a picture, and passes on what the page asks the engine to do.
+// src/lib/native-designer.ts) and this opens a design's own document in the embedded Designer and saves it back to
+// the server, with each of its frames drawn as a picture.
 //
 // The Designer is driven by commands alone, over its loopback control server (the same JSON lines as the editor's):
 // "engine.execute" runs any command the Designer's own menus run, so nothing here knows what a layer is.
@@ -21,24 +21,19 @@ enum NativeDesignerAsk {
     /// `fonts`: the font files the design may be set in (the app's own and the person's), by their address on the server.
     case open(designId: String, rect: EditorViewport, script: DesignerScript?, fonts: [String])
     case viewport(EditorViewport)
-    case focus
     /// `frames`: each frame is also drawn and sent as a picture (slower: when the page leaves, and before an export).
     /// `over`: also over a document saved on the server by someone else since this one was opened ("Keep mine").
     case save(frames: Bool, over: Bool)
     /// Takes the server's document in place of the one open here, whose unsaved changes go.
     case reload
     case close
-    case call(method: String, params: [String: Any])
 }
-
-/// What the page may ask the Designer itself (`call`): every one of them runs kept to the open design's own folder.
-let designerPageMethods: Set<String> = ["engine.execute", "engine.commands", "document.inspect", "node.get", "ui.render", "ui.inspect", "ui.screenshot"]
 
 func isNativeDesignerAsk(_ ask: String) -> Bool {
     switch ask {
-    case "native-designer:status", "native-designer:focus", "native-designer:save", "native-designer:save-quick", "native-designer:save-over",
+    case "native-designer:status", "native-designer:save", "native-designer:save-quick", "native-designer:save-over",
          "native-designer:reload", "native-designer:close": return true
-    default: return ["open", "viewport", "call"].contains { ask.hasPrefix("native-designer:\($0):") }
+    default: return ["open", "viewport"].contains { ask.hasPrefix("native-designer:\($0):") }
     }
 }
 
@@ -61,7 +56,6 @@ func isValidDesignPicture(_ value: String) -> Bool {
 func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
     switch ask {
     case "native-designer:status": return .status
-    case "native-designer:focus": return .focus
     case "native-designer:save": return .save(frames: true, over: false)
     case "native-designer:save-quick": return .save(frames: false, over: false)
     case "native-designer:save-over": return .save(frames: true, over: true)
@@ -83,10 +77,6 @@ func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
         guard let steps = made["steps"] as? [[String: Any]], let pictures = made["pictures"] as? [String],
               pictures.allSatisfy(isValidDesignPicture) else { return nil }
         return .open(designId: id, rect: rect, script: DesignerScript(steps: steps, pictures: pictures), fonts: fonts)
-    }
-    if let body = json("native-designer:call:") {
-        guard let method = body["method"] as? String, designerPageMethods.contains(method) else { return nil }
-        return .call(method: method, params: body["params"] as? [String: Any] ?? [:])
     }
     return nil
 }
@@ -161,6 +151,15 @@ final class NativeDesignerBridge {
     /// How long a closed Designer stays loaded: reopening within it is instant, after it the memory goes back.
     nonisolated static let unloadAfter: Duration = .seconds(300)
 
+    /// Where the working copies are kept (a test names a folder of its own).
+    var workRoot = appSupport
+
+    /// A Designer that is already running elsewhere (a test's stand-in for its control server).
+    func attachForTesting(port: UInt16, token: String) {
+        controlPort = port
+        controlToken = token
+    }
+
     /// Where a design's document is worked on: one folder a design a server, inside this app's own.
     nonisolated static func workFolder(base: URL, designId: String, root: URL = appSupport) -> URL {
         let host = (base.host ?? "local") + (base.port.map { "-\($0)" } ?? "")
@@ -168,15 +167,33 @@ final class NativeDesignerBridge {
         return root.appendingPathComponent("designer/work").appendingPathComponent(safe).appendingPathComponent(designId)
     }
 
-    /// A working copy left in `folder` that holds changes the server does not have: one saved here after the server's
-    /// own document was (a save that never reached it, the app quit first). An older one is taken away: the server's
-    /// is the design, whichever Mac saved it.
-    nonisolated static func unsentCopy(in folder: URL, serverSavedAt: Double?) -> URL? {
+    /// What is written beside a working copy each time the server has all of it (sent, or just fetched): the copy's own
+    /// file time then, and the server's save it matches (Design.native.at). Both are read back on the machine that
+    /// wrote them, so no two clocks are ever compared.
+    struct Sent: Codable, Equatable {
+        var modified: Double
+        var at: Double?
+    }
+
+    nonisolated static func sentFile(in folder: URL) -> URL { folder.appendingPathComponent("sent.json") }
+
+    nonisolated static func writeSent(_ sent: Sent, in folder: URL) {
+        guard let data = try? JSONEncoder().encode(sent) else { return }
+        try? data.write(to: sentFile(in: folder), options: .atomic)
+    }
+
+    /// A working copy left in `folder` that holds a save the server does not have, with what was last sent of it: one
+    /// written after that, or never sent at all (a design rebuilt here whose first save never arrived). A copy the
+    /// server has all of is taken away: the server's is fetched again.
+    nonisolated static func unsentCopy(in folder: URL) -> (copy: URL, sent: Sent?)? {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         guard let copy = files.first(where: { $0.pathExtension == "figcraft" }) else { return nil }
-        let saved = (try? copy.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        if let saved, let serverSavedAt, saved.timeIntervalSince1970 * 1000 > serverSavedAt { return copy }
+        let sent = (try? Data(contentsOf: sentFile(in: folder))).flatMap { try? JSONDecoder().decode(Sent.self, from: $0) }
+        // a copy whose time cannot be read is kept: never thrown away on a guess
+        let written = modified(copy)
+        if written == nil || unsent(copyModified: written, sentModified: sent.map { Date(timeIntervalSince1970: $0.modified) }) { return (copy, sent) }
         try? FileManager.default.removeItem(at: copy)
+        try? FileManager.default.removeItem(at: sentFile(in: folder))
         return nil
     }
 
@@ -204,9 +221,6 @@ final class NativeDesignerBridge {
         case .viewport(let viewport):
             if webView?.editorView === view { webView?.editorViewport = viewport }
             return ["ok": true]
-        case .focus:
-            if let view, !view.isHidden { view.window?.makeFirstResponder(view) }
-            return ["ok": isRunning]
         case .save(let frames, let over):
             return await save(frames: frames, over: over)
         case .reload:
@@ -214,8 +228,6 @@ final class NativeDesignerBridge {
         case .close:
             await close()
             return ["ok": true]
-        case .call(let method, let params):
-            return await call(method: method, params: params)
         }
     }
 
@@ -253,11 +265,10 @@ final class NativeDesignerBridge {
         AppLog.write("[native-designer] started in the window, control server on 127.0.0.1:\(port)")
     }
 
-    /// One request to the Designer. `roots`: the folders its files are kept to (the page's own asks); none for this app's own.
-    private func rpc(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 30, roots: [String]? = nil) async throws -> Any {
+    /// One request to the Designer.
+    private func rpc(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 30) async throws -> Any {
         guard let port = controlPort, let token = controlToken else { throw NativeEditorRPCError.remoteError("The Designer is not running.") }
-        var payload: [String: Any] = ["token": token, "method": method, "params": params, "timeoutMs": Int(timeout * 1000)]
-        if let roots { payload["roots"] = ["read": roots, "write": roots] }
+        let payload: [String: Any] = ["token": token, "method": method, "params": params, "timeoutMs": Int(timeout * 1000)]
         guard JSONSerialization.isValidJSONObject(payload), var line = try? JSONSerialization.data(withJSONObject: payload) else {
             throw NativeEditorRPCError.encodingFailed
         }
@@ -269,8 +280,29 @@ final class NativeDesignerBridge {
         return try NativeEditorRPC.decodeReply(reply)
     }
 
+    /// One command, on the document in front.
     private func run(_ command: String, _ params: [String: Any] = [:], timeout: TimeInterval = 30) async throws -> Any {
         try await rpc("engine.execute", ["command": command, "params": params], timeout: timeout)
+    }
+
+    /// One command on the open design's own document, named by its file: the Designer has tabs of its own, and the
+    /// person may have another in front (a new file, one they opened).
+    private func onDesign(_ command: String, _ params: [String: Any] = [:], timeout: TimeInterval = 30) async throws -> Any {
+        guard let doc = activeDoc else { throw NativeEditorRPCError.remoteError("No design is open in the Designer.") }
+        return try await rpc("engine.execute", ["command": command, "params": params, "document": doc.path], timeout: timeout)
+    }
+
+    /// The open design's own document among the Designer's ("doc.list"), by its file; nil when its tab was closed.
+    nonisolated static func entry(of doc: URL, in docs: [[String: Any]]) -> [String: Any]? {
+        let own = doc.standardizedFileURL.path
+        return docs.first { ($0["path"] as? String).map { URL(fileURLWithPath: $0).standardizedFileURL.path } == own }
+    }
+
+    /// Its document taken out of the Designer, whatever it has not saved with it.
+    private func closeTab() async {
+        guard let doc = activeDoc, let docs = try? await run("doc.list", [:], timeout: 5) as? [[String: Any]],
+              let index = Self.entry(of: doc, in: docs)?["index"] as? Int else { return }
+        _ = try? await run("file.close", ["index": index, "force": true], timeout: 10)
     }
 
     // MARK: Open
@@ -299,8 +331,13 @@ final class NativeDesignerBridge {
         do {
             try ensureRunning()
             guard let site = await getSite?() else { throw SiteError.status(0) }
-            // open here already: its changes stay as they are
-            if activeDesignId == designId, activeBase == site.base {
+            // open here already: its changes stay as they are. Its tab is opened again if it was closed there, and
+            // brought to the front if another was
+            if activeDesignId == designId, activeBase == site.base, let doc = activeDoc {
+                await pollOnce()
+                if let docs = try? await run("doc.list", [:], timeout: 5) as? [[String: Any]], let index = Self.entry(of: doc, in: docs)?["index"] as? Int {
+                    _ = try? await run("doc.switch", ["index": index])
+                }
                 webView?.editorOpen = true
                 startPolling()
                 return ["ok": true]
@@ -313,17 +350,18 @@ final class NativeDesignerBridge {
             guard let info = (try? JSONSerialization.jsonObject(with: answer)) as? [String: Any], info["id"] as? String == designId else {
                 throw SiteError.status(0, "The server did not answer with the design.")
             }
-            let folder = Self.workFolder(base: site.base, designId: designId)
+            let folder = Self.workFolder(base: site.base, designId: designId, root: workRoot)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let kept = (info["native"] as? [String: Any])?["at"] as? Double
-            let left = Self.unsentCopy(in: folder, serverSavedAt: kept)
-            let doc = left ?? folder.appendingPathComponent(designerFileName(info["name"] as? String ?? ""))
+            let left = Self.unsentCopy(in: folder)
+            let doc = left?.copy ?? folder.appendingPathComponent(designerFileName(info["name"] as? String ?? ""))
             if left != nil {
                 _ = try await run("file.open", ["path": doc.path], timeout: 120)
             } else if kept != nil {
                 let (downloaded, _) = try await site.download("/api/designs/\(designId)/native")
                 try? FileManager.default.removeItem(at: doc)
                 try FileManager.default.moveItem(at: downloaded, to: doc)
+                if let written = Self.modified(doc) { Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: kept), in: folder) }
                 _ = try await run("file.open", ["path": doc.path], timeout: 120)
             } else if let script {
                 let pictures = folder.appendingPathComponent("pictures")
@@ -344,11 +382,15 @@ final class NativeDesignerBridge {
             activeDesignId = designId
             activeBase = site.base
             activeDoc = doc
-            activeAt = kept
+            // the server's save this document started from. A copy left here says its own; one that never said, while
+            // the server has a document, started from none of them: its save is refused, and the person picks
+            activeAt = left == nil ? kept : (left?.sent?.at ?? (kept == nil ? nil : 0))
             // a copy left here or a design just rebuilt is not on the server yet; one just fetched is
-            sentModified = left != nil || kept == nil ? nil : Self.modified(doc)
-            isDirty = sentModified == nil
-            let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            sentModified = left != nil ? left?.sent.map { Date(timeIntervalSince1970: $0.modified) } : (kept == nil ? nil : Self.modified(doc))
+            lastSend = .distantPast
+            lastSendFailed = false
+            isDirty = Self.unsent(copyModified: Self.modified(doc), sentModified: sentModified)
+            let dark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             _ = try? await run(dark ? "view.themeDark" : "view.themeLight")
             _ = try? await run("view.zoomFit")
             webView?.editorOpen = true
@@ -376,6 +418,19 @@ final class NativeDesignerBridge {
         return answer
     }
 
+    /// When the document was last sent, or tried: a large one is not sent at every change.
+    private var lastSend = Date.distantPast
+    private var lastSendFailed = false
+
+    /// Whether a save made while designing also sends the document to the server now. Its working copy on this Mac is
+    /// written every time; a small document is sent every time too. A large one (photos in it) goes whole at each
+    /// send, so it is sent at most once a minute, and after a send that failed not before a quarter of one.
+    /// shortcut: the whole document at every send; send only what changed when designs outgrow a minute's wait.
+    nonisolated static func sendsNow(bytes: Int, sinceLast: TimeInterval, lastFailed: Bool) -> Bool {
+        if lastFailed { return sinceLast >= 15 }
+        return bytes <= 5_000_000 || sinceLast >= 60
+    }
+
     private func saveNow(frames: Bool, over: Bool) async -> [String: Any] {
         guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
             return ["ok": false, "error": "No design is open in the Designer."]
@@ -385,19 +440,31 @@ final class NativeDesignerBridge {
             guard let site = await getSite?(), site.base == base else {
                 throw NSError(domain: "NativeDesignerBridge", code: 3, userInfo: [NSLocalizedDescriptionKey: "The server changed: open the design again before saving."])
             }
-            _ = try await run("file.save", [:], timeout: 120)
+            // the working copy first, when the Designer has something it has not written: what is on this Mac
+            // outlives a crash, whatever becomes of the send
+            let docs = try await run("doc.list", [:], timeout: 5) as? [[String: Any]] ?? []
+            if Self.entry(of: doc, in: docs)?["dirty"] as? Bool != false { _ = try await onDesign("file.save", [:], timeout: 120) }
             let written = Self.modified(doc)
+            let size = ((try? doc.resourceValues(forKeys: [.fileSizeKey]))?.fileSize) ?? 0
+            guard frames || over || Self.sendsNow(bytes: size, sinceLast: Date().timeIntervalSince(lastSend), lastFailed: lastSendFailed) else {
+                await pollOnce(tell: true)
+                return ["ok": true, "sent": false]
+            }
+            lastSend = Date()
+            lastSendFailed = true   // until it is through
             let bytes = try await Task.detached { try Data(contentsOf: doc) }.value
             // each frame as a picture, for the lists, a plain browser and downloads
-            let document = try await rpc("document.inspect", ["depth": 1, "fields": ["name", "type"]]) as? [String: Any] ?? [:]
+            let document = try await rpc("document.inspect", ["depth": 1, "fields": ["name", "type"], "document": doc.path]) as? [String: Any] ?? [:]
             let all = Array(designerFrames(document).prefix(Self.maxFrames))
             let drawn = frames ? all : []
             // `frames`: how many it has now, so pictures of frames that are gone go with this save
             let since = over ? "" : activeAt.map { "&since=\(Int64($0))" } ?? ""
             let kept = try await site.putBytes("/api/designs/\(designId)/native?frames=\(all.count)\(since)", bytes)
+            lastSendFailed = false
             if generation == gen {
                 sentModified = written
                 if let at = (((try? JSONSerialization.jsonObject(with: kept)) as? [String: Any])?["native"] as? [String: Any])?["at"] as? Double { activeAt = at }
+                if let written { Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: activeAt), in: doc.deletingLastPathComponent()) }
             }
             let folder = doc.deletingLastPathComponent().appendingPathComponent("frames")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -405,7 +472,7 @@ final class NativeDesignerBridge {
             for (n, frame) in drawn.enumerated() {
                 let file = folder.appendingPathComponent("\(n).png")
                 do {
-                    _ = try await run("file.export", ["ids": [frame.id], "format": "png", "path": file.path], timeout: 120)
+                    _ = try await onDesign("file.export", ["ids": [frame.id], "format": "png", "path": file.path], timeout: 120)
                     let png = try await Task.detached { try Data(contentsOf: file) }.value
                     var address = URLComponents(string: "/api/designs/\(designId)/native/frames/\(n)")!
                     address.queryItems = [URLQueryItem(name: "count", value: String(all.count)), URLQueryItem(name: "name", value: frame.name)]
@@ -418,9 +485,10 @@ final class NativeDesignerBridge {
             }
             try? FileManager.default.removeItem(at: folder)
             guard generation == gen else { return ["ok": true, "frames": all.count] }
-            // changes made while it was being sent are still not there
-            await pollOnce()
             emit(["type": "saved", "designId": designId, "frames": all.count, "skipped": skipped, "at": activeAt ?? 0])
+            // what was changed while it was being sent is still not there: the page is told either way, since it
+            // saves again only when told
+            await pollOnce(tell: true)
             return ["ok": true, "frames": all.count, "skipped": skipped]
         } catch SiteError.status(409, _) {
             // saved on the server by someone else since this one was opened: the person says which stays
@@ -428,6 +496,8 @@ final class NativeDesignerBridge {
             return ["ok": false, "changed": true, "error": "This design was changed somewhere else since it was opened here."]
         } catch {
             emit(["type": "save_error", "designId": designId, "error": error.localizedDescription])
+            // still to be saved: told again, so the page tries again by itself
+            if generation == gen { await pollOnce(tell: true) }
             return ["ok": false, "error": error.localizedDescription]
         }
     }
@@ -439,8 +509,8 @@ final class NativeDesignerBridge {
         stopPolling()
         await pollOnce()   // as it is now, not as it was a second ago
         let doc = activeDoc, clean = !isDirty
-        if !clean { _ = try? await run("file.save", [:], timeout: 60) }   // the copy kept here is whole
-        _ = try? await run("file.close", ["force": true], timeout: 10)
+        if !clean { _ = try? await onDesign("file.save", [:], timeout: 60) }   // the copy kept here is whole
+        await closeTab()
         if clean, let doc { try? FileManager.default.removeItem(at: doc.deletingLastPathComponent()) }
         activeDesignId = nil
         activeBase = nil
@@ -456,7 +526,7 @@ final class NativeDesignerBridge {
             return ["ok": false, "error": "No design is open in the Designer."]
         }
         stopPolling()
-        _ = try? await run("file.close", ["force": true], timeout: 10)
+        await closeTab()
         try? FileManager.default.removeItem(at: folder)
         activeDesignId = nil
         activeBase = nil
@@ -516,21 +586,6 @@ final class NativeDesignerBridge {
         activeDoc = nil
     }
 
-    // MARK: The page's own asks of the Designer
-
-    private func call(method: String, params: [String: Any]) async -> [String: Any] {
-        guard isRunning, activeDesignId != nil, let folder = activeDoc?.deletingLastPathComponent() else {
-            return ["ok": false, "error": "No design is open in the Designer."]
-        }
-        do {
-            // kept to the design's own folder: a page never reads or writes another file of this Mac through the Designer
-            let result = try await rpc(method, params, timeout: 120, roots: [folder.path])
-            return ["ok": true, "result": result]
-        } catch {
-            return ["ok": false, "error": error.localizedDescription]
-        }
-    }
-
     // MARK: Whether it has changes
 
     private func startPolling() {
@@ -549,13 +604,21 @@ final class NativeDesignerBridge {
         pollTask = nil
     }
 
-    /// Reads whether the open design has changes the server does not have, and tells the page when that changed:
-    /// changes the Designer has not saved, or a working copy saved after the one last sent.
-    private func pollOnce() async {
+    /// Reads whether the open design has changes the server does not have, and tells the page when that changed (with
+    /// `tell`, either way): changes the Designer has not saved, or a working copy saved after the one last sent. A
+    /// design whose tab was closed in the Designer is opened there again, from its working copy.
+    func pollOnce(tell: Bool = false) async {
         guard let designId = activeDesignId, let doc = activeDoc, let docs = try? await run("doc.list", [:], timeout: 5) as? [[String: Any]] else { return }
-        let changed = docs.first { $0["active"] as? Bool == true }?["dirty"] as? Bool ?? false
-        let dirty = changed || Self.unsent(copyModified: Self.modified(doc), sentModified: sentModified)
-        guard activeDesignId == designId, dirty != isDirty else { return }
+        let own = Self.entry(of: doc, in: docs)
+        if own == nil {
+            do {
+                _ = try await run("file.open", ["path": doc.path], timeout: 120)
+            } catch {
+                AppLog.write("[native-designer] the design's document could not be opened again: \(error.localizedDescription)")
+            }
+        }
+        let dirty = own?["dirty"] as? Bool == true || Self.unsent(copyModified: Self.modified(doc), sentModified: sentModified)
+        guard activeDesignId == designId, tell || dirty != isDirty else { return }
         isDirty = dirty
         emit(["type": "dirty", "designId": designId, "dirty": dirty])
     }

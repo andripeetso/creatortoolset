@@ -1,6 +1,8 @@
+import { readdir } from "node:fs/promises";
 import path from "node:path";
-import { DESIGN_FORMATS, DESIGN_LIMITS, type Design, type DesignAnswer, type DesignListed } from "../../contracts/design";
+import { DESIGN_FORMATS, DESIGN_LIMITS, type Design, type DesignAnswer, type DesignFont, type DesignListed } from "../../contracts/design";
 import { findLayer } from "../../src/lib/design/tree";
+import { resolveFontsDir } from "../export";
 import { pictureAt, pictureBody, pictureLink, shellQuoted } from "../picture-link";
 import { saveStyle } from "./editor-styles";
 import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, when } from "./types";
@@ -59,6 +61,26 @@ const DESIGNER_HOW = `This design is a document of the Designer, the design tool
 5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below), then run the command it answers with.
 A carousel is frames of one size side by side on one page (1080 × 1350 for Instagram), in their reading order from the left.`;
 
+/**
+ * The fonts a design may be set in, for an AI that builds its document with ct-designer: this app's own font files
+ * and the person's, fetched into ./fonts by one command. They are the server's files, not fonts of the computer the
+ * AI runs on, so the engine there draws another font in their place unless it is handed them.
+ */
+async function designerFonts(ctx: ToolContext): Promise<{ run: string; how: string } | null> {
+  const dir = resolveFontsDir();
+  const app = dir ? (await readdir(dir).catch(() => [] as string[])).filter((f) => /^[A-Za-z0-9._-]+\.(ttf|otf)$/.test(f)).sort() : [];
+  const own = (await ctx.json<{ fonts: DesignFont[] }>("/api/designs/fonts").catch(() => ({ fonts: [] as DesignFont[] }))).fonts;
+  if (!app.length && !own.length) return null;
+  const get = [
+    ...(app.length ? [`curl -sS --fail --remote-name-all ${app.map((f) => `'${ctx.origin}/fonts/${f}'`).join(" ")}`] : []),
+    ...own.map((f) => `curl -sS --fail -OJ '${ctx.origin}/api/upload/picture/${pictureLink({ user: ctx.user.username, name: f.family, font: f.id })}'`),
+  ];
+  return {
+    run: `mkdir -p fonts && cd fonts && ${get.join(" && ")}`,
+    how: `run fetches this app's fonts and the user's own (${own.length ? own.map((f) => f.family).join(", ") : "they have added none"}) into ./fonts; use them for the user's brand. A font is there only in the run that loads it: start a script that sets or draws words in one with {"command":"text.loadFont","params":{"path":"<the font file's full path>"}}, and draw the frames in that same script with a step each, {"command":"file.export","params":{"ids":[<the frame's id>],"format":"png","path":"<full path>.png"}}: ct-designer export in a later run would draw another font in its place. A font installed on the computer you run on needs none of this.`,
+  };
+}
+
 /** A design's name as a file's, for the command that fetches its document. */
 const fileOf = (name: string) => `${name.replace(/[^\p{L}\p{N} _-]+/gu, " ").trim().replace(/\s+/g, "-") || "design"}.figcraft`;
 
@@ -110,7 +132,9 @@ export const designTools: ToolModule = {
         // what each was made from, by its title when that piece or library item is still there, and the brand project it is in
         const from = (d: DesignListed) =>
           !d.from ? "" : `${"session" in d.from ? "a Workshop piece" : d.from.t === undefined ? "a library photo" : "a video"}${d.madeFrom ? `: ${d.madeFrom}` : ""}`;
-        return { designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })) };
+        // for a design built with ct-designer from nothing: the fonts it may be set in
+        const fonts = await designerFonts(ctx);
+        return { designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })), ...(fonts ? { designer_fonts: fonts } : {}) };
       }
       if (typeof a.picture_request === "string") {
         const result = await ctx.json<{ id?: string; wait?: string }>(`/api/designs/${enc(a.id)}/pictures/requests/${enc(a.picture_request)}`);
@@ -120,7 +144,8 @@ export const designTools: ToolModule = {
       // one the Mac app's Designer keeps: its document is the design, and the AI works on that (DESIGNER_HOW)
       const kept = await ctx.json<Design>(at);
       if (kept.native) {
-        const link = pictureLink({ user: ctx.user.username, name: kept.name, design: kept.id, native: "doc" });
+        const link = pictureLink({ user: ctx.user.username, name: kept.name, design: kept.id, native: "doc", read: true });
+        const fonts = await designerFonts(ctx);
         // the look it is designed in still counts: its words and pictures, as for any design
         const styled = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`).then((r) => (typeof r.look === "object" ? r.look : null), () => null);
         return {
@@ -133,6 +158,7 @@ export const designTools: ToolModule = {
             frames: kept.native.frames.map((f, n) => ({ n: n + 1, name: f.name, w: f.w, h: f.h })),
             // --fail-with-body: a refusal is said in the server's own words, and the command fails
             document: { run: `curl -sS --fail-with-body -o ${shellQuoted(fileOf(kept.name))} '${ctx.origin}/api/upload/picture/${link}'`, good_for: "one hour" },
+            ...(fonts ? { fonts } : {}),
           },
           how: DESIGNER_HOW,
           ...(styled ? { look: { name: styled.name, ...(styled.brief ? { brief: styled.brief } : {}), pictures: styled.pictures.length, ...(styled.more ? { more: styled.more } : {}) } } : {}),
@@ -178,7 +204,7 @@ export const designTools: ToolModule = {
       return {
         ...about(ctx.origin, d, frames.length),
         run,
-        then: "Nothing is handed in yet: run that command in your shell, as it is. It says what was kept; a refusal says why in words (a design changed since you got its document: get it again with design_get and make your change in that one). Then give the user the design's link: it opens in the Designer of their Mac app, where they change it by hand.",
+        then: "Nothing is handed in yet: run that command in your shell, as it is. It says what was kept; a refusal says why in words (a design changed since you got its document: get it again with design_get and make your change in that one). Then give the user the design's link: it opens in the Designer of their Mac app, where they change it by hand. To hand it in again (the command failed, or you changed it once more), call design_file with this id: without one it starts another design.",
       };
     },
     design_make: async (a, ctx) => {

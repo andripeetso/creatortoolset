@@ -35,17 +35,13 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertNil(nativeDesignerAsk(climbing))
     }
 
-    func testThePageAsksTheDesignerOnlyWhatIsListed() {
-        guard case .call(let method, let params)? = nativeDesignerAsk(#"native-designer:call:{"method":"engine.execute","params":{"command":"node.create"}}"#) else {
-            return XCTFail("a command")
-        }
-        XCTAssertEqual(method, "engine.execute")
-        XCTAssertEqual(params["command"] as? String, "node.create")
-        XCTAssertNil(nativeDesignerAsk(#"native-designer:call:{"method":"app.quit"}"#))
-        XCTAssertNil(nativeDesignerAsk(#"native-designer:call:{"method":"window.new","params":{"path":"/etc/hosts"}}"#))
+    func testOnlyTheAsksThePageSendsAreAsks() {
         XCTAssertTrue(isNativeDesignerAsk("native-designer:status"))
+        XCTAssertTrue(isNativeDesignerAsk("native-designer:save-quick"))
         XCTAssertFalse(isNativeDesignerAsk("native-designer:quit"))
         XCTAssertFalse(isNativeDesignerAsk("native-editor:status"))
+        // no ask hands a command of the page's own to the Designer
+        XCTAssertNil(nativeDesignerAsk(#"native-designer:call:{"method":"engine.execute","params":{"command":"file.open","params":{"path":"/etc/hosts"}}}"#))
     }
 
     func testADesignsNameIsItsDocumentsFileName() {
@@ -83,20 +79,43 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertTrue(designerFrames([:]).isEmpty)
     }
 
-    func testACopyLeftHereIsOpenedOnlyWhenItIsNewerThanTheServers() throws {
+    func testACopyLeftHereIsKeptUnlessTheServerHasAllOfIt() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("designer-work-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        XCTAssertNil(NativeDesignerBridge.unsentCopy(in: folder, serverSavedAt: 1))
+        XCTAssertNil(NativeDesignerBridge.unsentCopy(in: folder))
 
+        // a design rebuilt here whose first save never reached the server: nothing says it was sent, so it is the
+        // only copy there is, and it stays
         let copy = folder.appendingPathComponent("Tiny Acrobatics carousel.figcraft")
         try Data("PK".utf8).write(to: copy)
-        let now = Date().timeIntervalSince1970 * 1000
-        // saved here after the server's own: it holds what never reached it
-        XCTAssertEqual(NativeDesignerBridge.unsentCopy(in: folder, serverSavedAt: now - 60_000)?.lastPathComponent, copy.lastPathComponent)
-        // the server's is newer (saved from another Mac since): that one is the design, and the old copy goes
-        XCTAssertNil(NativeDesignerBridge.unsentCopy(in: folder, serverSavedAt: now + 60_000))
+        let never = NativeDesignerBridge.unsentCopy(in: folder)
+        XCTAssertEqual(never?.copy.lastPathComponent, copy.lastPathComponent)
+        XCTAssertNil(never?.sent)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path))
+
+        // sent as it is now: the server has all of it, so it goes and the server's is fetched again
+        let written = try XCTUnwrap(NativeDesignerBridge.modified(copy))
+        NativeDesignerBridge.writeSent(.init(modified: written.timeIntervalSince1970, at: 1_700), in: folder)
+        XCTAssertNil(NativeDesignerBridge.unsentCopy(in: folder))
         XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+
+        // written again after the last send (the app quit before the next one): kept, with the server's save it started from
+        try Data("PK".utf8).write(to: copy)
+        let now = try XCTUnwrap(NativeDesignerBridge.modified(copy))
+        NativeDesignerBridge.writeSent(.init(modified: now.timeIntervalSince1970 - 5, at: 1_700), in: folder)
+        XCTAssertEqual(NativeDesignerBridge.unsentCopy(in: folder)?.sent?.at, 1_700)
+    }
+
+    func testALargeDocumentIsNotSentAtEveryChange() {
+        // a small one goes every time
+        XCTAssertTrue(NativeDesignerBridge.sendsNow(bytes: 200_000, sinceLast: 4, lastFailed: false))
+        // one full of photos at most once a minute
+        XCTAssertFalse(NativeDesignerBridge.sendsNow(bytes: 80_000_000, sinceLast: 4, lastFailed: false))
+        XCTAssertTrue(NativeDesignerBridge.sendsNow(bytes: 80_000_000, sinceLast: 61, lastFailed: false))
+        // a server that did not take the last one is not asked again at once, whatever the size
+        XCTAssertFalse(NativeDesignerBridge.sendsNow(bytes: 200_000, sinceLast: 4, lastFailed: true))
+        XCTAssertTrue(NativeDesignerBridge.sendsNow(bytes: 200_000, sinceLast: 16, lastFailed: true))
     }
 
     func testAnAIsToolsFindTheDesignersCommandLineByName() {
@@ -115,6 +134,121 @@ final class NativeDesignerBridgeTests: XCTestCase {
         // never sent: a design just rebuilt here, a copy left by a run that ended first
         XCTAssertTrue(NativeDesignerBridge.unsent(copyModified: sent, sentModified: nil))
         XCTAssertFalse(NativeDesignerBridge.unsent(copyModified: nil, sentModified: nil))
+    }
+
+    /// A Designer as the bridge meets it: its open documents, and every command it was sent with the document named.
+    private final class Designer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var docs: [[String: Any]] = []
+        private var got: [(command: String, document: String?)] = []
+        /// A change made while a save is being written: the document is still changed after it.
+        var editsWhileSaving = false
+
+        var commands: [(command: String, document: String?)] { lock.lock(); defer { lock.unlock() }; return got }
+        func set(_ change: (inout [[String: Any]]) -> Void) { lock.lock(); change(&docs); lock.unlock() }
+
+        func answer(_ call: MockControlServer.ReceivedCall) -> [String: Any] {
+            lock.lock()
+            defer { lock.unlock() }
+            if call.method == "document.inspect" {
+                got.append(("document.inspect", call.params["document"] as? String))
+                return ["ok": true, "result": ["currentPage": 1, "pages": [["id": 1, "children": [["id": 2, "type": "FRAME", "name": "Cover"]]]]]]
+            }
+            let command = call.params["command"] as? String ?? ""
+            let params = call.params["params"] as? [String: Any] ?? [:]
+            let document = call.params["document"] as? String
+            if command != "doc.list" { got.append((command, document)) }
+            switch command {
+            case "doc.list":
+                return ["ok": true, "result": docs.enumerated().map { $1.merging(["index": $0]) { $1 } }]
+            case "file.open":
+                for n in docs.indices { docs[n]["active"] = false }
+                docs.append(["path": params["path"] as? String ?? "", "dirty": false, "active": true])
+            case "file.save":
+                if let n = docs.firstIndex(where: { $0["path"] as? String == document }) {
+                    docs[n]["dirty"] = editsWhileSaving
+                    try? Data("PK\u{3}\u{4} saved".utf8).write(to: URL(fileURLWithPath: document ?? ""))
+                }
+            case "file.export":
+                try? Data("png".utf8).write(to: URL(fileURLWithPath: params["path"] as? String ?? ""))
+            case "file.close":
+                if let n = params["index"] as? Int, docs.indices.contains(n) { docs.remove(at: n) }
+            default: break
+            }
+            return ["ok": true, "result": [:] as [String: Any]]
+        }
+    }
+
+    @MainActor
+    func testTheSaveLoopKeepsToTheDesignsOwnDocumentAndAlwaysSaysWhatIsLeft() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("designer-loop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        // the server: the design, its document, and each save taken
+        let fake = FakeSite()
+        fake.answer = { request in
+            if request.method == "GET" { return (200, #"{"id":"\#(self.design)","name":"Tiny Acrobatics carousel","native":{"at":1000,"size":8,"frames":[]}}"#) }
+            return (200, #"{"native":{"at":2000}}"#)
+        }
+        fake.bytes = { $0.method == "GET" && $0.path.hasSuffix("/native") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
+        let designer = Designer()
+        let control = MockControlServer(token: "t0k3n") { designer.answer($0) }
+        var events: [[String: Any]] = []
+        let bridge = NativeDesignerBridge()
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.dispatchEvent = { events.append($0) }
+        bridge.attachForTesting(port: control.port, token: "t0k3n")
+
+        let opened = await bridge.handleAsk(#"native-designer:open:{"designId":"\#(design)","rect":\#(rect)}"#)
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        let own = try XCTUnwrap(designer.commands.first { $0.command == "file.open" }).document == nil
+            ? NativeDesignerBridge.workFolder(base: fake.url, designId: design, root: root).appendingPathComponent("Tiny Acrobatics carousel.figcraft").path : ""
+        XCTAssertTrue(FileManager.default.fileExists(atPath: own))
+        XCTAssertFalse(bridge.isDirty, "as the server has it")
+
+        // the person opened a new file in the Designer: another tab is in front, and the design behind it is changed
+        designer.set { docs in
+            docs[0]["dirty"] = true
+            docs[0]["active"] = false
+            docs.append(["path": NSNull(), "dirty": false, "active": true])
+        }
+        await bridge.pollOnce()
+        XCTAssertTrue(bridge.isDirty, "read from the design's own document, not from the tab in front")
+
+        // a change made while the save is on its way: the page is told it is still changed, or it would never save again
+        designer.editsWhileSaving = true
+        events = []
+        let saved = await bridge.save(frames: true)
+        XCTAssertEqual(saved["ok"] as? Bool, true, "\(saved)")
+        let told = events.compactMap { $0["type"] as? String }
+        XCTAssertEqual(told.last, "dirty")
+        XCTAssertEqual(events.last?["dirty"] as? Bool, true)
+        XCTAssertTrue(told.contains("saved"))
+        // every command of the save named the design's own document
+        for command in ["file.save", "document.inspect", "file.export"] {
+            XCTAssertEqual(designer.commands.last { $0.command == command }?.document, own, command)
+        }
+        // the document went to the server from the save it started from, then its frame's picture
+        let puts = fake.requests.filter { $0.method == "PUT" }.map(\.path)
+        XCTAssertEqual(puts.first, "/api/designs/\(design)/native?frames=1&since=1000")
+        XCTAssertTrue(puts.contains { $0.hasPrefix("/api/designs/\(design)/native/frames/0?count=1") })
+
+        // its tab closed in the Designer: opened there again from its working copy, not left on the home screen
+        designer.set { $0.removeAll { $0["path"] as? String == own } }
+        await bridge.pollOnce()
+        XCTAssertEqual(designer.commands.last { $0.command == "file.open" }?.command, "file.open")
+        XCTAssertEqual(designer.commands.filter { $0.command == "file.open" }.count, 2)
+
+        // changed here again, and saved somewhere else meanwhile: refused, and said so the person picks
+        designer.set { docs in
+            for n in docs.indices where docs[n]["path"] as? String == own { docs[n]["dirty"] = true }
+        }
+        fake.answer = { $0.method == "PUT" ? (409, #"{"error":"changed"}"#) : (200, "{}") }
+        let refused = await bridge.save(frames: true)
+        XCTAssertEqual(refused["changed"] as? Bool, true)
+        await bridge.close()
+        // not everything reached the server: its working copy stays for the next open
+        XCTAssertTrue(FileManager.default.fileExists(atPath: own))
     }
 
     func testADesignsWorkingFolderIsItsOwnOnItsServer() {

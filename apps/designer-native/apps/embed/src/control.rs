@@ -4,9 +4,7 @@
 //! protocol (`engine.execute`, `document.inspect`, `ui.render`, ...): every command a person has in the menus.
 //!
 //! A connection's first line must carry the token the host made for this run, so no other program on the computer and
-//! no web page can drive it. A request the host passes on for someone else (its page, an AI's tool) names the folders
-//! its files must lie in (`"roots": {"read": [...], "write": [...]}`): the engine then refuses every other path, and
-//! the network with it.
+//! no web page can drive it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -15,7 +13,6 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use figcraft_engine::file_access::Roots;
 use figcraft_ui_egui::{ControlReply, ControlRequest, RequestGate, RequestState};
 use serde_json::{Value, json};
 
@@ -135,32 +132,13 @@ fn serve(mut out: TcpStream, token: &str, queue: &Queue, wake: &Wake, stopped: &
         let method = request.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let waits = request.get("timeoutMs").and_then(Value::as_u64).map_or(TIMEOUT, |ms| Duration::from_millis(ms).min(MAX_TIMEOUT));
-        let reply = match roots(request.get("roots")) {
-            Ok(roots) => run(id, method, params, roots, waits, queue, wake),
-            // folders that do not read are never taken for none: the request does not run
-            Err(error) => refusal(&id, &error),
-        };
+        let reply = run(id, method, params, waits, queue, wake);
         writeln!(out, "{reply}")?;
     }
 }
 
-/// The folders a request names for its files; `None` when it names none (the host's own request).
-fn roots(named: Option<&Value>) -> Result<Option<Arc<Roots>>, String> {
-    let Some(named) = named.filter(|named| !named.is_null()) else { return Ok(None) };
-    let folders = |key: &str| -> Result<Vec<String>, String> {
-        match named.get(key) {
-            None => Ok(Vec::new()),
-            Some(list) => serde_json::from_value(list.clone()).map_err(|_| format!("`roots.{key}` is a list of folders")),
-        }
-    };
-    if !named.is_object() {
-        return Err("`roots` is {read: [folders], write: [folders]}".into());
-    }
-    Roots::new(&folders("read")?, &folders("write")?).map(|roots| Some(Arc::new(roots)))
-}
-
-/// Queues one request for the UI, its files kept to `roots`, and waits up to `waits` for its reply line.
-fn run(id: Value, method: String, params: Value, roots: Option<Arc<Roots>>, waits: Duration, queue: &Queue, wake: &Wake) -> Value {
+/// Queues one request for the UI and waits up to `waits` for its reply line.
+fn run(id: Value, method: String, params: Value, waits: Duration, queue: &Queue, wake: &Wake) -> Value {
     let (reply, answer) = std::sync::mpsc::channel::<ControlReply>();
     let gate = RequestGate::new();
     {
@@ -169,7 +147,8 @@ fn run(id: Value, method: String, params: Value, roots: Option<Arc<Roots>>, wait
         if pending.len() >= MAX_QUEUED {
             return refusal(&id, "control request queue is full");
         }
-        pending.push(ControlRequest { id: id.clone(), method, params, reply, state: gate.clone(), roots });
+        // no folders to keep to: the host app is the one that holds the token
+        pending.push(ControlRequest { id: id.clone(), method, params, reply, state: gate.clone(), roots: None });
     }
     wake();
     let answered = match answer.recv_timeout(waits) {
@@ -216,9 +195,7 @@ mod tests {
             let mut taken = Vec::new();
             drain(&queue, &mut taken);
             for request in taken {
-                request.state.commit(|| {
-                    request.reply.send(ControlReply { id: request.id.clone(), result: Ok(json!({"ran": request.method, "confined": request.roots.is_some()})) })
-                });
+                request.state.commit(|| request.reply.send(ControlReply { id: request.id.clone(), result: Ok(json!({"ran": request.method})) }));
             }
         })
     }
@@ -229,7 +206,7 @@ mod tests {
         let server = Server::start(0, "s3cret".into(), Arc::clone(&queue), answering(&queue)).unwrap();
         let mut held = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
         let reply = ask(&mut held, r#"{"token":"s3cret","id":7,"method":"engine.commands"}"#);
-        assert_eq!(reply, json!({"id": 7, "ok": true, "result": {"ran": "engine.commands", "confined": false}}));
+        assert_eq!(reply, json!({"id": 7, "ok": true, "result": {"ran": "engine.commands"}}));
         // the connection that showed it keeps going without it
         assert_eq!(ask(&mut held, r#"{"id":8,"method":"doc.list"}"#)["ok"], json!(true));
 
@@ -247,19 +224,6 @@ mod tests {
         assert_eq!(ask(&mut page, "POST / HTTP/1.1")["error"], json!("bad JSON"));
         let mut rest = String::new();
         assert_eq!(BufReader::new(page).read_line(&mut rest).unwrap(), 0, "closed");
-        assert!(queue.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_request_that_names_folders_runs_kept_to_them_and_one_whose_folders_do_not_read_never_runs() {
-        let queue: Queue = Arc::new(Mutex::new(Vec::new()));
-        let server = Server::start(0, "s3cret".into(), Arc::clone(&queue), answering(&queue)).unwrap();
-        let mut host = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
-        let folder = std::env::temp_dir();
-        let line = json!({"token": "s3cret", "id": 1, "method": "engine.execute", "roots": {"read": [folder], "write": [folder]}});
-        assert_eq!(ask(&mut host, &line.to_string())["result"]["confined"], json!(true));
-        let wrong = ask(&mut host, r#"{"id":2,"method":"engine.execute","roots":{"read":"everything"}}"#);
-        assert_eq!(wrong["ok"], json!(false));
         assert!(queue.lock().unwrap().is_empty());
     }
 

@@ -106,6 +106,10 @@ describe("a design the Mac app's Designer keeps", () => {
     expect((await send("GET", `/api/designs/${d.id}/native/frames/1`)).status).toBe(404);
     expect(existsSync(path.join(dataDir, "designs", "jordan", d.id, "native", "frame-1.png"))).toBe(false);
 
+    // a save while designing draws no pictures, but says how many frames there are now: the list counts them at once
+    const grown = await (await send("PUT", `/api/designs/${d.id}/native?frames=3`, doc("two more frames"))).json<Design>();
+    expect(grown.native?.frames).toEqual([{ name: "Cover", w: 1080, h: 1350 }, { name: "Frame 2", w: 0, h: 0 }, { name: "Frame 3", w: 0, h: 0 }]);
+
     // its last frame deleted: the document's own save says it has none, and the picture goes
     const none = await (await send("PUT", `/api/designs/${d.id}/native?frames=0`, doc("an empty canvas"))).json<Design>();
     expect(none.native?.frames).toEqual([]);

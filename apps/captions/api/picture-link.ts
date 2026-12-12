@@ -32,6 +32,10 @@ export type PictureTo = {
   native?: "doc" | number;
   count?: number;
   since?: number;
+  /** the document's link is for reading it (GET), not for replacing it: a command to fetch a design never overwrites it */
+  read?: true;
+  /** not a picture but a font of the person's own, by its id, to read (GET): for the AI that sets a design's words in it */
+  font?: string;
 };
 
 /** A path as one word of a POSIX shell's command. */
@@ -86,7 +90,7 @@ export function pictureLinkApp(call: Call) {
     const gone = () => Response.json({ error: "This link has expired: ask for a new one" }, { status: 404 });
     const to = linkTarget(token);
     const owner = to && findUser(to.user);
-    if (!to || !owner || !to.design || to.native === undefined || (method === "GET" && to.native !== "doc")) return gone();
+    if (!to || !owner || !to.design || to.native === undefined || (method === "GET") !== !!to.read || (method === "GET" && to.native !== "doc")) return gone();
     const at = `/api/designs/${encodeURIComponent(to.design)}/native`;
     const where = to.native === "doc" ? `${at}${to.since === undefined ? "" : `?since=${to.since}`}` : `${at}/frames/${to.native}?count=${to.count ?? 1}&name=${encodeURIComponent(to.name)}`;
     const r = await innerCall.run(sessionOf(owner), () => call(where, sent ? { method, headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(sent) } : { method }));
@@ -114,6 +118,16 @@ export function pictureLinkApp(call: Call) {
       return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
     }
   });
-  app.get("/:token", (c) => native(c.req.param("token"), "GET"));
+  app.get("/:token", async (c) => {
+    const to = linkTarget(c.req.param("token"));
+    const owner = to && findUser(to.user);
+    if (!to?.font || !owner) return native(c.req.param("token"), "GET");
+    const r = await innerCall.run(sessionOf(owner), () => call(`/api/designs/fonts/${encodeURIComponent(to.font!)}`));
+    if (!r.ok) return c.json({ error: "This font is no longer among the person's fonts" }, 404);
+    const type = r.headers.get("content-type") ?? "font/ttf";
+    // named for its family, so the file it is saved as says what it is
+    const name = `${to.name.replace(/[^\p{L}\p{N} _-]+/gu, " ").trim() || "font"}.${type.includes("otf") ? "otf" : "ttf"}`;
+    return new Response(r.body, { status: 200, headers: { "content-type": type, "content-disposition": `attachment; filename="${name}"` } });
+  });
   return app;
 }

@@ -5,7 +5,7 @@ import XCTest
 
 /// Lightweight loopback JSON-lines TCP server mimicking FilmCraft's `control_server.rs`
 /// (`craft-control-protocol`) for deterministic unit & integration tests.
-private final class MockControlServer: @unchecked Sendable {
+final class MockControlServer: @unchecked Sendable {
     struct ReceivedCall {
         let token: String
         let method: String

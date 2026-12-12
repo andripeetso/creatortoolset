@@ -232,11 +232,31 @@ describe("the Designer's tools", () => {
       expect(await shell(read.out.designer.document.run, work)).toMatchObject({ code: 0 });
       const got = path.join(work, "Tiny-Acrobatics-carousel.figcraft");
       expect(readFileSync(got)).toEqual(doc("as the user left it"));
+      // the link that fetches it never replaces it: a command copied from a chat cannot write over the design
+      const fetchLink = /'(https?:\/\/[^']+\/api\/upload\/picture\/ctp_[^']+)'$/.exec(read.out.designer.document.run)![1]!;
+      expect((await fetch(fetchLink, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(doc("written over")) })).status).toBe(404);
+      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(doc("as the user left it"));
+
+      // the fonts a design may be set in are fetched the same way: the app's own, and one the user added
+      const bevan = readFileSync(path.join(import.meta.dirname, "..", "..", "public", "fonts", "Bevan-Regular.ttf"));
+      const nabev = Buffer.from(bevan);
+      for (const [a, b] of [[Buffer.from("Bevan", "utf16le").swap16(), Buffer.from("Nabev", "utf16le").swap16()], [Buffer.from("Bevan", "latin1"), Buffer.from("Nabev", "latin1")]] as const) {
+        for (let k = nabev.indexOf(a); k >= 0; k = nabev.indexOf(a, k + a.length)) b.copy(nabev, k);
+      }
+      expect((await fetch(`${at}/api/designs/fonts`, { method: "POST", headers: { "content-type": "application/json", authorization: anaKey }, body: JSON.stringify({ name: "Nabev.ttf", data: nabev.toString("base64") }) })).status).toBe(200);
+      const fonts = (await call<{ designer_fonts: { run: string; how: string } }>("design_get", {})).out.designer_fonts;
+      expect(fonts.run).toContain(`'${at}/fonts/Inter-Bold.ttf'`);
+      expect(fonts.how).toContain("text.loadFont");
+      expect((await call<Kept>("design_get", { id: made.out.id })).out.designer).toHaveProperty("fonts.run");
+      // (this test's server serves no page files, so only the user's own font is fetched: the last command of the run)
+      expect(await shell(`mkdir -p fonts && cd fonts && ${fonts.run.split(" && ").at(-1)!}`, work)).toMatchObject({ code: 0 });
+      expect(readFileSync(path.join(work, "fonts", "Nabev.ttf"))).toEqual(nabev);
 
       // it changes the document and hands it back, with its frame drawn
       writeFileSync(got, doc("as the AI changed it"));
       const filed = await call<{ id: string; run: string; then: string }>("design_file", { id: made.out.id, path: got, frames: [frame], based_on: read.out.designer.saved_at });
       expect(filed.out.id).toBe(made.out.id);
+      expect(filed.out.then).toContain("call design_file with this id");
       const handed = await shell(filed.out.run, work);
       expect(handed).toMatchObject({ code: 0 });
       expect(handed.said).toContain("the design's document");
