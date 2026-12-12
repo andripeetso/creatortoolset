@@ -7,6 +7,7 @@ import { Hono } from "hono";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthVars } from "./auth";
 import type { DeviceJob } from "../contracts/devices";
+import { STORAGE_SCHEMA } from "../contracts/storage";
 
 const dir = realpathSync(mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "assistant-folder-list-")));
 process.env.DATA_DIR = path.join(dir, "data");
@@ -38,6 +39,8 @@ const keep = (folders: { host: string; path: string; reach?: Record<string, { pa
   writeFileSync(
     path.join(process.env.DATA_DIR!, "storage", "ana.json"),
     JSON.stringify({
+      // A migration queued by one listing could otherwise overwrite the next test's folders.
+      schemaVersion: STORAGE_SCHEMA,
       folders: folders.map(({ host, path: p, reach, mount }, i) => ({
         id: `f${i}`,
         role: "footage",
