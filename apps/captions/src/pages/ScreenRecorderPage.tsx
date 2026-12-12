@@ -38,9 +38,9 @@ const PHASE: Partial<Record<RecorderPhase, string>> = {
 };
 
 const SHARES: { dest: ShareDest; label: string }[] = [
-  { dest: "review", label: "Send to Review" },
-  { dest: "notes", label: "Send to Video Notes" },
-  { dest: "guide", label: "Send to Guide Builder" },
+  { dest: "review", label: "Send original to Review" },
+  { dest: "notes", label: "Send original to Video Notes" },
+  { dest: "guide", label: "Send original to Guide Builder" },
 ];
 
 const duration = (ms: number) => {

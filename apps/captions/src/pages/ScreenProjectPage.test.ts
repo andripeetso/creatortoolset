@@ -8,6 +8,8 @@ const {
   alertDialogMock,
   macIndexOnlyMock,
   uploadFileMock,
+  listLibrariesMock,
+  uploadClipMock,
   uploadReviewFileMock,
   toastSuccessMock,
   openInWorkspaceMock,
@@ -22,6 +24,8 @@ const {
   alertDialogMock: vi.fn(),
   macIndexOnlyMock: vi.fn(),
   uploadFileMock: vi.fn(),
+  listLibrariesMock: vi.fn(),
+  uploadClipMock: vi.fn(),
   uploadReviewFileMock: vi.fn(),
   toastSuccessMock: vi.fn(),
   openInWorkspaceMock: vi.fn(),
@@ -39,7 +43,9 @@ vi.mock("@/lib/library", async (actual) => ({
   ...(await actual<typeof import("@/lib/library")>()),
   macIndexOnly: macIndexOnlyMock,
   uploadFile: uploadFileMock,
+  listLibraries: listLibrariesMock,
 }));
+vi.mock("@/lib/clips", () => ({ uploadClip: uploadClipMock }));
 vi.mock("@/lib/review", () => ({ uploadReviewFile: uploadReviewFileMock }));
 vi.mock("@/pages/library/Import", async (actual) => ({
   ...(await actual<typeof import("@/pages/library/Import")>()),
@@ -52,7 +58,7 @@ vi.mock("@/lib/page-workspace", async (actual) => ({
 }));
 
 import { setCurrentWorkspace } from "@/lib/current-workspace";
-import { makeLibraryAction, makeReviewAction, resolveRecordingWorkspace, saveCompanionCamera, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
+import { makeLibraryAction, makeNoteAction, makeReviewAction, resolveRecordingWorkspace, saveCompanionCamera, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
 
 const lib = (id: string, upload: string, extra?: Partial<LibrarySummary>) =>
   ({ id, settings: { upload }, ...extra }) as unknown as LibrarySummary;
@@ -83,6 +89,46 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     askSavePlaceMock.mockResolvedValue(true);
     sourceRowsHereMock.mockResolvedValue([]);
     uploadFileMock.mockImplementation(async (_libId, file: File) => ({ assetId: `asset_${file.name}` }));
+  });
+
+  it.each(["guide", "notes"] as const)("files the edit before sending to %s, even after switching workspaces", async (dest) => {
+    const navigate = vi.fn();
+    const progress = vi.fn();
+    listLibrariesMock.mockResolvedValue([lib("lib_a", "all")]);
+    macIndexOnlyMock.mockResolvedValue(false);
+    uploadClipMock.mockResolvedValueOnce({ id: "note-1" }).mockResolvedValueOnce({ id: "note-2" });
+    vi.stubGlobal("window", { location: { pathname: "/record/rec-1" } });
+    try {
+      const action = makeNoteAction({ recId: "rec-1", navigate }, dest, { saveMade: vi.fn(), saveCamera: vi.fn() });
+      expect(!!action.singleFile).toBe(dest === "guide");
+      expect(await action.before!("Demo", !action.singleFile, "ws_start")).toBe(true);
+      setCurrentWorkspace("ws_other");
+      await action.run({ name: "Demo", blob: video, workspace: "ws_start", camera: action.singleFile ? undefined : cam }, progress, signal);
+      expect(listLibrariesMock).toHaveBeenCalledWith("ws_start");
+      expect(uploadFileMock).toHaveBeenCalledTimes(dest === "guide" ? 1 : 2);
+      expect(uploadFileMock.mock.calls.at(-1)![5]).toMatchObject({ workspace: "ws_start", signal });
+      expect(uploadFileMock.mock.invocationCallOrder.at(-1)).toBeLessThan(uploadClipMock.mock.invocationCallOrder[0]);
+      expect(uploadClipMock).toHaveBeenNthCalledWith(1, video, "Demo.mp4", "video/mp4", expect.any(Function), { workspace: "ws_start", signal });
+      expect(uploadClipMock).toHaveBeenCalledTimes(dest === "guide" ? 1 : 2);
+      expect(navigate).not.toHaveBeenCalled();
+      toastSuccessMock.mock.calls[0][1].action.onClick();
+      expect(openInWorkspaceMock).toHaveBeenCalledWith(navigate, dest === "guide" ? "/guides?clip=note-1" : "/clips/note-1", "ws_start");
+    } finally {
+      vi.unstubAllGlobals();
+      uploadClipMock.mockReset();
+      setCurrentWorkspace(null);
+    }
+  });
+
+  it("stops after filing the edit if cancelled before the note starts", async () => {
+    const controller = new AbortController();
+    listLibrariesMock.mockResolvedValue([lib("lib_a", "all")]);
+    macIndexOnlyMock.mockResolvedValue(false);
+    uploadFileMock.mockImplementationOnce(async () => { controller.abort(); return { assetId: "asset_1" }; });
+    const action = makeNoteAction({ navigate: vi.fn() }, "notes", { saveMade: vi.fn(), saveCamera: vi.fn() });
+    await action.before!("Demo", false);
+    await expect(action.run({ name: "Demo", blob: video }, vi.fn(), controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(uploadClipMock).not.toHaveBeenCalled();
   });
 
   it("a recording's own files indexed in place: the app is told, so the library may read them; a copy tells it nothing", async () => {

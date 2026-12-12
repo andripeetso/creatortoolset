@@ -286,6 +286,20 @@ final class RecorderTests: XCTestCase {
         XCTAssertTrue(FirstClickHostingView(rootView: Text("Stop")).acceptsFirstMouse(for: nil))
     }
 
+    func testPointerKeepsEachVideoFrameAndTheEndOfAFastDrag() {
+        var events = ScreenEvents()
+        for i in 0..<60 {
+            events.notePointer(at: (Double(i) / 60 * 1000).rounded() / 1000, x: Double(i) / 60, y: 0.5, click: false, release: false)
+        }
+        events.notePointer(at: 0.984, x: 0.9, y: 0.5, click: true, release: false)
+        events.notePointer(at: 0.986, x: 0.8, y: 0.5, click: false, release: false)
+        events.notePointer(at: 0.987, x: 0.7, y: 0.5, click: false, release: true)
+        XCTAssertEqual(events.moves.count, 60)
+        XCTAssertEqual(events.moves.last, [0.986, 0.8, 0.5])
+        XCTAssertEqual(events.clicks, [[0.984, 0.9, 0.5]])
+        XCTAssertEqual(events.releases, [[0.987, 0.7, 0.5]])
+    }
+
     func testPointerOnTheMainDisplay() {
         // main display 1512×982 points: bottom-left origin in, top-left 0–1 out
         let main = CGRect(x: 0, y: 0, width: 1512, height: 982)

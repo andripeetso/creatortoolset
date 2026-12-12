@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Loader2, Upload, X } from "lucide-react";
+import { ChevronDown, FileVideo, Loader2, Upload, X, type LucideIcon } from "lucide-react";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator,
+  DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
 import { openActivity } from "@/components/HomeActivity";
 import { cn } from "@/lib/utils";
@@ -45,7 +49,10 @@ import { ExportDialog, exportSize, parseExportSettings, type ExportSettings } fr
 export type EditorAction = {
   label: string;
   title?: string;
+  icon?: LucideIcon;
   primary?: boolean;
+  /** A guide needs the narration and the picture in one clip. */
+  singleFile?: boolean;
   /** asked before the video is made (`name` with no extension; `apart`: the camera comes as its own file too); false stops there */
   before?: (name: string, apart: boolean, workspace?: string) => Promise<boolean>;
   /** `signal`: the person pressed Stop; nothing should go on after it */
@@ -118,6 +125,7 @@ export function ScreenRecordingEditor({
   download,
   onClose,
   extra,
+  original,
   embedded = false,
   barSlot,
   cameraApart = false,
@@ -130,6 +138,8 @@ export function ScreenRecordingEditor({
   download?: (blob: Blob, fileName: string) => void;
   onClose?: () => void;
   extra?: ReactNode;
+  /** Operations on the unedited recording, kept separate from the edited destinations. */
+  original?: ReactNode;
   embedded?: boolean;
   barSlot?: HTMLElement | null;
   cameraApart?: boolean;
@@ -156,7 +166,9 @@ export function ScreenRecordingEditor({
       return parseExportSettings(null);
     }
   });
-  const [exporting, setExporting] = useState(false);
+  const [exporting, setExporting] = useState<string | null>(null);
+  const exportTrigger = useRef<HTMLButtonElement>(null);
+  const [preparing, setPreparing] = useState(false);
   const asking = useRef(false);
   const activeJob = useScreenExport((s) => s.job);
   const exportError = useScreenExport((s) => s.error);
@@ -326,7 +338,7 @@ export function ScreenRecordingEditor({
     const size = player.cameraSize();
     if (!c || !now || !size || !sourceRef.current.cameraUrl) return null;
     const cam = now.camera ?? defaultCamera();
-    const place = cameraPlace(now, cam, c.width, c.height, (width && height ? width / height : player.ratio()) || 16 / 9);
+    const place = cameraPlace(now, cam, c.width, c.height, (width && height ? width / height : player.ratio()) || 16 / 9, player.time());
     const b = c.getBoundingClientRect();
     const k = c.width / b.width;
     const x = (e.clientX - b.left) * k;
@@ -389,7 +401,7 @@ export function ScreenRecordingEditor({
   // would take the Space, and a page under this editor (Review) has keys of its own.
   useEffect(() => {
     const elsewhere = (e: KeyboardEvent) =>
-      typing(e) || !!(e.target as Partial<HTMLElement> | null)?.closest?.('[data-slot="popover-content"], [role="menu"]');
+      typing(e) || !!(e.target as Partial<HTMLElement> | null)?.closest?.('[data-slot="popover-content"], [data-slot="dialog-content"], [role="menu"]');
     const onKey = (e: KeyboardEvent) => {
       const look = lookRef.current;
       if (!look || elsewhere(e)) return;
@@ -424,19 +436,27 @@ export function ScreenRecordingEditor({
   const run = async (a: EditorAction | null) => {
     if (!look || !events || useScreenExport.getState().job) return;
     const workspace = currentWorkspace() ?? undefined;
-    setExporting(false);
+    setExporting(null);
     player.pause();
-    const name = `${base} (zoomed)`;
+    const name = `${base} (edited)`;
     const src = sourceRef.current;
     // Separate file: the video without the camera, then the camera's whole picture alone at its own shape
-    const apart = !!a && cameraApart && settings.cameraFile && !!src.cameraUrl;
+    const apart = !!a && !a.singleFile && cameraApart && settings.cameraFile && !!src.cameraUrl;
     const camSize = apart ? player.cameraSize() : null;
     if (apart && !camSize) return setError("Could not read the camera's video");
     if (a?.before) {
       if (asking.current) return;   // a second click while the save panel is on its way
       asking.current = true;
-      const go = await a.before(name, apart, workspace).finally(() => (asking.current = false));
-      if (!go) return;
+      setPreparing(true);
+      try {
+        if (!(await a.before(name, apart, workspace))) return;
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+        return;
+      } finally {
+        asking.current = false;
+        setPreparing(false);
+      }
     }
     const out = a ? exportSize(settings, look.shape, width, height) : outputSize(look.shape, width, height, 1080);
     const parts = keptParts(look, duration);
@@ -525,6 +545,24 @@ export function ScreenRecordingEditor({
   const playbackError = (!look && error) || (player.failed ? "Could not play this recording" : "");
   const shownError = error || (exportError?.href === href ? exportError.message : "");
 
+  const ways = clear
+    ? [{ label: "Export transparent video", primary: true, icon: FileVideo, title: "Save a transparent ProRes 4444 video as a .mov file.", action: null }]
+    : actions.map((action) => ({ ...action, action }));
+  // Resolve by name on each render. The workspace and its available destinations can change while the dialog is open.
+  const selected = ways.find((a) => a.label === exporting);
+  const exportButton = (
+    <Button
+      ref={exportTrigger}
+      size="sm"
+      disabled={!look || !!activeJob || preparing}
+      title={otherExport ? `Wait for “${otherExport.title}” to finish exporting` : making ? "Exporting in Activity" : undefined}
+      onClick={embedded ? undefined : () => setExporting(ways[0]?.label ?? null)}
+      className="bg-violet-600 text-white hover:bg-violet-500"
+    >
+      {preparing ? <Loader2 className="animate-spin" /> : <Upload />} Export {embedded && <ChevronDown className="opacity-75" />}
+    </Button>
+  );
+
   const buttons = (
     <>
       {extra}
@@ -541,24 +579,45 @@ export function ScreenRecordingEditor({
         </>
       ) : (
         <>
-          <Button
-            size="sm"
-            disabled={!look || !!activeJob}
-            title={otherExport ? `Wait for “${otherExport.title}” to finish exporting` : making ? "Exporting: it is in Activity, and goes on if you leave this page" : undefined}
-            onClick={() => setExporting(true)}
-            className="bg-violet-600 text-white hover:bg-violet-500"
-          >
-            <Upload /> Export
-          </Button>
-          {look && events && kept !== null && (
+          {embedded ? (
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>{exportButton}</DropdownMenuTrigger>
+              {/* The exiting menu would still receive outside clicks while the dialog is open. */}
+              {!selected && <DropdownMenuContent
+                align="end"
+                className="w-60"
+                onCloseAutoFocus={(e) => { if (document.querySelector('[data-slot="dialog-content"]')) e.preventDefault(); }}
+              >
+                <DropdownMenuLabel className="text-xs text-muted-foreground">Edited video</DropdownMenuLabel>
+                {ways.map(({ label, icon: Icon, title }) => (
+                  <DropdownMenuItem key={label} title={title} onSelect={() => setExporting(label)}>
+                    {Icon && <Icon />} {label}…
+                  </DropdownMenuItem>
+                ))}
+                {original && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuSub>
+                      <DropdownMenuSubTrigger><FileVideo /> Original recording</DropdownMenuSubTrigger>
+                      <DropdownMenuSubContent>{original}</DropdownMenuSubContent>
+                    </DropdownMenuSub>
+                  </>
+                )}
+              </DropdownMenuContent>}
+            </DropdownMenu>
+          ) : exportButton}
+          {look && events && kept !== null && selected && (
             <ExportDialog
-              open={exporting}
-              onOpenChange={setExporting}
+              onClose={() => setExporting(null)}
+              returnFocus={() => {
+                const button = exportTrigger.current;
+                if (button && button.getAttribute("aria-expanded") !== "true") button.focus();
+              }}
               name={meta.name}
               look={look}
               events={events}
               hasCamera={!!source.cameraUrl}
-              cameraApart={cameraApart}
+              cameraApart={cameraApart && !selected.action?.singleFile}
               src={{ width, height }}
               settings={settings}
               onSettings={(s) => {
@@ -572,12 +631,8 @@ export function ScreenRecordingEditor({
               length={kept}
               whole={duration}
               clear={clear}
-              destination={destination}
-              ways={
-                clear
-                  ? [{ label: "Export transparent video…", primary: true, title: "Makes a .mov with a transparent background (ProRes 4444) where you choose, to lay over other video", run: () => void run(null) }]
-                  : actions.map((a) => ({ label: a.label, title: a.title, primary: a.primary, run: () => void run(a) }))
-              }
+              destination={selected.primary ? undefined : destination}
+              way={{ label: selected.label, title: selected.title, run: () => void run(selected.action) }}
             />
           )}
         </>

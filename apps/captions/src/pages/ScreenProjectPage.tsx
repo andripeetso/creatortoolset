@@ -1,17 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
-import { ChevronDown, Clapperboard, FolderOpen, Layers, Loader2, Send, Trash2 } from "lucide-react";
+import { BookOpen, Clapperboard, FileVideo, FolderOpen, Layers, Library, Loader2, MessageSquare, NotebookPen, Trash2 } from "lucide-react";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { ScreenRecordingEditor, type EditorAction } from "@/components/ScreenRecordingEditor";
 import {
   askSavePlace,
@@ -27,10 +20,11 @@ import {
   type ShareDest,
 } from "@/lib/mac-record";
 import { uploadReviewFile } from "@/lib/review";
+import { uploadClip } from "@/lib/clips";
 import type { FootageTarget } from "@contracts/editor";
 import type { LibrarySummary } from "@contracts/library";
 import { importTarget } from "@contracts/storage";
-import { canChange, canUse, useMe } from "@/lib/auth";
+import { canChange, useMe } from "@/lib/auth";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { openInWorkspace } from "@/lib/page-workspace";
 import { useScreenExport } from "@/lib/screen-export-jobs";
@@ -52,6 +46,11 @@ const SHARES: { dest: ShareDest; label: string }[] = [
 
 export type ScreenPart = { blob: Blob; name: string; path?: string };
 export type LibraryTarget = { libraryId: string; library?: LibrarySummary };
+type LibrarySave = {
+  workspaceName?: string;
+  saveMade: (blob: Blob, fileName: string, signal: AbortSignal) => Promise<string | void | null>;
+  saveCamera: (camera: Blob, fileName: string, signal: AbortSignal, reveal?: boolean) => Promise<string | undefined | false>;
+};
 
 /** The workspace library a screen recording can be added to, or throws why it cannot. */
 export function targetLibrary(libs: LibrarySummary[]): LibrarySummary {
@@ -77,6 +76,7 @@ export async function uploadScreenParts(
   const ids: string[] = [];
   let done = 0;
   for (const p of parts) {
+    opts.signal?.throwIfAborted();
     const file = new File([p.blob], p.name, { type: "video/mp4" });
     const up = await uploadFile(libraryId, file, (sent) => onPct(Math.round(((done + sent) / total) * 100)), opts.collectionId, onMac ? p.path : undefined, {
       onMac,
@@ -97,20 +97,18 @@ export async function uploadScreenParts(
  * Imports/<the recording's name>/, with no question (with no such folder, where it is saved is asked once upfront with
  * an explanation), and (when Separate file is on) the camera file is saved beside it before both are indexed.
  */
-export function makeLibraryAction<T extends LibraryTarget>(cfg: {
+export function makeLibraryAction<T extends LibraryTarget>(cfg: LibrarySave & {
   label: string;
   title: string;
+  icon?: EditorAction["icon"];
   errorTitle: string;
   step: string;
   recName?: string;
-  workspaceName?: string;
   resolve: (workspace?: string) => Promise<T>;
-  saveMade: (blob: Blob, fileName: string, signal: AbortSignal) => Promise<string | void | null>;
-  saveCamera: (camera: Blob, fileName: string, signal: AbortSignal, reveal?: boolean) => Promise<string | undefined | false>;
   finish: (
     target: T,
     parts: ScreenPart[],
-    onPct: (pct: number) => void,
+    onPct: (pct: number, step?: string) => void,
     opts: { onMac: boolean; workspace?: string; signal: AbortSignal },
   ) => Promise<void>;
 }): EditorAction {
@@ -119,6 +117,7 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
   return {
     label: cfg.label,
     title: cfg.title,
+    icon: cfg.icon,
     before: async (name, apart, ws) => {
       const workspace = ws ?? currentWorkspace() ?? undefined;
       try {
@@ -171,20 +170,29 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
         }
         parts.push(part);
       }
-      await cfg.finish(target, parts, (pct) => progress(cfg.step, pct), { onMac: saveFirst, workspace, signal });
+      await cfg.finish(target, parts, (pct, step) => progress(step ?? cfg.step, pct), { onMac: saveFirst, workspace, signal });
     },
   };
 }
 
-/** The Export dialog's Upload to Review: into the workspace the export started in, and Open there once the window moved on. */
-export function makeReviewAction(cfg: {
+type RecordingPage = {
   recId?: string;
   recName?: string;
   navigate: ReturnType<typeof useNavigate>;
-}): EditorAction {
+};
+
+/** A background export never takes over another page or opens its result in a different workspace. */
+function openResult({ recId, navigate }: RecordingPage, url: string, workspace: string | undefined, message: string) {
+  if (window.location.pathname === `/record/${recId}` && (!workspace || currentWorkspace() === workspace)) navigate(url);
+  else toast.success(message, { action: { label: "Open", onClick: () => openInWorkspace(navigate, url, workspace) } });
+}
+
+/** Review mirrors its own videos into the workspace library after processing (api/review.ts). */
+export function makeReviewAction(cfg: RecordingPage): EditorAction {
   return {
-    label: "Upload to Review",
-    title: "Makes the video with this look and uploads it to Review as a new video",
+    label: "Send to Review",
+    icon: MessageSquare,
+    title: "Review adds the edited video to the Media Library after processing.",
     run: async ({ blob, name, camera, workspace }, progress, signal) => {
       const asset = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct), { workspace, signal });
       signal.throwIfAborted();
@@ -192,10 +200,61 @@ export function makeReviewAction(cfg: {
         await uploadReviewFile(new File([camera], `${cfg.recName ?? name} (camera).mp4`, { type: "video/mp4" }), (pct) => progress("Uploading camera", pct), { workspace, signal });
         signal.throwIfAborted();
       }
-      if (window.location.pathname === `/record/${cfg.recId}` && (!workspace || currentWorkspace() === workspace)) cfg.navigate(`/review/${asset.id}`);
-      else toast.success("Uploaded to Review", { action: { label: "Open", onClick: () => openInWorkspace(cfg.navigate, `/review/${asset.id}`, workspace) } });
+      openResult(cfg, `/review/${asset.id}`, workspace, "Uploaded to Review");
     },
   };
+}
+
+const resolveLibrary = async (workspace?: string) => {
+  const library = targetLibrary(await listLibraries(workspace));
+  return { libraryId: library.id, library };
+};
+
+/** Guide Builder takes one narrated Video Note as its source. File the edit first, including both files
+ * when a separate camera is requested for Video Notes. An account without Media access can still make notes. */
+export function makeNoteAction(
+  cfg: RecordingPage,
+  dest: "notes" | "guide",
+  library?: LibrarySave,
+): EditorAction {
+  const guide = dest === "guide";
+  const tool = guide ? "Guide Builder" : "Video Notes";
+  const label = `Send to ${tool}`;
+  const icon = guide ? BookOpen : NotebookPen;
+  const title = (guide ? "Start a guide from the edited video in Video Notes." : "Create a Video Note from the edited video.") +
+    (library ? " The video also goes to the Media Library." : "");
+  const send = async (parts: ScreenPart[], progress: (pct: number) => void, workspace: string | undefined, signal: AbortSignal) => {
+    let first = "";
+    for (const [i, part] of parts.entries()) {
+      signal.throwIfAborted();
+      const note = await uploadClip(part.blob, part.name, "video/mp4", (pct) => progress((100 * i + pct) / parts.length), { workspace, signal });
+      first ||= note.id;
+    }
+    signal.throwIfAborted();
+    openResult(cfg, guide ? `/guides?clip=${first}` : `/clips/${first}`, workspace, `Sent to ${tool}`);
+  };
+  if (!library) return {
+    label, title, icon, singleFile: true,
+    run: ({ blob, name, workspace }, progress, signal) =>
+      send([{ blob, name: `${name}.mp4` }], (pct) => progress("Sending to Video Notes", pct), workspace, signal),
+  };
+  const action = makeLibraryAction({
+    ...library, label, title, icon, recName: cfg.recName,
+    errorTitle: `Could not send to ${tool}`,
+    step: "Adding to the Media Library",
+    resolve: resolveLibrary,
+    finish: async ({ libraryId }, parts, onPct, opts) => {
+      await uploadScreenParts(libraryId, parts, onPct, opts);
+      try {
+        onPct(0, "Sending to Video Notes");
+        await send(parts, (pct) => onPct(pct, "Sending to Video Notes"), opts.workspace, opts.signal);
+      } catch (e) {
+        opts.signal.throwIfAborted();
+        throw new Error(`Saved to the Media Library. Could not send to ${tool}. ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
+  });
+  return { ...action, singleFile: guide };
 }
 
 /** Picks the workspace to view when opening `/record/<id>` (null when `?ws=` already chose or no known workspace applies). */
@@ -226,8 +285,7 @@ export async function saveCompanionCamera(
 
 /**
  * One recording on this Mac (`/record/<id>`, app only): its editor on the local file. Export saves the edited video,
- * sends it to the Media Library or Editor, or uploads it to Review (with no background: saves a see-through video,
- * which the app makes from the download); the menu beside it sends the recording as it was made, or shows its file;
+ * or sends it to another tool. The Original recording submenu works with the unedited files.
  * the bin throws the recording away (the app asks once, then it is in the Trash) and goes back to the recordings.
  */
 export default function ScreenProjectPage() {
@@ -375,11 +433,17 @@ export default function ScreenProjectPage() {
     }
   };
 
+  const page = { recId: rec?.id, recName: rec?.name, navigate };
+  const library = canChange(me, "media") ? { workspaceName: project?.name, saveMade, saveCamera } : undefined;
+  const canEdit = !!library && canChange(me, "editor");
+  const enabled = SHARES.filter(({ dest }) => dest === "review" ? canChange(me, "review") :
+    canChange(me, "notes") && (dest === "notes" || canChange(me, "guides")));
   const actions: EditorAction[] = [
     {
-      label: "Export",
+      label: "Export as a file",
+      icon: FileVideo,
       primary: true,
-      title: "Asks where it goes, then makes the video with this look and saves it there",
+      title: "Choose where to save the edited video on this Mac.",
       before: (name, apart) =>
         askSavePlace(`${name}.mp4`, {
           // on older apps, Finder in front would hide the second save panel; macExportSave apps save both and show them together
@@ -392,48 +456,41 @@ export default function ScreenProjectPage() {
         if (camera) await saveCamera(camera, `${rec?.name ?? name} (camera).mp4`, signal, true, (pct) => progress("Saving camera", pct));
       },
     },
-    ...(canChange(me, "media")
+    ...(library
       ? [
           makeLibraryAction({
-            label: "Send to Media Library",
-            title: "Makes the video with this look and adds it to the Media Library",
+            ...library,
+            label: "Add to Media Library",
+            icon: Library,
+            title: "Add the edited video to this workspace’s Media Library.",
             errorTitle: "Could not send to the Media Library",
             step: "Sending to the Media Library",
             recName: rec?.name,
-            workspaceName: project?.name,
-            saveMade,
-            saveCamera,
-            resolve: async (ws) => {
-              const library = targetLibrary(await listLibraries(ws));
-              return { libraryId: library.id, library };
-            },
+            resolve: resolveLibrary,
             finish: async ({ libraryId }, parts, onPct, { onMac, workspace, signal }) => {
               const ids = await uploadScreenParts(libraryId, parts, onPct, { onMac, workspace, signal });
               signal.throwIfAborted();
-              const url = clipHref(libraryId, ids[0]);
-              if (window.location.pathname === `/record/${rec?.id}` && (!workspace || currentWorkspace() === workspace)) navigate(url);
-              else toast.success("Sent to the Media Library", { action: { label: "Open", onClick: () => openInWorkspace(navigate, url, workspace) } });
+              openResult(page, clipHref(libraryId, ids[0]), workspace, "Sent to the Media Library");
             },
           }),
         ]
       : []),
-    ...(canUse(me, "editor")
+    ...enabled.map(({ dest }) => dest === "review" ? makeReviewAction(page) : makeNoteAction(page, dest, library)),
+    ...(canEdit && library
       ? [
           makeLibraryAction({
+            ...library,
             label: "Send to Editor",
-            title: "Makes the video with this look and starts a new Editor project with it",
+            icon: Clapperboard,
+            title: "Add the video to the Media Library and start a new edit with it.",
             errorTitle: "Could not send to the Editor",
             step: "Sending to the Editor",
             recName: rec?.name,
-            workspaceName: project?.name,
-            saveMade,
-            saveCamera,
             resolve: footageTarget,
             finish: (target, parts, onPct, opts) => toEditorWith(parts, onPct, { target, ...opts }),
           }),
         ]
       : []),
-    makeReviewAction({ recId: rec?.id, recName: rec?.name, navigate }),
   ];
 
   return (
@@ -460,55 +517,46 @@ export default function ScreenProjectPage() {
           destination={projects.length > 1 ? project?.name : undefined}
           extra={
             <>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label="Throw this recording away"
-              title="Throw this recording away (to the Trash)"
-              className="hover:bg-red-950/60 hover:text-red-300"
-              onClick={async () => {
-                if (await throwAwayRecording(rec)) setLeaving(true);
-              }}
-            >
-              <Trash2 />
-            </Button>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button size="sm" variant="outline" disabled={toEditor !== null}>
-                  {toEditor !== null ? (
-                    <>
-                      <Loader2 className="animate-spin" /> Sending <span className="sr-only">to the Editor</span> {toEditor}%
-                    </>
-                  ) : (
-                    <>
-                      <Send /> Send <ChevronDown className="opacity-60" />
-                    </>
-                  )}
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuLabel className="text-xs font-normal text-zinc-400">Original recording</DropdownMenuLabel>
-                {SHARES.map((s) => (
-                  <DropdownMenuItem key={s.dest} onSelect={() => tellRecorder(`share:${rec.id}:${s.dest}`)}>
-                    {s.label}
-                  </DropdownMenuItem>
-                ))}
-                {canUse(me, "editor") && (
-                  <DropdownMenuItem onSelect={() => void sendToEditor()}>
-                    <Clapperboard /> Send to Editor
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuSeparator />
-                {streams && (
-                  <DropdownMenuItem onSelect={() => tellRecorder(`streams:${rec.id}`)}>
-                    <Layers /> Save the streams…
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuItem onSelect={() => tellRecorder(`reveal:${rec.id}`)}>
-                  <FolderOpen /> Show in Finder
+              {toEditor !== null && (
+                <span className="flex items-center gap-1.5 text-sm">
+                  <Loader2 className="size-4 animate-spin" /> Sending to Editor {toEditor}%
+                </span>
+              )}
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="Throw this recording away"
+                title="Throw this recording away (to the Trash)"
+                className="hover:bg-red-950/60 hover:text-red-300"
+                onClick={async () => {
+                  if (await throwAwayRecording(rec)) setLeaving(true);
+                }}
+              >
+                <Trash2 />
+              </Button>
+            </>
+          }
+          original={
+            <>
+              {enabled.map((s) => (
+                <DropdownMenuItem disabled={toEditor !== null} key={s.dest} onSelect={() => tellRecorder(`share:${rec.id}:${s.dest}`)}>
+                  {s.label}
                 </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+              ))}
+              {canEdit && (
+                <DropdownMenuItem disabled={toEditor !== null} onSelect={() => void sendToEditor()}>
+                  <Clapperboard /> Send to Editor
+                </DropdownMenuItem>
+              )}
+              {(enabled.length > 0 || canEdit) && <DropdownMenuSeparator />}
+              {streams && (
+                <DropdownMenuItem onSelect={() => tellRecorder(`streams:${rec.id}`)}>
+                  <Layers /> Save the streams…
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onSelect={() => tellRecorder(`reveal:${rec.id}`)}>
+                <FolderOpen /> Show in Finder
+              </DropdownMenuItem>
             </>
           }
         />

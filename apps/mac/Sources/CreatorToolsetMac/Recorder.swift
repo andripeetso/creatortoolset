@@ -28,6 +28,17 @@ struct ScreenEvents: Codable {
     var scale: Double?            // the recording's pixels per point: the real pointer's size in the picture
     var cursors: [[Double]]?      // each system cursor seen, saved as cursor-<i>.png: [width, height, hot x, hot y] in points
     var cursorAt: [[Double]]?     // [t, i]: from t on the pointer looked like cursors[i]
+
+    /// Keep the last location in each 60 Hz frame. A mouse can send hundreds of events a second,
+    /// including its final position just after another move. Never coalesce a press or release.
+    mutating func notePointer(at t: Double, x: Double, y: Double, click: Bool, release: Bool) {
+        let point = [t, x, y]
+        if click { clicks.append(point) }
+        else if release { releases.append(point) }
+        else if let last = moves.last, (last[0] * 60).rounded() == (t * 60).rounded() {
+            moves[moves.count - 1] = point
+        } else { moves.append(point) }
+    }
 }
 
 /// The system cursor (the one macOS shows, over any app) as it changes while a recording runs: each new shape is saved
@@ -240,7 +251,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
     private var offset: CMTime?
     private var pausedAt: CMTime?
     private var last: [ObjectIdentifier: CMTime] = [:]
-    private var lastMove = -1.0
     private var failed: Error?
     /// Each sound track is written in one layout, whatever layout its buffers come in (SoundLayout).
     private var micLayout = SoundLayout(mono: true)
@@ -425,8 +435,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
         let now = CMTime(seconds: time, preferredTimescale: 1_000_000_000)
         queue.async {
             if let shape { self.events.cursors = (self.events.cursors ?? []) + [shape] }
-            // before the first frame: from the start
-            let t = self.offset.map { max(0, ((now - $0).seconds * 1000).rounded() / 1000) } ?? 0
+            // Cursor changes while paused all belong at the resume point, in time order.
+            let t = self.offset.map { max(0, (((self.pausedAt ?? now) - $0).seconds * 1000).rounded() / 1000) } ?? 0
             self.events.cursorAt = (self.events.cursorAt ?? []) + [[t, Double(index)]]
         }
     }
@@ -436,13 +446,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
     func note(x: Double, y: Double, click: Bool, release: Bool = false, at time: TimeInterval? = nil) {
         let now = time.map { CMTime(seconds: $0, preferredTimescale: 1_000_000_000) } ?? hostNow()
         queue.async {
-            guard self.pausedAt == nil, let offset = self.offset else { return }
-            let t = ((now - offset).seconds * 1000).rounded() / 1000
-            guard t >= 0 else { return }
-            if click { self.events.clicks.append([t, x, y]) }
-            else if release { self.events.releases.append([t, x, y]) }
-            // Note: moves at most 30 a second (an hour ≈ 3 MB); Review interpolates between them
-            else if t - self.lastMove >= 1.0 / 30 { self.events.moves.append([t, x, y]); self.lastMove = t }
+            guard self.pausedAt == nil else { return }
+            // The initial sample can arrive before the first picture. Keep it even if the mouse never moves.
+            let t = self.offset.map { ((now - $0).seconds * 1000).rounded() / 1000 } ?? 0
+            guard time == nil || (self.offset != nil && t >= 0) else { return }
+            self.events.notePointer(at: max(0, t), x: x, y: y, click: click, release: release)
         }
     }
 
@@ -919,7 +927,9 @@ final class Recorder: ObservableObject {
             onWidthChange: { capture.setPointScale(pointsWide: $0) }
         )
         let handle = { [weak self] (event: NSEvent) in
-            let p = sample(NSEvent.mouseLocation, event.timestamp, event.type != .mouseMoved)
+            // The live pointer may already be several frames ahead when the main thread delivers the event.
+            let location = event.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation
+            let p = sample(location, event.timestamp, event.type != .mouseMoved)
             let own = self?.ownWindows() ?? []
             capture.note(x: p.x, y: p.y, click: logsClick(event.type, on: event.window, own: own),
                          release: logsRelease(event.type, on: event.window, own: own), at: event.timestamp)
@@ -932,6 +942,8 @@ final class Recorder: ObservableObject {
         if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { handle($0); return $0 }) { monitors.append(local) }
         let start = normalizedPointer(NSEvent.mouseLocation, display: rect, mainHeight: CGDisplayBounds(CGMainDisplayID()).height)
         capture.note(x: start.x, y: start.y, click: false)   // where it starts
+        let now = hostNow().seconds
+        if let seen = cursors.look(at: now) { capture.noteCursor(seen.index, shape: seen.shape, at: now) }
     }
 
     func togglePause() {

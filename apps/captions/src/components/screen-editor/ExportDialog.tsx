@@ -8,7 +8,7 @@ import { heardTracks } from "@/lib/screen-sound";
 import { outputSize, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
 
 type Size = { width: number; height: number };
-type Way = { label: string; title?: string; primary?: boolean; run: () => void };
+type Way = { label: string; title?: string; run: () => void };
 /**
  * Export's own settings, kept for the next export (not in the look). `short`: pixels on the frame's short side, the
  * frame keeping the shape set above the picture. `size`: a Custom resolution, width and height each as typed; the
@@ -128,13 +128,13 @@ function NumberField({ value, onCommit, label, disabled, className }: { value: n
 
 /**
  * Export's render settings, laid out like an editor's render panel: the video (format, resolution, frame rate,
- * quality) and the sound, then what goes in and about how big the file gets. `ways` are where it goes (the caller's
- * actions); the primary one is the main button. `clear`: no background, so the one way out is the see-through video,
+ * quality) and the sound, then what goes in and about how big the file gets. `way` is the chosen destination.
+ * `clear`: no background, so the one way out is the see-through video,
  * at 1080p. `src` is the recording's own size: the frame's shape comes from it and the look.
  */
 export function ExportDialog({
-  open,
-  onOpenChange,
+  onClose,
+  returnFocus,
   name,
   look,
   events,
@@ -146,11 +146,11 @@ export function ExportDialog({
   length,
   whole,
   clear,
-  ways,
+  way,
   destination,
 }: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  onClose: () => void;
+  returnFocus: () => void;
   name: string;
   look: ScreenLook;
   events: Pick<ScreenEvents, "audio">;
@@ -164,7 +164,7 @@ export function ExportDialog({
   length: number;
   whole: number;
   clear: boolean;
-  ways: Way[];
+  way: Way;
   /** Workspace name targeted by Send/Upload actions (shown when the account has multiple workspaces). */
   destination?: string;
 }) {
@@ -205,14 +205,16 @@ export function ExportDialog({
     ...(hasCamera ? [separate ? "camera as its own file" : `camera ${CAMERA_NAMES[look.camera?.layout ?? "bubble"]}`] : []),
     ...(clear ? [] : [separate ? `two files, the first up to about ${mb} MB` : `up to about ${mb} MB`]),
   ];
-  const sorted = [...ways].sort((a, b) => Number(!!a.primary) - Number(!!b.primary));
-
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="border-zinc-800 bg-zinc-950 text-zinc-200 sm:max-w-2xl">
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogContent
+        className="max-h-[90dvh] overflow-y-auto border-zinc-800 bg-zinc-950 text-zinc-200 sm:max-w-2xl"
+        onCloseAutoFocus={(e) => { e.preventDefault(); returnFocus(); }}
+      >
         <DialogHeader>
-          <DialogTitle>Export video</DialogTitle>
-          <DialogDescription className="truncate text-zinc-400">{name}</DialogDescription>
+          <DialogTitle>{way.label}</DialogTitle>
+          <DialogDescription className="truncate text-zinc-400">{name}{destination && ` · ${destination}`}</DialogDescription>
+          {way.title && <p className="text-xs text-zinc-400">{way.title}</p>}
         </DialogHeader>
 
         <section className="space-y-2.5">
@@ -336,24 +338,9 @@ export function ExportDialog({
         </section>
 
         <p className="text-[11px] tabular-nums text-zinc-500">{summary.join(" · ")}</p>
-        {destination && !clear && sorted.length > 1 && (
-          <p className="text-xs text-zinc-400">
-            Send &amp; Upload go to <span className="font-medium text-zinc-200">{destination}</span>
-          </p>
-        )}
-
-        <DialogFooter className="gap-2 sm:flex-wrap sm:justify-end">
-          {sorted.map((w) => (
-            <Button
-              key={w.label}
-              title={w.title}
-              variant={w.primary ? "default" : "outline"}
-              onClick={w.run}
-              className={cn(w.primary && "bg-violet-600 text-white hover:bg-violet-500")}
-            >
-              {w.label}
-            </Button>
-          ))}
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button onClick={way.run} className="bg-violet-600 text-white hover:bg-violet-500">{way.label}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, shadowOf, smoothPointer, sideRects, trimOf, keptParts, keptBefore, piecesOf, togglePiece, joinAt, type ScreenEvents, type ScreenLook } from "./screen-recording";
+import { cursorAt, deadEdges, drags, cameraCut, cameraPlace, splitLook, faceFollower, zoomFloor, zoomView, alphaFileName, alphaPacking, autoZooms, backgroundStops, bubbleRect, defaultCamera, defaultLook, drawFrame, layout, normalizeLook, opaqueLook, outputSize, pointerAt, pointerPath, pointerPress, trackingOf, shadowOf, smoothPointer, sideRects, trimOf, keptParts, keptBefore, piecesOf, togglePiece, joinAt, type ScreenEvents, type ScreenLook } from "./screen-recording";
 
 const events: ScreenEvents = {
   v: 1,
@@ -202,11 +202,82 @@ describe("screen recording", () => {
     expect(drawnAt(look, ev, 4.2, 0.5, 0.5)).toEqual(drawnAt(look, ev, 0, 0.5, 0.5));
   });
 
-  it("holds a zoomed view still while the presses land in it and moves on for one that would not", () => {
+  it("follows a long drag through release, holds on small moves and ignores trips outside the window", () => {
+    const moves: ScreenEvents["moves"] = [[0, 0.2, 0.5], [3, 0.21, 0.51], [4, 0.2, 0.5]];
+    for (let i = 1; i < 240; i++) moves.push([4 + i / 60, 0.2 + 0.6 * i / 240, 0.5]);
+    moves.push([8.4, -0.5, 0.2]);
+    const ev: ScreenEvents = { ...one, clicks: [[2, 0.2, 0.5]], moves, releases: [[8, 0.81, 0.5]] };
+    const path = pointerPath(ev);
+    const look = defaultLook(ev, 12);
+    expect(trackingOf(look)).toBe("pointer");
+    expect(look.zooms[0].end).toBe(10.5);
+    expect(pointerAt(path, 8)?.x).toBe(0.81);
+    const view = (t: number, size = 1920) => layout(look, path, t, 2000, 1000, size, size / 2, null, ev.clicks).src;
+    expect(view(3.8)).toEqual(view(2.8));
+    expect(view(6).x).toBeGreaterThan(view(4).x);
+    expect(view(8.9).x).toBeCloseTo(view(9.4).x);
+    for (let i = 0; i <= 240; i++) {
+      const t = 4 + i / 60;
+      const point = pointerAt(path, t)!;
+      const crop = view(t);
+      expect((point.x * 2000 - crop.x) / crop.w).toBeGreaterThan(0.1);
+      expect((point.x * 2000 - crop.x) / crop.w).toBeLessThan(0.9);
+    }
+    // Seek backwards and change output resolution. Framing is independent of playback history and canvas size.
+    expect(view(5.75, 3840)).toEqual(view(5.75));
+    const fixed = { ...look, zooms: [{ ...look.zooms[0], tracking: "fixed" as const }] };
+    const saved = normalizeLook(JSON.parse(JSON.stringify(fixed)), ev, 12);
+    expect(trackingOf(saved, saved.zooms[0])).toBe("fixed");
+    expect(layout(saved, path, 8, 2000, 1000, 1920, 960, null, ev.clicks).src.x).toBe(0);
+  });
+
+  it.each(["source", "9:16"] as const)("keeps a fast sweep and its click on screen in %s", (shape) => {
+    const moves: ScreenEvents["moves"] = Array.from({ length: 300 }, (_, i) => {
+      const k = Math.max(0, Math.min(1, (i - 174) / 6));
+      return [i / 60, 0.05 + 0.9 * Math.sin(k * Math.PI / 2) ** 2, 0.5];
+    });
+    const ev: ScreenEvents = { ...one, moves, clicks: [[1, 0.05, 0.5], [3, 0.95, 0.5]], releases: [[1.1, 0.05, 0.5], [3.15, 0.95, 0.5]] };
+    const path = pointerPath(ev);
+    const look = { ...defaultLook(ev, 6), shape, fill: shape === "9:16" };
+    const out = outputSize(shape, 1920, 1080, 1080);
+    for (let frame = 150; frame <= 210; frame++) {
+      const t = frame / 60;
+      const point = smoothPointer(path, t, look.smooth, ev.clicks, ev.releases)!;
+      const crop = layout(look, path, t, 1920, 1080, out.width, out.height, null, ev.clicks, point).src;
+      expect(point.x * 1920).toBeGreaterThan(crop.x);
+      expect(point.x * 1920).toBeLessThan(crop.x + crop.w);
+      expect(point.x).toBeLessThanOrEqual(0.950001);
+      if (frame === 180) expect(point.x).toBeCloseTo(0.95, 5);
+    }
+  });
+
+  it("pans before a distant click in a sparse log, and can change the zoom transition time", () => {
+    const ev: ScreenEvents = { ...one, clicks: [[2, 0.1, 0.4], [5, 0.9, 0.4]] };
+    const look = { ...defaultLook(ev, 10), zoomFit: "inside" as const };
+    const path = pointerPath(ev);
+    const view = (t: number, zoomDuration = 1) => layout({ ...look, zoomDuration }, path, t, 2000, 1000, 1920, 960, null, ev.clicks).src;
+    expect(view(1.8, 0.25).w).toBeLessThan(view(1.8).w);
+    expect(view(4.8).x).toBeGreaterThan(view(4).x);
+    expect(view(5).x + view(5).w).toBeGreaterThan(1800);
+    expect(trackingOf(normalizeLook({ follow: true }, ev, 10))).toBe("clicks");
+    expect(trackingOf(normalizeLook({ follow: false }, ev, 10))).toBe("fixed");
+  });
+
+  it("keeps the pointer visible on a stationary press and eases back after the button comes up", () => {
+    const at = (t: number) => pointerPress(t, [[3, 0.5, 0.5]], [[7, 0.5, 0.5]]);
+    expect(at(1).scale).toBe(1);
+    expect(at(3).idle).toBe(0);
+    expect(at(3.03).scale).toBeGreaterThan(at(3.1).scale);
+    expect(at(6.5)).toEqual({ scale: 0.85, idle: 0 });
+    expect(at(7.1).scale).toBeGreaterThan(at(7).scale);
+    expect(at(8)).toEqual({ scale: 1, idle: 1 });
+  });
+
+  it("in click mode holds a zoomed view still while the presses land in it and moves on for one that would not", () => {
     // the pointer wanders all over between the presses
     const wander: [number, number, number][] = Array.from({ length: 400 }, (_, i) => [i / 20, 0.5 + 0.45 * Math.sin(i / 7), 0.5 + 0.45 * Math.cos(i / 11)]);
     const ev: ScreenEvents = { v: 1, width: 2000, height: 1000, moves: wander, clicks: [[2, 0.2, 0.3], [4, 0.3, 0.2], [6, 0.25, 0.35], [10, 0.8, 0.7], [11, 0.75, 0.8], [13, 0.85, 0.75]] };
-    const look = { ...defaultLook(ev, 30), zoomFit: "inside" as const };
+    const look = { ...defaultLook(ev, 30), follow: true, zoomFit: "inside" as const };
     expect(look.zooms).toHaveLength(1);
     const view = (t: number) => layout(look, pointerPath(ev), t, 2000, 1000, 1920, 960, null, ev.clicks).src;
     // the three presses top left are one view: nothing moves between them, wherever the pointer goes
@@ -227,7 +298,7 @@ describe("screen recording", () => {
     }
     // a move cut short by the next one carries on without a jump: presses in opposite corners half a second apart
     const quick: ScreenEvents = { ...ev, moves: [], clicks: [[2, 0.2, 0.2], [2.5, 0.8, 0.8], [3, 0.2, 0.2], [3.5, 0.8, 0.8]] };
-    const hurried = { ...defaultLook(quick, 30), zoomFit: "inside" as const };
+    const hurried = { ...defaultLook(quick, 30), follow: true, zoomFit: "inside" as const };
     let was = drawnAt(hurried, quick, 1, 0.5, 0.5);
     const speeds = [0];
     for (let t = 1 + 1 / 120; t < 8; t += 1 / 120) {
@@ -276,6 +347,18 @@ describe("screen recording", () => {
     expect(outputSize("source", 3024, 1964, 1080)).toEqual({ width: 1662, height: 1080 });
     expect(outputSize("16:9", 0, 0, 2160)).toEqual({ width: 3840, height: 2160 });
     expect(outputSize("9:16", 3840, 2160, 720)).toEqual({ width: 720, height: 1280 });
+  });
+
+  it("can shrink or hide the camera bubble with the zoom and returns it to the same corner", () => {
+    const look = defaultLook(one, 6);
+    const cam = { ...defaultCamera(), zoomSize: 0.5 };
+    const at = (t: number) => cameraPlace(look, cam, 2000, 1000, 2, t)!.r;
+    expect(at(3).w).toBe(120);
+    expect(at(3).x + at(3).w).toBe(at(0).x + at(0).w);
+    expect(at(1.6).w).toBeGreaterThan(at(3).w);
+    expect(at(1.6).w).toBeLessThan(at(0).w);
+    expect(at(5)).toEqual(at(0));
+    expect(cameraPlace(look, { ...cam, zoomSize: 0 }, 2000, 1000, 2, 3)).toBeNull();
   });
 
   it("places the camera bubble in each corner with a 4% margin", () => {

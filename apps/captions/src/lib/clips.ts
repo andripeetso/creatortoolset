@@ -356,6 +356,7 @@ export const uploadClip = (
   name: string,
   mime: string,
   onProgress: (pct: number) => void,
+  opts: { workspace?: string; signal?: AbortSignal } = {},
 ) =>
   chunkedUpload<ClipSession>(
     "/api/clips",
@@ -363,5 +364,9 @@ export const uploadClip = (
     file,
     { name, mime },
     onProgress,
+    undefined,
+    opts.signal,
+    undefined,
+    opts.workspace ? { "X-CT-Workspace": opts.workspace } : undefined,
   );
 

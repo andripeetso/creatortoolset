@@ -4,8 +4,55 @@ import { createRoot } from "react-dom/client";
 import { expect, it } from "vitest";
 import { useScreenExport } from "@/lib/screen-export-jobs";
 import { ScreenRecordingEditor } from "./ScreenRecordingEditor";
+import { DropdownMenuItem } from "./ui/dropdown-menu";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+it("offers the edit and originals under one Export button, then confirms only the chosen destination", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const slot = document.body.appendChild(document.createElement("header"));
+  const root = createRoot(host);
+  const meta = { name: "Demo", duration: 6, width: 640, height: 360 };
+  try {
+    await act(async () => root.render(
+      <ScreenRecordingEditor embedded barSlot={slot} href="/record/demo" meta={meta}
+        actions={[
+          { label: "Export as a file", primary: true, run: async () => {} },
+          { label: "Send to Review", title: "Also in the Media Library.", run: async () => {} },
+        ]}
+        original={<DropdownMenuItem>Save the streams…</DropdownMenuItem>}
+        destination="Tiny Acrobatics"
+        source={{
+          name: meta.name, url: "blob:recording", cameraUrl: null, saveLook() {},
+          load: async () => ({
+            events: { ...meta, v: 1, moves: [], clicks: [], dead: { inset: [0, 0, 0, 0], radius: 0 } },
+            look: null,
+          }),
+        }}
+      />,
+    ));
+    expect(slot.querySelectorAll("button")).toHaveLength(1);
+    const button = slot.querySelector("button")!;
+    await act(async () => { button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(items.map((el) => el.textContent?.trim())).toEqual(["Export as a file…", "Send to Review…", "Original recording"]);
+    await act(async () => items[1].click());
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Tiny Acrobatics");
+    expect(dialog.textContent).toContain("Also in the Media Library");
+    expect(dialog.textContent).not.toContain("Export as a file");
+    expect(dialog.querySelector("h2")?.textContent).toBe("Send to Review");
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    const cancel = Array.from(dialog.querySelectorAll("button")).find((b) => b.textContent === "Cancel")!;
+    await act(async () => cancel.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.style.pointerEvents).not.toBe("none");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    slot.remove();
+  }
+});
 
 it("keeps a failed recording export below the Mac toolbar and lets the user dismiss it", async () => {
   const slot = document.createElement("header");

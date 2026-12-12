@@ -1,4 +1,4 @@
-import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, type PointerEvent as ReactPointerEvent } from "react";
 import { AudioLines, Crosshair, Image as ImageIcon, MousePointer2, Plus, Trash2, Video, X, ZoomIn } from "lucide-react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { cn } from "@/lib/utils";
@@ -10,10 +10,12 @@ import {
   naturalSplit,
   outputSize,
   shadowOf,
+  trackingOf,
   zoomView,
   type CameraLook,
   type ScreenEvents,
   type ScreenLook,
+  type Tracking,
   type Zoom,
 } from "@/lib/screen-recording";
 import { clock, zoomSlot } from "@/lib/screen-timeline";
@@ -107,7 +109,7 @@ export function Inspector({
           ) : (
             <BackgroundTab look={look} initial={initial} change={change} canClear={canClear} sideCamera={hasCamera && look.camera?.layout === "side"} />
           ))}
-        {shown === "pointer" && <PointerTab look={look} initial={initial} change={change} />}
+        {shown === "pointer" && <PointerTab look={look} initial={initial} change={change} hasCursors={!!events.cursors?.length} />}
         {shown === "zoom" && (
           <ZoomTab look={look} change={change} events={events} duration={duration} picked={picked} onPick={onPick} player={player} aim={aim} floor={floor} />
         )}
@@ -221,7 +223,7 @@ function BackgroundTab({ look, initial, change, canClear, sideCamera }: TabProps
   );
 }
 
-function PointerTab({ look, initial, change }: TabProps) {
+function PointerTab({ look, initial, change, hasCursors }: TabProps & { hasCursors: boolean }) {
   return (
     <Group>
       <SwitchRow label="Show the pointer" checked={!look.pointerHidden} onChange={(on) => change({ pointerHidden: !on })} />
@@ -229,7 +231,9 @@ function PointerTab({ look, initial, change }: TabProps) {
         <>
           <SliderRow label="Size" value={look.pointer} min={0.8} max={3} step={0.1} format={(v) => `${v.toFixed(1)}×`} initial={initial.pointer} onChange={(pointer) => change({ pointer })} />
           <SliderRow label="Smooth movement" value={look.smooth} min={0} max={0.8} step={0.01} format={pct} initial={initial.smooth} onChange={(smooth) => change({ smooth })} />
+          {hasCursors && <SwitchRow label="Always use the arrow" checked={!!look.arrowOnly} onChange={(arrowOnly) => change({ arrowOnly })} />}
           <SwitchRow label="Hide when it stays still" checked={look.hideIdle} onChange={(hideIdle) => change({ hideIdle })} />
+          {look.hideIdle && <SliderRow label="Hide after" value={look.idleDelay ?? 2} min={0.5} max={8} step={0.5} format={(s) => `${s} s`} initial={initial.idleDelay} onChange={(idleDelay) => change({ idleDelay })} />}
         </>
       )}
       <SwitchRow label="Ring on clicks" checked={look.clickRings} onChange={(clickRings) => change({ clickRings })} />
@@ -265,7 +269,28 @@ function ZoomTab({
   const depth = (z: Zoom) => Math.max(z.scale, least);
   const setZoom = (patch: Partial<Zoom>) => change({ zooms: look.zooms.map((z, i) => (i === picked ? { ...z, ...patch } : z)) });
   // where the clicks were or, with none, where the pointer was at work (lib/screen-recording.ts autoZooms)
-  const laidOut = autoZooms(events, duration, zoom?.scale ?? look.zooms[0]?.scale);
+  const scale = look.zooms[0]?.scale;
+  const laidOut = useMemo(() => autoZooms(events, duration, scale), [events, duration, scale]);
+  const hasPointer = !!(events.moves.length || events.clicks.length);
+  const tracking = (value: Tracking, onChange: (mode: Tracking) => void) => hasPointer && (
+    <div className="space-y-2">
+      <p className="text-xs text-zinc-400">Tracking</p>
+      <Segmented<Tracking>
+        label="Tracking"
+        value={value === "clicks" && !events.clicks.length ? "fixed" : value}
+        options={[
+          { id: "pointer", label: "Pointer", title: "Pan as the pointer approaches the edge, including during drags" },
+          ...(events.clicks.length ? [{ id: "clicks" as const, label: "Clicks", title: "Hold the view until a click would fall outside it" }] : []),
+          { id: "fixed", label: "Fixed", title: "Stay where you aim the zoom" },
+        ]}
+        onChange={onChange}
+      />
+    </div>
+  );
+  const trackAll = (mode: Tracking) => change({
+    follow: mode === "pointer" ? "pointer" : mode === "clicks",
+    zooms: look.zooms.map((z) => ({ ...z, tracking: undefined })),
+  });
   const add = () => {
     const slot = zoomSlot(look.zooms, player.time(), duration, "start");
     if (!slot) return;
@@ -291,20 +316,25 @@ function ZoomTab({
           {least < 4 && (
             <SliderRow label="Depth" value={depth(zoom)} min={least} max={4} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(scale) => setZoom({ scale })} />
           )}
-          <AimPad look={look} zoom={zoom} player={player} onAim={(x, y) => setZoom({ x, y })} />
+          {tracking(trackingOf(look, zoom), (mode) => setZoom({ tracking: mode }))}
+          <AimPad look={look} zoom={zoom} player={player} fixed={!hasPointer || trackingOf(look, zoom) === "fixed"} onAim={(x, y) => setZoom({ x, y, tracking: "fixed" })} />
           {(events.moves.length > 0 || events.clicks.length > 0) && (
             <PanelButton
               onClick={() => {
                 const at = aim(player.time());
-                setZoom({ x: at.x, y: at.y });
+                setZoom({ x: at.x, y: at.y, tracking: "fixed" });
               }}
               title="Look where the pointer is at the playhead"
             >
-              <Crosshair /> Aim at the pointer
+              <Crosshair /> Fix on the pointer here
             </PanelButton>
           )}
         </Group>
-        <EveryZoom look={look} change={change} clicks={events.clicks.length > 0} />
+        <EveryZoom look={look} change={change}>
+          {hasPointer && look.zooms.length > 1 && (
+            <PanelButton onClick={() => trackAll(trackingOf(look, zoom))}>Use this tracking for every zoom</PanelButton>
+          )}
+        </EveryZoom>
         <Group>
           {look.zooms.length > 1 && (
             <PanelButton onClick={() => change({ zooms: look.zooms.map((z) => ({ ...z, scale: zoom.scale })) })}>
@@ -345,7 +375,7 @@ function ZoomTab({
       </Group>
       {look.zooms.length > 0 && (
         <>
-          <EveryZoom look={look} change={change} clicks={events.clicks.length > 0} />
+          <EveryZoom look={look} change={change}>{tracking(trackingOf(look), trackAll)}</EveryZoom>
           <Group title="Zooms">
             <PanelButton
               tone="danger"
@@ -383,16 +413,15 @@ function ZoomTab({
  * sits in. The window can only grow where the whole recording is shown; up to the padding only where the frame has
  * space beside the window (another shape than the recording's).
  */
-function EveryZoom({ look, change, clicks }: { look: ScreenLook; change: (patch: Partial<ScreenLook>) => void; clicks: boolean }) {
+function EveryZoom({ look, change, children }: { look: ScreenLook; change: (patch: Partial<ScreenLook>) => void; children: React.ReactNode }) {
   // a split fills its part of the frame like a filled frame does (splitLook)
   const filled = (look.fill || look.camera?.layout === "split") && look.shape !== "source";
   const room = look.shape !== "source";
   const fit = look.zoomFit === "frame" ? "frame" : look.zoomFit === "space" && room ? "space" : "inside";
-  if (!clicks && filled) return null; // nothing here would change anything
   return (
     <Group title="Every zoom">
-      {/* only where there are clicks for the view to move to */}
-      {clicks && <SwitchRow label="Move to clicks outside the view" checked={look.follow} onChange={(follow) => change({ follow })} />}
+      {children}
+      <SliderRow label="Zoom in and out" value={look.zoomDuration ?? 1} min={0.25} max={1.5} step={0.05} format={(s) => `${s.toFixed(2)} s`} initial={1} onChange={(zoomDuration) => change({ zoomDuration })} />
       {!filled && (
         <div className="space-y-2">
           <p className="text-xs text-zinc-400">While zoomed, the window</p>
@@ -417,7 +446,7 @@ function EveryZoom({ look, change, clicks }: { look: ScreenLook; change: (patch:
  * Where a zoom looks: the recording's frame, small, with a box around the part the zoom shows. Drag the box, or
  * press anywhere, to aim it.
  */
-function AimPad({ look, zoom, player, onAim }: { look: ScreenLook; zoom: Zoom; player: Player; onAim: (x: number, y: number) => void }) {
+function AimPad({ look, zoom, player, fixed, onAim }: { look: ScreenLook; zoom: Zoom; player: Player; fixed: boolean; onAim: (x: number, y: number) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const ratio = player.ratio() || 16 / 9;
 
@@ -464,17 +493,17 @@ function AimPad({ look, zoom, player, onAim }: { look: ScreenLook; zoom: Zoom; p
 
   return (
     <div className="space-y-2">
-      <div className="text-xs text-zinc-400">Target</div>
+      <div className="text-xs text-zinc-400">{fixed ? "Target" : "Click to set a fixed target"}</div>
       <div
         onPointerDown={press}
         className="relative cursor-crosshair touch-none overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900"
         style={{ aspectRatio: `${ratio}`, maxHeight: 220 }}
       >
         <canvas ref={canvas} width={560} height={Math.round(560 / ratio)} className="h-full w-full opacity-70" />
-        <div
+        {fixed && <div
           className="pointer-events-none absolute rounded-sm border-2 border-violet-400 bg-violet-400/15 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]"
           style={{ left: `${view.x * 100}%`, top: `${view.y * 100}%`, width: `${view.w * 100}%`, height: `${view.h * 100}%` }}
-        />
+        />}
       </div>
     </div>
   );
@@ -586,6 +615,7 @@ function CameraTab({
         {cam.layout === "bubble" && (
           <>
             <SliderRow label="Size" value={cam.size} min={0.12} max={0.4} step={0.01} format={pct} initial={defaultCamera().size} onChange={(size) => set({ size })} />
+            <SliderRow label="Size while zoomed" value={cam.zoomSize ?? 1} min={0} max={1} step={0.05} format={(v) => v === 0 ? "Hidden" : `${pct(v)}%`} initial={1} onChange={(zoomSize) => set({ zoomSize })} />
             <div className="flex items-center justify-between text-xs text-zinc-400">
               Corner
               <div role="radiogroup" aria-label="The bubble's corner" className="grid grid-cols-2 gap-1">
