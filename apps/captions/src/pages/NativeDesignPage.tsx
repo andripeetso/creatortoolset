@@ -6,7 +6,7 @@ import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
 import { nativeScript, type NativeScript } from "@/lib/design/native-script";
-import { copyForConversion, getDesign, saveDesign } from "@/lib/designs";
+import { copyForConversion, DesignChanged, getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
 import { closeNativeDesigner, designerFonts, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerViewport } from "@/lib/native-designer";
@@ -51,6 +51,7 @@ export function DesignGate({ id, page, onDone, copy }: { id: string; page: () =>
   const editable = canChange(useMe(), "design");
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [changed, setChanged] = useState(false);
   const [where, setWhere] = useState<"asking" | "native" | "older" | "page">(() => (editable && hasNativeDesigner() ? "asking" : "page"));
   useEffect(() => {
     let gone = false;
@@ -81,7 +82,17 @@ export function DesignGate({ id, page, onDone, copy }: { id: string; page: () =>
     );
   }
   if (onDone && !design.native) return page();
-  if (where === "native") return <NativeDesignPage design={design} copy={copy} onDone={onDone} onOld={() => setWhere("page")} />;
+  if (where === "native") return (
+    <NativeDesignPage
+      key={design.updatedAt}
+      design={design}
+      copy={copy}
+      onDone={onDone}
+      onOld={() => setWhere("page")}
+      changed={changed}
+      onChanged={(latest) => { setChanged(true); setDesign(latest); }}
+    />
+  );
   return design.native ? <NativeFrames design={design} onDone={onDone} older={where === "older"} /> : page();
 }
 
@@ -117,7 +128,14 @@ function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () =
  * A design made in the page's own designer is converted the first time, for good, so the person is asked first and
  * shown what will not carry over; `onOld` opens it as before instead.
  */
-function NativeDesignPage({ design: first, onOld, onDone, copy }: { design: Design; onOld: () => void; onDone?: () => void; copy?: CopyNavigation }) {
+function NativeDesignPage({ design: first, onOld, onDone, copy, changed, onChanged }: {
+  design: Design;
+  changed: boolean;
+  onChanged: (latest: Design) => void;
+  onOld: () => void;
+  onDone?: () => void;
+  copy?: CopyNavigation;
+}) {
   const [design, setDesign] = useState(first);
   const [naming, setNaming] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
@@ -128,7 +146,7 @@ function NativeDesignPage({ design: first, onOld, onDone, copy }: { design: Desi
   /** The commands that rebuild a design the Designer never had (null: it has one; undefined: being worked out). */
   const [script, setScript] = useState<NativeScript | null | undefined>(first.native ? null : undefined);
   // Approval follows only the newly created copy, at the version the user just reviewed.
-  const [agreed, setAgreed] = useState(copy?.approvedAt === first.updatedAt);
+  const [agreed, setAgreed] = useState(!changed && copy?.approvedAt === first.updatedAt);
   const [copying, setCopying] = useState(false);
   const copyingFor = useRef<Design | null>(null);
   useEffect(() => () => { copyingFor.current = null; }, [first]);
@@ -141,7 +159,9 @@ function NativeDesignPage({ design: first, onOld, onDone, copy }: { design: Desi
       const created = await copyForConversion(first.id, first.updatedAt);
       if (copyingFor.current === first) copy.open(created);
     } catch (e) {
-      if (copyingFor.current === first) setError(message(e));
+      if (copyingFor.current !== first) return;
+      if (e instanceof DesignChanged) onChanged(e.design);
+      else setError(message(e));
     } finally {
       if (copyingFor.current === first) {
         copyingFor.current = null;
@@ -297,7 +317,7 @@ function NativeDesignPage({ design: first, onOld, onDone, copy }: { design: Desi
     return () => void (gone = true);
   }, [first]);
   /** Converting is for good: asked first, unless there is nothing on it to convert. */
-  const asks = !!script && !agreed && (script.notes.length > 0 || (first.from && "session" in first.from) || first.pages.some((p) => p.layers.length > 0));
+  const asks = !!script && !agreed && (changed || script.notes.length > 0 || (first.from && "session" in first.from) || first.pages.some((p) => p.layers.length > 0));
   const ready = script !== undefined && !asks;
 
   // Opens the design in the Designer; leaving saves what is not saved yet, with its frames' pictures, and closes it.
@@ -489,6 +509,7 @@ function NativeDesignPage({ design: first, onOld, onDone, copy }: { design: Desi
           <div className="flex max-w-lg flex-col gap-3 px-6 text-sm">
             <p className="font-medium">Open this design in the new Designer?</p>
             <p className="text-zinc-500">Converting replaces this design permanently. Convert a copy to keep the original editable and preserve its links to Workshop.</p>
+            {changed && <p role="status">This design changed. Review the latest version before converting.</p>}
             {script.notes.length > 0 && (
               <ul className="list-disc space-y-1 pl-5 text-zinc-500">
                 {script.notes.map((note) => (

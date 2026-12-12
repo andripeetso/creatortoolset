@@ -1,9 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import { completeFrame, designerSlides } from "./lib/designer-document";
-import { framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
+import { designName, framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
 import { CUTOUT_KIND, SPLIT_KIND } from "../contracts/devices";
 import { DESIGN_FONTS, weightsOf } from "../src/lib/design/fonts";
 import { fillRow, fitContents, placeLayers, sizedCopy, type Placed } from "../src/lib/design/resize";
@@ -34,7 +34,7 @@ import { blobs, libraryDb } from "./library/db";
 import { KEEP_PRIVATE } from "./lib/workshop/prompt";
 import { ownedProjects, resolveProjectId } from "./lib/workshop/workspace";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
-import { ownedSession, readDoc } from "./workshop";
+import { ownedSession, readDoc, withWorkshopSession } from "./workshop";
 
 /**
  * Designs (contracts/design.ts): a canvas of frames, each a picture made of layers, that the person's AI designs and
@@ -134,6 +134,19 @@ async function save(given: Design, by?: { by: string; n?: number }): Promise<Des
   const d: Design = by ? { ...rest, writer: by.by, ...(writerFrom !== undefined ? { writerFrom } : {}), ...(by.n !== undefined ? { writerN: by.n } : {}) } : rest;
   await whole(fileOf(d.owner, d.id), JSON.stringify(d));
   return d;
+}
+
+/** Only the count and first metadata write need to wait for other creations on this account. */
+function saveNew(d: Design) {
+  return inTurn(`designs:${d.owner}`, async () => {
+    const files = await readdir(dirOf(d.owner)).catch((e) => {
+      if (e.code === "ENOENT") return [];
+      throw e;
+    });
+    if (files.filter((name) => name.endsWith(".json")).length >= DESIGN_LIMITS.designs)
+      throw new DesignError(`An account holds up to ${DESIGN_LIMITS.designs} designs: delete one first`);
+    return save(d);
+  });
 }
 
 /**
@@ -418,7 +431,21 @@ async function slidesOf(user: AuthVars["user"], session: string, doc: string): P
   if (piece.kind === "notes") throw new DesignError("Notes cannot be turned directly into design frames");
   const slides = piece.blocks.map((b) => ({ id: b.id, words: slideWords(b.text) })).filter((s) => s.words);
   if (!slides.length) throw new DesignError("This piece has no words yet: write its blocks first");
-  return { title: piece.title, slides: slides.slice(0, DESIGN_LIMITS.pages), project: meta!.projectId };
+  return { title: piece.title, slides, project: meta!.projectId };
+}
+
+// Only the original page editor has a frame limit. The native Designer needs the entire
+// piece in Workshop order, including slides that have no matching page yet.
+function workshopVersion(slides: Slide[]) {
+  return createHash("sha256").update(JSON.stringify(slides)).digest("hex");
+}
+
+function workshopSource(slides: Slide[], pages: DesignPage[]) {
+  const byBlock = new Map(pages.map((page) => [page.block, page.id]));
+  return {
+    workshop_version: workshopVersion(slides),
+    slides: slides.map(({ id, words }) => ({ id: byBlock.get(id) ?? `s-${id}`, words })),
+  };
 }
 
 /**
@@ -491,10 +518,11 @@ A frame you are designing or redesigning, design in rounds, never in one pass. A
  * A carousel piece's design: its frames, a plain frame for each slide written since (so that slide can be designed
  * too), and for each slide's frame the slide's words as the piece has them now.
  */
-async function framesForAi(user: AuthVars["user"], d: Design): Promise<{ pages: DesignPage[]; words: (string | undefined)[] }> {
+async function framesForAi(user: AuthVars["user"], d: Design): Promise<{ pages: DesignPage[]; words: (string | undefined)[]; source?: Slide[] }> {
   const piece = pieceOf(d);
   if (!piece) return { pages: d.pages, words: d.pages.map(() => undefined) };
-  const { slides } = await slidesOf(user, piece.session, piece.doc);
+  const { slides: source } = await slidesOf(user, piece.session, piece.doc);
+  const slides = source.slice(0, DESIGN_LIMITS.pages);
   const mine = matched(d.pages, slides);
   const drawn = new Set(mine.map((p) => p.block));
   const fresh = slides.filter((s) => !drawn.has(s.id));
@@ -504,7 +532,7 @@ async function framesForAi(user: AuthVars["user"], d: Design): Promise<{ pages: 
   // the layers lying loose beside the frames come after them, and are never cut off by the frames' limit
   const pages = [...withFrames([...mine.filter((p) => !p.loose), ...more], d.width, d.height).slice(0, DESIGN_LIMITS.pages), ...mine.filter((p) => p.loose)];
   const bySlide = new Map(slides.map((s) => [s.id, s.words]));
-  return { pages, words: pages.map((p) => (p.block ? bySlide.get(p.block) : undefined)) };
+  return { pages, words: pages.map((p) => (p.block ? bySlide.get(p.block) : undefined)), source };
 }
 
 /** A look as an AI that designs meets it: its name, its brief, how many pictures it has, and those pictures as small JPEGs, the ones made and liked first. */
@@ -573,7 +601,7 @@ const toAnalyzer = (animated: string[]) =>
  * made for a video's cards is what it designed in before carousel styles were there, and better than none.
  */
 async function forAi(user: AuthVars["user"], d: Design, lookNamed: string | undefined) {
-  const { pages, words } = await framesForAi(user, d);
+  const { pages, words, source } = await framesForAi(user, d);
   const looks = await looksOf(user, d.owner);
   // a carousel style counts with pictures or with words of the person's: its words are read whole
   const carousels = looks.filter((l) => l.kind === "carousel style" && (l.pictures > 0 || l.brief.trim()));
@@ -584,6 +612,7 @@ async function forAi(user: AuthVars["user"], d: Design, lookNamed: string | unde
     id: d.id,
     name: d.name,
     updatedAt: d.updatedAt,
+    ...(source ? workshopSource(source, pages) : {}),
     // the app's own, then the person's own; and the weights of each that has more than one
     ...(await (async () => {
       const fonts = [...DESIGN_FONTS.map((f) => f.family), ...(await fontsOf(d.owner)).map((f) => f.family)];
@@ -1329,30 +1358,29 @@ designsApp.post("/", (c) =>
     if (!format) throw new DesignError("Pick one of the picture sizes or give custom w and h");
     const width = customW ?? format.w;
     const height = customH ?? format.h;
-    const have = (await readdir(dirOf(user.username)).catch(() => [] as string[])).filter((n) => n.endsWith(".json")).length;
-    if (have >= DESIGN_LIMITS.designs) throw new DesignError(`An account holds up to ${DESIGN_LIMITS.designs} designs: delete one first`);
     const now = Date.now();
     const d: Design = { id: randomUUID(), owner: user.username, name: "Untitled design", kind: format.kind, format: format.id, width, height, pages: [], pictures: [], createdAt: now, updatedAt: now };
-    const named = typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, DESIGN_LIMITS.name) : "";
+    const named = typeof b.name === "string" ? designName(b.name) : "";
     let sourceSlides: Slide[] | undefined;
     if (typeof b.session === "string" && typeof b.doc === "string") {
       const { title, slides, project } = await slidesOf(user, b.session, b.doc);
       if (b.withSlideWords === true) sourceSlides = slides;
-      d.name = named || title.slice(0, DESIGN_LIMITS.name) || d.name;
+      d.name = named || designName(title) || d.name;
       d.from = { session: b.session, doc: b.doc };
       // its script's project
       if (project) d.project = project;
-      d.pages = plainPages(slides.map((s) => s.words), d.width, d.height, slides.map((s) => s.id));
+      const initial = slides.slice(0, DESIGN_LIMITS.pages);
+      d.pages = plainPages(initial.map((s) => s.words), d.width, d.height, initial.map((s) => s.id));
     } else if (typeof b.version === "string" && typeof b.t === "number" && Number.isFinite(b.t) && b.t >= 0) {
       const { frame, title: videoTitle } = await videoFrame(user.username, b.version, b.t, b.wait === true ? FRAME_WAIT_MS : 0);
       const title = typeof b.title === "string" ? b.title : "";
-      d.name = named || (title.trim() || videoTitle).slice(0, DESIGN_LIMITS.name);
+      d.name = named || designName(title.trim() || videoTitle);
       d.from = { version: b.version, t: b.t };
       d.pages = [coverPage(await addPicture(d, frame, "jpg"), title, d.width, d.height)];
     } else if (typeof b.version === "string" && b.t === undefined) {
       const photo = await libraryPhoto(user.username, b.version, b.wait === true ? FRAME_WAIT_MS : 0);
       const title = typeof b.title === "string" ? b.title : "";
-      d.name = named || (title.trim() || photo.title).slice(0, DESIGN_LIMITS.name);
+      d.name = named || designName(title.trim() || photo.title);
       d.from = { version: b.version };
       d.pages = [coverPage(await addPicture(d, photo.bytes, photo.ext), title, d.width, d.height)];
     } else if (b.blank === true) {
@@ -1369,10 +1397,13 @@ designsApp.post("/", (c) =>
     }
     // the brand's styles: those of the project's design changed last
     const brand = d.project ? await projectStyles(user.username, d.project) : undefined;
-    const saved = await save(brand ? { ...d, pages: styled(d.pages, brand), styles: brand } : d);
+    const saved = await saveNew(brand ? { ...d, pages: styled(d.pages, brand), styles: brand } : d).catch(async (error) => {
+      if (d.pictures.length) await rm(picturesOf(d.owner, d.id), { recursive: true, force: true }).catch(() => {});
+      throw error;
+    });
     // A title and its body become separate layers, and the body may be shortened to fit.
     // Return the piece's actual words from the same read that created the frames.
-    return sourceSlides ? { ...saved, slides: sourceSlides.map((slide, i) => ({ id: saved.pages[i]!.id, words: slide.words })) } : saved;
+    return sourceSlides ? { ...saved, ...workshopSource(sourceSlides, saved.pages) } : saved;
   }),
 );
 
@@ -1394,13 +1425,10 @@ designsApp.post("/:id/conversion-copy", (c) =>
       const original = await mine(c);
       if (original.native || original.updatedAt !== since) throw new Changed(original);
       const { owner, from, kind, format, width, height, styles, pictures, look } = original;
-      const have = (await readdir(dirOf(owner))).filter((n) => n.endsWith(".json")).length;
-      if (have >= DESIGN_LIMITS.designs) throw new DesignError("Delete a design before making another copy");
       const id = randomUUID();
       const folder = picturesOf(owner, id);
       const now = Date.now();
-      const suffix = " (copy)";
-      const name = original.name.slice(0, DESIGN_LIMITS.name - suffix.length).trimEnd() + suffix;
+      const name = designName(original.name, " (copy)");
       const project = from && "session" in from ? (await listed(c.get("user"), [original]))[0]?.project : original.project;
       const pages = original.pages.map(({ block: _block, ...page }) => page);
       try {
@@ -1409,7 +1437,7 @@ designsApp.post("/:id/conversion-copy", (c) =>
           if (!PICTURE.test(picture)) throw new DesignError("A picture could not be copied.");
           await copyFile(path.join(picturesOf(owner, original.id), picture), path.join(folder, picture));
         }
-        return await save({ owner, id, name, kind, format, width, height, styles, pictures, look, pages, project, createdAt: now, updatedAt: now });
+        return await saveNew({ owner, id, name, kind, format, width, height, styles, pictures, look, pages, project, createdAt: now, updatedAt: now });
       } catch (error) {
         await rm(folder, { recursive: true, force: true }).catch(() => {});
         throw error;
@@ -1424,7 +1452,7 @@ designsApp.put("/:id", (c) =>
     const b = await body(c);
     return designTurn(c)(async () => {
       const d = await mine(c);
-      const name = typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, DESIGN_LIMITS.name) : d.name;
+      const name = typeof b.name === "string" ? designName(b.name) || d.name : d.name;
       if (!Array.isArray(b.pages)) return save({ ...d, name, updatedAt: stamp(d) });
       if (d.native) throw new DesignError(KEPT_BY_DESIGNER, 409);
       // `since`: the design's last change this window knows of. One made after it (an AI's frames, written while this
@@ -2003,10 +2031,9 @@ designsApp.put("/:id/native", (c) =>
         if (!(await readFile(nativeDoc(d))).equals(bytes)) throw new Changed(d);
         return d;
       }
+      const creating = !d;
       if (!d) {
         if (query.create !== "1") throw new DesignError("Not found", 404);
-        const have = (await readdir(dirOf(user.username)).catch(() => [] as string[])).filter((n) => n.endsWith(".json")).length;
-        if (have >= DESIGN_LIMITS.designs) throw new DesignError("Delete a design before creating another");
         const format = formatOf("portrait")!;
         const project = await currentWorkspaceId(user);
         const now = Date.now();
@@ -2017,14 +2044,32 @@ designsApp.put("/:id/native", (c) =>
           throw new Changed(d);
       }
       const at = stamp(d);
-      const next: Design = { ...d, name: query.name?.trim().slice(0, DESIGN_LIMITS.name) || d.name,
+      const next: Design = { ...d, name: designName(query.name ?? "") || d.name,
         native: { revision, at, size: bytes.length, frames }, updatedAt: at };
-      await mkdir(nativeDir(next), { recursive: true });
       try {
         await whole(nativeDoc(next), bytes);
-        await save(next);
+        const piece = pieceOf(next);
+        if (creating) await saveNew(next);
+        else if (piece && query.workshopVersion !== undefined) {
+          // The signed command can be run much later. Check the words under the
+          // same lock as Workshop edits, right through publishing this revision.
+          await withWorkshopSession(piece.session, async () => {
+            const source = await slidesOf(user, piece.session, piece.doc).catch((error) => {
+              if (error instanceof DesignError) return null;
+              throw error;
+            });
+            const version = source ? workshopVersion(source.slides) : "unavailable";
+            if (query.workshopVersion !== version) throw new Changed(d);
+            await save(next);
+          });
+        } else await save(next);
       } catch (e) {
         await rm(nativeDir(next), { recursive: true, force: true }).catch(() => {});
+        if (creating) {
+          // The caller chose the id. Only remove empty parent folders.
+          await rmdir(path.dirname(nativeDir(next))).catch(() => {});
+          await rmdir(picturesOf(next.owner, next.id)).catch(() => {});
+        }
         throw e;
       }
       if (d.native?.revision) await rm(nativeDir(d), { recursive: true, force: true }).catch(() => {});

@@ -36,6 +36,7 @@ export type PictureTo = {
   count?: number;
   revision?: string;
   source?: number;
+  workshopVersion?: string;
   create?: boolean;
   workspace?: string;
   since?: number;
@@ -111,6 +112,7 @@ export function pictureLinkApp(call: Call) {
         if (to.create) query.set("create", "1");
         if (to.name) query.set("name", to.name);
         if (to.source !== undefined) query.set("source", String(to.source));
+        query.set("workshopVersion", to.workshopVersion ?? "");
       }
     }
     const where = at + (to.native === "doc" ? "" : `/frames/${to.native}`) + "?" + query;
@@ -128,7 +130,7 @@ export function pictureLinkApp(call: Call) {
     }
     const said = (await r.json().catch(() => ({}))) as { error?: string };
     // 409: saved by someone else since this document was got
-    return Response.json({ error: r.status === 409 ? "The design was changed since you got its document: get it again (design_get) and make your change in that one" : (said.error ?? "The design did not take it") }, { status: r.status === 409 ? 409 : 400 });
+    return Response.json({ error: r.status === 409 ? "The design or its Workshop piece changed. Use design_get and make your change in the latest version." : (said.error ?? "The design did not take it") }, { status: r.status === 409 ? 409 : 400 });
   };
   app.post("/:token", async (c) => {
     const to = linkTarget(c.req.param("token"));

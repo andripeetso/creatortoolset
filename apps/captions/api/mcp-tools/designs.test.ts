@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,10 +43,15 @@ const slides = ["Roll the mat out\n\nOn a soft floor, with you next to it.", "Tr
 const dir = path.join(dataDir, "workshop", "sessions", SESSION);
 mkdirSync(path.join(dir, "docs"), { recursive: true });
 writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ id: SESSION, owner: "ana", title: "Floor time", query: "", sources: [], drafts: [], createdAt: 1, updatedAt: 1 }));
-writeFileSync(
-  path.join(dir, "docs", `${DOC}.json`),
-  JSON.stringify({ id: DOC, sessionId: SESSION, kind: "carousel", title: "Tiny Acrobatics floor time", frameworkIds: [], versions: [], nextBlock: 9, nextVersion: 1, createdAt: 1, updatedAt: 1, blocks: slides.map((text, k) => ({ id: `b${k + 1}`, text, author: "user", at: 1 })) }),
-);
+function writePiece(id: string, words: string[]) {
+  const blocks = words.map((text, k) => ({ id: "b" + (k + 1), text, author: "user", at: 1 }));
+  writeFileSync(path.join(dir, "docs", id + ".json"), JSON.stringify({
+    id, sessionId: SESSION, kind: "carousel", title: "Tiny Acrobatics floor time", frameworkIds: [],
+    versions: [], nextBlock: blocks.length + 1, nextVersion: 1, createdAt: 1, updatedAt: 1, blocks,
+  }));
+  return blocks;
+}
+writePiece(DOC, slides);
 
 // a video of ana's in the library, for a cover
 beforeAll(async () => {
@@ -206,6 +212,65 @@ describe("the Designer's tools", () => {
     }
   });
 
+  it("returns all the words of a new long carousel while the original editor keeps its page limit", async () => {
+    const doc = randomUUID();
+    const words = Array.from({ length: 21 }, (_, i) => "Slide " + (i + 1));
+    writePiece(doc, words);
+    const made = (await tool(anaKey, "design_make", { session: SESSION, doc })).out;
+    expect(made).toMatchObject({ frames: 21, slides: words.map((words) => ({ words })) });
+    const read = (await tool<Read>(anaKey, "design_get", { id: made.id, outline: true })).out;
+    expect(read.frames).toHaveLength(20);
+    expect(read).toMatchObject({ slides: words.map((words) => ({ words })) });
+  });
+
+  it("rejects stale Workshop words during first conversion and later document uploads", async () => {
+    const { designerFixture } = await import("../lib/designer-fixture");
+    const doc = randomUUID();
+    const piece = { session: SESSION, doc };
+    const blocks = writePiece(doc, Array.from({ length: 19 }, (_, i) => "Slide " + (i + 1)));
+    const revise = async (n: number, text: string) => {
+      blocks[n - 1] = { id: "b" + n, text, author: "user", at: 1 };
+      const r = await app.request("/api/workshop/sessions/" + SESSION + "/docs/" + doc, {
+        method: "PATCH", headers: { authorization: anaKey, "content-type": "application/json" }, body: JSON.stringify({ blocks }),
+      });
+      expect(r.status).toBe(200);
+    };
+    type Source = { workshop_version: string; slides: Array<{ words: string }>; saved_at: number };
+    const made = (await tool<Made & Source>(anaKey, "design_make", piece)).out;
+    const id = made.id;
+    expect(made.slides).toHaveLength(19);
+    const upload = async (based_on: number, workshop_version: string) => {
+      const frames = blocks.map((_, n) => "/work/" + n + ".png");
+      const hand = await tool<{ run: string }>(anaKey, "design_file", { id, path: "/work/design.figcraft", frames, based_on, workshop_version });
+      expect(hand.error).toBe(false);
+      const url = /\/api\/upload\/picture\/ctp_[^']+/.exec(hand.out.run)![0];
+      const bytes = await designerFixture("Slides", blocks.map((_, i) => i));
+      return () => app.request(url, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(bytes) });
+    };
+    const missing = await tool(anaKey, "design_file", { id, path: "/work/design.figcraft", frames: ["/work/1.png"], based_on: made.saved_at });
+    expect(missing.error).toBe(true);
+    expect(missing.text).toContain("workshop_version");
+    const stale = await upload(made.saved_at, made.workshop_version);
+    await revise(20, "Slide 20");
+    expect((await stale()).status).toBe(409);
+    const twenty = (await tool<Source>(anaKey, "design_get", { id, outline: true })).out;
+    expect(twenty.slides).toHaveLength(20);
+    expect(twenty.saved_at).toBe(made.saved_at);
+    await revise(21, "Slide 21");
+    const late = await upload(twenty.saved_at, twenty.workshop_version);
+    expect((await late()).status).toBe(409);
+    const fresh = (await tool<Source>(anaKey, "design_get", { id, outline: true })).out;
+    expect(fresh.slides.map((s) => s.words)).toEqual(blocks.map((b) => b.text));
+    expect((await tool(anaKey, "design_make", piece)).out).toMatchObject({ id, existed: true, slides: fresh.slides, workshop_version: fresh.workshop_version });
+    const submit = await upload(fresh.saved_at, fresh.workshop_version);
+    expect((await submit()).status).toBe(200);
+    const native = (await tool<{ workshop: Source; workshop_version: string; designer: { saved_at: number } }>(anaKey, "design_get", { id })).out;
+    expect(native.workshop.slides.map((s) => s.words)).toEqual(blocks.map((b) => b.text));
+    const outdated = await upload(native.designer.saved_at, native.workshop_version);
+    await revise(21, "Rewritten last slide");
+    expect((await outdated()).status).toBe(409);
+  });
+
   it("a design the Mac app's Designer keeps is worked on as its document: got with one command, handed back with another, never over a change made meanwhile", async () => {
     const { designerFixture: doc, slidePng } = await import("../lib/designer-fixture");
     const png = slidePng(1, 1);
@@ -253,10 +318,18 @@ describe("the Designer's tools", () => {
       expect(read.out.designer.frames).toMatchObject([{ n: 1, name: "Cover", w: 1, h: 1 }]);
       expect(read.out.how).toContain("--in <file> --out <file> --in-place");
       expect((await call("design_file", { id: made.out.id, path: frame, frames: [frame] })).error).toBe(true);
-      expect(read.out.designer.document.run).toContain('mv "$tmp" \'./Tiny-Acrobatics-carousel.figcraft\'');
-      expect(await shell(read.out.designer.document.run, work)).toMatchObject({ code: 0 });
-      const got = path.join(work, "Tiny-Acrobatics-carousel.figcraft");
-      expect(readFileSync(got)).toEqual(await doc("as the user left it"));
+      const download = async () => {
+        const result = await shell(read.out.designer.document.run, work);
+        expect(result.code).toBe(0);
+        const file = path.resolve(work, result.said.trim());
+        expect(path.basename(file)).toBe("Tiny-Acrobatics-carousel.figcraft");
+        expect(readFileSync(file)).toEqual(await doc("as the user left it"));
+        return file;
+      };
+      const got = await download();
+      writeFileSync(got, "unsent edits");
+      expect(await download()).not.toBe(got);
+      expect(readFileSync(got, "utf8")).toBe("unsent edits");
       // the link that fetches it never replaces it: a command copied from a chat cannot write over the design
       const fetchLink = /'(https?:\/\/[^']+\/api\/upload\/picture\/ctp_[^']+)'/.exec(read.out.designer.document.run)![1]!;
       expect((await fetch(fetchLink, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(await doc("written over")) })).status).toBe(404);
@@ -297,7 +370,7 @@ describe("the Designer's tools", () => {
       const late = await shell((await call<{ run: string }>("design_file", { id: made.out.id, path: got, frames: [frame], name: "Do not rename", based_on: stale })).out.run, work);
       expect(late.code).not.toBe(0);
       expect((await call<{name:string}>("design_get", {id:made.out.id})).out.name).toBe("Tiny Acrobatics carousel");
-      expect(late.said).toContain("changed since you got its document");
+      expect(late.said).toContain("design_get");
       expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("the user again"));
 
       // a new design starts from a document too; another account's link reaches nothing of ana's

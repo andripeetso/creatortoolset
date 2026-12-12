@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { Design, DesignListed } from "../contracts/design";
+import { DESIGN_LIMITS, type Design, type DesignListed } from "../contracts/design";
 import { designerFixture as doc, slidePng as png } from "./lib/designer-fixture";
 
 const dataDir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "designs-native-"));
@@ -58,6 +59,32 @@ describe("native document revisions", () => {
     expect((await send("PUT", url, { pages: original.pages, since: picture.updatedAt })).status).toBe(200);
     expect((await send("DELETE", url)).status).toBe(200);
     expect(await (await send("GET", at + "/pictures/" + picture.id)).bytes()).toEqual(image);
+  });
+
+  it("keeps emoji whole at the title and copy suffix boundaries", async () => {
+    for (const n of [111, 112, 113, 119]) {
+      const prefix = "a".repeat(n);
+      const original = await (await send("POST", "/api/designs", { format: "square", blank: true, name: prefix + "💡" })).json<Design>();
+      expect(original.name).toBe(n === 119 ? prefix : prefix + "💡");
+      const copy = await (await send("POST", "/api/designs/" + original.id + "/conversion-copy", { since: original.updatedAt })).json<Design>();
+      expect(copy.name).toBe(prefix.slice(0, 113) + (n === 111 ? "💡" : "") + " (copy)");
+      expect((await (await send("GET", "/api/designs/" + copy.id)).json<Design>()).name).toBe(copy.name);
+    }
+  });
+
+  it("allows just one creation in the last slot across copies, blank designs and native uploads", async () => {
+    const create = () => send("POST", "/api/designs", { format: "square", blank: true }, "robin");
+    const first = await (await create()).json<Design>();
+    const second = await (await create()).json<Design>();
+    for (let i = 2; i < DESIGN_LIMITS.designs - 1; i++) expect((await create()).status).toBe(200);
+    const copy = (d: Design) => send("POST", "/api/designs/" + d.id + "/conversion-copy", { since: d.updatedAt }, "robin");
+    const bytes = await doc("New");
+    const nativeId = randomUUID();
+    const createNative = () => send("PUT", "/api/designs/" + nativeId + "/native?create=1", bytes, "robin");
+    const results = await Promise.all([copy(first), copy(second), create(), createNative()]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400, 400, 400]);
+    expect(existsSync(path.join(dataDir, "designs", "robin", nativeId))).toBe(results[3]!.status === 200);
+    expect(await (await send("GET", "/api/designs", undefined, "robin")).json<DesignListed[]>()).toHaveLength(DESIGN_LIMITS.designs);
   });
 
   it("checks the document, ownership and base before changing the saved bytes or name", async () => {

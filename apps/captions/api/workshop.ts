@@ -776,6 +776,8 @@ const draftJsonPath = (id: string, draftId: string) => path.join(sessionDir(id),
 const generating = new Set<string>();
 const chains = new Map<string, Promise<unknown>>();
 
+export { chained as withWorkshopSession };
+
 /** Serialize read-modify-write per session so notes, sources and drafts never clobber each other. */
 function chained<T>(id: string, fn: () => Promise<T>): Promise<T> {
   const prev = chains.get(id) ?? Promise.resolve();

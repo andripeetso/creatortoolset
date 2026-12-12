@@ -49,6 +49,12 @@ export type DesignAdjust = (typeof DESIGN_ADJUST)[number];
 
 export const DESIGN_LIMITS = { nativeBytes: 200_000_000, styles: 60, designs: 300, pages: 20, loose: 200, frameMin: 16, frameMax: 4096, canvas: 100_000, layers: 40, depth: 4, text: 2000, svg: 20_000, name: 120, layerName: 60, notes: 2000, points: 200, marks: 6, pictures: 60, pictureBytes: 8_000_000, fonts: 40, fontBytes: 16_000_000, paints: 8, stops: 16, components: 60, props: 12, overrideBytes: 60_000 } as const;
 
+/** Keep the name within the UTF-16 limit without leaving half a character at the cut. */
+export function designName(value: string, suffix = ""): string {
+  return value.trim().slice(0, DESIGN_LIMITS.name - suffix.length).replace(/[\uD800-\uDFFF]/gu, "").trimEnd() + suffix;
+}
+
+
 /** The ways a layer can mix with what is under it, beside lying over it. */
 export const DESIGN_BLENDS = ["multiply", "screen", "overlay", "darken", "lighten", "soft-light"] as const;
 export type DesignBlend = (typeof DESIGN_BLENDS)[number];

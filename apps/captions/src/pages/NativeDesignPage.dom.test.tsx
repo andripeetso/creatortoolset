@@ -328,6 +328,26 @@ describe("where a design opens", () => {
     } finally { post.mockRestore(); }
   });
 
+  it("reviews the latest original after a copy conflict and retries with its revision", async () => {
+    macApp(true);
+    const open = vi.fn();
+    await show(plain, { open });
+    const latest = { ...plain, name: "Revised cover", updatedAt: 42, pages: [{ ...plain.pages[0]!, layers: [] }] };
+    const copy = { ...latest, id: "abcde000-d9cb-469f-a165-70867728950e", updatedAt: 43 };
+    const post = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ design: latest }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json(copy));
+    try {
+      await press("Convert a copy");
+      expect(host!.textContent).toContain("Review the latest version");
+      expect(open).not.toHaveBeenCalled();
+      expect(scoped.some((m) => m.action.startsWith("open:"))).toBe(false);
+      await press("Convert a copy");
+      expect(post.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ since: 1 }, { since: 42 }]);
+      expect(open).toHaveBeenCalledWith(copy);
+    } finally { post.mockRestore(); }
+  });
+
   it("warns about lost styling on an otherwise empty frame", async () => {
     macApp(true);
     await show({ ...plain, pages: [{ ...plain.pages[0]!, layers: [], vignette: 80, safe: ["reel"] }] });

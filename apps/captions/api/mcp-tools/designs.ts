@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
-import { DESIGN_FORMATS, DESIGN_LIMITS, type Design, type DesignAnswer, type DesignFont, type DesignListed } from "../../contracts/design";
+import { DESIGN_FORMATS, designName, type Design, type DesignAnswer, type DesignFont, type DesignListed } from "../../contracts/design";
 import { findLayer } from "../../src/lib/design/tree";
 import { resolveFontsDir } from "../export";
 import { currentWorkspaceId } from "../lib/workspace-scope";
@@ -17,7 +17,8 @@ import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, whe
 // carousel slide's words held. The person sees the frames change in the open designer and takes it back with ⌘Z.
 
 type Frame = Args & { id: string; n: number };
-type ForAi = Args & { id: string; name: string; updatedAt: number; frames: Frame[]; look?: { name: string; brief?: string; pictures: Array<{ what: string; jpeg: string }>; more?: string } | string };
+type WorkshopSource = { slides?: Array<{ id: string; words: string }>; workshop_version?: string };
+type ForAi = Args & WorkshopSource & { id: string; name: string; updatedAt: number; frames: Frame[]; look?: { name: string; brief?: string; pictures: Array<{ what: string; jpeg: string }>; more?: string } | string };
 type Look = { pending?: string; pictures: Array<{ page: number; jpeg: string; spills: string[]; drawn?: string[] }>; why?: string };
 type Image = { text: string; jpeg: string };
 
@@ -56,11 +57,11 @@ async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], sinc
  * It rides on design_get's answer for such a design, like HOW for the others.
  */
 const DESIGNER_HOW = `This design is a document of the Designer, the design tool in the Creator Toolset Mac app. You change it yourself with the Designer's own engine: ct-designer, in the shell of the computer you run on (the Mac app puts it on your PATH; "command not found" means the Mac app there is older than the Designer: say that updating the app brings it, and stop).
-1. Get the document: run document.run in your working folder.
+1. Get the document: run document.run in your working folder. Each download prints a new file path. Use that path as <file>.
 2. Read it: \`ct-designer info <file>\` lists its pages and frames with their ids. \`ct-designer export <file> --out <folder>\` draws every frame of the page as a PNG (--node <id>: one layer; --scale 2: twice the size). Look at them with your file-reading tool.
 3. Change it: \`ct-designer run script.json --in <file> --out <file> --in-place\` runs a JSON array of steps, each {"command", "params", "as"?}; {"$ref": "<an earlier step's as>"} in a later step's params is the id that step made, so one script builds a whole frame. Every menu item and tool of the Designer is a command: \`ct-designer commands | grep -i <word>\` finds them with their parameters (node.create, node.set, node.get, image.place for a picture file, frame.create, and the text., layout., effect., component. and style. families). Nothing is out of reach: auto layout, components and variants, masks, gradients, effects, vector shapes, styles and variables.
 4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. For system fonts export normally. In either case, look at every frame at full size, and fix what is off (words cut off or too small to read, things lying over each other, a picture not filling its box, a slide unlike the others) until it would stand beside the best of its kind. Never hand over a frame you have not looked at.
-5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below), then run the command it answers with.
+5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below). Include workshop_version when given, then run the command it answers with.
 A carousel is frames of one size side by side on one page (1080 × 1350 for Instagram), in their reading order from the left.`;
 
 /**
@@ -117,8 +118,8 @@ export const designTools: ToolModule = {
     {
       name: "design_file",
       description:
-        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages); no id starts a new design called name. It answers with one command to run in your shell.",
-      inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, based_on: { type: "number" } }, required: ["path", "frames"] },
+        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. It answers with one command to run in your shell.",
+      inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, based_on: { type: "number" }, workshop_version: str }, required: ["path", "frames"] },
     },
     {
       name: "carousel_style_save",
@@ -147,9 +148,9 @@ export const designTools: ToolModule = {
       const kept = await ctx.json<Design>(at);
       if (kept.native) {
         const link = pictureLink({ user: ctx.user.username, name: kept.name, design: kept.id, native: "doc", read: true, since: kept.native.at });
-        // A stale read returns a JSON error. Never let curl replace a local document with an error or half a file.
-        const target = shellQuoted("./" + fileOf(kept.name));
-        const download = `(tmp=$(mktemp ./.designer-XXXXXXXX) || exit 1; trap 'rm -f "$tmp"' EXIT; curl -sS --fail -o "$tmp" '${ctx.origin}/api/upload/picture/${link}' && mv "$tmp" ${target})`;
+        // Each invocation gets its own folder, even if the same command is run again after editing.
+        const target = shellQuoted(fileOf(kept.name));
+        const download = `(dir=$(mktemp -d ./designer-XXXXXXXX) || exit 1; file="$dir"/${target}; if curl -sS --fail -o "$dir/.partial" '${ctx.origin}/api/upload/picture/${link}' && mv "$dir/.partial" "$file"; then printf '%s\\n' "$file"; else rm -f "$dir/.partial"; rmdir "$dir"; exit 1; fi)`;
         const fonts = await designerFonts(ctx);
         // the look it is designed in still counts: its words and pictures, as for any design
         const source = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`).catch(() => null);
@@ -166,8 +167,9 @@ export const designTools: ToolModule = {
             ...(fonts ? { fonts } : {}),
           },
           how: DESIGNER_HOW,
-          ...(kept.from && "session" in kept.from && source ? {
-            workshop: { ...kept.from, slides: source.frames.filter((f) => typeof f.words === "string").map((f) => ({ n: f.n, words: f.words })) },
+          ...(kept.from && "session" in kept.from ? {
+            workshop_version: source?.workshop_version ?? "unavailable",
+            workshop: { ...kept.from, slides: source?.slides?.map(({ words }, i) => ({ n: i + 1, words })) },
           } : {}),
           ...(styled ? { look: { name: styled.name, ...(styled.brief ? { brief: styled.brief } : {}), pictures: styled.pictures.length, ...(styled.more ? { more: styled.more } : {}) } } : {}),
           _images: (styled?.pictures ?? []).map((p, n) => ({ text: `The look "${styled!.name}", picture ${n + 1}: ${p.what}.`, jpeg: p.jpeg })),
@@ -176,11 +178,12 @@ export const designTools: ToolModule = {
       const read = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`);
       const look = typeof read.look === "object" ? read.look : null;
       const asked = Array.isArray(a.frames) ? a.frames.map(String) : [];
+      const snapshot = { id: read.id, name: read.name, saved_at: read.updatedAt, slides: read.slides, workshop_version: read.workshop_version };
       if (a.outline === true)
-        return { id: read.id, name: read.name, saved_at: read.updatedAt, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
+        return { ...snapshot, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
       const drawn = await seen(ctx, at, read.frames, read.updatedAt, asked);
       // asked for some frames: those alone, as they are and as they are drawn (the rest was read before)
-      if (asked.length) return { id: read.id, name: read.name, saved_at: read.updatedAt, frames: read.frames.filter((f) => asked.includes(f.id)), ...drawn.said, _images: drawn.images };
+      if (asked.length) return { ...snapshot, frames: read.frames.filter((f) => asked.includes(f.id)), ...drawn.said, _images: drawn.images };
       return {
         ...read,
         saved_at: read.updatedAt,
@@ -196,25 +199,28 @@ export const designTools: ToolModule = {
       if (!full(a.path)) throw new ToolError("Give the document's full path on the computer you run on, such as /Users/you/designs/carousel.figcraft.");
       if (!Array.isArray(a.frames) || !a.frames.every(full)) throw new ToolError("Give frames as the PNG paths of every slide from left to right. Use [] for an empty canvas.");
       const frames = a.frames as string[];
-      const name = typeof a.name === "string" ? a.name.trim().slice(0, DESIGN_LIMITS.name) : "";
+      const name = typeof a.name === "string" ? designName(a.name) : "";
       // Reserve an id locally. A failed command must not leave a blank design or rename an existing one.
       const current = a.id ? await ctx.json<Design>(`/api/designs/${enc(a.id)}`) : null;
       if (current && !Number.isSafeInteger(a.based_on)) {
         throw new ToolError("Call design_get and pass designer.saved_at (saved_at for original pages) as based_on.");
       }
+      const linked = current?.from && "session" in current.from;
+      if (linked && !a.workshop_version) throw new ToolError("Call design_get and pass workshop_version with the slide words you used.");
       const workspace = current ? undefined : await currentWorkspaceId(ctx.user);
       const d = { id: current?.id ?? randomUUID(), name: name || current?.name || "Untitled design" };
       const to = { user: ctx.user.username, design: d.id, revision: randomUUID(), count: frames.length, turn: ctx.turn };
       const put = (file: string, link: string) => `curl -sS --fail-with-body -X POST -H 'Content-Type: application/octet-stream' --data-binary @${shellQuoted(file)} '${ctx.origin}/api/upload/picture/${link}'`;
       const run = [
         put(a.path, pictureLink({ ...to, name: current ? name : d.name, native: "doc", create: !current, workspace,
+          workshopVersion: linked ? String(a.workshop_version) : undefined,
           since: current?.native ? Number(a.based_on) : 0, source: current && !current.native ? Number(a.based_on) : undefined })),
         ...frames.map((f, n) => put(f, pictureLink({ ...to, name: "", native: n }))),
       ].join(" && ");
       return {
         ...about(ctx.origin, d, frames.length),
         run,
-        then: "Run this command. It succeeds once the document and every slide arrive. Retry the same command for an interrupted upload. If the design changed, use design_get and edit that revision. For a new edit call design_file with this id and based_on. Give the user the link after success.",
+        then: "Run this command. It succeeds once the document and every slide arrive. Retry the same command for an interrupted upload. If the design changed, use design_get and edit that revision. For a new edit call design_file with this id, based_on and any workshop_version. Give the user the link after success.",
       };
     },
     design_make: async (a, ctx) => {
@@ -226,11 +232,15 @@ export const designTools: ToolModule = {
       if (piece) {
         // the piece's own design, with whatever the person has done on it by hand: never a second one
         const had = (await ctx.json<DesignListed[]>(`/api/designs?session=${enc(a.session)}&doc=${enc(a.doc)}`))[0];
-        if (had) return { ...about(ctx.origin, had, had.pages), saved_at: had.native?.at ?? had.updatedAt, existed: true, next: "Use design_get with this id for the existing design before editing." };
+        if (had) {
+          const { slides, workshop_version } = await ctx.json<ForAi>(`/api/designs/${had.id}/pages`);
+          return { ...about(ctx.origin, had, had.native ? had.pages : slides?.length ?? had.pages), slides, workshop_version,
+            saved_at: had.native?.at ?? had.updatedAt, existed: true, next: "Use design_get with this id for the existing design before editing." };
+        }
       }
       const size = hasCustomSize ? { w: a.w, h: a.h } : {};
       const hasT = typeof a.t === "number" && Number.isFinite(a.t);
-      const d = await ctx.json<Design & { slides?: { id: string; words: string }[] }>(
+      const d = await ctx.json<Design & WorkshopSource>(
         "/api/designs",
         "POST",
         piece
@@ -239,8 +249,7 @@ export const designTools: ToolModule = {
             ? { format: a.format ?? (hasCustomSize ? "custom" : "cover"), ...size, version: a.version, wait: true, ...(hasT ? { t: a.t } : {}), ...(a.title ? { title: a.title } : {}), ...(a.name ? { name: a.name } : {}) }
             : { format: a.format ?? "custom", ...size, blank: true, name: a.name, pages: a.pages },
       );
-      const made = { ...about(ctx.origin, d, d.pages.length), saved_at: d.updatedAt };
-      return d.slides ? { ...made, slides: d.slides } : made;
+      return { ...about(ctx.origin, d, d.slides?.length ?? d.pages.length), saved_at: d.updatedAt, slides: d.slides, workshop_version: d.workshop_version };
     },
     design_update: async (a, ctx) => {
       if (!a.id) throw new ToolError("Give the design's id: design_get lists the designs.");
