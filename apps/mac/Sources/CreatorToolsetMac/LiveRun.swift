@@ -281,6 +281,67 @@ final class LiveRun {
     }
 }
 
+/// One file per unsent assistant answer. The account token scopes the directory and
+/// is never written to it. Only the fixed terminal routes may be replayed.
+final class PendingReplies {
+    private let directory: URL
+    private let lock = NSLock()
+    private var ids: Set<String> = []
+
+    init(work: URL, base: URL, token: String) {
+        directory = work.appendingPathComponent("replies").appendingPathComponent(sha256Hex(base.absoluteString + "\n" + token))
+    }
+
+    var active: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(ids)
+    }
+
+    func start(_ id: String) {
+        lock.lock()
+        ids.insert(id)
+        lock.unlock()
+    }
+
+    func record(_ id: String, _ route: String, _ body: [String: Any]) {
+        guard UUID(uuidString: id) != nil else { return }
+        let fm = FileManager.default
+        do {
+            let data = try JSONSerialization.data(withJSONObject: ["route": route, "body": body])
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let tmp = directory.appendingPathComponent(".\(id).writing")
+            defer { try? fm.removeItem(at: tmp) }
+            guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try fm.moveItem(at: tmp, to: directory.appendingPathComponent(id))
+        } catch {
+            AppLog.write("relay: could not save an outgoing answer for relaunch, retrying while the app runs")
+        }
+    }
+
+    func acknowledge(_ id: String, _ status: Int?) {
+        guard let status, (200..<300).contains(status) || status == 404 else { return }
+        lock.lock()
+        ids.remove(id)
+        lock.unlock()
+        if UUID(uuidString: id) != nil { try? FileManager.default.removeItem(at: directory.appendingPathComponent(id)) }
+    }
+
+    func restore(_ send: (String, String, [String: Any]) -> Void) {
+        for file in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+            let id = file.lastPathComponent
+            guard UUID(uuidString: id) != nil, let data = try? Data(contentsOf: file),
+                  let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let route = saved["route"] as? String, route == "done" || route == "fail",
+                  let body = saved["body"] as? [String: Any] else { continue }
+            start(id)
+            send(id, route, body)
+        }
+    }
+}
+
 /// One terminal event per card. Retain it through a network outage or relaunch, scoped to the
 /// same server and sign-in. Only an acknowledgement or a removed card retires the event.
 final class BackgroundCompletions {

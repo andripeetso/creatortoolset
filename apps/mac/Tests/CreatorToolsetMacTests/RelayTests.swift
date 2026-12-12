@@ -19,6 +19,70 @@ final class RelayTests: XCTestCase {
         try! JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
     }
 
+    func testCommandRecoveryAndStopAreScopedToTheBriefAndLogin() throws {
+        let root = temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = URL(string: "https://one.invalid")!
+        func jobs(_ key: String, _ token: String = "login") -> AssistantJobs {
+            AssistantJobs(work: root, base: base, token: token, key: key)
+        }
+        let req = request(#"{"id":"new-turn","jobKey":"original"}"#)
+        let dir = jobs(req.jobKey).directory
+        let script = root.appendingPathComponent("script.py")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let running = UUID().uuidString, done = UUID().uuidString
+        for (id, state) in [(running, "running"), (done, "completed"), ("../other", "running")] {
+            let data = try JSONSerialization.data(withJSONObject: ["run": id, "state": state, "job": "private name"])
+            try data.write(to: dir.appendingPathComponent(UUID().uuidString + ".json"))
+        }
+        let hint = jobs("original").instructions(script: script)
+        XCTAssertTrue(hint.contains("2 local job records, 1 last seen running"))
+        XCTAssertTrue(hint.contains("--wait"))
+        XCTAssertFalse(hint.contains("private name"))
+        XCTAssertFalse(jobs("other").instructions(script: script).contains("local job records"))
+        jobs("original", "other login").stop()
+        let marker = dir.appendingPathComponent(running + ".stop")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        jobs("original").stop()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(done + ".stop").path))
+    }
+
+    func testPendingRepliesSurviveRestartOnlyForTheSameServerAndLogin() throws {
+        let root = temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        func launch(_ site: String = "one", _ token: String = "login") -> PendingReplies {
+            PendingReplies(work: root, base: URL(string: "https://\(site).invalid")!, token: token)
+        }
+        let done = UUID().uuidString, failed = UUID().uuidString
+        let first = launch()
+        first.start(done)
+        first.record(done, "done", ["text": "Saved", "usage": ["tokens": 9], "session_id": "session"])
+        first.record(failed, "fail", ["error": "Interrupted"])
+        first.acknowledge(done, nil)
+        first.acknowledge(failed, 503)
+        XCTAssertEqual(first.active, [done])
+        for other in [launch("two"), launch("one", "different")] {
+            other.restore { _, _, _ in XCTFail("Forwarded another login's answer") }
+        }
+        let next = launch()
+        next.restore { id, route, body in
+            XCTAssertEqual(route, id == done ? "done" : "fail")
+            if id == done {
+                XCTAssertEqual(body["session_id"] as? String, "session")
+                XCTAssertEqual((body["usage"] as? [String: Int])?["tokens"], 9)
+            }
+            next.acknowledge(id, id == done ? 401 : 404)
+        }
+        XCTAssertEqual(next.active, [done])
+        let last = launch()
+        var seen: [String] = []
+        last.restore { id, _, _ in seen.append(id); last.acknowledge(id, 200) }
+        XCTAssertEqual(seen, [done])
+        XCTAssertTrue(last.active.isEmpty)
+        launch().restore { _, _, _ in XCTFail("Replayed a retired answer") }
+    }
+
     // MARK: request
 
     func testRequestDefaultsAndFiles() {

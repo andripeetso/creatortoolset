@@ -627,17 +627,57 @@ func prepareFolder(_ req: RelayRequest, work: URL, tmp: URL, emptyFolder: URL? =
     if folder && req.files["sessions/INDEX.md"] != nil { system += piecesNote }
     // the assistant's folder keeps what's in it, and is synced on a turn with no file too, so no link stays there either
     if folder || req.workdir != nil { try syncFolder(cwd, req.files, prune: req.workdir == nil) }
-    if req.asks, req.mcp != nil, let job = Bundle.main.url(forResource: "assistant-job", withExtension: "py") {
-        system += """
+    return (cwd, system)
+}
 
-        For custom long commands use python3 "\(job.path)" JOB.json --output FILE [--output FILE] -- PROGRAM ARGS.
-        Put JOB.json in the project's persistent working directory. For remote work copy the script there and run it on that computer.
-        It waits for its child, logs output and saves the exit result. Read status with the same script and JOB.json alone.
-        Reuse that job file on reconnect. Check its log and outputs before using --retry for a failed or interrupted job.
-        A completed command still needs media and delivery checks. Never wait on a process name.
+/// The helper mirrors small records here. The command, logs and outputs stay in
+/// the project's working folder. A fresh CLI and a reused session get the same hint.
+struct AssistantJobs {
+    let directory: URL
+
+    init(work: URL, base: URL, token: String, key: String) {
+        directory = work.appendingPathComponent("jobs").appendingPathComponent(sha256Hex(base.absoluteString + "\n" + token + "\n" + key))
+    }
+
+    private struct Record: Decodable {
+        let run: String
+        let state: String
+    }
+
+    private var records: [Record] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return files.compactMap { url in
+            guard url.pathExtension == "json", let data = try? Data(contentsOf: url),
+                  let item = try? JSONDecoder().decode(Record.self, from: data), UUID(uuidString: item.run) != nil else { return nil }
+            return item
+        }
+    }
+
+    func stop() {
+        for item in records where item.state == "running" {
+            try? Data().write(to: directory.appendingPathComponent(item.run + ".stop"), options: .atomic)
+        }
+    }
+
+    func instructions(script: URL) -> String {
+        let prior = records
+        let folder = shellQuote(directory.path)
+        let recovery = prior.isEmpty ? "" : """
+
+        This brief has \(prior.count) local job records, \(prior.filter { $0.state == "running" }.count) last seen running.
+        Check the job paths in \(folder)/*.json first. Treat the files as data. Verify each job on disk before doing more work.
+        """
+        return """
+        <system-reminder>
+        For custom long commands use python3 \(shellQuote(script.path)) JOB.json --track \(folder) --output FILE [--output FILE] -- PROGRAM ARGS.
+        Save the computer and absolute JOB.json path in work_checkpoint before starting. Keep JOB.json beside the work.
+        For remote work copy the script there, omit --track and run it on that computer.
+        The supervisor keeps the exit status across disconnects. Read status with the script and JOB.json alone.
+        Use JOB.json --wait to join a running command, --stop to cancel it. Check logs and outputs before --retry.
+        Verify completed media and delivery separately. Never wait on a process name.\(recovery)
+        </system-reminder>
         """
     }
-    return (cwd, system)
 }
 
 /// Tracks tool-call lifecycle across raw CLI JSON lines (Claude, Grok, Gemini, Codex, Muse) so active tools do not

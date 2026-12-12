@@ -16,7 +16,7 @@ import { env, hasTeam, serverKind } from "./lib/env";
 import { instanceIn, limitFallbacks, MODE_RE, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
-import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, onRelayReady, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
+import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, onRelayReady, onReplyDelivery, waitingForRelay, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
 import { dockSkills, skillLines } from "./lib/skills";
 import { slug } from "./lib/workshop/folder";
@@ -56,7 +56,7 @@ import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assi
 import { checkpointNote, jobStatus, latestJob, resumeNote, stepLabel } from "./assistant-progress";
 import { lastWorkMessage, statusQuestion } from "../contracts/assistant";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
-import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantMessageAi, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
+import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantMessageAi, AssistantPaste, AssistantProvider, AssistantReceipt, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
 /**
  * The in-app assistant (the dock, src/components/assistant): an account's chats (the dock's open one and the earlier
@@ -134,7 +134,7 @@ ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;
 const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file (or media_import_folder on that Imports folder) takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
 
 /** What a reply is told of work it would leave running, on a Mac whose app ends the run with the reply. */
-const LONG_WORK = ` For long work, prefer the app's own jobs. Call work_checkpoint after each meaningful pass and before a long operation. Record what you verified, where the next run can check it, and the next unfinished step. Keep working after saving. For a multi-pass request you can set handoff to true at the end of a finished pass to continue in another turn. For a custom render or command, keep its job ID, expected outputs and progress log in its working folder. Wait for the child itself or its recorded exit result. Never wait by matching process names or by sleeping in a loop. For a remote command, record its exit result on that computer. A lost connection can leave the job running. Before retrying, inspect the original job and verify files already produced. Reuse valid work and run only missing or failed steps. Describe the last verified change and anything still unknown. Report delivery only after verifying the destination and link.`;
+const LONG_WORK = ` For long work, prefer the app's own jobs. Call work_checkpoint after each meaningful pass and before a long operation. Record what you verified, where the next run can check it, and the next unfinished step. Keep working after saving. For a multi-pass request you can set handoff to true at the end of a finished pass to continue in another turn. Before a custom render or long command, save its computer, exact job file path and expected outputs in work_checkpoint evidence. Use the supplied job runner when available. Wait for the child itself or its recorded exit result. Never wait by matching process names or by sleeping in a loop. For a remote command, record its exit result on that computer. A lost connection can leave the job running. Before retrying, inspect the original job and verify files already produced. Reuse valid work and run only missing or failed steps. Describe the last verified change and anything still unknown. Report delivery only after verifying the destination and link.`;
 const ENDS_WITH_REPLY = ` Your run stops when your reply ends, and everything you started stops with it: never hand the work to a background shell, a background subagent or a command left running, and never end a reply saying you will send something later. Finish the work inside the reply and wait for long commands there. Only the app's own tools carry on after a reply, and their answers say so.`;
 /** The same, on a Mac whose app keeps the run for that work (keepsWork) and starts the chat again when it ends. */
 const KEEPS_WORK = ` Work you leave running in the background (a command run in the background, a helper agent) goes on after your reply ends, and you are started again by yourself when it ends, in this same run. So for long work (a render, a batch, a long script): start it in the background, say in one or two lines what is running, and end your reply; the chat shows it as running and carries on when it is done. Never write that something is running, or that you will send it later, unless you started that work in the background in this reply.`;
@@ -861,6 +861,8 @@ export function noteStep(username: string, turn: string, label: string, tool?: s
   const sep = step.indexOf(":");
   const toolName = tool?.trim() || (sep > 0 && sep < 40 ? step.slice(0, sep).trim() : step.split(/\s+/)[0] ?? "step");
   recordLedgerTool(chat, toolName, step);
+  // The command may outlive this process even if it has not produced text yet.
+  if (step === "Running a command" && !steps.slice(0, -1).includes(step)) save(username);
   saveSoon(username, turn);
   return finish;
 }
@@ -1879,6 +1881,9 @@ export function enrichMessages(stored: AssistantMessage[], latestByAsset?: Reado
   // Recovery evidence can name files or commands. Only the human-readable milestone is a chat step.
   const messages = stored.map(({ checkpoint: _checkpoint, runner: _runner, ...m }) =>
     m.work?.some((w) => w.resume !== undefined) ? { ...m, work: m.work.map(({ resume: _resume, ...w }) => w) } : m);
+  for (const m of messages) if (m.status === "thinking" && waitingForRelay(m.id)) {
+    m.wait = { for: "computer", text: "Waiting for your computer to reconnect" };
+  }
   if (!messages.some((m) => m.media?.some((v) => v.cut))) return messages;
   const metas = new Map<string, ReturnType<typeof readMetaSync>>();
   const metaOf = (asset: string) => {
@@ -2487,12 +2492,15 @@ export async function answerWithTools(
   const setReplyAi = (r: Route) => {
     const replyMsg = messageOf(username, opts.turn);
     if (!replyMsg) return;
-    replyMsg.runner = { computer: r.device, url };
+    // A provider retry uses the same turn. Settle the previous attempt before
+    // waiting for another slot on the same computer.
+    if (savingAnswers.has(opts.turn)) saveReply(username, opts.turn);
+    replyMsg.runner = { ...replyMsg.runner, computer: r.device, url };
     const nextAi = aiOf(r);
     if (replyMsg.ai?.instance !== nextAi.instance || replyMsg.ai?.model !== nextAi.model || replyMsg.ai?.driver !== nextAi.driver) {
       replyMsg.ai = nextAi;
-      saveSoon(username, opts.turn);
     }
+    save(username); // keep the runner with the turn even before the first delta
   };
 
   // A tool can change files before any text arrives. App tools report directly to the chat,
@@ -2536,6 +2544,10 @@ export async function answerWithTools(
     const permPref = asks ? (readWorkPrefs(username).macPermissions ?? DEFAULT_MAC_PERMISSIONS) : undefined;
     const permissionMode = permPref === "allow" ? "bypassPermissions" : permPref === "auto" ? "auto" : undefined;
     const hooks = hooksFor(username, opts.turn, asks);
+    // Automatic passes and Resume use the original brief's local job records.
+    // Exclude later queued messages, even when they share a chat and CLI session.
+    const list = chatWith(load(username), opts.turn)?.messages;
+    const jobKey = (list && latestJob(list.slice(0, list.findIndex((m) => m.id === opts.turn) + 1))?.original.id) ?? opts.turn;
     const answer = await usageIn(workspace, () => streamMacClaude(system, turnText, opts.cancel, (t) => {
       if (t.length > 0) activity = true;
       touchJobTokens(opts.turn);
@@ -2550,7 +2562,7 @@ export async function answerWithTools(
       permissionMode,
       timeoutMs: 0, // An assistant turn runs until completion, Stop, or loss of its runner.
       // what the reply needs to go on after a restart of the server (onAdopt below)
-      keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
+      keep: { kind: "assistant", username, turn: opts.turn, jobKey, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
       ...(session ? { session: { ...session, chat: true, ...(opts.wake ? { wake: true } : {}) }, onSession: (s: MacSession) => (kept = s) } : {}),
       ...hooks,
       onStep: (label: string) => {
@@ -2759,6 +2771,41 @@ function restartedText(): string {
   return "The server restarted during the reply. Send the message again.";
 }
 
+// A terminal POST stays unacknowledged until the chat file contains the result
+// and its receipt. Keep the private receipt only as long as its conversation.
+const savingAnswers = new Map<string, { receipt: AssistantReceipt; resolve: () => void; reject: (error: unknown) => void }>();
+onReplyDelivery({
+  begin(keep, receipt) {
+    const turn = String(keep.turn);
+    return new Promise<void>((resolve, reject) => savingAnswers.set(turn, { receipt, resolve, reject }));
+  },
+  received(device, id) {
+    const owner = deviceOf(device)?.owner;
+    if (!owner) return;
+    for (const list of everyChat(load(owner))) for (const m of list) {
+      const receipt = m.runner?.receipts?.find((r) => r.id === id && r.device === device);
+      if (receipt) return receipt.outcome;
+    }
+  },
+  changed: (keep) => tell(String(keep.username), String(keep.turn)),
+});
+
+function saveReply(username: string, turn: string): void {
+  const pending = savingAnswers.get(turn);
+  const runner = pending && messageOf(username, turn)?.runner;
+  try {
+    if (pending && runner) (runner.receipts ??= []).push(pending.receipt);
+    save(username);
+    pending?.resolve();
+  } catch (error) {
+    runner?.receipts?.pop();
+    pending?.reject(error);
+    throw error;
+  } finally {
+    savingAnswers.delete(turn);
+  }
+}
+
 /** A scheduled run whose reply went on after a restart has ended: api/automations.ts records it (this file can't import that one). */
 type RunEnded = (username: string, task: string, result: { status: "done" | "error"; text: string; chat?: string }) => void;
 let runEnded: RunEnded | undefined;
@@ -2774,6 +2821,12 @@ onAdopt("assistant", (open) => {
   for (const { keep } of open) runsOf(String(keep.username)).set(String(keep.turn), new AbortController());
   for (const { id, keep, device, provider, session } of open) {
     const [username, turn] = [String(keep.username), String(keep.turn)];
+    // The process can exit between committing the answer and unlinking the request.
+    const message = messageOf(username, turn);
+    if (message?.status !== "thinking" || message.runner?.receipts?.some((receipt) => receipt.id === id)) {
+      runsOf(username).delete(turn);
+      continue;
+    }
     places.set(turn, Number(keep.place) || 0);
     if (keep.mac) fromMac.add(turn);
     void runReply(username, turn, (run) =>
@@ -2896,7 +2949,7 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
     pendingSave.delete(username);
-    save(username);
+    saveReply(username, replyId);
     tell(username, replyId);
     nameIfUnnamed(username, chatWith(load(username), replyId));
     // the person hears it ended (a Stop is their own doing), and the next message's turn starts
@@ -3760,7 +3813,7 @@ export async function runInChat(
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
     pendingSave.delete(username);
-    save(username);
+    saveReply(username, reply.id);
     tell(username, reply.id);
     // a message sent while it ran, in its chat, waited for it
     void pump(username);

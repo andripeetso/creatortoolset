@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
+import uuid
 
 
 def stamp(path):
@@ -23,10 +25,16 @@ def main(args):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
     parser.add_argument("--output", action="append", type=Path)
-    parser.add_argument("--retry", action="store_true")
+    parser.add_argument("--track", type=Path, help="Publish a small status record to this chat's job folder")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--retry", action="store_true")
+    mode.add_argument("--wait", action="store_true", help="Join an existing job and verify its result")
+    mode.add_argument("--stop", action="store_true", help="Ask the supervisor to stop this run and wait for it")
     split = args.index("--") if "--" in args else len(args)
     options = parser.parse_args(args[:split])
     command = args[split + 1:]
+    if command and (options.wait or options.stop):
+        parser.error("Use --wait or --stop with a job file alone")
     job = options.job.resolve()
     log = Path(str(job) + ".log")
     lock = Path(str(job) + ".lock")
@@ -43,19 +51,82 @@ def main(args):
             summary.update(logBytes=info.st_size, lastOutput=info.st_mtime)
         print(json.dumps(summary), flush=True)
 
+    tracking = options.track.resolve() if options.track else None
+
     def save(state, **values):
         record.update(state=state, **values)
         tmp = Path(str(job) + ".writing")
         tmp.write_text(json.dumps(record))
         tmp.replace(job)
+        # A reconnect sees only this brief's job paths and observed states. Logs,
+        # outputs and command arguments stay with the project.
+        if tracking:
+            key = hashlib.sha256(str(job).encode()).hexdigest()
+            pointer = tracking / (key + ".json")
+            tmp = pointer.with_suffix(".writing")
+            tmp.write_text(json.dumps(dict(job=str(job), run=record["run"], state=state)))
+            tmp.replace(pointer)
 
-    # The child holds the same lock. If its observer dies, a reconnect cannot start a second renderer.
-    with lock.open("a") as guard:
+    def stop_file(run):
+        return job.with_name(job.name + "." + str(uuid.UUID(run)) + ".stop")
+
+    def supervise():
+        # Separate the observer from both the supervisor and its worker. Losing
+        # the terminal, SSH channel or AI process must not lose the exit status.
+        os.setsid()
+        with open(os.devnull, "r+b") as null:
+            for fd in (0, 1, 2):
+                os.dup2(null.fileno(), fd)
+        stop = stop_file(record["run"])
+        cancel = tracking / (record["run"] + ".stop") if tracking else None
         try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with log.open("ab") as stream:
+                proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                        pass_fds=(guard.fileno(),), start_new_session=True)
+        except OSError as exc:
+            save("failed", ended=time.time(), error=exc.strerror)
+            return 1
+        save("running", pid=proc.pid)
+        stopped = False
+        while True:
+            try:
+                code = proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if not (stop.exists() or (cancel and cancel.exists())):
+                    continue
+                # Signal only our own unreaped child group, never a PID from a file.
+                stopped = True
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    code = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    code = proc.wait()
+                break
+        files = {p: stamp(Path(p)) for p in outputs}
+        missing = [p for p in outputs if files[p] is None or files[p] == before[p]]
+        state = "stopped" if stopped else "failed" if code else "outputs missing or unchanged" if missing else "completed"
+        save(state, exitCode=code, ended=time.time(), files=files, unverified=missing)
+        stop.unlink(missing_ok=True)
+        if cancel:
+            cancel.unlink(missing_ok=True)
+        return 0 if state == "completed" else 1
+
+    # All three processes hold the same file description. If even the supervisor
+    # dies, a retry still cannot overlap a live worker. Readers may wait together.
+    with lock.open("a") as guard:
+        access = fcntl.LOCK_EX if command else fcntl.LOCK_SH
+        try:
+            fcntl.flock(guard, access | fcntl.LOCK_NB)
         except BlockingIOError:
-            report(json.loads(job.read_text()) if job.exists() else {}, "running")
-            return 0 if not command else 1
+            record = json.loads(job.read_text()) if job.exists() else {}
+            if options.stop and record.get("state") == "running" and record.get("run"):
+                stop_file(record["run"]).touch()
+            elif not options.wait:
+                report(record, "running")
+                return 1 if command or options.stop else 0
+            fcntl.flock(guard, fcntl.LOCK_SH)
         record = json.loads(job.read_text()) if job.exists() else {}
         signature = hashlib.sha256(json.dumps([os.getcwd(), command, outputs]).encode()).hexdigest()
         if record:
@@ -66,24 +137,27 @@ def main(args):
                 state = "outputs changed"
             if not command or state == "completed" or not options.retry:
                 report(record, state)
+                if options.wait:
+                    return 0 if state == "completed" else 1
+                if options.stop:
+                    return 0 if state in ("completed", "stopped") else 1
                 return 0 if not command or (state == "completed" and signature == record["signature"]) else 1
         before = {p: stamp(Path(p)) for p in outputs}
-        record = dict(signature=signature, started=time.time(), outputs=outputs)
+        if tracking:
+            tracking.mkdir(mode=0o700, parents=True, exist_ok=True)
+        record = dict(signature=signature, started=time.time(), outputs=outputs, run=str(uuid.uuid4()))
         save("running")
-        with log.open("ab") as stream:
+        pid = os.fork()
+        if pid == 0:
             try:
-                proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream,
-                                        stderr=subprocess.STDOUT, pass_fds=(guard.fileno(),))
-            except OSError as exc:
-                save("failed", ended=time.time(), error=exc.strerror)
-                report(record, "failed")
-                return 1
-            save("running", pid=proc.pid)
-            code = proc.wait()
-        files = {p: stamp(Path(p)) for p in outputs}
-        missing = [p for p in outputs if files[p] is None or files[p] == before[p]]
-        state = "failed" if code else "outputs missing or unchanged" if missing else "completed"
-        save(state, exitCode=code, ended=time.time(), files=files, unverified=missing)
+                result = supervise()
+            except BaseException:
+                # The inherited lock still protects a child if the supervisor failed.
+                result = 1
+            os._exit(result)
+        os.waitpid(pid, 0)
+        record = json.loads(job.read_text())
+        state = record["state"] if record["state"] != "running" else "interrupted"
         report(record, state)
         return 0 if state == "completed" else 1
 

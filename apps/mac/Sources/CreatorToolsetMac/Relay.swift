@@ -198,6 +198,7 @@ final class RelayRunner {
     /// relayFolder(for:localData:): Workshop session folders and the blob cache
     private let work: URL
     private let completions: BackgroundCompletions
+    private let replies: PendingReplies
     private let slots = DispatchSemaphore(value: RelayRunner.slotCount)
     private let lock = NSLock()
     private var stopped = false
@@ -240,6 +241,7 @@ final class RelayRunner {
         consent = Consent(host: [base.host, base.port.map(String.init)].compactMap { $0 }.joined(separator: ":"), isLocalServer: isLocalServer, prompt: prompt)
         self.home = home
         self.work = work
+        replies = PendingReplies(work: work, base: base, token: token)
         completions = BackgroundCompletions(work: work, base: base, token: token)
         self.onStatus = onStatus
         self.onRevoked = onRevoked
@@ -332,6 +334,17 @@ final class RelayRunner {
     /// Mac would take now (`editor`), and a site with such a step queued answers `{"editor": true}`; only then is the
     /// step claimed. A site that never says so is never asked.
     func serve() {
+        // First settle answers left by the previous launch. The first poll also tells
+        // the server which requests we still have, so it can recover the others.
+        replies.restore { id, route, body in
+            guard !isStopped, Self.retryReply(postReply(id, route, body)) else { return }
+            // One unavailable request must not prevent other answers or work from
+            // getting through. It stays in activeReplies until acknowledged.
+            DispatchQueue.global(qos: .utility).async { [self] in
+                sleepUnlessStopped(1)
+                _ = sendReply(id, route, body)
+            }
+        }
         var pollFailed = false   // a poll's error clears once a poll goes through again (the menu bar's problem dot)
         while !isStopped {
             deliverCompletions()
@@ -360,6 +373,7 @@ final class RelayRunner {
                 return
             }
             if reply.status == 200, let req = RelayRequest(json: reply.data) {
+                if req.timeoutMs == 0 { replies.start(req.id) }
                 DispatchQueue.global(qos: .utility).async { [self] in job(req) }   // job() releases the slot
                 continue
             }
@@ -462,7 +476,7 @@ final class RelayRunner {
         // when one of its steps waits, before the worker ever claimed (Worker.swift)
         // `sessions`: this app keeps an assistant chat's session for every CLI it runs, not Claude's alone
         // `background`: this app keeps a chat's run past its reply for work the AI left running (LiveRun)
-        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion, "sessions": true, "background": true]
+        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion, "sessions": true, "background": true, "activeReplies": replies.active]
         if let kinds { body["editor"] = kinds }
         return body
     }
@@ -633,19 +647,32 @@ final class RelayRunner {
         thread.start()
     }
 
+    private static func retryReply(_ code: Int?) -> Bool {
+        guard let code else { return true }
+        return code >= 500 || code == 408 || code == 429
+    }
+
     /// Retry the same result until the server acknowledges it, retires the request, or the relay stops.
     /// A dropped connection after an accepted POST is never a reason to repeat the work itself.
     static func deliverReply(stopped: () -> Bool, pause: (Int) -> Void, post: () -> Int?) -> Bool {
         var delay = 1
         while !stopped() {
-            if let code = post() {
-                if (200..<300).contains(code) { return true }
-                if code < 500 && code != 408 && code != 429 { return false }
-            }
+            let code = post()
+            if !retryReply(code) { return (200..<300).contains(code ?? 0) }
             pause(delay)
             delay = min(delay * 2, 8)
         }
         return false
+    }
+
+    private func postReply(_ id: String, _ route: String, _ body: [String: Any]) -> Int? {
+        let status = try? api.call("POST", "/api/devices/relay/\(id)/\(route)", body, timeout: 15).status
+        replies.acknowledge(id, status)
+        return status
+    }
+
+    private func sendReply(_ id: String, _ route: String, _ body: [String: Any]) -> Bool {
+        Self.deliverReply(stopped: { isStopped }, pause: sleepUnlessStopped) { postReply(id, route, body) }
     }
 
     /// the Mac relay run(): one request, answered through the four routes.
@@ -659,9 +686,8 @@ final class RelayRunner {
         func deliver(_ route: String, _ body: [String: Any]) -> Bool {
             let path = "\(base)/\(route)"
             if request.timeoutMs == 0 {
-                return Self.deliverReply(stopped: { isStopped }, pause: sleepUnlessStopped) {
-                    try? api.call("POST", path, body, timeout: 15).status
-                }
+                replies.record(request.id, route, body)
+                return sendReply(request.id, route, body)
             }
             guard let code = try? api.call("POST", path, body, tries: 4).status else { return false }
             return (200..<300).contains(code)
@@ -722,11 +748,16 @@ final class RelayRunner {
                 req.workdir = URL(fileURLWithPath: realPath(folder.path))
                 if req.asks { req.permissionMode = effectivePermissionMode(req) { consent.hasChatConsent } }
             }
+            let jobs = AssistantJobs(work: work, base: api.base, token: api.token, key: req.jobKey)
+            if req.asks, let script = Bundle.main.url(forResource: "assistant-job", withExtension: "py") {
+                req.user = jobs.instructions(script: script) + "\n\n" + req.user
+            }
             let cli = binary(opts.driver, home: home) ?? opts.driver
             let turn = LiveRun.Turn(send: { [self] text in
                 // a blip is not a stop: the next post carries the whole text anyway
                 guard let reply = try? api.call("POST", "\(base)/text", ["text": text]) else { return true }
-                return reply.status != 404
+                if reply.status == 404 { jobs.stop(); return false }
+                return true
             }, step: { [self] label in
                 _ = try? api.call("POST", "\(base)/step", ["label": Self.progressLabel(label)])
             }, ask: { [self] question in
@@ -740,7 +771,7 @@ final class RelayRunner {
                     "ask_id": question.id, "tool": question.tool, "description": String(question.description.prefix(300)),
                     "reason": String(question.reason.prefix(300)), "detail": question.detail,
                 ], timeout: 30) else { return nil }
-                if reply.status == 404 { return "gone" }
+                if reply.status == 404 { jobs.stop(); return "gone" }
                 guard reply.status == 200, let obj = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any] else { return nil }
                 return obj["status"] as? String
             })

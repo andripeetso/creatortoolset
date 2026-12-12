@@ -71,7 +71,9 @@ struct AcpLaunch: Equatable {
 struct RelayRequest {
     let id: String
     let system: String
-    let user: String
+    var user: String
+    /// Stable across passes and reconnects for the same brief.
+    let jobKey: String
     let web: Bool
     /// var: big files arrive as "sha256:…" and are swapped for the kept text before the run (resolveBlobs)
     var files: [String: String]
@@ -117,6 +119,7 @@ struct RelayRequest {
         self.id = id
         system = obj["system"] as? String ?? ""
         user = obj["user"] as? String ?? ""
+        jobKey = obj["jobKey"] as? String ?? id
         web = obj["web"] as? Bool ?? false
         files = (obj["files"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
         driver = (obj["driver"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "claude"

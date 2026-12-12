@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,7 @@ afterEach(async () => {
 
 type View = import("../contracts/assistant").AssistantView;
 type Automation = import("../contracts/automations").Automation;
-type Job = { id: string; user: string; asks?: boolean; mcp: { token: string } };
+type Job = { id: string; jobKey: string; user: string; asks?: boolean; mcp: { token: string } };
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ method: "POST", headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
@@ -46,7 +46,7 @@ async function person(s: Server, name: string, driver: "claude" | "codex" = "cla
   return (on: Server) => ({
     send: (text: string) => on.app.request("/api/assistant/turn", json({ text }, { cookie })),
     stop: () => on.app.request("/api/assistant/stop", json({}, { cookie })),
-    claim: async (background = false) => (await (await on.app.request("/api/devices/relay/wait", json({ background }, device))).json()) as Job,
+    claim: async (background = false, activeReplies?: string[]) => (await (await on.app.request("/api/devices/relay/wait", json({ background, activeReplies }, device))).json()) as Job,
     relay: (id: string, what: string, body: unknown) => on.app.request(`/api/devices/relay/${id}/${what}`, json(body, device)),
     checkpoint: async (token: string, handoff = false) => {
       const call = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "work_checkpoint", arguments: {
@@ -257,12 +257,94 @@ describe("a restart of the server while the Mac writes a reply", () => {
     expect((await editor.reply()).text).toContain("Reviewed the selects");
     await editor.relay(first.id, "done", { text: "Selects reviewed." });
     const next = await editor.claim();
+    expect(first.jobKey).toBeTruthy();
+    expect(next.jobKey).toBe(first.jobKey);
     expect(next.user).toContain("Verify chapter two audio");
     expect(next.user).toContain("selects.csv row 4");
     await editor.checkpoint(next.mcp.token, true);
     await editor.relay(next.id, "done", { text: "Audio checked." });
     await tick();
     expect(await editor.reply()).toMatchObject({ status: "done", text: "Audio checked." });
+  });
+
+  it("accepts an offline answer after a restart and remembers the receipt after another restart", async () => {
+    const first = await boot();
+    const editor = await person(first, "resend", "codex");
+    const other = await person(first, "different");
+    const poll = editor(first).claim(false, []);
+    await editor(first).send("Verify the export");
+    const job = await poll;
+    await editor(first).relay(job.id, "step", { label: "Running a command" });
+    await first.devicesSaved();
+    const after = await boot();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    try {
+      after.settleAfterRestart();
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(await editor(after).reply()).toMatchObject({ status: "thinking", wait: { for: "computer" } });
+      const openFile = path.join(DATA, "mac-claude-open", job.id + ".json");
+      const saved = readFileSync(openFile);
+      const answer = { text: "Export verified.", usage: { input: 4, output: 2, cost_usd: 0.1 } };
+      expect((await editor(after).relay(job.id, "done", answer)).status).toBe(200);
+      expect(await editor(after).reply()).toMatchObject({ status: "done", text: answer.text });
+      expect(JSON.stringify(await editor(after).reply())).not.toContain(job.id);
+      await after.devicesSaved();
+      // Simulate a crash between the atomic chat save and removal of the open request.
+      writeFileSync(openFile, saved);
+      const again = await boot();
+      expect((await editor(again).relay(job.id, "done", { ...answer, text: "Overwrite" })).status).toBe(200);
+      expect((await editor(again).relay(job.id, "fail", {})).status).toBe(404);
+      expect((await other(again).relay(job.id, "done", {})).status).toBe(404);
+      expect(await editor(again).reply()).toMatchObject({ status: "done", text: answer.text });
+      expect(readdirSync(path.join(DATA, "mac-claude-open"))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps both receipts when a missing session needs a fresh provider attempt", async () => {
+    const s = await boot();
+    const editor = await person(s, "receipts");
+    await editor(s).send("Read the notes");
+    const intro = await editor(s).claim(false, []);
+    await editor(s).relay(intro.id, "done", { text: "Read.", session_id: "earlier" });
+    await editor(s).send("Summarize the notes");
+    const old = await editor(s).claim(false, []);
+    expect(old.jobKey).not.toBe(intro.jobKey);
+    const failure = { gone: true, error: "Session gone" };
+    expect((await editor(s).relay(old.id, "fail", failure)).status).toBe(200);
+    const fresh = await editor(s).claim(false, []);
+    expect(fresh.jobKey).toBe(old.jobKey);
+    expect((await editor(s).relay(fresh.id, "done", { text: "Summary" })).status).toBe(200);
+    await s.devicesSaved();
+    const next = await boot();
+    expect((await editor(next).relay(old.id, "fail", failure)).status).toBe(200);
+    expect((await editor(next).relay(fresh.id, "done", { text: "Duplicate" })).status).toBe(200);
+    expect(await editor(next).reply()).toMatchObject({ status: "done", text: "Summary" });
+  });
+
+  it("only resumes work the returning app no longer has, and respects Stop while offline", async () => {
+    const s = await boot();
+    const editor = (await person(s, "outbox", "codex"))(s);
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    try {
+      await editor.send("Check the whole film");
+      const first = await editor.claim(false, []);
+      await editor.relay(first.id, "step", { label: "Running a command" });
+      await vi.advanceTimersByTimeAsync(70_000);
+      const next = await editor.claim(false, []);
+      expect(next.jobKey).toBe(first.jobKey);
+      expect(next.user).toContain("Running a command");
+      expect((await editor.relay(first.id, "done", { text: "Old answer" })).status).toBe(404);
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(await editor.reply()).toMatchObject({ wait: { for: "computer" } });
+      expect((await editor.stop()).status).toBe(200);
+      await tick();
+      expect((await editor.relay(next.id, "done", { text: "Too late" })).status).toBe(404);
+      expect(await editor.reply()).toMatchObject({ status: "done", text: "*Stopped.*" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("holds a disconnected run until its computer returns and can stop it while it waits", async () => {

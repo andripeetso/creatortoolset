@@ -6,6 +6,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync
 import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DRIVERS, EFFORTS, MAX_REPORTED_MODELS, MODE_RE, differentProviderAdvice, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope } from "../../contracts/providers";
+import type { AssistantReceipt as Receipt } from "../../contracts/assistant";
 import type { DeviceHint } from "../../contracts/devices";
 import { isLimitNotice, limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
 import { env, keepsOverRestart } from "./env";
@@ -329,6 +330,8 @@ interface Req {
   keep?: Kept;
   timeoutMs?: number;
   skipFailOutcome?: boolean;
+  /** This app saves terminal posts before sending them and reconciles its requests at each poll. */
+  durable?: boolean;
   claimed: boolean;
   /** start of the optional deadline, adjusted for time spent waiting for permission (/:id/ask) */
   claimedAt: number;
@@ -344,12 +347,32 @@ interface Req {
 }
 
 const reqs = new Map<string, Req>();
+type ReplyDelivery = {
+  begin: (keep: Kept, receipt: Receipt) => Promise<void>;
+  received: (device: string, id: string) => Receipt["outcome"] | undefined;
+  changed: (keep: Kept) => void;
+};
+let delivery: ReplyDelivery | undefined;
+export const onReplyDelivery = (site: ReplyDelivery): void => void (delivery = site);
+const finishing = new Set<string>();
+const awaitingComputer = new Set<string>();
+export const waitingForRelay = (turn: string): boolean => awaitingComputer.has(turn);
+
+function waiting(r: Req, value: boolean) {
+  if (!r.durable || !r.keep) return;
+  const turn = String(r.keep.turn);
+  if (awaitingComputer.has(turn) === value) return;
+  if (value) awaitingComputer.add(turn);
+  else awaitingComputer.delete(turn);
+  delivery?.changed(r.keep);
+}
+
 /** A relay poll means this computer can take queued assistant work again. */
 let relayReady: ((device: string) => void) | undefined;
 export const onRelayReady = (fn: (device: string) => void): void => void (relayReady = fn);
 
 /** the polls waiting for a request, each for its device; `step` asks again whether the hint is due (a poll that listed editor kinds) */
-let waiters: Array<{ device: string; fn: (r: Req | DeviceHint | null) => void; step?: () => Promise<DeviceHint | null> }> = [];
+let waiters: Array<{ device: string; durable: boolean; fn: (r: Req | DeviceHint | null) => void; step?: () => Promise<DeviceHint | null> }> = [];
 const reportRefreshes = new Map<string, { id: string; queued: boolean; done: Promise<boolean>; finish: (received: boolean) => void }>();
 
 /** One probe per computer. A regular background report or a previous refresh can't finish this request. */
@@ -430,7 +453,8 @@ function next(device: string): Req | undefined {
   return open.find((r) => !r.background) ?? (busy < backgroundRoom(device) ? open.find((r) => r.background) : undefined);
 }
 
-function claim(r: Req): Req {
+function claim(r: Req, durable: boolean): Req {
+  if (durable && r.keep?.kind === "assistant") r.durable = true;
   r.claimed = true;
   r.claimedAt = r.seen = Date.now();
   keepOpen(r);
@@ -440,13 +464,13 @@ function claim(r: Req): Req {
 /* ---- claimed requests kept on disk, so a restart doesn't lose their answers ---- */
 
 /** What the file holds: who runs it and for whom. The Mac already has the prompt, the files and the token. */
-type Saved = Pick<Req, "id" | "device" | "web" | "background" | "label" | "model" | "provider" | "workspace" | "session" | "timeoutMs"> & { keep: Kept };
+type Saved = Pick<Req, "id" | "device" | "web" | "background" | "label" | "model" | "provider" | "workspace" | "session" | "timeoutMs" | "durable"> & { keep: Kept };
 const openDir = () => path.join(env.dataDir, "mac-claude-open");
 const openFile = (id: string) => path.join(openDir(), `${id}.json`);
 
 function keepOpen(r: Req): void {
   if (!r.keep || !keepsOverRestart()) return;
-  const saved: Saved = { id: r.id, device: r.device, web: r.web, background: r.background, label: r.label, model: r.model, provider: r.provider, workspace: r.workspace, session: r.session, ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}), keep: r.keep };
+  const saved: Saved = { id: r.id, durable: r.durable, device: r.device, web: r.web, background: r.background, label: r.label, model: r.model, provider: r.provider, workspace: r.workspace, session: r.session, ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}), keep: r.keep };
   try {
     mkdirSync(openDir(), { recursive: true, mode: 0o700 });
     const tmp = `${openFile(r.id)}.tmp-${process.pid}`;
@@ -493,7 +517,7 @@ export function keptOpen(): Open[] {
   }
   return names.flatMap((name) => {
     const id = name.replace(/\.json$/, "");
-    const saved = name.endsWith(".json") && !reqs.has(id) ? readOpen(id) : null;
+    const saved = name.endsWith(".json") && !reqs.has(id) && !finishing.has(id) ? readOpen(id) : null;
     return saved ? [saved] : [];
   });
 }
@@ -551,7 +575,7 @@ function pump() {
       continue;
     }
     waiters.splice(i, 1);
-    w.fn(claim(r));
+    w.fn(claim(r, w.durable));
   }
 }
 
@@ -658,8 +682,12 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
           r.onHeartbeat?.(); // its tool token was issued before queuing
         } else if (now - availableSince > patienceMs(r.background, busy, env.isProduction ? started - startedAt : Infinity))
           r.fail(new MacClaudeError(unclaimedMessage(r.device, on), "unclaimed"));
-      } else if (now - r.seen > SILENT_MS) r.fail(new MacClaudeError("The Mac stopped answering", "disconnected"));
-      else if (timeoutMs > 0 && now - r.claimedAt >= timeoutMs) {
+      } else if (now - r.seen > SILENT_MS) {
+        // A saved answer may come back hours later. Only a poll from this computer
+        // can tell us the app no longer has the request. Stop still aborts it now.
+        if (r.durable && deviceRecord(r.device)) waiting(r, true);
+        else r.fail(new MacClaudeError("The Mac stopped answering", "disconnected"));
+      } else if (timeoutMs > 0 && now - r.claimedAt >= timeoutMs) {
         const mins = Math.max(1, Math.round(timeoutMs / 60_000));
         r.fail(new MacClaudeError(`${driverLabel(r.provider?.driver)} took over ${mins} ${mins === 1 ? "minute" : "minutes"}`, "timeout"));
       }
@@ -667,7 +695,8 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
     function end() {
       clearInterval(check);
       reqs.delete(r.id);
-      if (r.keep) dropOpen(`${r.id}.json`);
+      waiting(r, false);
+      if (r.keep && !finishing.has(r.id)) dropOpen(`${r.id}.json`);
       cancel?.removeEventListener("abort", onAbort);
       pump(); // a background slot may be free now
     }
@@ -710,12 +739,24 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     else sessionMacs.delete(device);
     if (b.background === true) workMacs.add(device);
     else workMacs.delete(device);
+    const durable = Array.isArray(b.activeReplies);
+    const active = new Set(Array.isArray(b.activeReplies) ? b.activeReplies : []);
+    for (const r of reqs.values()) {
+      if (r.device !== device || !r.durable || !r.claimed) continue;
+      if (active.has(r.id)) {
+        r.seen = Date.now();
+        waiting(r, false);
+        r.onHeartbeat?.();
+      } else if (Date.now() - r.seen > SILENT_MS) {
+        r.fail(new MacClaudeError("The Mac stopped answering", "disconnected"));
+      }
+    }
     relayReady?.(device);
     // a poll that lists editor step kinds (contracts/devices.ts): when one waits that this device could claim now, the
     // poll is answered with the hint, after any AI request. A poll that lists none is never answered with it.
     const step = "editor" in b || "work" in b ? await editorWaits?.(device, b.editor, b.work) : null;
     const queued = next(device);
-    if (queued) return c.json(packFor(claim(queued), keeps));
+    if (queued) return c.json(packFor(claim(queued, durable), keeps));
     const refresh = reportRefreshes.get(device);
     if (refresh?.queued) {
       refresh.queued = false;
@@ -734,7 +775,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
         resolve(null);
       };
       const w = {
-        device,
+        device, durable,
         ...(("editor" in b || "work" in b) && editorWaits ? { step: () => editorWaits(device, b.editor, b.work) } : {}),
         fn: (r: Req | DeviceHint | null) => {
           clearTimeout(timer);
@@ -774,6 +815,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     if (!r) return c.json({ error: "Not found" }, 404);
     const b = await body(c);
     r.seen = Date.now();
+    waiting(r, false);
     r.onHeartbeat?.();
     // Codex sends separate messages within a turn, so the next update may be shorter.
     if (typeof b.text === "string" && b.text && b.text !== r.text &&
@@ -790,6 +832,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     if (!r) return c.json({ error: "Not found" }, 404);
     const b = await body(c);
     r.seen = Date.now();
+    waiting(r, false);
     if (typeof b.label === "string" && b.label.trim()) {
       try {
         r.onStep?.(b.label.trim().slice(0, 300));
@@ -806,6 +849,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     if (!r) return c.json({ error: "Not found" }, 404);
     const prev = r.seen;
     const now = (r.seen = Date.now());
+    waiting(r, false);
     const b = await body(c);
     const text = (k: string, max: number) => (typeof b[k] === "string" ? (b[k] as string).slice(0, max) : "");
     const id = text("ask_id", 100);
@@ -825,23 +869,49 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     return c.json({ status });
   });
 
-  // The Mac can retry the final post when an acknowledgement was lost. Retain only
-  // the request identity for the relay retry window. Never apply a terminal event twice.
-  const receipts = new Map<string, { device: string; outcome: "done" | "fail" }>();
-  function acceptEnd(c: Context, r: Req | undefined, b: Record<string, unknown>, outcome: "done" | "fail") {
+  // Retrying a lost acknowledgement must not count usage or run a handoff twice.
+  // A newer app can retry even after a restart, so the chat commits its receipt
+  // together with the answer before we retire the open request or return success.
+  const receipts = new Map<string, Receipt & { saved?: Promise<void> }>();
+  function acceptEnd(c: Context, r: Req | undefined, b: Record<string, unknown>, outcome: Receipt["outcome"]) {
     const id = c.req.param("id") ?? "";
+    const device = c.get("device");
     const receipt = receipts.get(id);
-    if (receipt) return receipt.device === c.get("device") && receipt.outcome === outcome
-      ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404);
+    if (receipt) {
+      if (receipt.device !== device || receipt.outcome !== outcome) return c.json({ error: "Not found" }, 404);
+      return receipt.saved ? c.json({ error: "Saving reply" }, 503) : c.json({ ok: true });
+    }
     // Stop can land while reading the body or waiting for an earlier delta to finish.
     if (!r || reqs.get(id) !== r) {
+      const received = delivery?.received(device, id);
+      if (received) return received === outcome ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404);
       const usage = usageOf(b.usage, "");
       if (usage) void recordUsage("Stopped", usage, undefined, undefined, null);
       return c.json({ error: "Not found" }, 404);
     }
-    receipts.set(id, { device: r.device, outcome });
-    setTimeout(() => receipts.delete(id), SILENT_MS).unref();
+    const terminal = { id, device: r.device, outcome };
+    const saved = r.durable && r.keep && delivery ? delivery.begin(r.keep, terminal) : undefined;
+    if (saved) finishing.add(id);
+    receipts.set(id, { ...terminal, saved });
     return r;
+  }
+
+  async function acknowledge(c: Context, r: Req) {
+    const receipt = receipts.get(r.id)!;
+    if (receipt.saved) {
+      try {
+        await receipt.saved;
+        dropOpen(`${r.id}.json`);
+        delete receipt.saved;
+      } catch {
+        receipts.delete(r.id);
+        return c.json({ error: "Could not save reply" }, 503);
+      } finally {
+        finishing.delete(r.id);
+      }
+    }
+    setTimeout(() => receipts.delete(r.id), SILENT_MS).unref();
+    return c.json({ ok: true });
   }
 
   app.post("/:id/done", async (c) => {
@@ -859,10 +929,10 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
       err.usage = usageOf(b.usage, askedModel(r));
       err.limited = { until: limitResetAt(text) };
       r.fail(err);
-      return c.json({ ok: true });
+      return acknowledge(c, r);
     }
     r.done(text, usageOf(b.usage, askedModel(r)) ?? { tokens: 0, costUsd: 0 }, r.session ? sessionOf(b) : undefined, backgroundOf(b));
-    return c.json({ ok: true });
+    return acknowledge(c, r);
   });
 
   /** A run a Mac keeps for work its AI left running: is the work still wanted? 404 stops it (its card was stopped, or is gone). */
@@ -909,7 +979,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const raw = String(b.error ?? "");
     if (b.limit === true || /\b429\b|rate_limit_error/.test(raw)) err.limited = { until: limitResetAt(raw) };
     r.fail(err);
-    return c.json({ ok: true });
+    return acknowledge(c, r);
   });
 
   /** The plan limits of this Mac's config folders (Limits.swift, every five minutes). Kept in DATA_DIR/limits.json (api/lib/limits.ts); never a token. */
@@ -1047,6 +1117,7 @@ const pack = (r: Req) => ({
   // wake: the reply was started because work the AI left running has ended; a Mac that kept the run lets it carry the turn its CLI began for that
   ...(r.session ? { session: r.session.key, ...(r.session.chat ? { chat: true } : {}), ...(r.session.wake ? { wake: true } : {}), ...(r.session.resume ? { resume: r.session.resume, ...(r.session.fork ? { fork: true } : {}) } : {}) } : {}),
   ...(r.mcp ? { mcp: r.mcp } : {}),
+  ...(r.keep?.kind === "assistant" && r.keep.jobKey ? { jobKey: r.keep.jobKey } : {}),
   ...(r.onAsk ? { asks: true, ...(r.permissionMode && r.permissionMode !== "manual" ? { permissionMode: r.permissionMode } : {}) } : {}),
   ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}),
 });

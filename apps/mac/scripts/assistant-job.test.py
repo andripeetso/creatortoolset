@@ -1,6 +1,7 @@
 """Run with python3 assistant-job.test.py on macOS or Linux."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -41,8 +42,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.call(self.args(self.write, True))["state"], "completed")
 
     def test_reconnect_while_worker_holds_the_job(self):
-        # A pipe gives the test a deterministic start and finish, including when the supervisor vanishes.
-        import os
+        # A pipe gives the test a deterministic start and finish, including when the observer vanishes.
         os.mkfifo(self.cwd / "ready")
         os.mkfifo(self.cwd / "finish")
         os.mkfifo(self.cwd / "finished")
@@ -60,12 +60,36 @@ class CommandTests(unittest.TestCase):
                     pass
                 with (self.cwd / "finished").open():
                     pass
-        # Wait for the worker to close its files. A process name or a reused PID proves nothing.
-        import fcntl
-        with (self.cwd / "job.json.lock").open() as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        self.assertEqual(self.call(self.cli)["state"], "interrupted")
+        result = self.call(self.cli + ["--wait"])
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(self.call(self.args(code))["pid"], result["pid"])
         self.assertEqual((self.cwd / "output").read_text(), "once")
+
+    def test_stop_and_retry_have_separate_run_ids(self):
+        os.mkfifo(self.cwd / "ready")
+        args = self.args("open('ready','w').close();import time;time.sleep(60)")
+        args[3:3] = ["--track", "chat"]
+        with subprocess.Popen(args, cwd=self.cwd, stdout=subprocess.DEVNULL) as proc:
+            with (self.cwd / "ready").open():
+                pass
+            pointer = next((self.cwd / "chat").glob("*.json"))
+            live = json.loads(pointer.read_text())
+            self.assertEqual(live["state"], "running")
+            self.assertEqual(live["job"], str(self.cwd / "job.json"))
+            self.assertNotIn("time.sleep", pointer.read_text())
+            stopped = self.call(self.cli + ["--stop"])
+            self.assertEqual(stopped["state"], "stopped")
+            self.assertNotEqual(proc.wait(timeout=5), 0)
+            self.assertEqual(json.loads(pointer.read_text())["state"], "stopped")
+        self.assertEqual(self.call(self.cli + ["--wait"], False)["state"], "stopped")
+        retry = self.call(self.args(self.write, True))
+        self.assertNotEqual(retry["run"], live["run"])
+        self.assertEqual(retry["state"], "completed")
+
+    def test_wait_after_failure_reports_the_exit_status(self):
+        self.call(self.args("raise SystemExit(12)"), False)
+        self.assertEqual(self.call(self.cli + ["--wait"], False)["exitCode"], 12)
+        self.assertEqual(self.call(self.args(self.write), False)["state"], "failed")
 
 
 if __name__ == "__main__":

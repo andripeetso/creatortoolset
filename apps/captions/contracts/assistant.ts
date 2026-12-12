@@ -39,6 +39,9 @@ export interface AssistantMessageAi {
   name?: string;
 }
 
+/** Stored privately with the reply. A lost acknowledgement may be retried after restart. */
+export type AssistantReceipt = { id: string; device: string; outcome: "done" | "fail" };
+
 export interface AssistantMessage {
   id: string;
   /** "note" = something the app recorded, such as a key saved. */
@@ -73,7 +76,7 @@ export interface AssistantMessage {
   /** The computer disappeared mid-turn, as distinct from Stop or a provider refusal. */
   interrupted?: true;
   /** Where to check the files if a turn loses its connection. */
-  runner?: { computer: string; url: string };
+  runner?: { computer: string; url: string; receipts?: AssistantReceipt[] };
   /** The latest verified milestone of this reply, saved before the next long operation. */
   checkpoint?: { completed: string; evidence: string; next: string; handoff?: true };
   /** The current step and the last change the app saw. Connection checks never advance these times. */
