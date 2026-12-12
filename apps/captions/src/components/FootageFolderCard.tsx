@@ -1,7 +1,8 @@
 import { useNavigate } from "react-router";
-import { LIBRARY_WORDS, type WatchStatus } from "@contracts/library";
+import { LIBRARY_WORDS } from "@contracts/library";
 import { Button } from "@/components/ui/button";
-import { getWatch } from "@/lib/library";
+import { canChange, useAuth } from "@/lib/auth";
+import { listLibraries } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 
 /**
@@ -11,10 +12,11 @@ import { useCachedLoad } from "@/lib/local-cache";
  */
 export function FootageFolderCard({ libraryId, onUpload, page = false, needsSetup = true }: { libraryId: string; onUpload?: () => void; page?: boolean; needsSetup?: boolean }) {
   const navigate = useNavigate();
-  // only the owner gets the watch status: its presence is what makes this person the owner
-  const live = useCachedLoad<WatchStatus>(`/api/library/${libraryId}/watch`, () => getWatch(libraryId));
-  if (!live.data && !live.error) return null; // still being read
-  const owner = !!live.data;
+  const writable = useAuth((s) => canChange(s.me, "media"));
+  const live = useCachedLoad("/api/library", () => listLibraries());
+  const library = live.data?.find((item) => item.id === libraryId);
+  if (!library || !writable || (library.readOnly && !library.canAdd)) return null;
+  const setup = !library.readOnly && needsSetup && !library.settings.setupAt;
 
   const box = page
     ? "mx-auto flex w-full max-w-md flex-col items-center gap-5 py-10 text-center sm:py-14"
@@ -25,12 +27,12 @@ export function FootageFolderCard({ libraryId, onUpload, page = false, needsSetu
     <section aria-label="Empty library" className={box}>
       {page && <p className="text-sm text-zinc-500">No clips</p>}
       <div className="flex flex-wrap items-center justify-center gap-2">
-        {owner && needsSetup && (
+        {setup && (
           <Button size={size} onClick={() => navigate("/library?setup=1")}>
             {LIBRARY_WORDS.setupButton}
           </Button>
         )}
-        <Button size={size} variant={owner && needsSetup ? "outline" : "default"} onClick={() => (onUpload ? onUpload() : navigate("/library"))}>
+        <Button size={size} variant={setup ? "outline" : "default"} onClick={() => (onUpload ? onUpload() : navigate("/library"))}>
           Upload files
         </Button>
       </div>

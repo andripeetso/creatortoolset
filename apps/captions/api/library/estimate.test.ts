@@ -1018,3 +1018,42 @@ describe("Wave 4 estimate accuracy fixes", () => {
 
 
 
+
+describe("setup estimates", () => {
+  it("changes the hourly rate with the proposed breakdown model", async () => {
+    const { saveMyKey } = await import("../my-keys");
+    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
+    try {
+      const proposal = async (watchModel: string) =>
+        (await estimate("lib_e", "local", { clips: 0, bytes: 0, effort: "high", watchModel })).proposal!;
+      const full = await proposal("gemini-3.8-flash");
+      const light = await proposal("gemini-3.5-flash-lite");
+      expect(full.needs).toEqual([]);
+      expect(full.hourUsd! - light.hourUsd!).toBeCloseTo(
+        watchUsdPerHour("standard", "gemini-3.8-flash") - watchUsdPerHour("standard", "gemini-3.5-flash-lite"), 6,
+      );
+    } finally {
+      saveMyKey("local", "GEMINI_API_KEY", null);
+    }
+  });
+
+  it("prices an unsaved effort, model and known duration without changing the library", async () => {
+    const saved = () => d.prepare("SELECT settings FROM libraries WHERE id = 'lib_e'").get();
+    const before = saved();
+    const drop = { clips: 4, bytes: 0, duration: 240 };
+    const off = await estimate("lib_e", "local", { ...drop, effort: "off" });
+    expect(off.minutes).toBe(4);
+    expect(off.steps.filter((s) => s.step !== "files").every((s) => s.route === "off")).toBe(true);
+    expect(off.proposal).toEqual({ needs: [], hourUsd: 0 });
+    const low = await estimate("lib_e", "local", { ...drop, effort: "low" });
+    expect(low.steps.find((s) => s.step === "describe")?.route).toBe("provider");
+    expect(low.steps.find((s) => s.step === "look")?.route).toBe("off");
+    const high = await estimate("lib_e", "local", { ...drop, effort: "high", watchModel: "antigravity" });
+    expect(high.steps.find((s) => s.step === "look")?.route).toBe("provider");
+    expect(high.proposal?.watchModel).toBe("antigravity");
+    expect(high.proposal?.needs.join(" ")).toContain("Antigravity");
+    expect(high.proposal?.hourUsd).toBeUndefined();
+    expect(high.unanalyzed).toBeUndefined();
+    expect(saved()).toEqual(before);
+  });
+});

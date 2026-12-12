@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { LOOK_LEVELS, MADE_KINDS, WATCH_MODELS, type LibraryEstimate, type LibraryMade, type MadeKind, type LibraryProgress, type LibraryStage, type LibraryStatus, type LibraryStep, type LibraryStepEstimate, type LibraryStepRoute } from "../../contracts/library";
+import type { SetupEstimate } from "../../contracts/library-setup";
+import { ANALYSIS_LEVELS, flagsOf, LOOK_LEVELS, MADE_KINDS, WATCH_MODELS, type AnalysisFlags, type LibraryMade, type MadeKind, type LibraryProgress, type LibraryStage, type LibraryStatus, type LibraryStep, type LibraryStepEstimate, type LibraryStepRoute } from "../../contracts/library";
 import { aiFor } from "../ai-complete";
 import { BACKGROUND_SLOTS, macUsageSince } from "../lib/mac-claude";
 import { libraryDb, libraryLookLevel, librarySetting } from "./db";
@@ -221,25 +222,25 @@ function footageOf(db: DatabaseSync, libraryId: string) {
 type Route = { route: LibraryStepRoute; missing?: string };
 
 /** What each step runs on for `username` in this library, as the worker would pick it. `all`: a step switched off too. */
-export function routesOf(libraryId: string, username: string, all = false): Record<LibraryStep, Route> {
+export function routesOf(libraryId: string, username: string, all = false, proposed?: AnalysisFlags): Record<LibraryStep, Route> {
   let describe: Route = { route: "off" };
-  if (all || librarySetting(libraryId, "describe")) {
+  if (all || (proposed?.describe ?? librarySetting(libraryId, "describe"))) {
     const r = aiFor(whoFor(username), "library", DESCRIBE_LABEL);
     describe = r.off ? { route: "none", missing: r.off } : r.only?.includes("mac") ? { route: "provider" } : { route: r.bill ? "budget" : "api" };
   }
   let look: Route = { route: "off" };
-  if (all || librarySetting(libraryId, "look")) {
+  if (all || (proposed?.look ?? librarySetting(libraryId, "look"))) {
     const r = aiFor(whoFor(username), "library", LOOK_LABEL);
     look = r.off ? { route: "none", missing: r.off } : r.only?.includes("mac") ? { route: "provider" } : { route: r.bill ? "budget" : "api" };
   }
   let transcript: Route;
   try {
-    transcript = { route: transcribeRoute(username).provider };
+    transcript = proposed?.transcribe === false ? { route: "off" } : { route: transcribeRoute(username).provider };
   } catch (e) {
     transcript = { route: "none", missing: e instanceof NeedsKey ? e.message : String(e) };
   }
   let embed: Route = { route: "off" };
-  if (all || librarySetting(libraryId, "embed")) {
+  if (all || (proposed?.embed ?? librarySetting(libraryId, "embed"))) {
     try {
       embed = { route: "device" in embedRoute(username) ? "device" : "openai" };
     } catch (e) {
@@ -419,6 +420,10 @@ export interface DropItem {
 
 /** What is going in: `clips` files of `bytes` in all, `audio` of them sound only (`audioBytes`), from a music folder or not. */
 export interface Drop {
+  /** Setup can price an unsaved preset without changing the library or queueing any work. */
+  effort?: string;
+  watchModel?: string;
+  duration?: number;
   clips: number;
   bytes: number;
   audio?: number;
@@ -436,22 +441,25 @@ export interface Drop {
  * What a drop would take in this library for `username`. A music folder's files get the server's own steps only
  * (worker.ts: no transcript, description or search by meaning); sound-only files are never described.
  */
-export async function estimate(libraryId: string, username: string, drop: Drop): Promise<LibraryEstimate> {
+export async function estimate(libraryId: string, username: string, drop: Drop): Promise<SetupEstimate> {
   const db = libraryDb();
   const { clips, music = false } = drop;
+  const preset = ANALYSIS_LEVELS.find((level) => level.value === drop.effort);
+  const proposed = preset && flagsOf(preset.value);
+  const lookLevel = proposed?.lookLevel ?? libraryLookLevel(libraryId);
   const audio = Math.min(clips, drop.audio ?? 0);
   const audioBytes = Math.min(drop.bytes, drop.audioBytes ?? 0);
   const videos = Math.max(0, clips - audio);
   const proxies = librarySetting(libraryId, "proxy");
   const { secondsPerByte, proxyShare: share } = footageOf(db, libraryId);
   const proxyShare = proxies ? share : 0;
-  const footage = (drop.bytes - audioBytes) * secondsPerByte + audioBytes / AUDIO_BYTES_PER_S;
+  const footage = drop.duration && Number.isFinite(drop.duration) && drop.duration > 0 ? drop.duration : (drop.bytes - audioBytes) * secondsPerByte + audioBytes / AUDIO_BYTES_PER_S;
   const clipSeconds = clips ? footage / clips : 0;
-  const routes = routesOf(libraryId, username);
+  const routes = routesOf(libraryId, username, false, proposed);
   // how many files each step takes
   // a shot description's time and cost follow the length of the videos, not of the drop's sound files
   const videoSeconds = videos ? (footage - audioBytes / AUDIO_BYTES_PER_S) / videos : 0;
-  const lookTalking = !!(db.prepare("SELECT json_extract(settings, '$.lookTalking') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v;
+  const lookTalking = proposed?.lookTalking ?? !!(db.prepare("SELECT json_extract(settings, '$.lookTalking') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v;
   let lookCount: number;
   let lookSeconds = videoSeconds;
   if (music || videos === 0) {
@@ -511,16 +519,21 @@ export async function estimate(libraryId: string, username: string, drop: Drop):
       }
       continue;
     }
-    const p = await perClip(db, step, route, step === "look" ? lookSeconds : clipSeconds, proxyShare, rateOpts);
+    const p = proposed && step === "look" && route !== "off" && route !== "none"
+      ? await lookPerClip(db, route, lookSeconds, levelShare(lookLevel))
+      : await perClip(db, step, route, step === "look" ? lookSeconds : clipSeconds, proxyShare, rateOpts);
     steps.push({ step, route, ...(missing ? { missing } : {}), usd: p.usd * n, seconds: (p.seconds * n) / p.at, measured: p.measured });
   }
   const seconds = total(steps);
-  const out: LibraryEstimate = { clips, minutes: footage / 60, steps, seconds, proxies };
+  const out: SetupEstimate = { clips, minutes: footage / 60, steps, seconds, proxies };
   const look = routes.look.route;
-  const lookLevel = libraryLookLevel(libraryId);
-  const watchModel = watchModelFor(db, libraryId, username);
-  const timelineOn = librarySetting(libraryId, "timeline");
-  const watching = timelineOn && canWatch(db, libraryId, username);
+  const requested = proposed && WATCH_MODELS.find((m) => m.value === drop.watchModel)?.value;
+  const watchModel = requested && (requested === "antigravity" || watchKey(username) || !antigravityRoute(username))
+    ? requested : watchModelFor(db, libraryId, username);
+  const timelineOn = proposed?.timeline ?? librarySetting(libraryId, "timeline");
+  const watching = timelineOn && (proposed
+    ? !!(watchModel === "antigravity" ? antigravityRoute(username) : watchKey(username))
+    : canWatch(db, libraryId, username));
   let lookHourUsd = 0;
   if (look !== "off" && look !== "none") {
     // an hour of footage at each level, so the person picks with the time and cost in front of them
@@ -543,6 +556,28 @@ export async function estimate(libraryId: string, username: string, drop: Drop):
     const api = await perClip(db, "describe", "api", clipSeconds, proxyShare, rateOpts);
     const faster = total(steps.map((s) => (s.step === "describe" ? { ...s, seconds: (api.seconds * count.describe) / api.at } : s)));
     if (faster < seconds * 0.8) out.withApiKey = { seconds: faster, usd: api.usd * count.describe };
+  }
+  if (proposed) {
+    const needs = [];
+    if (routes.describe.missing || routes.look.missing) needs.push("Connect an AI provider for descriptions.");
+    if (routes.transcript.missing) needs.push("Choose a speech engine in Settings → Voice.");
+    if (routes.embed.missing) needs.push("Connect a computer or add an OpenAI key for search by meaning.");
+    if (timelineOn && !watching) needs.push(watchModel === "antigravity"
+      ? "Connect Antigravity for video breakdown."
+      : "Add a Gemini key or connect Antigravity for video breakdown.");
+    if (timelineOn && stopped && watchModel !== "antigravity") needs.push("Check the Gemini key and its credit for video breakdown.");
+    // Use the measured clip length when a person has picked a directory with no clip count or durations yet.
+    const length = clipSeconds || footageOf(db, libraryId).secondsPerClip;
+    const description = await perClip(db, "describe", routes.describe.route, length, 0, rateOpts);
+    const speech = await perClip(db, "transcript", routes.transcript.route, length, 0, rateOpts);
+    const hourly = ((description.usd + speech.usd) * 3600) / length + lookHourUsd + (watching ? watchUsdPerHour(lookLevel, watchModel) : 0);
+    out.proposal = {
+      needs,
+      ...(needs.length || !Number.isFinite(hourly) ? {} : { hourUsd: hourly }),
+      ...(timelineOn ? { watchModel } : {}),
+      ...(proposed.describe ? { existingSeconds: unanalyzedSeconds(db, libraryId, proposed.look ? "look" : "describe") } : {}),
+    };
+    return out;
   }
   // the Effort row (UNIFIED-PRD §3.1): the footage not analyzed yet at the library's level, and an hour's cost there
   if (librarySetting(libraryId, "look") || librarySetting(libraryId, "describe")) {

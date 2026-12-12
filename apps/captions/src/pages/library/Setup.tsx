@@ -1,640 +1,370 @@
-import { useEffect, useState, type DragEvent, type ReactNode } from "react";
-import { Cloud, FolderOpen, Gauge, ScanSearch, type LucideIcon } from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
+import { FolderOpen, ScanSearch } from "lucide-react";
+import {
+  ANALYSIS_LEVELS, LIBRARY_SETUP_DONE, LIBRARY_WORDS, PROXY_QUALITIES, WATCH_MODELS, flagsOf,
+  type LibrarySummary, type WatchStatus, type ProxyQuality, type WatchModel,
+} from "@contracts/library";
+import { FOLDER_LABELS, THIS_COMPUTER, type StorageView } from "@contracts/storage";
+import type { ServerWorkView } from "@contracts/work";
+import type { LibrarySetupRequest } from "@contracts/library-setup";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { Card, InfoTip, Row } from "@/components/settings/kit-rows";
+import { Card, Row } from "@/components/settings/kit-rows";
 import { hasThisMac } from "@/components/settings/ThisMacSection";
 import { call, STORAGE_API } from "@/components/settings/StorageRows";
-import { updateLibrary } from "@/lib/library";
-import { chooseFolderOnMac, droppedOnMac, importMake, pairThisMac, pickFolderOnMac } from "@/lib/thisMac";
+import { canChange, useAuth } from "@/lib/auth";
+import { saveSetup } from "@/lib/library-setup";
+import { foldersChanged } from "@/lib/local-files";
 import { thisMacDevice } from "@/lib/providers";
-import { useAuth } from "@/lib/auth";
-import { faceBlurOn } from "./face-blur";
+import { droppedOnMac, importMake, pairThisMac, pickFolderOnMac } from "@/lib/thisMac";
 import { currentProject, useWorkspace } from "@/lib/workspace";
-import { ModelRows } from "./settings/Models";
+import { faceBlurOn } from "./face-blur";
+import { EffortStops, SetupCost } from "./settings/Effort";
 import { HostedSwitches } from "./settings/Hosted";
-import { LibraryFolderBox, layoutIn, libraryRootOf, missingIn, type LibraryUse, type SummaryLine } from "./settings/LibraryFolder";
-import { EffortCost, EffortStops } from "./settings/Effort";
-import { cn } from "@/lib/utils";
-import {
-  ANALYSIS_DEFAULT,
-  ANALYSIS_LEVELS,
-  LIBRARY_SETUP_DONE,
-  LIBRARY_WORDS,
-  PROXY_QUALITIES,
-  WATCH_MODELS,
-  flagsOf,
-  HOSTED_DEFAULT,
-  hostedSettings,
-  type AnalysisLevel,
-  type HostedMix,
-  type LibrarySettings,
-  type LibrarySummary,
-  type ProxyQuality,
-  type WatchModel,
-} from "@contracts/library";
-import type { ServerWorkView } from "@contracts/work";
-import { EXPORTS_NAME, FOLDER_LABELS, PROJECTS_NAME, libraryBase, THIS_COMPUTER, type StorageRole } from "@contracts/storage";
+import { libraryRootOf, type LibraryUse } from "./settings/LibraryFolder";
+import { answersFor, creation, emptyFolders, folderChanges, parentOf, rowsOf, settingsFor, type Answers, type Mode } from "./SetupPlan";
 
-/**
- * The owner's Media Library setup (UNIFIED-PRD §3.3, SCREENS-COPY §4): one fixed-size sheet, the steps in dependency
- * order (where the media is, then proxies, analysis and organization, then hosted media on a server or Cloud). Done
- * writes the folder rows through the one folder list, then the library settings with setupAt, then dispatches
- * LIBRARY_SETUP_DONE. Until the library is set up it is the Library page itself (`inline`: no way to close it); opened
- * again later (?setup=1) it is a sheet, and Finish later closes it and writes nothing. Folders are picked in the Mac
- * app's folder window, or dropped on the step; a drop on the setup never reaches the Library behind it.
- */
-
-export type Kind = "mac" | "server" | "cloud";
-type Start = "scratch" | "existing";
-type Step = "start" | "folders" | "proxy" | "analysis" | "hosted";
-
-interface Answers {
-  start: Start;
-  /** From scratch: the Library folder ("" = the workspace's default one), and the names of the folders in it when the Mac
-   *  app said them (undefined: nothing known, so all three are made) */
-  base: string;
-  names?: string[];
-  /** Source media folders chosen on this computer (from scratch: one set by its own Change…, in place of the Library folder's) */
-  sources: string[];
-  /** the names beside the first Source media folder (existing folders), for Project files and Final exports found there */
-  siblings?: string[];
-  /** "" = the default: inside the Library folder, or beside the first Source media folder; else set by its own Change… */
-  projects: string;
-  exports: string;
-  proxy: boolean;
-  proxyQuality: ProxyQuality;
-  effort: AnalysisLevel;
-  /** the Video breakdown model (shown at High and above) */
-  watchModel: WatchModel;
-  organize: "ai" | "own";
-  hosted: HostedMix;
-  blurFaces?: boolean;
-}
-
-const START: Answers = {
-  start: "scratch",
-  base: "",
-  sources: [],
-  projects: "",
-  exports: "",
-  // asked, and unticked until the person answers
-  proxy: false,
-  proxyQuality: "standard",
-  effort: ANALYSIS_DEFAULT,
-  watchModel: WATCH_MODELS[0]!.value,
-  organize: "ai",
-  hosted: HOSTED_DEFAULT,
+type Props = {
+  library: LibrarySummary;
+  inline?: boolean;
+  onDone: (l: LibrarySummary) => void;
+  onClose: () => void;
 };
+type Workspace = { id: string | null; name: string };
+type Loaded = { view: StorageView; host: string; initial: Answers; library: LibrarySummary };
+const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+const selectStyle = "max-w-full rounded-md border bg-background px-2 py-1 text-sm sm:max-w-52";
+const children = (path: string) => importMake(path, []).then((r) => r.children, () => undefined);
 
-const stepsFor = (kind: Kind): Step[] => (kind === "mac" ? ["start", "folders", "analysis"] : ["start", "folders", "proxy", "analysis", "hosted"]);
-
-const TITLE: Record<Step, string> = {
-  start: LIBRARY_WORDS.setupTitle,
-  folders: LIBRARY_WORDS.foldersTitle,
-  proxy: LIBRARY_WORDS.proxyTitle,
-  analysis: LIBRARY_WORDS.analysisStep,
-  hosted: LIBRARY_WORDS.hostedTitle,
-};
-
-const ICON: Record<Step, LucideIcon> = { start: FolderOpen, folders: FolderOpen, proxy: Gauge, analysis: ScanSearch, hosted: Cloud };
-
-const BESIDE_SOURCE = "Beside your first Source media folder";
-const TIPS: Record<LibraryUse, string> = { footage: LIBRARY_WORDS.sourceMediaTip, projects: LIBRARY_WORDS.projectFilesTip, library: LIBRARY_WORDS.finalExportsTip };
-/** A folder's own name, the last part of its path. */
-const nameOf = (p: string) => p.replace(/\/+$/, "").split("/").pop() || p;
-const NO_COMPUTER = "Connect this Mac to the server first: Settings → Computers.";
-const PAIR_WAIT_MS = 10_000;
-const PAIR_SLOW = "This Mac didn't answer. Open Settings → Computers and connect it, then press Done again.";
-const NOT_KEPT = "The server didn't keep the setup. Press Done again; if it says this again, the server needs an update.";
-/** A Mac-app call that may never answer (an older app, a closed bridge) stops waiting after `ms`, with `why`. */
-const within = <T,>(p: Promise<T>, ms: number, why: string): Promise<T> =>
-  Promise.race([p, new Promise<never>((_, no) => setTimeout(() => no(new Error(why)), ms))]);
-const MAC_DOWNLOAD = "https://creatortoolset.com/download";
-
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-/** No folder set by its own Change…: the default folders (all three in the Library folder, or beside Source media). */
-const defaultsOf = (a: Answers): boolean => !a.projects && !a.exports && (a.start === "existing" || !a.sources[0]);
-
-/** The workspace's default Library folder: ~/Movies/Creator Toolset/<workspace>. */
-export const baseOf = libraryBase;
-/** The folder the first Source media folder is in (existing folders): Project files and Final exports go there. */
-const parentOf = (p: string) => p.replace(/\/[^/]*\/?$/, "");
-
-/** The folders the answers name, as rows of the one folder list: the Library folder's three (found ones as they are named). */
-export function rowsOf(a: Answers, workspace: string): { role: StorageRole; path: string }[] {
-  const near = a.start === "scratch" ? layoutIn(a.base || baseOf(workspace), a.names) : layoutIn(parentOf(a.sources[0] ?? ""), a.siblings);
-  const footage = a.start === "scratch" ? [a.sources[0] || near[0]!.path] : a.sources;
-  return [
-    ...footage.map((path) => ({ role: "footage" as const, path })),
-    { role: "projects", path: a.projects || near[1]!.path },
-    { role: "library", path: a.exports || near[2]!.path },
-  ];
-}
-
-/** The folders to make on this Mac on Done: the Library folder's missing ones, or the two beside the first Source media
- *  folder that aren't there (existing folders). None for folders each chosen on their own (they exist). */
-export function toMake(a: Answers, workspace: string): { in: string; names: string[] } | null {
-  // from scratch: the Library folder's missing ones, but not one set elsewhere by its own Change…
-  if (a.start === "scratch") {
-    const set = { footage: a.sources[0], projects: a.projects, library: a.exports };
-    const names = layoutIn("", a.names).filter((l) => !l.found && !set[l.use]).map((l) => FOLDER_LABELS[l.use]);
-    return names.length ? { in: a.base || baseOf(workspace), names } : null;
-  }
-  // nothing known beside it (a dropped folder before the Mac said, or a Mac app from before): nothing is made there
-  if (!a.sources[0] || !a.siblings) return null;
-  const missing = missingIn(a.siblings).filter((n) => n !== FOLDER_LABELS.footage && !(n === PROJECTS_NAME ? a.projects : n === EXPORTS_NAME ? a.exports : ""));
-  return missing.length ? { in: parentOf(a.sources[0]), names: missing } : null;
-}
-
-/** The folders step is complete: from scratch always (the defaults), with existing folders once one is picked. */
-const folderOk = (a: Answers): boolean => a.start === "scratch" || a.sources.length > 0;
-
-/** The small picture of a Smart folders / Organize yourself option (decoration, read by no one). */
-function OrganizeArt({ smart }: { smart: boolean }) {
-  return (
-    <svg aria-hidden viewBox="0 0 56 40" className="h-10 w-14 shrink-0 text-foreground/60">
-      {smart ? (
-        <>
-          <rect x="4" y="8" width="20" height="24" rx="3" fill="currentColor" opacity=".25" />
-          <rect x="32" y="8" width="20" height="24" rx="3" fill="currentColor" opacity=".25" />
-          <circle cx="14" cy="20" r="3" fill="currentColor" />
-          <circle cx="42" cy="20" r="3" fill="currentColor" />
-        </>
-      ) : (
-        <>
-          <rect x="6" y="6" width="44" height="6" rx="2" fill="currentColor" opacity=".35" />
-          <rect x="6" y="17" width="34" height="6" rx="2" fill="currentColor" opacity=".35" />
-          <rect x="6" y="28" width="40" height="6" rx="2" fill="currentColor" opacity=".35" />
-        </>
-      )}
-    </svg>
-  );
-}
-
-/** A radio option: the name, its ⓘ tip, a status line when it says why it is off, and an optional picture. */
-function Pick({ on, disabled, label, tip, status, art, onPick }: { on: boolean; disabled?: boolean; label: string; tip?: string; status?: string; art?: ReactNode; onPick: () => void }) {
-  return (
-    <div className={cn("flex items-center gap-2 rounded-xl border px-3 py-2.5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-violet-600", on ? "border-violet-600 bg-violet-600/[0.07]" : "border-border/70")}>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={on}
-        disabled={disabled}
-        onClick={onPick}
-        className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none disabled:opacity-50"
-      >
-        <span className={cn("size-4 shrink-0 rounded-full border", on ? "border-violet-600 bg-violet-600 shadow-[inset_0_0_0_3px_var(--background)]" : "border-foreground/25")} />
-        <span className="min-w-0 flex-1">
-          <span className="block text-sm font-medium text-foreground">{label}</span>
-          {status && <span className="block text-xs text-muted-foreground">{status}</span>}
-        </span>
-        {art}
-      </button>
-      {tip && <InfoTip text={tip} label={label} />}
-    </div>
-  );
-}
-
-/** A long path breaks after a slash, never inside a folder's name (a zero-width space; shown only, the path is kept as it is). */
-const wrapAtSlashes = (p: string) => p.replace(/\//g, "/\u200b");
-
-/** A folder row: its path (or `empty`), "Will be created" under it when it isn't there yet (`made`), and Change… (the Mac app's folder window). */
-function FolderRow({ title, tip, path, made, empty = LIBRARY_WORDS.notSet, tight, onPick }: { title: string; tip: string; path: string | null; made?: boolean; empty?: string; tight?: boolean; onPick: (p: string) => void }) {
-  const change = (
-    <Button size="sm" variant="outline" className={cn(tight && "h-6 px-2.5 text-xs")} onClick={() => void chooseFolderOnMac().then((p) => p && onPick(p))}>
-      {path ? LIBRARY_WORDS.changeFolder : LIBRARY_WORDS.chooseFolder}
-    </Button>
-  );
-  // unrolled in the Library folder box: name, path and Change… on one line, so both states fit the one dialog (11-19 ruling)
-  if (tight)
-    return (
-      <div className="flex items-center gap-3 px-3 py-2 sm:px-4">
-        <span className="shrink-0 text-sm font-medium text-foreground">
-          {title}
-          <InfoTip text={tip} label={title} />
-        </span>
-        <span className="flex min-w-0 flex-1 text-xs text-muted-foreground">
-          {/* the folder's own name is what tells them apart: a long path loses its start, never its end */}
-          <span className="min-w-0 truncate text-left [direction:rtl]" title={path ?? undefined}>
-            <bdi dir="ltr">{path ?? empty}</bdi>
-          </span>
-          {path && made && <span className="shrink-0 whitespace-pre">{` · ${LIBRARY_WORDS.folderWillBeMade}`}</span>}
-        </span>
-        {change}
-      </div>
-    );
-  return (
-    <Row
-      title={title}
-      tip={tip}
-      status={
-        path ? (
-          <span title={path}>
-            {wrapAtSlashes(path)}
-            {made && <span className="block">{LIBRARY_WORDS.folderWillBeMade}</span>}
-          </span>
-        ) : (
-          empty
-        )
-      }
-      control={
-        <Button size="sm" variant="outline" onClick={() => void chooseFolderOnMac().then((p) => p && onPick(p))}>
-          {path ? LIBRARY_WORDS.changeFolder : LIBRARY_WORDS.chooseFolder}
-        </Button>
-      }
-    />
-  );
-}
-
-/**
- * The setup. `onDone` gets the saved library.
- * `inline`: the Library page itself until the library is set up, with nothing to close it.
- */
-export function LibrarySetup({ library, inline = false, onDone, onClose }: { library: LibrarySummary; inline?: boolean; onDone: (l: LibrarySummary) => void; onClose: () => void }) {
-  const project = useWorkspace((s) => currentProject(s));
-  const workspace = { id: project?.id ?? "", name: project?.name ?? "Media Library" };
-  const kind: Kind = useAuth((s) => s.kind);
-  const me = useAuth((s) => s.me);
-  const faceBlur = useWorkspace((s) => faceBlurOn(me, s.pluginsOff, s.currentProjectId));
-  // the server's own name, as the member page's Server row shows it (api/work/server-work-routes.ts serverNameOf)
-  const [serverName, setServerName] = useState<string | null>(null);
-  useEffect(() => {
-    if (kind !== "mac") void call<ServerWorkView>("/api/work/server-work").then((v) => setServerName(v.serverName ?? null), () => {});
-  }, [kind]);
-  const steps = stepsFor(kind);
-  const [at, setAt] = useState(0);
-  const [a, setA] = useState<Answers>(START);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // the folders unrolled into rows with Change… each (⋯), or folded into their summary
-  const [unrolled, setUnrolled] = useState(false);
-  const step = steps[at]!;
-  const set = (p: Partial<Answers>) => setA((x) => ({ ...x, ...p }));
-  const last = at === steps.length - 1;
-  // without the Mac app no folder can be added here (the step says so), so it does not hold Continue
-  const ok = step !== "folders" || !hasThisMac() || folderOk(a);
-  const videoLevel = ANALYSIS_LEVELS.findIndex((l) => l.value === a.effort) >= ANALYSIS_LEVELS.findIndex((l) => l.value === "high");
-
-  // a row the folder list refuses because it is already there is what the person wanted; the scratch default is made first
-  const addRow = (host: string, role: StorageRole, path: string, make: boolean) =>
-    call(`${STORAGE_API}/folders`, "POST", { role, host, path, ...(make ? { make: true } : {}) }, workspace.id || undefined).catch((e: unknown) => {
-      if (!/already/i.test(message(e))) throw e;
-    });
-  // the computer the folders are on: "this computer" where the server runs on it, else this Mac as the server knows it
-  // (paired now when it isn't yet), as Settings → Folders adds them
-  const computer = async (): Promise<string> => {
-    if (kind === "mac") return THIS_COMPUTER;
-    const id = thisMacDevice() ?? (await pairThisMac())?.device;
-    if (!id) throw new Error(NO_COMPUTER);
+async function connect() {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("This Mac didn't answer. Connect it in Settings → Computers and try again.")), 10_000);
+  });
+  try {
+    const id = thisMacDevice() ?? (await Promise.race([pairThisMac(), timeout]))?.device;
+    if (!id) throw new Error("Connect this Mac in Settings → Computers first.");
     return id;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A different workspace or library owns a different draft and all asynchronous actions in it. */
+export function LibrarySetup(props: Props) {
+  const project = useWorkspace(currentProject);
+  const workspace = { id: project?.id ?? null, name: project?.name ?? "Media Library" };
+  const username = useAuth((s) => s.me?.username);
+  return <Setup key={JSON.stringify([username, workspace.id, props.library.id])} {...props} workspace={workspace} />;
+}
+
+function Setup({ library, workspace, inline, onDone, onClose }: Props & { workspace: Workspace }) {
+  const kind = useAuth((s) => s.kind);
+  const me = useAuth((s) => s.me);
+  const allowed = !library.readOnly && canChange(me, "media");
+  const faceBlur = useWorkspace((s) => faceBlurOn(me, s.pluginsOff, s.currentProjectId));
+  const mac = hasThisMac();
+  const remote = kind !== "mac";
+  const [serverName, setServerName] = useState("");
+  const [watch, setWatch] = useState<WatchStatus>();
+  const [loaded, setLoaded] = useState<Loaded>();
+  const [a, setA] = useState<Answers>();
+  const [review, setReview] = useState(false);
+  const [loading, setLoading] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const active = useRef(false);
+  const request = useRef<LibrarySetupRequest | undefined>(undefined);
+  const made = useRef(new Set<string>());
+  const first = !library.settings.setupAt;
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!allowed) return;
+    let live = true;
+    setError("");
+    if (remote) void call<ServerWorkView>("/api/work/server-work", "GET", undefined, workspace.id)
+      .then((v) => live && setServerName(v.serverName ?? ""), () => {});
+    void call<StorageView>(STORAGE_API, "GET", undefined, workspace.id).then(async (view) => {
+      if (!live) return;
+      const host = remote ? thisMacDevice() ?? "" : view.here?.[0] ?? THIS_COMPUTER;
+      if (workspace.id && view.importWorkspace && workspace.id !== view.importWorkspace) {
+        throw new Error("Switch to the workspace that owns these folders.");
+      }
+      const initial = answersFor(library.settings, view, host, workspace.id, workspace.name);
+      if (initial.sources.length) void call<WatchStatus>(`/api/library/${library.id}/watch`, "GET", undefined, workspace.id)
+        .then((status) => live && setWatch(status), () => {});
+      if (mac && initial.mode === "scratch") initial.base.children = await children(initial.base.path);
+      if (!live) return;
+      setLoaded({ view, host, initial, library });
+      setA(initial);
+    }).catch((e) => live && setError(message(e)));
+    return () => { live = false; };
+    // Keep the reviewed settings and revision together until this draft is dismissed.
+  }, [loading, allowed, remote, mac, workspace.id, workspace.name]);
+
+  const set = (patch: Partial<Answers>) => {
+    request.current = undefined;
+    setError("");
+    setA((prev) => prev && { ...prev, ...patch });
   };
-  const addSources = (paths: string[]) => set({ sources: a.start === "scratch" ? paths.slice(0, 1) : [...a.sources, ...paths.filter((p) => !a.sources.includes(p))] });
-  // Finder folders dropped on the setup: on the Folders step the Library folder (from scratch) or Source media folders;
-  // anywhere, nothing is imported
-  const onDrop = (e: DragEvent) => {
+  const mode = (next: Mode) => {
+    if (next === a?.mode || !loaded) return;
+    const { base, sources, projects, library, preferred } = loaded.initial;
+    if (next === loaded.initial.mode) set({ mode: next, base, sources, projects, library, preferred });
+    else if (next === "scratch") void run(async () => {
+      const fresh = emptyFolders(workspace.name);
+      const names = await children(fresh.base.path);
+      if (active.current) set({ ...fresh, mode: next, base: { ...fresh.base, children: names } });
+    });
+    else set({ mode: next, ...emptyFolders(workspace.name) });
+  };
+
+  const run = async (fn: () => Promise<void>) => {
+    if (busy || !allowed || !active.current) return;
+    setError("");
+    setBusy(true);
+    try {
+      await fn();
+    } catch (e) {
+      if (active.current) setError([message(e), ...Array.from(made.current, (p) => `Created ${p}`)].join("\n"));
+    } finally {
+      if (active.current) setBusy(false);
+    }
+  };
+
+  const pick = (use: LibraryUse | "base") => void run(async () => {
+    const f = await pickFolderOnMac();
+    if (!active.current || !a || !f) return;
+    if (use === "base") set({ ...emptyFolders(workspace.name), base: libraryRootOf(f) });
+    else if (use !== "footage") set({ [use]: f.path });
+    else if (a.mode === "scratch") set({ sources: [f], preferred: f.path });
+    else if (!a.sources.some((s) => s.path === f.path)) set({ sources: [...a.sources, f] });
+  });
+  const hold = (e: DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (step !== "folders" || !hasThisMac()) return;
-    void droppedOnMac().then((items) => {
-      const folders = (items ?? []).filter((i) => i.folder).map((i) => i.path);
-      if (!folders.length) return;
-      // what is in (or beside) a dropped folder, from the Mac app; a Mac app from before says nothing, so nothing is known
-      const look = (folder: string) => importMake(folder, []).then((r) => r.children, () => undefined);
-      if (a.start === "scratch") {
-        set({ base: folders[0]!, names: undefined, sources: [], projects: "", exports: "" });
-        void look(folders[0]!).then((names) => names && set({ names }));
+  };
+  const drop = (e: DragEvent) => {
+    hold(e);
+    if (!a || !mac || review) return;
+    void run(async () => {
+      const items = await droppedOnMac();
+      if (!active.current) return;
+      const paths = Array.from(new Set((items ?? []).filter((i) => i.folder).map((i) => i.path)));
+      const path = paths[0];
+      if (!path) throw new Error("Drop a folder here. You can add individual files after setup.");
+      if (a.mode === "scratch") {
+        const [names, siblings] = await Promise.all([children(path), children(parentOf(path))]);
+        if (active.current) set({ ...emptyFolders(workspace.name), base: libraryRootOf({ path, children: names, siblings }) });
       } else {
-        if (!a.sources.length) void look(parentOf(folders[0]!)).then((siblings) => siblings && set({ siblings }));
-        addSources(folders);
+        const added = await Promise.all(paths.filter((path) => !a.sources.some((s) => s.path === path))
+          .map(async (path) => ({ path, siblings: await children(parentOf(path)) })));
+        if (active.current) set({ sources: [...a.sources, ...added] });
       }
     });
   };
-  const holdDrag = (e: DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-  };
 
-  const finish = async () => {
-    setBusy(true);
-    setError(null);
-    // every step names itself in the one red line if it fails; the settings (with setupAt) are saved last, so a setup
-    // that stops part way is not marked done, and Done again picks up where it stopped (rows already there are skipped)
-    let doing = "This Mac";
-    try {
-      // the folders are rows of the one list; without the Mac app there is no computer to add them on
-      if (hasThisMac()) {
-        // the server makes the default Source media itself on its own computer (a Mac app from before makes none)
-        const made = a.start === "scratch" && !a.base && !a.sources[0];
-        const host = await within(computer(), PAIR_WAIT_MS, PAIR_SLOW);
-        const make = toMake(a, workspace.name);
-        if (make?.names.length) {
-          doing = LIBRARY_WORDS.libraryFolder.label;
-          const r = await importMake(make.in, make.names).catch((e: unknown) => {
-            // a Mac app from before has no such ask: the first copy into them makes them (on a server here, the server)
-            if (/latest Mac app|Not an import/i.test(message(e))) return null;
-            throw e;
-          });
-          if (r?.failed[0]) throw new Error(`${r.failed[0].name}: ${r.failed[0].error}`);
-        }
-        for (const r of rowsOf(a, workspace.name)) {
-          doing = `${FOLDER_LABELS[r.role]} folder`;
-          await addRow(host, r.role, r.path, made && r.role === "footage");
+  const save = () => void run(async () => {
+    if (!loaded || !a) return;
+    const { initial, host, library: snapshot, view } = loaded;
+    if (!request.current) {
+      const settings = settingsFor(a, initial, snapshot.settings, remote);
+      const changed = a.mode !== initial.mode || a.base !== initial.base || a.preferred !== initial.preferred ||
+        a.sources !== initial.sources || a.library !== initial.library || a.projects !== initial.projects;
+      const folders = mac && (first || changed) ? folderChanges(a, initial, view, host) : undefined;
+      if (!first && !folders && !Object.keys(settings).length) {
+        onClose();
+        return;
+      }
+      if (folders && !folders.host) {
+        folders.host = await connect();
+        if (!active.current) return;
+        const updated = await call<StorageView>(STORAGE_API, "GET", undefined, workspace.id);
+        if (!active.current) return;
+        if (updated.revision !== view.revision) throw new Error("Folders changed. Reopen setup to review the new paths.");
+      }
+      if (folders) {
+        if (!folders.expectedRevision) throw new Error("Update the server to save these folders.");
+        const rows = rowsOf(a).filter((r) => folders.rows.some((change) => r.role === change.role && r.path === change.path));
+        for (const [base, names] of creation(rows)) {
+          const result = await importMake(base, names);
+          if (!active.current) return;
+          result.made.forEach((p) => made.current.add(p));
+          if (result.failed.length) throw new Error(result.failed.map((f) => `${f.name} — ${f.error}`).join("\n"));
         }
       }
-      doing = "Saving the setup";
-      const settings: Partial<LibrarySettings> = {
-        organize: a.organize,
-        proxy: a.proxy,
-        proxyQuality: a.proxyQuality,
-        ...flagsOf(a.effort),
-        timelineModel: a.watchModel,
-        defaultFolders: defaultsOf(a),
-        setupAt: new Date().toISOString(),
-        // a library on This Mac has no server to upload to, so the hosted answers stay as they are
-        ...(kind === "mac" ? {} : { ...hostedSettings(a.hosted), ...(a.blurFaces ? { blurFaces: true } : {}) }),
-      };
-      const saved = await updateLibrary(library.id, { settings });
-      // a reply without setupAt leaves this page on the setup: say so rather than do nothing
-      if (!saved.settings.setupAt) throw new Error(NOT_KEPT);
-      window.dispatchEvent(new CustomEvent(LIBRARY_SETUP_DONE, { detail: { workspace: workspace.id } }));
-      onDone(saved);
-    } catch (e) {
-      setError(`${doing}: ${message(e)}`);
-    } finally {
-      setBusy(false);
+      request.current = { operationId: crypto.randomUUID(), workspace: workspace.id, expectedSettings: snapshot.settings, folders, settings };
     }
-  };
+    const saved = await saveSetup(snapshot.id, request.current);
+    if (!active.current) return;
+    if (!saved.settings?.setupAt) throw new Error("The server didn't confirm setup. Try again.");
+    if (request.current.folders) foldersChanged();
+    window.dispatchEvent(new CustomEvent(LIBRARY_SETUP_DONE, { detail: { workspace: workspace.id ?? "" } }));
+    onDone(saved);
+  });
 
-  const next = () => (last ? void finish() : setAt(at + 1));
-
-  const body = (): ReactNode => {
-    if (step === "start")
-      return (
-        <div role="radiogroup" aria-label="Where do you keep your media?" className="space-y-2">
-          <Pick on={a.start === "scratch"} label="Start from scratch" tip="The app makes the folders and keeps your media in them." onPick={() => set({ start: "scratch" })} />
-          <Pick on={a.start === "existing"} label="Use my existing folders" tip="Use the folders where you already keep media, for example on a NAS. Their structure is never changed." onPick={() => set({ start: "existing" })} />
-        </div>
-      );
-
-    if (step === "folders") {
-      const rows = rowsOf(a, workspace.name);
-      // from scratch: the Library folder's three, each its found folder, the name to make, or one set by its own Change…
-      const base = a.base || baseOf(workspace.name);
-      const layout = layoutIn(base, a.names);
-      const own: Record<LibraryUse, string> = { footage: a.start === "scratch" ? (a.sources[0] ?? "") : "", projects: a.projects, library: a.exports };
-      const anyFound = layout.some((l) => l.found);
-      const lineOf = (use: LibraryUse, path: string, found: boolean, known: boolean): SummaryLine =>
-        own[use] ? { use, folder: own[use] } : { use, folder: nameOf(path), ...(known && !found ? { note: LIBRARY_WORDS.folderWillBeMade } : {}) };
-      // existing folders: Project files and Final exports beside the first Source media folder (Moo's PROJECTS, EXPORTS)
-      const near = layoutIn(parentOf(a.sources[0] ?? ""), a.siblings);
-      const pick = (use: LibraryUse) => (p: string) => set(use === "footage" ? { sources: [p] } : use === "projects" ? { projects: p } : { exports: p });
-      return (
-        <div className="space-y-5">
-          {!hasThisMac() ? (
-            <div className="space-y-3">
-              <p className="text-sm text-muted-foreground">{LIBRARY_WORDS.folderInMacApp}</p>
-              <Button variant="outline" onClick={() => window.open(MAC_DOWNLOAD, "_blank", "noopener")}>
-                {LIBRARY_WORDS.downloadMacApp}
-              </Button>
-            </div>
-          ) : (
-            <>
-              <Card>
-                {a.start === "scratch" ? (
-                  <LibraryFolderBox
-                    path={base}
-                    onPick={(raw) => {
-                      const f = libraryRootOf(raw);
-                      set({ base: f.path, names: f.children, sources: [], projects: "", exports: "" });
-                      // a folder that has them opens on its rows: each one's path, to see and change
-                      if (layoutIn("", f.children).some((l) => l.found)) setUnrolled(true);
-                    }}
-                    head={anyFound ? LIBRARY_WORDS.foldersInIt : LIBRARY_WORDS.foldersWillBeMade}
-                    lines={layout.map((l) => lineOf(l.use, l.path, l.found, anyFound))}
-                    open={unrolled}
-                    onToggle={() => setUnrolled((o) => !o)}
-                  >
-                    {layout.map((l) => (
-                      // "Will be created" only beside found ones: with none found the line above says it of all three
-                      <FolderRow key={l.use} tight title={FOLDER_LABELS[l.use]} tip={TIPS[l.use]} path={own[l.use] || l.path} made={anyFound && !own[l.use] && !l.found} onPick={pick(l.use)} />
-                    ))}
-                  </LibraryFolderBox>
-                ) : (
-                  <Row
-                    title={FOLDER_LABELS.footage}
-                    tip={LIBRARY_WORDS.sourceMediaTip}
-                    status={a.sources.length ? undefined : LIBRARY_WORDS.notSet}
-                    control={
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          void pickFolderOnMac().then((f) => {
-                            if (!f) return;
-                            // the folders beside the first one: where Project files and Final exports are looked for
-                            if (!a.sources.length) set({ siblings: f.siblings });
-                            addSources([f.path]);
-                          })
-                        }
-                      >
-                        {LIBRARY_WORDS.addFolder}
-                      </Button>
-                    }
-                  >
-                    {a.sources.map((p) => (
-                      <div key={p} className="flex items-center gap-2">
-                        <span title={p} className="min-w-0 flex-1 text-xs text-muted-foreground">{wrapAtSlashes(p)}</span>
-                        <Button size="sm" variant="ghost" className="h-7" onClick={() => set({ sources: a.sources.filter((x) => x !== p) })}>
-                          {LIBRARY_WORDS.removeFolder}
-                        </Button>
-                      </div>
-                    ))}
-                  </Row>
-                )}
-              </Card>
-              {a.start === "existing" && (
-                <Card>
-                  <LibraryFolderBox
-                    top={false}
-                    head={LIBRARY_WORDS.foldersBeside}
-                    lines={near.slice(1).map((l) => lineOf(l.use, l.path, l.found, !!a.siblings))}
-                    open={unrolled}
-                    onToggle={() => setUnrolled((o) => !o)}
-                  >
-                    {near.slice(1).map((l, i) => (
-                      <FolderRow
-                        key={l.use}
-                        title={FOLDER_LABELS[l.use]}
-                        tip={TIPS[l.use]}
-                        path={own[l.use] || (a.sources.length ? rows.at(i - 2)!.path : null)}
-                        made={!own[l.use] && !!a.siblings && !l.found}
-                        empty={BESIDE_SOURCE}
-                        onPick={pick(l.use)}
-                      />
-                    ))}
-                  </LibraryFolderBox>
-                </Card>
-              )}
-            </>
-          )}
-        </div>
-      );
-    }
-
-    if (step === "proxy") {
-      return (
+  const render = (a: Answers, loaded: Loaded) => {
+    const rows = rowsOf(a);
+    const sources = rows.filter((r) => r.role === "footage");
+    const retained = loaded.initial.sources.filter((s) => !sources.some((r) => r.path === s.path));
+    const destinations = [...sources, ...retained];
+    const preferred = a.preferred || (!loaded.initial.sources.length || a.mode === "scratch" ? sources[0]?.path : "") || "";
+    const choose = (use: LibraryUse | "base", label = "Change…") =>
+      <Button size="sm" variant="outline" onClick={() => pick(use)}>{label}</Button>;
+    const paths = (roles: LibraryUse[]) => rows.filter((r) => roles.includes(r.role)).map((r) => {
+      const stored = loaded.view.folders.find((f) => f.origin.path === r.path && f.role === r.role && (r.role === "library" || f.origin.host === loaded.host));
+      const scan = stored && watch?.scans?.find((s) => s.folder === stored.id);
+      const local = !remote && watch?.folders?.find((f) => f.path === r.path && f.scanned);
+      const files = scan?.found ?? (local ? local.files : undefined);
+      const status = stored?.error || (stored?.folderState ? { ok: "Connected", disk_away: "Drive isn't connected", needs_ok: "Needs access", not_found: "Missing here" }[stored.folderState] :
+        (r.make ? (r.known ? "Will be created" : "Create if missing") : (stored ? "Saved" : "Already exists")));
+      const remove = r.role === "footage" && a.mode === "existing" && !loaded.initial.sources.some((f) => f.path === r.path);
+      return <Row key={r.role + r.path} title={FOLDER_LABELS[r.role]} status={
+        <span className="[overflow-wrap:anywhere]">{r.path}<span className="block">{status}{files !== undefined && ` · ${files} ${files === 1 ? "file" : "files"} found`}</span></span>
+      } control={remove ? <Button variant="ghost" size="sm" aria-label={`Remove ${r.path}`} onClick={() =>
+        set({ sources: a.sources.filter((f) => f.path !== r.path), preferred: a.preferred === r.path ? "" : a.preferred })
+      }>Remove</Button> : (r.role !== "footage" || a.mode === "scratch") && choose(r.role)} />;
+    });
+    const location = !mac ? (
+      <Card><Row title="Folders on your computer" status={LIBRARY_WORDS.folderInMacApp} control={
+        <Button variant="outline" onClick={() => window.open("https://creatortoolset.com/download", "_blank", "noopener")}>{LIBRARY_WORDS.downloadMacApp}</Button>
+      } /></Card>
+    ) : (
+      <>
         <Card>
-          <Row
-            title={LIBRARY_WORDS.generateProxies.label}
-            tip={LIBRARY_WORDS.generateProxies.tip}
-            // setup is a form with one save: a checkbox. Unticked, Upload's Proxies part goes off with it (its row is not shown)
-            control={<Checkbox aria-label={LIBRARY_WORDS.generateProxies.label} checked={a.proxy} onCheckedChange={(v) => set(v === true ? { proxy: true } : { proxy: false, hosted: { ...a.hosted, proxies: false } })} />}
-          />
-          {a.proxy && (
-            <Row title={LIBRARY_WORDS.proxyQuality.label} tip={LIBRARY_WORDS.proxyQuality.tip}>
-              <div role="radiogroup" aria-label={LIBRARY_WORDS.proxyQuality.label} className="space-y-2">
-                {PROXY_QUALITIES.map((q) => (
-                  <Pick key={q.value} on={a.proxyQuality === q.value} label={q.label} onPick={() => set({ proxyQuality: q.value })} />
-                ))}
-              </div>
-            </Row>
-          )}
+          <Row title={<label htmlFor="existing-media">Use existing folders</label>} status="Read footage here and in subfolders. Files stay where they are." control={
+            <input id="existing-media" type="radio" checked={a.mode === "existing"} name="source" aria-label="Use existing folders" onChange={() => mode("existing")} />
+          } />
+          <Row title={<label htmlFor="new-library-folder">Create a Library folder</label>} status="Choose one folder for footage, projects and exports. Existing folders are reused." control={
+            <input id="new-library-folder" type="radio" checked={a.mode === "scratch"} name="source" aria-label="Create a Library folder" onChange={() => mode("scratch")} />
+          } />
         </Card>
-      );
-    }
-
-    if (step === "analysis")
-      return (
-        <div className="space-y-5">
-          {/* Effort: six stops in a row (11-19 sign-off B7), with its cost on one line above them */}
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-              <p className="flex items-center gap-1 text-sm font-medium">
-                {LIBRARY_WORDS.effort}
-                <InfoTip text={LIBRARY_WORDS.effortTips[a.effort]} label={LIBRARY_WORDS.effort} />
-              </p>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <EffortCost libraryId={library.id} level={a.effort} />
-              </div>
-            </div>
-            <EffortStops value={a.effort} onPick={(effort) => set({ effort })} />
-          </div>
-          {a.effort !== "off" && (
-            <div className="space-y-2">
-              <p className="text-sm font-medium">{LIBRARY_WORDS.modelsTitle}</p>
-              <Card>
-                <ModelRows level={a.effort} timeline={videoLevel} transcribe video={a.watchModel} onVideo={(v) => set({ watchModel: v })} />
-              </Card>
-            </div>
-          )}
-          <div className="space-y-2">
-            <p className="text-sm font-medium">{LIBRARY_WORDS.organizationTitle}</p>
-            <div role="radiogroup" aria-label={LIBRARY_WORDS.organizationTitle} className="space-y-2">
-              <Pick
-                on={a.organize === "ai"}
-                label={LIBRARY_WORDS.smartFolders.label}
-                tip={LIBRARY_WORDS.smartFolders.tip}
-                status={LIBRARY_WORDS.smartFoldersStatus}
-                art={<OrganizeArt smart />}
-                onPick={() => set({ organize: "ai" })}
-              />
-              <Pick
-                on={a.organize === "own"}
-                label={LIBRARY_WORDS.organizeYourself.label}
-                tip={LIBRARY_WORDS.organizeYourself.tip}
-                status={LIBRARY_WORDS.organizeYourselfStatus}
-                art={<OrganizeArt smart={false} />}
-                onPick={() => set({ organize: "own" })}
-              />
-            </div>
-          </div>
-        </div>
-      );
-
-    // hosted: only on a server or Cloud
-    return (
-      <Card>
-        <HostedSwitches value={a.hosted} onChange={(m) => set({ hosted: m })} blurFaces={a.blurFaces} proxies={a.proxy} onBlurFaces={faceBlur ? (on, m) => set({ blurFaces: on, hosted: m }) : undefined} />
-      </Card>
+        <Card>
+          {a.mode === "scratch" ? <>
+            <Row title="Library folder" status={<span className="[overflow-wrap:anywhere]">{a.base.path}</span>} control={choose("base")} />
+            {paths(["footage", "projects", "library"])}
+          </> : <>
+            <Row title="Read footage from" status="Choose or drop folders. Project files and Final exports are left out of footage." control={choose("footage", "Add folder…")} />
+            {paths(["footage"])}
+          </>}
+        </Card>
+      </>
     );
+    if (!review) return location;
+
+    const uploads = [a.hosted.finals && "Final exports", a.hosted.proxies && "proxies", a.hosted.originals && (a.blurFaces ? "blurred copies" : "originals")].filter(Boolean);
+    const effort = ANALYSIS_LEVELS.find((l) => l.value === a.effort)!.label;
+    const saved = loaded.library.settings;
+    const customized = !first && Object.entries(flagsOf(loaded.initial.effort)).some(([key, value]) =>
+      saved[key as keyof typeof saved] !== undefined && saved[key as keyof typeof saved] !== value);
+    const custom = customized && !a.applyPreset;
+    return <>
+      {mac && <Card>
+        <Row title="Read footage from" status={
+          <div className="[overflow-wrap:anywhere]">
+            {sources.map((f) => <div key={f.path}>{f.path}</div>)}
+            {retained.map((f) => <div key={f.path}>{f.path} · Stays connected</div>)}
+            {destinations.length ? "Files stay on this Mac or its connected drives." : "No folders on this Mac."}
+          </div>
+        } control={<Button size="sm" variant="outline" onClick={() => setReview(false)}>Edit folders</Button>} />
+        <Row title="Save new imports to" status={<span className="[overflow-wrap:anywhere]">{preferred ? `${preferred}/Imports` : "Choose a folder before copying."}</span>}
+          control={(destinations.length > 1 || (!preferred && destinations.length > 0)) &&
+            <select aria-label="Save new imports to" className={selectStyle} value={preferred} onChange={(e) => set({ preferred: e.target.value })}>
+              {!preferred && <option value="">Choose a folder</option>}
+              {destinations.map((r) => <option key={r.path} value={r.path}>{r.path}</option>)}
+            </select>} />
+        {paths(["projects", "library"])}
+      </Card>}
+      <Card>
+        <Row title={remote ? serverName || "Server" : "This Mac"} status={remote ? <>
+          <div>Catalog and previews. {uploads.length ? `Uploads ${uploads.join(", ")}.` : "Media uploads are off."}</div>
+          {!a.hosted.originals && <div>Originals stay on your computer. Phone imports and files shared for download can still reach the server.</div>}
+        </> : "The catalog, previews and files stay on this Mac and its drives."}>
+          <details>
+            <summary className="cursor-pointer text-sm">{remote ? "Uploads and proxies" : "Proxies"}</summary>
+            <Row title="Generate proxies" status="Make smaller playback copies of new videos when needed." control={
+              <Switch aria-label="Generate proxies" checked={a.proxy} onCheckedChange={(proxy) => set({ proxy, hosted: { ...a.hosted, proxies: proxy && a.hosted.proxies } })} />
+            } />
+            {a.proxy && <Row title="Proxy quality" control={
+              <select className={selectStyle} aria-label="Proxy quality" value={a.proxyQuality} onChange={(e) => set({ proxyQuality: e.target.value as ProxyQuality })}>
+                {PROXY_QUALITIES.map((q) => <option key={q.value} value={q.value}>{q.label}</option>)}
+              </select>
+            } />}
+            {remote && <HostedSwitches value={a.hosted} onChange={(hosted) => set({ hosted })} proxies={a.proxy} blurFaces={a.blurFaces}
+              onBlurFaces={faceBlur ? (blurFaces, hosted) => set({ blurFaces, hosted: { ...hosted, originals: false } }) : undefined} />}
+          </details>
+        </Row>
+        <Row title={`Analysis · ${custom ? "Custom" : a.effort === "off" ? "Index only" : effort}`} status={
+          custom ? <div>Your current analysis settings will stay in effect. Estimate unavailable.
+            {saved.timeline && <div>Video breakdown can send a smaller video with sound to a provider.</div>}</div> :
+          <SetupCost libraryId={library.id} level={a.effort} model={a.watchModel} workspace={workspace.id} />
+        } control={<Button variant="outline" size="sm" onClick={() => set({ effort: a.effort === "off" ? "high" : "off", applyPreset: customized })}>
+          {a.effort === "off" ? "Use High" : "Index only"}
+        </Button>}>
+          <details>
+            <summary className="cursor-pointer text-sm">Analysis options</summary>
+            <div className="mt-2 space-y-2">
+              <EffortStops value={a.effort} onPick={(effort) => set({ effort, applyPreset: customized })} />
+              {flagsOf(a.effort).timeline && <Row title="Video breakdown" control={
+                <select className={selectStyle} aria-label="Video breakdown" value={a.watchModel} onChange={(e) => set({ watchModel: e.target.value as WatchModel })}>
+                  {WATCH_MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                </select>
+              } />}
+            </div>
+          </details>
+        </Row>
+        <Row title="Organization" status="Files stay where they are." control={
+          <select aria-label="Organization" className={selectStyle} value={a.organize} onChange={(e) => set({ organize: e.target.value === "ai" ? "ai" : "own" })}>
+            <option value="ai">Group by shoot</option>
+            <option value="own">Organize myself</option>
+          </select>
+        } />
+      </Card>
+    </>;
   };
 
-  const lead =
-    step === "start"
-      ? "Where do you keep your media?"
-      : step === "folders"
-        ? "Where your media and your work are kept."
-        : step === "proxy"
-          ? LIBRARY_WORDS.makeProxies
-          : step === "analysis"
-            ? "Clips are described and tagged so you can search by what's in them. Higher effort looks closer and costs more."
-            : `Choose what goes to ${serverName ?? "the server"}, so your team can play it.`;
-  const Icon = ICON[step];
-
-  const head = (
-    <>
-      <span aria-hidden className="grid size-11 place-items-center rounded-2xl bg-violet-600/10 text-violet-600">
-        <Icon className="size-5" />
-      </span>
-      {inline ? <h1 className="text-xl font-semibold">{TITLE[step]}</h1> : <DialogTitle className="text-xl font-semibold">{TITLE[step]}</DialogTitle>}
-      {inline ? <p className="text-sm text-muted-foreground">{lead}</p> : <DialogDescription className="text-sm text-muted-foreground">{lead}</DialogDescription>}
-    </>
-  );
+  const title = review ? "Review your library" : LIBRARY_WORDS.setupTitle;
+  const lead = review ? "Check where new files go and what happens to them." : "Choose where this workspace keeps its footage.";
+  const needsSource = mac && a?.mode === "existing" && !a.sources.length && (first || !!loaded?.initial.sources.length);
   const sheet = (
-    <div className="flex h-full min-h-0 flex-col" onDragOver={holdDrag} onDragEnter={holdDrag} onDrop={onDrop}>
-      <div className="space-y-2 px-6 pb-3 pt-6">{head}</div>
-      <div className="flex-1 overflow-y-auto px-6 py-4">
-        {body()}
-      </div>
-      {/* by the buttons, never scrolled out of sight */}
-      {error && (
-        <p role="alert" className="border-t px-6 pt-3 text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      <div className="flex items-center justify-between gap-3 border-t px-6 py-4">
-        {inline ? (
-          <span />
-        ) : (
-          <Button variant="ghost" disabled={busy} onClick={onClose}>
-            Finish later
-          </Button>
-        )}
-        <div className="flex items-center gap-1.5" aria-label="Steps">
-          {steps.map((s, i) => (
-            <span key={s} className={cn("size-1.5 rounded-full", i === at ? "bg-foreground" : "bg-foreground/20")} />
-          ))}
+    <div className="flex h-full min-h-0 flex-col" onDragOver={hold} onDragEnter={hold} onDrop={drop}>
+      <div className="space-y-2 px-5 pb-3 pt-5">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          {review ? <ScanSearch className="size-4" /> : <FolderOpen className="size-4" />} Step {review ? 2 : 1} of 2
         </div>
-        <div className="flex items-center gap-2">
-          {at > 0 && (
-            <Button variant="outline" disabled={busy} onClick={() => setAt(at - 1)}>
-              Back
-            </Button>
-          )}
-          <Button disabled={busy || !ok} onClick={next}>
-            {last ? "Done" : "Continue"}
-          </Button>
+        {inline ? <h1 className="text-xl font-semibold">{title}</h1> : <DialogTitle className="text-xl font-semibold">{title}</DialogTitle>}
+        {inline ? <p className="text-sm text-muted-foreground">{lead}</p> : <DialogDescription>{lead}</DialogDescription>}
+      </div>
+      <div key={String(review)} className="min-h-0 flex-1 overflow-y-auto px-5 py-3">
+        {!allowed ? <p>Ask the workspace owner to set up the library in the Mac app.</p> :
+          loaded && a ? <fieldset disabled={busy} className="min-w-0 space-y-4">{render(a, loaded)}</fieldset> :
+          error ? <Button variant="outline" onClick={() => setLoading((v) => v + 1)}>Retry</Button> : <p>Checking folders…</p>}
+      </div>
+      {error && <p role="alert" className="max-h-32 overflow-y-auto whitespace-pre-line border-t px-5 pt-3 text-sm text-destructive [overflow-wrap:anywhere]">{error}</p>}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3">
+        <Button variant="ghost" disabled={busy} onClick={onClose}>Finish later</Button>
+        <div className="flex gap-2">
+          {review && <Button variant="outline" disabled={busy} onClick={() => { setError(""); setReview(false); }}>Back</Button>}
+          {allowed && <Button disabled={busy || !loaded || needsSource} onClick={() => review ? save() : setReview(true)}>
+            {!review ? "Continue" : busy ? "Saving…" : first ? (mac ? "Start indexing" : "Finish setup") : "Save changes"}
+          </Button>}
         </div>
       </div>
     </div>
   );
 
-  // not set up yet: the page is the setup, in the sheet's own size, with nothing to close it
-  if (inline)
-    return (
-      <div className="flex flex-1 items-center justify-center px-4 py-8">
-        <section aria-label={LIBRARY_WORDS.setupTitle} className="h-[min(38rem,calc(100dvh-8rem))] w-[min(36rem,100%)] overflow-hidden rounded-2xl border bg-background shadow-sm">
-          {sheet}
-        </section>
-      </div>
-    );
+  if (inline) return (
+    <div className="flex min-w-0 flex-1 items-center justify-center px-3 py-4">
+      <section aria-label={LIBRARY_WORDS.setupTitle} className="h-[min(46rem,calc(100dvh-6rem))] w-full max-w-xl overflow-hidden rounded-2xl border bg-background shadow-sm">{sheet}</section>
+    </div>
+  );
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      {/* no option focused on open: the first one showed a focus ring before anything was pressed */}
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="flex h-[min(38rem,calc(100dvh-2rem))] w-[min(36rem,calc(100vw-2rem))] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
+      <DialogContent showCloseButton={!busy} className="flex h-[min(46rem,calc(100dvh-2rem))] w-[min(36rem,calc(100vw-2rem))] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
         {sheet}
       </DialogContent>
     </Dialog>
