@@ -405,9 +405,9 @@ enum Rules {
             // a signed part URL expired
             if status == 403 { return .startOver("The upload link expired: sending it again") }
         case .finish:
-            if status == 200 {
-                if json?["duplicateOf"] != nil { return .done(duplicate: true) }
-                if json?["assetId"] != nil { return .done(duplicate: false) }
+            if status == 200 || status == 202 {
+                if let id = json?["duplicateOf"] as? String, !id.isEmpty { return .done(duplicate: true) }
+                if let id = json?["assetId"] as? String, !id.isEmpty { return .done(duplicate: false) }
             }
             if status == 409, let at = bodyOffset, at >= 0 { return at >= size ? .finish : .send(from: at) }
             // "Already finished": the answer to an earlier finish was lost. Sent again, the server answers that it

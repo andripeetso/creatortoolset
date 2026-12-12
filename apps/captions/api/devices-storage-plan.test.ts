@@ -51,6 +51,16 @@ const post = (expectedRevision: string, plan: Partial<FolderPlan>, url = "/stora
 const legacy: StorageState = { schemaVersion: 3, folders: [source("Shared", "*"), source("A"), source("B")] };
 beforeEach(() => { writeFileSync(file, JSON.stringify(legacy)); });
 
+it.each(["{", "null", "{}", '{"folders":[null]}', '{"folders":"bad"}'])("preserves damaged folder settings on read and save: %s", async raw => {
+  const revision = (await view()).revision!;
+  writeFileSync(file, raw);
+  const read = await app.request("/storage", { headers: headers() });
+  expect(read.status).toBe(409);
+  expect(await read.json()).toMatchObject({ error: expect.stringContaining("backup") });
+  expect((await post(revision, {})).status).toBe(409);
+  expect(readFileSync(file, "utf8")).toBe(raw);
+});
+
 it("reads legacy priority without writing, then remembers it when adding a source", async () => {
   const before = await view();
   expect(importDestination(before, mac, "first")?.id).toBe("A");

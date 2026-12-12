@@ -7,6 +7,7 @@ import { Card, ErrorRow, LoadingRow, Row, Section, Status } from "@/components/s
 import { hiddenLine, leftOutLine } from "@/components/LibraryProcessing";
 import { getMade, getStatus, getUnreadable, retryDelivery, retryUnreadable, updateLibrary } from "@/lib/library";
 import { canChange, useMe } from "@/lib/auth";
+import { confirmDialog } from "@/lib/dialogs";
 import { cn } from "@/lib/utils";
 import { useLiveStatus } from "./useLiveStatus";
 import { readerLine, RequestScan } from "./ScanStatus";
@@ -82,7 +83,7 @@ function LibraryHealth({ library, watch, onSettings, onOpenClip, onChange }: { l
               {s.phone?.failed.map(f => (
                 <Row key={f.asset} title={f.name} description={f.error}
                   control={!library.readOnly && me && canChange(me, "media") ? (
-                    <RetryDelivery id={library.id} asset={f.asset} reload={load} />
+                    <RetryDelivery key={f.reroute ?? f.asset} id={library.id} asset={f.asset} reroute={f.reroute} reload={load} />
                   ) : undefined} />
               ))}
               {adding > 0 && <Row title="Still to add" description={files(adding)} />}
@@ -101,18 +102,23 @@ function LibraryHealth({ library, watch, onSettings, onOpenClip, onChange }: { l
   );
 }
 
-function RetryDelivery({ id, asset, reload }: { id: string; asset: string; reload: () => Promise<void> }) {
+function RetryDelivery({ id, asset, reroute, reload }: { id: string; asset: string; reroute?: string; reload: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const retry = async () => {
+  const retry = async (move = false) => {
     setBusy(true);
     setFailed(false);
-    try { await retryDelivery(id, asset); await reload(); }
+    try {
+      if (move && !await confirmDialog({ title: "Use the current import folder?", body: "Another copy may already be in the previous folder. It will stay there.", ok: "Use current folder" })) return;
+      await retryDelivery(id, asset, move ? reroute : undefined);
+      await reload();
+    }
     catch { setFailed(true); }
     finally { setBusy(false); }
   };
   return <div className="flex items-center gap-2">
     {failed && <span role="alert">Check the import folder</span>}
+    {reroute && <Button size="sm" variant="outline" disabled={busy} onClick={() => void retry(true)}>Use current folder</Button>}
     <Button size="sm" variant="outline" disabled={busy} onClick={() => void retry()}>Retry</Button>
   </div>;
 }

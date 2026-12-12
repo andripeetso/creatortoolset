@@ -170,6 +170,25 @@ class Scan(unittest.TestCase):
         self.reads.append(p)
         return helper.quick_print(p)
 
+    def test_request_revisits_only_the_changed_folder(self):
+        from unittest.mock import patch
+        h = Fake([folder(self.d, "one"), folder(self.d, "two")])
+        seen = []
+
+        def scan(f, *_):
+            seen.append(f["id"])
+            if len(seen) == 2:
+                h.server_folders = [dict(h.server_folders[0], revision="new"), h.server_folders[1]]
+                h.rescan.set()
+            elif len(seen) >= 3:
+                h.stop = True
+            return []
+
+        h.rescan.set()
+        with patch.object(helper, "scan_pages", scan), patch.object(h, "save_cache"), patch.object(helper, "mount_rows", return_value=[]):
+            h.scans()
+        self.assertEqual(seen, ["one", "two", "one"])
+
     def test_pages_share_a_scan_and_complete_on_the_last(self):
         old, helper.PAGE = helper.PAGE, 3
         try:

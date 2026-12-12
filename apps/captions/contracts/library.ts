@@ -604,7 +604,7 @@ export interface LibraryProgress {
 
 /** GET /api/library/:id/status: the whole library, not one run. Each step counts over the clips in it now (the trash left out). */
 export interface LibraryStatus {
-  phone?: { waiting: number; running: number; saved: number; failed: { asset: string; name: string; error: string }[] };
+  phone?: { waiting: number; running: number; saved: number; failed: { asset: string; name: string; error: string; reroute?: string }[] };
   clips: number;
   /** files that could not be read as video or sound */
   unreadable: number;

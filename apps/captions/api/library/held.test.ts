@@ -424,6 +424,81 @@ describe("verified phone handoff", () => {
     expect(await main.claim()).toBeUndefined();
     expect(await dropOriginal(id)).toBe(false);
   });
+  it("requests a new full check after a scan while processing, then releases the temporary copy", async () => {
+    const { resumePhoneDeliveries } = await import("./phone");
+    stored("none");
+    const sent = await upload("Scan.mov", "waiting for analysis", PHONE, { blur: false });
+    const id = sent.versionId!;
+    const original = version(id).source_key;
+    await resumePhoneDeliveries(LIB);
+    main.online();
+    const probe = vi.spyOn(await import("./media/probe"), "probe");
+    try {
+      await main.takes();
+      expect(probe).not.toHaveBeenCalled();
+    } finally { probe.mockRestore(); }
+    expect(await blobs.stat(original)).toBeTruthy();
+    expect(d.prepare("UPDATE version_places SET verified_at=verified_at+1 WHERE version_id=?").run(id).changes).toBe(1);
+    d.prepare("UPDATE jobs SET state='done' WHERE version_id=?").run(id);
+    await resumePhoneDeliveries(LIB);
+    expect(await blobs.stat(original)).toBeTruthy();
+    await main.takes();
+    expect(await blobs.stat(original)).toBeFalsy();
+  });
+
+  it.each(["Photo.jpg", "Song.mp3", "TooSmall.mp4"])("does not wait for a proxy that will never be made for %s", async filename => {
+    const { resumePhoneDeliveries } = await import("./phone");
+    stored("proxies");
+    const sent = await upload(filename, "verified " + filename, PHONE, { blur: false });
+    const id = sent.versionId!;
+    const original = version(id).source_key;
+    d.prepare("UPDATE jobs SET state='done' WHERE version_id=?").run(id);
+    await resumePhoneDeliveries(LIB);
+    main.online();
+    await main.takes();
+    if (filename.endsWith(".mp4")) {
+      expect(await blobs.stat(original)).toBeTruthy();
+      d.prepare("UPDATE jobs SET kind='proxy',state='done' WHERE version_id=? AND kind='probe'").run(id);
+      await resumePhoneDeliveries(LIB);
+      await main.takes();
+    }
+    expect(await blobs.stat(original)).toBeFalsy();
+    expect(version(id).source_key).toBe("mac:" + id);
+  });
+
+  it("keeps a bound destination on retry and lets the owner change an unfinished transfer explicitly", async () => {
+    const { phoneTarget, queuePhone, changePhoneDestination, phoneStatus } = await import("./phone");
+    stored("none");
+    const sent = await upload("Pinned.mov", "folder changed", PHONE, { blur: false });
+    const id = sent.versionId!;
+    await queuePhone(id);
+    const input = () => taskFor("library-save", "phone:" + id)!.input as import("../work/tasks/library-save").LibrarySaveInput;
+    expect(await phoneTarget(input(), main.id)).toMatchObject({ id: "tinyacrobatics-media" });
+    const pathB = path.join(root, "Other");
+    mkdirSync(pathB);
+    await changeStorage("tinyacrobatics", st => {
+      st.folders.push({ ...st.folders.find(f => f.id === "tinyacrobatics-media")!, id: "other", origin: { host: main.id, path: pathB } });
+      st.importFolders = [{ workspace: "kids-ws", host: main.id, folderId: "other" }];
+    });
+    try {
+      await queuePhone(id, true);
+      expect(input().folders[main.id]?.id).toBe("tinyacrobatics-media");
+      d.prepare("UPDATE phone_receipts SET error='Try another folder' WHERE version_id=?").run(id);
+      expect(phoneStatus(LIB, true)?.failed).toContainEqual(expect.objectContaining({ reroute: id }));
+      expect(await changePhoneDestination(id)).toBe(true);
+      expect(input().folders[main.id]?.id).toBe("other");
+      d.prepare("UPDATE jobs SET state='done' WHERE version_id=?").run(id);
+      await main.takes();
+      expect(version(id).mac_path).toContain(pathB);
+      expect(await changePhoneDestination(id)).toBe(false);
+    } finally {
+      await changeStorage("tinyacrobatics", st => {
+        st.folders = st.folders.filter(f => f.id !== "other");
+        delete st.importFolders;
+      });
+    }
+  });
+
   it("rechecks a changed computer file after a crash between switching references and removing the staged object", async () => {
     const { resumePhoneDeliveries, phoneIntake } = await import("./phone");
     stored("none");

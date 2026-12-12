@@ -19,7 +19,7 @@ import { currentWorkspaceId } from "../lib/workspace-scope";
 import { sharedHere, workspaceScope } from "../lib/workshop/workspace";
 import { expandCollection } from "./collections";
 import { libraryMade, makeMissing, retryFailed, retryUnreadable, stopBroll, stopQueued, unreadableOf } from "./made";
-import { phoneStatus, registerPhone, startPhoneDelivery } from "./phone";
+import { changePhoneDestination, phoneStatus, registerPhone, startPhoneDelivery } from "./phone";
 import { storedOriginal, serverProxy } from "./availability";
 import { blobs, rememberObject, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
 import { estimate, libraryStatus, progress } from "./estimate";
@@ -462,6 +462,7 @@ interface UploadRow {
   created_by: string;
   filename: string;
   size: number;
+  received: number;
   staging_path: string;
   replaces_asset_id: string | null;
   collection_id: string | null;
@@ -588,18 +589,30 @@ async function sweepStale(): Promise<void> {
   const stale = db()
     .prepare("SELECT id, library_id, staging_path, direct_upload_id FROM uploads WHERE state IN ('open', 'finishing') AND expires_at < ?")
     .all(Date.now()) as { id: string; library_id: string; staging_path: string; direct_upload_id: string | null }[];
-  for (const r of stale) if (!busy.has(r.id)) await dropUpload(r);
+  for (const r of stale) if (!busy.has(r.id)) await dropUpload(r, true);
 }
 
 /** An open upload given up: its staged bytes or its bucket parts go, and it can't be resumed. */
-async function dropUpload(r: { id: string; library_id: string; staging_path: string; direct_upload_id: string | null }): Promise<void> {
-  if (r.direct_upload_id) {
-    // a bucket that is no longer set up must not stop every new upload: its parts are left for the bucket to expire
-    try {
-      await libraryStore(r.library_id).direct?.abort(sourceKeyOf(r.library_id, r.id), r.direct_upload_id);
-    } catch {}
-  } else await rm(r.staging_path, { force: true });
-  db().prepare("UPDATE uploads SET state = 'failed' WHERE id = ?").run(r.id);
+async function dropUpload(r: { id: string; library_id: string; staging_path: string; direct_upload_id: string | null }, expired = false): Promise<void> {
+  // Claim the staging bytes before removing them. A concurrent finish or resumed
+  // upload must not lose its object to a stale sweep.
+  const claimed = db().prepare(`UPDATE uploads SET state='failed' WHERE id=? AND version_id IS NULL
+    AND ((?=0 AND state='open') OR (state IN ('open','finishing') AND expires_at<?))
+    RETURNING received=size AS assembled`).get(r.id, Number(expired), Date.now()) as { assembled: number } | undefined;
+  if (!claimed) return;
+  try {
+    if (!r.direct_upload_id) await rm(r.staging_path, { force: true });
+    else {
+      const store = libraryStore(r.library_id);
+      const key = sourceKeyOf(r.library_id, r.id);
+      if (claimed.assembled) await store.delete(key);
+      else await store.direct?.abort(key, r.direct_upload_id);
+    }
+  } catch (error) {
+    // Leave cleanup retryable without blocking other uploads during a storage outage.
+    db().prepare("UPDATE uploads SET state='open' WHERE id=? AND state='failed'").run(r.id);
+    if (!expired) throw error;
+  }
 }
 
 /** The bucket key of a library's file for one version (the same key the local store uses). */
@@ -641,20 +654,38 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
   if (!parts || !row.direct_upload_id) return c.json({ error: "Send the part ETags the bucket returned", code: "invalid" }, 400);
   const store = libraryStore(row.library_id);
   const key = sourceKeyOf(row.library_id, row.id);
-  try {
-    await store.direct!.complete(key, row.direct_upload_id, parts);
-  } catch (e) {
-    await store.direct!.abort(key, row.direct_upload_id);
-    throw e;
+  // A completed multipart upload cannot be completed twice. Keep the same upload
+  // open on a temporary verification failure so Retry needs neither parts nor a new ID.
+  const retry = () => c.json({ error: "Could not verify the upload yet. Retry to finish checking it." }, 503);
+  if (row.received !== row.size) {
+    try {
+      await store.direct!.complete(key, row.direct_upload_id, parts);
+    } catch (e) {
+      // The bucket may have accepted the last request just before the connection dropped.
+      const existing = await store.stat(key).catch(() => undefined);
+      if (existing === undefined) return retry();
+      if (!existing) {
+        await store.direct!.abort(key, row.direct_upload_id);
+        throw e;
+      }
+    }
+    db().prepare("UPDATE uploads SET received=size WHERE id=? AND state='finishing'").run(row.id);
   }
-  if ((await store.stat(key))?.bytes !== row.size) {
+  const object = await store.stat(key).catch(() => undefined);
+  if (object === undefined) return retry();
+  if (object?.bytes !== row.size) {
     await store.delete(key);
     throw new Error("The bucket's copy is not the size that was declared");
   }
   const declaredProxySha = madeOf(row)?.proxy?.sha256;
-  const got = declaredProxySha || row.origin === "phone"
-    ? await withPinnedCache(key, async () => sha256File(await store.localCopy(key)))
-    : undefined;
+  let got: string | undefined;
+  if (declaredProxySha || row.origin === "phone") {
+    try {
+      got = await withPinnedCache(key, async () => sha256File(await store.localCopy(key)));
+    } catch {
+      return retry();
+    }
+  }
   const sha256 = got ?? provisionalDirectHash(row.size, parts);
   const proof = receives(row, got);
   if (!proof.ok) {
@@ -1329,7 +1360,7 @@ libraryApp.get("/:id/status", (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
   if (!libraryRole(user.username, libraryId)) return c.json({ error: "Not found", code: "not_found" }, 404);
-  return c.json({ ...libraryStatus(libraryId), phone: phoneStatus(libraryId) });
+  return c.json({ ...libraryStatus(libraryId), phone: phoneStatus(libraryId, libraryAccount(libraryId) === user.username) });
 });
 
 // PATCH /api/library/:id { name?, settings?: { describe?, embed?, pictures?, proxy?, upload?, finalsUpload?, organize?, … } } → LibrarySummary;
@@ -1499,7 +1530,12 @@ libraryApp.post("/:id/assets/:assetId/intake/retry", async (c) => {
   const a = db().prepare("SELECT current_version_id AS v FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL").get(c.req.param("assetId"), libraryId) as { v: string } | undefined;
   const viewer = a && (await mayAdd(user, libraryId)) ? await readerOf(user.username, libraryId) : null;
   if (!a || !viewer || !(await canSee(viewer, assetRef(libraryId, c.req.param("assetId"), a.v)))) return c.json({ error: "Not found", code: "not_found" }, 404);
-  await retryHeld(c.req.param("assetId"));
+  const reroute = c.req.query("reroute");
+  if (reroute !== undefined) {
+    if (libraryAccount(libraryId) !== user.username) return c.json({ error: "Only the owner can change the import folder" }, 403);
+    if (reroute !== a.v || !(await changePhoneDestination(a.v)))
+      return c.json({ error: "Check the current import folder and transfer status" }, 409);
+  } else await retryHeld(c.req.param("assetId"));
   return c.json({ ok: true });
 });
 

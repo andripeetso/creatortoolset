@@ -443,6 +443,11 @@ def read_wav(data):
 
 # ---- the road to the server ----
 
+def scan_revisions(folders):
+    return {f["id"]: (f["mountPath"], f.get("hostPath"), f.get("revision"))
+            for f in folders if f.get("use") == "media"}
+
+
 class Helper:
     def __init__(self, server, token, config=None):
         self.server, self.token = checked_server(server), token
@@ -710,9 +715,10 @@ class Helper:
         except RuntimeError:
             return  # a server from before: no folders
         got = [f for f in got if isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k] for k in ("id", "hostPath", "mountPath"))]
-        if {(f["id"], f["mountPath"], f.get("revision")) for f in got} != {(f["id"], f["mountPath"], f.get("revision")) for f in self.server_folders}:
-            self.rescan.set()
+        changed = scan_revisions(got) != scan_revisions(self.server_folders)
         self.server_folders = got
+        if changed:
+            self.rescan.set()
 
     def folders(self):
         return listed(self.server_folders, read_config())
@@ -720,11 +726,18 @@ class Helper:
     def scans(self):
         """Every SCAN_EVERY_S, and at once when the server's folders change: each Media folder of this computer listed and
         reported in pages; each file the server knows nothing of indexed where it is."""
+        previous = {}
+        deadline = time.monotonic() + SCAN_EVERY_S
         while not self.stop:
-            self.rescan.wait(SCAN_EVERY_S)
+            self.rescan.wait(max(0, deadline - time.monotonic()))
             self.rescan.clear()
+            folders = self.server_folders
+            current = scan_revisions(folders)
+            full = time.monotonic() >= deadline
+            requested = {fid for fid, rev in current.items() if full or previous.get(fid) != rev}
+            previous = current
             mounted = {at for _, at, _ in mount_rows()}
-            for f in [f for f in self.server_folders if f.get("use") == "media"]:
+            for f in [f for f in folders if f["id"] in requested]:
                 run = uuid.uuid4().hex
                 found, failed = 0, 0
                 def progress(phase):
@@ -749,6 +762,8 @@ class Helper:
                         return
                 self.save_cache()
                 progress("finish")
+            if full:
+                deadline = time.monotonic() + SCAN_EVERY_S
 
     def own_sound(self, job):
         """The sound of a library file cut here from this computer's own copy (where the server says it is, with its size,

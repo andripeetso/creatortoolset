@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { storeDerivedFiles } from "./derived-files";
 import { libraryChanged } from "./access";
-import { blobs, fileBlur, keepsOnlyOriginals, libraryDb, libraryStore, versionUpload, type ProxyAnswer } from "./db";
-import { originalKeyWithExt } from "./storage/bunny";
+import { fileBlur, keepsOnlyOriginals, libraryDb, versionUpload, type ProxyAnswer } from "./db";
 import { hostsOriginals, hostsProxies, type Blur } from "../../contracts/library";
 import { followUpload } from "./upload-work";
 import { storedOriginal } from "./availability";
@@ -11,7 +10,6 @@ import { uploadFor } from "./upload-gate";
 import { enqueueJob } from "./jobs";
 import { emitEvent } from "../lib/events";
 import { countryOf, type ProbeSummary } from "./media/probe";
-import { noteStrip } from "./media/sprite";
 import { kindOf, recordVersion } from "./routes";
 import { invalidatePhashIndex } from "./similar";
 import { afterProbe, dropOriginal, markReady } from "./worker";
@@ -44,8 +42,6 @@ export interface Derived {
   current?: () => Promise<boolean>;
 }
 
-const NAMES: Record<Exclude<DerivedFile, "original">, string> = { proxy: "proxy.mp4", thumb: "thumb.jpg", wave: "wave.json", sprite: "sprite.jpg" };
-
 /**
  * Records what came for `versionId`: each file into the store and its row, the fingerprint, the original's checksum, and
  * the probe, after which only what is still missing is queued. A version waiting for its computer (source "mac:") takes
@@ -61,42 +57,14 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
     )
     .get(versionId) as { id: string; library_id: string; kind: string; title: string; source_key: string; source_path: string | null; from_path: string | null; probe: string | null } | undefined;
   if (!v) throw new Error("Version not found");
-  const base = `libraries/${v.library_id}/v/${v.id}`;
-  // an Originals only library keeps no proxy, whatever a computer sent (UNIFIED-PRD §4.2)
-  const noProxy = keepsOnlyOriginals(v.library_id) && !hostsProxies(versionUpload(v.id));
   const guard = async () => {
     if (x.current && !(await x.current())) throw new Error("This upload is no longer requested");
   };
-  for (const [name, file] of Object.entries(x.files) as [DerivedFile, string][]) {
-    await guard();
-    if (name === "proxy" && noProxy) continue;
-    if (name === "original") {
-      if (storedOriginal(v.id)) continue;
-      // The phone may have used /source for a proxy. Never overwrite that copy with the original.
-      const source = v.source_key.startsWith(`${base}/source`) ? `${base}/original` : `${base}/source`;
-      const key =
-        libraryStore(v.library_id).kind === "bunny"
-          ? originalKeyWithExt(source, v.source_path ?? v.from_path ?? v.title)
-          : source;
-      await blobs.put(key, file);
-      await guard();
-      db.prepare("UPDATE asset_versions SET source_key = ?, mac_path = NULL, mac_device = NULL WHERE id = ?").run(key, v.id);
-      v.source_key = key;
-      continue;
-    }
-    const key = `${base}/${NAMES[name]}`;
-    const strip = name === "sprite" ? await readFile(file) : null; // read before the put, which may move the file
-    if (strip) await guard();
-    const { bytes } = await blobs.put(key, file);
-    await guard();
-    db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, name, key, bytes);
-    if (strip) noteStrip(db, v.id, strip);
-  }
-  // only the proxy came: it is all this server keeps of the file (as once dropOriginal let an uploaded original go),
-  // unless the original is still being retried (keepSource)
-  if (!x.keepSource && v.source_key.startsWith("mac:") && x.files.proxy && !noProxy) {
-    db.prepare("UPDATE asset_versions SET source_key = ? WHERE id = ?").run(`${base}/${NAMES.proxy}`, v.id);
-  }
+  const files = { ...x.files };
+  if (files.proxy && keepsOnlyOriginals(v.library_id) && !hostsProxies(versionUpload(v.id))) delete files.proxy;
+  if (files.original && storedOriginal(v.id)) delete files.original;
+  await storeDerivedFiles(v, files, guard, x.keepSource);
+  await guard();
   if (x.fingerprint) {
     db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline, bytes) VALUES (?, 'fingerprint', ?, ?)").run(v.id, x.fingerprint, Buffer.byteLength(x.fingerprint));
     invalidatePhashIndex(db, v.id);

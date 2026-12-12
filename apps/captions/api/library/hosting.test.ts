@@ -15,7 +15,7 @@ vi.mock("./access", async (real) => ({
   ...await real<typeof import("./access")>(),
   givenLibrary: async (name: string) => name === "member",
 }));
-const { blobs, libraryDb } = await import("./db");
+const { blobs, libraryDb, libraryStore } = await import("./db");
 const { bulkApp } = await import("./bulk");
 const { acceptLibraryFile, applyLibraryResult } = await import("../work/library-package");
 const { followUpload, uploadWorkCurrent } = await import("./upload-work");
@@ -123,6 +123,35 @@ it("limits archive transfers to the owner and shows members only the inventory",
   expect(await (await request("inventory", undefined, "member")).json()).toMatchObject({ owner: false, jobs: null });
   for (const verb of ["preview", "start", "stop", "check"])
     expect((await request(verb, verb === "preview" ? undefined : {}, "member")).status).toBe(404);
+});
+
+it("discards an entire late result without replacing the live proxy or charging for staged files", async () => {
+  const { recordDerived } = await import("./derived");
+  create("late");
+  clip("late", "inflight");
+  const old = "libraries/late/v/inflight/proxy.mp4";
+  await put(old, "existing");
+  db.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('inflight','proxy',?,8)").run(old);
+  const store = libraryStore("late");
+  const real = store.put.bind(store);
+  const keys: string[] = [];
+  let current = true;
+  const write = vi.spyOn(store, "put").mockImplementation(async (key, file) => {
+    keys.push(key);
+    const result = await real(key, file);
+    if (keys.length === 2) current = false;
+    return result;
+  });
+  const files = { original: path.join(dir, "original"), proxy: path.join(dir, "proxy") };
+  for (const file of Object.values(files)) writeFileSync(file, "late result");
+  try {
+    await expect(recordDerived("inflight", { files, current: async () => current }, "owner")).rejects.toThrow("no longer requested");
+  } finally { write.mockRestore(); }
+  expect(keys).toHaveLength(2);
+  for (const key of keys) expect(await store.stat(key)).toBeFalsy();
+  expect((await store.stat(old))?.bytes).toBe(8);
+  expect(storedOriginal("inflight")).toBe(false);
+  expect(db.prepare("SELECT storage_key FROM derivatives WHERE version_id='inflight'").get()).toEqual({ storage_key: old });
 });
 
 it.each(["policy", "replacement", "claim"])("rejects a late upload after a change of %s", async (why) => {

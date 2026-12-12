@@ -11,9 +11,11 @@ export function storageFilePath(dataDir: string, user: string): string {
 
 /** The stored list, read tolerantly: a file that is not JSON (or has no folder list) counts as empty, and is logged.
  *  A file from before schema 3 gets its older Library's own Footage/ as a listed folder (withOwnFootage). */
-export function parseStorageFile(raw: string): StorageState {
+export function parseStorageFile(raw: string, strict = false): StorageState {
   try {
     const v = JSON.parse(raw) as Partial<StorageState> | null;
+    if (strict && (!Array.isArray(v?.folders) || v.folders.some(f => !f?.id || typeof f.origin?.path !== "string") ||
+        (v.importFolders !== undefined && !Array.isArray(v.importFolders)))) throw new Error("Invalid folder configuration");
     const schema = typeof v?.schemaVersion === "number" ? v.schemaVersion : undefined;
     const folders = Array.isArray(v?.folders) ? mediaFolders(finalsAsExports((schema ?? 0) >= 3 ? v.folders : withOwnFootage(v.folders))) : [];
     const importFolders = Array.isArray(v?.importFolders)
@@ -28,6 +30,7 @@ export function parseStorageFile(raw: string): StorageState {
       ...(typeof v?.lastFolderSave === "string" ? { lastFolderSave: v.lastFolderSave } : {}),
     };
   } catch (e) {
+    if (strict) throw e;
     console.warn(`[devices-storage] storage file unreadable, treated as empty: ${e instanceof Error ? e.message : e}`);
     return { folders: [] };
   }

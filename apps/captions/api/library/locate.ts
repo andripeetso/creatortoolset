@@ -119,8 +119,7 @@ export async function reconnect(libraryId: string, by: string, o: { asked: strin
     id: string; bytes: number; quick: string; mac_path: string | null; mac_device: string | null; source_path: string | null; source_key: string; created_by: string;
   }[];
   // every file per size and fingerprint: two copies of one clip in the picked folder are both candidates (pickOf)
-  const byPrint = new Map<string, string[]>();
-  for (const f of o.files) byPrint.set(`${f.size}:${f.quick}`, [...(byPrint.get(`${f.size}:${f.quick}`) ?? []), f.path]);
+  const byPrint = candidatesOf(o.files);
   const took = new Set<string>();
   const onComputer: { versionId: string; path: string; quick: string }[] = [];
   const canReadDisk = watchAllowed(by);
@@ -163,7 +162,18 @@ export async function reconnect(libraryId: string, by: string, o: { asked: strin
 }
 
 const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
-/** The candidates for a version that was at `was`, the one with its old name first (a copy renamed elsewhere after it). */
+/** Keep every distinct path, including duplicates of the same clip. */
+function candidatesOf(files: Found[]) {
+  const paths = new Map<string, Set<string>>();
+  for (const f of files) {
+    const key = f.size + ":" + f.quick;
+    if (!paths.has(key)) paths.set(key, new Set());
+    paths.get(key)!.add(f.path);
+  }
+  return new Map<string, string[]>(Array.from(paths, ([key, values]) => [key, [...values]]));
+}
+
+/** Put the old name first if a second copy has been renamed. */
 const pickOf = (paths: string[], was: string | null): string[] =>
   was ? [...paths.filter((p) => base(p) === base(was)), ...paths.filter((p) => base(p) !== base(was))] : paths;
 
@@ -186,8 +196,9 @@ const isPath = (p: unknown): p is string => typeof p === "string" && p.startsWit
 export function parseLocate(body: unknown): { asked: string; gone: string[]; files: Found[]; device?: string } | string {
   const b = (body ?? {}) as Record<string, unknown>;
   if (!isId(b.versionId)) return "Which clip";
-  const gone = Array.isArray(b.gone) ? b.gone.slice(0, 100_000) : [];
-  const files = Array.isArray(b.files) ? (b.files.slice(0, 20_000) as Record<string, unknown>[]) : [];
+  // Uniqueness depends on every candidate, including the last file of a large search.
+  const gone = Array.isArray(b.gone) ? b.gone : [];
+  const files = Array.isArray(b.files) ? (b.files as Record<string, unknown>[]) : [];
   if (!gone.every(isId)) return "Invalid clip id";
   if (!files.every((f) => f && isPath(f.path) && Number.isSafeInteger(f.size) && (f.size as number) > 0 && typeof f.quick === "string" && /^[0-9a-f]{64}$/.test(f.quick)))
     return "Invalid file";
@@ -243,13 +254,8 @@ locateApp.post("/:id/locate/:action", async (c) => {
   const placesOf = x.device && deviceOf(x.device)?.owner === user.username ? x.device : undefined;
   const viewer = await readerOf(user.username, libraryId);
   const out = await (await import("./report")).leftOutFor(user.username, libraryId, x.device);
-  const candidates = new Map<string, Set<string>>();
   const files = x.files.filter((f) => !out(f.path));
-  for (const f of files) {
-    const key = f.size + ":" + f.quick;
-    if (!candidates.has(key)) candidates.set(key, new Set());
-    candidates.get(key)!.add(f.path);
-  }
+  const candidates = candidatesOf(files);
   const gone = new Set([x.asked, ...x.gone]);
   const matches: { id: string; from: string; to: string }[] = [];
   let ambiguous = 0,
@@ -258,9 +264,9 @@ locateApp.post("/:id/locate/:action", async (c) => {
     if (!gone.has(row.id) && row.state !== "missing") continue;
     if (row.created_by !== user.username && (!viewer || !(await canSee(viewer, assetRef(libraryId, row.asset_id, row.id))))) continue;
     const found = candidates.get(row.bytes + ":" + row.quick);
-    if (!found?.size) unmatched++;
-    else if (found.size > 1) ambiguous++;
-    else matches.push({ id: row.id, from: row.path, to: [...found][0]! });
+    if (!found?.length) unmatched++;
+    else if (found.length > 1) ambiguous++;
+    else matches.push({ id: row.id, from: row.path, to: found[0]! });
   }
   matches.sort((a, b) => a.id.localeCompare(b.id));
   const revision = createHash("sha256")

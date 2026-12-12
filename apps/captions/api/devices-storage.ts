@@ -1,3 +1,4 @@
+import { HTTPException } from "hono/http-exception";
 import { Hono, type Context } from "hono";
 import { createHash, randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
@@ -63,7 +64,7 @@ const pending = new Map<string, StorageState>();
 /** The account's file as text, or "{}" when there is none. Any other read error throws: the empty list would be saved over it. */
 const readRaw = (user: string) =>
   readFile(file(user), "utf-8").catch((e: NodeJS.ErrnoException) => {
-    if (e.code === "ENOENT") return "{}";
+    if (e.code === "ENOENT") return null;
     throw e;
   });
 
@@ -71,7 +72,13 @@ async function readStorage(user: string): Promise<StorageState> {
   const active = pending.get(user);
   if (active) return structuredClone(active);
   const raw = await readRaw(user);
-  const parsed = parseStorageFile(raw);
+  let parsed: StorageState;
+  try {
+    parsed = raw === null ? { folders: [] } : parseStorageFile(raw, true);
+  } catch {
+    const error = "The saved folder list is damaged. Restore the folder settings from a backup before saving changes.";
+    throw new HTTPException(409, { message: error, res: Response.json({ error }, { status: 409 }) });
+  }
   // nothing to migrate: the first folder saved onto it is written as the current schema, so no read rewrites it later
   if (!parsed.folders.length) return { ...parsed, schemaVersion: STORAGE_SCHEMA };
   const here = listDevices((d) => d.owner === user && isThisMachine(d.id))[0]?.id;

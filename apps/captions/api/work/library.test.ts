@@ -193,7 +193,8 @@ describe("library work on the computer that has the file", () => {
     console.log(`[PRD test 5] original ${size} B, proxy ${got.proxy} B, sent ${sent} B`);
 
     const v = version(r.versionId);
-    expect(v.source_key).toBe(`libraries/lib_p/v/${r.versionId}/proxy.mp4`);
+    expect(v.source_key).toMatch(new RegExp(`^libraries/lib_p/v/${r.versionId}/[a-f0-9-]+/proxy[.]mp4$`));
+    expect(d.prepare("SELECT storage_key FROM derivatives WHERE version_id=? AND kind='proxy'").get(r.versionId)).toEqual({ storage_key: v.source_key });
     expect(v.mac_path).toBe(file); // the original stays where it is on that Mac
     expect(v.sha256).toBe(await sha256File(file));
     expect(v.quick).toBe(await quickPrint(file)); // Locate finds the original by it once it moves
@@ -258,7 +259,7 @@ describe("library work on the computer that has the file", () => {
     expect(droppedOnce).toBe(true);
     expect([...new Set(puts.map((p) => p.name))]).toEqual(["original"]);
     const v2 = version(r.versionId);
-    expect(v2.source_key).toBe(`libraries/lib_all/v/${r.versionId}/source`);
+    expect(v2.source_key).toMatch(new RegExp(`^libraries/lib_all/v/${r.versionId}/[a-f0-9-]+/source$`));
     expect(v2.mac_path).toBeNull();
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId);
   }, 60_000);
@@ -319,7 +320,7 @@ describe("library work on the computer that has the file", () => {
     expect(parts.length).toBeGreaterThan(1);
     expect(parts.every((p) => p.bytes <= lib!.partBytes!)).toBe(true);
     const v = version(r.versionId);
-    expect(v.source_key).toBe(`libraries/lib_all/v/${r.versionId}/source`);
+    expect(v.source_key).toMatch(new RegExp(`^libraries/lib_all/v/${r.versionId}/[a-f0-9-]+/source$`));
     expect(v.mac_path).toBeNull();
     expect(v.quick).toBe(await quickPrint(file));
     expect(v.state).toBe("ready");
@@ -566,7 +567,10 @@ describe("local-first P3f: a probe, a card picture and a description's stills wi
     const here = await phoneUpload("lib_all", file);
     expect(await tick(Date.now(), ["probe"])).toBe(true);
     expect(await tick(Date.now(), ["thumb"])).toBe(true);
-    const thumbOf = async (lib: string, v: string) => readFileSync(await blobs.localCopy(`libraries/${lib}/v/${v}/thumb.jpg`));
+    const thumbOf = async (v: string) => {
+      const row = d.prepare("SELECT storage_key FROM derivatives WHERE version_id=? AND kind='thumb'").get(v) as { storage_key: string };
+      return readFileSync(await blobs.localCopy(row.storage_key));
+    };
 
     writeServerWork({ on: false });
     try {
@@ -588,7 +592,7 @@ describe("local-first P3f: a probe, a card picture and a description's stills wi
       expect(readdirSync(path.join(dir, "library-work"))).toEqual([]); // the originals it downloaded went with each job
       expect(JSON.parse(version(v).probe!)).toEqual(JSON.parse(version(here).probe!));
       expect(version(v).quick).toBe(await quickPrint(file));
-      expect((await thumbOf("lib_phone", v)).equals(await thumbOf("lib_all", here))).toBe(true);
+      expect((await thumbOf(v)).equals(await thumbOf(here))).toBe(true);
       expect(await tick(Date.now(), ["probe", "thumb"])).toBe(false); // nothing left for the server
 
       // a description's stills: the computer's cut is the server's (describe.ts cutStills), so the AI is shown the same

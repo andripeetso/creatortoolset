@@ -424,7 +424,7 @@ describe("strips of frames", () => {
     } finally {
       madeSprite.jpeg = null;
     }
-    expect(strip("tall")).toEqual({ storage_key: "libraries/lib_a/v/tall/sprite.jpg", bytes: jpegOf(1, 1).length, cell_w: 144, cell_h: 256 });
+    expect(strip("tall")).toEqual({ storage_key: expect.stringMatching(/^libraries\/lib_a\/v\/tall\/[a-f0-9-]+\/sprite[.]jpg$/), bytes: jpegOf(1, 1).length, cell_w: 144, cell_h: 256 });
     expect(strip("wide")).toEqual({ storage_key: "old/wide.jpg", bytes: 7, cell_w: 160, cell_h: 90 }); // its shape: noted, not made again
     expect(strip("onmac")).toEqual({ storage_key: "old/onmac.jpg", bytes: 7, cell_w: null, cell_h: null });
   });

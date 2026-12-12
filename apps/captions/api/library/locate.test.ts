@@ -65,6 +65,12 @@ const found = [
 ];
 
 describe("Locate", () => {
+  it.each([19_999, 20_000, 20_001])("sees a second matching file at position %i", async count => {
+    const files = Array.from({ length: count }, (_, i) => ({ path: folder + "/" + i, size: 100, quick: q(i === 0 || i === count - 1 ? "1" : "a") }));
+    const preview = await call("POST", "/api/library/lib_a/locate/preview", { versionId: "asked", device: "mac_1", files });
+    expect(await preview.json()).toMatchObject({ matches: [], ambiguous: 1 });
+  });
+
   it("lists what the Mac checks: the caller's clips on this Mac or the asked one, never another account's", async () => {
     const r = (await (await call("GET", "/api/library/lib_a/locate?device=mac_1&versionId=elsewhere")).json()) as { files: { id: string }[] };
     expect(r.files.map((f) => f.id).sort()).toEqual(["asked", "elsewhere", "gone2", "gone3", "same-size", "there"]);

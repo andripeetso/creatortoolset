@@ -156,6 +156,7 @@ final class LocationAgent: @unchecked Sendable {
         lock.withLock { stopped = true }
         queue.async { [weak self] in
             self?.checkFolders?.cancel()
+            self?.retryFolders?.cancel()
             self?.watch?.stop()
             self?.watch = nil
         }
@@ -239,11 +240,19 @@ final class LocationAgent: @unchecked Sendable {
     // explicit request wakes the reader, an unchanged reply never wakes a disk.
     private var observedRevisions: [String: String] = [:]
     private var checkFolders: DispatchWorkItem?
-    private func pass(changesOnly: Bool = false) {
+    private var retryFolders: DispatchWorkItem?
+    private var pendingRetries = Set<String>()
+    private var scanBackoff: TimeInterval = 60
+
+    static func changedFolders(_ current: [String: String], since previous: [String: String]) -> Set<String> {
+        Set(current.keys.filter { current[$0] != previous[$0] })
+    }
+
+    private func pass(changesOnly: Bool = false, retrying: Bool = false) {
         guard !isStopped else { return }
         guard let reply = try? api.get("/api/devices/relay/folders?scans=1", timeout: 30), reply.status == 200, let answered = Self.folders(reply.data) else {
             if !isStopped {
-                queue.asyncAfter(deadline: .now() + retry) { [weak self] in self?.poke() }
+                queue.asyncAfter(deadline: .now() + retry) { [weak self] in self?.pass(changesOnly: changesOnly, retrying: retrying) }
                 retry = min(retry * 2, 960)
             }
             return
@@ -257,7 +266,9 @@ final class LocationAgent: @unchecked Sendable {
             checkFolders = check
             queue.asyncAfter(deadline: .now() + 90, execute: check)
         }
-        if changesOnly && revisions == observedRevisions { return }
+        if changesOnly && !retrying && revisions == observedRevisions { return }
+        var requested = Self.changedFolders(revisions, since: observedRevisions)
+        if retrying { requested.formUnion(pendingRetries) }
         observedRevisions = revisions
         let folders = MediaFiles.setServerFolders(answered, server: server)   // an empty answer keeps the last good list
         // the listed media folders are watched (FSEvents) while this Mac is on a server that is not its own
@@ -274,25 +285,39 @@ final class LocationAgent: @unchecked Sendable {
         head["filmed"] = true   // this app reads when known files were filmed (the answer's `filmed`)
         filmedAsked = []
         let cache = QuickCache.shared
-        var retryScan = false
+        pendingRetries.formIntersection(folders.filter { $0.use == "media" }.map(\.id))
+        if !changesOnly || retrying {
+            retryFolders?.cancel()
+            retryFolders = nil
+        }
         defer {
             cache.save()
-            if retryScan && !isStopped { queue.asyncAfter(deadline: .now() + 60) { [weak self] in self?.poke() } }
+            if pendingRetries.isEmpty {
+                scanBackoff = 60
+                retryFolders?.cancel()
+                retryFolders = nil
+            } else if retryFolders == nil && !isStopped {
+                let check = DispatchWorkItem { [weak self] in self?.pass(changesOnly: true, retrying: true) }
+                retryFolders = check
+                queue.asyncAfter(deadline: .now() + scanBackoff, execute: check)
+                scanBackoff = min(960, scanBackoff * 2)
+            }
         }
-        for f in folders where f.use == "media" {
+        for f in folders where f.use == "media" && (!changesOnly || requested.contains(f.id)) {
+            pendingRetries.remove(f.id)
             if isStopped { return }
             let run = UUID().uuidString
             func progress(_ phase: String, found: Int = 0, failed: Int = 0) {
                 guard let rev = revisions[f.id], !isStopped else { return }
                 let body: [String: Any] = ["folder": f.id, "revision": rev, "run": run, "phase": phase, "found": found, "failed": failed]
-                if (try? api.call("POST", "/api/devices/relay/library-scan", body, tries: 2, timeout: 30))?.status != 200 { retryScan = true }
+                if (try? api.call("POST", "/api/devices/relay/library-scan", body, tries: 2, timeout: 30))?.status != 200 { pendingRetries.insert(f.id) }
             }
             progress("start")
             let (state, disk) = Self.state(of: f.path, allowed: MediaFiles.isAllowed(f.path, server: server), places: places)
             guard state == "ok" else {
                 var r: [String: Any] = ["id": f.id, "state": state]
                 if let disk { r["disk"] = disk }
-                if report(head, r) == nil { retryScan = true }
+                if report(head, r) == nil { pendingRetries.insert(f.id) }
                 progress("finish", failed: 1)
                 continue
             }
@@ -308,13 +333,13 @@ final class LocationAgent: @unchecked Sendable {
                     if isStopped { return }
                     guard let requests = report(head, page) else {
                         failures += 1
-                        retryScan = true
+                        pendingRetries.insert(f.id)
                         continue
                     }
                     for i in requests where i.folder == f.id && !indexed.contains(i.path) {
                         if isStopped { return }
                         if indexFile(folder: i.folder, path: i.path, blur: i.blur, cache: cache) { indexed.insert(i.path) }
-                        else { failures += 1; retryScan = true }
+                        else { failures += 1; pendingRetries.insert(f.id) }
                     }
                 }
             }

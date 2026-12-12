@@ -95,7 +95,7 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     }
     const quick = await quickPrint(at);
     if (!quick) throw new Error(`Could not read ${at}`);
-    const p = await probe(at).catch(() => null);
+    const p = input.phone ? null : await probe(at).catch(() => null);
     let thumb: string | undefined;
     if (p?.vcodec) {
       const out = path.join(ctx.dir, "thumb.jpg");

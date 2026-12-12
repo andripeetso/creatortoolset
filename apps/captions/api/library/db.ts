@@ -239,7 +239,7 @@ export function meter(libraryId: string, delta: number): void {
 const libraryOf = (key: string) => /^libraries\/([^/]+)\//.exec(key)?.[1] ?? "";
 
 /** The store a key is in: a proxy goes to the library's proxy place when it has one, everything else to its own store. */
-const storeOf = (key: string): BlobStore => {
+export const storeOf = (key: string): BlobStore => {
   const lib = libraryOf(key);
   const proxies = key.endsWith("/proxy.mp4") ? proxyPlace(lib) : null;
   return proxies ? remoteStore(proxies.kind, proxies as unknown as StorageConfig & BunnyConfig) : libraryStore(lib);

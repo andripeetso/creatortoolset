@@ -29,6 +29,9 @@ final class RulesTests: XCTestCase {
 
     func testFinish() {
         XCTAssertEqual(after(.finish, 200, body: #"{"assetId":"a","versionId":"v"}"#), .done(duplicate: false))
+        XCTAssertEqual(after(.finish, 202, body: #"{"assetId":"a","versionId":"v","processing":true,"delivery":true}"#), .done(duplicate: false))
+        XCTAssertEqual(after(.finish, 202, body: #"{"assetId":null,"processing":true}"#), .failed("The server answered 202"))
+        XCTAssertEqual(after(.finish, 503, body: #"{"error":"Checking the upload"}"#), .retryLater("Checking the upload"))
         XCTAssertEqual(after(.finish, 200, body: #"{"duplicateOf":"a"}"#), .done(duplicate: true))
         XCTAssertEqual(after(.finish, 409, body: #"{"error":"The upload is incomplete","offset":10}"#), .send(from: 10))
         XCTAssertEqual(after(.finish, 409, body: #"{"error":"Already finished","code":"conflict"}"#), .startOver("Checking that the server has it"))

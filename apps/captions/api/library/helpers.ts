@@ -84,7 +84,7 @@ export function downloadName(versionId: string, as?: string): string {
  * Where a save into `lib` lands on each of `username`'s computers that has a folder for it (the import rule): the
  * Imports/<importName, or the day>/ of its selected Source media folder there, or for a finished file its Final exports folder.
  */
-export async function foldersFor(username: string, lib: string, use: "media" | "exports", importName?: string): Promise<Record<string, { id: string; path: string; media?: string }>> {
+export async function foldersFor(username: string, lib: string, use: "media" | "exports", importName?: string, boundFolder?: string): Promise<Record<string, { id: string; path: string; media?: string }>> {
   const { librariesOf, useOf } = await import("./report");
   const { storageOf } = await import("../devices-storage");
   const folders: Record<string, { id: string; path: string; media?: string }> = {};
@@ -103,7 +103,10 @@ export async function foldersFor(username: string, lib: string, use: "media" | "
     workspace = libraryWorkspace(lib) ?? (await projectOf({ username } as import("../users").SessionUser))?.(undefined);
   }
   for (const [host, rows] of byHost) {
-    const f = use === "media" ? importDestination(st, host, workspace, rows) : rows.find((r) => r.workspace !== EVERY_WORKSPACE) ?? rows[0];
+    // An interrupted delivery belongs to its saved destination, even if new imports now go elsewhere.
+    const f = use !== "media" ? rows.find((r) => r.workspace !== EVERY_WORKSPACE) ?? rows[0]
+      : boundFolder ? importDestination({ ...st, importFolders: undefined }, host, workspace, rows.filter((r) => r.id === boundFolder))
+      : importDestination(st, host, workspace, rows);
     if (!f) continue;
     folders[host] = use === "media" ? { id: f.id, path: importTarget([f.origin.path], importName)!, media: f.origin.path } : { id: f.id, path: f.origin.path };
   }

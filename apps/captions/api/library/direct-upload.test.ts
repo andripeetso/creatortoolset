@@ -1,5 +1,5 @@
 import { S3Client, UploadPartCommand } from "@aws-sdk/client-s3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -10,7 +10,7 @@ import { memoryS3 } from "./storage/blob-contract";
 // a bucket library's uploads go straight to the bucket by presigned PUT; the bucket is mocked in memory
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "library-direct-"));
 process.env.DATA_DIR = dir;
-const { libraryDb } = await import("./db");
+const { libraryDb, libraryStore } = await import("./db");
 const { libraryApp } = await import("./routes");
 const { s3Client } = await import("./storage/s3");
 
@@ -72,8 +72,9 @@ async function sendStraight(init: { id: string; direct: { urls: string[] } }, li
     )) as { ETag: string };
     parts.push({ number: i + 1, etag: part.ETag });
   }
-  const done = await read(app.request(`/api/library/uploads/${init.id}/finish`, { method: "POST", headers: json, body: JSON.stringify({ parts }) }));
-  return { key, done };
+  const finish = () => app.request(`/api/library/uploads/${init.id}/finish`, { method: "POST", headers: json, body: JSON.stringify({ parts }) });
+  const response = await finish();
+  return { key, done: await read(response), status: response.status, finish };
 }
 
 describe("library uploads to a bucket by presigned PUT", () => {
@@ -114,6 +115,48 @@ describe("library uploads to a bucket by presigned PUT", () => {
     expect(libraryDb().prepare("SELECT stored_bytes FROM usage_daily WHERE library_id = 'lib_s3' ORDER BY day DESC LIMIT 1").get()).toEqual({
       stored_bytes: data.length,
     });
+  });
+
+  it("a database rejection after a bucket write leaves neither unlisted bytes nor a charge", async () => {
+    const { recordDerived } = await import("./derived");
+    const d = libraryDb();
+    const { current_version_id: version } = d.prepare("SELECT current_version_id FROM assets WHERE id=?").get(firstAsset) as { current_version_id: string };
+    const usage = () => d.prepare("SELECT stored_bytes FROM usage_daily WHERE library_id='lib_s3' ORDER BY day DESC LIMIT 1").get();
+    const before = usage();
+    const objects = [...bucket.objects.keys()];
+    const file = path.join(dir, "rejected.jpg");
+    writeFileSync(file, "picture");
+    d.exec("CREATE TEMP TRIGGER reject_picture BEFORE INSERT ON derivatives WHEN NEW.kind='thumb' BEGIN SELECT RAISE(ABORT, 'write rejected'); END");
+    try {
+      await expect(recordDerived(version, { files: { thumb: file } }, "owner-s3")).rejects.toThrow("write rejected");
+    } finally { d.exec("DROP TRIGGER reject_picture"); }
+    expect([...bucket.objects.keys()]).toEqual(objects);
+    expect(usage()).toEqual(before);
+  });
+
+  it.each(["retry", "cancel"])("keeps assembled phone bytes through a failed checksum read and supports %s", async action => {
+    const bytes = Buffer.from("verification " + action);
+    const init = await start("lib_s3", "Camera.mp4", bytes.length);
+    const d = libraryDb();
+    d.prepare("UPDATE uploads SET origin='phone' WHERE id=?").run(init.id);
+    const store = libraryStore("lib_s3");
+    const local = vi.spyOn(store, "localCopy").mockRejectedValueOnce(new Error("connection dropped"));
+    const count = () => bucket.log.filter(x => x === "CompleteMultipartUploadCommand").length;
+    const before = count();
+    const { key, status, finish } = await sendStraight(init, "lib_s3", bytes);
+    local.mockRestore();
+    expect(status).toBe(503);
+    expect(bucket.objects.get(key)).toEqual(bytes);
+    expect(d.prepare("SELECT state, received FROM uploads WHERE id=?").get(init.id)).toEqual({ state: "open", received: bytes.length });
+    if (action === "cancel") {
+      expect((await app.request(`/api/library/uploads/${init.id}`, { method: "DELETE", headers: who })).status).toBe(204);
+      expect(bucket.objects.has(key)).toBe(false);
+    } else {
+      expect((await finish()).status).toBe(202);
+      expect(await read(finish())).toMatchObject({ versionId: init.id });
+      expect(bucket.objects.get(key)).toEqual(bytes);
+    }
+    expect(count()).toBe(before + 1);
   });
 
   it("a local library keeps the chunked path: no presigned URLs, bytes sent to the server", async () => {

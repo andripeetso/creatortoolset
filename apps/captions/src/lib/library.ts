@@ -104,7 +104,7 @@ export const getEstimate = (libraryId: string, d: Drop) =>
 
 /** The processing still to do in the library. */
 export const getStatus = (libraryId: string) => fetch(`/api/library/${libraryId}/status`).then((r) => json<LibraryStatus>(r));
-export const retryDelivery = (libraryId: string, asset: string) => fetch(`/api/library/${libraryId}/assets/${asset}/intake/retry`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r));
+export const retryDelivery = (libraryId: string, asset: string, reroute?: string) => fetch(`/api/library/${libraryId}/assets/${asset}/intake/retry${reroute ? "?reroute=" + encodeURIComponent(reroute) : ""}`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r));
 export const getUnreadable = (libraryId: string) => fetch(`/api/library/${libraryId}/unreadable`).then((r) => json<{ items: LibraryUnreadable[] }>(r)).then((r) => r.items);
 export const retryUnreadable = (libraryId: string) => fetch(`/api/library/${libraryId}/unreadable/retry`, { method: "POST" }).then((r) => json<{ files: number }>(r));
 export const getProgress = (libraryId: string) => fetch(`/api/library/${libraryId}/progress`).then((r) => json<LibraryProgress>(r));

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { hostsOriginals, hostsProxies, type Intake } from "../../contracts/library";
-import { finalsDirName, importTarget } from "../../contracts/storage";
+import { finalsDirName } from "../../contracts/storage";
 import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { sha256File } from "../lib/uploads";
@@ -9,7 +9,7 @@ import type { LibrarySaveInput } from "../work/tasks/library-save";
 import { accountOf, libraryChanged } from "./access";
 import { mayRemoveServerCopy } from "./whereis";
 import { storedOriginal } from "./availability";
-import { blobs, fileBlur, libraryDb, sendUpload, versionUpload } from "./db";
+import { blobs, fileBlur, fileProxy, libraryDb, sendUpload, versionUpload } from "./db";
 import { downloadName, foldersFor } from "./helpers";
 import { isCachePinned, withPinnedCache } from "./storage/cache";
 
@@ -29,6 +29,7 @@ type Receipt = {
   removed_at: number | null;
   error: string | null;
   target: string | null;
+  kind: string;
   lib: string;
   home: string;
   key: string;
@@ -40,7 +41,7 @@ type Receipt = {
 function receipt(id: string): Receipt | undefined {
   return db()
     .prepare(
-      `SELECT p.*, a.library_id AS lib, l.workspace_id AS home, v.source_key AS key,
+      `SELECT p.*, a.kind, a.library_id AS lib, l.workspace_id AS home, v.source_key AS key,
     v.created_at, v.bytes AS actual, v.sha256 AS digest FROM phone_receipts p
     JOIN asset_versions v ON v.id=p.version_id JOIN assets a ON a.current_version_id=v.id AND a.id=v.asset_id
     JOIN libraries l ON l.id=a.library_id WHERE v.id=? AND v.origin='phone' AND a.trashed_at IS NULL
@@ -75,21 +76,22 @@ export function phoneIntake(assetId: string, versionId: string): Intake | null {
 }
 
 /** Only outstanding phone transfers, for the owner's status dialog. */
-export function phoneStatus(library: string) {
+export function phoneStatus(library: string, owner = false) {
   taskFor(SAVE, "");
   const rows = db()
     .prepare(
-      `SELECT a.id AS asset, a.title AS name, p.verified_at AS verified,
+      `SELECT a.id AS asset, a.title AS name, p.verified_at AS verified, p.folder, p.version_id,
     COALESCE(p.error,t.error) AS error, t.state AS state FROM phone_receipts p
     JOIN asset_versions v ON v.id=p.version_id JOIN assets a ON a.current_version_id=v.id
     LEFT JOIN computer_tasks t ON t.kind='library-save' AND t.ref='phone:' || v.id
     WHERE a.library_id=? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND p.removed_at IS NULL`,
     )
-    .all(library) as { asset: string; name: string; verified: number | null; error: string | null; state: string | null }[];
+    .all(library) as { asset: string; name: string; folder: string | null; version_id: string; verified: number | null; error: string | null; state: string | null }[];
   if (!rows.length) return undefined;
-  const result = { waiting: 0, running: 0, saved: 0, failed: [] as { asset: string; name: string; error: string }[] };
+  const result = { waiting: 0, running: 0, saved: 0, failed: [] as { asset: string; name: string; error: string; reroute?: string }[] };
   for (const r of rows) {
-    if (r.error && r.state !== "running") result.failed.push({ asset: r.asset, name: r.name, error: r.error });
+    if (r.error && r.state !== "running") result.failed.push({ asset: r.asset, name: r.name, error: r.error,
+      ...(owner && r.folder && !r.verified ? { reroute: r.version_id } : {}) });
     else if (r.verified) result.saved++;
     else if (r.state === "running") result.running++;
     else result.waiting++;
@@ -107,15 +109,12 @@ function intact(r: Receipt) {
 async function targets(r: Receipt) {
   const owner = accountOf(r.home);
   if (!owner) return null;
-  const folders = await foldersFor(owner, r.lib, "media");
   // Pin the import subfolder to the upload day even across a restart or midnight.
   const day = new Date(r.created_at).toISOString().slice(0, 10);
+  const folders = await foldersFor(owner, r.lib, "media", day, r.folder ?? undefined);
   for (const [computer, f] of Object.entries(folders)) {
     if (r.computer && (computer !== r.computer || f.id !== r.folder)) delete folders[computer];
-    else if (f.media) {
-      f.path = importTarget([f.media], day)!;
-      if (r.target && r.target !== f.path) delete folders[computer];
-    }
+    else if (r.target && r.target !== f.path) delete folders[computer];
   }
   return { owner, folders };
 }
@@ -163,6 +162,22 @@ async function schedule(id: string, retry: boolean) {
   db().prepare("UPDATE phone_receipts SET error=NULL WHERE version_id=?").run(id);
   await startTask(SAVE, ref(id), target.owner, libraryWorkspace(r.lib), input);
   libraryChanged(r.lib);
+}
+
+/** An explicit owner request can move an unfinished transfer. Never redirect a confirmed copy. */
+export async function changePhoneDestination(id: string) {
+  const r = receipt(id);
+  if (!r || !intact(r) || !r.folder || r.verified_at || scheduling.has(id)) return false;
+  const target = await targets({ ...r, computer: null, folder: null, target: null });
+  if (!target || !Object.keys(target.folders).length || scheduling.has(id)) return false;
+  const changed = db().prepare(`UPDATE phone_receipts SET computer=NULL, folder=NULL, target=NULL
+    WHERE version_id=? AND folder=? AND computer=? AND target=? AND path IS NULL AND verified_at IS NULL AND removed_at IS NULL
+      AND EXISTS (SELECT 1 FROM assets WHERE current_version_id=? AND trashed_at IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM computer_tasks WHERE kind='library-save' AND ref=? AND state='running')`)
+    .run(id, r.folder, r.computer, r.target, id, ref(id));
+  if (!changed.changes) return false;
+  await queuePhone(id, true);
+  return true;
 }
 
 export function startPhoneDelivery(version: string, libraryId: string) {
@@ -236,7 +251,8 @@ export async function phoneLanded(input: LibrarySaveInput, computer: string, x: 
 }
 
 const removing = new Set<string>();
-function canRetire(r: Receipt) {
+// A scan may replace the place timestamp. That can trigger a new full check, never deletion.
+function canRetire(r: Receipt, requestCheck = false) {
   const id = r.version_id;
   return (
     r.verified_at &&
@@ -250,9 +266,9 @@ function canRetire(r: Receipt) {
     db()
       .prepare(
         `SELECT 1 FROM version_places WHERE version_id=? AND device=? AND folder_id=? AND path=?
-      AND bytes=? AND sha256=? AND kind='original' AND state='verified' AND verified_at=?`,
+      AND bytes=? AND sha256=? AND kind='original' AND state='verified' AND (? OR verified_at=?)`,
       )
-      .get(id, r.computer, r.folder, r.path, r.bytes, r.sha256, r.verified_at) &&
+      .get(id, r.computer, r.folder, r.path, r.bytes, r.sha256, Number(requestCheck), r.verified_at) &&
     !db()
       .prepare(
         `SELECT 1 FROM assets WHERE current_version_id=? AND has_review=1
@@ -271,10 +287,13 @@ function canRetire(r: Receipt) {
 // but never a version pointing at an object we have removed.
 export async function retirePhoneOriginal(id: string, verifiedNow?: number): Promise<boolean> {
   const r = receipt(id);
-  if (!r || r.removed_at || removing.has(id) || !canRetire(r)) return false;
-  const proxy = db().prepare("SELECT storage_key AS k FROM derivatives WHERE version_id=? AND kind='proxy'").get(id) as { k: string } | undefined;
-  if (hostsProxies(versionUpload(id)) && !proxy?.k) return false;
-  if (!intact(r)) return false;
+  if (!r || !intact(r) || removing.has(id) || !canRetire(r, verifiedNow === undefined)) return false;
+  if (r.kind === "video" && hostsProxies(versionUpload(id)) && fileProxy(id) !== "no") {
+    // A completed encode can intentionally produce no file when the proxy would be larger.
+    const ready = db().prepare(`SELECT 1 FROM derivatives WHERE version_id=? AND kind='proxy'
+      UNION ALL SELECT 1 FROM jobs WHERE version_id=? AND kind='proxy' AND state='done'`).get(id, id);
+    if (!ready) return false;
+  }
   if (r.verified_at !== verifiedNow) {
     await queuePhone(id);
     return false;

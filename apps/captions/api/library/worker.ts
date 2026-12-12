@@ -1,6 +1,6 @@
 import { uploadWorkCurrent } from "./upload-work";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { env, serverKind } from "../lib/env";
 import { libraryChanged } from "./access";
@@ -21,7 +21,8 @@ import { limitLine } from "../../contracts/plans";
 import { hostsOriginals, hostsProxies, SOUNDS } from "../../contracts/library";
 import { tagSoundType } from "./sfx-type";
 import { farApart, isUnplayable, makeProxy, needsProxy, wantsProxy } from "./media/proxy";
-import { makeSprite, noteStrip, OLD_CELL, strayStrip, watchedAspect } from "./media/sprite";
+import { storeDerivedFiles } from "./derived-files";
+import { makeSprite, OLD_CELL, strayStrip, watchedAspect } from "./media/sprite";
 import { looksLikeSong, mayHaveAudio, probe, type ProbeSummary } from "./media/probe";
 import { placeUnplaced } from "./media/probe";
 import { makeThumb } from "./media/thumb";
@@ -944,21 +945,10 @@ async function run(job: JobRow): Promise<void> {
     const dir = scratch();
     await mkdir(dir, { recursive: true });
     const out = (ext: string) => path.join(dir, `${job.kind}-${randomUUID()}.${ext}`);
-    const keep = async (kind: "thumb" | "wave" | "proxy" | "sprite", file: string, key: string) => {
-      const strip = kind === "sprite" ? await readFile(file) : null; // read before the put, which may move the file
-      if (kind === "proxy" && !uploadWorkCurrent(job)) {
-        await rm(file, { force: true });
-        return;
-      }
-      const { bytes } = await blobs.put(key, file);
-      if (kind === "proxy" && !uploadWorkCurrent(job)) {
-        if (!db.prepare("SELECT 1 FROM derivatives WHERE storage_key=? UNION ALL SELECT 1 FROM asset_versions WHERE source_key=?").get(key, key)) await blobs.delete(key);
-        return;
-      }
-      db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, kind, key, bytes);
-      if (strip) noteStrip(db, v.id, strip);
-    };
-    const base = `libraries/${v.library_id}/v/${v.id}`;
+    const keep = (kind: "thumb" | "wave" | "proxy" | "sprite", file: string) =>
+      storeDerivedFiles(v, { [kind]: file }, async () => {
+        if (kind === "proxy" && !uploadWorkCurrent(job)) throw new Error("This upload is no longer requested");
+      });
     // the version's lighter copy when it has one (a 4K original's 720p proxy), else the original; a proxy in the cloud of
     // a clip that plays as it is would be a download of what is on this disk already, so that reads the original, and its
     // proxy only when the original is not on this server (kept on the user's computer, a drive unplugged)
@@ -996,12 +986,12 @@ async function run(job: JobRow): Promise<void> {
     } else if (job.kind === "thumb") {
       const file = out("jpg");
       await makeThumb(await src(), file, p.duration, !!p.cover, p.turn);
-      await keep("thumb", file, `${base}/thumb.jpg`);
+      await keep("thumb", file);
       wakePictures();
     } else if (job.kind === "wave") {
       const file = out("json");
       await makeWave(await src(), file, mayHaveAudio(p));
-      await keep("wave", file, `${base}/wave.json`);
+      await keep("wave", file);
     } else if (job.kind === "proxy") {
       // no proxy kept when it would be no smaller than the file: the lighter copy is then the original (lighter above)
       // except for browser-unplayable local files, which must keep their playable MP4 copy even when larger
@@ -1012,12 +1002,12 @@ async function run(job: JobRow): Promise<void> {
       // proxy is for seeking, not for its size, so the source's rate does not cap it (a keyframe a second of a screen
       // recording takes more than the recording did)
       const far = farApart(p);
-      if ((serverKind() === "mac" || !keepsOnlyOriginals(v.library_id)) && (await makeProxy(await src(), file, soundOnly, libraryProxyQuality(v.library_id), far ? 0 : p.duration, far || isUnplayable(p)))) await keep("proxy", file, `${base}/proxy.mp4`);
+      if ((serverKind() === "mac" || !keepsOnlyOriginals(v.library_id)) && (await makeProxy(await src(), file, soundOnly, libraryProxyQuality(v.library_id), far ? 0 : p.duration, far || isUnplayable(p)))) await keep("proxy", file);
     } else if (job.kind === "sprite") {
       // after the proxies in the lane: a 4K original's frames come from its 720p copy
       const file = out("jpg");
       await makeSprite(await lighter(), file, p.duration, p.turn);
-      await keep("sprite", file, `${base}/sprite.jpg`);
+      await keep("sprite", file);
     } else if (job.kind === "transcribe" || job.kind === "describe") {
       // the lighter copy, as every reader that only measures a clip (editor/media.ts measurable): the proxy keeps every
       // sound track and the decoder picks the same one from it as from the original (proxy.ts), at the same times; the original

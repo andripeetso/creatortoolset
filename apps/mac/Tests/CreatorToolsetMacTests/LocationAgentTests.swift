@@ -31,6 +31,13 @@ final class LocationAgentTests: XCTestCase {
 
     private var footage: String { root.appendingPathComponent("Footage").path }
 
+    func testRequestOnlyIncludesNewOrChangedFolders() {
+        let before = ["unchanged": "a", "asked": "b", "removed": "c"]
+        XCTAssertEqual(LocationAgent.changedFolders(before, since: before), [])
+        let after = ["unchanged": "a", "asked": "b2", "added": "d"]
+        XCTAssertEqual(LocationAgent.changedFolders(after, since: before), ["asked", "added"])
+    }
+
     func testFolderStates() {
         let p = places()
         XCTAssertEqual(LocationAgent.state(of: footage, allowed: false, places: p).state, "needs_ok")

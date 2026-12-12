@@ -60,11 +60,11 @@ export function Locate({ libraryId, versionId, missing, onMac }: { libraryId: st
       if (run.current !== current) return;
       const found = await importLocate(files, folder);
       if (run.current !== current) return;
-      const post = (action: "preview" | "apply", revision?: string) => fetch(`/api/library/${libraryId}/locate/${action}`, {
+      const post = (action: "preview" | "apply", scan: typeof found, revision?: string) => fetch(`/api/library/${libraryId}/locate/${action}`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ versionId, device: device || undefined, gone: found.gone, files: found.files, revision }),
+        body: JSON.stringify({ versionId, device: device || undefined, gone: scan.gone, files: scan.files, revision }),
       });
-      const preview = await post("preview");
+      const preview = await post("preview", found);
       if (!preview.ok) throw new Error("Could not check these files. Check the server and retry.");
       const { matches, ambiguous, unmatched, revision } = await preview.json() as {
         matches: { from: string; to: string }[]; ambiguous: number; unmatched: number; revision: string;
@@ -77,7 +77,10 @@ export function Locate({ libraryId, versionId, missing, onMac }: { libraryId: st
       if (!await confirmDialog({ title: "Reconnect matching files?", ok: "Reconnect",
         body: [counts, example.from, "→ " + example.to, "Only unique matches will change. The files stay where they are."].join("\n") })) return;
       if (run.current !== current) return;
-      const r = await post("apply", revision);
+      // Re-read the complete folder. A new second match also invalidates the preview.
+      const checked = await importLocate(files, folder);
+      if (run.current !== current) return;
+      const r = await post("apply", checked, revision);
       const body = (await r.json().catch(() => ({}))) as { reconnected?: number; error?: string };
       if (run.current !== current) return;
       if (!r.ok) throw new Error(body.error ?? "Could not locate the file");
