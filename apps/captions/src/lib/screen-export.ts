@@ -28,7 +28,7 @@ import { frameReader } from "./frame-reader";
 
 /**
  * The recording with its look (zooms, pointer, background), made in this browser from the file as uploaded, at
- * `width`×`height`. The first sound track (the voice) comes along. `cameraUrl` is the camera file (same clock: its
+ * `width`×`height`. `cameraUrl` is the camera file (same clock: its
  * t=0 is the screen's t=0); its frames are drawn over the picture. `parts` keeps only those parts of the recording
  * (seconds, in order), one after the other; the look's times stay the recording's own. Only those parts are read:
  * what was taken out between them is not decoded, so the video of half a recording takes half as long. Returns the MP4.
@@ -362,6 +362,7 @@ export async function renderScreenVideo(opts: {
       transform: {
         frameRate: fps,
         process: async (sample) => {
+          stopped();
           // the browser may close a frame image in the next microtask, so both images are taken right before drawing
           // the frames come timed from the first part's start; the look and the camera go by the recording's time
           const t = sample.timestamp + cut;
@@ -427,7 +428,8 @@ export async function renderScreenVideo(opts: {
     await output.start();
     started = true;
     const frames = new VideoSampleSink(track);
-    const length = outAt(parts ? parts[parts.length-1].end : await input.computeDuration());
+    const end = trim?.end ?? await input.computeDuration();
+    const length = outAt(end);
     // The sound is handed to the encoder in blocks of one AAC frame, filled across the parts: the Mac's WebKit times
     // each packet of the file by the samples it was handed, so blocks of any other size made packets of uneven length.
     const BLOCK = 1024;
@@ -466,30 +468,20 @@ export async function renderScreenVideo(opts: {
         if (until < part.end) break; // more of this part is to come
       }
     };
-    let seen = kept[0].start; // how far the picture has come, in the recording's time
     // The frames are read part by part, but read on through what was taken out where that is short: a reader starts
     // at a key frame (READ_ON apart in the Mac app's recordings), so after a short cut starting one again decodes
     // more than reading on does (measured: eight cuts of 0.3 s made the export a tenth to a fifth slower).
     for (let first = 0, last = 0; first < kept.length; first = last + 1) {
       for (last = first; last + 1 < kept.length && kept[last + 1].start - kept[last].end < READ_ON; ) last++;
-      for await (const sample of frames.samples(kept[first].start, kept[last].end)) {
-        try {
-          stopped();
-          seen = sample.timestamp + sample.duration;
-          // timed from the first part's start, as `process` reads it; the frame on show where the reading begins begins there
-          sample.setTimestamp(Math.max(sample.timestamp, kept[first].start) - cut);
-          await video.add(sample);
-        } finally {
-          sample.close();
-        }
+      const from = kept[first].start, to = Math.min(end, kept[last].end);
+      await writeScreenRange(frames.samples(from, to), from, to, cut, async (sample, seen) => {
+        stopped();
+        await video.add(sample);
         // the sound keeps up with the picture, so neither waits in memory for the other
         await soundTo(seen);
         opts.onProgress(Math.min(1, outAt(seen) / length));
-      }
+      });
     }
-    // before a part taken out the picture holds its last frame to the part's end, and the sound runs that far too:
-    // the last part's sound ends with its picture
-    await soundTo(Math.min(seen, kept[kept.length - 1].end));
     await hand(); // what is left of the last block
     stopped();
     await output.finalize();
@@ -509,6 +501,37 @@ export async function renderScreenVideo(opts: {
 
 /** Seconds between key frames in the Mac app's recordings: a reader that starts again decodes up to this much first. */
 const READ_ON = 2;
+
+/** A still screen can stop producing frames while the mic, camera and pointer keep recording.
+ * Hold the last picture to the edit boundary, advancing in short steps so audio and progress keep up.
+ * The encoder fills the intervening frames, drawing the overlays at each frame's own time. */
+export async function writeScreenRange(
+  samples: AsyncIterable<VideoSample>, start: number, end: number, cut: number,
+  write: (sample: VideoSample, until: number) => Promise<void>,
+) {
+  let picture: VideoSample | undefined;
+  let seen = start;
+  try {
+    for await (const sample of samples) {
+      picture?.close();
+      picture = sample;
+      const from = Math.max(start, sample.timestamp);
+      seen = Math.min(end, Math.max(from, sample.timestamp + sample.duration));
+      sample.setTimestamp(from - cut);
+      sample.setDuration(seen - from);
+      await write(sample, seen);
+    }
+    while (picture && end - seen > 1e-6) {
+      const until = Math.min(end, seen + 1);
+      picture.setTimestamp(seen - cut);
+      picture.setDuration(until - seen);
+      await write(picture, until);
+      seen = until;
+    }
+  } finally {
+    picture?.close();
+  }
+}
 
 /**
  * The camera's frames by time, read forward: each call advances the decoder only as far as the requested time, and

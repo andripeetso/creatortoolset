@@ -123,6 +123,25 @@ describe("Export asks where the video goes before it is made", () => {
     await expect(saveExportOnMac(new Blob([payload]), "Take (zoomed).mp4", new AbortController().signal, undefined, 4)).rejects.toThrow("Disk full");
     expect(abortOps).toEqual(["open", "write", "abort"]);
   });
+
+  it.each(["stop", "close error"])("does not report a saved file after a %s on the last chunk", async (failure) => {
+    app("3");
+    const controller = new AbortController();
+    const progress: number[] = [], ops: string[] = [];
+    (window as unknown as { webkit: { messageHandlers: Record<string, unknown> } }).webkit.messageHandlers.exportSave = {
+      postMessage: async ({ op }: { op: string }) => {
+        ops.push(op);
+        if (op === "open") return { id: "take" };
+        if (op === "write" && failure === "stop" && progress.at(-1) === 99) controller.abort();
+        if (op === "close") return { error: "Could not move the video" };
+        return { ok: true };
+      },
+    };
+    const save = saveExportOnMac(new Blob([new Uint8Array(1001)]), "Take.mp4", controller.signal, (p) => progress.push(p), 1000);
+    await expect(save).rejects.toThrow();
+    expect(progress).toEqual([0, 99]);
+    expect(ops).toEqual(failure === "stop" ? ["open", "write", "write", "abort"] : ["open", "write", "write", "close", "abort"]);
+  });
 });
 
 describe("Throw away", () => {

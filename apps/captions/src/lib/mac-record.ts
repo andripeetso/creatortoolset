@@ -153,9 +153,12 @@ export async function saveExportOnMac(
       signal.throwIfAborted();
       const end = Math.min(offset + chunkBytes, blob.size);
       await destination.write(new Uint8Array(await blob.slice(offset, end).arrayBuffer()));
-      onProgress?.(Math.round((end / blob.size) * 100));
+      if (end < blob.size) onProgress?.(Math.min(99, Math.round((end / blob.size) * 100)));
     }
-    return await destination.close();
+    // The Mac still has to move the temporary file into the chosen folder.
+    const path = await destination.close();
+    onProgress?.(100);
+    return path;
   } catch (err) {
     await destination.abort();
     throw err;

@@ -1,6 +1,35 @@
 import { describe, expect, it, vi } from "vitest";
-import { AppendOnlyStreamTarget, BufferTarget, StreamTarget, type StreamTargetChunk } from "mediabunny";
-import { createExportTarget, exportBitrate, releaseExportBlob, type ExportStorage } from "./screen-export";
+import { AppendOnlyStreamTarget, BufferTarget, StreamTarget, VideoSample, type StreamTargetChunk } from "mediabunny";
+import { createExportTarget, exportBitrate, releaseExportBlob, writeScreenRange, type ExportStorage } from "./screen-export";
+
+describe("still screens", () => {
+  function picture(timestamp: number, duration: number) {
+    return new VideoSample(new Uint8Array(16), { format: "RGBA", codedWidth: 2, codedHeight: 2, timestamp, duration });
+  }
+
+  it("keeps the picture and audio clock running through narration after the last screen update", async () => {
+    async function* frames() {
+      yield picture(1, 1.5);
+      yield picture(2.5, 0.5);
+    }
+    const times: number[][] = [];
+    await writeScreenRange(frames(), 2, 5.25, 2, async (frame, until) => {
+      times.push([frame.timestamp, frame.duration, until]);
+    });
+    expect(times).toEqual([[0, 0.5, 2.5], [0.5, 0.5, 3], [1, 1, 4], [2, 1, 5], [3, 0.25, 5.25]]);
+  });
+
+  it("clips a long still to the kept range and releases it if writing stops", async () => {
+    const frame = picture(1, 9);
+    const close = vi.spyOn(frame, "close");
+    async function* frames() { yield frame; }
+    await expect(writeScreenRange(frames(), 4, 5, 1, async (sample, until) => {
+      expect([sample.timestamp, sample.duration, until]).toEqual([3, 1, 5]);
+      throw new Error("Cancelled");
+    })).rejects.toThrow("Cancelled");
+    expect(close).toHaveBeenCalledOnce();
+  });
+});
 
 function makeFakeOpfs(opts: { initialFiles?: Record<string, Uint8Array>; withCreateWritable?: boolean; failGetDirectory?: boolean; ignoreSubarrayBounds?: boolean } = {}) {
   const files = new Map<string, Uint8Array>(Object.entries(opts.initialFiles ?? {}));

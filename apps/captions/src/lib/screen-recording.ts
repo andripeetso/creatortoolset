@@ -25,7 +25,7 @@ export type ScreenEvents = {
   keys?: KeyBadge[];
   /** Where a button came up again (a drag lasts from its press to here). Logged from Mac app 0.14.2 on. */
   releases?: [number, number, number][];
-  /** The sound tracks in file order ("mic", "system"); the export keeps the first. */
+  /** The sound tracks in file order ("mic", "system" or "device"). */
   audio?: string[];
   /** The recording's pixels per point (Mac app, from 0.15.38): the pointer is drawn at its real size. */
   scale?: number;
@@ -473,6 +473,8 @@ export function autoZooms(events: Pick<ScreenEvents, "clicks" | "moves" | "relea
       s.to = c[0];
       if (press) widen(s, c[1], c[2]);
     }
+    // A kept section may end before the mouse comes up. Keep following that drag to the cut.
+    if (adaptive && held && events.releases && Number.isFinite(last)) spans[spans.length - 1].to = last;
   } else {
     before = 0.5;
     after = 1;
@@ -510,6 +512,7 @@ export function autoZooms(events: Pick<ScreenEvents, "clicks" | "moves" | "relea
     // two that would stand closer than a zoom-out and a zoom-in take become one
     if (prev && start < prev.end + (adaptive ? 0.28 : 2 * RAMP)) {
       prev.end = Math.max(prev.end, end);
+      prev.box.to = Math.max(prev.box.to, s.to);
       widen(prev.box, s.x0, s.y0);
       widen(prev.box, s.x1, s.y1);
     } else if (end - start >= MIN_ZOOM) laid.push({ start, end, box: s });
@@ -528,7 +531,7 @@ export function planZooms(events: ScreenEvents, duration: number, edit: Partial<
   const scale = edit.shape === "9:16" && edit.fill ? 1.45 : DEFAULT_ZOOM;
   for (const part of parts) {
     const local = (p: Path) => inSpan(p, part).map(([t, x, y]): Path[number] => [t - part.start, x, y]);
-    const source = { moves: local(events.moves), clicks: local(events.clicks), releases: local(events.releases ?? []) };
+    const source = { moves: local(events.moves), clicks: local(events.clicks), releases: events.releases && local(events.releases) };
     for (const z of autoZooms(source, part.end - part.start, scale, true)) {
       const start = part.start + z.start,
         end = Math.min(part.end, part.start + z.end);
@@ -635,7 +638,7 @@ export function normalizeLook(saved: Partial<ScreenLook> | null | undefined, eve
 const ups = new WeakMap<Path, Path>();
 export function pointerPath(events: ScreenEvents): [number, number, number][] {
   const path = [...events.moves, ...events.clicks, ...(events.releases ?? [])].sort((a, b) => a[0] - b[0]);
-  ups.set(path, events.releases ?? NONE);
+  if (events.releases) ups.set(path, events.releases);
   return path;
 }
 
@@ -793,13 +796,14 @@ function stillFor(path: [number, number, number][], t: number): number {
 
 /** Ease down on a press, stay down while dragging, then spring back from the size reached on release.
  * A log made before releases were recorded still gets a short press. */
-export function pointerPress(t: number, clicks: Path, releases: Path) {
+export function pointerPress(t: number, clicks: Path, releases?: Path) {
   const last = indexAt(clicks, t);
   if (last < 0) return { scale: 1, idle: Infinity };
   const down = clicks[last][0];
-  const up = releases[indexAt(releases, t)]?.[0] ?? -Infinity;
-  const next = releases[indexAt(releases, down) + 1]?.[0];
-  const end = next !== undefined && next < (clicks[last + 1]?.[0] ?? Infinity) ? next : down + 0.12;
+  const up = releases?.[indexAt(releases, t)]?.[0] ?? -Infinity;
+  const next = releases?.[indexAt(releases, down) + 1]?.[0];
+  const held = releases && !clicks[last + 1] && next === undefined && up < down;
+  const end = held ? Infinity : next !== undefined && next < (clicks[last + 1]?.[0] ?? Infinity) ? next : down + 0.12;
   const ease = (x: number) => (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, x)))) / 2;
   const pressure = ease((Math.min(t, end) - down) / 0.07) * (1 - ease((t - end) / 0.17));
   return { scale: 1 - 0.15 * pressure, idle: t < end ? 0 : t - Math.max(down, up) };
@@ -982,7 +986,7 @@ type View = { scale: number; x: number; y: number; k: number };
 function cameraAt(look: ScreenLook, path: Path, t: number, clicks: Path, g: Geometry, pointer: ReturnType<typeof pointerAt>): View {
   const { stops: list, fill, steady } = viewStops(look, path, clicks, g);
   // Follow the same ending as the visible cursor. A trip to Stop must not pull a portrait crop away.
-  const ending = endingPoint(t, look, path, clicks, ups.get(path) ?? NONE);
+  const ending = endingPoint(t, look, path, clicks, ups.get(path));
   const follow = (track: Path, part: { w: number; h: number }, planned?: Path) => {
     const active = planned && !ending ? smoothPointer(planned, t, look.smooth, clicks, ups.get(path)) : pointer;
     const aim = followTrack(track, ending?.at ?? t, part, active, look.panDuration);
@@ -1075,7 +1079,7 @@ export function bubbleRect(cam: CameraLook, outW: number, outH: number): Rect {
 }
 
 function displayedPointer(look: ScreenLook, path: Path, clicks: Path, t: number) {
-  const releases = ups.get(path) ?? NONE;
+  const releases = ups.get(path);
   const end = endingPoint(t, look, path, clicks, releases);
   const p = smoothPointer(path, end?.at ?? t, look.smooth, clicks, releases);
   if (!p || !end?.k) return p;
@@ -1474,7 +1478,7 @@ const prepared = new WeakMap<
       end: number;
       path: Path;
       clicks: Path;
-      releases: Path;
+      releases?: Path;
       words?: Word[];
     }[];
   }
@@ -1488,10 +1492,10 @@ function section(path: Path, clicks: Path, inputs: LocalInputs | undefined, look
     const parts = keptParts(look, look.recordingEnd || look.trim?.end || Infinity);
     const sections = parts.map((part) => {
       const presses = inSpan(clicks, part);
-      const releases = inSpan(inputs?.releases ?? NONE, part);
+      const releases = inputs?.releases && inSpan(inputs.releases, part);
       const raw = inSpan(path, part);
-      const points = look.stabilize ? stabilizePath(raw, presses, releases, w, h) : raw;
-      ups.set(points, releases);
+      const points = look.stabilize ? stabilizePath(raw, presses, releases ?? NONE, w, h) : raw;
+      if (releases) ups.set(points, releases);
       pathSpans.set(points, part);
       const words = captions?.filter((word) => word.start >= part.start && word.start < part.end);
       return { ...part, path: points, clicks: presses, releases, words };

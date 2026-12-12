@@ -38,7 +38,12 @@ struct ScreenEvents: Codable {
     mutating func scroll(at time: Double, x: Double, y: Double, dx: Double, dy: Double) {
         guard (0...1).contains(x), (0...1).contains(y), dx != 0 || dy != 0 else { return }
         if scrolls == nil { scrolls = [] }
-        if let i = scrolls?.indices.last, let last = scrolls?[i], time - last[0] < 0.12 {
+        // Keep a quick reversal or a change of axis as a new arrow in the recording.
+        func direction(_ x: Double, _ y: Double) -> Int {
+            abs(x) > abs(y) ? (x > 0 ? 1 : -1) : (y > 0 ? 2 : -2)
+        }
+        if let i = scrolls?.indices.last, let last = scrolls?[i], time - last[0] < 0.12,
+           direction(last[3], last[4]) == direction(dx, dy) {
             scrolls?[i] = [last[0], x, y, last[3] + dx, last[4] + dy]
         } else { scrolls?.append([time, x, y, dx, dy]) }
     }

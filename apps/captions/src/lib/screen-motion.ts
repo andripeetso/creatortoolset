@@ -89,11 +89,17 @@ export function stabilizePath(path: Path, presses: Path, releases: Path, width: 
   });
 }
 
-export function endingPoint(t: number, look: ScreenLook, path: Path, presses: Path, releases: Path) {
+export function endingPoint(t: number, look: ScreenLook, path: Path, presses: Path, releases?: Path) {
   const end = look.trim?.end ?? look.recordingEnd;
   if (!end || !look.ending || look.ending === "natural" || t < end - 0.7) return null;
-  const recent = (a: Path) => a.some((p) => p[0] > end - 0.7 && p[0] < end);
-  if (recent(presses) || recent(releases)) return null;
+  const last = (points: Path) => {
+    let i = points.length - 1;
+    while (i >= 0 && points[i][0] >= end) i--;
+    return points[i]?.[0] ?? -Infinity;
+  };
+  const down = last(presses), up = releases ? last(releases) : -Infinity;
+  // A trim can end mid-drag. Only older recordings omit the release log altogether.
+  if (Math.max(down, up) > end - 0.7 || (releases && down > up)) return null;
   return {
     at: Math.max(look.trim?.start ?? 0, end - 0.7),
     k: look.ending === "loop" && path.length ? ease((t - end + 0.7) / 0.65) : 0,

@@ -8,6 +8,7 @@ import {
   normalizeLook,
   outputSize,
   pointerPath,
+  pointerPress,
   reframe,
   type ScreenEvents,
   type ScreenLook,
@@ -66,6 +67,23 @@ describe("automatic camera", () => {
     expect(look.zooms[0].end).toBe(7.3);
     expect(frame(ev, look, 7).w).toBeCloseTo(frame(ev, look, 3).w);
     expect(frame(ev, look, 7).x).toBeGreaterThan(frame(ev, look, 3).x);
+  });
+  it("follows a drag through the last kept frame when a trim removes the release", () => {
+    const ev = {
+      ...empty,
+      clicks: [at(1, 0.12)],
+      moves: [at(4.4, 0.12), at(4.95, 0.88)],
+      releases: [at(5.4, 0.9)],
+    };
+    const look = reframe(defaultLook(ev, 6), { trim: { start: 0, end: 5 }, shape: "9:16", fill: true }, ev, 6);
+    expect(look.zooms[0]).toMatchObject({ end: 5, holdUntil: 5 });
+    expect(frame(ev, look, 4.98).x).toBeGreaterThan(1920 * 0.5);
+    expect(endingPoint(4.98, look, ev.moves, ev.clicks, [])).toBeNull();
+    expect(pointerPress(4.98, ev.clicks, [])).toEqual({ scale: 0.85, idle: 0 });
+    // Older recordings logged no releases, so a single ordinary click must still finish.
+    expect(endingPoint(4.98, look, ev.moves, ev.clicks)?.at).toBeCloseTo(4.3);
+    expect(pointerPress(4.98, ev.clicks).scale).toBe(1);
+    expect(defaultLook({ ...ev, releases: undefined }, 6).zooms[0].end).toBeLessThan(5);
   });
   it("splits spaced tasks and removes a deleted click without destroying manual work", () => {
     const ev = { ...empty, clicks: Array.from({ length: 10 }, (_, i) => at(1 + 3 * i, 0.28)) };
