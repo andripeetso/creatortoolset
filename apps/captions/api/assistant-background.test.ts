@@ -53,6 +53,42 @@ const callsTool = async (token: string) => {
 };
 
 describe("work a chat's AI leaves running on the Mac when its reply ends", () => {
+  it("retains the surviving task, ignores stale snapshots and wakes only once for a retried completion", async () => {
+    await newChat();
+    const polled = claim();
+    await say("Render two cuts");
+    const job = await polled;
+    const id = "work-two-cuts";
+    const url = `/api/devices/relay/background/${id}`;
+    const both = { tasks: ["First cut", "Second cut"], taskIds: ["first", "second"] };
+    const post = async (route: string, data: unknown, headers = asMac) =>
+      (await app.request(`${url}/${route}`, { method: "POST", ...json(data, headers) })).status;
+    const other = { authorization: `Bearer ${pairDevice("alex", "Other computer").token}` };
+    await app.request(`/api/devices/relay/${job.id}/done`, {
+      method: "POST", ...json({ text: "Rendering.", session_id: "ses-1", background: { id, ...both } }, asMac),
+    });
+    await vi.waitFor(async () => expect((await cards())[0]?.detail).toBe("First cut · Second cut"));
+    expect(await post("alive", { revision: 2, tasks: ["Second cut"], taskIds: ["second"] })).toBe(200);
+    const after = (await viewOf()).messages.at(-1)!.work![0]!;
+    expect(after).toMatchObject({ detail: "Second cut", status: "running" });
+    expect(after).not.toHaveProperty("taskIds");
+    expect(await post("alive", { ...both, revision: 1 })).toBe(200);
+    expect(await post("alive", { revision: 3, tasks: ["Second cut"], taskIds: ["second"] })).toBe(200);
+    expect(await post("alive", { ...both, revision: 4 }, other)).toBe(404);
+    expect(await post("ended", { eventId: id }, other)).toBe(404);
+    expect(await post("ended", { eventId: "other-job" })).toBe(400);
+    expect((await viewOf()).messages.at(-1)!.work![0]).toEqual(after);
+    const next = claim();
+    expect(await post("ended", { eventId: id })).toBe(200);
+    const woke = await next;
+    expect(woke).toMatchObject({ resume: "ses-1", wake: true });
+    await done(woke.id, "Both cuts are ready.");
+    const messages = (await viewOf()).messages;
+    expect(await post("ended", { eventId: id })).toBe(200);
+    expect(await post("alive", { revision: 5, ...both })).toBe(404);
+    expect((await viewOf()).messages).toEqual(messages);
+  });
+
   it("is a running card on that reply, and its end starts the chat's next reply by itself", async () => {
     await newChat();
     // the Mac's poll says what its app does before the reply is started: one that keeps the run is told to use that

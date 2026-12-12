@@ -803,7 +803,10 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
   });
 
   /** A run a Mac keeps for work its AI left running: is the work still wanted? 404 stops it (its card was stopped, or is gone). */
-  app.post("/background/:id/alive", (c) => (backgroundSite?.alive(c.get("device"), c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404)));
+  app.post("/background/:id/alive", async (c) => {
+    const snapshot = backgroundTasks(await body(c));
+    return backgroundSite?.alive(c.get("device"), c.req.param("id"), snapshot) ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404);
+  });
 
   /**
    * That work is over: `error` when it did not finish, `quiet` when a reply has read its result already (the chat is
@@ -811,12 +814,15 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
    */
   app.post("/background/:id/ended", async (c) => {
     const b = await body(c);
-    backgroundSite?.ended(c.get("device"), c.req.param("id"), {
+    const id = c.req.param("id");
+    // One terminal event per card. Earlier apps send just the outcome.
+    if (b.eventId !== undefined && b.eventId !== id) return c.json({ error: "Mismatched work id" }, 400);
+    const accepted = backgroundSite?.ended(c.get("device"), id, {
       ...(typeof b.error === "string" && b.error ? { error: b.error.slice(0, 300) } : {}),
       quiet: b.quiet === true,
       stopped: b.stopped === true,
     });
-    return c.json({ ok: true });
+    return accepted ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404);
   });
 
   /** A failed run keeps what it used (the relay sends the CLI's usage). A stopped run's request is already gone: its spend is tallied as "Stopped". */
@@ -1012,17 +1018,33 @@ export const keepsWork = (device: string): boolean => workMacs.has(device);
 export interface MacBackground {
   id: string;
   tasks: string[];
+  taskIds?: string[];
+}
+export interface BackgroundTasks {
+  tasks: string[];
+  taskIds: string[];
+  revision: number;
+}
+function backgroundTasks(b: Record<string, unknown>): BackgroundTasks | undefined {
+  const { tasks, taskIds, revision } = b;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
+      !Array.isArray(tasks) || !Array.isArray(taskIds) || tasks.length !== taskIds.length ||
+      !tasks.every((t) => typeof t === "string") || !taskIds.every((id) => typeof id === "string" && id.trim()) ||
+      new Set(taskIds).size !== taskIds.length) return undefined;
+  return { revision, taskIds, tasks: tasks.map((t) => t.trim().slice(0, 120)) };
 }
 function backgroundOf(b: Record<string, unknown>): MacBackground | undefined {
-  const w = b.background as { id?: unknown; tasks?: unknown } | null | undefined;
+  const w = b.background as Record<string, unknown> | null | undefined;
   if (!w || typeof w.id !== "string" || !/^[a-z0-9-]{8,64}$/.test(w.id)) return undefined;
+  const snapshot = backgroundTasks({ ...w, revision: 0 });
+  if (snapshot) return { id: w.id, tasks: snapshot.tasks, taskIds: snapshot.taskIds };
   return { id: w.id, tasks: (Array.isArray(w.tasks) ? w.tasks : []).filter((t): t is string => typeof t === "string" && !!t.trim()).slice(0, 8).map((t) => t.slice(0, 120)) };
 }
 
 /** Who answers a Mac about the work it keeps a run for (the assistant, which holds its card): set once at start. */
 interface BackgroundSite {
-  alive: (device: string, id: string) => boolean;
-  ended: (device: string, id: string, end: { error?: string; quiet: boolean; stopped: boolean }) => void;
+  alive: (device: string, id: string, snapshot?: BackgroundTasks) => boolean;
+  ended: (device: string, id: string, end: { error?: string; quiet: boolean; stopped: boolean }) => boolean;
 }
 let backgroundSite: BackgroundSite | undefined;
 export function onBackgroundWork(site: BackgroundSite): void {

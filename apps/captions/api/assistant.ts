@@ -127,13 +127,14 @@ ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;
 const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file (or media_import_folder on that Imports folder) takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
 
 /** What a reply is told of work it would leave running, on a Mac whose app ends the run with the reply. */
+const LONG_WORK = ` For long work, prefer the app's own jobs. For a custom render or command, keep its job ID, expected outputs and progress log in its working folder. Wait for the child itself or its recorded exit result. Never wait by matching process names or by sleeping in a loop. For a remote command, record its exit result on that computer. A lost connection can leave the job running. Before retrying, inspect the original job and verify files already produced. Reuse valid work and run only missing or failed steps. Describe the last verified change and anything still unknown. Report delivery only after verifying the destination and link.`;
 const ENDS_WITH_REPLY = ` Your run stops when your reply ends, and everything you started stops with it: never hand the work to a background shell, a background subagent or a command left running, and never end a reply saying you will send something later. Finish the work inside the reply and wait for long commands there. Only the app's own tools carry on after a reply, and their answers say so.`;
 /** The same, on a Mac whose app keeps the run for that work (keepsWork) and starts the chat again when it ends. */
 const KEEPS_WORK = ` Work you leave running in the background (a command run in the background, a helper agent) goes on after your reply ends, and you are started again by yourself when it ends, in this same run. So for long work (a render, a batch, a long script): start it in the background, say in one or two lines what is running, and end your reply; the chat shows it as running and carries on when it is done. Never write that something is running, or that you will send it later, unless you started that work in the background in this reply.`;
 /** Added for the dock's turns running on the user's Mac (including internal auto-resumes when supported). */
 export const MAC_NOTE = `
 
-You also run directly on the user's own Mac, in your assistant working folder (the current directory), with your harness's full native tools (shell/Bash, Read, Glob, Grep, Edit, Write, subagents, installed skills and MCPs). Use them freely whenever building, inspecting, scripting, rendering, or iterating locally produces faster or better work than indirect tool calls.${ENDS_WITH_REPLY}
+You also run directly on the user's own Mac, in your assistant working folder (the current directory), with your harness's full native tools (shell/Bash, Read, Glob, Grep, Edit, Write, subagents, installed skills and MCPs). Use them freely whenever building, inspecting, scripting, rendering, or iterating locally produces faster or better work than indirect tool calls.${ENDS_WITH_REPLY}${LONG_WORK}
 
 ${LINK_LOCAL}
 
@@ -386,6 +387,8 @@ const kept = (c: Omit<Chat, "id" | "messages" | "made">) => ({
 });
 
 interface Conv {
+  /** The computer and last accepted task list for each running background card. Kept off the public chat view. */
+  backgroundJobs?: Record<string, { device: string; revision: number; taskIds: string[] }>;
   /** The open chat's id, title and task (it keeps them going into `past` and coming back). */
   id?: string;
   title?: string;
@@ -888,7 +891,7 @@ export function noteWork(
   };
   const wasRunning = had?.status === "running";
   if (had) Object.assign(had, { status: card.status, detail: card.detail, ...extra });
-  else if (!onlyUpdate && work.length < 20) work.push({ ...card, ...extra });
+  else if (!onlyUpdate && (work.length < 20 || card.kind === "background")) work.push({ ...card, ...extra });
   else if (!pendingChanged) return;
   recordLedgerTool(chat, `work:${card.kind}`, `${card.id} (${card.status}) ${card.title}${card.detail ? ` — ${card.detail}` : ""}${card.href ? ` → ${card.href}` : ""}`);
   if (
@@ -1159,6 +1162,7 @@ export function workEnded(
     const cardWantsErrorResume = ended.some((w) => !!w.resumeOnError);
     for (const w of ended) {
       Object.assign(w, { status: storedStatus, ...(end.detail ? { detail: end.detail } : {}), ...(end.href ? { href: end.href } : {}) });
+      if (w.kind === "background") forgetBackground(conv, w.id);
       delete w.resume;
       delete w.resumeOnError;
     }
@@ -1352,17 +1356,26 @@ export { checkWork, type WorkCheck, type WorkEnd };
  * stops saying it is alive (it quit, it slept) fails the card, and the chat is started to pick the work up again.
  */
 const BACKGROUND = "background";
-const BACKGROUND_ENDED = "The work you left running in the background has ended. Read its result and carry on with what the user asked: finish it, or say plainly what is left.";
+const BACKGROUND_ENDED = "The work you left running in the background has ended. Verify the result against the requested output. If the connection was lost, first check for a surviving job or completed files. Continue only the missing steps. If you cannot verify the state, explain what is unknown.";
 const BACKGROUND_SILENT_MS = 3 * 60_000;
 const backgroundCard = (id: string): string => `${BACKGROUND}:${id}`;
 /** Each kept run's card: whose chat it is in, which computer keeps the run, and when it last said it is alive. One not heard of since this server started counts from its start. */
-const backgroundRuns = new Map<string, { username: string; device?: string; seen: number; kept: number }>();
+const backgroundRuns = new Map<string, { seen: number; kept: number }>();
 const backgroundSince = Date.now();
 /** The replies that ended with such work: their tool token outlives them (ended). */
 const backgroundKept = new Set<string>();
 
+function forgetBackground(conv: Conv, id: string): void {
+  backgroundRuns.delete(id);
+  delete conv.backgroundJobs?.[id];
+}
+
 function backgroundStarted(username: string, turn: string, work: MacBackground, device: string): void {
-  backgroundRuns.set(backgroundCard(work.id), { username, device, seen: Date.now(), kept: 0 });
+  const card = backgroundCard(work.id);
+  const conv = load(username);
+  if (conv.backgroundJobs?.[card] || messageOf(username, turn)?.status !== "thinking") return;
+  (conv.backgroundJobs ??= {})[card] = { device, taskIds: work.taskIds ?? [], revision: 0 };
+  backgroundRuns.set(card, { seen: Date.now(), kept: 0 });
   backgroundKept.add(turn);
   noteWork(
     username,
@@ -1372,51 +1385,50 @@ function backgroundStarted(username: string, turn: string, work: MacBackground, 
     BACKGROUND_ENDED,
     { resumeOnError: true },
   );
+  save(username);
 }
 
-/** Whose chat holds the running card `card`: as this server noted it, else (after a restart) found in the saved chats. */
-function backgroundOwner(card: string): string | undefined {
-  const known = backgroundRuns.get(card)?.username;
-  if (known) return known;
-  let names: string[] = [];
-  try {
-    names = readdirSync(dirOf()).filter((f) => f.endsWith(".json"));
-  } catch {
-    return undefined;
-  }
-  for (const f of names) {
-    try {
-      if (!readFileSync(path.join(dirOf(), f), "utf-8").includes(`"${card}"`)) continue;
-    } catch {
-      continue;
+/** The relay can speak only for its own account and the computer that started this job, including after a restart. */
+function backgroundFor(device: string, card: string) {
+  const username = deviceOf(device)?.owner;
+  if (!username) return;
+  const conv = load(username);
+  const job = conv.backgroundJobs?.[card];
+  if (job && job.device !== device) return;
+  for (const chat of everyChat(conv)) {
+    for (const m of chat) {
+      const work = m.work?.find((w) => w.id === card && w.kind === "background");
+      if (work) return { username, conv, job, chat, work, turn: m.id };
     }
-    const username = f.slice(0, -5);
-    if (backgroundChat(username, card)) return username;
   }
-  return undefined;
 }
-/** The chat whose reply holds the running card `card`. */
-const backgroundChat = (username: string, card: string): AssistantMessage[] | undefined =>
-  everyChat(load(username)).find((list) => list.some((m) => m.work?.some((w) => w.id === card && w.status === "running")));
 
-// A computer that is offline (asleep, its app closed) says nothing and can run nothing: its card waits for it. Only one
-// that is back and still silent about the work has lost it (its app was restarted), and the chat is started to pick it up.
-checkWork(BACKGROUND, (id) => {
-  const run = backgroundRuns.get(id);
-  if (run?.device && !isOnline(run.device)) return null;
-  return Date.now() - (run?.seen ?? backgroundSince) < BACKGROUND_SILENT_MS ? null : { status: "failed", detail: "The computer stopped running it" };
+/** Keep the machine binding across a deploy. A computer that is asleep cannot report a lost run yet. */
+checkWork(BACKGROUND, (id, username) => {
+  const job = load(username).backgroundJobs?.[id];
+  if (job && deviceOf(job.device) && !isOnline(job.device)) return null;
+  return Date.now() - (backgroundRuns.get(id)?.seen ?? backgroundSince) < BACKGROUND_SILENT_MS ? null : { status: "failed", detail: "The computer stopped running it" };
 });
 
 onBackgroundWork({
-  alive: (device, id) => {
+  alive: (device, id, snapshot) => {
     const card = backgroundCard(id);
-    const username = backgroundOwner(card);
-    const chat = username && backgroundChat(username, card);
-    if (!username || !chat) return false;
+    const found = backgroundFor(device, card);
+    if (!found || found.work.status !== "running") return false;
+    const { username, conv, chat, work, turn } = found;
     const now = Date.now();
-    const run = backgroundRuns.get(card) ?? { username, seen: now, kept: 0 };
+    const run = backgroundRuns.get(card) ?? { seen: now, kept: 0 };
     run.seen = now;
-    run.device = device;
+    // A pre-upgrade card becomes bound on its first heartbeat.
+    const job = ((conv.backgroundJobs ??= {})[card] ??= { device, revision: 0, taskIds: [] });
+    if (snapshot && snapshot.revision > job.revision) {
+      const detail = snapshot.tasks.filter(Boolean).join(" · ").slice(0, 200) || "Checking the result";
+      const changed = detail !== work.detail || snapshot.taskIds.length !== job.taskIds.length || snapshot.taskIds.some((t, i) => t !== job.taskIds[i]);
+      Object.assign(job, { revision: snapshot.revision, taskIds: snapshot.taskIds });
+      if (changed) Object.assign(work, { detail, changed: now });
+      save(username);
+      if (changed) tell(username, turn);
+    } else if (!found.job) save(username);
     // the run goes on using a reply's tool token for as long as it is kept: the token lasts with it
     if (now - run.kept > 60_000) {
       run.kept = now;
@@ -1426,17 +1438,20 @@ onBackgroundWork({
     backgroundRuns.set(card, run);
     return true;
   },
-  ended: (_device, id, end) => {
+  ended: (device, id, end) => {
     const card = backgroundCard(id);
-    const username = backgroundOwner(card);
-    backgroundRuns.delete(card);
-    if (!username) return;
+    const found = backgroundFor(device, card);
+    if (!found) return false;
+    const { username, work } = found;
+    // The saved terminal card is the receipt. A repeated post cannot wake the chat a second time or undo Stop.
+    if (work.status !== "running") return true;
     // stopped: the person stopped the reply that held the run, and the work went with it. Nothing is started again.
     if (end.stopped) workEnded(username, card, { status: "stopped", detail: "Stopped" });
     // quiet: a reply has read the result already, so the card ends and the chat is not started for it
     else if (end.quiet) workEnded(username, card, { status: "done", detail: "Finished", resume: "" });
     else if (end.error) workEnded(username, card, { status: "failed", detail: end.error, resumeOnError: true });
     else workEnded(username, card, { status: "done", detail: "Finished" });
+    return true;
   },
 });
 /** Cards whose work was not running at the last sweep: one more miss ends them. */
@@ -1511,6 +1526,7 @@ export async function sweepWork(): Promise<void> {
             resumes.push(w.resume ? `${head}\n\nOriginal follow-up:\n${w.resume}` : head);
           }
           Object.assign(w, { status: end.status, ...(end.detail ? { detail: end.detail } : {}) });
+          if (w.kind === "background") forgetBackground(conv, w.id);
           delete w.resume;
           delete w.resumeOnError;
           recordLedgerTool(chat, "work_ended", `${w.id} → ${end.status}${end.detail ? `: ${end.detail}` : ""}`);
