@@ -8,7 +8,7 @@ import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
 import { addInstanceTo, DRIVERS, effectiveSelection, EFFORTS, isDefaultHome, MAX_REPORTED_MODELS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
 import { probeInstance } from "../providers";
-import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveConnection } from "./providers";
+import { instanceIssue, liveModelsFor, ownSettings, parseSettings, saveConnection } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
 import { deviceOf, isOnline, listDevices } from "./devices";
 import { reportedPlan } from "./limits";
@@ -568,7 +568,7 @@ export async function localAiView(username: string, mcpTo: CliId[], fresh = fals
   const plans = knownPlans(username);
   const connected = (id: string) => {
     const inst = own.find((i) => i.id === `local-${id}`);
-    return !!(inst?.enabled && inst.lastCheck?.ok);
+    return !!inst && !instanceIssue(username, inst, inst.model);
   };
   const rows: LocalAiRow[] = [];
   for (const p of probed) {
@@ -588,7 +588,8 @@ export async function localAiView(username: string, mcpTo: CliId[], fresh = fals
       version: p.version,
       signedIn: p.signedIn,
       ...((p.plan ?? plans[p.id]) ? { plan: p.plan ?? plans[p.id] } : {}),
-      connected: connected(p.id),
+      connected: p.signedIn !== false && connected(p.id),
+      ...(inst ? { issue: instanceIssue(username, inst, inst.model) ?? undefined } : {}),
       ...(lastCheck ? { lastCheck } : {}),
       mcp,
       ...(mcp === "update" ? { updateCommand: codexUpdateCommand(p.bin ?? "", p.real) } : {}),

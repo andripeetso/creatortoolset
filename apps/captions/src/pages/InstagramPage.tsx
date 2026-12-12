@@ -94,6 +94,7 @@ import {
 } from "@/lib/instagram";
 import { AppBar, ToolIntro } from "@/components/AppBar";
 import { openToolSetup } from "@/lib/setup";
+import { firstWriter, newAttempt } from "@/lib/first-task";
 import { segmentItem, segmentList } from "@/components/SegmentedTabs";
 import { cn } from "@/lib/utils";
 import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
@@ -115,7 +116,7 @@ import { StopButton } from "@/components/instagram/StopButton";
 import { SlidePanel } from "@/components/instagram/SlidePanel";
 import { SlideViewer, type SeekRequest } from "@/components/instagram/SlideViewer";
 import { CommentsList } from "@/components/instagram/CommentsList";
-import { createSession, listSessions, patchProject, sessionPath, type SessionRow } from "@/lib/workshop";
+import { createDocument, createSession, listSessions, patchProject, sessionPath, type SessionRow } from "@/lib/workshop";
 import { ideaMatchesQuery, needsIdeaDistill } from "@/lib/instagram-ideas";
 import { decayHeightLock, flowColumns, shrinkWouldClamp } from "@/lib/library-scroll";
 
@@ -1447,16 +1448,26 @@ export default function InstagramPage() {
     : grouped.flatMap((g) => g.posts.map((p) => p.id));
   const openPost = (id: string, ids: string[] = browseIds) =>
     navigate(`${base}/${id}`, { state: { browse: ids } });
+  const firstSearch = new URLSearchParams(location.search).has("first");
   const makeIdea = async (idea: (typeof ideaRows)[number]) => {
     setMakingIdea(idea.id);
     setBoardError("");
     try {
+      const attempt = firstSearch ? newAttempt() : undefined;
+      const write = attempt ? await firstWriter({ attempt }) : undefined;
+      if (currentProjectId !== useWorkspace.getState().currentProjectId) return;
       const s = await createSession({
+        firstAttempt: attempt,
         title: idea.title,
         notes: idea.description,
         sourceIds: idea.posts.map((p) => p.id),
       });
-      navigate(sessionPath(s.id));
+      if (write) {
+        if (!await write({ kind: "write", id: s.id })) return;
+        await createDocument(s.id, { kind: "reel" });
+      }
+      if (currentProjectId === useWorkspace.getState().currentProjectId)
+        navigate(sessionPath(s.id) + (firstSearch ? "?first=1" : ""));
     } catch (e) {
       setBoardError(e instanceof Error ? e.message : "Could not open Content Workshop");
     } finally {
@@ -1467,6 +1478,14 @@ export default function InstagramPage() {
   return (
     <div className="relative flex min-h-dvh flex-col items-center bg-zinc-950 pb-[max(2.5rem,env(safe-area-inset-bottom))] text-zinc-200">
       <AppBar tool="Content Analyzer" to={postId ? base : undefined} trail={viewing ? `@${viewing.creator.username}` : undefined} account={!!me}>
+        {editable && firstSearch && (
+          <button className="rounded-md bg-violet-600 px-3 py-1.5 text-sm text-white" onClick={() => {
+            const params = new URLSearchParams(location.search);
+            params.set("setup", "social");
+            params.set("alone", "1");
+            navigate({ search: params.toString() });
+          }}>Connect Instagram</button>
+        )}
         {me ? (
           <>
             <QueueMenu
@@ -1800,7 +1819,7 @@ export default function InstagramPage() {
                         workshopByPost={workshopByPost}
                         making={makingIdea === idea.id}
                         onOpen={(id) => openPost(id)}
-                        onMake={editable ? () => void makeIdea(idea) : undefined}
+                        onMake={editable && canChange(me, "workshop") ? () => void makeIdea(idea) : undefined}
                       />
                     ))
                   )}

@@ -32,7 +32,9 @@ export function FirstOpen() {
   const tool = toolForPath(pathname);
   // the setup window is up: asked for by a link, or by itself on a first run (which has no link). The card waits for it
   const setupUp = useSetupShown((s) => s.shown);
-  const inSetup = params.has("setup") || setupUp;
+  const inSetup = params.has("setup") || setupUp || params.has("first") ||
+    (tool === "captions" && view?.first?.task?.kind === "captions") ||
+    (tool === "workshop" && pathname.startsWith("/workshop/sessions/"));
 
   useEffect(() => {
     if (real && !view) void load();

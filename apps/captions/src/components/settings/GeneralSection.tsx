@@ -66,7 +66,7 @@ function SetupRows() {
       <Row
         id="setup-reminders"
         title="Setup reminders"
-        description={hasThisMac() ? "Show unfinished setup tasks on Home and in chat." : "Shows the Home card and the chat's list while a tool still needs something."}
+        description="Show unfinished setup tasks in chat."
         control={<Switch checked={!off.includes("*") && until <= Date.now()} aria-label="Setup reminders" onCheckedChange={(on) => void markSave(hideReminders(on ? [] : ["*"]))} />}
       />
     </>

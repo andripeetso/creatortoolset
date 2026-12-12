@@ -437,6 +437,21 @@ export interface ProviderCheck {
   at: number;
 }
 
+/** A passive check. A saved connection alone says nothing about a computer being able to answer now. */
+export function providerIssue(instance: ProviderInstance, computer: (Pick<Device, "report"> & { online: boolean }) | undefined,
+  check: ProviderCheck | undefined, model?: string): string | null {
+  if (!instance.enabled) return "Provider is turned off";
+  if (!computer?.online) return "This computer is offline. Open Creator Toolset on it to reconnect.";
+  const driver = computer.report?.drivers.find((r) => r.driver === instance.driver);
+  if (driver && !instance.binaryPath && !instance.preset && (!instance.home || isDefaultHome(instance.driver, instance.home))) {
+    if (!driver.installed) return "Install the app on this computer.";
+    if (driver.signedIn === false) return "Sign in on this computer.";
+  }
+  if (!check || model && check.model && model !== check.model) return "Check this model in Settings → Providers.";
+  if (!check.ok) return SIGN_IN_ERROR_RE.test(check.error ?? "") ? "Sign in on this computer." : "The last check failed. Try again.";
+  return check.note || null;
+}
+
 /** One plan limit window of a signed-in identity: how much of it is used, and when it resets. */
 export interface LimitWindow {
   /** "five_hour", "seven_day", "primary"… as the provider names it */

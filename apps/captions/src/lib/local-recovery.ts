@@ -40,6 +40,9 @@ interface RecoveryClip {
 }
 
 export interface RecoveryProject {
+  /** Keep original playback and the title path on a resumed first project. */
+  firstPreview?: boolean;
+  firstLanguage?: string;
   version: number;
   updatedAt: number;
   projectId: string;
@@ -124,6 +127,9 @@ export function buildRecoveryProject(
   if (!clips.length) return null;
   return {
     version: VERSION,
+    ...(state.previewProject === state.projectId ? {
+      firstPreview: true, firstLanguage: state.firstLanguage,
+    } : {}),
     updatedAt: Date.now(),
     projectId: state.projectId,
     serverProjectReady: state.serverProjectReady,
@@ -498,12 +504,14 @@ function saveRecoveryNow(): void {
     }
     void persistRecoveryProject(state, recovery)
       .then(() => {
+        if (useStudio.getState().projectId !== state.projectId) return;
         useStudio.setState((s) => ({
           localSaveState: badge(LOCAL_SAVE_MOVES, s.localSaveState, "saved", "saveRecoveryNow: written"),
           localSaveError: null,
         }));
       })
       .catch((error) => {
+        if (useStudio.getState().projectId !== state.projectId) return;
         useStudio.setState((s) => ({
           localSaveState: badge(LOCAL_SAVE_MOVES, s.localSaveState, "error", "saveRecoveryNow: write failed"),
           localSaveError:
@@ -683,6 +691,8 @@ async function restoreRecoveryProject(
     script: project.script ?? "",
     scriptFixes: {},
     scriptCheckError: null,
+    previewProject: project.firstPreview ? project.projectId : undefined,
+    firstLanguage: project.firstLanguage,
     status: active.status,
     setupPending: project.setupPending,
     // "saving" is what has the autosave send this copy (persist.ts)

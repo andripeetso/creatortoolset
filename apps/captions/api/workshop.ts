@@ -46,6 +46,7 @@ import { deleteWorkspaceContents, WorkspaceBusy, workspaceContents } from "./lib
 import type { ClaudeSession, ClipRef, FileRef, GenerateInput, ImageRef, PastedRef, TurnStep } from "./lib/workshop/types";
 import { ATTACH_EXT, attachedFile, messageAttachments } from "./lib/workshop/attached";
 import type { AuditMeta, AuditTarget, Chat, ChatMessage, DocKind, Document, DraftKind, DraftMeta, Framework, KnowledgeFile, KnowledgeSource, LoadedSource, Posting, Project, Proposal, ResearchNote, Rule, SessionMeta, SessionStatus, SourcePart } from "./lib/workshop/types";
+import { recordFirstCreation } from "./lib/setup-store";
 import { type AuditInput, LIMITS, okId, parseAuditInput, parseDocCreate, parseDocPatch, parseFrameworkInput, parseGenerateInput, parseLayoutRequest, parseProjectInput, PROJECT_COLORS, parseRuleInput, parseSessionPatch, parseSources, parseTurnInput, VERSION_KEY } from "./lib/workshop/validate";
 import { setSessionStatus, TURN_STOPPED } from "./lib/workshop/types";
 import { readWorkPrefs } from "./work-prefs";
@@ -2292,9 +2293,17 @@ workshopApp.patch("/workspace", async (c) => {
 // your own projects only: an admin was shown every account's, so two "Tiny Acrobatics"
 workshopApp.get("/projects", async (c) => c.json(await ownedProjects(c.get("user").username)));
 
+const creatingFirst = new Set<string>();
 workshopApp.post("/projects", async (c) => {
   const user = c.get("user");
+  const first = c.req.query("first") === "1";
+  if (first && creatingFirst.has(user.username)) return c.json({ error: "Your workspace is opening in another window." }, 409);
+  if (first) creatingFirst.add(user.username);
   try {
+    if (first) {
+      const existing = (await ownedProjects(user.username))[0];
+      if (existing) return c.json(existing);
+    }
     const { accountId, ...fields } = parseProjectInput(await c.req.json().catch(() => null));
     const now = Date.now();
     const project: Project = { id: randomUUID(), owner: user.username, ...fields, createdAt: now, updatedAt: now };
@@ -2311,6 +2320,8 @@ workshopApp.post("/projects", async (c) => {
     return c.json(project, 201);
   } catch (e) {
     return c.json({ error: errorMessage(e) }, 400);
+  } finally {
+    if (first) creatingFirst.delete(user.username);
   }
 });
 
@@ -3183,6 +3194,7 @@ workshopApp.post("/sessions", async (c) => {
       updatedAt: now,
     };
     await writeJsonAtomic(sessionMetaPath(meta.id), meta);
+    recordFirstCreation(user.username, projectId, body?.firstAttempt, { kind: "write", id: meta.id });
     if (patch.notes !== undefined) {
       // an AI's notes stay the AI's: the Notes document is made now, so its block is marked so (the writer read an
       // assistant's research there as the author's own notes, 2026-11-14)

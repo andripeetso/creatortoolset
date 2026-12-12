@@ -520,7 +520,7 @@ function TextOverlays({ rect }: { rect: { w: number; h: number } }) {
   );
 }
 
-export function Player() {
+export function Player({ first = false, original = false }: { first?: boolean; original?: boolean } = {}) {
   const me = useMe();
   const allowedByView = canUseCloud(me);
   const videoUrl = useStudio((s) => s.videoUrl);
@@ -543,7 +543,7 @@ export function Player() {
   const editingTextId = useStudio((s) => s.editingTextId);
   const refining = useStudio((s) => s.refining);
   const cadenceBusy = useStudio(isCadenceBusy);
-  const editorBusy = useStudio(isEditorBusy);
+  const editorBusy = useStudio(isEditorBusy) && !first;
   const cadenceRunOutcome = useStudio(activeCadenceOutcome);
   // another engine wrote the transcript (the person's computers were off): said quietly, for a few seconds
   const transcribeNote = useStudio((s) => s.transcribeNote);
@@ -836,6 +836,7 @@ export function Player() {
         className="pointer-events-none absolute"
         style={{ width: rect.w, height: rect.h }}
       >
+        {!original && <>
         <CaptionOverlay rect={rect} />
         <CaptionBox
           rect={rect}
@@ -843,6 +844,7 @@ export function Player() {
           onSelect={() => setBoxSelected(true)}
         />
         <TextOverlays rect={rect} />
+        </>}
         {vertical && reelGuide && <ReelGuide w={videoWidth} h={videoHeight} />}
       </div>
 
@@ -886,7 +888,7 @@ export function Player() {
       )}
 
       {/* One consistent place for actions and any state that locks editing. */}
-      {showStatusCard && (
+      {!first && showStatusCard && (
         <div className="absolute inset-x-0 bottom-4 z-50 flex justify-center px-4">
           <div
             role={

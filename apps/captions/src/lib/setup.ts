@@ -11,38 +11,9 @@ import { useWorkspace } from "./workspace";
 
 export type { SetupView };
 
-/**
- * First run: four screens for everyone (Pick your look, Connect your AI, What do you want to do first?, How do you work
- * best?), then Home. No screen asks which tools to turn on (owner, 2026-11-26): every tool is on from the start, and
- * Settings → Tools turns one off. "With an AI app" is followed by one more, `own`: Creator Toolset is
- * installed in her AI apps there, so the answer is carried out where she can see it. Questions and their installs
- * only: no job to do is asked of her, and no tool's own setup opens in the middle (the assistant names those after).
- */
-export const SETUP_PATH = ["theme", "agents", "job", "how"] as const;
-/**
- * Screens that open alone from a `?setup=` link and close with Done. `own` is also the path's last screen, and `social`
- * joins the path when the Content Analyzer is on (stepsFor). `check` is the whole checklist (Setup checklist).
- */
-export const SIDE_STEPS = ["connect", "folders", "own", "helper", "social", "check"] as const;
-/** The last screen of the path when the Mac app offers a sign-in (stepsFor): the person's Creator Toolset account, skippable. */
-export const ACCOUNT_STEP = "account";
-export const SETUP_STEPS = [...SETUP_PATH, ...SIDE_STEPS, ACCOUNT_STEP] as const;
+/** Settings, tool actions and older links open one control, over the page that asked. */
+export const SETUP_STEPS = ["theme", "agents", "job", "how", "connect", "folders", "own", "helper", "social", "check", "account"] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
-
-/**
- * The click path: the four screens, `own` after them when the answer to the last is "With an AI app" (`both`, or a
- * saved `chat`), and last of all `account` when the Mac app offers a sign-in (`account`).
- * After "Connect your AI": the social accounts when the Content Analyzer is on. The Media Library's setup is never on
- * the path (owner, 2026-11-26: it is another window with steps of its own, and it cut the first run in two): the
- * Media Library asks for it when it is opened, and the assistant's next steps name it (setupLeft).
- */
-export const stepsFor = (talk?: string | null, account = false, tools: readonly Tool[] = []): readonly SetupStep[] => [
-  ...SETUP_PATH.slice(0, 2),
-  ...(tools.includes("instagram") ? (["social"] as const) : []),
-  ...SETUP_PATH.slice(2),
-  ...(talk === "chat" || talk === "both" ? (["own"] as const) : []),
-  ...(account ? ([ACCOUNT_STEP] as const) : []),
-];
 
 /** `?setup=` as this window reads it: on the Media Library, `1` is the library's own setup sheet, not a screen of setup. */
 export const setupAsked = (pathname: string, raw: string | null): string | null => (pathname.startsWith("/library") && raw === "1" ? null : raw);
@@ -57,10 +28,7 @@ export function setupStepFromParam(v: string | null): SetupStep | null {
   return (SETUP_STEPS as readonly string[]).includes(id) ? (id as SetupStep) : null;
 }
 
-/** The workspace setup makes quietly on its first press: its name, or null when the account already has one (then none is made). */
-export const firstProjectName = (projects: number): string | null => (projects > 0 ? null : "My videos");
-
-/** Setup is finished once `done` is saved with tools picked (leaving the last screen saves both). */
+/** Old setups with tools and new accounts that made a choice both start at Home. */
 export const setupFinished = (view: Pick<SetupView, "done" | "tools">): boolean => view.done && view.tools !== null;
 
 /**
@@ -89,49 +57,15 @@ const write = (kind: "session" | "local", key: string, value: string) => {
   }
 };
 
-const DISMISSED = "ct-setup-dismissed";
-const LATER = "ct-setup-later";
-let dismissedThisLoad = false;
-
-/** Not now and Done: setup stops opening by itself in this browser; Home keeps the way back. */
-export function dismissSetup(): void {
-  dismissedThisLoad = true;
-  write("local", DISMISSED, "1");
-}
-export const setupDismissed = (): boolean => dismissedThisLoad || read("local", DISMISSED) === "1";
-
-/**
- * On a phone, only an explicitly opened checklist. On a computer, asked for by `?setup=` (Home's
- * card, Settings); or by itself on a first sign-in (`firstRun`, setupOpensItself) that isn't finished and didn't press
- * Not now.
- */
+/** An explicit desktop link always works. Only the first Home visit can open automatically. */
 export const setupOpen = (view: Pick<SetupView, "done" | "tools"> | null, asked: string | null, at: { firstRun: boolean; phone: boolean }): boolean =>
-  !!view && (at.phone ? asked === "check" : asked !== null || (at.firstRun && !setupFinished(view) && !setupDismissed()));
+  !!view && (at.phone ? asked === "check" : asked !== null || (at.firstRun && !setupFinished(view)));
 
 /** Whether the setup window is on screen right now (SetupDialog sets it): the assistant dock and popup stay away only then. */
 export const useSetupShown = create<{ shown: boolean }>(() => ({ shown: false }));
 
-/**
- * Home's welcome animation (components/HomeIntro.tsx), on right after the Done that finishes setup. In memory only, so
- * a reload, a later visit or an account that finished setup earlier never sees it.
- */
+/** Home's tour is opt-in. */
 export const useIntro = create<{ on: boolean; after: (() => void) | null }>(() => ({ on: false, after: null }));
-
-/**
- * Whether leaving setup starts it: the Done that finishes setup the first time, or Not now before that; once per
- * browser (`seen`), never on a phone or with motion turned down.
- */
-export const introPlays = (at: { finishedBefore: boolean; seen: boolean; phone: boolean; still: boolean }): boolean =>
-  !at.finishedBefore && !at.seen && !at.phone && !at.still;
-
-const INTRO_SEEN = "ct-intro-seen";
-let introSeenThisLoad = false;
-/** The welcome has played in this browser: Not now showed it, so the Done that finishes setup later does not show it again. */
-export function markIntroSeen(): void {
-  introSeenThisLoad = true;
-  write("local", INTRO_SEEN, "1");
-}
-export const introSeen = (): boolean => introSeenThisLoad || read("local", INTRO_SEEN) === "1";
 
 /** The system's Reduce motion. */
 export const stillMotion = (): boolean => globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
@@ -150,17 +84,6 @@ export function endIntro(): void {
   after?.();
 }
 
-
-/** Remembers the step Not now was pressed on, for Finish setting up. */
-export function rememberLater(step: SetupStep): void {
-  write("session", LATER, step);
-}
-
-/** Where Finish setting up reopens: the screen Not now was pressed on, else the first. Only ever a screen on the path. */
-export function resumeStep(): SetupStep {
-  const s = setupStepFromParam(read("session", LATER));
-  return s && stepsFor().includes(s) ? s : SETUP_PATH[0];
-}
 
 /** Where the Mac app is downloaded: what a phone is given, since setup happens on the computer. */
 export const DOWNLOAD_URL = "https://creatortoolset.com/download";
@@ -218,6 +141,7 @@ async function json<T>(r: Response): Promise<T> {
 }
 
 export interface SetupPatch {
+  first?: SetupView["first"];
   tools?: Tool[];
   hidden?: HomeTile[];
   plan?: PlanId | null;
@@ -238,19 +162,27 @@ const me = () => useAuth.getState().me?.username ?? null;
 export const useSetup = create<{ view: SetupView | null; load: () => Promise<SetupView | null>; save: (p: SetupPatch) => Promise<void> }>((set) => ({
   view: null,
   load: async () => {
+    const user = me();
+    const workspace = useWorkspace.getState().currentProjectId;
     try {
       await warmCached(SETUP_KEY, fetchSetup);
     } catch {
       return null; // a guest or the demo has none
     }
-    const view = readCached<SetupView>(me(), SETUP_KEY);
+    if (user !== me() || workspace !== useWorkspace.getState().currentProjectId) return null;
+    const view = readCached<SetupView>(user, SETUP_KEY);
     set({ view });
     return view;
   },
-  save: (p) =>
-    fetch("/api/setup", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) })
-      .then((r) => json<SetupView>(r))
-      .then((view) => (putCached(me(), SETUP_KEY, view), set({ view }))),
+  save: async (p) => {
+    const user = me();
+    const workspace = useWorkspace.getState().currentProjectId;
+    const view = await fetch("/api/setup", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) })
+      .then((r) => json<SetupView>(r));
+    if (user !== me() || workspace !== useWorkspace.getState().currentProjectId) return;
+    putCached(user, SETUP_KEY, view);
+    set({ view });
+  },
 }));
 
 // a plug-in's other ways to set up a tool (contracts/tools.ts applyNeedWays): the rows follow each setup view, before
@@ -263,7 +195,11 @@ useSetup.subscribe((s) => applyNeedWays(s.view?.ways));
  */
 export const seedSetup = () => {
   useSetup.setState({ view: readCached<SetupView>(me(), SETUP_KEY) });
-  useWorkPrefs.setState({ prefs: readCached<WorkPrefs>(me(), PREFS_KEY) });
+  prefsAsked = false;
+  prefsTag = null;
+  pendingPrefs = {};
+  prefsVersion++;
+  useWorkPrefs.setState({ prefs: readCached<WorkPrefs>(me(), PREFS_KEY), pending: false, failed: false });
 };
 
 /** What a setup's "have" also comes from: keys, providers, social logins, paired computers, the Apify key. */
@@ -289,7 +225,7 @@ export function useSetupSync(): void {
     return () => offs.forEach((off) => off());
   }, [user, refresh]);
   // "project" in have: a project made or deleted (here or elsewhere) shows in the workspace first
-  const projects = useWorkspace((s) => (s.loaded ? s.projects.length : null));
+  const projects = useWorkspace((s) => (s.loaded ? s.currentProjectId + ":" + s.projects.length : null));
   const was = useRef(projects);
   useEffect(() => {
     if (was.current !== null && projects !== null && projects !== was.current) void refresh().catch(() => {});
@@ -333,6 +269,9 @@ export function onSettingsClosed(again: () => void): () => void {
 
 /** The account's work preferences (api/work-prefs.ts), shared by setup's steps and useWorkTalk. */
 interface WorkPrefsState {
+  pending: boolean;
+  failed: boolean;
+  retry: () => Promise<boolean>;
   prefs: WorkPrefs | null;
   load: () => Promise<void>;
   /** Resolves false when the server did not take it (the change stays on screen). */
@@ -342,30 +281,55 @@ interface WorkPrefsState {
 const PREFS_KEY = "/api/work-prefs";
 /** Whether this page load has asked the server yet: until then what shows is the saved copy. */
 let prefsAsked = false;
+let prefsVersion = 0;
+let prefsTag: string | null = null;
+let writes = Promise.resolve();
+let pendingPrefs: Partial<WorkPrefs> = {};
 export const useWorkPrefs = create<WorkPrefsState>((set, get) => ({
   prefs: null,
-  load: () => {
+  pending: false,
+  failed: false,
+  retry: () => get().put({}),
+  load: async () => {
     prefsAsked = true;
-    const saved = JSON.stringify(readCached<WorkPrefs>(me(), PREFS_KEY));
-    return fetch(PREFS_KEY)
-      .then((r) => (r.ok ? (r.json() as Promise<WorkPrefs>).then((w) => (putCached(me(), PREFS_KEY, w), w)) : DEFAULT_WORK_PREFS))
-      .then((prefs) => {
-        // the saved copy was right: what is on screen stays, with an answer ticked while this was on its way
-        if (get().prefs && JSON.stringify(prefs) === saved) return;
-        set({ prefs });
-      })
-      .catch(() => {});
+    const user = me();
+    const version = prefsVersion;
+    const before = get().prefs;
+    const response = await fetch(PREFS_KEY).catch(() => null);
+    const prefs = response && await json<WorkPrefs>(response).catch(() => null);
+    if (user !== me() || get().prefs !== before || version !== prefsVersion || get().pending || get().failed) return;
+    if (prefs) { prefsTag = response?.headers.get("ETag") ?? null; putCached(user, PREFS_KEY, prefs); }
+    set({ prefs: prefs ?? get().prefs ?? DEFAULT_WORK_PREFS });
   },
-  put: (p) => {
-    const cur = get().prefs;
-    if (cur) set({ prefs: { ...cur, ...p } }); // shown at once; the server's copy replaces it below
-    return fetch(PREFS_KEY, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) })
-      .then((r) => (r.ok ? (r.json() as Promise<WorkPrefs>) : null))
-      .then((w) => {
-        if (w) (putCached(me(), PREFS_KEY, w), set({ prefs: w }));
-        return !!w;
-      })
-      .catch(() => false);
+  put: (patch) => {
+    const user = me();
+    const version = ++prefsVersion;
+    // Keep unconfirmed fields only while the optimistic values still belong to this snapshot.
+    const before = get().prefs;
+    for (const key of Object.keys(pendingPrefs) as (keyof WorkPrefs)[]) {
+      if (before?.[key] !== pendingPrefs[key]) delete pendingPrefs[key];
+    }
+    const changes = pendingPrefs = { ...pendingPrefs, ...patch };
+    set({ prefs: { ...(get().prefs ?? DEFAULT_WORK_PREFS), ...changes }, pending: true, failed: false });
+    const result = writes.then(async () => {
+      if (user !== me() || version !== prefsVersion) return false;
+      const r = await fetch(PREFS_KEY, {
+        method: "PUT", headers: { "Content-Type": "application/json", ...(prefsTag ? { "If-Match": prefsTag } : {}) },
+        body: JSON.stringify(changes),
+      }).catch(() => null);
+      // The next queued save builds on this revision, even if its UI superseded this one already.
+      if (user === me() && (r?.ok || r?.status === 412)) prefsTag = r.headers.get("ETag");
+      const w = r && await json<WorkPrefs>(r).catch(() => null);
+      if (user !== me() || version !== prefsVersion) return false;
+      if (w) {
+        pendingPrefs = {};
+        putCached(user, PREFS_KEY, w);
+      }
+      set({ prefs: w ?? get().prefs, pending: false, failed: !w });
+      return !!w;
+    });
+    writes = result.then(() => {});
+    return result;
   },
 }));
 
@@ -424,7 +388,12 @@ export function jobRows(job: Job | null | undefined, mine: readonly Tool[]): Nee
 /** The required rows still missing for these tools, each once. */
 function missingFor(tools: readonly Tool[], have: readonly Have[]): Need[] {
   const seen = new Set<string>();
-  return tools.flatMap((t) => readiness(t, have).missing).filter((n) => !seen.has(n.anyOf.join()) && !!seen.add(n.anyOf.join()));
+  return tools.flatMap((t) => readiness(t, have).missing).filter((n) => {
+    const id = n.form === "ai" ? "ai" : n.anyOf.join();
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
 }
 
 /** What the tools turned on still need (Home's Setup checklist card). */
@@ -482,8 +451,3 @@ export function remindLater(r: RemindLater, now = Date.now()): void {
   if (r === "never") return hideReminders(["*"]);
   hideReminders([], now + (r === "tomorrow" ? 1 : 7) * 86_400_000);
 }
-
-/** The tools leaving setup switches on: the ones on already, and the job's (Add captions turns Caption Studio on), in `mine`'s order. */
-export const toolsWithJob = (ticked: readonly Tool[], job: Job | null | undefined, mine: readonly Tool[]): Tool[] =>
-  mine.filter((t) => ticked.includes(t) || (!!job && JOB_SETUP[job].tools.includes(t)));
-

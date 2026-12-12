@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  dismissSetup, DOWNLOAD_URL, endIntro, firstProjectName, introPlays, introSeen, jobRows, openSetupAt, jobsFor, markIntroSeen, resumeStep, startIntro, toolsWithJob, useIntro, SETUP_PATH, SIDE_STEPS, setupDismissed, setupFinished, setupOpen, setupOpensItself,
-  hideReminders, remindLater, remindersOn, setupGapIds, setupAsked, setupGaps, setupLeft, useReminders, setupStepFromParam, shareDownload, stepsFor, toolForPath, seedSetup, useWorkPrefs,
+  DOWNLOAD_URL, endIntro, jobRows, openSetupAt, jobsFor, startIntro, useIntro, SETUP_STEPS, setupFinished, setupOpen, setupOpensItself,
+  hideReminders, remindLater, remindersOn, setupGapIds, setupAsked, setupGaps, setupLeft, useReminders, setupStepFromParam, shareDownload, toolForPath, seedSetup, useWorkPrefs,
 } from "./setup";
 import { useAuth } from "./auth";
 import { putCached, readCached } from "./local-cache";
@@ -11,15 +11,6 @@ import { JOBS } from "@contracts/work-prefs";
 afterEach(() => vi.unstubAllGlobals());
 
 describe("setup steps", () => {
-
-  it("puts the social accounts on the path after Connect your AI when the Content Analyzer is on, and never the Media Library's setup", () => {
-    // the Media Library's setup is its own window with its own steps: it opens in the Media Library, not in the first run
-    expect(stepsFor("app", false, ["media"])).toEqual(SETUP_PATH);
-    expect(stepsFor("app", false, ["editor", "instagram"])).toEqual(["theme", "agents", "social", "job", "how"]);
-    expect(stepsFor("both", true, ["instagram"])).toEqual(["theme", "agents", "social", "job", "how", "own", "account"]);
-    expect(stepsFor("app", false, ["captions", "workshop"])).toEqual(SETUP_PATH);
-    for (const tools of [["media"], ["editor"], ["media", "editor", "instagram"]] as const) expect(stepsFor("both", true, tools)).not.toContain("folders");
-  });
 
   it("leaves the Media Library's own ?setup=1 to it, and still opens a setup screen asked for on its page", () => {
     expect(setupAsked("/library", "1")).toBeNull();
@@ -60,9 +51,8 @@ describe("setup steps", () => {
   });
 
   it("keeps Connect, Folders and the AI apps screen as screens a link can open alone", () => {
-    for (const s of SIDE_STEPS) {
+    for (const s of SETUP_STEPS) {
       expect(setupStepFromParam(s)).toBe(s);
-      expect(stepsFor()).not.toContain(s);
     }
   });
 
@@ -70,16 +60,6 @@ describe("setup steps", () => {
     expect(setupStepFromParam(null)).toBeNull();
     expect(setupStepFromParam("start")).toBeNull();
     expect(setupStepFromParam("constructor")).toBeNull();
-  });
-});
-
-describe("the first workspace, made on setup's first press", () => {
-  it("is My videos", () => {
-    expect(firstProjectName(0)).toBe("My videos");
-  });
-  it("is not made when the account already has one", () => {
-    expect(firstProjectName(1)).toBeNull();
-    expect(firstProjectName(3)).toBeNull();
   });
 });
 
@@ -98,20 +78,7 @@ describe("setupOpen", () => {
   });
 });
 
-describe("Home's welcome animation", () => {
-  it("plays after the Done that finishes setup, and only then", () => {
-    const first = { finishedBefore: false, seen: false, phone: false, still: false };
-    expect(introPlays(first)).toBe(true); // Done on the last screen, or Not now before it
-    expect(introPlays({ ...first, finishedBefore: true })).toBe(false); // the AI apps screen, opened again from Settings
-    expect(introPlays({ ...first, seen: true })).toBe(false); // Not now showed it: finishing setup later does not show it again
-    expect(introPlays({ ...first, phone: true })).toBe(false);
-    expect(introPlays({ ...first, still: true })).toBe(false); // Reduce motion
-  });
-  it("remembers that it has played, also where the browser keeps nothing", () => {
-    vi.stubGlobal("localStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } });
-    markIntroSeen();
-    expect(introSeen()).toBe(true);
-  });
+describe("Home tour", () => {
   it("runs what waited for it once: at the end or on Skip, and at once when it does not play", () => {
     const after = vi.fn();
     startIntro(false, after);
@@ -147,43 +114,6 @@ describe("setupFinished", () => {
     expect(setupFinished({ done: true, tools: ["workshop"] })).toBe(true);
     expect(setupFinished({ done: true, tools: null })).toBe(false); // closed early by an older build
     expect(setupFinished({ done: true, tools: [] })).toBe(true); // nothing ticked is still a saved answer
-  });
-});
-
-describe("Not now and resume", () => {
-
-  it("never reopens on a screen that is off the path (one an older build remembered)", () => {
-    for (const old of ["connect", "folders"]) {
-      vi.stubGlobal("sessionStorage", { getItem: () => old, setItem: () => {} });
-      expect(resumeStep()).toBe("theme");
-    }
-    vi.stubGlobal("sessionStorage", { getItem: () => "ai", setItem: () => {} });
-    expect(resumeStep()).toBe("agents");
-  });
-
-  it("starts at the first step when storage throws", () => {
-    vi.stubGlobal("sessionStorage", {
-      getItem: () => {
-        throw new Error("denied");
-      },
-      setItem: () => {
-        throw new Error("denied");
-      },
-    });
-    expect(resumeStep()).toBe("theme");
-  });
-
-  it("keeps a dismissal for this page load even when storage throws", () => {
-    vi.stubGlobal("localStorage", {
-      getItem: () => {
-        throw new Error("denied");
-      },
-      setItem: () => {
-        throw new Error("denied");
-      },
-    });
-    dismissSetup();
-    expect(setupDismissed()).toBe(true);
   });
 });
 
@@ -275,13 +205,6 @@ describe("What do you want to do first?", () => {
     expect(rowState(TOOL_NEEDS.instagram[1]!, ["instagram"])).toBe("done"); // the sign-in from the screen before
   });
 
-  it("switches the job's tools on when setup is left", () => {
-    const mine: Tool[] = ["instagram", "workshop", "captions", "media", "editor"];
-    expect(toolsWithJob(["workshop", "media"], "captions", mine)).toEqual(["workshop", "captions", "media"]);
-    expect(toolsWithJob(["workshop"], null, mine)).toEqual(["workshop"]);
-    expect(toolsWithJob(["workshop"], "look", mine)).toEqual(["workshop"]);
-    expect(toolsWithJob([], "captions", ["workshop"])).toEqual([]); // not a tool this account may use
-  });
 });
 
 describe("openSetupAt", () => {
@@ -299,5 +222,32 @@ describe("openSetupAt", () => {
     openSetupAt("theme");
     expect(w.location.href).toBe("https://x.test/review?a=1&setup=theme");
     expect(w.dispatchEvent).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("preference save ordering", () => {
+  it("serializes writes, keeps the last choice, and retries all unconfirmed fields after failure", async () => {
+    const puts: unknown[] = [];
+    let release!: (value: Response) => void;
+    const waiting = new Promise<Response>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", async (_url: string, req: RequestInit) => {
+      const patch = JSON.parse(String(req.body));
+      puts.push(patch);
+      if (puts.length === 1) return waiting;
+      if (puts.length === 2) return new Response(null, { status: 503 });
+      return Response.json(patch);
+    });
+    const { put, retry } = useWorkPrefs.getState();
+    const first = put({ talk: "both", job: "write" });
+    await Promise.resolve();
+    const second = put({ talk: "app" });
+    expect(puts).toHaveLength(1);
+    release(Response.json({ talk: "both" }));
+    await first;
+    expect(await second).toBe(false);
+    expect(useWorkPrefs.getState()).toMatchObject({ failed: true, prefs: { talk: "app", job: "write" } });
+    expect(await retry()).toBe(true);
+    expect(puts.at(-1)).toEqual({ talk: "app", job: "write" });
+    expect(useWorkPrefs.getState().failed).toBe(false);
   });
 });

@@ -54,7 +54,7 @@ describe("home order and need copy", () => {
         // more than one key does: the row says what the keys are for, in plain words: never a brand, never just "An API key"
         if (n.form === "keys" && n.anyOf.length > 1) expect(n.what, `${t}: ${n.what}`).toMatch(/^An? [a-z ]+ key\b/);
       }
-    expect(needsLine([TOOL_NEEDS.instagram[0], TOOL_NEEDS.instagram[1]])).toBe("Needs a workspace and an Apify key");
+    expect(needsLine([TOOL_NEEDS.instagram[0], TOOL_NEEDS.instagram[1]])).toBe("Needs a workspace and an Instagram sign-in or an Apify key");
     expect(needsLine([TOOL_NEEDS.workshop[1]])).toBe("Needs an AI provider");
     // a list's row is the thing to do, in the words of the setup screens; an optional one says what it adds
     const { needAction, optionalAdds } = await import("./tools");

@@ -1,3 +1,5 @@
+import { useNavigate } from "react-router";
+import { askSavePlace, canSaveExportChunked, canAskSavePlace, saveExportOnMac, tellRecorder } from "@/lib/mac-record";
 import { useEffect, useRef, useState } from "react";
 import {
   Captions,
@@ -212,7 +214,14 @@ function downloadBlob(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export function ExportDialog({ onClose }: { onClose: () => void }) {
+export function ExportDialog({ onClose, first = false }: { onClose: () => void; first?: boolean }) {
+  const navigate = useNavigate();
+  const [saved, setSaved] = useState<{ name: string; confirmed: boolean }>();
+  const [reveal, setReveal] = useState(true);
+  const [advanced, setAdvanced] = useState(!first);
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const mac = first && canAskSavePlace() && canSaveExportChunked();
   const editable = canChange(useMe(), "captions");
   const cues = useStudio((s) => s.cues);
   const texts = useStudio((s) => s.texts);
@@ -251,9 +260,9 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       : clips;
   const [engine, setEngine] = useState<"native" | "wysiwyg">("native");
   const [renderLocation, setRenderLocation] = useState<"local" | "cloud">(() =>
-    activeClip?.hasOriginal ? "cloud" : activeLocalFile ? "local" : "cloud",
+    activeLocalFile && (first || !activeClip?.hasOriginal) ? "local" : "cloud",
   );
-  const renderLocationManual = useRef(false);
+  const renderLocationManual = useRef(first);
   const [attaching, setAttaching] = useState(false);
   const [renderWhenReady, setRenderWhenReady] = useState(false);
   // the first-frame cover (burn-in on the server only): starts on the frame the player is on
@@ -436,14 +445,27 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
         );
       }
       setLocalProgress(0);
+      const stop = controller.current = new AbortController();
+      const filename = `${name}-captioned.mp4`;
+      let path = "";
       await exportCaptionedVideoLocal({
         file,
+        signal: stop.signal,
+        save: mac ? async (blob) => {
+          // Reserve a destination only when bytes are ready. The app consumes it on open,
+          // then identifies every write, close and abort by the returned export id.
+          if (!await askSavePlace(filename, reveal)) throw new DOMException("Cancelled", "AbortError");
+          if (stop.signal.aborted) tellRecorder("save-drop");
+          stop.signal.throwIfAborted();
+          path = await saveExportOnMac(blob, filename, stop.signal);
+        } : undefined,
         filename: `${name}-captioned.mp4`,
         codec: format === "hevc" ? "h265" : "h264",
         fps,
         spec: renderSpecOf(d),
         onProgress: setLocalProgress,
       });
+      if (first && !stop.signal.aborted) setSaved({ name: path || filename, confirmed: !!path });
       return;
     }
     const render =
@@ -500,7 +522,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     try {
       if (!batch || !activeClipId) {
         await exportOne(activeClipId!, base);
-        onClose();
+        if (!first || !useLocalRender) onClose();
         return;
       }
       // batch: one export per in-scope clip that has captions
@@ -539,9 +561,10 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       }
       if (started > 0) onClose();
     } catch (e) {
-      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (controller.current?.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      controller.current = null;
       setBusy(false);
     }
   };
@@ -581,6 +604,29 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     activeClip?.uploadError,
   ]);
 
+  if (saved) return <div className="fixed inset-0 z-50 grid place-content-center bg-black/60">
+    <div role="dialog" aria-label="Export result" className="grid max-w-md gap-4 rounded-2xl border border-zinc-700 bg-zinc-900 p-6">
+      <h2 className="text-lg font-semibold">{saved.confirmed ? "Video saved" : "Export finished"}</h2>
+      <p className="break-all text-sm">{saved.name}</p>
+      {!saved.confirmed && <p className="text-sm text-zinc-400">Check the destination for your file.</p>}
+      <button className="rounded-lg bg-violet-600 p-2" onClick={onClose}>Keep editing</button>
+      <button onClick={() => navigate("/?setup=start")}>Make another video</button>
+    </div>
+  </div>;
+  if (!advanced && useLocalRender) return <div className="fixed inset-0 z-50 grid place-content-center bg-black/60">
+    <div role="dialog" aria-label="Export MP4" className="grid w-[min(92vw,420px)] gap-4 rounded-2xl border border-zinc-700 bg-zinc-900 p-6">
+      <h2 className="text-lg font-semibold">Export MP4</h2>
+      <p className="break-all">{base}-captioned.mp4</p>
+      <p className="text-sm text-zinc-400">Full clip · {activeDims.width} × {activeDims.height} · H.264 · This computer</p>
+      {mac && <label><input type="checkbox" checked={reveal} disabled={busy} onChange={(e) => setReveal(e.target.checked)} /> Show in Finder after saving</label>}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+      {!busy && localCodecSupported === false && <p role="alert">This computer can’t encode H.264 at this size. Open Export options to choose another format or location.</p>}
+      {busy ? <p role="status">Exporting · {Math.round(localProgress * 100)}%</p> :
+        <button className="rounded-lg bg-violet-600 p-2" disabled={!localCodecSupported} onClick={doExport}>{error ? "Retry" : "Export on this computer"}</button>}
+      <button disabled={busy} onClick={() => setAdvanced(true)}>Export options</button>
+      <button onClick={() => { controller.current?.abort(); onClose(); }}>Cancel</button>
+    </div>
+  </div>;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
       <div className="w-[520px] max-w-[92vw] rounded-2xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-200 shadow-2xl">

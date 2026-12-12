@@ -25,6 +25,8 @@ import {
 import { fmtClock } from "@/lib/ass";
 import { FONT_OPTIONS, fontWeightFor } from "@/lib/types";
 import { ImportScreen } from "@/components/ImportScreen";
+import { useSetup } from "@/lib/setup";
+import { FirstPreview } from "@/components/setup/FirstPreview";
 import { Player } from "@/components/Player";
 import { useChatMode, usePageNeeds } from "@/lib/chat-mode";
 import { TranscriptPanel } from "@/components/TranscriptPanel";
@@ -216,6 +218,13 @@ const RESERVED_W = 600;
 export default function Home() {
   const navigate = useNavigate();
   const location = useLocation();
+  const [missing, setMissing] = useState(false);
+  const [full, setFull] = useState(false);
+  const [original, setOriginal] = useState(false);
+  const projectId = useStudio((s) => s.projectId);
+  const first = useSetup((s) => s.view?.first);
+  const task = first?.task;
+  useEffect(() => { setOriginal(false); setFull(false); }, [projectId]);
   const projectLibraryRequested =
     new URLSearchParams(location.search).get("view") === "projects";
   // /captions?project=<id>: open that project (Review's "Caption Studio"). With &clip=<id> it is read again from the
@@ -242,7 +251,7 @@ export default function Home() {
         if (clipRequested)
           useStudio.getState().switchClip(clipRequested);
         useStudio.setState({ projectLibraryOpen: false });
-      }
+      } else setMissing(true);
     })();
   }, [navigate, projectRequested, clipRequested]);
   // the project left open (this device's last one, or the one open at a switch) is another workspace's: the list
@@ -291,6 +300,8 @@ export default function Home() {
   const setupPending = useStudio((s) => s.setupPending);
   const editorBusy = useStudio(isEditorBusy);
   const editable = canChange(useMe(), "captions");
+  const guided = editable && task?.kind === "captions" && task.id === projectId && first?.workspace === (workspace ?? null);
+  const focused = guided && !full;
   const [exportOpen, setExportOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -346,7 +357,7 @@ export default function Home() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if ((e.target as HTMLElement)?.isContentEditable) return;
-      if (isEditorBusy(useStudio.getState())) {
+      if (isEditorBusy(useStudio.getState()) && !(e.code === "Space" && useStudio.getState().previewProject === useStudio.getState().projectId)) {
         e.preventDefault();
         return;
       }
@@ -391,6 +402,11 @@ export default function Home() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  if (missing) return <div className="grid h-screen place-content-center gap-4 text-center">
+    <p>This project couldn’t open. Check the connection and the original file.</p>
+    <button onClick={() => navigate("/")}>Back to Home</button>
+    <button onClick={() => navigate("/?setup=start")}>Make another video</button>
+  </div>;
   if (!editing) {
     return <ImportScreen />;
   }
@@ -414,7 +430,8 @@ export default function Home() {
         }
         className="bg-zinc-925"
       >
-          {editable && (
+          {guided && full && <button onClick={() => setFull(false)}>Simple controls</button>}
+          {editable && !focused && (
             <button
               onClick={() => setSettingsOpen(true)}
               title="Project settings"
@@ -430,7 +447,7 @@ export default function Home() {
           >
             <CircleHelp className="h-4 w-4" />
           </button>
-          {editable && (
+          {editable && !focused && (
           <label className="flex cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800">
             <FilePlus2 className="h-3.5 w-3.5" /> New project
             <input
@@ -451,18 +468,19 @@ export default function Home() {
             />
           </label>
           )}
-          <ProjectActions />
+          {!focused && <ProjectActions />}
           <button
             onClick={() => setExportOpen(true)}
-            disabled={cues.length === 0 && texts.length === 0}
+            disabled={editorBusy || (cues.length === 0 && texts.length === 0)}
             className="flex items-center gap-1.5 rounded-md bg-violet-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            <Download className="h-3.5 w-3.5" /> Export
+            <Download className="h-3.5 w-3.5" /> {focused ? "Export MP4" : "Export"}
           </button>
       </AppBar>
 
       {/* main area */}
       <div className="flex min-h-0 flex-1">
+        {!focused && <>
         <div style={{ width: shownTranscriptW }} className="shrink-0">
           <TranscriptPanel />
         </div>
@@ -475,22 +493,24 @@ export default function Home() {
           title="Drag to resize the transcript — double-click to reset"
           className="-ml-1 w-1.5 shrink-0 cursor-col-resize hover:bg-violet-500/50 active:bg-violet-500/70"
         />
+        </>}
         <div className="min-w-0 flex-1 p-3">
-          <Player />
+          <Player first={focused} original={focused && original} />
         </div>
         {/* Read: the style panel and the timeline stay looked at, not changed (inert: no clicks, no keys) */}
-        <div inert={editable ? undefined : true} className="contents">
-          <StylePanel />
-        </div>
+        {focused ? <FirstPreview key={task.id} sample={task.sample} compare={setOriginal} original={original} full={() => { setOriginal(false); setFull(true); }} /> :
+          <div inert={editable ? undefined : true} className="contents"><StylePanel /></div>}
       </div>
 
       {/* clip pool + timeline */}
+      {!focused && <>
       <ClipBar />
       <div inert={editable ? undefined : true} className="contents">
         <Timeline />
       </div>
 
-      {editorBusy && (
+      </>}
+      {editorBusy && !focused && (
         <div
           aria-hidden="true"
           className="absolute inset-0 z-40 cursor-wait bg-zinc-950/45"
@@ -501,7 +521,7 @@ export default function Home() {
       {settingsOpen && (
         <ProjectSettingsDialog onClose={() => setSettingsOpen(false)} />
       )}
-      {exportOpen && <ExportDialog onClose={() => setExportOpen(false)} />}
+      {exportOpen && <ExportDialog first={focused} onClose={() => setExportOpen(false)} />}
       {helpOpen && <HelpDialog onClose={() => setHelpOpen(false)} />}
     </div>
   );

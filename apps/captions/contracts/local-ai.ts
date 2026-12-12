@@ -34,7 +34,8 @@ export interface LocalAiRow {
   version?: string; // first line of --version, max 120 chars
   signedIn: boolean | null; // null: unknown (gemini, or the probe could not tell)
   plan?: PlanId; // only when the CLI reports one
-  connected: boolean; // own instance "local-<driver>" exists, enabled, lastCheck.ok
+  connected: boolean;
+  issue?: string;
   lastCheck?: { ok: boolean; at: number; ms: number };
   mcp: "added" | "off" | "update" | "n/a"; // n/a: gemini
   updateCommand?: string; // only when mcp === "update"

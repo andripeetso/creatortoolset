@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -76,10 +77,25 @@ export function writeWorkPrefs(username: string, b: Record<string, unknown>): Wo
 
 export const workPrefsApp = new Hono<{ Variables: AuthVars }>();
 
-workPrefsApp.get("/", (c) => c.json(readWorkPrefs(c.get("user").username)));
+const revision = (prefs: WorkPrefs) => '"' + createHash("sha256").update(JSON.stringify(prefs)).digest("hex") + '"';
+workPrefsApp.get("/", (c) => {
+  const prefs = readWorkPrefs(c.get("user").username);
+  c.header("ETag", revision(prefs));
+  return c.json(prefs);
+});
 
 workPrefsApp.put("/", async (c) => {
   const b = ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
-  const out = writeWorkPrefs(c.get("user").username, b);
+  const user = c.get("user").username;
+  const expected = c.req.header("If-Match");
+  if (expected) {
+    const current = revision(readWorkPrefs(user));
+    if (expected !== current) {
+      c.header("ETag", current);
+      return c.json({ error: "Preferences changed in another window. Retry to apply your changes." }, 412);
+    }
+  }
+  const out = writeWorkPrefs(user, b);
+  if (typeof out !== "string") c.header("ETag", revision(out));
   return typeof out === "string" ? c.json({ error: out }, 400) : c.json(out);
 });

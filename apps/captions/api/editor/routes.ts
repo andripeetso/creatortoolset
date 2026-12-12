@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { deviceOf } from "../lib/devices";
 import { hasTeam, serverKind } from "../lib/env";
+import { recordFirstCreation } from "../lib/setup-store";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
 import { canStartEditTurn, chatBusy, editChat, isAdminHere, picturesInChat, startEditTurn, unattended } from "../assistant";
@@ -618,6 +619,10 @@ editorApp.post("/empty", async (c) => {
     if (!(await editSources(user.username, sources))) return clipsNotFound(c, user.username, sources);
     built = clipsTimeline("", sources);
     // not read yet: a moment later it works; read, with nothing to lay (a broken/empty file): it never will
+    if (b.complete === true && built.skipped) {
+      const error = built.unread ? "The Media Library is still reading your clips. Try again in a moment." : "Some clips couldn’t be read. Check each video and try again.";
+      return c.json({ error, code: "conflict" }, 409);
+    }
     if (!built.placed)
       return built.unread
         ? c.json({ error: "These clips are still being read by the Media Library — try again in a moment", code: "conflict" }, 409)
@@ -658,6 +663,7 @@ editorApp.post("/empty", async (c) => {
   const timeline: Timeline = built?.timeline ?? { name: `${e.name} v1`, fps: 25, width: size?.w ?? 1080, height: size?.h ?? 1920, sources: {}, tracks: emptyTracks(), markers: [] };
   await saveDraft(e.id, "v1", { timeline, notes: [] });
   await fileIntoProjects(user.username, () => listFor(user));
+  recordFirstCreation(user.username, projectId, b.firstAttempt, { kind: "edit", id: e.id, draft: "v1" });
   return c.json({ id: e.id, draft: "v1", ...(built ? { placed: built.placed, ...(built.skipped ? { skipped: built.skipped } : {}) } : {}) }, 201);
 });
 

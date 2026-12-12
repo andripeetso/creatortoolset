@@ -64,8 +64,8 @@ const usesOf = (id: string) => aiOf(id)?.uses ?? `Uses ${nameOf(id)} as it's set
  * What a row knows of its AI: found on this Mac, signed in (when that can be read), connected (a saved passing check),
  * and the plan its own tools name (api/lib/local-ai.ts knownPlans).
  */
-type Known = { found?: boolean; connected: boolean; signedIn?: boolean | null; version?: string; plan?: PlanId };
-const isConnected = (row: Known | undefined, result?: ConnectResult) => !!row?.connected || result?.state === "ready";
+type Known = { issue?: string; found?: boolean; connected: boolean; signedIn?: boolean | null; version?: string; plan?: PlanId };
+const isConnected = (row: Known | undefined, result?: ConnectResult) => result ? result.state === "ready" && result.answered !== false : !!row?.connected && row.signedIn !== false && !row.issue;
 const rowOf = (view: LocalAiView | null, id: string): Known | undefined => view?.rows.find((r) => r.id === id) ?? view?.others?.find((o) => o.id === id);
 /** Every AI on the screen: the ones above, then the other AIs found on this Mac. */
 const idsOf = (view: LocalAiView | null) => [...AIS.map((a) => a.id), ...(view?.others ?? []).filter((o) => !aiOf(o.id) && o.found).map((o) => o.id)];
@@ -128,7 +128,9 @@ export function rowView(id: string, row: Known | undefined, result: ConnectResul
   // a while clears it, so a plan bought meanwhile connects from the row's Connect)
   if (result?.state === "plan") return { line: result.message ?? "", button: null, raw: withoutCommands(result.raw) };
   if (result && result.state !== "ready") return { line: result.message ?? "Could not connect", button: { label: "Retry" }, raw: withoutCommands(result.raw) };
-  if (isConnected(row, result)) {
+  if (result?.state === "ready" && result.answered === false) return { line: result.message ?? "Plan limit reached", button: null };
+  if (!result && row?.issue && row.signedIn !== false) return { line: row.issue, button: CONNECT };
+  if (isConnected(row, result) || row?.connected && row.signedIn === false) {
     // signed out since it was connected: the button signs in again
     if (row?.signedIn === false && result?.state !== "ready") return { line: "Signed out", button: ours ? SIGN_IN : CONNECT };
     // a plan at its limit is connected; the line says when it resets. Else the plan, when the AI names it
@@ -338,6 +340,8 @@ export function AiPanel({ onConnectedChange }: { onConnectedChange?: (on: boolea
     const v = await getJson<LocalAiView>(fresh ? `${LOCAL_AI}?fresh=1` : LOCAL_AI);
     if (v) {
       setView(v);
+      // A fresh report supersedes a previous Connect result, including a sign-out or lost computer.
+      setResults((old) => Object.fromEntries(Object.entries(old).filter(([, r]) => r?.state !== "ready")));
       putCached(user, LOCAL_AI, v);
     }
     return v;

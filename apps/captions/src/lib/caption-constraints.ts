@@ -52,7 +52,12 @@ export function sentenceStartIndexes(words: { text: string }[]): number[] {
 export function lineBreakCost(words: { text: string }[], i: number): number {
   const prev = words[i - 1].text;
   if (CLAUSE_MARK.test(prev) || isSentenceEnd(prev)) return 0;
+  if (token(prev) === "not" || /n['’]t$/i.test(prev)) return 6;
   if (WEAK_END.has(token(prev))) return 4;
-  if (GOOD_START.has(token(words[i].text))) return 0.5;
+  const next = words[i].text;
+  // Prefer the start of a noun phrase over separating the last modifier from its noun.
+  if (/^(a|an|the|this|that|these|those|my|our|your)$/i.test(token(next))) return 0.25;
+  if (/^\p{Lu}\p{Ll}/u.test(prev) && /^\p{Lu}\p{Ll}/u.test(next)) return 5;
+  if (GOOD_START.has(token(next))) return 0.5;
   return 1.5;
 }

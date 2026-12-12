@@ -23,6 +23,7 @@ import {
   SIGN_IN_ERROR_RE,
   runsOn,
   sameProviderLaunch,
+  providerIssue,
   type Device,
   type Driver,
   type DriverCatalog,
@@ -39,7 +40,7 @@ import {
   type Selection,
 } from "../../contracts/providers";
 import { env, serverKind } from "./env";
-import { canClaimFor, deviceExists, deviceOf, deviceScopeOf, isSharedDevice, isThisMachine } from "./devices";
+import { isOnline, canClaimFor, deviceExists, deviceOf, deviceScopeOf, isSharedDevice, isThisMachine } from "./devices";
 import { agyModels, agyModelsCached } from "./antigravity";
 import { acpLoginModelInfo, acpModelInfoCached, claudeLoginModelInfo, claudeModelInfoCached, opencodeLoginModelInfo, opencodeModelInfoCached } from "./local-ai";
 import * as workspaces from "./workspaces";
@@ -238,8 +239,15 @@ export function moveProviders(owner: string, from: string[], to: string | null):
   });
 }
 
-/** Setup's "Connected": an enabled instance of this account's own whose last check passed. Survives a restart. */
-export const connectedOwn = (username: string): boolean => (ownSettings(username)?.instances ?? []).some((i) => i.enabled && i.lastCheck?.ok);
+export function instanceIssue(scope: Scope, instance: ProviderInstance, model?: string): string | null {
+  const id = deviceIdOf(instance);
+  const computer = deviceOf(id);
+  const check = providerChecks()[scope + ":" + instance.id] ?? instance.lastCheck;
+  return providerIssue(instance, computer && { report: computer.report, online: isOnline(id) }, check, model);
+}
+
+/** A connection on this account that can currently answer. */
+export const connectedOwn = (username: string): boolean => (ownSettings(username)?.instances ?? []).some((i) => !instanceIssue(username, i));
 
 export async function dropOwnSettings(username: string): Promise<void> {
   if (!validScope(username) || username === "workspace" || WS_SCOPE_RE.test(username)) throw new Error("Not a provider scope");
@@ -772,7 +780,7 @@ function pickFrom(scope: Scope, s: ProviderSettings, runnable: ProviderInstance[
     if (sel && instance) return { scope, selection: sel, instance, device: deviceIdOf(instance), source };
   }
   // nothing picked for it: the AI's own model and thinking level (the Default's when it is the Default)
-  const instance = runnable[0]!;
+  const instance = runnable.find((i) => !instanceIssue(scope, i, i.model)) ?? runnable[0]!;
   const device = deviceIdOf(instance);
   const models = instance.model === undefined && s.default.instance !== instance.id ? modelsFor(instance) : [];
   return { scope, selection: { instance: instance.id, ...effectiveSelection(s, instance, models) }, instance, device, source: "fallback" };

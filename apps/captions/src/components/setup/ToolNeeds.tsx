@@ -15,6 +15,7 @@ import { MyKeysSection } from "@/components/settings/MyKeysSection";
 import { ProvidersSection } from "@/components/settings/ProvidersSection";
 import { ProjectForm } from "@/components/workshop/ProjectForm";
 import { addProjectFiles, createProject } from "@/lib/workshop";
+import { useWorkspace } from "@/lib/workspace";
 import { useSetup } from "@/lib/setup";
 import { webPlugins } from "@/plugins.gen";
 
@@ -23,6 +24,7 @@ const isKey = (h: Have): h is MyKeyEnv => MY_KEYS.some((k) => k.env === h);
 /** The screen that sets one row up: the same form Settings has, never a second copy. */
 function NeedForm({ need }: { need: Need }) {
   const here = useLocation();
+  const projectId = useWorkspace((s) => s.currentProjectId);
   if (need.form === "keys")
     return (
       <>
@@ -39,7 +41,7 @@ function NeedForm({ need }: { need: Need }) {
         )}
       </>
     );
-  if (need.form === "apify") return <ConnectorsSection back={here.pathname + here.search} compact />;
+  if (need.form === "apify") return <ConnectorsSection projectId={projectId ?? undefined} back={here.pathname + here.search} compact />;
   if (need.form === "project") return <ProjectForm busy={false} onSave={(f, files) => createProject(f).then((p) => (files.length ? addProjectFiles(p.id, files) : undefined))} />;
   if (need.form === "library")
     return (

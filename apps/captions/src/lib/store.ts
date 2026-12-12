@@ -119,6 +119,8 @@ export interface ClipInfo {
   sourceHeight: number;
   srcFps: number | null;
   status: TranscribeStatus;
+  /** Known absence of a sound track is a valid video, including for title-only edits. */
+  noSound?: boolean;
   /** True once the clip has a transcript (words exist). */
   transcribed: boolean;
   /** Upload pipeline: local (unsaved) → uploading → processing → done. */
@@ -356,7 +358,8 @@ async function runTranscribeQueue(): Promise<void> {
 function setClipPhase(id: string, phase: TranscribeStatus): void {
   updateClipInfo(id, { status: phase });
   if (useStudio.getState().activeClipId === id) {
-    const holds = BUSY_PHASES.has(phase.phase);
+    const { previewProject, projectId } = useStudio.getState();
+    const holds = BUSY_PHASES.has(phase.phase) && !(previewProject && previewProject === projectId);
     if (holds) playerRef.video?.pause();
     useStudio.setState({ status: phase, ...(holds ? { playing: false } : {}) });
   }
@@ -481,6 +484,10 @@ function newProjectId(): string {
 }
 
 interface StudioState {
+  /** Allow original playback while the first local transcript is being prepared. */
+  previewProject?: string;
+  firstLanguage?: string;
+
   videoUrl: string | null;
   /** The project/import view was explicitly opened from the tool hub. */
   projectLibraryOpen: boolean;
@@ -915,6 +922,7 @@ function cuesFromGroups(
 
 // --- edit history (transcript, caption sections, text overlays) ------------
 type Snapshot = {
+  style: CaptionStyle;
   words: Word[];
   cues: Cue[];
   posSegments: PosSegment[];
@@ -929,6 +937,7 @@ let redoStack: Snapshot[] = [];
 
 function takeSnap(s: Snapshot): Snapshot {
   return {
+    style: s.style,
     words: s.words,
     cues: s.cues,
     posSegments: s.posSegments,
@@ -942,6 +951,7 @@ function takeSnap(s: Snapshot): Snapshot {
 /** Mutations always replace these arrays, so same references = no change. */
 function sameSnap(a: Snapshot, b: Snapshot): boolean {
   return (
+    a.style === b.style &&
     a.words === b.words &&
     a.cues === b.cues &&
     a.posSegments === b.posSegments &&
@@ -964,6 +974,7 @@ function restoreSnap(
   const alive = (id: number | null) =>
     id != null && s.texts.some((t) => t.id === id) ? id : null;
   return {
+    style: s.style,
     words: s.words,
     cues: s.cues,
     posSegments: s.posSegments,
@@ -1167,7 +1178,8 @@ function probeVideoDims(
  * spoken in this workspace's videos once the server has said them (spokenHere), as its own engines are told.
  */
 async function inBrowser(pcm: Float32Array, model: string, setStatus: (s: TranscribeStatus) => void): Promise<Word[]> {
-  const languages = spokenHere();
+  const { firstLanguage, previewProject, projectId } = useStudio.getState();
+  const languages = firstLanguage && previewProject === projectId ? [firstLanguage] : spokenHere();
   const attempt = (device: "webgpu" | "wasm") =>
     transcribeAudio(pcm, model, languages.length ? languages : null, device, {
       onLoadProgress: (progress) => setStatus({ phase: "loading", progress, detail: "" }),
@@ -1348,7 +1360,9 @@ async function transcribeClip(id: string): Promise<boolean> {
     }
     if (isActive()) useStudio.setState({ transcribeNote: null });
     let note: string | undefined;
-    if (isCloud(model)) {
+    if (s.previewProject === s.projectId && pcm.every((sample) => Math.abs(sample) < 0.0001)) {
+      words = [];
+    } else if (isCloud(model)) {
       console.log(
         `[cap-transcribe] cloud request pcmBytes=${pcm.byteLength} wavBytes~${44 + pcm.length * 2}`,
       );
@@ -1391,7 +1405,7 @@ async function transcribeClip(id: string): Promise<boolean> {
     // The script check and automatic cadence are the next phases of the
     // same processing run. Enter the first of them before resolving so the
     // editor never unlocks for a frame in the handoff.
-    const completedStatus: TranscribeStatus = useStudio.getState().script.trim()
+    const completedStatus: TranscribeStatus = s.previewProject !== s.projectId && useStudio.getState().script.trim()
       ? { phase: "checking" }
       : useStudio.getState().autoCadence
         ? { phase: "matching" }
@@ -1458,13 +1472,34 @@ async function transcribeClip(id: string): Promise<boolean> {
  * The model is this run's only: no engine choice is stored, so a person's own choice and the cloud default stay.
  * The AI cadence pass is off for this project, so the words are the end: its card, lock and Stop are a second job.
  */
-export function captionThisVideo(file: File): boolean {
+export function captionThisVideo(file: File, first?: { words?: Word[]; noSound?: boolean; style?: CaptionStyle; script?: string }): boolean {
   if (!prepareImport([file]).length) return false;
   const st = useStudio.getState();
   st.importFiles([file]);
   st.setFileName(file.name.replace(/\.[a-z0-9]{2,5}$/i, ""));
   useStudio.setState({ setupPending: false, model: FIRST_JOB_MODEL, autoCadence: false });
   const id = useStudio.getState().activeClipId!;
+  if (first) {
+    const slot = clipSlots.get(id)!;
+    const style: CaptionStyle = first.style ?? { ...DEFAULT_STYLE, fontFamily: "Inter ExtraBold", fontSizePct: 3.6,
+      uppercase: false, animation: "none", boxY: 73, boxW: 84, boxH: 12, wordsPerCaption: 0, outlineWidth: 4 };
+    slot.style = style;
+    useStudio.setState({ style, previewProject: useStudio.getState().projectId!, script: first.script?.slice(0, MAX_SCRIPT_CHARS) ?? "" });
+    if (first.words) {
+      const words = first.words;
+      const cues = segmentCues(words, style, 540, 960);
+      Object.assign(slot, { words, cues, originalWords: words.map((w) => ({ ...w })) });
+      useStudio.setState({ words, cues });
+      updateClipInfo(id, { transcribed: true });
+      setClipPhase(id, { phase: "done" });
+      return true;
+    }
+    if (first.noSound) {
+      updateClipInfo(id, { noSound: true });
+      setClipPhase(id, { phase: "idle" });
+      return true;
+    }
+  }
   // busy from the first frame: the editor never offers its own Transcribe button in between
   setClipPhase(id, { phase: "extracting" });
   enqueueTranscription([id]);
@@ -1589,6 +1624,8 @@ export const useStudio = create<StudioState>((rawSet, get) => {
       srcFps: null,
       fpsManual: false,
       projectId: newProjectId(),
+      previewProject: undefined,
+      firstLanguage: undefined,
       serverProjectReady: false,
       serverRevision: 0,
       serverConflict: false,
@@ -2089,7 +2126,7 @@ export const useStudio = create<StudioState>((rawSet, get) => {
   },
   setCurrentTime: (t) => set({ currentTime: t }),
   setPlaying: (p) => {
-    if (p && isEditorBusy(get())) {
+    if (p && isEditorBusy(get()) && get().previewProject !== get().projectId) {
       playerRef.video?.pause();
       set({ playing: false });
       return;
@@ -2098,7 +2135,7 @@ export const useStudio = create<StudioState>((rawSet, get) => {
   },
 
   seek: (t) => {
-    if (isEditorBusy(get())) return;
+    if (isEditorBusy(get()) && get().previewProject !== get().projectId) return;
     const v = playerRef.video;
     const d = get().duration;
     const clamped = Math.max(0, Math.min(t, d || t));

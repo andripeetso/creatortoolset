@@ -1,7 +1,9 @@
 import { Fragment, useEffect, useState, type CSSProperties } from "react";
-import { Link, Navigate, useLocation } from "react-router";
+import { Link, Navigate, useLocation, useNavigate } from "react-router";
 import { ArrowRight, ChevronRight, Lock, ScreenShare, Star, X, type LucideIcon } from "lucide-react";
-import { canUse, canUseTile, useMe, type Me } from "@/lib/auth";
+import { firstDestination, type FirstTask } from "@contracts/first-task";
+import { firstWriter } from "@/lib/first-task";
+import { canChange, canUse, canUseTile, useMe, type Me } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { isPhoneHub } from "@/lib/mobile";
 import { shownTools, useOpenTool, withPluginTiles, type Tool as HomeTool } from "@/lib/tools";
@@ -18,7 +20,7 @@ import { accentFor, accentTones, currentProject, projectColor, useWorkspace } fr
 import { useAppearance } from "@/lib/settings";
 import { useShareTheme } from "@/components/ShareTheme";
 import { needsLine, onHome, readiness, TOOL_GROUPS, TOOL_NAMES, type HomeTile, type Tool } from "@contracts/tools";
-import { DOWNLOAD_URL, introPlays, onSettingsClosed, openSetupAt, resumeStep, setupDismissed, hideReminders, remindersOn, setupFinished, setupGapIds, setupGaps, shareDownload, useReminders, startIntro, stillMotion, useSetup, useSetupShown } from "@/lib/setup";
+import { DOWNLOAD_URL, onSettingsClosed, openSetupAt, setupFinished, shareDownload, startIntro, stillMotion, useSetup, useSetupShown } from "@/lib/setup";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /**
@@ -77,7 +79,7 @@ const canUseKey = (me: Me | null, k: Key) => (k === "finals" ? canUse(me, "media
 export default function ToolsetHome() {
   const location = useLocation();
   const setupUp = useSetupShown((s) => s.shown);
-  const reminders = useReminders();
+
   const [shared, setShared] = useState<Awaited<ReturnType<typeof shareDownload>> | null>(null);
   const openTool = useOpenTool();
   const me = useMe();
@@ -107,10 +109,10 @@ export default function ToolsetHome() {
     return onSettingsClosed(() => void load());
   }, [me, load]);
 
-  // the welcome after setup (components/HomeIntro.tsx): the beat it is on, as data-intro on the page. /?intro=1 plays it again
+  // Home’s optional tour also has a direct link.
   const beat = useIntroBeat();
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).has("intro")) startIntro(introPlays({ finishedBefore: false, seen: false, phone, still: stillMotion() }));
+    if (new URLSearchParams(window.location.search).has("intro")) startIntro(!phone && !stillMotion());
   }, [phone]);
   // the welcome brings the boxes' tiles in one at a time, in the order they are drawn (index.css .intro-tile)
   let nth = 0;
@@ -259,37 +261,11 @@ export default function ToolsetHome() {
             </Button>
           </div>
         )}
-        {/* the way back after Not now; an account that never saw setup (it has projects, or signed in before) gets no card */}
-        {/* while the welcome plays (after Not now) it is out of the picture: it takes its place unseen on the last beat,
-            behind the dimmed page, and fades in when the welcome ends */}
-        {view && !setupFinished(view) && !phone && !setupUp && setupDismissed() && (!beat || beat === "all") && (
-          <button
-            type="button"
-            onClick={() => openSetupAt(resumeStep())}
-            className="intro-late flex items-center justify-between gap-3 rounded-xl border border-violet-500/30 bg-violet-500/5 px-4 py-3 text-left"
-          >
-            <span>
-              <span className="block text-sm text-zinc-100">Finish setup</span>
-            </span>
-            <ChevronRight className="h-4 w-4 shrink-0 text-zinc-500" />
-          </button>
-        )}
-        {/* the way back to whatever was skipped, for everyone (an account from before this setup too): a tool turned on
-            still needs something. Not beside Finish setup, which leads there itself; Hide keeps it away until something new is missing */}
-        {view && !phone && !setupUp && !(!setupFinished(view) && setupDismissed()) && setupGaps(view).length > 0 && remindersOn(view, reminders) && (!beat || beat === "all") && (
-          <div className="intro-late flex items-center gap-3 rounded-xl border border-violet-500/30 bg-violet-500/5 py-3 pl-4 pr-2">
-            <button type="button" onClick={() => openSetupAt("check", true)} className="flex flex-1 items-center justify-between gap-3 text-left">
-              <span>
-                <span className="block text-sm text-zinc-100">Setup checklist</span>
-                <span className="block text-xs text-zinc-400">{needsLine(setupGaps(view))}</span>
-              </span>
-              <ChevronRight className="h-4 w-4 shrink-0 text-zinc-500" />
-            </button>
-            <button type="button" aria-label="Hide setup checklist" onClick={() => hideReminders(setupGapIds(view))} className="rounded-md p-1.5 text-zinc-500 hover:text-zinc-200">
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
+        {view && !phone && !setupUp && (!beat || beat === "all") &&
+          (view.first?.workspace ?? null) === (project?.id ?? null) &&
+          (view.first?.task || !setupFinished(view)) && (
+            <ContinueWork key={project?.id} task={view.first?.task ?? null} />
+          )}
 
         {/* the boxed groups (Plan, Make, Distribute) in a row with arrows between, then Extras: quieter, a centred label */}
         <div className={`stop-row flex flex-col gap-1.5 hub:grid ${boxColumns} hub:gap-2`}>
@@ -425,4 +401,35 @@ function Badge({ n, means }: { n: number; means?: (n: number) => string }) {
       {n > 99 ? "99+" : n}
     </span>
   );
+}
+
+function ContinueWork({ task }: { task: FirstTask | null }) {
+  const navigate = useNavigate();
+  const me = useMe();
+  const [error, setError] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const tool = task?.kind === "write" ? "workshop" : task?.kind === "ideas" || task?.kind === "social" ? "instagram" :
+    task?.kind === "edit" || task?.kind === "library" ? "editor" : task?.kind === "captions" ? "captions" : null;
+  if (tool && !canChange(me, tool)) return null;
+  const label = !task || task.kind === "start" ? "Make a video" : task.kind === "captions" ? task.sample ? "Continue editing Dawn" : "Continue your video" :
+    task.kind === "edit" ? "Continue your edit" : task.kind === "write" ? "Continue your script" :
+    task.kind === "ideas" ? "Find ideas" : task.kind === "library" ? "Choose clips" : task.kind === "connect" ? "From my phone" :
+    task.kind === "social" ? "Social accounts" : task.kind === "account" ? "Account" : "Connect your AI";
+  const dismiss = async () => {
+    setBusy(true);
+    try { await (await firstWriter())(null); } catch { setError(true); } finally { setBusy(false); }
+  };
+  return <div className="mb-4 flex w-full items-center gap-3 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm">
+    <button className="flex flex-1 items-center gap-2 text-left font-medium" onClick={() => {
+      const kind = task?.kind;
+      if (kind === "social" || kind === "agents" || kind === "account" || kind === "own") openSetupAt(kind, true);
+      else navigate(firstDestination(task ?? { kind: "start" }));
+    }}>
+      {label}<ChevronRight size={16} />
+    </button>
+    {task?.kind === "start" && !stillMotion() && <button className="text-zinc-400 hover:text-white" onClick={() => startIntro(true)}>Watch tour</button>}
+    {error && <span role="alert">Changes weren’t saved. Try again.</span>}
+    {task && task.kind !== "start" && <Link className="text-zinc-400 hover:text-white" to="/?setup=start">New video</Link>}
+    <button aria-label="Dismiss suggestion" disabled={busy} onClick={() => void dismiss()}><X size={16} /></button>
+  </div>;
 }

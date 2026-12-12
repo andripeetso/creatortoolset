@@ -25,11 +25,16 @@ export interface DecodedAudio {
  * the page. A file that only has a video's name, or a clip with no sound, is false: neither can be captioned.
  */
 export async function hasSoundTrack(file: Blob): Promise<boolean> {
+  return (await soundTrack(file)) === "present";
+}
+
+/** An unreadable container does not prove the recording was silent. */
+export async function soundTrack(file: Blob): Promise<"present" | "absent" | "unknown"> {
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   try {
-    return !!(await input.getPrimaryAudioTrack());
+    return await input.getPrimaryAudioTrack() ? "present" : "absent";
   } catch {
-    return false;
+    return "unknown";
   } finally {
     input.dispose();
   }

@@ -1,9 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { fileOf, read, write } from "./lib/setup-store";
 import { hostname } from "node:os";
-import path from "node:path";
 import { Hono } from "hono";
-import { aiFor, anyAiConfigured } from "./ai-complete";
-import { env, hasTeam, serverKind } from "./lib/env";
+import { aiFor, readyFor } from "./ai-complete";
+import { hasTeam, serverKind } from "./lib/env";
 import { isOnline, listDevices } from "./lib/devices";
 import { connectState } from "./connect/state";
 import { joinServer, saveJoin } from "./lib/server-join";
@@ -11,7 +10,6 @@ import { readConnectors } from "./lib/connectors/store";
 import { publicApifyStatus, readApify } from "./lib/instagram/apify";
 import { deviceEmbeds } from "./lib/device-embed";
 import { availableEngines } from "./lib/speech";
-import { connectedOwn } from "./lib/providers";
 import { agyProgress, removeAgy } from "./lib/antigravity";
 import { accountFolder, addMcp, connectCli, installCli, localAiView, planOf, setsUp, signIn, updateCli, CLI_IDS, MAC_ONLY, OTHER_AIS } from "./lib/local-ai";
 import { ownedProjects } from "./lib/workshop/workspace";
@@ -23,15 +21,15 @@ import { pluginNeeds } from "./lib/plugin";
 import {
   apiKeysOf,
   findUser,
-  USERNAME_RE,
   type SessionUser,
 } from "./users";
 import { viaTunnel, type AuthVars } from "./auth";
 import { MY_KEYS } from "../contracts/service-keys";
 import { canUpdateProgram, type CliId, type LocalAiView, type SignInResult } from "../contracts/local-ai";
 import type { Driver } from "../contracts/providers";
+import { firstTask, type FirstBookmark } from "../contracts/first-task";
 import { isTool, TOOLS, type Have, type SetupView, type Tool, HOME_TILES, isHomeTile, type HomeTile } from "../contracts/tools";
-import { isPlan, type PlanId } from "../contracts/plans";
+import { isPlan } from "../contracts/plans";
 
 /**
  * First-run setup and Settings → Setup: the tools a person uses (their own list, apart from Admin → Access), the plan
@@ -52,42 +50,14 @@ import { isPlan, type PlanId } from "../contracts/plans";
  *   POST /api/setup/join { link }      → { ok, server, device } joins another server behind its one-time link (not hosted)
  */
 
-interface Saved {
-  tools?: Tool[];
-  /** Home tiles the person switched off under Settings → Tools; every other one shows. Absent = none hidden. */
-  hidden?: HomeTile[];
-  plan?: PlanId;
-  done?: boolean;
-  mcpTo?: CliId[];
-}
-
-const fileOf = (u: string) =>
-  USERNAME_RE.test(u) ? path.join(env.dataDir, "setup", `${u}.json`) : null;
-
-function read(u: string): Saved | null {
-  const f = fileOf(u);
-  try {
-    return f ? (JSON.parse(readFileSync(f, "utf-8")) as Saved) : null;
-  } catch {
-    return null;
-  }
-}
-
-function write(u: string, s: Saved): void {
-  const f = fileOf(u);
-  if (!f) throw new Error("No setup for this account");
-  mkdirSync(path.dirname(f), { recursive: true });
-  writeFileSync(`${f}.tmp`, JSON.stringify(s));
-  renameSync(`${f}.tmp`, f);
-}
-
 /** What this account has set up, each the way the tool that needs it checks. */
 export async function haveFor(user: SessionUser): Promise<Have[]> {
   const u = user.username;
   const have: Have[] = MY_KEYS.filter((k) => hasKey(user, k.env)).map(
     (k) => k.env,
   );
-  if (anyAiConfigured(user)) have.push("ai");
+  const workspace = await currentWorkspaceId(user);
+  if (readyFor(aiFor(user, "notes", "check", undefined, { workspaceId: workspace }))) have.push("ai");
   // transcripts without a key: This Mac's own model, or a speech model on one of the person's computers (lib/speech.ts);
   // the AI Editor takes only Parakeet on a non-Mac computer (availableEngines(..., "editor")), so it tracks its own Have.
   if (availableEngines(user, "transcripts").includes("local")) have.push("deviceTranscripts");
@@ -98,15 +68,16 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
   // search by meaning without a key: a person's own server makes its index itself (library/embed.ts embedRoute)
   if (deviceEmbeds()) have.push("deviceSearch");
   // the Workshop's own check (workshop.ts workshopAi): its route, an admin's workspace AI included
-  if (connectedOwn(u) || !aiFor(user, "workshop", "Workshop").off) have.push("ownAi");
+  if (readyFor(aiFor(user, "workshop", "Workshop", undefined, { workspaceId: workspace }))) have.push("ownAi");
   if ((await ownedProjects(u)).length) have.push("project");
   if (
     readConnectors(u).accounts.some(
-      (a) => a.platform === "instagram" && a.via === "login",
+      (a) => a.platform === "instagram" && a.via === "login" && (!a.projectId || a.projectId === workspace) && (!a.loginStatus || a.loginStatus === "connected"),
     )
   )
     have.push("instagram");
-  if (publicApifyStatus(await readApify(u)).configured) have.push("apify");
+  const apify = publicApifyStatus(await readApify(u));
+  if (apify.configured && apify.valid !== false) have.push("apify");
   await ensureLibrary(u);
   // the Media Library counts once it is set up (setupAt), not merely made (UNIFIED-PRD 4.8): THIS workspace's library, the
   // one the request works in (11-19: the account's oldest one answered, so a new workspace never showed Home's setup dot)
@@ -120,6 +91,7 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
 }
 
 async function view(user: SessionUser): Promise<SetupView> {
+  const workspace = (await currentWorkspaceId(user)) ?? null;
   const s = read(user.username) ?? {};
   // a plug-in's other way to set up a tool: its row names it, and counts it once this account has it
   const plugged = await pluginNeeds(user);
@@ -130,6 +102,7 @@ async function view(user: SessionUser): Promise<SetupView> {
     hidden: (s.hidden ?? []).filter(isHomeTile),
     plan: s.plan ?? null,
     detected: planOf(user.username),
+    first: s.first?.[workspace ?? ""] ?? { workspace, revision: 0, task: null },
     done: !!s.done,
     have: [...(await haveFor(user)), ...plugged.have],
     mcpTo: s.mcpTo ?? [],
@@ -188,10 +161,25 @@ setupApp.put("/", async (c) => {
     tools?: unknown;
     hidden?: unknown;
     plan?: unknown;
+    first?: FirstBookmark;
     done?: unknown;
   } | null;
   if (!b) return c.json({ error: "Send { tools, hidden, plan, done }" }, 400);
+  const workspace = b.first !== undefined ? (await currentWorkspaceId(user)) ?? null : null;
+  // Keep the compare and atomic replacement in the same turn, across all windows.
   const next = { ...(read(user.username) ?? {}) };
+  if (b.first !== undefined) {
+    const key = workspace ?? "";
+    const revision = next.first?.[key]?.revision ?? 0;
+    if (!b.first || b.first.workspace !== workspace || b.first.revision !== revision)
+      return c.json({ error: "The current workspace or project changed. Reopen Home." }, 409);
+    const task = firstTask(b.first.task);
+    if (b.first.task !== null && !task) return c.json({ error: "Unknown project" }, 400);
+    const attempt = b.first.attempt;
+    if (attempt !== undefined && (typeof attempt !== "string" || !/^[a-z0-9-]{6,64}$/.test(attempt)))
+      return c.json({ error: "Invalid attempt" }, 400);
+    next.first = { ...next.first, [key]: { workspace, revision: revision + 1, task, ...(attempt && task ? { attempt } : {}) } };
+  }
   if (b.tools !== undefined) {
     if (!Array.isArray(b.tools) || !b.tools.every(isTool))
       return c.json({ error: `tools: some of ${TOOLS.join(", ")}` }, 400);

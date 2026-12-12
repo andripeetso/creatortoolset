@@ -3,6 +3,7 @@ import { Check, ChevronDown, ChevronRight, Settings2, Star } from "lucide-react"
 import { Link } from "react-router";
 import { toast } from "sonner";
 import {
+  providerIssue,
   MODEL_RE,
   RETEST_AFTER_MS,
   type Effort,
@@ -54,7 +55,7 @@ function healthLabel(enabled: boolean, check?: ProviderCheck) {
 export function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: boolean }) {
   const tone = !enabled
     ? "bg-muted-foreground/40"
-    : check?.ok === true
+    : check?.note ? "bg-amber-400" : check?.ok === true
       ? "bg-emerald-500"
       : check?.ok === false
         ? "bg-red-500"
@@ -539,10 +540,10 @@ export function JobAiPicker({
   const checkForSelection = checkOf && ((i: ProviderInstance) => {
     const check = checkOf(i);
     const model = i.id === cur.instance ? shownModel : effectiveSelection(set, i, listModels(i)).model;
-    return check?.model === model ? check : undefined;
+    return check?.at === 0 || check?.model === model ? check : undefined;
   });
   const curCheck = inst ? checkForSelection?.(inst) : undefined;
-  const failedAt = recovery && !disabled && inst?.enabled && curCheck?.ok === false ? curCheck.at : undefined;
+  const failedAt = recovery && !disabled && inst?.enabled && curCheck?.at && curCheck.ok === false ? curCheck.at : undefined;
   const { scope, refresh } = recovery ?? {};
   const retrying = useRef(false);
   const revisit = useCallback(() => {
@@ -868,7 +869,14 @@ export function JobAiSwitcher({
       disabled={saving || !!me.viewOnly}
       listModels={(i) => modelsOf(view, i)}
       listModelInfo={(i) => modelInfoOf(view, i)}
-      checkOf={(i) => view.checks[`${scope}:${i.id}`]}
+      checkOf={(i) => {
+        const check = view.checks[`${scope}:${i.id}`];
+        const computer = view.devices.find((d) => d.id === i.device);
+        const issue = providerIssue(i, computer, check);
+        if (issue && i.enabled && (!computer?.online || check?.ok && !check.note))
+          return { ok: false, at: 0, ms: 0, error: issue };
+        return check;
+      }}
       deviceNameOf={(i) => view.devices.find((d) => d.id === i.device)?.name}
       ownKey={job && toOwn && editing.keyJobs?.includes(job) && ownKeySet(myKeys, "ANTHROPIC_API_KEY") ? { on: true, pick: () => {} } : undefined}
       onChange={(next) => void apply(next)}

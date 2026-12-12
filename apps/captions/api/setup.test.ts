@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 process.env.DATA_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "setup-"));
 process.env.APP_SECRET = "test-secret";
 const { setupApp } = await import("./setup");
+const { recordFirstCreation } = await import("./lib/setup-store");
 const { claudeMcpAdd, codexMcpAdd, codexWithKey, shellLine } = await import("./lib/local-ai");
 const { saveMyKey } = await import("./my-keys");
 const { pairDevice, saveReport } = await import("./lib/devices");
@@ -291,4 +292,28 @@ describe("haveFor distinguishes general deviceTranscripts from AI Editor Parakee
       await revokeDevice(parakeetBox.id);
     }
   });
+});
+
+it("scopes first-task saves to the account and workspace and rejects stale or malformed writes", async () => {
+  const original = who;
+  try {
+    who = { ...who, username: "tinyacrobatics", role: "user" };
+    const first = { workspace: null, revision: 0, task: { kind: "captions", id: "project-1", sample: false } };
+    expect((await put({ first: { ...first, workspace: "elsewhere" } })).status).toBe(409);
+    expect((await put({ first: { ...first, task: { kind: "unsafe" } } })).status).toBe(400);
+    expect((await put({ first })).status).toBe(200);
+    expect((await put({ first: { ...first, task: null } })).status).toBe(409);
+    expect(await get()).toMatchObject({ first: { ...first, revision: 1 } });
+    const attempt = "first-try";
+    expect((await put({ first: { workspace: null, revision: 1, attempt, task: { kind: "start" } } })).ok).toBe(true);
+    const created = { kind: "edit" as const, id: "edit-1", draft: "v1" };
+    recordFirstCreation(who.username, null, "different", created);
+    recordFirstCreation(who.username, "elsewhere", attempt, created);
+    expect(await get()).toMatchObject({ first: { revision: 2, task: { kind: "start" } } });
+    recordFirstCreation(who.username, null, attempt, created);
+    recordFirstCreation(who.username, null, attempt, { ...created, id: "late" });
+    expect(await get()).toMatchObject({ first: { revision: 3, task: created } });
+    who = { ...who, username: "another" };
+    expect(await get()).toMatchObject({ first: { revision: 0, task: null } });
+  } finally { who = original; }
 });

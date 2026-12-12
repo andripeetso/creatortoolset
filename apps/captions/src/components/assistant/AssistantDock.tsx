@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, Download, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
 import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
 import { isLimitLine, isLimitNotice, limitResetAt } from "@contracts/plans";
-import type { Selection } from "@contracts/providers";
+import { providerIssue, type Selection } from "@contracts/providers";
 import { LinkedText, ReplyText } from "@/components/ReplyText";
 import { Button } from "@/components/ui/button";
 import { ChatSurface } from "@/components/ui/chat-surface";
@@ -212,11 +212,16 @@ export function AssistantDock() {
   const { talk } = useWorkTalk();
   const providersView = useProviders().data;
   const setup = useSetup((s) => s.view);
-  const connected = !!view && view.provider !== "none";
+  const selected = view?.ai ?? view?.defaultAi ?? providersView?.own?.jobs.notes ?? providersView?.own?.default;
+  const instance = providersView?.own?.instances.find((i) => i.id === selected?.instance);
+  const issue = instance && providersView?.devices && providersView?.checks ? providerIssue(instance, providersView.devices?.find((d) => d.id === instance.device),
+    providersView.checks?.[`${me?.username}:${instance.id}`], selected?.model) : null;
+  const connected = !!view && view.provider !== "none" && !issue;
+  useEffect(() => { useAssistant.getState().set({ connected }); }, [connected]);
   const left = setup ? setupLeft(setup) : [];
   const reminders = useReminders();
   // after the hello, an empty chat keeps the list until everything is set up or Hide is answered
-  const remind = !!setup && left.length > 0 && remindersOn(setup, reminders);
+  const remind = !!setup && !setup.first?.revision && left.length > 0 && remindersOn(setup, reminders);
   // Hide pressed: the question, then what was answered (its reply stays until the chat is next drawn)
   const [hiding, setHiding] = useState<"ask" | RemindLater | null>(null);
   const { chatBubble } = useAppearance();
@@ -232,7 +237,7 @@ export function AssistantDock() {
   }, [chatBubble]);
   const welcome = useWelcome({
     open: !collapsed || chatMode,
-    eligible: !!view && !!setup && talk !== "chat" && setupFinished(setup) && view.messages.length === 0,
+    eligible: !!view && !!setup && !setup.first?.revision && talk !== "chat" && setupFinished(setup) && view.messages.length === 0,
     connected,
     left: left.length > 0,
     user: me?.username ?? "",
@@ -252,7 +257,6 @@ export function AssistantDock() {
     if (!r.ok || read !== readNumber.current) return;
     if (landing.current.on) return void (landing.current.missed = true);
     setView(r.data);
-    useAssistant.getState().set({ connected: r.data.provider !== "none" });
     setSeenId((s) => (s === undefined ? (r.data.messages.at(-1)?.id ?? null) : s));
   }, []);
 
@@ -764,7 +768,7 @@ export function AssistantDock() {
   useEffect(() => {
     if (handed.length) addPictures(useAssistant.getState().takeImages());
   }, [handed, addPictures]);
-  const connectedNow = !!view && view.provider !== "none";
+  const connectedNow = connected;
   useEffect(() => {
     const stuck = new Set(queue.filter((q) => held.includes(q.id)).map((q) => q.chat ?? ""));
     const next = queue.find((q) => !stuck.has(q.chat ?? ""));
@@ -1308,7 +1312,7 @@ export function AssistantDock() {
   };
   /** The queued messages written in the chat on screen (one from before chats were told apart shows everywhere). */
   const shownQueue = activeDraft ? [] : queue.filter((q) => !q.chat || q.chat === view?.id);
-  const chatting = connected;
+  const chatting = !!view && view.provider !== "none";
   const empty = chatting && (!!activeDraft || leaving || !view.messages.length);
   const pending = !activeDraft && !leaving && view?.pending;
   const canNew = activeDraft ? hasDraftContent(activeDraft) : !!view?.messages.length && !leaving;
@@ -1437,7 +1441,8 @@ export function AssistantDock() {
               Processing
             </span>
           )}
-          <NoToolsNote view={view} />
+          {issue && <button type="button" className="max-w-44 truncate text-xs text-amber-500" title={issue} onClick={() => openSetupAt("agents", true)}>{issue}</button>}
+        <NoToolsNote view={view} />
           {!activeDraft && <ChatVideos messages={view?.messages} />}
           {readAloud.speaking && (
             <button type="button" onClick={stopSpeaking} className={cn(headBtn, "text-[var(--tint)] motion-safe:animate-pulse")} aria-label="Stop reading aloud" title="Stop reading">

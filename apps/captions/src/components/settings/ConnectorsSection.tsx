@@ -35,7 +35,6 @@ import { cn } from "@/lib/utils";
 import type { SearchRowId } from "./search";
 
 const n = (v?: number) => (v === undefined ? "" : v >= 10_000 ? `${Math.round(v / 1000).toLocaleString("en-US")}k` : v.toLocaleString("en-US"));
-const NO_LOGINS: Record<LoginKind, boolean> = { meta: false, google: false, tiktok: false };
 /** "@name", whether the handle was stored with its @ or without. */
 const at = (handle: string) => `@${handle.replace(/^@+/, "")}`;
 const loginOf = (p: SocialPlatform): LoginKind | undefined => PLATFORMS.find((x) => x.id === p)?.login;
@@ -229,26 +228,6 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `choose` is below the two returns this effect also stops at
   }, [params, view]);
 
-  if (compact) {
-    return (
-      <Card>
-        <ApifyKeyRow onChanged={() => void reload()} />
-        {signInItems(view?.logins ?? NO_LOGINS, view?.viaService).map((l) => (
-          <ListRow
-            key={l.id}
-            title={l.label}
-            subtitle={LOGINS.find((x) => x.id === l.id)!.gives}
-            actions={
-              <Button asChild size="sm" variant="outline">
-                <a href={loginHref(l.id, { back, projectId: projectId() })}>Sign in</a>
-              </Button>
-            }
-          />
-        ))}
-      </Card>
-    );
-  }
-
   if (!view) {
     if (pinned && !error) return null;
     return (
@@ -262,7 +241,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   }
 
   const rows = rowsOf(view);
-  if (pinned && !rows.length) return null;
+  if (!compact && pinned && !rows.length) return null;
   // the platform's sign-in (the Mac app finishes it in the computer's browser)
   const choose = async (platform: SocialPlatform) => {
     const login = loginOf(platform);
@@ -270,6 +249,18 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     waiting.current = { since: newestSignIn(view.accounts), platform };
     window.location.assign(loginHref(login, { back, projectId: projectId(), platform }));
   };
+
+  if (compact) {
+    const login = loginOf("instagram");
+    const available = login && view.logins[login] && !off.includes(login);
+    return <Card>
+      {available ? <ListRow title="Instagram" subtitle="Sign in to read your posts and numbers."
+        actions={<Button size="sm" variant="outline" disabled={!!asking} onClick={() => void choose("instagram")}>Sign in to Instagram</Button>} /> :
+        <p className="p-3 text-sm text-muted-foreground">Instagram sign-in is unavailable here. An Apify key lets you read public posts.</p>}
+      <ApifyKeyRow onChanged={() => void reload()} />
+      <ChooseAccountDialog choose={view.choose} onDone={() => void reload()} />
+    </Card>;
+  }
 
   // An account by its handle, read from its public page on the person's Apify key. Instagram's is the Analyzer's account
   // marked Mine, linked to the workspace when that workspace has no Instagram yet.

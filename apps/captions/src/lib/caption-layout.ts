@@ -68,7 +68,8 @@ function splitIntoLines(
     a = b;
   }
   const splitCost = (i: number) => {
-    const rule = lineBreakCost(words, i);
+    const pause = words[i].start - words[i - 1].end;
+    const rule = lineBreakCost(words, i) - (pause > 0.3 && words[i].timing !== "approximate" ? 1 : 0) + (i === n - 1 && n > 3 ? 1 : 0);
     if (!marked) return rule;
     return (words[i].cut === 1 ? 0 : 4) + rule * 0.5;
   };

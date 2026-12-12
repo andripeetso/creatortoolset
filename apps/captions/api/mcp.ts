@@ -25,7 +25,7 @@ import { deviceName } from "./lib/devices";
 import { dockSkills } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { myKeys } from "./my-keys";
-import { aiScope } from "./ai-complete";
+import { aiFor, aiScope } from "./ai-complete";
 import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
@@ -945,7 +945,11 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     }
     // what the tool still needs comes first: the assistant asks for it (ask_secret) or opens the page that holds it, then tries again
     const tool = a.to === "review" ? "review" : a.to === "captions" ? "captions" : a.to === "library" ? "media" : "notes";
-    const { missing } = readiness(tool, (await json<SetupView>("/api/setup")).have);
+    const { have } = await json<SetupView>("/api/setup");
+    // An explicit Notes job can use a configured route before its first check. Setup reports only verified connections.
+    if (tool === "notes" && !have.includes("ai") &&
+        !aiFor(user, "notes", "check", undefined, { workspaceId: workspaceScope.getStore()?.id }).off) have.push("ai");
+    const { missing } = readiness(tool, have);
     if (missing.length) {
       // the page each kind of need is set up on, the same ones Settings → Tools sends a person to
       const page: Record<Exclude<(typeof missing)[number]["form"], "keys">, string> = { ai: "/settings/providers", apify: "/settings/keys", library: "/library?setup=1", project: "/projects" };

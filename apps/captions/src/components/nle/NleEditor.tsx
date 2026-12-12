@@ -114,6 +114,7 @@ export interface NleSide {
 }
 
 export interface NleControl {
+  playFirstCut?: () => void;
   /** a clip from the bin laid at the playhead on V1 (or the In mark) */
   put: (d: NleDrop) => void;
   /** one or more clips laid sequentially at a lane's drop point as a single undo step; returns the frame the last clip ends at */
@@ -1058,6 +1059,13 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     return Object.keys(cur.tracks).find((k) => !cur.tracks[k]?.locked) ?? null;
   }, []);
   if (control) control.current = {
+    playFirstCut: () => {
+      const join = latest.current.hist.now.tracks.V1?.items[1]?.rec ?? 0;
+      srcT.play(false);
+      show("timeline");
+      tln.seek(Math.max(0, join / fps - 1.25));
+      tln.play(true);
+    },
     put: (d) => {
       const track = defaultDropTrack();
       if (track) lay(marked(d), { track, frame: marks[0] ?? Math.round(now() * fps) });

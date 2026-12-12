@@ -338,10 +338,10 @@ export const getWorkshopAvailability = () =>
   fetch("/api/workshop/availability").then((r) => json<{ ai: boolean; research: boolean; library: number; /** Admins only: Claude on the Mac is online. */ mac?: boolean }>(r));
 
 export const listProjects = () => fetch("/api/workshop/projects").then((r) => json<WorkshopProject[]>(r));
-export const createProject = async (fields: Partial<ProjectFields>) => {
+export const createProject = async (fields: Partial<ProjectFields>, first = false) => {
   const user = useAuth.getState().me?.username;
   const before = useWorkspace.getState().currentProjectId;
-  const p = await fetch("/api/workshop/projects", jsonInit(fields)).then((r) => json<WorkshopProject>(r));
+  const p = await fetch("/api/workshop/projects" + (first ? "?first=1" : ""), jsonInit(fields)).then((r) => json<WorkshopProject>(r));
   if (user && user === useAuth.getState().me?.username) {
     // The server has created the workspace. Keep it even if refreshing the list fails,
     // so the next setup step cannot create it again.
@@ -487,7 +487,7 @@ export const listSessions = () => {
   const qs = params.toString();
   return fetch(`/api/workshop/sessions${qs ? `?${qs}` : ""}`).then((r) => json<SessionRow[]>(r));
 };
-export const createSession = (input: { title?: string; query?: string; projectId?: string; sourceIds?: string[]; notes?: string } = {}) =>
+export const createSession = (input: { firstAttempt?: string; title?: string; query?: string; projectId?: string; sourceIds?: string[]; notes?: string } = {}) =>
   fetch("/api/workshop/sessions", jsonInit({ ...input, ...projectBody(input.projectId) })).then((r) => json<SessionRecord>(r));
 export const getSession = (id: string) =>
   fetch(`/api/workshop/sessions/${id}`).then((r) => json<SessionRecord>(r));

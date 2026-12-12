@@ -1,272 +1,331 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Browser, BrowserContext, Page } from "playwright-chromium";
 
-// The browser smoke run for first-run setup. It starts the app's own Vite server in this process and runs one
-// headless Chrome, as the Mac app's window would be. It walks the two screens (Connect your AI, What do you make?)
-// the way a new person does, for every saved way of working, and checks what must hold: nothing on a phone,
-// closing early keeps it unfinished, one project is made, no folder scan, no key to type. The tests share one data
-// folder and run in order: the first ones need an account that has not finished. Alone:
-//   SETUP_E2E=1 CT_SCRATCH_DIR=<a scratch folder on a big disk> pnpm -s exec vitest run api/setup-ui.e2e.test.ts
-// Everything it writes lives under CT_SCRATCH_DIR and is removed at the end.
-// Not part of the server typecheck (tsconfig.server.json excludes it): the browser types are not in this workspace.
-
+// Build first. SETUP_E2E=1 CT_SCRATCH_DIR=<external scratch> CHROME_PATH=<chromium> vitest run api/setup-ui.e2e.test.ts
+// Exercise the real bundled server, persistence, media pipeline and a simulated Mac account bridge.
 const enabled = process.env.SETUP_E2E === "1";
-type Any = any;
-let dir = "";
-let base = "";
-let server: Any = null;
-let browser: Any = null;
+const secret = randomUUID();
+let dir = "", baseURL = "";
+let app: ChildProcess | undefined;
+let browser: Browser, context: BrowserContext;
+let page: Page;
+// A playable but unchanged source is also an export failure. Check the length,
+// a visible edit and audible samples on clips that have sound.
+function checkOutput(source: string, out: string, sound: boolean, at = 1) {
+  const duration = (file: string) => Number(execFileSync("ffprobe", [
+    "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file,
+  ], { encoding: "utf8" }));
+  expect(Math.abs(duration(out) - duration(source))).toBeLessThan(0.25);
+  execFileSync("ffmpeg", ["-v", "error", "-xerror", "-i", out, "-f", "null", "-"]);
+  const pixels = (file: string) => execFileSync("ffmpeg", [
+    "-v", "error", "-ss", String(at), "-i", file, "-an", "-vf", "scale=270:480,format=gray", "-frames:v", "1", "-f", "rawvideo", "-",
+  ]);
+  const before = pixels(source);
+  const after = pixels(out);
+  expect(after.length).toBe(270 * 480);
+  expect(after.filter((p, i) => Math.abs(p - before[i]) > 60).length).toBeGreaterThan(80);
+  if (sound) {
+    const audio = execFileSync("ffmpeg", ["-v", "error", "-i", out, "-vn", "-ac", "1", "-ar", "8000", "-f", "u8", "-"]);
+    expect(audio.some((v) => Math.abs(v - 128) > 2)).toBe(true);
+  }
+}
+const button = (name: string) => page.getByRole("button", { name, exact: true });
+const go = async (url: string) => { await page.goto(url, { waitUntil: "domcontentloaded" }); };
+const logIn = async (ctx: BrowserContext) => {
+  const login = await ctx.request.post("/api/auth/login", { data: { username: "admin", password: secret } });
+  expect(login.ok()).toBe(true);
+};
+const current = async () => (await (await context.request.get("/api/setup")).json()).first;
 
 beforeAll(async () => {
   if (!enabled) return;
   const scratch = process.env.CT_SCRATCH_DIR;
-  if (!scratch) throw new Error("Set CT_SCRATCH_DIR to a folder on the external disk");
-  mkdirSync(scratch, { recursive: true });
-  dir = mkdtempSync(path.join(scratch, "setup-ui-"));
-  process.env.DATA_DIR = path.join(dir, "data");
-  mkdirSync(process.env.DATA_DIR, { recursive: true });
-  delete process.env.APP_SECRET; // every request is the local account, an admin
-
-  const { createServer } = await import("vite");
-  // a port nobody holds: the config's strictPort makes "0" mean the default one, which another run on this machine may have
-  const { createServer: listener } = await import("node:net");
-  const port = await new Promise<number>((done) => {
-    const s = listener().listen(0, "127.0.0.1", () => {
-      const free = (s.address() as { port: number }).port;
-      s.close(() => done(free));
-    });
+  if (!scratch) throw new Error("Set CT_SCRATCH_DIR on the external drive.");
+  dir = mkdtempSync(path.join(scratch, "video-"));
+  const listener = createServer().listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const port = (listener.address() as { port: number }).port;
+  await new Promise<void>((resolve) => listener.close(() => resolve()));
+  baseURL = "http://127.0.0.1:" + port;
+  const env = { ...process.env, TMPDIR: scratch, HOME: dir, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir };
+  app = spawn(process.execPath, ["dist/boot.js"], { stdio: ["pipe", "pipe", "pipe"], env: {
+    ...env, HOST: "127.0.0.1", PORT: String(port), DATA_DIR: path.join(dir, "data"), CT_SERVER: "mac",
+    CT_LOCAL: "1", APP_SECRET: secret, NODE_ENV: "production", PACK_CATALOG_URL: "", CT_EXIT_WITH_PARENT: "1",
+  } });
+  app.stderr!.resume();
+  await new Promise<void>((resolve, reject) => {
+    app!.stdout!.on("data", (chunk) => { if (String(chunk).includes("Server running on")) resolve(); });
+    app!.once("exit", (code) => reject(new Error("Test server stopped " + code)));
   });
-  server = await createServer({ configFile: path.resolve(import.meta.dirname, "../vite.config.ts"), server: { port, host: "127.0.0.1" }, logLevel: "error" });
-  await server.listen();
-  base = server.resolvedUrls?.local?.[0] ?? `http://127.0.0.1:${server.config.server.port}/`;
   const { chromium } = await import("playwright-chromium");
-  browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH, headless: true } : { channel: "chrome", headless: true });
-}, 120_000);
+  browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH, env });
+  context = await browser.newContext({ baseURL, viewport: { width: 1160, height: 740 }, reducedMotion: "reduce",
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)" });
+  await logIn(context);
+  const { device } = await (await context.request.post("/api/devices", { data: { name: "Test Mac", version: "0.99.0", machineId: randomUUID() } })).json();
+  await context.addInitScript((id) => {
+    Object.assign(window, { webkit: { messageHandlers: {
+      thisMac: { postMessage: async () => ({ paired: true, aiOn: false, device: id }) },
+      account: { postMessage: async () => ({ state: "signedOut", providers: "google,apple,github" }) },
+    } } });
+    Object.defineProperty(window, "showSaveFilePicker", { value: undefined });
+  }, device.id);
+  page = await context.newPage();
+  page.setDefaultTimeout(12_000);
+  page.on("pageerror", (e) => console.error(e.message));
+}, 60_000);
 
 afterAll(async () => {
   if (!enabled) return;
   await browser?.close();
-  await server?.close();
+  if (app?.exitCode === null) {
+    const stopped = once(app, "exit");
+    const timer = setTimeout(() => app?.kill("SIGKILL"), 3500);
+    app.stdin?.end();
+    await stopped;
+    clearTimeout(timer);
+  }
   if (dir) rmSync(dir, { recursive: true, force: true });
-});
+}, 15_000);
 
-// Screenshots go to SHOT_DIR when it is set (the Playwright run on the test machine copies them back).
-const shots = process.env.SHOT_DIR;
-async function shot(page: Any, name: string) {
-  if (!shots) return;
-  mkdirSync(shots, { recursive: true });
-  await page.waitForTimeout(400); // the step's fade-in
-  await page.screenshot({ path: path.join(shots, `${name}.png`) });
-}
+describe.skipIf(!enabled).sequential("first video", () => {
+  it("leaves a direct project link alone", async () => {
+    await go("/captions?view=projects");
+    await page.getByText("Caption Studio").first().waitFor();
+    expect(await page.getByText("Make your first video").count()).toBe(0);
+  }, 30_000);
 
-const DESKTOP = { width: 1440, height: 900 };
-// Small windows (a Mac window that is not full screen): the dialog must still show a whole step, never a thin strip
-const SMALL = { w1024x640: { width: 1024, height: 640 }, w800x600: { width: 800, height: 600 } } as const;
+  it("edits the bundled sample, saves a playable file with sound, then resumes the same project", async () => {
+    await go("/");
+    await page.getByText("Make your first video").waitFor();
+    await page.getByRole("button", { name: /Try a sample/ }).click();
+    await button("Play from first caption").click();
+    await button("Highlight").click();
+    await button("Compare original").click();
+    await button("Show edit").click();
+    await button("Check the words").click();
+    const line = page.getByLabel("Caption 1", { exact: true });
+    await line.fill("Before sunrise.");
+    await line.press("Enter");
+    await button("Undo").click();
+    expect(await line.inputValue()).toContain("Just");
+    await line.fill("Before sunrise.");
+    await line.press("Enter");
+    const first = await current();
+    expect(first.task).toMatchObject({ kind: "captions", sample: true });
+    await button("Export MP4").click();
+    const pending = page.waitForEvent("download", { timeout: 60_000 });
+    await button("Export on this computer").click();
+    const video = path.join(dir, "out.mp4");
+    await (await pending).saveAs(video);
+    const inspect = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", video], { encoding: "utf8" }));
+    expect(inspect.streams).toEqual(expect.arrayContaining([expect.objectContaining({ width: 540, height: 960, codec_name: "h264" }), expect.objectContaining({ codec_type: "audio" })]));
+    // Removing “Just” keeps “before” at its original time (1.07 s). Check inside that word.
+    checkOutput("public/Dawn.mp4", video, true, 1.5);
+    await button("Keep editing").click();
+    await page.reload();
+    await go("/");
+    await button("Continue editing Dawn").click();
+    await button("Check the words").click();
+    expect(await line.inputValue()).toBe("Before sunrise.");
+    expect((await current()).task.id).toBe(first.task.id);
+    await button("Play from first caption").click();
+    await button("Pause").waitFor();
+    const projects = await (await context.request.get("/api/workshop/projects")).json();
+    expect(projects).toHaveLength(1);
+    const stale = await context.request.put("/api/setup", { data: { first: { ...first, revision: 0, task: null } } });
+    expect(stale.status()).toBe(409);
+  }, 100_000);
 
-const url = (p: string) => new URL(p, base).toString();
-const saved = () => {
-  try {
-    return JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "setup", "local.json"), "utf-8"));
-  } catch {
-    return {}; // nothing saved yet
-  }
-};
-
-/** A page in its own browser context. The folder scan walks every drive of the machine: it is answered here, and counted. */
-async function open(context: Any = { viewport: DESKTOP }) {
-  const ctx = await browser.newContext(context);
-  const page = await ctx.newPage();
-  const errors: string[] = [];
-  const scans: string[] = [];
-  page.on("pageerror", (e: Error) => errors.push(e.message));
-  await page.route("**/api/setup/folders/scan*", (route: Any) => {
-    scans.push(route.request().url());
-    return route.fulfill({ json: {} });
-  });
-  const get = async (p: string) => (await page.request.get(url(p))).json();
-  return { page, dialog: page.getByRole("dialog"), errors, scans, get, close: () => ctx.close() };
-}
-
-/** Waits for a screen: its title and its place in the count. */
-async function screen(dialog: Any, title: string, count: string | null) {
-  await dialog.getByRole("heading", { name: title }).waitFor({ timeout: 60_000 });
-  if (count) await dialog.getByText(count, { exact: true }).waitFor();
-  else expect(await dialog.getByText(/^\d of 2$/).count()).toBe(0);
-}
-
-/** Nothing on a setup screen asks for a key or a password, and nothing reads like a line to paste into a terminal. */
-async function plain(dialog: Any) {
-  expect(await dialog.locator('input[type="password"]').count()).toBe(0);
-  expect(await dialog.getByPlaceholder(/key|password|sk-/i).count()).toBe(0);
-  // what is on screen, and what a folded Details holds too
-  for (const text of [await dialog.innerText(), await dialog.evaluate((el: Any) => el.textContent)] as string[]) {
-    expect(text).not.toMatch(/api key|password/i);
-    expect(text).not.toMatch(/(^|\s|>)(\$|npx|npm|curl|brew|sudo|pip) \S/m);
-  }
-}
-
-/** Leaves "Connect your AI": Continue when an AI is connected, else the one button is Skip for now. */
-async function pastAi(dialog: Any) {
-  await dialog.getByText(/Looking for your AI/).waitFor({ state: "hidden", timeout: 30_000 }).catch(() => {});
-  const go = dialog.getByRole("button", { name: "Continue", exact: true });
-  const skip = dialog.getByRole("button", { name: "Skip" });
-  expect((await go.count()) + (await skip.count())).toBe(1);
-  await ((await skip.count()) ? skip : go).click();
-}
-
-describe.skipIf(!enabled)("first-run setup in the browser", () => {
-  it("on a phone: no setup, only the way to the computer", async () => {
-    const { page, dialog, close } = await open({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
-    await page.addInitScript(() => {
-      const real = window.matchMedia.bind(window);
-      window.matchMedia = (q: string) => (q === "(pointer: coarse)" ? ({ ...real(q), matches: true } as MediaQueryList) : real(q));
+  it("only confirms an export after the Mac has closed the file, and keeps the edit through cancel and retry", async () => {
+    await go("/");
+    await button("Continue editing Dawn").click();
+    await button("Play from first caption").waitFor();
+    await page.evaluate(() => {
+      const root = document.documentElement.dataset;
+      root.macSaveAs = "1";
+      root.macExportSave = "1";
+      let asks = 0;
+      const ops: string[] = [];
+      const handlers = (window as any).webkit.messageHandlers;
+      handlers.window = { postMessage: (m: string) => {
+        if (m.startsWith("record-save-place:")) window.dispatchEvent(new CustomEvent("mac-save-as", { detail: { ok: ++asks > 1 } }));
+      }};
+      handlers.exportSave = { postMessage: async ({ op, id }: { op: string; id?: string }) => {
+        ops.push(op);
+        root.testOps = ops.join(" ");
+        if (op === "open") return { id: "save-" + asks };
+        if (id !== "save-" + asks) throw new Error("Stale write");
+        if (op === "write" && asks === 2) return { error: "No space left" };
+        return op === "close" ? { path: "Chosen name.mp4" } : { ok: true };
+      }};
     });
-    await page.goto(url("/"));
-    await page.getByText("Set up Creator Toolset on a computer, then add this phone from there.").waitFor({ timeout: 60_000 });
-    expect(await page.getByRole("button", { name: "Share download link" }).count()).toBe(1);
-    expect(await page.getByText("Finish setup").count()).toBe(0);
-    expect(await dialog.count()).toBe(0);
-    await shot(page, "phone-home");
-    // a link to the last screen opens nothing either, and so does not mark the account as set up
-    await page.goto(url("/m?setup=try"));
-    await page.getByText("Set up Creator Toolset on a computer, then add this phone from there.").waitFor();
-    await page.waitForTimeout(1500);
-    expect(await dialog.count()).toBe(0);
-    expect(saved().done).not.toBe(true);
-    await close();
-  }, 180_000);
+    await button("Export MP4").click();
+    await button("Export on this computer").click();
+    await button("Export on this computer").click({ timeout: 30_000 });
+    await page.getByText("No space left").waitFor({ timeout: 30_000 });
+    expect(await page.getByText("Video saved").count()).toBe(0);
+    await button("Retry").click();
+    await page.getByText("Chosen name.mp4").waitFor({ timeout: 30_000 });
+    expect(await page.locator("html").getAttribute("data-test-ops")).toMatch(/^open write abort open (write )+close$/);
+    await button("Keep editing").click();
+  }, 110_000);
 
-  it("first run: closing early keeps it unfinished, Home reopens where she left, one project is made, Done lands on Home", async () => {
-    const { page, dialog, errors, scans, get, close } = await open();
-    await page.goto(url("/"));
-    // it opens by itself for a new account, on the first of three screens
-    await screen(dialog, "Connect your AI", "1 of 2");
-    await dialog.getByText(/Looking for your AI/).waitFor({ state: "hidden", timeout: 30_000 }).catch(() => {});
-    await plain(dialog);
-    await shot(page, "1-ai");
+  it("offers a title for a video without a sound track", async () => {
+    const video = path.join(dir, "silent.mp4");
+    execFileSync("ffmpeg", ["-loglevel", "error", "-i", "public/Dawn.mp4", "-an", "-c:v", "copy", video]);
+    await go("/?setup=start");
+    await page.getByLabel("Video files").setInputFiles(video);
+    await page.getByText("This video has no audio track.").waitFor();
+    await button("Add a title").click();
+    await page.locator("textarea:focus").fill("Daybreak");
+    await page.getByText("Full clip", { exact: false }).first().click();
+    expect(await button("Export MP4").isEnabled()).toBe(true);
+    await button("Export MP4").click();
+    await button("Cancel").click();
+    expect(await button("Export MP4").isEnabled()).toBe(true);
+    await button("Export MP4").click();
+    const download = page.waitForEvent("download");
+    await button("Export on this computer").click();
+    const out = path.join(dir, "titled.mp4");
+    await (await download).saveAs(out);
+    checkOutput(video, out, false);
+    await button("Keep editing").click();
+  }, 30_000);
 
-    // the X: not done, and Home has the way back to the same screen
-    await dialog.getByRole("button", { name: "Close" }).first().click();
-    await dialog.waitFor({ state: "hidden" });
-    expect(saved().done).not.toBe(true);
-    await page.getByRole("button", { name: /Finish setup/ }).click();
-    await screen(dialog, "Connect your AI", "1 of 2");
+  it("orders two clips and opens one manual edit without a provider", async () => {
+    await go("/?setup=start");
+    const second = path.join(dir, "second.mp4");
+    execFileSync("ffmpeg", ["-loglevel", "error", "-i", "public/Dawn.mp4", "-t", "3", "-vf", "scale=270:480,pad=854:480:292:0", "-c:v", "libx264", "-c:a", "copy", second]);
+    await page.getByLabel("Video files").setInputFiles(["public/Dawn.mp4", second]);
+    await button("Move up second.mp4").click();
+    expect(await page.getByRole("listitem").first().innerText()).toContain("second.mp4");
+    await page.getByText(/The whole picture fits/).waitFor();
+    expect(await page.getByRole("combobox", { name: "Frame" }).inputValue()).toBe("wide");
+    await button("Open in Editor").click();
+    await Promise.race([page.waitForURL(/\/editor\/[^/]+\/v1/), page.getByRole("alert").first().waitFor()]);
+    const error = await page.getByRole("alert").allTextContents();
+    expect(page.url(), error.join(" ")).toContain("/v1");
+    const first = await current();
+    expect(first.task).toMatchObject({ kind: "edit", draft: "v1" });
+    await button("Play first cut").click();
+    const data = await (await context.request.get("/api/editor/" + first.task.id + "/drafts/v1")).json();
+    expect(data.timeline.width).toBeGreaterThan(data.timeline.height);
+    expect(data.timeline.tracks.V1.items).toHaveLength(2);
+    expect(data.timeline.tracks.A1.items).toHaveLength(2);
+    expect(data.timeline.tracks.V1.items[0].len).toBeLessThan(data.timeline.tracks.V1.items[1].len);
+    await go("/");
+    await button("Continue your edit").click();
+    await page.waitForURL("**/editor/" + first.task.id + "/v1?first=1");
+  }, 40_000);
 
-    // nothing under the AI rows: no box, no link
-    expect(await dialog.getByRole("checkbox").count()).toBe(0);
+  it("creates a writing project without requiring AI", async () => {
+    await go("/?setup=start");
+    await button("Start another way").click();
+    await button("Write a script").click();
+    await page.waitForURL(/\/workshop\/sessions\//);
+    expect((await current()).task.kind).toBe("write");
+    await button("Use this script").waitFor();
+    expect(await button("Open setup checklist").count()).toBe(0);
+  }, 30_000);
 
-    await pastAi(dialog);
-    await screen(dialog, "What do you make?", "2 of 2");
-    await dialog.getByRole("checkbox", { name: /Short videos/ }).check();
-    await plain(dialog);
-    await shot(page, "2-make");
+  it.skipIf(!process.env.SPOKEN_CLIP)("edits a spoken clip while keeping the original playable", async () => {
+    await go("/?setup=start");
+    await page.getByLabel("Video files").setInputFiles(process.env.SPOKEN_CLIP!);
+    await button("Play").click().catch(async (error) => {
+      throw new Error((await page.locator("body").innerText()).slice(-900), { cause: error });
+    });
+    await button("Pause").waitFor();
+    await button("Play from first caption").click({ timeout: 120_000 });
+    await button("Check the words").click();
+    const line = page.getByLabel("Caption 1", { exact: true });
+    expect(await line.inputValue()).toMatch(/today/i);
+    await line.fill("Today we are making");
+    await line.press("Enter");
+    await button("Export MP4").click();
+    const pending = page.waitForEvent("download", { timeout: 60_000 });
+    await button("Export on this computer").click();
+    const out = path.join(dir, "speech.mp4");
+    await (await pending).saveAs(out);
+    checkOutput(process.env.SPOKEN_CLIP!, out, true);
+    await go("/");
+    await button("Continue your video").click();
+    await button("Check the words").click();
+    expect(await line.inputValue()).toBe("Today we are making");
+  }, 190_000);
 
-    // Not now in the footer: still not done, and it reopens here
-    await dialog.getByRole("button", { name: "Close" }).last().click();
-    await dialog.waitFor({ state: "hidden" });
-    expect(saved().done).not.toBe(true);
-    await page.getByRole("button", { name: /Finish setup/ }).click();
-    await screen(dialog, "What do you make?", "2 of 2");
+  it("remembers Explore Home and respects a close during a delayed save", async () => {
+    await go("/?setup=start");
+    await button("Explore Home").click();
+    await button("Make a video").waitFor();
+    await page.reload();
+    await button("Make a video").click();
+    let release!: () => void;
+    let started!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const saving = new Promise<void>((resolve) => { started = resolve; });
+    await page.route("**/api/setup", async (route) => {
+      if (route.request().method() === "PUT") { started(); await held; }
+      await route.continue();
+    });
+    await page.getByRole("button", { name: /Try a sample/ }).click();
+    await saving;
+    await page.keyboard.press("Escape");
+    release();
+    await page.waitForURL(baseURL + "/");
+    await page.unrouteAll({ behavior: "wait" });
+    await button("Make a video").waitFor();
+    expect(page.url()).toBe(baseURL + "/");
+  }, 30_000);
 
-    // Back keeps the answer, even after something else was saved on the screen before
-    await dialog.getByRole("button", { name: "Back" }).click();
-    await screen(dialog, "Connect your AI", "1 of 2");
-    await pastAi(dialog);
-    await screen(dialog, "What do you make?", "2 of 2");
-    expect(await dialog.getByRole("checkbox", { name: /Short videos/ }).isChecked()).toBe(true);
+  it("returns from social setup to the same idea search without a second checklist", async () => {
+    await go("/?setup=start");
+    await button("Start another way").click();
+    await button("Find ideas").click();
+    await button("Connect Instagram").click().catch(async (error) => {
+      throw new Error(page.url() + " " + (await page.locator("body").innerText()).slice(0, 550), { cause: error });
+    });
+    await page.getByText("Connect your social accounts", { exact: true }).first().waitFor();
+    expect((await current()).task.kind).toBe("ideas");
+    await page.getByRole("dialog").getByRole("button", { name: "Done", exact: true }).click();
+    await page.waitForURL(/analyzer\?first=1$/);
+    await button("Connect Instagram").waitFor();
+  }, 30_000);
 
-    // Done makes the first project, with no form (named after the one thing picked), ends setup and lands on Home:
-    // nothing to do is asked of her
-    expect(await get("/api/workshop/projects")).toHaveLength(0);
-    await dialog.getByRole("button", { name: "Done", exact: true }).click();
-    await dialog.waitFor({ state: "hidden" });
-    expect(new URL(page.url()).pathname).toBe("/");
-    expect((await get("/api/workshop/projects")).map((p: Any) => p.name)).toEqual(["Short videos"]);
-    await expect.poll(() => saved().done).toBe(true);
-    expect(await page.getByText(/Try it|Drop a video/).count()).toBe(0);
-    expect(errors).toEqual([]);
-    expect(scans).toEqual([]);
-    await close();
-  }, 240_000);
+  it("returns to the phone source from Home and allows switching to a local clip", async () => {
+    await go("/?setup=start");
+    await button("Start another way").click();
+    await button("From my phone").click();
+    await button("Choose another source").waitFor();
+    expect((await current()).task.kind).toBe("connect");
+    await page.getByRole("dialog").getByRole("button", { name: "Done", exact: true }).click();
+    await button("From my phone").click();
+    await button("Choose another source").click();
+    await page.getByLabel("Video files").waitFor({ state: "attached" });
+  }, 30_000);
 
-  for (const talk of ["app", "chat", "both"] as const) {
-    it(`saved way of working "${talk}": the same two screens, then Home`, async () => {
-      const { page, dialog, errors, scans, get, close } = await open();
-      await page.request.put(url("/api/work-prefs"), { data: { talk } });
-      await page.goto(url("/?setup=start"));
-      await screen(dialog, "Connect your AI", "1 of 2");
-      await pastAi(dialog);
-      await screen(dialog, "What do you make?", "2 of 2");
-      await plain(dialog);
-      await dialog.getByRole("button", { name: "Done", exact: true }).click();
-      await dialog.waitFor({ state: "hidden" });
-      expect(new URL(page.url()).pathname).toBe("/");
-      expect(await get("/api/workshop/projects")).toHaveLength(1); // the account has one: none is made
-      expect(errors).toEqual([]);
-      expect(scans).toEqual([]);
-      await close();
-    }, 180_000);
-  }
+  it("protects preference changes from a second window with a stale copy", async () => {
+    const url = "/api/work-prefs";
+    const start = await context.request.get(url);
+    const headers = { "If-Match": start.headers().etag };
+    expect((await context.request.put(url, { headers, data: { job: "write" } })).ok()).toBe(true);
+    expect((await context.request.put(url, { headers, data: { job: "edit" } })).status()).toBe(412);
+    expect((await (await context.request.get(url)).json()).job).toBe("write");
+  });
 
-  it("old links land on the screen they now belong to", async () => {
-    const { page, dialog, close } = await open();
-    for (const [id, title, count] of [["done", "What do you make?", "2 of 2"], ["try", "What do you make?", "2 of 2"], ["project", "What do you make?", "2 of 2"], ["ai", "Connect your AI", "1 of 2"]] as const) {
-      await page.goto(url(`/?setup=${id}`));
-      await screen(dialog, title, count);
-    }
-    await close();
-  }, 120_000);
-
-  it("the screens off the path open alone and close with Done", async () => {
-    const { page, dialog, scans, close } = await open();
-    // from a link: the join form opens alone
-    await page.goto(url("/?setup=connect"));
-    await screen(dialog, "Connect your computers", null);
-    expect(await dialog.getByRole("button", { name: /^(Back|Continue)$/ }).count()).toBe(0);
-    // a pasted link that is not another server's link is refused on this server before anything is fetched
-    await dialog.getByRole("button", { name: "Add another computer" }).click();
-    await dialog.getByLabel(/paste the link it shows here/).fill("https://studio.example.com/api/devices");
-    await dialog.getByRole("button", { name: "Join" }).click();
-    await dialog.getByText("That isn't a sign-in link from another server").waitFor();
-    await shot(page, "side-connect-refused");
-    await dialog.getByRole("button", { name: "Done" }).click();
-    await dialog.waitFor({ state: "hidden" });
-
-    // the same for the way of working
-    await page.goto(url("/?setup=how"));
-    await screen(dialog, "How do you work best?", null);
-    expect(await dialog.getByRole("radio").count()).toBe(3);
-    await dialog.getByRole("button", { name: "Done" }).click();
-    await dialog.waitFor({ state: "hidden" });
-    expect(scans).toEqual([]);
-    await close();
-  }, 120_000);
-
-  for (const size of Object.keys(SMALL) as Array<keyof typeof SMALL>) {
-    it(`small window (${size}): each screen fits, with a body to use`, async () => {
-      const { page, dialog, close } = await open({ viewport: SMALL[size] });
-      await page.goto(url("/?setup=agents"));
-      const fits = async (name: string) => {
-        expect((await dialog.boundingBox())!.height).toBeLessThanOrEqual(SMALL[size].height);
-        expect((await dialog.locator("header + div").boundingBox())!.height).toBeGreaterThan(200); // never a thin strip
-        await shot(page, `small-${size}-${name}`);
-      };
-      await screen(dialog, "Connect your AI", "1 of 2");
-      await fits("1-ai");
-      await pastAi(dialog);
-      await screen(dialog, "What do you make?", "2 of 2");
-      await fits("2-make");
-      await close();
-    }, 120_000);
-  }
-
-  it("after setup: a reload shows Home, with no setup dialog and no card", async () => {
-    const { page, dialog, close } = await open({ viewport: { width: 1280, height: 800 } });
-    await page.goto(url("/"));
-    await page.waitForTimeout(1500);
-    expect(await dialog.count()).toBe(0);
-    expect(await page.getByText("Finish setup").count()).toBe(0);
-    await close();
-  }, 60_000);
+  it("keeps a signed-in plain browser view-only", async () => {
+    const plain = await browser.newContext({ baseURL });
+    await logIn(plain);
+    const viewer = await plain.newPage();
+    await viewer.goto("/?setup=start");
+    await viewer.waitForLoadState("domcontentloaded");
+    expect(await viewer.getByText("Make your first video").count()).toBe(0);
+    await plain.close();
+  });
 });

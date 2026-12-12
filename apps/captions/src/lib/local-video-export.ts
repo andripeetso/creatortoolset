@@ -39,6 +39,8 @@ export interface LocalVideoExportOptions {
   spec: CaptionRenderSpec;
   fps: number;
   onProgress?: (progress: number) => void;
+  save?: (video: Blob) => Promise<void>;
+  signal?: AbortSignal;
 }
 
 export async function canExportCaptionedVideoLocal(
@@ -411,7 +413,7 @@ export async function exportCaptionedVideoLocal(
   let writable: FileSystemWritableFileStream | null = null;
   let bufferTarget: BufferTarget | null = null;
   let target: StreamTarget | BufferTarget;
-  if (picker) {
+  if (picker && !options.save) {
     const handle = await picker({
       suggestedName: options.filename,
       types: [
@@ -496,10 +498,19 @@ export async function exportCaptionedVideoLocal(
       );
     }
     conversion.onProgress = (progress) => onProgress?.(progress);
-    await conversion.execute();
+    const cancel = () => { void conversion.cancel().catch(() => {}); };
+    options.signal?.throwIfAborted();
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      await conversion.execute();
+    } finally {
+      options.signal?.removeEventListener("abort", cancel);
+    }
+    options.signal?.throwIfAborted();
     onProgress?.(1);
     if (bufferTarget?.buffer) {
-      downloadBuffer(bufferTarget.buffer, options.filename);
+      if (options.save) await options.save(new Blob([bufferTarget.buffer], { type: "video/mp4" }));
+      else downloadBuffer(bufferTarget.buffer, options.filename);
     }
   } catch (error) {
     if (writable && "abort" in writable) {

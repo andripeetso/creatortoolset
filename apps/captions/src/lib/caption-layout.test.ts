@@ -222,3 +222,16 @@ describe("how long a caption stays up", () => {
     expect(tight[0].end).toBeCloseTo(1.399);
   });
 });
+
+it("keeps a short noun phrase, a name and a negation together without rewriting words", () => {
+  for (const [text, width, expected] of [
+    ["Today we are making a short video", 19, ["Today we are making", "a short video"]],
+    ["We went to Tiny Acrobatics", 16, ["We went to", "Tiny Acrobatics"]],
+    ["I will not forget this", 15, ["I will", "not forget this"]],
+  ] as const) {
+    const transcript = words(text);
+    const lines = sliceLines(transcript, lineCountsFor(transcript, width));
+    expect(lines.map((line) => line.map((w) => w.text).join(" "))).toEqual(expected);
+    expect(lines.flat()).toEqual(transcript);
+  }
+});

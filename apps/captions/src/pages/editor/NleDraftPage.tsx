@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { AlertCircle, ChevronRight, Loader2, MoreHorizontal, Save, Upload } from "lucide-react";
 import { hasLocalSources, isLocalSource, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
@@ -106,6 +106,7 @@ const TIMELINE_FORMATS: [TimelineFormat, string][] = [
 export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const editable = canChange(useMe(), "editor");
   const navigate = useNavigate();
+  const [params] = useSearchParams();
   const edit = useCachedLoad<Edit>(`/api/editor/${id}`, () => getEdit(id));
   const e = edit.data;
   const nativeCapable = hasNativeEditor();
@@ -800,6 +801,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           )}
         </>
       ) : title}>
+        {editable && params.has("first") && !inNativeMode && initial && (
+          <Button type="button" size="sm" onClick={() => control.current?.playFirstCut?.()}>Play first cut</Button>
+        )}
         {editable && localCount > 0 && (
           <Button
             type="button"

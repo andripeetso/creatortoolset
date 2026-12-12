@@ -1358,6 +1358,13 @@ export default function WorkshopSessionPage() {
         </span>
         }
       >
+        {session && !readOnly && searchParams.has("first") && activeDoc && activeDoc.kind !== "notes" && canChange(me, "captions") && (
+          <button type="button" className="rounded-md bg-violet-600 px-3 py-1.5 text-sm text-white" onClick={async () => {
+            const script = activeDoc.blocks.map((b) => b.text.trim()).filter(Boolean).join("\n\n");
+            await flushBlocks();
+            navigate("/?setup=start", { state: { script } });
+          }}>Use this script</button>
+        )}
         {session ? <SessionPosted postings={postingsOfSession(session)} status={session.status} onChange={setPosted} readOnly={readOnly} /> : null}
         {session && !readOnly ? (
           <AddFinalButton

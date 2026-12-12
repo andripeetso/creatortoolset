@@ -165,7 +165,7 @@ export interface Need {
 export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   instagram: [
     { what: "A workspace", anyOf: ["project"], form: "project" },
-    { what: "An Apify key", anyOf: ["apify", "instagram"], form: "apify" },
+    { what: "An Instagram sign-in or an Apify key", anyOf: ["apify", "instagram"], form: "apify" },
     { what: "An AI provider: reads posts and slides", anyOf: ["ai"], form: "ai", optional: true },
     // a post's sound is never written by the server's own small model (api/instagram.ts: wavBlock): a model the person
     // downloaded to a computer, or a key
@@ -253,7 +253,7 @@ export function needAction(need: Pick<Need, "what" | "form">): { title: string; 
       return { title: "Set up the Media Library", button: "Set up" };
     case "apify":
       // met by the person's own sign-in, or by an Apify key: the sign-in is the one to ask for
-      return { title: "Connect Instagram", button: "Connect", line: "A sign-in lets the app read your posts and numbers." };
+      return { title: "Connect Instagram", button: "Connect", line: "Sign in for your posts and numbers, or use an Apify key for public posts." };
     case "project":
       return { title: "Create a workspace", button: "Create" };
     case "keys":
@@ -293,6 +293,7 @@ export const usesAi = (t: Tool) => TOOL_NEEDS[t].some((n) => n.form === "ai");
 
 /** GET /api/setup (api/setup.ts): the tools a person ticked, their plan, whether setup is done, what they have. */
 export interface SetupView {
+  first?: import("./first-task").FirstBookmark;
   /** null = never asked. Only what the tools, the needs-setup text and the setup window read; Home reads `hidden`. */
   tools: Tool[] | null;
   /** Home tiles switched off under Settings → Tools. Empty = Home shows every one. */

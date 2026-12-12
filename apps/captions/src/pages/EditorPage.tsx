@@ -582,6 +582,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [libId, setLibId] = useState("");
   const [folders, setFolders] = useState<Collection[]>([]);
+  const first = new URLSearchParams(useLocation().search).has("first");
   const [folder, setFolder] = useState(start?.folder ?? "");
   const [q, setQ] = useState("");
   const [term, setTerm] = useState("");
@@ -779,9 +780,13 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
     setError(null);
     try {
       const sources = filmed && picked.size ? [...picked.keys()] : undefined;
-      const made = await createEmpty({ name: name.trim() || undefined, ...(sources ? { sources } : {}) });
+      const made = await createEmpty({ name: name.trim() || undefined, ...(sources ? { sources, ...(first ? { complete: true } : {}) } : {}) });
       if (made.skipped) toast(made.skipped === 1 ? "1 clip not added" : `${made.skipped} clips not added`);
-      navigate(`/editor/${made.id}/${made.draft}`);
+      if (first) {
+        const { rememberEdit } = await import("@/lib/first-video");
+        await rememberEdit(made).catch(() => toast("Edit saved. Home didn’t update."));
+      }
+      navigate(`/editor/${made.id}/${made.draft}` + (first ? "?first=1" : ""));
     } catch (e) {
       setError(message(e));
       setBusy(false);
@@ -791,7 +796,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-h-[90vh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-2xl">
-        {styles && !styles.styles.length && !styles.asked && onStyles && !dropped?.length && !start?.pick?.length ? (
+        {!first && styles && !styles.styles.length && !styles.asked && onStyles && !dropped?.length && !start?.pick?.length ? (
           <>
             <DialogTitle className="sr-only">New project</DialogTitle>
             <FirstWay onDone={onStyles} />
@@ -801,11 +806,12 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           className="flex min-w-0 flex-col gap-4"
           onSubmit={(e) => {
             e.preventDefault();
-            void create();
+            if (first) void empty();
+            else void create();
           }}
         >
           <div>
-            <DialogTitle className="text-base">New project</DialogTitle>
+            <DialogTitle className="text-base">{first ? "Choose clips in order" : "New project"}</DialogTitle>
             <DialogDescription className={cn("text-xs text-zinc-500", from === "footage" && "sr-only")}>
               {from === "long"
                 ? "Each part of a long recording that stands on its own is cut as a short video."
@@ -947,6 +953,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           </section>
           )}
 
+          {!first && <>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="edit-brief">{from === "long" ? "What the short videos should be" : "What the video should be"}</Label>
             <Textarea
@@ -1048,15 +1055,16 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           </div>
             </div>
           </details>
+          </>}
           {error && <p className="text-sm text-red-400">{error}</p>}
           <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" disabled={busy} onClick={() => void empty()}>
+            <Button type="button" variant={first ? "default" : "outline"} disabled={busy || (first && !picked.size)} onClick={() => void empty()}>
               {filmed && picked.size ? "Open on timeline" : "Empty timeline"}
             </Button>
-            <Button type="submit" disabled={busy || (filmed ? picked.size === 0 : !script.trim() || !voice)}>
+            {!first && <Button type="submit" disabled={busy || (filmed ? picked.size === 0 : !script.trim() || !voice)}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
               {filmed || !busy ? "Start" : "Making the voice"}
-            </Button>
+            </Button>}
           </div>
         </form>
         )}
