@@ -215,7 +215,7 @@ export default function LibraryPage() {
   const collections = (folderList.data ?? []).filter((c) => !isFinals(c));
   const browsable = browsableFolders(collections);
   const { hiddenTabs, hideTab, firstTab, setFirstTab } = useTabPreferences(libId, collections.flatMap((c) => rollOfFolder(c) ?? []));
-  const reloadFolders = () => void folderList.refresh().catch((e) => setError(message(e)));
+  const reloadFolders = () => void folderList.refreshAfterWrite().catch((e) => setError(message(e)));
   // the open folder (?f=), or the Trash (?trash=1); a folder that is gone is the top level once the folders are known
   const [linked] = useSearchParams(); // also ?library=&asset=: a link from outside the page to one item (a plug-in's list of matches)
   const trash = linked.get("trash") === "1";
@@ -305,7 +305,7 @@ export default function LibraryPage() {
   useEffect(() => {
     if (libId && ready) void warmThumbs(libId);
   }, [libId, ready]);
-  const reload = () => void first.refresh().catch((e) => setError(message(e)));
+  const reload = () => void first.refreshAfterWrite().catch((e) => setError(message(e)));
   const workspace = currentWorkspace();
   const viewKey = JSON.stringify([workspace, me?.username, pageKey]);
   const [more, setMore] = useState<(AssetPage & { key: string; refreshing?: string }) | null>(null);
@@ -1715,9 +1715,9 @@ export default function LibraryPage() {
         onCreated={(made) => {
           const r = rollOfFolder(made);
           if (r) hideTab(r, false);
+          folderList.set((all) => all && (all.some((x) => x.id === made.id) ? all : [...all, made]));
           reloadFolders();
           if (view === "gallery" && !tabbing) {
-            folderList.set((all) => all && [...all, made]);
             setQ("");
             setFilters({});
             setFacets({});

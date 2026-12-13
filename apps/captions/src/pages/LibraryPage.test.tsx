@@ -59,6 +59,7 @@ const server = vi.hoisted(() => ({
   /** a test holds every upload until it lets go */
   uploading: undefined as Promise<void> | undefined,
   listing: undefined as Promise<void> | undefined,
+  foldersWait: undefined as Promise<void> | undefined,
   preparing: 0,
   /** redo asks: the kind, the clips ("all" = the library) and whether it was only a count */
   redone: [] as { kinds: string[]; ids: string[] | "all"; count: boolean }[],
@@ -135,7 +136,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
     return { changed: changed.length, undo: changed.length ? "saved-filing" : undefined };
   },
   undoFiling: async (lib: string, token: string) => void server.changed.push(["undo", lib, token]),
-  listCollections: async () => server.folders,
+  listCollections: async () => (await server.foldersWait, server.folders),
   createCollection: async (_: string, input: object) => {
     const made = { id: "new_folder", kind: "manual", parentId: null, ...input };
     server.changed.push(["create", input]);
@@ -240,6 +241,7 @@ beforeEach(() => {
   server.scans = 0;
   server.retried = [];
   server.madeWait = null;
+  server.foldersWait = undefined;
   localStorage.clear();
   vi.stubGlobal("fetch", () => Promise.resolve(new Response("{}", { status: 404, headers: { "content-type": "application/json" } })));
 });
@@ -1239,6 +1241,56 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.at(-1)).toEqual(["order", ["col_m", "other"]]);
     expect(tab(host, "other")).not.toBeNull();
     expect(tab(host, "col_m")).not.toBeNull();
+  });
+
+  it("keeps a newly created tab pinned when another tab is toggled before folders finish reloading", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = [...folders];
+    const host = await mount();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Tab settings"]')!.click());
+    const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === label)!;
+    await act(async () => button("New tab").click());
+    const name = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "Demos");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    let finishReload!: () => void;
+    server.foldersWait = new Promise((resolve) => (finishReload = resolve));
+    await act(async () => button("Create").click());
+    await settle();
+    expect(tab(host, "new_folder")?.textContent).toBe("Demos");
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Tab settings"]')!.click());
+    await act(async () => document.querySelector<HTMLElement>('[role="switch"][aria-label="Music"]')!.click());
+    expect(server.changed.at(-1)).toEqual(["order", ["new_folder", "col_m"]]);
+    server.foldersWait = undefined;
+    await act(async () => finishReload());
+    await settle();
+    expect(tab(host, "new_folder")).not.toBeNull();
+    expect(tab(host, "col_m")).not.toBeNull();
+  });
+
+  it("queues a fresh grid read after Undo when a pre-undo read is still in flight", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = [
+      { id: "col_src", name: "Source", parentId: null, kind: "manual", tab: true },
+      { id: "col_dst", name: "Dest", parentId: null, kind: "manual", tab: true },
+    ];
+    server.items = [clip("one"), clip("two")];
+    const host = await mount("/library?f=col_src");
+    let finishStaleRead!: () => void;
+    server.listing = new Promise((resolve) => (finishStaleRead = resolve));
+    server.items = [clip("two")];
+    await act(async () => dropOn(tab(host, "col_dst")!, "one"));
+    await settle();
+    // Undo runs while the post-move read (which does not include "one") is still in flight.
+    server.items = [clip("one"), clip("two")];
+    server.listing = undefined;
+    await act(async () => void undoLatest());
+    await settle();
+    await act(async () => finishStaleRead());
+    await settle();
+    expect(host.textContent).toContain("Tiny Acrobatics one");
   });
 
   it("someone who may only look hides a folder's tab in their own browser: nothing is sent, and Tab settings brings it back", async () => {
