@@ -136,6 +136,18 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     const badBlack = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: blackMaster, file_to_review: true });
     expect(badBlack.isError).toBe(true);
 
+    // A renamed, flattened master cannot hide a loop from the decoded picture check.
+    const loop = path.join(root, "export.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12:duration=2",
+      "-vf", "loop=loop=4:size=24:start=0,setpts=N/(12*TB)", "-c:v", "libx264", loop,
+    ]);
+    const checked = await mcpCall("render_check", { path: loop });
+    expect(checked.parsed).toMatchObject({ ok: false, pictures: { matches: expect.arrayContaining([expect.objectContaining({ at_s: 2 })]) } });
+    const held = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: loop, file_to_review: true });
+    expect(held.parsed).toMatchObject({ ok: false, filed: false });
+    expect(held.parsed?.review).toBeUndefined();
+
     // 5. timeline_map_emit bootstraps draft v1 and files a valid local master straight to Review
     const filed = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: goodMaster, file_to_review: true });
     expect(filed.isError).toBe(false);
@@ -153,6 +165,15 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     process.env.CT_SERVER = "server";
     const srvQc = await app.request("/api/editor/render-check", { method: "POST", ...json({ path: goodMaster }, { cookie }) });
     expect(srvQc.status).toBe(403);
+    const remote = await mcpCall("render_check", { path: "/Volumes/Footage/export.mp4", timestamps: [1, 3] });
+    expect(remote.parsed).toMatchObject({ checked: false, timestamps: [1, 3], source: expect.stringContaining("comparePictures") });
+    const helper = path.join(root, "film-check.mjs");
+    writeFileSync(helper, String(remote.parsed!.source));
+    const pictures = path.join(root, "pictures");
+    const report = JSON.parse(execFileSync(process.execPath, [helper, loop, pictures, "0.2", "1.5"], { encoding: "utf8" }));
+    expect(report.pictures.matches).toEqual((checked.parsed!.pictures as { matches: unknown[] }).matches);
+    expect(report.frames.map((f: { image: string }) => existsSync(f.image))).toEqual([true, true]);
+    expect(report.audio).toBe("No audio stream");
 
     const srvMap = await app.request(`/api/editor/${editId}/drafts/v1/symbolic-map`, {
       method: "POST",

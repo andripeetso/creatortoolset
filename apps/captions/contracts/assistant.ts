@@ -78,7 +78,7 @@ export interface AssistantMessage {
   /** Where to check the files if a turn loses its connection. */
   runner?: { computer: string; url: string; receipts?: AssistantReceipt[] };
   /** The latest verified milestone of this reply, saved before the next long operation. */
-  checkpoint?: { completed: string; evidence: string; next: string; handoff?: true };
+  checkpoint?: { completed: string; evidence: string; next: string; handoff?: true; unfinished?: true };
   /** The current step and the last change the app saw. Connection checks never advance these times. */
   progress?: { started: number; changed: number; count: number; result?: string; completed?: string };
   /** A Resume message names the interrupted reply. A later attempt has its own reply id. */
@@ -93,6 +93,8 @@ export interface AssistantMessage {
   choices?: string[];
   /** A proposed edit awaiting feedback. Only the sample is offered for approval. */
   editPlan?: true;
+  /** Start a new production here, or leave the previous film behind for a simple edit. */
+  production?: boolean;
   /** The reply asks for a folder on the user's computer (ask_folder): in the Mac app a Choose a folder button under it; the chosen folder goes with their next message. */
   folderAsk?: { why: string };
   /** A tool needs the person first (contracts/library.ts ActionNeeded): the chat card under the reply. */

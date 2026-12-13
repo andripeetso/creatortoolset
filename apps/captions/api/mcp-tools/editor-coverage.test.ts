@@ -72,6 +72,13 @@ describe("planning pictures before a render", () => {
     });
   });
 
+  it("preserves provenance across renamed exports and identifies missing labels", async () => {
+    expect(await check(6, [
+      { ...video(4, 3), source: "export", original: "archive" },
+      { ...video(5, 3), source: "crop", original: "archive", generated: false },
+    ])).toMatchObject({ sources: 1, replay_s: 2, origin_unknown_at: [0], unlabeled_at: [0, 3] });
+  });
+
   it("names missing scenes and counts AI and graphics separately from source overlap", async () => {
     const shots = [
       { kind: "still", source: "map", duration_s: 3 },

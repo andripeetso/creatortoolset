@@ -673,6 +673,14 @@ describe("media_look", () => {
     expect(stillBuf[0]).toBe(0xff);
     expect(stillBuf[1]).toBe(0xd8);
 
+    // A thumbnail cannot stand in for the requested frames on a remote computer.
+    db.prepare("UPDATE asset_versions SET mac_path='/footage/scene.mp4' WHERE id='clip-look-vid-v1'").run();
+    db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key) VALUES ('clip-look-vid-v1', 'thumb', ?)").run(imgKey);
+    const fallback = await tool(key, "media_look", { version_id: "clip-look-vid-v1", times_s: [0.25, 1.5] });
+    expect(fallback.value).toMatchObject({ thumbnail_only: true, requested_s: [0.25, 1.5], note: expect.stringContaining("original") });
+    expect(fallback.value.frames).toHaveLength(1);
+    expect(fallback.value.frames[0].atS).toBeUndefined();
+
     // Access isolation, audio rejection, and >12 timestamp cap
     expect(await tool(key, "media_look", { version_id: "clip-nico-v1" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
     expect(await tool(nicoKey, "media_look", { version_id: "clip-look-vid-v1" })).toMatchObject({ error: true, text: "Not found, or not this account's." });

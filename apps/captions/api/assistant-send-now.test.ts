@@ -180,7 +180,7 @@ describe("a message sent while its video uploads", () => {
     await clip.part();
     const got = await job;
     expect(got.user).toContain("After the restart");
-    expect(got.files).toEqual({ "pasted/01-notes.txt": "Tiny Acrobatics plan" });
+    expect(Object.values(got.files!)).toEqual(["Tiny Acrobatics plan"]);
     await p.answer(got.id, "Back.");
     expect((await settled(p)).messages.at(-1)).toMatchObject({ text: "Back.", status: "done" });
   });

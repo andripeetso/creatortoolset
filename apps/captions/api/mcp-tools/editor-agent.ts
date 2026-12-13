@@ -3,6 +3,8 @@ import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFee
 import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
 import { coverageOfPlan, coverageTool } from "./editor-coverage";
 import { timelineReplays } from "../editor/picture-use";
+import { localDelivery, reviewHelp, reviewScript, reviewSource } from "../editor/local-review";
+import { serverKind } from "../lib/env";
 import { houseRulesFor } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
 import type { SourceSound } from "../editor/sound";
@@ -910,8 +912,9 @@ export const editorAgentTools: ToolModule = {
           recipeRef: str,
           masterPath: {
             type: "string",
-            description: "Path to a rendered master MP4: relative inside the edit folder (e.g. previews/v1.mp4) OR an absolute local path on this Mac.",
+            description: "Path to a rendered master MP4: relative inside the edit folder (e.g. previews/v1.mp4) or an absolute local path only with the This Mac server. Use use_file for a local master on other servers.",
           },
+          reviewed_replays: { type: "string", description: "After checking flagged matches, explain any intentional repetition to file the unchanged master." },
           file_to_review: {
             type: "boolean",
             description: "When true (with a local masterPath), also files the rendered master as the next Review version in one step.",
@@ -944,7 +947,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "render_check",
       description:
-        "Run deterministic Video & Audio QC (codec, duration, rotation/turn-tag, black/blank frames, BS.1770 integrated LUFS, true peak dBTP) on any locally rendered video file, optionally extracting high-res inspection frames at specific timestamps.",
+        "Check decoded pictures for replays, video, audio and frames. This Mac checks the file directly. Other servers return a helper to run where the file is, never a verdict on an inaccessible path.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1817,6 +1820,7 @@ export const editorAgentTools: ToolModule = {
       if (typeof a.recipeRef === "string") payload.recipeRef = a.recipeRef;
       if (typeof a.masterPath === "string" && a.masterPath.trim()) payload.masterPath = a.masterPath.trim();
       if (a.file_to_review === true || a.fileToReview === true) payload.fileToReview = true;
+      if (typeof a.reviewed_replays === "string") payload.reviewedReplays = a.reviewed_replays;
       if (Array.isArray(a.symbols)) payload.symbols = a.symbols;
       if (Array.isArray(a.markers)) payload.markers = a.markers;
       if (typeof a.durationFrames === "number") payload.durationFrames = a.durationFrames;
@@ -1838,6 +1842,16 @@ export const editorAgentTools: ToolModule = {
     render_check: async (a, ctx) => {
       const p = typeof a.path === "string" ? a.path.trim() : "";
       if (!p) throw new ToolError("Give path: the absolute local path to the rendered video file.");
+      if (serverKind() !== "mac") {
+        const source = reviewSource();
+        return {
+          checked: false, path: p,
+          note: [source ? `Save the supplied source as ${reviewScript} if it is not already in the working folder.` : "", reviewHelp, localDelivery()].filter(Boolean).join(" "),
+          ...(source ? { source } : {}),
+          ...(Array.isArray(a.timestamps) ? { timestamps: a.timestamps } : {}),
+          ...(typeof a.expect_audio === "boolean" ? { expect_audio: a.expect_audio } : {}),
+        };
+      }
       const res = await ctx.json<Args & { frames?: Array<{ label: string; data: string; mimeType: string }> }>(
         "/api/editor/render-check",
         "POST",

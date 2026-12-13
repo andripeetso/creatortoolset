@@ -333,9 +333,11 @@ describe("pictures, pastes and the page a message comes from", () => {
     const job = await claim();
     const folderKey = Object.keys(job.files!).find((k) => k.endsWith("-shot.png"))!;
     expect(folderKey).toMatch(/^attached\/[0-9a-f]{8}\/01-shot\.png$/);
-    expect(job.files).toEqual({ [folderKey]: `base64:${png}`, "pasted/01-notes.txt": "Tiny Acrobatics plan" });
+    const script = Object.keys(job.files!).find(k => k.startsWith("pasted/"))!;
+    expect(script).toMatch(/^pasted\/[a-f0-9-]{36}\/01-notes\.txt$/);
+    expect(job.files).toEqual({ [folderKey]: `base64:${png}`, [script]: "Tiny Acrobatics plan" });
     expect(job.user).toContain(folderKey);
-    expect(job.user).toContain("pasted/01-notes.txt");
+    expect(job.user).toContain(script);
     expect(job.user).toContain("The user is on /review/abc (page title: Review). On screen: Tiny Acrobatics: rolls");
     expect(job.user).toContain("They highlighted this on the page: «the second hook»");
     // Claude's own reads show under the reply; its MCP calls (mcp.ts notes those) and "Thinking" don't

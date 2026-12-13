@@ -6,6 +6,7 @@ import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { libraryDb } from "../library/db";
 import { checkRender, probe, type ProbeSummary, type RenderCheck } from "../library/media/probe";
+import { comparePictures, sampleArgs } from "../../public/helper/film-check.mjs";
 import { runMediaBuffer } from "../library/media/run";
 import { heldOn } from "../library/places";
 import { parseProbeMeta } from "../library/query";
@@ -319,7 +320,15 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
   };
 }
 
+/** Decoded frame matches are review cues even when a flattened render has no edit list. */
+export async function checkPictures(file: string) {
+  const frames = await runMediaBuffer(["-i", file, ...sampleArgs], { soon: false });
+  if (!frames.length) throw new Error("No picture samples were decoded.");
+  return comparePictures(frames);
+}
+
 export interface LocalRenderCheckResult {
+  pictures?: ReturnType<typeof comparePictures>;
   ok: boolean;
   path: string;
   probe: ProbeSummary;
@@ -355,6 +364,9 @@ export async function runRenderCheck(
     }
   }
 
+  const pictures = await checkPictures(filePath).catch(() => undefined);
+  if (!pictures) issues.push("Picture repetition could not be checked. Inspect the master before delivery.");
+  else if (pictures.matches.length) issues.push(`Possible replay at ${pictures.matches[0]!.at_s}s. Compare with ${pictures.matches[0]!.from_s}s and check all matches before filing.`);
   let frames: LocalRenderCheckResult["frames"];
   const maxWidth = Math.max(320, Math.min(1080, Math.round(opts.frameWidth ?? 720)));
   if (opts.timestamps?.length && p.vcodec) {
@@ -389,6 +401,7 @@ export async function runRenderCheck(
 
   return {
     ok: issues.length === 0,
+    pictures,
     path: filePath,
     probe: p,
     video,

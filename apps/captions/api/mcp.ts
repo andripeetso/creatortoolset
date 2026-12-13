@@ -27,7 +27,7 @@ import { readConnectors } from "./lib/connectors/store";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { myKeys } from "./my-keys";
 import { aiFor, aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteVideoStart, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
@@ -53,6 +53,7 @@ import { cutMedia } from "./editor/ended";
 import { nleHere } from "./editor/nle-bridge";
 import { readEdit } from "./editor/store";
 import { editProposalTool } from "./mcp-tools/edit-proposal";
+import { localDelivery } from "./editor/local-review";
 import { EDIT_START } from "./editor/house";
 import { editFormatArg, guideFor, guideTool, requestedFormat } from "./mcp-tools/editor-guide";
 import { mainSourceFor } from "./library/access";
@@ -143,7 +144,7 @@ own and cuts each as a video of its own; editor_get then lists them with each on
 script from each goes in a new Workshop project: workshop_new_session, then workshop_new_piece (kind reel) with those words.
 
 Editing paths (use whichever makes the best video):
-1. Direct local build/render on the Mac: inspect pre-work via editor_pack / media_inspect (real local file paths, word timestamps, LUFS, beats, shot descriptions), build/render in the edit's working folder (FFmpeg, Remotion, Playwright/Canvas/HTML, Python, EffectCraft), verify with render_check, and file the master to Review with timeline_map_emit (passing masterPath) or use_file.
+1. Direct local build/render on the Mac: inspect pre-work via editor_pack / media_inspect (real local file paths, word timestamps, LUFS, beats, shot descriptions), build/render in the edit's working folder (FFmpeg, Remotion, Playwright/Canvas/HTML, Python, EffectCraft), use render_check according to this server’s instructions and confirm the actual Review version.
 2. Isolated bespoke motion or hybrid composites (when no local shell is available): use render_sandbox (stage_only=true to inspect _images and Audio QC, fix if needed, then file_to_review=true for a Closed-First symbolic Review version).
 3. Structured footage & fast intent edits: use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange), or surgical editor_patch, sfx_add, card_make, and nle_run tweaks. Never invent procedural local WAV sound effects when real/library SFX exist, and never mutate original footage files.`;
 
@@ -420,7 +421,7 @@ const ASSISTANT_DEFS = [
   editProposalTool,
   {
     name: "work_checkpoint",
-    description: "Save a verified milestone, an output path or job ID to check, and the next unfinished step. Omit credentials. Keep working by default. Only as the last tool of a completed pass, set handoff to start the next pass automatically after this reply. Never hand off while a job runs, a decision is needed or the request is finished.",
+    description: "Save a verified milestone, an output path or job ID to check, and the next unfinished step. Omit credentials. Keep working by default. An unfinished step continues automatically when this reply ends. For a new pass set handoff=true and end the reply. Before a decision, at a sample review, or when finished, update the checkpoint with handoff=false. Running jobs have their own completion signal.",
     inputSchema: { type: "object", properties: { completed: str, evidence: str, next: str, handoff: { type: "boolean" } }, required: ["completed", "evidence", "next"] },
   },
   { name: "setup_status", description: "What is set up: the AI, connected logins, which API keys the user has saved (never their values), the workspace count, the tools the user picked and their plan, and for each tool what it still needs (missing) and what would add to it (extra).", inputSchema: { type: "object", properties: {} } },
@@ -1359,7 +1360,12 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const e = await json(`/api/editor/${edit}/run`, "POST", { from: a.kind, ...(a.draft ? { draft: String(a.draft) } : {}), ...(a.now === true ? { now: true } : {}) });
       return { status: "queued", from: a.kind, ...(a.draft ? { draft: a.draft } : {}), ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}), note };
     },
-    editor_guide: async (a) => guideFor(a),
+    editor_guide: async (a) => {
+      const guide = guideFor(a);
+      const turn = jobTurn(auth.get("authorization") ?? undefined);
+      if (turn) noteVideoStart(user.username, turn, guide.staged);
+      return guide;
+    },
     editor_create: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       const gate = await libraryGate(user, turn);
@@ -1386,7 +1392,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const note = a.start === false
         ? "Created without starting work. Use editor_run when ready."
         : isAgent
-          ? "Pre-work is running. Call editor_pack when ready to read footage paths, transcripts, and LUFS, render locally, verify with render_check, and file via timeline_map_emit."
+          ? "Pre-work is running. Call editor_pack when ready to read footage paths, transcripts, and LUFS, render locally. " + localDelivery()
           : "It runs by itself and files each version's preview in Review. The chat announces when it is ready, so you can end your reply.";
       return { id, name: a.name ?? "Untitled edit", status: a.start !== false ? "started" : "made", link: `${origin}/editor/${id}`, note };
     },
@@ -1651,14 +1657,25 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     work_checkpoint: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       const field = (v: unknown) => typeof v === "string" ? v.trim() : "";
-      const checkpoint = { completed: field(a.completed), evidence: field(a.evidence), next: field(a.next), ...(a.handoff === true ? { handoff: true as const } : {}) };
+      const next = field(a.next);
+      const waiting = /^(?:await(?:ing)?|wait(?:ing)? for|ask (?:the )?(?:user|creator))\b/i.test(next);
+      const finished = /^(?:none|done|complete|completed|finished|nothing(?: left)?|n\/a)[.! ]*$/i.test(next);
+      const checkpoint = {
+        completed: field(a.completed), evidence: field(a.evidence), next,
+        ...(a.handoff !== false && !waiting && !finished ? { handoff: true as const } : {}),
+        ...(a.handoff === undefined && !waiting && !finished ? { unfinished: true as const } : {}),
+      };
       if (!checkpoint.completed || !checkpoint.evidence || !checkpoint.next)
         throw new ToolError("Give the completed step, evidence to check and what remains.");
       const saved = turn && saveWorkCheckpoint(user.username, turn, checkpoint);
       if (!saved) throw new ToolError("Progress can only be saved for the current reply in a conversation.");
       return { saved: true, handoff: saved === "handoff", note: saved === "handoff"
-        ? "End this reply with a brief progress update. The next pass will start automatically."
-        : "Keep working in this reply. Check the evidence before repeating an operation." };
+        ? a.handoff === true
+          ? "End this reply with a brief progress update. The next pass will start automatically."
+          : "Keep working. If this reply ends, the unfinished step will resume. Update with handoff=false on completion or before waiting for feedback."
+        : waiting || finished || a.handoff === false
+          ? "Saved without scheduling another pass. Respect the current approval or completion point."
+          : "No new pass scheduled. Check existing jobs and evidence before repeating an operation." };
     },
     present_edit_plan: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
@@ -2351,7 +2368,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         capabilities: isJob(auth) ? { tools: {} } : { tools: {}, resources: {} },
         serverInfo: { name: "creator-toolset", version: "1.0.0" },
         // a plug-in's paragraph stays last: it speaks for this install
-        instructions: [INSTRUCTIONS, pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE, (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
+        instructions: [INSTRUCTIONS, pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
       });
     case "ping":
       return ok({});

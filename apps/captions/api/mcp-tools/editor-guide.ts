@@ -51,6 +51,7 @@ export function guideFor({ brief, format, target_s, passes }: Args) {
   const choice = selected ?? suggestEditFormat({ brief, targetS: target_s });
   const staged = passes ?? (choice === "documentary" || /\b(chapters|multi[- ]part|docuseries|archive footage|archival footage)\b/i.test(brief));
   return {
+    staged,
     format: choice ?? null,
     basis: selected ? "selected" : choice ? "suggested" : "unclear",
     first_move: choice ? firstMove[choice] : "Inspect the script, references and a few representative clips. Recommend a direction. If the goal is still unclear, ask what the viewer should get from the video.",

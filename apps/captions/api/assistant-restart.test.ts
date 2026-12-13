@@ -60,7 +60,7 @@ async function person(s: Server, name: string, driver: "claude" | "codex" = "cla
     reply: async () => ((await (await on.app.request("/api/assistant", { headers: { cookie } })).json()) as View).messages.at(-1)!,
     // one chat among several, by its id
     make: async () => ((await (await on.app.request("/api/assistant/chats", { method: "POST", headers: { cookie } })).json()) as { id: string }).id,
-    sendTo: (chat: string, text: string) => on.app.request(`/api/assistant/chats/${chat}/turn`, json({ text }, { cookie })),
+    sendTo: (chat: string, text: string, pasted?: { name: string; text: string }[]) => on.app.request(`/api/assistant/chats/${chat}/turn`, json({ text, pasted }, { cookie })),
     replyIn: async (chat: string) => ((await (await on.app.request(`/api/assistant/chats/${chat}`, { headers: { cookie } })).json()) as View).messages.at(-1)!,
     // scheduled tasks
     task: async (body: unknown) => (await (await on.app.request("/api/automations", json(body, { cookie }))).json()) as Automation,
@@ -243,6 +243,49 @@ describe("a restart of the server while the Mac writes a reply", () => {
     await editor(after).relay(next.id, "done", { text: "Verified." });
     await tick();
     expect(await editor(await boot()).reply()).toMatchObject({ status: "done", text: "Verified." });
+  });
+
+  it("restores the film script after a second chat, sample approval, restart and an implicit handoff", async () => {
+    const s = await boot();
+    const author = await person(s, "cinema", "codex");
+    const a = author(s);
+    const film = await a.make();
+    const paste = (text: string) => [{ name: "Pasted text", text }];
+    await a.sendTo(film, "A documentary on the theatre", paste("Original script"));
+    const first = await a.claim();
+    const call = async (job: Job, name: string, args: object, server = s) => {
+      const res = await server.app.request("/api/mcp", json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { authorization: `Bearer ${job.mcp.token}` }));
+      const body = await res.json();
+      expect(body).toMatchObject({ result: { content: [expect.objectContaining({ type: "text" })] } });
+      return (body as { result: { content: { text: string }[] } }).result.content[0]!.text;
+    };
+    await call(first, "editor_guide", { brief: "A YouTube doc" });
+    await call(first, "present_edit_plan", { story: "Opening night", reference: "Programme", coverage: "Lobby", sample: "The queue", looks: [{ name: "Paper", treatment: "Posters" }] });
+    await vi.waitFor(async () => expect((await a.replyIn(film)).editPlan).toBe(true));
+    await a.sendTo(await a.make(), "Other edit", paste("Different script"));
+    const other = await a.claim();
+    expect(Object.keys(other.files!)).not.toEqual(Object.keys(first.files!));
+    await a.relay(other.id, "done", { text: "Read." });
+    await a.sendTo(film, "Approve sample · Paper");
+    const approved = await a.claim();
+    expect(approved.files).toMatchObject(first.files!);
+    expect(approved.user).toContain("Make only the proposed sample");
+    await call(approved, "work_checkpoint", { completed: "Found the lobby", evidence: "lobby.csv", next: "Cut the approved sample" });
+    await a.relay(approved.id, "step", { label: "Running a command" });
+    await a.relay(approved.id, "step", { label: "Command finished" });
+    await s.devicesSaved();
+    const restarted = await boot();
+    const after = author(restarted);
+    await after.relay(approved.id, "done", { text: "Found the lobby." });
+    const continued = await after.claim();
+    expect(continued.jobKey).toBe(first.jobKey);
+    expect(continued.files).toMatchObject(first.files!);
+    for (const text of ["Cut the approved sample", "Approve sample · Paper", "Opening night", "lobby.csv"]) expect(continued.user).toContain(text);
+    const saved = await call(continued, "work_checkpoint", { completed: "Made sample", evidence: "sample.mp4", next: "Awaiting approval" }, restarted);
+    expect(JSON.parse(saved)).toMatchObject({ handoff: false, note: expect.stringContaining("without scheduling") });
+    await after.relay(continued.id, "done", { text: "Here is the sample." });
+    await tick();
+    expect(await after.replyIn(film)).toMatchObject({ status: "done", text: "Here is the sample." });
   });
 
   it("continues a completed pass once without a background job and declines a duplicate handoff", async () => {

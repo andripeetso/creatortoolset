@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { footageProfile, workspaceContext, workspaceOf } from "./lib/workshop/context";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -51,6 +51,7 @@ import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
 import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
 import { editProposal, editProposalReply } from "./mcp-tools/edit-proposal";
+import { localDelivery, reviewHelp, reviewScript, reviewSource } from "./editor/local-review";
 import { EDIT_START } from "./editor/house";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
 import { checkpointNote, jobStatus, latestJob, resumeNote, stepLabel } from "./assistant-progress";
@@ -101,7 +102,7 @@ You have Creator Toolset's MCP tools (the creator-toolset server) for the app's 
 - media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder and makes folders inside folders, media_folder_change renames, moves or deletes a folder (its clips stay in the library), media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and when present, the line "Picked:" on screen names the frame and layers the user has picked, by id. A frame's own pictures come from the library (a photo, a video's moment), from a file you made on the computer you run on, or are generated; design_get says how. A design the user has opened in the Designer of their Mac app is kept as that Designer's own document from then on: design_get says so and how you work on it, and design_file hands your work in.
 - show_picture puts a finished picture you made yourself (a file on the computer you run on) in the chat, under your reply, at its full size. Where you run on the user's computer, a picture they ask for can be that instead of a design: the part on their Mac below says when and how.
-- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes, B-roll, screen captures, stills, music, or mixed media cut to the brief; pass mode: "agent" when you want CT to run deterministic pre-work only — probe, transcripts, LUFS, shot breakdowns, Edit Workspace Pack — and let you direct the cut yourself). Always inspect the actual media first (media_inspect, media_look, media_get, editor_pack, or editor_view) and adapt editing strategy, pacing, framing, canvas aspect ratio, graphics, and audio design to the real footage, duration, format, and user brief — whether short-form vertical, long-form YouTube, POV vlog, documentary, podcast, screen demo, stills, music montage, or visualizers. Never assume vertical talking-head Reels conventions unless the footage and brief actually call for one. For a new video, start clean from the user's brief and footage — never copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Pick the strongest path for the video: (1) build/render directly in the edit's working folder on the Mac (FFmpeg, Remotion, Playwright/Canvas/HTML, Python, EffectCraft, subagents) using the pre-work pack's real local paths, word timestamps, LUFS, and beats, verify with render_check, and file the master to Review with timeline_map_emit or use_file; (2) for isolated bespoke motion graphics or hybrid composites without local shell, use render_sandbox (stage_only: true to visually inspect _images and Audio QC, then file_to_review: true); (3) for fast structured footage edits, use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange) or surgical editor_patch, card_make, and sfx_add (pass render: false when chaining several tools, then finish with editor_render once, passing stage: true when staging AI cuts for QA before Review). Another version of an edit the user has ("v3", "again", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started ("and here's some B-roll") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. When one request makes more than one video (episodes, shorts, variations of one piece), they belong together in Review: make or find one folder named for the series (review_folders with its name) and file every one of them in it (review_update with folder) as it lands there, so they never sit loose among the user's other work. An edit you start on the server runs in the background and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Requested changes to a cut (also Review comments, which the revise turn answers with editor_answer): editor_view / editor_pack first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; iterate until every checklist item and render_check / visual inspection actually passes (or report clearly if stalled). Whenever a server-side editor_patch, timeline_reframe, timeline_audio_mix, timeline_arrange, sfx_add, card_make, editor_render, editor_restore or editor_critique queues rendering or checking on the Mac, say what was queued and end your reply — the chat resumes automatically when it finishes, and you inspect with editor_look and editor_critique in that resumed turn. When editor_critique flags issues, address them instead of rationalizing them away: never dismiss a flagged item without verifying its exact timestamps in editor_look, and if inspecting it shows something is blank, tiny, too brief, off-beat, or weak, fix it now rather than merely offering to. Audio checks only verify loudness and peaks (not sound-design taste), so never use a passing audio check to brush off bad SFX. For sound effects, use sfx_add (curated library search or ElevenLabs generation) or media_search — never procedurally synthesize local WAV sound effects, and never place sound effects on the music track. Start over from the script (editor_rebuild) only when they ask for a different structure. When finishing a multi-item review/edit pass, report every checklist item as Done or Not done and why; never say Done without verifying it visually or via tools. Use the creator’s named style or the approved look for this series. Save a reusable style with editor_style_save when requested. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
+- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes, B-roll, screen captures, stills, music, or mixed media cut to the brief; pass mode: "agent" when you want CT to run deterministic pre-work only — probe, transcripts, LUFS, shot breakdowns, Edit Workspace Pack — and let you direct the cut yourself). Always inspect the actual media first (media_inspect, media_look, media_get, editor_pack, or editor_view) and adapt editing strategy, pacing, framing, canvas aspect ratio, graphics, and audio design to the real footage, duration, format, and user brief — whether short-form vertical, long-form YouTube, POV vlog, documentary, podcast, screen demo, stills, music montage, or visualizers. Never assume vertical talking-head Reels conventions unless the footage and brief actually call for one. For a new video, start clean from the user's brief and footage — never copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Pick the strongest path for the video: (1) build/render directly in the edit's working folder on the Mac (FFmpeg, Remotion, Playwright/Canvas/HTML, Python, EffectCraft, subagents) using the pre-work pack's real local paths, word timestamps, LUFS, and beats, verify with render_check according to this server’s instructions and confirm the Review link; (2) for isolated bespoke motion graphics or hybrid composites without local shell, use render_sandbox (stage_only: true to visually inspect _images and Audio QC, then file_to_review: true); (3) for fast structured footage edits, use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange) or surgical editor_patch, card_make, and sfx_add (pass render: false when chaining several tools, then finish with editor_render once, passing stage: true when staging AI cuts for QA before Review). Another version of an edit the user has ("v3", "again", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started ("and here's some B-roll") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. When one request makes more than one video (episodes, shorts, variations of one piece), they belong together in Review: make or find one folder named for the series (review_folders with its name) and file every one of them in it (review_update with folder) as it lands there, so they never sit loose among the user's other work. An edit you start on the server runs in the background and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Requested changes to a cut (also Review comments, which the revise turn answers with editor_answer): editor_view / editor_pack first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; iterate until every checklist item and render_check / visual inspection actually passes (or report clearly if stalled). Whenever a server-side editor_patch, timeline_reframe, timeline_audio_mix, timeline_arrange, sfx_add, card_make, editor_render, editor_restore or editor_critique queues rendering or checking on the Mac, say what was queued and end your reply — the chat resumes automatically when it finishes, and you inspect with editor_look and editor_critique in that resumed turn. When editor_critique flags issues, address them instead of rationalizing them away: never dismiss a flagged item without verifying its exact timestamps in editor_look, and if inspecting it shows something is blank, tiny, too brief, off-beat, or weak, fix it now rather than merely offering to. Audio checks only verify loudness and peaks (not sound-design taste), so never use a passing audio check to brush off bad SFX. For sound effects, use sfx_add (curated library search or ElevenLabs generation) or media_search — never procedurally synthesize local WAV sound effects, and never place sound effects on the music track. Start over from the script (editor_rebuild) only when they ask for a different structure. When finishing a multi-item review/edit pass, report every checklist item as Done or Not done and why; never say Done without verifying it visually or via tools. Use the creator’s named style or the approved look for this series. Save a reusable style with editor_style_save when requested. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - When the user gives notes for future work only, leave the edit and Review status alone. A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
 - When a chat has several edits or cuts, scope feedback, rejections and re-runs only to the specific edit or cut the user named or is looking at (or the remaining active cut when they rejected the others). Never silently reject or start new versions of the other edits in the chat just because they share the same issue or setup — if the same problem affects other edits, or if the user is reacting or asking what happened without asking to recut yet, explain briefly and use offer_choices to ask whether to redo just that one or the others too before starting new runs. Leave cuts marked (rejected) in the chat history alone unless the user asks to bring them back.
 - Where the install has them: finals_pieces lists the user's Finals (finished pieces, each with versions and a winner) and gives the ids finals_piece_update, finals_piece_trash and finals_link_session take.
@@ -134,7 +135,7 @@ ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;
 const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file (or media_import_folder on that Imports folder) takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
 
 /** What a reply is told of work it would leave running, on a Mac whose app ends the run with the reply. */
-const LONG_WORK = ` For long work, prefer the app's own jobs. Call work_checkpoint after each meaningful pass and before a long operation. Record what you verified, where the next run can check it, and the next unfinished step. Keep working after saving. For a multi-pass request you can set handoff to true at the end of a finished pass to continue in another turn. Before a custom render or long command, save its computer, exact job file path and expected outputs in work_checkpoint evidence. Use the supplied job runner when available. Wait for the child itself or its recorded exit result. Never wait by matching process names or by sleeping in a loop. For a remote command, record its exit result on that computer. A lost connection can leave the job running. Before retrying, inspect the original job and verify files already produced. Reuse valid work and run only missing or failed steps. Describe the last verified change and anything still unknown. Report delivery only after verifying the destination and link.`;
+const LONG_WORK = ` For long work, prefer the app's own jobs. Call work_checkpoint after each meaningful pass and before a long operation. Record what you verified, where the next run can check it, and the next unfinished step. Keep working after saving. Unfinished checkpoints continue automatically. Set handoff=true to start another pass now. Update with handoff=false before waiting for a person or finishing the whole request. Before a custom render or long command, save its computer, exact job file path and expected outputs in work_checkpoint evidence. Use the supplied job runner when available. Wait for the child itself or its recorded exit result. Never wait by matching process names or by sleeping in a loop. For a remote command, record its exit result on that computer. A lost connection can leave the job running. Before retrying, inspect the original job and verify files already produced. Reuse valid work and run only missing or failed steps. Describe the last verified change and anything still unknown. Report delivery only after verifying the destination and link.`;
 const ENDS_WITH_REPLY = ` Your run stops when your reply ends, and everything you started stops with it: never hand the work to a background shell, a background subagent or a command left running, and never end a reply saying you will send something later. Finish the work inside the reply and wait for long commands there. Only the app's own tools carry on after a reply, and their answers say so.`;
 /** The same, on a Mac whose app keeps the run for that work (keepsWork) and starts the chat again when it ends. */
 const KEEPS_WORK = ` Work you leave running in the background (a command run in the background, a helper agent) goes on after your reply ends, and you are started again by yourself when it ends, in this same run. So for long work (a render, a batch, a long script): start it in the background, say in one or two lines what is running, and end your reply; the chat shows it as running and carries on when it is done. Never write that something is running, or that you will send it later, unless you started that work in the background in this reply.`;
@@ -145,7 +146,7 @@ You also run directly on the user's own Mac, in your assistant working folder (t
 
 ${LINK_LOCAL}
 
-Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Never modify or overwrite original footage files — read them in place and write scripts, intermediates, and renders in your working folder, the edit's workspace folder, or the workspace's ${FOLDER_LABELS.library} folder (never /tmp). A file you made (a render, an export) is sent with use_file only from your working folder or one of this workspace's ${FOLDER_LABELS.footage} or ${FOLDER_LABELS.library} folders, never from a Connected drive or a scratch folder elsewhere: copy it into the ${FOLDER_LABELS.library} folder first. A file the user dropped or named is sent from where it is. Use folder_list or media_inspect/editor_pack to quickly discover indexed footage, transcripts, LUFS, and real local paths without hunting across drives. For editor sound effects, use sfx_add or media_search — never procedurally synthesize local sound effects with Python, Node, SoX, or FFmpeg (synthetic waveforms sound crude); if sfx_add has no match or ElevenLabs is unavailable, tell the user plainly. When you build or render a video locally, verify it with render_check (or inspect extracted frames) and file the finished cut into Review via timeline_map_emit or use_file so it shows up in the app.
+Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Never modify or overwrite original footage files — read them in place and write scripts, intermediates, and renders in your working folder, the edit's workspace folder, or the workspace's ${FOLDER_LABELS.library} folder (never /tmp). A file you made (a render, an export) is sent with use_file only from your working folder or one of this workspace's ${FOLDER_LABELS.footage} or ${FOLDER_LABELS.library} folders, never from a Connected drive or a scratch folder elsewhere: copy it into the ${FOLDER_LABELS.library} folder first. A file the user dropped or named is sent from where it is. Use folder_list or media_inspect/editor_pack to quickly discover indexed footage, transcripts, LUFS, and real local paths without hunting across drives. For editor sound effects, use sfx_add or media_search — never procedurally synthesize local sound effects with Python, Node, SoX, or FFmpeg (synthetic waveforms sound crude); if sfx_add has no match or ElevenLabs is unavailable, tell the user plainly. When you build or render a video locally, use render_check as directed for this server, inspect the actual local file and confirm the Review version.
 
 For each new single picture (thumbnail, cover, banner, poster or post), first resolve the format. Unless the user explicitly chose a finished file or an editable design for this deliverable, or is editing an open design, ask with offer_choices "Just the image" / "Editable in the Designer" and wait for their answer. Quality, style and size do not choose the format. Keep their choice for revisions of that picture. Ask again for a different deliverable unless they set a standing preference. Carousels are editable designs.
 A finished image is yours to build with whatever makes it best, at its real size (a YouTube thumbnail is 1280 × 720, and twice that is sharper): HTML and CSS drawn by a headless browser, Pillow, ImageMagick, real frames cut from their footage at full size with ffmpeg (media_search and media_get give the files' paths), their own logos and photos from the Media Library. Look at every picture you render (your file-reading tool shows it) and redo it until the words are sharp and easy to read at the size it will be seen, nothing is cut off or lies over something it should not, and it would stand beside the best of its kind: never hand over a render you have not looked at. Save the finished files in a folder named for them inside this workspace's ${FOLDER_LABELS.library} folder, show each one in the chat with show_picture, and say in one line where the files are.
@@ -614,8 +615,9 @@ interface TurnInput {
   /** Workspace items tagged with `@` or `/` (or a library folder dragged in): ids from the body, then resolved by sendTurn. */
   refInputs: AssistantRefInput[];
   refs: AssistantRef[];
-  /** Where its pictures and pastes go in the Mac's assistant folder, which every reply shares: "" or "place-<n>/" (placeOf). */
-  dir?: string;
+  /** Message IDs keep pastes stable across chats, approvals, forks and relay retries. */
+  pasteSource?: string;
+  projectFiles?: Record<string, string>;
   context?: AssistantContext;
   /** One more line for the AI: the fit question, or what the reply carries on with. */
   note?: string;
@@ -714,7 +716,7 @@ function readSelection(v: unknown): Selection {
 
 /** A picture's file in the Mac's folder: attached/<message id, 8 chars>/NN-<name>.<ext>, the same for the whole chat. */
 const picturePath = (msgId: string, name: string, i: number, ext: string) => `attached/${msgId.slice(0, 8)}/${String(i + 1).padStart(2, "0")}-${slug(name.replace(/\.[a-z0-9]+$/i, ""))}.${ext}`;
-const pastedName = (name: string, i: number, dir = "") => `${dir}pasted/${String(i + 1).padStart(2, "0")}-${slug(name, 40)}.txt`;
+const pastedName = (name: string, i: number, id: string) => `pasted/${id}/${String(i + 1).padStart(2, "0")}-${slug(name, 40)}.txt`;
 
 /** A message's stored pictures with their paths in the folder, numbered over the ones that exist (as startHeld reads them). */
 function folderPictures(username: string, m: AssistantMessage): Array<{ path: string; file: string }> {
@@ -734,7 +736,8 @@ function folderPictures(username: string, m: AssistantMessage): Array<{ path: st
 function filesFor(username: string, chat: AssistantMessage[], newest: string, input: TurnInput, keeps: boolean): Record<string, string> | undefined {
   const files: Record<string, string> = {};
   for (const m of chat) if (m.role === "user" && (keeps || m.id === newest)) for (const p of folderPictures(username, m)) files[p.path] = `base64:${readFileSync(p.file).toString("base64")}`;
-  input.pasted.forEach((p, i) => (files[pastedName(p.name, i, input.dir)] = p.text));
+  Object.assign(files, input.projectFiles);
+  input.pasted.forEach((p, i) => (files[pastedName(p.name, i, input.pasteSource ?? newest)] = p.text));
   return Object.keys(files).length ? files : undefined;
 }
 
@@ -845,8 +848,9 @@ function messageOf(username: string, id: string): AssistantMessage | undefined {
 export function noteStep(username: string, turn: string, label: string, tool?: string) {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
-  // A handoff is the last tool of a pass. Further activity withdraws it.
-  if (m.checkpoint?.handoff) delete m.checkpoint.handoff;
+  // An explicit handoff is the last action. An unfinished checkpoint also
+  // protects long work that continues using tools in this pass.
+  if (m.checkpoint?.handoff && !m.checkpoint.unfinished) delete m.checkpoint.handoff;
   // an active multi-step turn keeps its MCP job token alive past JOB_TOKEN_MS (throttled to 1 write/min in auth.ts)
   touchJobTokens(turn);
   const steps = (m.steps ??= []);
@@ -1076,7 +1080,7 @@ export function saveWorkCheckpoint(username: string, turn: string, point: NonNul
   if (point.handoff) {
     const chat = chatWithTurn(username, turn);
     const job = chat && latestJob(chat.messages);
-    // A repeated checkpoint isn't a new pass. Jobs already have their own completion signal.
+    // A repeated checkpoint is not a new pass. Jobs already have their own completion signal.
     if (job?.reply !== m || job.work.some(w => w.status === "running") ||
         job.history.some(h => h !== m && h.checkpoint?.completed === point.completed && h.checkpoint.evidence === point.evidence)) delete point.handoff;
   }
@@ -1096,6 +1100,8 @@ export function presentEditPlan(username: string, turn: string, args: Record<str
   const run = runsOf(username).get(turn);
   if (m?.status !== "thinking" || !run || run.signal.aborted || unattended(username, turn)) return false;
   Object.assign(m, editProposal(args));
+  const list = chatWithTurn(username, turn)?.messages;
+  if (list && !list.some(x => x.production !== undefined || (x !== m && x.editPlan))) m.production = true;
   run.abort(PLAN_PRESENTED);
   return true;
 }
@@ -1896,7 +1902,7 @@ function workForCut(w: AssistantWork, editId: string, variant?: string): boolean
 export function enrichMessages(stored: AssistantMessage[], latestByAsset?: ReadonlyMap<string, number>): AssistantMessage[] {
   // a card's resume text is the chat's own (workEnded), never the page's
   // Recovery evidence can name files or commands. Only the human-readable milestone is a chat step.
-  const messages = stored.map(({ checkpoint: _checkpoint, runner: _runner, ...m }) =>
+  const messages = stored.map(({ checkpoint: _checkpoint, runner: _runner, production: _production, ...m }) =>
     m.work?.some((w) => w.resume !== undefined) ? { ...m, work: m.work.map(({ resume: _resume, ...w }) => w) } : m);
   for (const m of messages) if (m.status === "thinking" && waitingForRelay(m.id)) {
     const refusal = refusedDelivery(m.id);
@@ -2264,7 +2270,7 @@ function newestFacts(input: TurnInput, msgId: string, hasReadTool = true): strin
   if (input.clips.length) out.push(clipsSaid(input.clips));
   if (input.refs.length) out.push(refsSaid(input.refs));
   if (input.note) out.push(input.note);
-  for (const [i, p] of input.pasted.entries()) out.push(`The user pasted "${p.name}" (${p.text.length.toLocaleString("en-US")} characters), in ${pastedName(p.name, i, input.dir)}.`);
+  for (const [i, p] of input.pasted.entries()) out.push(`The user pasted "${p.name}" (${p.text.length.toLocaleString("en-US")} characters), in ${pastedName(p.name, i, input.pasteSource ?? msgId)}.`);
   const c = input.context;
   if (c) {
     out.push(`The user is on ${c.path}${c.title ? ` (page title: ${c.title})` : ""}.${c.visible ? ` On screen: ${c.visible}` : ""}`);
@@ -2507,7 +2513,7 @@ export async function answerWithTools(
   // the reply's usage counts under its chat's workspace, whatever the window that sent the message is in (Settings → Usage)
   const workspace = await workspaceOfTurn(username, opts.turn);
   const here = await (workspace ? workspaceScope.run({ id: workspace }, () => guideHere(username)) : guideHere(username));
-  const fullGuide = SYSTEM + installGuide + (here ? `\n\n${here}` : "");
+  const fullGuide = SYSTEM + "\n" + localDelivery() + installGuide + (here ? `\n\n${here}` : "");
 
   const setReplyAi = async (r: Route) => {
     const replyMsg = messageOf(username, opts.turn);
@@ -2564,7 +2570,11 @@ export async function answerWithTools(
     // Automatic passes and Resume use the original brief's local job records.
     // Exclude later queued messages, even when they share a chat and CLI session.
     const list = chatWith(load(username), opts.turn)?.messages;
-    const jobKey = (list && latestJob(list.slice(0, list.findIndex((m) => m.id === opts.turn) + 1))?.original.id) ?? opts.turn;
+    const history = list?.slice(0, list.findIndex((m) => m.id === opts.turn) + 1);
+    const production = history ? productionIndex(history) : -1;
+    const jobKey = history && production > 0 && history[production]?.production
+      ? history[production - 1]!.id
+      : (history && latestJob(history)?.original.id) ?? opts.turn;
     const answer = await usageIn(workspace, () => streamMacClaude(system, turnText, opts.cancel, (t) => {
       if (t.length > 0) activity = true;
       touchJobTokens(opts.turn);
@@ -2579,7 +2589,7 @@ export async function answerWithTools(
       permissionMode,
       timeoutMs: 0, // An assistant turn runs until completion, Stop, or loss of its runner.
       // what the reply needs to go on after a restart of the server (onAdopt below)
-      keep: { kind: "assistant", username, turn: opts.turn, jobKey, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
+      keep: { kind: "assistant", username, turn: opts.turn, jobKey, asks: !!asks, mac: fromMac.has(opts.turn) },
       ...(session ? { session: { ...session, chat: true, ...(opts.wake ? { wake: true } : {}) }, onSession: (s: MacSession) => (kept = s) } : {}),
       ...hooks,
       onStep: (label: string) => {
@@ -2743,18 +2753,59 @@ export const pageOfTurn = (turn: string | null): AssistantContext | undefined =>
  */
 const pastedFor = new Map<string, { ask: string; texts: string[] }>();
 
-/**
- * Each reply being written has a place 0..MAX_RUNNING-1 of its own: the Mac writes every reply's pictures and pastes in
- * one assistant folder, so two at once would write over each other's "pasted/01-…". Place 0 keeps the plain paths, and
- * the folder holds at most MAX_RUNNING sets, each overwritten by the next reply in that place.
- */
-const places = new Map<string, number>();
-function placeOf(username: string, reply: string): string {
-  const used = new Set([...runsOf(username).keys()].map((id) => places.get(id)));
-  let n = 0;
-  while (used.has(n)) n++;
-  places.set(reply, n);
-  return n ? `place-${n}/` : "";
+/** Attach the brief to the chat, not to a CLI session or a temporary execution slot. */
+export function noteVideoStart(username: string, turn: string, staged: boolean) {
+  const chat = chatWithTurn(username, turn);
+  const m = messageOf(username, turn);
+  if (!chat || m?.status !== "thinking" || !runsOf(username).has(turn)) return;
+  const prior = chat.messages[chat.messages.indexOf(m) - 1];
+  if (prior?.role !== "user" || prior.internal || prior.resumeOf || statusQuestion(prior)) return;
+  const previous = chat.messages[chat.messages.indexOf(m) - 2];
+  if (!previous?.editPlan) m.production = staged;
+}
+
+function productionIndex(list: AssistantMessage[]) {
+  for (let i = list.length - 1; i >= 0; i--) if (list[i]!.production !== undefined) return i;
+  return list.findIndex(m => m.editPlan);
+}
+
+function productionNote(username: string, list: AssistantMessage[], files: Record<string, string>): string {
+  // A plan from an older app also establishes a production. The guide marks the
+  // first reply on newer ones. Keep revisions and their approvals in that film.
+  const first = productionIndex(list);
+  if (first < 1 || list[first]!.production === false) return "";
+  const film = list.slice(first - 1);
+  const plan = film.map(m => m.editPlan).lastIndexOf(true);
+  const brief = film[0]!;
+  const note = [`Active video brief: ${brief.text} ${marks(username, brief, true)}`];
+  if (plan >= 0 && plan < film.length - 2) {
+    note.push(`Latest proposed plan (check the creator's response): ${film[plan]!.text}`);
+    for (const answer of film.slice(plan + 1, -1)) {
+      if (answer.role === "user" && !answer.internal && !answer.resumeOf && !statusQuestion(answer)) note.push(`Creator's response: ${answer.text}`);
+    }
+  }
+  const helper = serverKind() === "mac" ? undefined : reviewSource();
+  if (helper) {
+    files[reviewScript] = helper;
+    note.push(reviewHelp);
+  }
+  const point = checkpointNote(film);
+  if (point) note.push(point);
+  for (const m of film) {
+    if (m.role !== "user" || !m.pasted?.length || !UUID.test(m.id)) continue;
+    const file = pasteFile(username, m.id);
+    if (!existsSync(file)) {
+      note.push(`Original paste unavailable: ${m.pasted.join(", ")}. Verify the script with the creator before using it.`);
+      continue;
+    }
+    const pastes: AssistantPaste[] = JSON.parse(readFileSync(file, "utf8"));
+    pastes.forEach((p, i) => {
+      const name = pastedName(p.name, i, m.id);
+      files[name] = p.text;
+      note.push(`Input ${name} (SHA-256 ${createHash("sha256").update(p.text).digest("hex")})`);
+    });
+  }
+  return note.join("\n");
 }
 
 /**
@@ -2837,7 +2888,7 @@ let runEnded: RunEnded | undefined;
 export const setRunEnded = (fn: RunEnded): void => void (runEnded = fn);
 
 /**
- * After a restart of the server: a reply the Mac is still writing goes on where it was, with its Stop, its place, its
+ * After a restart of the server: a reply the Mac is still writing goes on where it was, with its Stop, its
  * approvals and its tools. A scheduled run's reply too. When: the Mac's next post about it arrives, its person
  * presses Stop, or a minute after boot (lib/mac-claude.ts adoptKept).
  */
@@ -2852,7 +2903,6 @@ onAdopt("assistant", (open) => {
       runsOf(username).delete(turn);
       continue;
     }
-    places.set(turn, Number(keep.place) || 0);
     if (keep.mac) fromMac.add(turn);
     void runReply(username, turn, (run) =>
       ended(turn, (async () => {
@@ -2960,7 +3010,6 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     fromMac.delete(replyId);
     pages.delete(replyId);
     pastedFor.delete(replyId);
-    places.delete(replyId);
     if (
       chat?.edit &&
       !chat.pendingResume &&
@@ -3215,7 +3264,7 @@ function continueSavedWork(username: string, conv: Conv, chat: Chat): boolean {
   const interrupted = m?.interrupted && m.status === "error" &&
     (m.checkpoint || m.progress?.completed || m.steps?.includes("Running a command"));
   const handoff = m?.status === "done" && m.checkpoint?.handoff;
-  if (!m || (!interrupted && !handoff) || m.editPlan || m.folderAsk || m.choices?.length ||
+  if (!m || (!interrupted && !handoff) || m.editPlan || m.folderAsk || m.choices?.length || m.send ||
       chat.pendingResume || chat.pendingWake || isSettled(conv, chat) || asking(conv, chat) ||
       m.approvals?.some(a => a.status === "expired") || unattended(username, m.id)) return false;
   const job = latestJob(chat.messages);
@@ -3552,20 +3601,27 @@ function startHeld(
   const sent = sentLines.length ? sentLines.join("\n") : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
   let pasted = h.pasted;
+  let pasteSource = asked.id;
+  const projectFiles: Record<string, string> = {};
+  let production = "";
   try {
     if (pasted.length) keepPastes(username, asked.id, pasted);
     else if (asked.resumeOf || asked.woke) {
       const original = latestJob(list.slice(0, i + 1))?.original;
       if (original?.pasted?.length && UUID.test(original.id)) {
         const file = pasteFile(username, original.id);
-        if (existsSync(file)) pasted = JSON.parse(readFileSync(file, "utf8")) as AssistantPaste[];
+        if (existsSync(file)) {
+          pasteSource = original.id;
+          pasted = JSON.parse(readFileSync(file, "utf8")) as AssistantPaste[];
+        }
       }
     }
+    production = productionNote(username, list.slice(0, i + 1), projectFiles);
   } catch {
     markError(reply, "Could not save or read the pasted text. Check the storage folder and try again.");
     return false;
   }
-  const input: TurnInput = { text: asked.text, images, pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
+  const input: TurnInput = { text: asked.text, images, pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], pasteSource, projectFiles, context: h.context, note: [sent, h.fit, production].filter(Boolean).join("\n") || undefined };
   if (h.context?.mac) fromMac.add(reply.id);
   if (h.context) pages.set(reply.id, h.context);
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });

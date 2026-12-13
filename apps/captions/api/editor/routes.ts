@@ -73,7 +73,7 @@ import { critiqueVideoFile } from "./critique";
 import { BACKGROUND_KINDS } from "./ended";
 import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
 import { facesOf, fileInReview, keepUpright, previewFile, previewSize, rendersOf } from "./preview";
-import { buildEditPack, packContent, runRenderCheck } from "./pack";
+import { buildEditPack, checkPictures, packContent, runRenderCheck } from "./pack";
 import { evaluateRender } from "./evaluator";
 import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
@@ -2904,6 +2904,14 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
           if (!qc.ok) {
             await rm(tmpDest, { force: true });
             return c.json({ error: `Render check failed: ${qc.why}`, code: "invalid" }, 400);
+          }
+          if (wantFileToReview && !(typeof b.reviewedReplays === "string" && b.reviewedReplays.trim())) {
+            const pictures = await checkPictures(tmpDest);
+            if (pictures.matches.length) {
+              await rm(tmpDest, { force: true });
+              return c.json({ ok: false, filed: false, pictures,
+                note: "Possible repeated footage. Compare the listed times with sound. Repair filler or give the reason for intentional repeats in reviewed_replays and file again." });
+            }
           }
           await rename(tmpDest, dest);
         } catch (err) {

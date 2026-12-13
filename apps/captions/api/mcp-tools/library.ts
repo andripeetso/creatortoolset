@@ -557,6 +557,7 @@ export const libraryTools: ToolModule = {
         }
       }
 
+      const original = fileOf(row.version_id, ctx.user.username, row.source_path);
       const play = mediaFile(row.version_id, "play");
       const gate = play ? await serveGate(row.version_id, "play", play) : null;
       let mediaPath: string | null = null;
@@ -579,6 +580,10 @@ export const libraryTools: ToolModule = {
         }
       }
       if (!mediaPath) {
+        if (original.local_path) return {
+          versionId: row.version_id, ...original, frames: [], requested_s: requestedTimes,
+          note: "No frames on this server. Inspect these times from the original on its computer with FFmpeg or the local film-check.mjs helper.",
+        };
         if (gate && !gate.ok) {
           throw new ToolError(String((gate.body as { error?: string } | undefined)?.error ?? "This clip's media cannot be served here."));
         }
@@ -605,7 +610,7 @@ export const libraryTools: ToolModule = {
       const images: Array<{ text: string; jpeg: string; mimeType: string }> = [];
       const frames: Array<{ atS?: number; label: string }> = [];
       const notes: string[] = [];
-      if (thumbFallback) notes.push("Showing thumbnail preview because the full media file is not available on this server.");
+      if (thumbFallback) notes.push("Showing thumbnail preview because the full media file is not available on this server. No requested moments were checked. Inspect the original at requested_s with FFmpeg or node film-check.mjs --frames FILE NEW_FRAME_FOLDER SECONDS ... on the computer holding it.");
 
       let failed = 0;
       for (const t of times) {
@@ -642,6 +647,7 @@ export const libraryTools: ToolModule = {
         kind: row.kind,
         ...(probe ? { probe } : {}),
         frames,
+        ...(thumbFallback ? { thumbnail_only: true, ...original, requested_s: requestedTimes ?? [] } : {}),
         ...(notes.length ? { note: notes.join(" ") } : {}),
         _images: images,
       };

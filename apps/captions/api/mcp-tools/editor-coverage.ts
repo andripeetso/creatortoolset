@@ -34,6 +34,7 @@ export const coverageTool: ToolDef = {
             kind: { type: "string", enum: kinds },
             duration_s: seconds,
             source: { type: "string", description: "Same original ID across crops and exports. For gaps, describe the missing shot." },
+            original: { type: "string", description: "Original recording ID when source is a renamed take or export. Use its original in_s and source_s." },
             action: { type: "string", description: "What viewers see, e.g. walking through town. Reuse the same short label across files, angles and takes of the same action. Only matching labels are grouped." },
             in_s: { type: "number", minimum: 0, description: "Required for video, in the original file." },
             source_s: { ...seconds, description: "Source time consumed if retimed." },
@@ -75,7 +76,7 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
   if (!positive(target_s) || !Array.isArray(shots)) throw new ToolError("Give a positive target_s and the shots in playback order.");
   const pictures: Picture[] = [];
   const gaps: { at: number; need: string; duration_s: number }[] = [];
-  const generated: number[] = [];
+  const generated: number[] = [], unknown: number[] = [];
   const actions = new Map<string, { action: string; at: number[]; duration_s: number }>();
   const unlabeled: number[] = [];
   const cutChecks: { at: number; source: string }[] = [];
@@ -85,7 +86,7 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
     const { kind, duration_s, source, in_s, source_s, generated: ai, action } = (shot ?? {}) as Args;
     if (typeof kind !== "string" || !kinds.includes(kind) || !positive(duration_s) || typeof source !== "string" || !source.trim())
       throw new ToolError(`Shot ${i + 1} needs a kind, positive duration_s and source or missing picture description.`);
-    const src = source.trim();
+    const src = kind !== "gap" && typeof shot.original === "string" && shot.original.trim() ? shot.original.trim() : source.trim();
     // A new label or a fresh source range can still leave the framing almost unchanged.
     // These are comparison points, not defects or instructions to zoom.
     if (kind !== "gap" && previousSource === src) cutChecks.push({ at: round(at), source: src });
@@ -101,6 +102,7 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
         group.duration_s += duration_s;
         actions.set(key, group);
       } else unlabeled.push(round(at));
+      if (ai !== true && ai !== false) unknown.push(round(at));
       if (ai === true) {
         generated.push(round(at));
         generatedS += duration_s;
@@ -118,11 +120,12 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
   if (target_s - at > 1e-6) gaps.push({ at: round(at), need: "Unplanned ending", duration_s: round(target_s - at) });
   return {
     planned_s: round(at), gaps, graphic_s: round(graphicS), generated_s: round(generatedS), generated_at: generated,
+    ...(unknown.length ? { origin_unknown_at: unknown, origin_note: "Generated duration counts only labelled material. Verify unknown origins against originals." } : {}),
+    unlabeled_at: unlabeled,
     ...(cutChecks.length ? { cut_checks: cutChecks } : {}),
     ...(actions.size ? {
       repeated_actions: [...actions.values()].filter(group => group.at.length > 1)
         .map(group => ({ ...group, duration_s: round(group.duration_s) })),
-      unlabeled_at: unlabeled,
     } : {}),
     ...(pauses === undefined ? {} : { pause_notes: pauseNotes(pauses, target_s) }),
     ...pictureUse(pictures),

@@ -21,6 +21,14 @@ describe("new video guidance", () => {
     expect(new Set(moves).size).toBe(EDIT_FORMATS.length);
   });
 
+  it("recognizes an informal documentary commission without treating a document or a trailer as a film", () => {
+    for (const brief of ["Make a YouTube doc about why the town changed", "Tell the true story of a town in a 12-minute YouTube video with interviews and archive footage", "A 24-minute YouTube video with narration, old gameplay and a photo"]) {
+      expect(guideFor({ brief })).toMatchObject({ format: "documentary", staged: true });
+    }
+    expect(guideFor({ brief: "Make a reel from a YouTube doc" }).format).toBe("short_talking");
+    expect(guideFor({ brief: "Read my doc about taxes" }).format).toBeNull();
+  });
+
   it("scales the work separately from the output format", () => {
     const demo = { brief: "Screen tutorial" };
     const simple = guideFor(demo);

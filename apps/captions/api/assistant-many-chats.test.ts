@@ -270,15 +270,19 @@ describe("many chats", () => {
     const jobs = [await p.claim(), await p.claim()];
     const one = byText(jobs, "Open one");
     const two = byText(jobs, "Other one");
-    expect(one.files).toEqual({ "pasted/01-notes.txt": "first notes" });
-    expect(two.files).toEqual({ "place-1/pasted/01-notes.txt": "second notes" });
-    expect(two.user).toContain("in place-1/pasted/01-notes.txt");
+    const first = Object.keys(one.files!)[0]!;
+    const second = Object.keys(two.files!)[0]!;
+    expect(first).not.toBe(second);
+    expect(one.files![first]).toBe("first notes");
+    expect(two.files![second]).toBe("second notes");
+    expect(two.user).toContain("in " + second);
     await p.answer(one.id, "Read.");
     await settled(p, (await p.view()).id);
-    // the free place 0 goes to the next reply
+    // A later reply also leaves the first input intact.
     await p.send({ text: "Open two", pasted: [{ name: "Notes", text: "third" }] });
     const three = await p.claim();
-    expect(three.files).toEqual({ "pasted/01-notes.txt": "third" });
+    expect(Object.values(three.files!)).toEqual(["third"]);
+    expect(three.files![first]).toBeUndefined();
     await p.answer(three.id, "Ok.");
     await p.answer(two.id, "Ok.");
   });

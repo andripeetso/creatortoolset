@@ -151,7 +151,7 @@ describe("WS-01: prompt hygiene, compact non-tool system, and 16k workspace cap"
     const prompt = promptFor(
       "alex",
       [{ id: "u1", role: "user", text: "Hello", at: 1 }],
-      { text: "Hello", images: [], pasted: [], fileIds: [], files: [], paths: [], local: [], clipIds: [], clips: [], refInputs: [], refs: [], dir: "", context: { path: "/editor", title: "Editor", timezone: "America/New_York" } },
+      { text: "Hello", images: [], pasted: [], fileIds: [], files: [], paths: [], local: [], clipIds: [], clips: [], refInputs: [], refs: [], context: { path: "/editor", title: "Editor", timezone: "America/New_York" } },
       true,
       { ledger: { recentTools: [{ tool: "editor_get", summary: "edit_42 ready", at: 1 }] }, hasReadTool: true },
     );

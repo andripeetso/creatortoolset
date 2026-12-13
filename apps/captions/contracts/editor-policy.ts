@@ -310,7 +310,7 @@ export interface PolicyInferenceInput {
 }
 
 function namedFormat(text: string): EditFormat | undefined {
-  if (/\b(documentary|mini[- ]?doc|docuseries|short film)\b/.test(text)) return "documentary";
+  if (/\b(documentary|mini[- ]?doc|docuseries|short film|(?:youtube|feature|short|video|long[- ]form) doc)\b/.test(text)) return "documentary";
   if (/\b(visualizer|audio[- ]?reactive|waveform|spectrum|background video)\b/.test(text)) return "visualizer_graphic";
   if (/\b(slideshow|photo essay|photo montage|gallery)\b/.test(text)) return "slideshow";
   if (/\b(montage|recap|music video|hype|sizzle|beat[- ]?sync)\b/.test(text)) return "montage_music";
@@ -332,6 +332,8 @@ export function suggestEditFormat(input: PolicyInferenceInput): EditFormat | und
   if (named) return named;
 
   const text = `${brief} ${name}`;
+  if (/\b(?:true story|oral history|history of|untold story|rise and fall)\b/.test(text) ||
+      (/\b(?:narration|narrated|voice[ -]?over)\b/.test(text) && /\b(?:archiv(?:e|al)|old|historic(?:al)?|period|found) (?:footage|film|photos?|recordings?|gameplay|images?|clips?)\b/.test(text))) return "documentary";
   if (/\btravel\b/.test(text)) return "vlog_pov";
   if (input.stillRatio !== undefined && input.stillRatio >= 0.7) return "slideshow";
   if (input.screenUiRatio !== undefined && input.screenUiRatio >= 0.5) return "screen_demo";
