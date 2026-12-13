@@ -53,10 +53,16 @@ export function GalleryFrame({ size }: { size?: number | null }) {
 /** `lead`: files going in, sized like the clips (./ImportProgress.tsx). */
 export function GalleryGrid({ assets, size, tile, lead }: { assets: readonly AssetCard[]; size?: number | null; tile: (a: AssetCard, ownShape: boolean) => ReactNode; lead?: ReactNode }) {
   const photos = assets.length > 0 && assets.every((a) => a.kind === "image");
+  // Landscape clips span two tracks. Fit whole pairs so a narrow gallery never leaves an empty strip on the right.
+  const columns = galleryColumns(size);
+  if (!lead && !photos && assets.length > 0 && assets.every((a) => wide(a))) {
+    const track = `minmax(min(${size ? Math.round(size * 0.45) : 170}px, calc(50% - 4px)), 1fr)`;
+    columns.style = { gridTemplateColumns: `repeat(auto-fill, ${track} ${track})` };
+  }
   return (
     <>
       {(!photos || lead) && (
-        <div {...galleryColumns(size)}>
+        <div {...columns}>
           {lead}
           {!photos && assets.map((a, i) => <GalleryCell key={a.id} asset={a} index={i} tile={tile} />)}
         </div>

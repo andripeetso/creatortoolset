@@ -14,6 +14,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { promptDialog } from "@/lib/dialogs";
 import { cn } from "@/lib/utils";
 import { photoVersion, revealClip, revealsHere } from "./clip";
+import { folderAction } from "./folders";
 
 /**
  * Picking several clips in the Media Library (LibraryPage.tsx), as Review picks videos: a plain click still opens a clip,
@@ -215,7 +216,7 @@ export function ClipMenu({
       {on.folder && <ContextMenuItem onSelect={on.folder}>{count > 1 ? `New folder with ${count.toLocaleString()} clips` : "New folder with clip"}</ContextMenuItem>}
       {moveTo.length > 0 && (
         <ContextMenuSub>
-          <ContextMenuSubTrigger>Move to</ContextMenuSubTrigger>
+          <ContextMenuSubTrigger>{folderAction(moveTo)}</ContextMenuSubTrigger>
           <ContextMenuSubContent className="max-h-80 w-52 overflow-y-auto">
             <MoveChoices to={moveTo} onMove={on.move} Item={ContextMenuItem} />
           </ContextMenuSubContent>
@@ -286,8 +287,8 @@ export function PickBar({
             {moveTo.length > 0 && (
               <DropdownMenu modal={false}>
                 <DropdownMenuTrigger asChild>
-                  <Button size="sm" className={cn(barButton, "bg-violet-600 text-white hover:bg-violet-500")} title="Move to">
-                    <Folder /> <span className="hidden sm:inline">Move to</span>
+                  <Button size="sm" className={cn(barButton, "bg-violet-600 text-white hover:bg-violet-500")} title={folderAction(moveTo)}>
+                    <Folder /> <span className="hidden sm:inline">{folderAction(moveTo)}</span>
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="center" side="top" className="max-h-80 w-56 overflow-y-auto">

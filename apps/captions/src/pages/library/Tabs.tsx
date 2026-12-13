@@ -3,7 +3,7 @@ import type { LucideIcon } from "lucide-react";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
 import { LIBRARY_REFS } from "@/lib/chat-clips";
-import { DRAG } from "./moves";
+import { DRAG, type Roll } from "./moves";
 
 /**
  * The tabs across the top of the Gallery (LibraryPage.tsx): All, A-roll, B-roll, Videos, Photos, Audio, then the folders
@@ -45,20 +45,28 @@ const readHidden = (key: string): string[] => {
     return [];
   }
 };
-export function useHiddenTabs(libraryId: string | null | undefined): [string[], (id: string, hide: boolean) => void] {
-  const key = `ct.library.hiddenTabs.${libraryId ?? ""}`;
+export function useTabPreferences(libraryId: string | null | undefined, rollFolders: Roll[]) {
+  const key = (name: string) => `ct.library.${name}.${libraryId ?? ""}`;
   const [, redraw] = useState(0);
-  const hidden = readHidden(key);
-  const set = (id: string, hide: boolean) => {
-    const next = hide ? [...new Set([...hidden, id])] : hidden.filter((x) => x !== id);
+  const hidden = readHidden(key("hiddenTabs"));
+  const rolls = readHidden(key("rollTabs"));
+  const firstTab = readHidden(key("firstTab"))[0];
+  const write = (name: string, next: string[]) => {
     try {
-      localStorage.setItem(key, JSON.stringify(next));
+      localStorage.setItem(key(name), JSON.stringify(next));
+      hiddenNow.delete(key(name));
     } catch {
-      hiddenNow.set(key, next);
+      hiddenNow.set(key(name), next);
     }
     redraw((n) => n + 1);
   };
-  return [hidden, set];
+  // Existing roll folders keep their tabs. Otherwise either roll can be shown as a filter alone.
+  const hiddenTabs = [...hidden, ...(["a", "b"] as const).filter((r) => !rollFolders.includes(r) && !rolls.includes(r))];
+  const hideTab = (id: string, hide: boolean) => {
+    write("hiddenTabs", hide ? [...new Set([...hidden, id])] : hidden.filter((x) => x !== id));
+    if (id === "a" || id === "b") write("rollTabs", hide ? rolls.filter((x) => x !== id) : [...new Set([...rolls, id])]);
+  };
+  return { hiddenTabs, hideTab, firstTab, setFirstTab: (id: string) => write("firstTab", id ? [id] : []) };
 }
 
 /** `all` in order with the slots of `shown` refilled from `order` (the shown ones dragged): the hidden ones keep their place */

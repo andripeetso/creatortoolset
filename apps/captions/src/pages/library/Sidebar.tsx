@@ -294,9 +294,9 @@ export function SidebarSheet({ picked, children }: { picked: boolean; children: 
   return (
     <Sheet>
       <SheetTrigger asChild>
-        <Button size="sm" variant="outline" className="h-8 gap-1.5 border-zinc-800 bg-transparent lg:hidden">
+        <Button size="sm" variant="outline" aria-label="Filters" className="h-8 gap-1.5 border-zinc-800 bg-transparent max-sm:w-8 max-sm:p-0 lg:hidden">
           <SlidersHorizontal className="h-3.5 w-3.5" />
-          Filters
+          <span className="hidden sm:inline">Filters</span>
           {picked && <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-violet-500" />}
         </Button>
       </SheetTrigger>

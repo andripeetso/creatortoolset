@@ -11,6 +11,16 @@ import { rollOfFolder } from "./moves";
 /** A folder clips go in: a plain collection. A saved search takes none (dropping on it would change the clip itself). */
 export const holdsClips = (c: Collection) => c.kind === "manual";
 
+/** Only a clip in a specific folder can move out of it (the Top level destination). */
+export const folderAction = (destinations: { id: string | null }[]) =>
+  destinations.some((f) => f.id === null) ? "Move to" : "Add to folder";
+
+/** An automatic shoot can outlive its last visible clip. Keep the record for restores and direct links. */
+export function browsableFolders(all: Collection[]): Collection[] {
+  const parents = new Set(all.map((c) => c.parentId));
+  return all.filter((c) => !c.shoot || c.count !== 0 || c.tab || parents.has(c.id));
+}
+
 /** The page's address for a folder (null: the top). */
 export const folderTo = (id: string | null) => (id ? `/library?f=${encodeURIComponent(id)}` : "/library");
 

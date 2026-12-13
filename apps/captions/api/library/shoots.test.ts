@@ -133,6 +133,18 @@ beforeAll(() => {
 });
 
 describe("Smart folders by shoot", () => {
+  it("finished, hidden and trashed videos never start an empty shoot, including on startup", async () => {
+    const d = libraryDb();
+    lib("lib_invisible");
+    for (const id of ["export", "hidden", "trash"]) clip("lib_invisible", id, { capturedAt: DAY1 });
+    d.prepare("UPDATE assets SET filed_roll = 'none' WHERE id = 'export'").run();
+    d.prepare("UPDATE assets SET left_hidden_at = 1 WHERE id = 'hidden'").run();
+    d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'trash'").run();
+    for (const id of ["export", "hidden", "trash"]) organizeOnProbe(d, `v-${id}`, null);
+    expect(await refileShoots(d, "lib_invisible")).toBe(0);
+    expect(foldersOf("lib_invisible")).toEqual([]);
+  });
+
   it("30 car and 30 kitchen clips of one day and place: one shoot folder, the topics stay tags", () => {
     const d = libraryDb();
     for (let i = 0; i < 30; i++) organizeOnProbe(d, clip("lib_one", `car${i}`, { duration: 9, capturedAt: DAY1 + i * 4 * MIN, tz: -360, country: "CR" }, "driving pov"), null);

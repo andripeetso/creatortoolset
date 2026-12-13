@@ -30,8 +30,8 @@ const STRIP = ["bg-lime-500", "bg-sky-500", "bg-amber-500", "bg-violet-500", "bg
  * saved search (`query`, at once and free) or a rule (`rule`, each clip read to file it, smart.ts).
  */
 export const AUTOMATIC: { name: string; about: string; query?: SearchQuery; rule?: string }[] = [
-  { name: "A-roll", about: "Clips marked A-roll: someone talking to camera", query: { roll: "a" } },
-  { name: "B-roll", about: "Clips marked B-roll: no one talking to camera", query: { roll: "b" } },
+  { name: "A-roll", about: "Talking takes that carry the story", query: { roll: "a" } },
+  { name: "B-roll", about: "Supporting footage and cutaways", query: { roll: "b" } },
   { name: "Unsorted", about: "Videos in no folder", query: { kind: ["video"], unfiled: true } },
   { name: "Vertical", about: "Clips taller than wide", query: { orientation: "vertical" } },
   { name: "Horizontal", about: "Clips wider than tall", query: { orientation: "horizontal" } },
@@ -97,12 +97,14 @@ export function SmartFolderLine({ folder, onOpen }: { folder: Collection; onOpen
 /** New folder: a plain one unless Smart folder is checked; then its criteria, or one of AUTOMATIC. `parentId` undefined: closed */
 export function NewFolderDialog({
   libraryId,
+  tab,
   parentId,
   folders,
   onClose,
   onCreated,
 }: {
   libraryId: string;
+  tab?: boolean;
   parentId: string | null | undefined;
   folders: Collection[];
   onClose: () => void;
@@ -115,13 +117,16 @@ export function NewFolderDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const open = parentId !== undefined;
+  const request = useRef(0);
   useEffect(() => {
+    setBusy(false);
     setName("");
     setAuto(false);
     setRule("");
     setPreset(null);
     setError(null);
-  }, [open]);
+    return () => { request.current++; };
+  }, [open, parentId]);
   // the A-roll or B-roll folder is the library's one place for that mark: offered once
   const offered = AUTOMATIC.filter((a) => !a.query?.roll || !folders.some((f) => sameQuery(f.query, a.query)));
   const pick = (a: (typeof AUTOMATIC)[number]) => {
@@ -140,21 +145,25 @@ export function NewFolderDialog({
     const r = auto ? rule.trim() : "";
     const query = auto ? preset?.query : undefined;
     const parent = parentId ? { parentId } : {};
+    const current = ++request.current;
     setBusy(true);
     try {
-      onCreated(await createCollection(libraryId, query ? { name: n, kind: "smart", query, ...parent } : { name: n, ...(r ? { rule: r } : {}), ...parent }));
+      const made = await createCollection(libraryId, query ? { name: n, kind: "smart", query, ...parent } : { name: n, ...(r ? { rule: r } : {}), ...parent });
+      if (current !== request.current) return;
+      onCreated(made);
       onClose();
     } catch (err) {
-      setError(message(err));
+      if (current === request.current) setError(message(err));
     } finally {
-      setBusy(false);
+      if (current === request.current) setBusy(false);
     }
   };
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent aria-describedby={undefined} className="sm:max-w-md">
         <form onSubmit={(e) => void create(e)} className="flex flex-col gap-3">
-          <DialogTitle className="text-base">New folder</DialogTitle>
+          <DialogTitle className="text-base">{tab ? "New tab" : "New folder"}</DialogTitle>
+          {tab && <p className="text-sm text-muted-foreground">Create a folder and pin it to the Gallery for everyone in this library.</p>}
           <label className="flex flex-col gap-1.5 text-sm font-medium">
             Name
             {/* no leading spaces: a name of spaces is empty, and `required` says so at the field */}
@@ -196,7 +205,7 @@ export function NewFolderDialog({
             <Button type="button" variant="outline" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit">
+            <Button type="submit" disabled={busy || !name.trim() || (auto && !preset?.query && !rule.trim())}>
               {busy && <Spinner />}
               Create
             </Button>
@@ -410,7 +419,7 @@ export function ReorganizeDialog({
         className={`flex max-h-[90dvh] flex-col gap-4 overflow-y-auto ${ways ? "sm:max-w-4xl" : "sm:max-w-lg"}`}
       >
         <div className="flex items-baseline gap-2 pr-6">
-          <DialogTitle className="text-base">Reorganize</DialogTitle>
+          <DialogTitle className="text-base">Suggest folders</DialogTitle>
           {read && (
             <span className="text-xs text-zinc-500">
               {read.ways.length} ways · read at {new Date(read.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
@@ -423,7 +432,7 @@ export function ReorganizeDialog({
               The AI reads the library's tags and up to 60 clips' descriptions and proposes two or three ways to sort it into folders. Then it checks up to 150 clips to count what
               each folder would hold.
             </p>
-            <p>It runs on the AI provider set in Settings, so it uses tokens each time. Nothing moves until you press Use this on one of the ways.</p>
+            <p>Each read uses tokens from the AI provider in Settings. Applying a suggestion adds smart folders and updates the rules of folders with matching names. Files stay where they are.</p>
           </div>
         )}
         {asked && !read && !error && (
@@ -476,7 +485,7 @@ export function ReorganizeDialog({
                   </ul>
                   <Button size="sm" className="mt-auto" disabled={using !== null} onClick={() => void use(w, i)}>
                     {using === i && <Spinner />}
-                    Use this
+                    Apply folders
                   </Button>
                 </section>
               );

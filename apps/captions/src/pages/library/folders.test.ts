@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Collection } from "@contracts/library";
-import { clipHref, folderMoveOptions, foldersAt, moveOptions, moveSteps, trailOf } from "./folders";
+import { browsableFolders, clipHref, folderMoveOptions, foldersAt, moveOptions, moveSteps, trailOf } from "./folders";
 
 const f = (id: string, name: string, parentId: string | null = null, kind: Collection["kind"] = "manual"): Collection => ({ id, name, parentId, kind, createdBy: "admin" });
 const all = [
@@ -14,6 +14,13 @@ const all = [
 const names = (cs: { name: string }[]) => cs.map((c) => c.name);
 
 describe("Media Library folders", () => {
+  it("hides empty automatic shoots but keeps date-like names, pinned shoots, and parents", () => {
+    const empty = { ...f("empty", "9 Dec"), count: 0, shoot: true as const };
+    const list = [empty, f("manual", "9 Dec 2"), { ...empty, id: "tab", tab: true as const },
+      { ...empty, id: "parent" }, f("child", "Keep", "parent"), { ...empty, id: "used", count: 1 }];
+    expect(browsableFolders(list).map((c) => c.id)).toEqual(["manual", "tab", "parent", "child", "used"]);
+  });
+
   it("shows a level's own folders, folders before saved searches, A to Z; a folder whose parent is gone is at the top", () => {
     expect(names(foldersAt(all, null, ""))).toEqual(["B-roll sky", "Lost parent", "Trip", "Apples"]);
     expect(names(foldersAt(all, "trip", ""))).toEqual(["Beach"]);

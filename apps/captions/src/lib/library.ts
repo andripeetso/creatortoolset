@@ -240,7 +240,7 @@ export const createCollection = (libraryId: string, input: { name: string; kind?
   send<Collection>(`/api/library/${libraryId}/collections`, "POST", input);
 
 export const changeFolderItems = (libraryId: string, collectionId: string, assetIds: string[], add: boolean, workspace?: string) =>
-  send<{ added?: number; removed?: number }>(`/api/library/${libraryId}/collections/${collectionId}/items`, add ? "POST" : "DELETE", { assetIds }, workspace);
+  send<{ added?: number; addedIds?: string[]; removed?: number }>(`/api/library/${libraryId}/collections/${collectionId}/items`, add ? "POST" : "DELETE", add ? { assetIds, returnAddedIds: true } : { assetIds }, workspace);
 
 export const renameCollection = (libraryId: string, collectionId: string, name: string) =>
   send<Collection>(`/api/library/${libraryId}/collections/${collectionId}`, "PATCH", { name });

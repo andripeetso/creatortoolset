@@ -42,7 +42,7 @@ const server = vi.hoisted(() => ({
   asked: [] as Record<string, unknown>[],
   changed: [] as unknown[][],
   searched: [] as string[],
-  /** clips in a folder: the top level's listing (unfiled) leaves them out */
+  /** clips in a folder: only an unfiled listing leaves them out */
   filed: new Set<string>(),
   /** the library's settings as the server has them, and the changes the page sent */
   settings: {} as Record<string, unknown>,
@@ -102,9 +102,10 @@ vi.mock("@/lib/library", async (importOriginal) => ({
     return { id: "lib_tiny", name: "Tiny", storage: "local", settings: { describe: true, embed: false, setupAt: "2026-11-01T00:00:00.000Z", ...server.settings } };
   },
   // the stand-in narrows by roll the way the server does (api/library/query.ts): the page asks, it does not filter
-  listAssets: async (_: string, q: { trashed?: boolean; roll?: "a" | "b"; unfiled?: boolean; cursor?: string }) => {
+  listAssets: async (_: string, q: { trashed?: boolean; roll?: "a" | "b"; kind?: string[]; unfiled?: boolean; cursor?: string }) => {
     server.asked.push(q);
-    const items = ((q.trashed ? server.trash : server.items) as Card[]).filter((x) => (!q.roll || x.roll === q.roll) && !(q.unfiled && server.filed.has(x.id)));
+    const items = ((q.trashed ? server.trash : server.items) as Card[]).filter((x) =>
+      (!q.kind || q.kind.includes(x.kind)) && (!q.roll || x.roll === q.roll) && !(q.unfiled && server.filed.has(x.id)));
     if (server.listing) await server.listing;
     if (!server.pageSize) return { items, next: null };
     const at = Number(q.cursor ?? 0);
@@ -130,9 +131,16 @@ vi.mock("@/lib/library", async (importOriginal) => ({
   changeFolderItems: async (...a: unknown[]) => {
     server.changed.push(a);
     await server.gate; // a test holds the answer to see the page before it
-    return { added: 1 };
+    const addedIds = (a[2] as string[]).filter((id) => !server.filed.has(id));
+    return { added: addedIds.length, addedIds };
   },
   listCollections: async () => server.folders,
+  createCollection: async (_: string, input: object) => {
+    const made = { id: "new_folder", kind: "manual", parentId: null, ...input };
+    server.folders.push(made);
+    server.changed.push(["create", input]);
+    return made;
+  },
   listSources: async () => server.sources,
   getWatch: async () => server.watch,
   scanWatchNow: async () => {
@@ -974,6 +982,11 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
   const tab = (host: HTMLElement, id: string) => host.querySelector(`[data-tab="${id}"]`) as HTMLElement | null;
   /** a folder's card under the tabs */
   const card = (host: HTMLElement, name: string) => [...host.querySelectorAll<HTMLElement>("a")].find((a) => a.textContent?.includes(name));
+  const expand = async (host: HTMLElement, group = "Folders") => {
+    const button = [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((b) => b.textContent?.startsWith(group));
+    expect(button).toBeDefined();
+    if (button!.getAttribute("aria-expanded") === "false") await act(async () => button!.click());
+  };
   const dropOn = (el: Element, id: string) => {
     const e = new Event("drop", { bubbles: true, cancelable: true });
     Object.defineProperty(e, "dataTransfer", { value: { types: ["application/x-ct-media-item"], getData: (t: string) => (t === "application/x-ct-media-item" ? id : ""), files: [] } });
@@ -1048,34 +1061,117 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.asked.at(-1)?.kind).toBeUndefined();
   });
 
-  it("a folder nobody made a tab is a card under the Gallery's tabs: Photos shows the folders that hold photos and the empty ones", async () => {
+  it("Gallery shows filed footage and keeps manual folders, smart folders and shoots separate", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = [
       ...folders,
-      { id: "col_p", name: "Holiday", parentId: null, kind: "manual", count: 7, kinds: { image: 2, video: 5 }, createdBy: "admin" },
-      { id: "col_v", name: "Takes", parentId: null, kind: "manual", count: 2, kinds: { video: 2 }, createdBy: "admin" },
-      { id: "col_s", name: "Apples", parentId: null, kind: "smart", query: { q: "apples" }, createdBy: "admin" },
+      { id: "used", name: "12 Nov", parentId: null, kind: "manual", count: 1, shoot: true },
+      { id: "empty", name: "9 Nov", parentId: null, kind: "manual", count: 0, shoot: true },
+      { id: "rule", name: "Outdoors", parentId: null, kind: "manual", rule: "Filmed outside", count: 1 },
     ];
-    server.items = [clip("pic", { kind: "image" }), clip("song", { kind: "audio" })];
+    server.items = [clip("take"), clip("pic", { kind: "image" }), clip("song", { kind: "audio" })];
+    server.filed.add("take");
+    server.filed.add("pic");
     const host = await mount();
-    expect([...host.querySelectorAll('nav[aria-label="Library tabs"] button')].map((b) => b.textContent)).toEqual(["All", "A-roll0", "B-roll0", "Photos1", "Audio1"]);
-    expect(server.asked.at(-1)).toMatchObject({ unfiled: true }); // the top level: the clips in no folder, as in Folders
-    for (const name of ["Music", "Holiday", "Takes"]) expect(card(host, name)).toBeDefined();
-    expect(card(host, "A-roll")).toBeUndefined(); // it has its tab
-    expect(card(host, "Holiday")?.textContent).toContain("7");
-    await act(async () => tab(host, "photos")!.click());
-    // its card counts the photos in it, which is what opens under Photos: not all 7
-    expect(card(host, "Holiday")?.textContent).toContain("2");
-    expect(card(host, "Holiday")?.textContent).not.toContain("7");
-    expect(card(host, "Music")).toBeDefined(); // empty: it may take photos
-    expect(card(host, "Takes")).toBeUndefined();
-    expect(card(host, "Apples")).toBeDefined(); // a saved search: the kind narrows what it finds
-    // the A-roll tab hidden: its folder is a card, never out of reach
+    expect(server.asked.at(-1)?.unfiled).toBeUndefined();
+    expect(host.textContent).toContain("All clips");
+    expect(host.textContent).toContain("Tiny Acrobatics take");
+    expect(card(host, "Music")).toBeUndefined();
+    await expand(host);
+    expect(card(host, "Music")).toBeDefined(); // an empty folder made by hand
+    expect(card(host, "Outdoors")).toBeUndefined();
+    await expand(host, "Smart folders");
+    expect(card(host, "Outdoors")).toBeDefined();
+    expect(card(host, "A-roll")).toBeUndefined(); // already a tab
+    await expand(host, "Shoots");
+    expect(card(host, "12 Nov")).toBeDefined();
+    expect(card(host, "9 Nov")).toBeUndefined();
+    for (const [id, name] of [["videos", "take"], ["photos", "pic"], ["audio", "song"]]) {
+      await act(async () => tab(host, id)!.click());
+      expect(server.asked.at(-1)?.unfiled).toBeUndefined();
+      expect(host.textContent).toContain(`Tiny Acrobatics ${name}`);
+      expect(card(host, "12 Nov")).toBeUndefined();
+      expect(host.textContent).not.toContain("Shoots");
+    }
     await act(async () => tab(host, "all")!.click());
     await act(async () => void rightClick(tab(host, "a")!));
     await act(async () => menuItem("Hide tab")!.click());
-    expect(tab(host, "a")).toBeNull();
+    await expand(host, "Smart folders");
     expect(card(host, "A-roll")).toBeDefined();
+  });
+
+  it.each(["folders", "list"])("%s separates folders and unfiled clips with and without subfolders", async (view) => {
+    localStorage.setItem("library:view", view);
+    server.folders = folders;
+    server.items = [clip("loose"), clip("filed")];
+    server.filed.add("filed");
+    const host = await mount();
+    expect(server.asked.at(-1)?.unfiled).toBe(true);
+    const text = host.textContent!;
+    expect(text).toContain("Unfiled clips");
+    expect(text.indexOf("Music")).toBeLessThan(text.indexOf("Unfiled clips"));
+    expect(text.indexOf("Unfiled clips")).toBeLessThan(text.indexOf("Tiny Acrobatics loose"));
+    expect(text).not.toContain("Tiny Acrobatics filed");
+    await act(async () => card(host, "Music")!.click());
+    expect(host.textContent).not.toContain("Unfiled clips");
+  });
+
+  it("turns on B-roll and opens there next time without creating any folders or trapping All", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.items = [clip("talk", { roll: "a" }), clip("cutaway", { roll: "b" })];
+    const host = await mount();
+    expect(tab(host, "b")).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Tab settings"]')!.click());
+    const toggle = document.querySelector<HTMLElement>('[role="switch"][aria-label="B-roll"]')!;
+    await act(async () => toggle.click());
+    expect(tab(host, "b")?.textContent).toBe("B-roll1");
+    expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+    const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!;
+    await act(async () => {
+      select.value = "b";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const next = await mount();
+    await settle();
+    expect(tab(next, "b")?.getAttribute("aria-current")).toBe("page");
+    expect(next.textContent).toContain("Tiny Acrobatics cutaway");
+    expect(next.textContent).not.toContain("Tiny Acrobatics talk");
+    await act(async () => tab(next, "all")!.click());
+    expect(next.textContent).toContain("Tiny Acrobatics talk");
+    expect(server.changed).toEqual([]);
+  });
+
+  it("a preferred opening tab does not override a link to a folder", async () => {
+    localStorage.setItem("library:view", "gallery");
+    localStorage.setItem("ct.library.firstTab.lib_tiny", JSON.stringify(["b"]));
+    server.folders = folders;
+    const host = await mount("/library?f=col_m");
+    expect(where()).toBe("?f=col_m");
+    expect(host.querySelector('nav[aria-label="Folder"]')?.textContent).toContain("Music");
+  });
+
+  it("Tab settings finds existing folders and lets the owner pin a custom rule from New tab", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = [...folders, { id: "other", name: "Other", kind: "manual", parentId: null }];
+    const host = await mount();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Tab settings"]')!.click());
+    const type = async (field: HTMLInputElement | HTMLTextAreaElement, value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await type(document.querySelector<HTMLInputElement>('[aria-label="Find a folder"]')!, "mus");
+    expect(document.querySelector('[role="switch"][aria-label="Music"]')).not.toBeNull();
+    expect(document.querySelector('[role="switch"][aria-label="Other"]')).toBeNull();
+    const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === label)!;
+    await act(async () => button("New tab").click());
+    await type(document.querySelector<HTMLInputElement>('[role="dialog"] input')!, "Demos");
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+    expect(button("Create").disabled).toBe(true);
+    await type(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!, "A complete demonstration");
+    await act(async () => button("Create").click());
+    expect(server.changed).toEqual([["create", { name: "Demos", rule: "A complete demonstration" }], ["order", ["new_folder"]]]);
   });
 
   it("a folder's tab called Photos is the only Photos tab", async () => {
@@ -1095,6 +1191,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     await act(async () => void rightClick(tab(host, "col_p")!));
     await act(async () => menuItem("Hide tab")!.click());
     expect(tab(host, "col_p")).toBeNull();
+    await expand(host);
     expect(card(host, "Holiday")).toBeDefined();
     expect(server.changed).toEqual([]);
     await act(async () => void rightClick(tab(host, "all")!));
@@ -1116,6 +1213,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(tab(host, "col_v")).toBeNull();
     expect(host.querySelector('nav[aria-label="Folder"]')).toBeNull(); // its tab says where
     await act(async () => tab(host, "all")!.click());
+    await expand(host);
     expect(card(host, "Takes")).toBeDefined();
     expect([...host.querySelectorAll<HTMLElement>("main a")].some((a) => a.textContent?.includes("Holiday"))).toBe(false); // it has its tab
     await act(async () => void rightClick(tab(host, "col_p")!));
@@ -1130,15 +1228,16 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.at(-1)).toEqual(["order", ["col_v"]]);
   });
 
-  it("a clip dropped on a folder's card in the Gallery leaves the top level; Undo puts it back, then asks the server", async () => {
+  it("adding a clip to a folder from All keeps it visible and Undo removes the membership", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
     server.items = [clip("one"), clip("two")];
     const host = await mount();
     let answer!: () => void;
     server.gate = new Promise((r) => (answer = r));
+    await expand(host);
     await act(async () => dropOn(card(host, "Music")!, "one"));
-    expect(host.textContent).not.toContain("Tiny Acrobatics one");
+    expect(host.textContent).toContain("Tiny Acrobatics one");
     act(() => void undoLatest());
     expect(host.textContent).toContain("Tiny Acrobatics one");
     answer();
@@ -1147,6 +1246,21 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed).toEqual([
       ["lib_tiny", "col_m", ["one"], true],
       ["lib_tiny", "col_m", ["one"], false],
+    ]);
+  });
+
+  it("Undo in All never removes a clip that was already in the destination", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.items = [clip("one"), clip("two")];
+    server.filed.add("one");
+    server.folders = folders;
+    const host = await mount();
+    await expand(host);
+    await act(async () => dropOn(card(host, "Music")!, "one,two"));
+    await act(async () => void undoLatest());
+    expect(server.changed).toEqual([
+      ["lib_tiny", "col_m", ["one", "two"], true],
+      ["lib_tiny", "col_m", ["two"], false],
     ]);
   });
 
@@ -1169,6 +1283,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
     const host = await mount();
+    await expand(host);
     await act(async () => void rightClick(card(host, "Music")!));
     await act(async () => menuItem("Folder settings")!.click());
     const name = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
@@ -1203,6 +1318,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
     const host = await mount();
+    await expand(host);
     await act(async () => void rightClick(card(host, "Music")!));
     await act(async () => menuItem("Folder settings")!.click());
     expect(document.querySelector('[role="dialog"] textarea')).toBeNull();
@@ -1226,6 +1342,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     const confirmSpy = vi.fn(() => false);
     window.confirm = confirmSpy;
     const host = await mount();
+    await expand(host);
     await act(async () => void rightClick(card(host, "Music")!));
     await act(async () => menuItem("Folder settings")!.click());
     const blur = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Blur faces"))!;
@@ -1241,6 +1358,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
     const host = await mount();
+    await expand(host);
     await act(async () => void rightClick(card(host, "Music")!));
     expect(menuItem("Rename")).toBeDefined();
     expect(menuItem("Folder settings")).toBeDefined();
@@ -1249,6 +1367,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     await settle();
     expect(server.changed).toContainEqual(["delete", "col_m"]);
     await act(async () => void undoLatest());
+    await expand(host);
     expect(card(host, "Music")).toBeDefined();
     await settle();
     expect(server.changed).toContainEqual(["restore", "col_m"]);
@@ -1264,6 +1383,7 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     if (more(host)) await openMore(host);
     expect(moreItem("Trash")).toBeUndefined();
     expect(host.querySelector("[data-space-menu]")).toBeNull();
+    await expand(host);
     await act(async () => dropOn(card(host, "Music")!, "one"));
     expect(server.changed).toEqual([]);
   });

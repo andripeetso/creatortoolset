@@ -4,7 +4,7 @@ import { SOUNDS, type Organize, type Sound } from "../../contracts/library";
 import type { SessionUser } from "../users";
 import { blobs, libraryDb, librarySetting } from "./db";
 import { workspaceOf } from "./describe";
-import { indexAsset } from "./query";
+import { FINISHED, indexAsset } from "./query";
 import { fileSmart } from "./smart";
 import { FILMED, fileShoot, isGraphic, readHere, type Asset } from "./shoots";
 import type { ProbeSummary } from "./media/probe";
@@ -68,8 +68,11 @@ function plainFolders(d: DatabaseSync, libraryId: string): string[] {
   return [...new Set(rows.map((r) => r.name))];
 }
 
+// Match what's visible in the library. An export can be probed after being marked finished.
+const footage = () => `a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`;
 const assetOf = (d: DatabaseSync, versionId: string) =>
-  d.prepare("SELECT a.id, a.library_id, a.kind, a.created_by FROM assets a JOIN asset_versions v ON v.asset_id = a.id WHERE v.id = ?").get(versionId) as Asset | undefined;
+  d.prepare(`SELECT a.id, a.library_id, a.kind, a.created_by FROM assets a JOIN asset_versions v ON v.asset_id = a.id
+    WHERE v.id = ? AND a.current_version_id = v.id AND ${footage()}`).get(versionId) as Asset | undefined;
 
 /**
  * The version's asset when the AI files it: its library organizes by AI, it is in no plain folder yet (one it was
@@ -139,7 +142,7 @@ function unfiled(d: DatabaseSync, libraryId: string) {
       `SELECT a.id, a.library_id, a.kind, a.created_by, v.id AS version,
          (SELECT tag FROM asset_tags t WHERE t.asset_id = a.id AND t.tag IN (?, ?) ORDER BY t.source = 'user' DESC LIMIT 1) AS sound
        FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.state = 'ready'
+       WHERE a.library_id = ? AND ${footage()} AND v.state = 'ready'
          AND NOT EXISTS (SELECT 1 FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE i.asset_id = a.id AND c.kind = 'manual')
          AND NOT EXISTS (SELECT 1 FROM folder_out o JOIN collections c ON c.id = o.collection_id WHERE o.asset_id = a.id AND c.shoot IS NOT NULL)
        ORDER BY ${FILMED}, a.id`,

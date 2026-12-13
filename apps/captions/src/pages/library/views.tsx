@@ -6,7 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 
 /**
  * The Media Library's three views, kept on this device under its own key: Folders (the folder cards, then the clips),
- * Gallery (the kinds' tabs, then the same folder cards and the clips big and edge to edge) and List (rows). Before a pick here it opens as Settings → Appearance
+ * Gallery (all clips with tabs and folder shortcuts) and List (rows). Before a pick here it opens as Settings → Appearance
  * says for the Media Library (cards: Folders, rows: List), or as `first` where the page has a view of its own to open
  * on (a plain browser, which is for viewing: Gallery). The other tools' views (components/browse/views.ts) keep their two.
  */
@@ -49,6 +49,7 @@ export function useLibraryView(first?: LibraryView): [LibraryView, (v: LibraryVi
 
 const ICONS = { folders: Folder, gallery: LayoutGrid, list: List } as const;
 const TITLES = { folders: "Folders", gallery: "Gallery", list: "List" } as const;
+const DETAILS = { folders: "Folders and unfiled clips", gallery: "All clips, including those in folders", list: "Folders and unfiled clips in rows" };
 
 /**
  * The View button: one control for how the clips are shown. Its panel holds the three views as rows and, for the
@@ -59,13 +60,13 @@ export function LibraryViewMenu({ view, onChange, size, onSize }: { view: Librar
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm" className="h-8" title={`View: ${TITLES[view]}`}>
+        <Button variant="outline" size="sm" className="h-8 max-sm:w-8 max-sm:p-0" aria-label="View" title={`View: ${TITLES[view]}`}>
           <Current className="h-4 w-4" />
-          View
-          <ChevronDown className="h-3.5 w-3.5 opacity-60" />
+          <span className="hidden sm:inline">View</span>
+          <ChevronDown className="hidden h-3.5 w-3.5 opacity-60 sm:inline" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="flex w-56 flex-col gap-3 p-2">
+      <PopoverContent align="start" className="flex w-72 flex-col gap-3 p-2">
         <div role="group" aria-label="Layout" className="flex flex-col">
           {VIEWS.map((v) => {
             const Icon = ICONS[v];
@@ -76,10 +77,10 @@ export function LibraryViewMenu({ view, onChange, size, onSize }: { view: Librar
                 onClick={() => onChange(v)}
                 aria-label={TITLES[v]}
                 aria-pressed={view === v}
-                className="flex h-8 items-center gap-2 rounded px-2 text-left text-sm hover:bg-accent"
+                className="flex items-center gap-2 rounded px-2 py-2 text-left text-sm hover:bg-accent"
               >
                 <Icon className="h-4 w-4 text-muted-foreground" />
-                <span className="flex-1">{TITLES[v]}</span>
+                <span className="flex-1">{TITLES[v]}<span className="block text-xs text-muted-foreground">{DETAILS[v]}</span></span>
                 {view === v && <Check className="h-4 w-4" />}
               </button>
             );

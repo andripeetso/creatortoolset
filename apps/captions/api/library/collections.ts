@@ -108,6 +108,7 @@ const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string
   parentId: r.parent_id,
   kind: r.kind,
   createdBy: r.created_by,
+  ...(r.shoot && !r.parent_id && !r.rule && JSON.parse(r.shoot).name === r.name ? { shoot: true as const } : {}),
   ...(r.kind === "smart" ? { query: savedQuery(JSON.parse(r.query ?? "{}")) } : {}),
   ...(r.rule ? { rule: r.rule, ...(isSorting(r.id) ? { sorting: true } : {}) } : {}),
   ...(r.blur === "no" ? { blur: "no" as const } : {}),
@@ -582,7 +583,7 @@ async function changeItems(c: Ctx, add: boolean) {
   if (!row) return notFound(c);
   const roll = rollFolder(db(), libraryId, row.id);
   if (row.kind !== "manual" && !roll) return c.json({ error: "Clips cannot be moved into a saved search", code: "conflict" }, 409);
-  const body = (await c.req.json().catch(() => null)) as { assetIds?: unknown } | null;
+  const body = (await c.req.json().catch(() => null)) as { assetIds?: unknown; returnAddedIds?: boolean } | null;
   const asked = Array.isArray(body?.assetIds) ? body.assetIds.filter((x): x is string => typeof x === "string") : [];
   if (!asked.length) return c.json({ error: "No assets given", code: "invalid" }, 400);
   // all of them or none: a longer list is refused out loud, never cut short
@@ -639,16 +640,17 @@ async function changeItems(c: Ctx, add: boolean) {
   const ok = d.prepare("SELECT 1 FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL AND left_hidden_at IS NULL");
   const ins = d.prepare("INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by) VALUES (?, ?, ?, ?)");
   let pos = (d.prepare("SELECT COALESCE(MAX(position), 0) AS p FROM collection_items WHERE collection_id = ?").get(row.id) as { p: number }).p;
-  let added = 0;
+  const addedIds: string[] = [];
   for (const id of ids) {
     if (!ok.get(id, libraryId)) continue;
     pos += 1;
-    added += ins.run(row.id, id, pos, user.username).changes as number;
+    if (ins.run(row.id, id, pos, user.username).changes) addedIds.push(id);
     mine.run(row.id, id);
     back.run(row.id, id);
     if (parentRoll) fileRoll(d, id, parentRoll);
   }
-  return c.json({ added });
+  // Gallery can include clips already in the destination. Undo removes only new memberships.
+  return c.json({ added: addedIds.length, ...(body?.returnAddedIds ? { addedIds } : {}) });
 }
 
 /*

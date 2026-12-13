@@ -12,7 +12,7 @@ import { canChange, hasTeam, useAuth, useMe } from "@/lib/auth";
 import { useWorkspace } from "@/lib/workspace";
 import { BLUR_WORDS, blurState, faceBlurOn, useFaceBlurAuto } from "./face-blur";
 import { FixFaceBlur } from "./FixFaceBlur";
-import { clipHref } from "./folders";
+import { clipHref, folderAction } from "./folders";
 import { fmtBytes } from "@/lib/exports";
 import { afterBlur, alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, retryUpload, setAssetBlur, updateAsset, updateShot, useLibraryChanges } from "@/lib/library";
 import { undoable } from "@/lib/undo";
@@ -666,7 +666,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
               <DropdownMenuTrigger asChild>
                 <Button size="sm" variant="outline">
                   <FolderInput className="h-4 w-4" />
-                  Move to
+                  {folderAction(moveTo)}
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" className="max-h-80">

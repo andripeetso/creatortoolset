@@ -691,8 +691,10 @@ export interface Collection {
   covers?: string[];
   /** a folder with no pictures: up to three of the songs or sounds in it, for its card */
   sounds?: string[];
-  /** how many of a folder's clips are of each kind, its folders' too: the Gallery's Videos, Photos and Audio tabs show the folders that hold theirs, with that count */
+  /** Number of clips of each kind, including subfolders. */
   kinds?: Partial<Record<AssetKind, number>>;
+  /** A shoot still under its automatic name. Its location metadata stays on the server. */
+  shoot?: true;
   /** a top-level folder the person made a tab of the Gallery (New tab, Tab settings); the others are cards under the tabs */
   tab?: true;
   /** a smart folder: what goes in it, in the person's own words; the AI files the library's clips by it (api/library/smart.ts) */
@@ -1022,8 +1024,8 @@ export const LIBRARY_WORDS = {
   copyImports: { label: "Always copy into Source media", tip: "Copy added files from outside this workspace's Source media into Imports, even from allowed folders." },
   notSet: "Not set",
   organizationTitle: "Organization",
-  smartFolders: { label: "Smart folders", tip: "Clips and photos are filed into a folder for each shoot, by the day and place they were filmed, as they come in. What they show becomes tags. Files on disk never move." },
-  organizeYourself: { label: "Organize yourself", tip: "Every clip goes into one library. You make and fill the folders yourself." },
+  smartFolders: { label: "Group by shoot", tip: "Group unfiled footage by filming time and place, and sort sounds and graphics into their own folders." },
+  organizeYourself: { label: "Organize myself", tip: "Stop creating shoot folders and keep your existing folders and rules." },
   proxyTitle: "Proxy workflow",
   generateProxies: {
     label: "Generate proxies",

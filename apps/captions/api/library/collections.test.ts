@@ -62,6 +62,17 @@ beforeAll(() => {
 });
 
 describe("folders and collections", () => {
+  it("marks only automatically named shoots and keeps location details private", async () => {
+    const url = "/api/library/lib_a/collections";
+    const { id } = await data(call("owner-a", "POST", url, { name: "12 Nov" }));
+    const read = async () => (await data(call("owner-a", "GET", url))).collections.find((c: { id: string }) => c.id === id);
+    expect((await read()).shoot).toBeUndefined();
+    libraryDb().prepare("UPDATE collections SET shoot = ? WHERE id = ?").run(JSON.stringify({ name: "12 Nov", place: "Beach" }), id);
+    expect((await read()).shoot).toBe(true);
+    libraryDb().prepare("UPDATE collections SET name = 'My shoot' WHERE id = ?").run(id);
+    expect((await read()).shoot).toBeUndefined();
+  });
+
   it("nests folders, and a folder cannot move inside itself", async () => {
     const parent = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Season 1" }));
     const child = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Cuts", parentId: parent.id }));
@@ -77,6 +88,8 @@ describe("folders and collections", () => {
     const sub = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Inside", parentId: f.id }));
     const added = await data(call("owner-a", "POST", `/api/library/lib_a/collections/${f.id}/items`, { assetIds: ["e1", "e2", "missing"] }));
     expect(added).toEqual({ added: 2 });
+    expect(await data(call("owner-a", "POST", `/api/library/lib_a/collections/${f.id}/items`, { assetIds: ["e2", "missing"], returnAddedIds: true })))
+      .toEqual({ added: 0, addedIds: [] });
     expect(ids(await data(call("owner-a", "GET", `/api/library/lib_a/assets?collectionId=${f.id}`)))).toEqual(["e1", "e2"]);
 
     expect(await data(call("owner-a", "DELETE", `/api/library/lib_a/collections/${f.id}/items`, { assetIds: ["e1"] }))).toEqual({ removed: 1 });

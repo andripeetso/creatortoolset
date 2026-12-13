@@ -9,7 +9,8 @@ import { AppBar } from "@/components/AppBar";
 import { CtMark } from "@/components/CtMark";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
 import { askFolderName, askRename } from "@/components/browse/browse";
-import { FolderCard, FolderRow, type FolderProps } from "@/components/browse/Folder";
+import type { FolderProps } from "@/components/browse/Folder";
+import { FolderSections } from "./library/FolderSections";
 import { FolderGrid } from "@/components/browse/Grid";
 import { FolderTrail } from "@/components/browse/ToolFolders";
 import { persistSort } from "@/components/browse/views";
@@ -61,13 +62,13 @@ import { undoable } from "@/lib/undo";
 import { libraryFacets } from "@/lib/library-slots";
 import { warmThumbs } from "@/lib/warm-thumbs";
 import { ClipPanel } from "./library/ClipPanel";
-import { AssetRow, AssetTile, LIST_CONTAINER, PhotoMasonry, RowFrame, TileFrame } from "./library/ClipCards";
+import { AssetRow, AssetTile, LIST_CONTAINER, RowFrame, TileFrame } from "./library/ClipCards";
 import { commonAspect, placeholderShown } from "./library/Placeholders";
 import { ImportCards, ImportProgress } from "./library/ImportProgress";
 import { useImportQueue, useImportRefresh, type QueueItem } from "@/lib/import-queue";
 import { ClipView } from "./library/ClipView";
 import { FoundInClips } from "./library/FoundInClips";
-import { clipHref, folderMoveOptions, folderTo, foldersAt, holdsClips, moveOptions, moveSteps, takesFolders, trailOf } from "./library/folders";
+import { browsableFolders, clipHref, folderMoveOptions, folderTo, foldersAt, holdsClips, moveOptions, moveSteps, takesFolders, trailOf } from "./library/folders";
 import { ClipShare } from "./library/ClipShare";
 import { useEndOfList, useEscapeSteps, useSelectAll, watchesEnd } from "./library/grid";
 import { ClipMenu, ClipPick, PickBar, redoKinds, RevealItem, usePicks } from "./library/Selection";
@@ -95,7 +96,7 @@ import { ListHeader, SortControls } from "./library/SortControls";
 import { initialSort, libraryPageKey, SORT_KEY } from "./library/opening-pictures";
 import { noBrowserMenu, SpaceMenu } from "./library/SpaceMenu";
 import { InstagramAdd } from "./library/InstagramAdd";
-import { LibraryTabs, useHiddenTabs, withHidden, type Tab } from "./library/Tabs";
+import { LibraryTabs, useTabPreferences, withHidden, type Tab } from "./library/Tabs";
 import { automaticAbout, SmartFolderLine, FolderSettingsDialog, NewFolderDialog, ReorganizeDialog, type FolderChanges } from "./library/SmartFolders";
 import { TabSettingsDialog } from "./library/TabSettings";
 import { cardColumns, LibraryViewMenu, useCardSize, useLibraryView } from "./library/views";
@@ -109,9 +110,8 @@ import { cardColumns, LibraryViewMenu, useCardSize, useLibraryView } from "./lib
  * settings and the Trash; right: New folder and Upload), then the
  * tabs (./library/Tabs.tsx: All, A-roll, B-roll, Videos, Photos, Audio, then the folders the person made tabs: New tab
  * in the row's menu, Tab settings, dragged into an order; every other folder is a card under the tabs). Three
- * views (./library/views.tsx): Folders (the folder cards, components/browse/, then the clips in none), Gallery (the
- * same under the tabs, in the clips' own shapes, ./library/Gallery.tsx: Videos and Photos show the folders that hold
- * theirs) and List. `?f=` opens a folder, `?trash=1` the Trash. Search looks in the whole library
+ * views (./library/views.tsx): Folders and List browse folders and unfiled clips. Gallery shows all matching media,
+ * with folder shortcuts on All. `?f=` opens a folder, `?trash=1` the Trash. Search looks in the whole library
  * from the top, in the folder when one is open: titles and tags (FTS5, api/library/query.ts) and what is said in the
  * clips (api/library/search.ts), where a moment found (a line said, a shot, a timeline moment) opens the preview at its second. A card opens its preview; dragged
  * onto a folder or a tab it moves there, at once on screen (./library/moves.ts), with Undo. Right-click on the empty
@@ -137,8 +137,7 @@ export default function LibraryPage() {
   const [libraryId, setLibraryId] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [term, setTerm] = useState("");
-  const [kind, setKind] = useState<AssetKind | "all">("all");
-  const [roll, setRoll] = useState<Roll | null>(null);
+  const [mediaTab, setMediaTab] = useState<{ library: string; kind: AssetKind | "all"; roll: Roll | null } | null>(null);
   const [facets, setFacets] = useState<Record<string, string[]>>({}); // plug-in sidebar filters picked so far
   const [filters, setFilters] = useState<LibraryFilters>({}); // tags, when, where (./library/Filters.tsx)
   const [sharing, setSharing] = useState<AssetCard | null>(null); // the clip whose share box is open (right-click Share…)
@@ -160,7 +159,7 @@ export default function LibraryPage() {
   const [view, setView] = useLibraryView(useMe()?.viewOnly ? "gallery" : undefined);
   // the kind and roll are the Gallery's tabs: no other view shows them, so none keeps them
   useEffect(() => {
-    if (view !== "gallery") (setKind("all"), setRoll(null));
+    if (view !== "gallery") setMediaTab(null);
   }, [view]);
   const [cardSize, setCardSize] = useCardSize();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -177,7 +176,9 @@ export default function LibraryPage() {
 
   const library = libraries?.find((l) => l.id === libraryId) ?? libraries?.[0] ?? null;
   const libId = library?.id;
-  const [hiddenTabs, hideTab] = useHiddenTabs(libId);
+  const activeMedia = view === "gallery" && mediaTab?.library === libId ? mediaTab : null;
+  const kind = activeMedia?.kind ?? "all";
+  const roll = activeMedia?.roll ?? null;
   // this library's files on their way in (the queue is the whole app's)
   const hasUploads = useImportQueue((s) => s.items.some((u) => u.libraryId === libId));
   /** a workspace given to this person by its owner, or the Media Library on Read for them: to look at and download from,
@@ -190,6 +191,8 @@ export default function LibraryPage() {
   const folderList = useCachedLoad<Collection[]>(libId ? `/api/library/${libId}/collections` : null, () => listCollections(libId!), { own: true });
   // Finals has its own tool (/finals reads this folder's pieces): it is kept, never shown or offered here
   const collections = (folderList.data ?? []).filter((c) => !isFinals(c));
+  const browsable = browsableFolders(collections);
+  const { hiddenTabs, hideTab, firstTab, setFirstTab } = useTabPreferences(libId, collections.flatMap((c) => rollOfFolder(c) ?? []));
   const reloadFolders = () => void folderList.refresh().catch((e) => setError(message(e)));
   // the open folder (?f=), or the Trash (?trash=1); a folder that is gone is the top level once the folders are known
   const [linked] = useSearchParams(); // also ?library=&asset=: a link from outside the page to one item (a plug-in's list of matches)
@@ -246,14 +249,13 @@ export default function LibraryPage() {
     return () => clearTimeout(t);
   }, [q]);
 
-  // the first page for the current library, search, kind and folder, kept per view; "Load more" pages add to it. The top
-  // level lists the clips in no folder, of the kind picked; narrowed there (a roll, a facet, a filter), the whole library
+  // Gallery tabs describe the whole library. Only the top of the folder browser leaves filed clips out.
   const picked = !!roll || Object.values(facets).some((v) => v.length) || anyFilter(filters);
   const folder: { trashed?: true; collectionId?: string; unfiled?: true } = trash
     ? { trashed: true }
     : open
       ? { collectionId: open }
-      : !picked
+      : view !== "gallery" && !picked && !source && !term
         ? { unfiled: true }
         : {};
   // Available offline (M14): the person's own list of clips, as `versions`: location filters that check this computer take them
@@ -314,28 +316,24 @@ export default function LibraryPage() {
   // the top-level folders that can be tabs of the Gallery (the A-roll and B-roll folders have their own), and the ones
   // that are: a folder is a tab only when the person made it one (owner, 2026-12-11: a tab for every top-level folder
   // filled the row). `tabRow`: their ids in the row's order
-  const topFolders = collections.filter((c) => c.parentId === null && (holdsClips(c) || (c.kind === "smart" && !rollOfFolder(c))));
+  const topFolders = browsable.filter((c) => c.parentId === null && !rollOfFolder(c));
   const tabRow = topFolders.filter((c) => c.tab).map((c) => c.id);
   // a folder whose tab is in the row now: a roll's unless hidden, a folder made a tab unless hidden in this browser
   const hasTab = (c: Collection) => {
     const r = rollOfFolder(c);
     return r ? !hiddenTabs.includes(r) : !!c.tab && !hiddenTabs.includes(c.id);
   };
-  // the folders here, as cards: under Videos, Photos or Audio the folders that hold that kind and the empty ones, which
-  // may take any, and every saved search (the kind narrows what it finds). A folder with its tab in the Gallery has no
-  // card at the top; one with neither would be out of reach there
+  // A kind, roll or filter asks for matching media. A text search also finds folders by name.
   const shownFolders =
-    trash || source
+    trash || source || kind !== "all" || picked
       ? []
-      : foldersAt(collections, open, term).filter(
-          (c) => (kind === "all" || !holdsClips(c) || !c.count || !!c.kinds?.[kind]) && !(view === "gallery" && !open && hasTab(c)),
-        );
+      : foldersAt(browsable, open, term).filter((c) => term || view !== "gallery" || open || !hasTab(c));
 
   // an empty library says what it is for and the folder to choose in place of the grid: no clip in it (its folders,
   // the default ones say, hold none either), nothing in its trash, no footage folder, no plug-in source, no upload on
   // its way. Until all of that is known the grid's frame stands.
   const foldersKnown = !!folderList.data || !!folderList.error;
-  const emptyView = !open && !trash && !narrowed && first.data?.items.length === 0 && collections.every((c) => !holdsClips(c) || !c.count);
+  const emptyView = !open && !trash && !narrowed && first.data?.items.length === 0 && collections.every((c) => !c.count);
   const trashPeek = useCachedLoad<AssetPage>(emptyView && libId ? `/api/library/${libId}/assets?view=trash-peek` : null, () =>
     listAssets(libId!, { trashed: true, limit: 1 }),
   );
@@ -350,7 +348,7 @@ export default function LibraryPage() {
     !hasUploads &&
     trashPeek.data?.items.length === 0;
   // nothing at all yet (no clip and no folder): the page is the drop box, with no toolbar (11-19, Andri)
-  const bare = firstScreen && !collections.some(holdsClips);
+  const bare = firstScreen && !browsable.some(holdsClips);
   const settling = emptyView && !firstScreen && (!foldersKnown || !watchKnown || !trashPeek.data || !sourceList); // still finding out: the frame, not a wrong screen
 
   // the plug-in sources this account may browse here (none unless a plug-in brings one)
@@ -603,7 +601,7 @@ export default function LibraryPage() {
     );
   };
   const moveFolderItem = (c: Collection) => {
-    const options = rollOfFolder(c) ? [] : folderMoveOptions(collections, c);
+    const options = rollOfFolder(c) ? [] : folderMoveOptions(browsable, c);
     return options.length > 0 ? (
       <ContextMenuSub>
         <ContextMenuSubTrigger>Move to</ContextMenuSubTrigger>
@@ -694,15 +692,15 @@ export default function LibraryPage() {
     if (r) return fileAs(ids, r);
     const step = moveSteps(from, to);
     if (!step.add && !step.remove) return Promise.resolve();
-    const send = (s: { add?: string; remove?: string }) =>
-      (async () => {
-        if (s.add) await changeFolderItems(lib, s.add, ids, true);
-        if (s.remove) await changeFolderItems(lib, s.remove, ids, false);
-      })();
+    const send = async () => {
+      const result = step.add ? await changeFolderItems(lib, step.add, ids, true) : undefined;
+      if (step.remove) await changeFolderItems(lib, step.remove, ids, false);
+      return result?.addedIds ?? (result?.added === ids.length ? ids : []);
+    };
     // gone from this view: the folder open, or the top level's clips in no folder
     const back = from === into && (!!into || !!folder.unfiled) ? takeCards(ids) : () => {};
     picks.clear();
-    const sent = send(step);
+    const sent = send();
     sent.then(reloadFolders, (e) => {
       back();
       setError(`Could not move the clips: ${message(e)}`);
@@ -710,16 +708,17 @@ export default function LibraryPage() {
     });
     const name = toName ?? (to ? collections.find((c) => c.id === to)?.name : null);
     undoable(
-      name ? `moved to ${name}` : "moved",
+      name ? `${from ? "moved" : "added"} to ${name}` : "moved",
       async () => {
         back();
-        await sent;
-        await send(moveSteps(to, from));
+        const added = await sent;
+        if (step.remove) await changeFolderItems(lib, step.remove, ids, true);
+        if (step.add && added.length) await changeFolderItems(lib, step.add, added, false);
         reloadFolders();
       },
       ids.length,
     );
-    return sent.catch(() => {});
+    return sent.then(() => {}, () => {});
   };
 
   // clips dropped on A-roll or B-roll are filed so (api/library/roll.ts): at once on screen, Undo files them as nothing
@@ -777,9 +776,9 @@ export default function LibraryPage() {
   };
 
   // the search on screen at the top level, kept as a saved search that runs it again (in a folder it would not be the same)
-  const canSave = !!term && searching && !open && !Object.values(facets).some((v) => v.length);
+  const canSave = !readOnly && !!term && searching && !open && !Object.values(facets).some((v) => v.length);
   const saveSearch = async () => {
-    if (!libId || !term) return;
+    if (!libId || !term || readOnly) return;
     try {
       const c = await createCollection(libId, {
         name: term.slice(0, 80),
@@ -827,11 +826,10 @@ export default function LibraryPage() {
     // an automatic folder (a rule, or a saved search: the A-roll and B-roll folders too) has its own sign and says what fills it
     icon: c.rule || c.kind === "smart" ? FolderCog : c.sounds?.length ? Music : undefined,
     note: automaticAbout(c),
-    // every clip inside, its folders' too; under a kind's tab the ones of that kind, which is what opens
-    meta: c.sorting ? "Sorting" : holdsClips(c) ? (kind === "all" ? c.count : (c.kinds?.[kind] ?? 0)) : rollOfFolder(c) ? c.count : undefined,
+    meta: c.sorting ? "Sorting" : c.count,
     drop:
       !readOnly && (holdsClips(c) || rollOfFolder(c))
-        ? { type: DRAG, onItems: (ids) => void move(ids, c.id), label: rollOfFolder(c) ? `File as ${c.name}` : "Move into this folder" }
+        ? { type: DRAG, onItems: (ids) => void move(ids, c.id), label: rollOfFolder(c) ? `File as ${c.name}` : into ? "Move into this folder" : "Add to this folder" }
         : undefined,
     drag: trash ? undefined : folderDrag(c),
     onRename: readOnly ? undefined : () => void renameFolder(c),
@@ -881,6 +879,7 @@ export default function LibraryPage() {
   // the open tab hidden: the next tab still shown opens, so the click shows. All, a roll and a kind are hidden in this
   // browser; a folder leaves the row
   const hide = (id: string) => {
+    if (firstTab === id) setFirstTab("");
     if (rowFolder(id)) showFolderTab(id, false);
     else hideTab(id, true);
     if (allTabs.find((t) => t.id === id)?.active) allTabs.find((t) => t.id !== id && !hiddenTabs.includes(t.id))?.onOpen();
@@ -891,10 +890,7 @@ export default function LibraryPage() {
   const go = (id: string | null, k: AssetKind | "all" = "all", r: Roll | null = null) => {
     // the router moves in a transition: kind and roll go in the same one, or a frame shows the old place with the new
     // kind (All, a hidden tab drawn because it is open, flashing in the row)
-    startTransition(() => {
-      setKind(k);
-      setRoll(r);
-    });
+    startTransition(() => setMediaTab(libId ? { library: libId, kind: k, roll: r } : null));
     navigate(id ? folderTo(id) : "/library", { replace: landing.current });
     landing.current = false;
   };
@@ -905,27 +901,22 @@ export default function LibraryPage() {
       ? []
       : [
           { id: "all", label: "All", active: !open && kind === "all" && !roll, onOpen: () => go(null), onItems: into && !readOnly ? (ids) => void move(ids, null) : undefined, menu: hideItem("all") },
-          // the A-roll and B-roll folders, under the names they were given; a deleted one has no tab
-          ...(["a", "b"] as const).flatMap((r): Tab[] => {
+          // A roll can be a filter alone. Keep a real folder's name, menu and subfolders when it exists.
+          ...(["a", "b"] as const).map((r): Tab => {
             const f = rollFolderOf(r);
-            return f
-              ? [
-                  {
-                    id: r,
-                    label: f.name,
-                    count: counts.data?.[r],
-                    active: (viewRoll === r && (!open || !!smart)) || topOpen === f.id,
-                    onOpen: () => go(f.id),
-                    onItems: readOnly ? undefined : (ids) => void fileAs(ids, r),
-                    menu: folderMenu(f, r),
-                    icon: FolderCog,
-                    drag: setFolderDrag(f),
-                  },
-                ]
-              : [];
+            return {
+              id: r,
+              label: f?.name ?? ROLL_LABEL[r],
+              count: counts.data?.[r],
+              active: (!open && roll === r) || (!!f && topOpen === f.id),
+              onOpen: () => f ? go(f.id) : go(null, "all", r),
+              onItems: readOnly ? undefined : (ids) => void fileAs(ids, r),
+              menu: f ? folderMenu(f, r) : hideItem(r),
+              icon: f ? FolderCog : undefined,
+              drag: f ? setFolderDrag(f) : undefined,
+            };
           }),
-          // a kind's tab stays lit in a folder opened under it: the kind still narrows what the folder shows. A folder's
-          // tab already called Photos, Videos or Audio is that tab (owner, 2026-11-19: two Photos tabs)
+          // Don't repeat a folder tab already called Videos, Photos or Audio.
           ...(
             [
               ["video", "videos", "Videos"],
@@ -935,7 +926,7 @@ export default function LibraryPage() {
           ).flatMap(([k, id, label]): Tab[] => {
             const count = counts.data?.[k] ?? 0;
             const named = topFolders.some((c) => hasTab(c) && c.name.trim().toLowerCase() === label.toLowerCase());
-            return count > 0 && !named ? [{ id, label, count, active: kind === k && !roll, onOpen: () => go(null, k), menu: hideItem(id) }] : [];
+            return count > 0 && !named ? [{ id, label, count, active: !open && kind === k && !roll, onOpen: () => go(null, k), menu: hideItem(id) }] : [];
           }),
           // the folders made tabs, in the order they were dragged into
           ...topFolders
@@ -960,16 +951,12 @@ export default function LibraryPage() {
   const shownTabs = allTabs.filter((t) => t.active || !hiddenTabs.includes(t.id));
   // New tab: a new top-level folder that goes last in the tab row (New folder makes a card)
   const [tabbing, setTabbing] = useState(false);
-  const newTab = changing && (
-    <ContextMenuItem
-      onSelect={() => {
-        setTabbing(true);
-        newFolder(null);
-      }}
-    >
-      New tab
-    </ContextMenuItem>
-  );
+  const createTab = () => {
+    setTabSettings(false);
+    setTabbing(true);
+    newFolder(null);
+  };
+  const newTab = changing && <ContextMenuItem onSelect={createTab}>New tab</ContextMenuItem>;
   const tabSettingsItem = <ContextMenuItem onSelect={() => setTabSettings(true)}>Tab settings</ContextMenuItem>;
   // the tab row's own items (New tab on top, Tab settings last), in every tab's menu too: a full row has no empty space
   // to right-click
@@ -993,14 +980,22 @@ export default function LibraryPage() {
   }));
   // the folder tabs dragged into another order
   const reorderFolders = (shownIds: string[]) => void setTabRow(withHidden(tabRow, tabRow.filter((id) => tabs.some((t) => t.id === id)), shownIds));
-  // All hidden: the library opens on the first tab still shown (the tabs are the Gallery's)
-  const landOn = view === "gallery" && hiddenTabs.includes("all") && allTabs.find((t) => t.id === "all")?.active ? allTabs.find((t) => !hiddenTabs.includes(t.id)) : undefined;
+  // Apply the opening preference only once per library. Never redirect a deep link or a later click on All.
+  const landed = useRef<string | null>(null);
   useEffect(() => {
-    if (!landOn) return;
+    if (view !== "gallery" || !libId) {
+      landed.current = null;
+      return;
+    }
+    if (landed.current === libId || !foldersKnown || (!counts.data && !counts.error)) return;
+    landed.current = libId;
+    if (asked || trash || clipId || source || narrowed || linked.has("setup")) return;
+    const visible = allTabs.filter((t) => !hiddenTabs.includes(t.id));
+    const target = visible.find((t) => t.id === firstTab) ?? visible[0];
+    if (!target || target.active) return;
     landing.current = true;
-    landOn.onOpen();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [landOn?.id]);
+    target.onOpen();
+  });
   // a library clip can be dragged onto a folder (not from the Trash, not a plug-in source's item)
   const dragOf = (a: AssetCard) =>
     trash || readOnly || a.id.startsWith("ext_")
@@ -1143,7 +1138,7 @@ export default function LibraryPage() {
   const serverHas = serverKind === "mac" || !library || !hostsNone(library.settings.upload);
   // a sound plays in place on a click (quick-play.ts); a plug-in source's item has no file here to play (openClip)
   const playOf = (a: AssetCard) => (a.kind === "audio" && !a.review && !a.id.startsWith("ext_") ? () => void toggleQuickPlay(a, serverHas) : undefined);
-  const destinations = moveOptions(collections, into);
+  const destinations = moveOptions(browsable, into);
   const menuFor = (id: string) => {
     const a = pickable.find((a) => a.id === id);
     return a && (
@@ -1270,8 +1265,16 @@ export default function LibraryPage() {
   const visibleImport = (u: QueueItem) => inFolder(u) && !settled.has(u.key) && placeholderShown(u, (id) => onPage.has(id));
   const pending = useImportQueue((s) => s.items.some(visibleImport));
   const placeholders = pending && <ImportCards visible={visibleImport} aspect={view === "gallery" ? commonAspect(shown) : undefined} />;
-  // the folders above the clips, where the clips are not in the same grid (the Gallery, photos)
-  const folderCards = shownFolders.length > 0 && <FolderGrid size="small" columns={columns}>{shownFolders.map((c) => <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />)}</FolderGrid>;
+  const hasClips = shown.length > 0 || pending;
+  const folderSections = shownFolders.length > 0 && (
+    <FolderSections key={open ?? libId} folders={shownFolders} folderProps={folderProps} columns={columns}
+      list={view === "list"} compact={view === "gallery" && !open && !term && hasClips} searching={!!term} />
+  );
+  const clipsDivider = shownFolders.length > 0 && hasClips && (
+    <h2 className="border-t pt-3 text-sm font-medium">
+      {searching ? "Matching clips" : open ? "Clips in this folder" : folder.unfiled ? "Unfiled clips" : "All clips"}
+    </h2>
+  );
   const tile = (a: AssetCard) => (
     <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
       <AssetTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={kind === "image"} />
@@ -1403,6 +1406,11 @@ export default function LibraryPage() {
                               <Activity /> Library status
                             </DropdownMenuItem>
                           )}
+                          {changing && !firstScreen && !source && (
+                            <DropdownMenuItem onSelect={() => setReorganizing(true)}>
+                              <CtMark /> Suggest folders
+                            </DropdownMenuItem>
+                          )}
                           {!trash && <SourceMediaItems canLook={canLook && !looking} onLook={() => void lookNow()} onError={setError} />}
                           {instagramAdd && !trash && <DropdownMenuItem onSelect={() => setInstagramOpen(true)}><Instagram /> Add from Instagram</DropdownMenuItem>}
                           {watch && !readOnly && !trash && library && redoKinds(library.settings).length > 0 && (
@@ -1464,17 +1472,11 @@ export default function LibraryPage() {
                     </span>
                   </Button>
                 )}
-                {changing && !smart && !firstScreen && (
-                  <Button size="sm" variant="ghost" className="h-8" onClick={() => setReorganizing(true)}>
-                    <CtMark className="h-4 w-4" />
-                    Reorganize
-                  </Button>
-                )}
                 {/* Status is the owner's (its counts are the owner's routes) */}
                 {library && !readOnly && <LibraryHealthButton library={library} open={statusOpen} onOpen={() => setStatusOpen(true)} />}
                 {changing && (!smart || !!nestHere) && <NewFolderButton className="h-8" onClick={() => void newFolder()} />}
                 {mayAdd && (
-                  <Button size="sm" className="h-8" disabled={checking > 0} onClick={chooseFiles}>
+                  <Button size="sm" className="h-8 max-sm:order-first" disabled={checking > 0} onClick={chooseFiles}>
                     <Upload className="h-4 w-4" />
                     {addWord}
                   </Button>
@@ -1499,8 +1501,15 @@ export default function LibraryPage() {
                   )
                 }
               >
-                {view === "gallery" && tabs.length > 1 && !firstScreen && (
-                  <LibraryTabs tabs={tabs} onReorder={readOnly ? undefined : reorderFolders} menu={rowItems} />
+                {view === "gallery" && !trash && !source && !firstScreen && (
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <LibraryTabs tabs={tabs} onReorder={readOnly ? undefined : reorderFolders} menu={rowItems} />
+                    </div>
+                    <Button variant="ghost" size="sm" className="h-8 shrink-0" aria-label="Tab settings" onClick={() => setTabSettings(true)}>
+                      <Settings2 className="size-4" /><span className="hidden sm:inline">Tab settings</span>
+                    </Button>
+                  </div>
                 )}
                 {!firstScreen && sidebar && <ActiveFilters {...narrowing} />}
                 {openFolder && <SmartFolderLine folder={openFolder} onOpen={hasSettings(openFolder) ? () => setSetting(openFolder) : undefined} />}
@@ -1573,12 +1582,11 @@ export default function LibraryPage() {
 
                 {(searching ? !found : !first.data) || settling ? (
                   frame
-                ) : shown.length > 0 || shownFolders.length > 0 || pending ? (
+                ) : hasClips || shownFolders.length > 0 ? (
                   view === "list" ? (
                     <div className="flex flex-col gap-1.5" style={LIST_CONTAINER}>
-                      {shownFolders.map((c) => (
-                        <FolderRow key={c.id} {...folderProps(c)} />
-                      ))}
+                      {folderSections}
+                      {clipsDivider}
                       {pending && <div className="grid grid-cols-[repeat(auto-fill,minmax(140px,1fr))] gap-2">{placeholders}</div>}
                       {shown.length > 0 && (
                         <ListHeader sort={sort} onSort={pickSort} />
@@ -1595,37 +1603,34 @@ export default function LibraryPage() {
                     </div>
                   ) : view === "gallery" ? (
                     <div className="flex flex-col gap-3">
-                      {folderCards}
-                    <GalleryGrid
-                      assets={shown}
-                      lead={placeholders}
-                      size={cardSize}
-                      tile={(a, ownShape) => (
-                        <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
-                          <GalleryTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={ownShape} />
-                        </ClipPick>
-                      )}
-                    />
-                    </div>
-                  ) : kind === "image" ? (
-                    // photos in their own proportions, folders above them
-                    <div className="flex flex-col gap-3">
-                      {folderCards}
-                      {pending && <FolderGrid size="small" columns={columns}>{placeholders}</FolderGrid>}
-                      <PhotoMasonry assets={shown} size={cardSize} tile={tile} />
+                      {folderSections}
+                      {clipsDivider}
+                      <GalleryGrid
+                        assets={shown}
+                        lead={placeholders}
+                        size={cardSize}
+                        tile={(a, ownShape) => (
+                          <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
+                            <GalleryTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={ownShape} />
+                          </ClipPick>
+                        )}
+                      />
                     </div>
                   ) : (
-                    <FolderGrid size="small" columns={columns}>
-                      {shownFolders.map((c) => (
-                        <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />
-                      ))}
-                      {placeholders}
-                      {shown.map((a, i) => (
-                        <Near key={a.id} className="min-w-0" same="tile" index={i}>
-                          {() => tile(a)}
-                        </Near>
-                      ))}
-                    </FolderGrid>
+                    <div className="flex flex-col gap-3">
+                      {folderSections}
+                      {clipsDivider}
+                      {hasClips && (
+                        <FolderGrid size="small" columns={columns}>
+                          {placeholders}
+                          {shown.map((a, i) => (
+                            <Near key={a.id} className="min-w-0" same="tile" index={i}>
+                              {() => tile(a)}
+                            </Near>
+                          ))}
+                        </FolderGrid>
+                      )}
+                    </div>
                   )
                 ) : firstScreen || (emptyView && (remoteFolders || storageError || watch?.folders.some(f => f.scanned !== undefined))) ? null : (
                   libraries !== null && (
@@ -1698,16 +1703,35 @@ export default function LibraryPage() {
         onClose={() => setSetting(null)}
         onSave={saveFolder}
       />
-      <TabSettingsDialog
-        open={tabSettings}
-        // All, the rolls and the kinds, then every top-level folder: its switch makes it a tab, or a card again. A viewer
-        // has the tabs there are, each hidden or shown in their own browser
-        tabs={readOnly ? allTabs : [...allTabs.filter((t) => !rowFolder(t.id)), ...topFolders.map((c) => ({ id: c.id, label: c.name }))]}
+      {tabSettings && <TabSettingsDialog
+        key={`tabs-${libId}`}
+        tabs={allTabs.filter((t) => !topFolders.some((c) => c.id === t.id))}
+        folders={topFolders.filter((c) => !readOnly || c.tab).map((c) => ({ id: c.id, label: c.name, count: c.count }))}
+        first={firstTab}
+        onFirst={setFirstTab}
+        onNew={changing ? createTab : undefined}
         hidden={[...hiddenTabs, ...(readOnly ? [] : topFolders.filter((c) => !c.tab).map((c) => c.id))]}
         onShow={(id, on) => (!on ? hide(id) : rowFolder(id) ? showFolderTab(id, true) : hideTab(id, false))}
         onClose={() => setTabSettings(false)}
-      />
-      {libId && <NewFolderDialog libraryId={libId} parentId={creating} folders={collections} onClose={() => (setCreating(undefined), setTabbing(false))} onCreated={(made) => (tabbing ? void setTabRow([...tabRow, made.id]) : reloadFolders())} />}
+      />}
+      {libId && <NewFolderDialog key={`new-folder-${libId}`} libraryId={libId} tab={tabbing} parentId={creating} folders={collections}
+        onClose={() => (setCreating(undefined), setTabbing(false))}
+        onCreated={(made) => {
+          const r = rollOfFolder(made);
+          if (tabbing && !r) void setTabRow([...tabRow, made.id]);
+          else {
+            if (r) hideTab(r, false);
+            reloadFolders();
+          }
+          if (view === "gallery" && !tabbing) {
+            folderList.set((all) => all && [...all, made]);
+            setQ("");
+            setFilters({});
+            setFacets({});
+            go(made.id);
+          }
+        }}
+      />}
       {libId && <ReorganizeDialog libraryId={libId} open={reorganizing} folders={collections} onClose={() => setReorganizing(false)} onDone={reloadFolders} />}
       {drop.dropping && mayAdd && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-4 border-dashed border-violet-500/70 bg-violet-950/30">
