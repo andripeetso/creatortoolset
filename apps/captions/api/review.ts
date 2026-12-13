@@ -53,7 +53,7 @@ import { quickPrint } from "./work/files";
 import { ebmlDocType, probe as probeSummary } from "./library/media/probe";
 import { makeSprite } from "./library/media/sprite";
 import { jpegSize } from "./library/pictures";
-import { deleteAssets } from "./library/trash";
+import { deleteAssets, deleteOutputs } from "./library/trash";
 import { emitEvent } from "./lib/events";
 import { announceSoon } from "./lib/announce-soon";
 import { announce } from "./lib/sync";
@@ -1427,8 +1427,8 @@ async function mirror(id: string): Promise<void> {
   const d = libraryDb();
   const row = d.prepare("SELECT library_id FROM outputs WHERE id = ?").get(id) as { library_id: string } | undefined;
   if (!m) {
-    if (row) d.prepare("DELETE FROM outputs WHERE id=?").run(id);
-    if (d.prepare("SELECT 1 FROM assets WHERE id=? AND filed_roll='none'").get(id)) await deleteAssets([id]);
+    if (row) await deleteOutputs([id]);
+    if (d.prepare("SELECT 1 FROM assets WHERE id = ? AND (filed_roll IS NULL OR filed_roll = 'none')").get(id)) await deleteAssets([id]);
     return;
   }
   if (m.versions.some((x) => !x.versionId)) return;

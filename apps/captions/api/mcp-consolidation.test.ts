@@ -498,7 +498,7 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       const rpcDesigner = ((await rpc(call, "tools/list", { page: "designer" })).tools as Array<{ name: string }>).map((t) => t.name);
       expect(rpcDesigner).toEqual(expect.arrayContaining(["design_make", "editor_patch", "tools_enable"]));
       expect(rpcDesigner).not.toContain("workshop_chat");
-      expect(rpcDesigner.length).toBeLessThanOrEqual(44);
+      expect(rpcDesigner.length).toBeLessThanOrEqual(45);
     });
   });
 

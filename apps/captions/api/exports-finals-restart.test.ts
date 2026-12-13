@@ -53,7 +53,7 @@ it("a render whose send to Finals a restart cut off is sent again once, and one 
   expect(count("SELECT COUNT(*) AS n FROM piece_items WHERE piece_id = ?", one!.pieceId!)).toBe(1);
   expect(await finalsOf(2)).toEqual({ status: "sent", pieceId: first.pieceId });
   expect(count("SELECT COUNT(*) AS n FROM piece_items WHERE piece_id = ?", first.pieceId)).toBe(1);
-  expect(count("SELECT COUNT(*) AS n FROM assets WHERE title LIKE 'Tiny 2%'")).toBe(1);
+  expect(count("SELECT COUNT(*) AS n FROM delivery_items WHERE title LIKE 'Tiny 2%'")).toBe(1);
   expect(await finalsOf(3)).toEqual({ status: "refused", error: "Not certified" }); // taken as it ended, not sent a second time
   expect(count("SELECT COUNT(*) AS n FROM pieces")).toBe(2);
   expect(await finishedExportDirs("tiny-owner")).toHaveLength(3);

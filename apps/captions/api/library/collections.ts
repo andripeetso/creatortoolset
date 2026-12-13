@@ -700,7 +700,7 @@ async function changeItems(c: Ctx, add?: boolean) {
   const roll = direct === "a" || direct === "b" ? direct : !gallery ? rollOf((dest ?? source)?.query) : null;
   if (!roll && [dest, source].some((f) => f && f.kind !== "manual")) return c.json({ error: "Clips cannot be moved into a saved search", code: "conflict" }, 409);
   const undo: Filing = { libraryId, username, items: [], rolls: [] };
-  const addedIds: string[] = [];
+  let added = 0;
   const removed: string[] = [];
   const intoRoll = dest && !roll ? ancestorRoll(d, libraryId, dest.id) : null;
   const outOfRoll = source && !roll ? ancestorRoll(d, libraryId, source.id) : null;
@@ -726,13 +726,13 @@ async function changeItems(c: Ctx, add?: boolean) {
           removed.push(id);
         } else {
           fileRoll(d, id, roll);
-          if (asset.get(id, libraryId)?.filed_roll === roll) addedIds.push(id);
+          if (asset.get(id, libraryId)?.filed_roll === roll) added++;
         }
         continue;
       }
       // A duplicate drop must not take an existing membership away from the automatic sorter.
       if (dest && ins.run(dest.id, id, ++pos, username).changes) {
-        addedIds.push(id);
+        added++;
         const changedExclusion = !!include.run(dest.id, id).changes;
         if (gallery) undo.items.push({ folder: dest.id, id, changedExclusion });
         if (intoRoll) fileRoll(d, id, intoRoll, dest.id);
@@ -752,7 +752,7 @@ async function changeItems(c: Ctx, add?: boolean) {
     }
   });
   if (add === false) return c.json({ removed: removed.length });
-  if (!gallery) return c.json({ added: addedIds.length, ...(body?.returnAddedIds ? { addedIds } : {}) });
+  if (!gallery) return c.json({ added });
   const changed = new Set([...undo.items, ...undo.rolls].map((x) => x.id)).size;
   if (!changed) return c.json({ changed });
   const token = randomUUID();
@@ -1215,7 +1215,7 @@ collectionApp.post("/:id/pieces/:pid/items", async (c) => {
     db()
       .prepare("INSERT INTO piece_items (id, piece_id, version_id, label, position) VALUES (?, ?, ?, ?, ?)")
       .run(`pci_${randomUUID().replace(/-/g, "").slice(0, 16)}`, piece.id, versionId, itemLabel(body?.label), last + 1);
-    if (piece.collection_id) {
+    if (piece.collection_id && db().prepare("SELECT 1 FROM assets WHERE id = ?").get(assetId)) {
       db()
         .prepare(
           `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by)

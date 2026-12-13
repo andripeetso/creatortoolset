@@ -57,11 +57,13 @@ export const showHidden = (assetId: string) =>
 /** Moves an asset into the library's trash (`at` a time) or back out (null): the one writer of assets.trashed_at
  *  besides Empty trash. */
 export function setTrashedAt(assetId: string, at: number | null): void {
+  const d = libraryDb();
   // into the trash or back out: no longer only hidden (report.ts, Folders left out)
-  libraryDb().prepare("UPDATE assets SET trashed_at = ?, left_hidden_at = NULL, left_hidden_on = NULL, left_trashed_from = NULL WHERE id = ?").run(at, assetId);
+  d.prepare("UPDATE assets SET trashed_at = ?, left_hidden_at = NULL, left_hidden_on = NULL, left_trashed_from = NULL WHERE id = ?").run(at, assetId);
+  d.prepare("UPDATE outputs SET trashed_at = ?, left_hidden_at = NULL, left_hidden_on = NULL, left_trashed_from = NULL WHERE id = ?").run(at, assetId);
   // a trashed Final's playback copy, pending stored-original blur pull, and Mac look cache go at once
   if (at !== null) {
-    const versionIds = (libraryDb().prepare("SELECT id FROM asset_versions WHERE asset_id = ?").all(assetId) as { id: string }[]).map((v) => v.id);
+    const versionIds = (d.prepare("SELECT id FROM delivery_versions WHERE asset_id = ?").all(assetId) as { id: string }[]).map((v) => v.id);
     dropPulls(versionIds);
     dropMacLook(versionIds);
     void sweepPlayCopies(versionIds.map((id) => `library/${id}/`)).catch((e) => console.error("[library] playback copies:", e));
@@ -139,8 +141,8 @@ async function pruneEmptyVersionDirs(keys: string[]): Promise<void> {
   const dirs = new Set<string>();
   const root = blobsRoot();
   for (const k of keys) {
-    const m = /^libraries\/([^/]+)\/v\/([^/]+)\//.exec(k);
-    if (m) dirs.add(path.join(root, "libraries", m[1]!, "v", m[2]!));
+    const m = /^libraries\/([^/]+)\/(v|outputs)\/([^/]+)\//.exec(k);
+    if (m) dirs.add(path.join(root, "libraries", m[1]!, m[2]!, m[3]!));
   }
   for (const dir of dirs) await rmdir(dir).catch(() => {});
 }
@@ -179,6 +181,36 @@ export async function deleteVersions(versions: string[]): Promise<void> {
   await cleanupVersionFiles(versions, keys);
 }
 
+/** Deletes delivery outputs for good: their rows, shares, stored files and playback copies. */
+export async function deleteOutputs(outputs: string[]): Promise<void> {
+  if (!outputs.length) return;
+  const d = libraryDb();
+  for (let i = 0; i < outputs.length; i += BATCH) {
+    const chunk = outputs.slice(i, i + BATCH);
+    const A = inList(chunk.length);
+    const versions = (d.prepare(`SELECT id FROM output_versions WHERE asset_id IN (${A})`).all(...chunk) as { id: string }[]).map((v) => v.id);
+    const keys: string[] = [];
+    if (versions.length) {
+      const V = inList(versions.length);
+      for (const r of d.prepare(`SELECT source_key AS k FROM output_versions WHERE id IN (${V})`).all(...versions) as { k: string }[]) keys.push(r.k);
+      for (const r of d.prepare(`SELECT storage_key AS k FROM output_files WHERE storage_key IS NOT NULL AND version_id IN (${V})`).all(...versions) as { k: string }[]) keys.push(r.k);
+    }
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      if (versions.length) {
+        d.prepare(`DELETE FROM shares WHERE target_kind = 'version' AND target_id IN (${inList(versions.length)})`).run(...versions);
+      }
+      d.prepare(`DELETE FROM shares WHERE target_kind = 'asset' AND target_id IN (${A})`).run(...chunk);
+      d.prepare(`DELETE FROM outputs WHERE id IN (${A})`).run(...chunk);
+      d.exec("COMMIT");
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
+    }
+    if (versions.length || keys.length) await cleanupVersionFiles(versions, keys);
+  }
+}
+
 /** Deletes assets for good: every version, derivative, share and file. Review uses it when one of its videos is gone. */
 export async function deleteAssets(assets: string[]): Promise<void> {
   if (!assets.length) return;
@@ -204,6 +236,7 @@ export async function deleteAssets(assets: string[]): Promise<void> {
     }
     await cleanupVersionFiles(versions, keys);
   }
+  await deleteOutputs(assets);
 }
 
 /**
@@ -214,6 +247,7 @@ export async function deleteAssets(assets: string[]): Promise<void> {
 export async function deleteLibrary(id: string): Promise<void> {
   const d = libraryDb();
   await deleteAssets((d.prepare("SELECT id FROM assets WHERE library_id = ?").all(id) as { id: string }[]).map((a) => a.id));
+  await deleteOutputs((d.prepare("SELECT id FROM outputs WHERE library_id = ?").all(id) as { id: string }[]).map((a) => a.id));
   const covers = (d.prepare("SELECT cover_key AS k FROM pieces WHERE library_id = ? AND cover_key IS NOT NULL").all(id) as { k: string }[]).map((r) => r.k);
   // Delete remote cover blobs before removing the library row (remote storage backends resolve credentials/config from libraries)
   for (const k of covers) await blobs.delete(k).catch((e) => console.error("[library] library delete:", k, e));

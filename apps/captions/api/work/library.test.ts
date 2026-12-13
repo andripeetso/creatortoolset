@@ -32,8 +32,9 @@ const { sessionCookieFor } = await import("../auth");
 createUser("tiny", "secret-tiny-acrobatics");
 /** The iPhone app's own upload: its header and its session (routes.ts isAppSession), which a browser's lacks. */
 const PHONE = () => ({ "x-ct-origin": "phone", cookie: sessionCookieFor("tiny", true)! });
-const { libraryApp } = await import("../library/routes");
+// Load worker before routes so worker binds to the mocked describeVersion rather than loading inside vi.mock's real().
 const { tick } = await import("../library/worker");
+const { libraryApp } = await import("../library/routes");
 const { sha256File } = await import("../lib/uploads");
 const { deviceOf, devicesSaved, listDevices, pairDevice, setDeviceWork } = await import("../lib/devices");
 const { writeBalance } = await import("../lib/balance");

@@ -92,7 +92,7 @@ const until = async (ok: () => boolean | Promise<boolean>) => {
   for (let i = 0; i < 200 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 50));
   return ok();
 };
-const libraryRow = (id: string) => libraryDb().prepare("SELECT library_id FROM assets WHERE id = ?").get(id) as { library_id: string } | undefined;
+const libraryRow = (id: string) => libraryDb().prepare("SELECT library_id FROM delivery_items WHERE id = ?").get(id) as { library_id: string } | undefined;
 
 const mp4 = path.join(dataDir, "clip.mp4");
 if (hasFfmpeg) spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4]);
