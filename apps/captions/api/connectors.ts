@@ -14,6 +14,7 @@ import { publicApifyStatus, readApify } from "./lib/instagram/apify";
 import { mineUsesGraph } from "./lib/instagram/graph";
 import { addLoginAccount, allAccounts } from "./instagram";
 import { accountProjects, getWorkspace } from "./lib/workshop/workspace";
+import { currentWorkspaceId } from "./lib/workspace-scope";
 import { announce } from "./lib/sync";
 import { findUser, listUsers, LOCAL_USER, type SessionUser } from "./users";
 import { originOf } from "./sign-in";
@@ -27,14 +28,17 @@ export const connectorsApp = new Hono<{ Variables: AuthVars }>();
 
 const KINDS: LoginKind[] = ["meta", "google", "tiktok"];
 const STATE_MS = 15 * 60_000;
-const states = new Map<string, { user: string; kind: LoginKind; issuer: Issuer; projectId?: string; verifier?: string; at: number; back: string; want?: SocialPlatform }>();
+const states = new Map<string, { user: string; kind: LoginKind; issuer: Issuer; projectId?: string; verifier?: string; at: number; back: string; want?: SocialPlatform; reconnect?: string }>();
 type Fresh = Parameters<typeof saveAccounts>[1][number];
 /** Keep the choice tied to the workspace that started the sign-in, even if another window is open. */
-const picks = new Map<string, { at: number; platform?: SocialPlatform; projectId?: string; options: Fresh[] }>();
-const pickOf = (user: string) => {
-  const p = picks.get(user);
+const picks = new Map<string, { id: string; at: number; platform?: SocialPlatform; projectId?: string; options: Fresh[] }>();
+const slot = (user: string, projectId?: string) => JSON.stringify([user, projectId]);
+const pickOf = (key: string) => {
+  const p = picks.get(key);
   return p && Date.now() - p.at < STATE_MS ? p : undefined;
 };
+const destination = async (c: Context<{ Variables: AuthVars }>) => c.req.query("projectId") || await currentWorkspaceId(c.get("user"));
+const accountKey = (a: Fresh) => `${a.platform}:${a.platformId}`;
 
 const nobody = (u: SessionUser) => u.role === "visitor";
 
@@ -46,16 +50,24 @@ function redirectFor(c: Context, kind: LoginKind): string {
 async function view(c: Context<{ Variables: AuthVars }>): Promise<ConnectorsView> {
   const user = c.get("user");
   const apify = publicApifyStatus(await readApify(user.username));
-  const pick = pickOf(user.username);
+  const projectId = await destination(c);
+  const all = c.req.query("all") === "1";
+  const here = (a: { projectId?: string }) => all || a.projectId === projectId;
+  const accounts = readConnectors(user.username).accounts;
+  const pick = pickOf(slot(user.username, projectId));
   return {
     // known without asking the sign-in service: it is asked when the person presses Add (/apps/:kind), never for a list
     logins: loginsHere(),
     viaService: viaService(),
-    instagram: await ownInstagram(user.username),
+    instagram: (await ownInstagram(user.username)).filter(here),
     apify: { configured: apify.configured, valid: apify.valid },
     youtubeKey: hasKey(user, "YOUTUBE_API_KEY"),
-    accounts: readConnectors(user.username).accounts.map(publicAccount),
-    ...(pick ? { choose: { platform: pick.platform, projectId: pick.projectId, options: pick.options.map(({ platform, platformId, handle, name, avatar, stats }) => ({ platform, platformId, handle, name, avatar, followers: stats?.followers })) } } : {}),
+    accounts: accounts.filter(here).map(publicAccount),
+    // Only Settings needs to offer an explicit move. Other workspaces' posts and reports stay out of this view.
+    ...(!all && c.req.query("manage") === "1" ? { elsewhere: accounts.filter((a) => !here(a) && a.via === "login").map(
+      ({ key, platform, platformId, projectId, handle, name, avatar }) => ({ key, platform, platformId, projectId, handle, name, avatar }),
+    ) } : {}),
+    ...(pick ? { choose: { id: pick.id, platform: pick.platform, projectId: pick.projectId, options: pick.options.map(({ platform, platformId, handle, name, avatar, stats }) => ({ platform, platformId, handle, name, avatar, followers: stats?.followers })) } } : {}),
     extras: { sessions: sessionSources() },
   };
 }
@@ -100,14 +112,21 @@ connectorsApp.on(["GET", "POST"], "/login/:kind", async (c) => {
   // the service's start page, or the platform's own login with this server's app
   const { url, verifier } = issuer === "service" ? serviceStart(kind, redirectFor(c, kind), state) : loginUrl(kind, redirectFor(c, kind), state);
   for (const [k, v] of states) if (Date.now() - v.at > STATE_MS) states.delete(k);
+  for (const [k, v] of picks) if (Date.now() - v.at > STATE_MS) picks.delete(k);
   const rawBack = c.req.query("back");
   const back = rawBack && /^\/(?![/\\])/.test(rawBack) ? rawBack : "/settings/connectors";
   // a new account goes to the workspace the sign-in was started in, when that is one of this person's
   const asked = c.req.query("projectId");
-  const projectId = asked && (await getWorkspace(user)).projects.some((p) => p.id === asked) ? asked : undefined;
+  if (asked && !(await getWorkspace(user)).projects.some((p) => p.id === asked)) return c.json({ error: "Workspace not found" }, 404);
+  const projectId = asked || await currentWorkspaceId(user);
   // the row's Add that started it: only that platform's accounts are added (a Meta sign-in returns Pages and Instagram both)
   const want = PLATFORMS.find((p) => p.id === c.req.query("platform") && p.login === kind)?.id;
-  states.set(state, { user: user.username, kind, issuer, projectId, verifier, at: Date.now(), back, want });
+  const reconnect = c.req.query("reconnect");
+  if (reconnect) {
+    const account = findAccount(user.username, reconnect);
+    if (!account || account.platform !== want || account.projectId !== projectId) return c.json({ error: "Account not found in this workspace" }, 404);
+  }
+  states.set(state, { user: user.username, kind, issuer, projectId, verifier, at: Date.now(), back, want, reconnect });
   c.header("Cache-Control", "no-store");
   return c.req.method === "POST" ? c.json({ url }) : c.redirect(url);
 });
@@ -154,69 +173,60 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
     // connectedAt is this sign-in's moment, also for an account that was connected before: the page that started it
     // (often in another window: the Mac app sends the sign-in to the computer's browser) knows by it that it finished
     const fresh = got.map((a) => ({ ...a, connectedAt: Date.now(), issuer: st.issuer, loginStatus: "connected" as const, pullError: undefined, ...(st.projectId ? { projectId: st.projectId } : {}) }));
-    // Refresh existing accounts in place. In particular, signing in must not assign every unassigned Page to this workspace.
-    const have = new Map(readConnectors(user).accounts.map((a) => [a.key, a]));
-    const existing = (a: Fresh) => have.get(`${a.platform}:${a.platformId}`);
-    const known = fresh.filter(existing).map((a) => ({ ...a, projectId: existing(a)!.projectId }));
-    const matching = fresh.filter((a) => !st.want || a.platform === st.want);
-    if (st.want && !matching.length) throw new Error(`${PLATFORMS.find((p) => p.id === st.want)!.label} account not found in this sign-in`);
-    const offered = matching.filter((a) => !existing(a));
-    // Add Facebook or Instagram must also offer accounts in other workspaces. Counting only new ones could
-    // silently add an unrelated Page when the intended one was already connected.
-    const options = kind === "meta" && st.want ? matching : offered;
-    const perPlatform = new Map<SocialPlatform, number>();
-    for (const a of options) perPlatform.set(a.platform, (perPlatform.get(a.platform) ?? 0) + 1);
-    const ask = [...perPlatform.values()].some((n) => n > 1) ||
-      (st.projectId && options.some((a) => existing(a) && existing(a)!.projectId !== st.projectId));
-    const saved = saveAccounts(user, ask ? known : [...known, ...offered]);
-    if (ask) picks.set(user, { at: Date.now(), platform: st.want, projectId: st.projectId, options });
-    else picks.delete(user);
-    // told to the person's open windows now, since this way back is no write of theirs (no session, a GET)
+    // A Meta grant can include Pages and Instagram accounts in several workspaces. Do not write or
+    // start a pull for any of them until the requested platform and the person's choice are known.
+    const options = fresh.filter((a) => (!st.want || a.platform === st.want) && (!st.reconnect || accountKey(a) === st.reconnect));
+    if (!options.length) throw new Error(`${PLATFORMS.find((p) => p.id === st.want)?.label ?? "Social"} account not found in this sign-in`);
+    const elsewhere = options.some((a) => {
+      const old = findAccount(user, accountKey(a));
+      return old && old.projectId !== st.projectId;
+    });
+    if (st.reconnect && (elsewhere || !findAccount(user, st.reconnect))) throw new Error("Account changed. Try again.");
+    const key = slot(user, st.projectId);
+    if (elsewhere || new Set(options.map((a) => a.platform)).size < options.length) {
+      picks.set(key, { id: newState(), at: Date.now(), platform: st.want, projectId: st.projectId, options });
+      announce(user, "connectors");
+      return back("pick=1");
+    }
+    picks.delete(key);
+    const saved = saveAccounts(user, options);
     announce(user, "connectors");
     for (const a of saved) void pullOne(user, a.key);
-    // the new accounts, else the ones signed in again; of the platform asked for (Add Facebook never counts an Instagram added before)
-    return back(ask ? "pick=1" : `connected=${offered.length || saved.filter((a) => !st.want || a.platform === st.want).length}`);
+    return back(`connected=${saved.length}`);
   } catch (e) {
     return back(`error=${encodeURIComponent(e instanceof Error ? e.message : String(e))}`);
   }
 });
 
-/** The account (or accounts, via `{ keys }`) picked from a sign-in that returned several; DELETE drops the choice. */
-connectorsApp.post("/choose", async (c) => {
+/** A choice belongs to one workspace and one sign-in. An older window cannot consume a newer choice. */
+connectorsApp.on(["POST", "DELETE"], "/choose", async (c) => {
   const user = c.get("user").username;
+  const projectId = await destination(c);
+  const key = slot(user, projectId);
   const body = (await c.req.json().catch(() => null)) as { key?: unknown; keys?: unknown; moveFrom?: unknown } | null;
-  const pending = pickOf(user);
+  const pending = pickOf(key);
+  const id = c.req.query("choice");
+  if (id && pending?.id !== id) return c.json({ error: "Sign-in changed. Try again." }, 409);
+  if (c.req.method === "DELETE") {
+    picks.delete(key);
+    return c.json({ ok: true });
+  }
   if (!pending) return c.json({ error: "Account not found" }, 404);
-  if (Array.isArray(body?.keys)) {
-    const wanted = new Set(body.keys.filter((k): k is string => typeof k === "string"));
-    if (!wanted.size) return c.json({ error: "Choose at least one account" }, 400);
-    const selected = pending.options.filter((o) => wanted.has(`${o.platform}:${o.platformId}`));
-    if (!selected.length) return c.json({ error: "Account not found" }, 404);
-    picks.delete(user);
-    const saved = saveAccounts(user, selected);
-    announce(user, "connectors");
-    for (const a of saved) void pullOne(user, a.key);
-    return c.json({ accounts: saved.map(publicAccount) }, 201);
-  }
-  const a = pending.options.find((o) => `${o.platform}:${o.platformId}` === body?.key);
-  if (!a) return c.json({ error: "Account not found" }, 404);
-  if (body?.moveFrom !== undefined) {
-    // Only an explicit Move can change an existing assignment. A stale choice cannot undo a later move.
-    const key = `${a.platform}:${a.platformId}`;
-    const current = findAccount(user, key);
-    if (!pending.projectId || !current || (current.projectId ?? null) !== body.moveFrom) return c.json({ error: "Workspace changed. Try again." }, 409);
-    const moved = patchAccount(user, key, { projectId: pending.projectId });
-    picks.delete(user);
-    announce(user, "connectors");
-    return c.json(publicAccount(moved!), 201);
-  }
-  picks.delete(user);
-  const [saved] = saveAccounts(user, [a]);
+  const many = Array.isArray(body?.keys);
+  const wanted = new Set(Array.isArray(body?.keys) ? body.keys : [body?.key]);
+  if (!wanted.size) return c.json({ error: "Choose at least one account" }, 400);
+  const selected = pending.options.filter((a) => wanted.has(accountKey(a)));
+  if (selected.length !== wanted.size) return c.json({ error: "Account not found" }, 404);
+  const from = body?.moveFrom;
+  if (from !== undefined && (many || !projectId || (from !== null && typeof from !== "string")))
+    return c.json({ error: "Choose one account to move" }, 400);
+  const saved = saveAccounts(user, selected, from);
+  if (!saved.length) return c.json({ error: "Workspace changed. Try again." }, 409);
+  picks.delete(key);
   announce(user, "connectors");
-  void pullOne(user, saved!.key);
-  return c.json(publicAccount(saved!), 201);
+  for (const a of saved) void pullOne(user, a.key);
+  return many ? c.json({ accounts: saved.map(publicAccount) }, 201) : c.json(publicAccount(saved[0]!), 201);
 });
-connectorsApp.delete("/choose", (c) => (picks.delete(c.get("user").username), c.json({ ok: true })));
 
 /** Add an account by handle, read on the user's own Apify token (public numbers). Instagram handles go to the Analyzer. */
 connectorsApp.post("/handles", async (c) => {
@@ -227,7 +237,9 @@ connectorsApp.post("/handles", async (c) => {
   const handle = typeof body?.handle === "string" ? body.handle.trim().replace(/^@/, "").replace(/^https?:\/\/[^/]+\/@?/, "").replace(/[/?#].*$/, "") : "";
   if (!platform || !/^[\w.-]{1,100}$/.test(handle)) return c.json({ error: "Needs a platform and a handle" }, 400);
   if (platform === "instagram") return c.json({ error: "Instagram handles go in the Content Analyzer" }, 400);
-  const [a] = saveAccounts(user.username, [{ platform, platformId: handle.toLowerCase(), handle, via: "apify", ...(typeof body?.projectId === "string" && body.projectId ? { projectId: body.projectId } : {}) }]);
+  const projectId = typeof body?.projectId === "string" && body.projectId ? body.projectId : await currentWorkspaceId(user);
+  const [a] = saveAccounts(user.username, [{ platform, platformId: handle.toLowerCase(), handle, via: "apify", projectId }]);
+  if (!a) return c.json({ error: "This account belongs to another workspace" }, 409);
   void pullOne(user, a!.key);
   return c.json(publicAccount({ ...a!, pulling: true }), 201);
 });
@@ -253,7 +265,7 @@ connectorsApp.post("/accounts/:key/pull", async (c) => {
 
 connectorsApp.delete("/accounts/:key", (c) => (removeAccount(c.get("user").username, c.req.param("key")) ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404)));
 
-const pulling = new Set<string>();
+const pulling = new Map<string, StoredAccount>();
 
 /**
  * Read one account now. An Instagram login is also handed to the Analyzer once (its deep view: catalog, comments);
@@ -262,13 +274,22 @@ const pulling = new Set<string>();
 async function pullOne(user: SessionUser | string, key: string): Promise<void> {
   const name = typeof user === "string" ? user : user.username;
   const a = findAccount(name, key);
-  if (!a || pulling.has(`${name}/${key}`)) return;
-  pulling.add(`${name}/${key}`);
+  if (!a) return;
+  const id = `${name}/${key}`;
+  const running = pulling.get(id);
+  if (running && running.connectedAt === a.connectedAt && running.token === a.token && running.projectId === a.projectId) return;
+  pulling.set(id, a);
+  // A slower read (or token renewal) from before a reconnect must never overwrite the new sign-in.
+  const current = () => {
+    const now = findAccount(name, key);
+    return pulling.get(id) === a && now?.connectedAt === a.connectedAt && now.projectId === a.projectId;
+  };
   try {
     if (a.platform === "instagram" && !a.analyzerId) {
       const rec = typeof user === "string" ? findUser(user) : null;
       const who = typeof user !== "string" ? user : rec ? sessionOf(rec) : user === LOCAL_USER.username ? LOCAL_USER : null;
       const analyzerId = who ? await addLoginAccount(who, a.handle, a.projectId) : undefined;
+      if (!current()) return;
       if (analyzerId) patchAccount(name, key, { analyzerId });
     }
     if (a.via === "login" && a.expiresAt && a.expiresAt <= Date.now() && !a.refresh) {
@@ -276,15 +297,18 @@ async function pullOne(user: SessionUser | string, key: string): Promise<void> {
       return;
     }
     const fresh = a.via === "login" ? await freshToken(a, a.issuer === "service" ? serviceRefresh : refreshGrant) : {};
+    if (!current()) return;
     if (fresh.token !== a.token) patchAccount(name, key, fresh); // TikTok's refresh token changes on every refresh: keep the new one at once
     const got = await pullAccount({ ...a, ...fresh } as StoredAccount, name);
+    if (!current()) return;
     patchAccount(name, key, { stats: got.stats, posts: got.posts.sort((x, y) => y.at - x.at).slice(0, 100), ...(got.videos ? { videos: got.videos } : {}), ...(got.snapshots ? { snapshots: got.snapshots } : {}), ...(got.daily ? { daily: got.daily } : {}), name: got.name || a.name, avatar: got.avatar || a.avatar, pulledAt: Date.now(), pullError: undefined, loginStatus: "connected" });
     // the posts' videos are fingerprinted while their media URLs are fresh (in the background, like the Analyzer hand-off)
     void printPosts(name, key);
   } catch (e) {
+    if (!current()) return;
     patchAccount(name, key, { pullError: (e instanceof Error ? e.message : String(e)).slice(0, 300), pulledAt: Date.now(), loginStatus: "error" });
   } finally {
-    pulling.delete(`${name}/${key}`);
+    if (pulling.get(id) === a) pulling.delete(id);
     // the numbers (or the reason there are none) are in: the open windows read the list again
     announce(name, "connectors");
   }

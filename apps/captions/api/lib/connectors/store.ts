@@ -78,10 +78,10 @@ function write(user: string, data: UserConnectors): void {
 const keyOf = (a: Pick<ConnectedAccount, "platform" | "platformId">) => `${a.platform}:${a.platformId}`;
 
 /**
- * Add or replace accounts (same platform + id). An account that already has a workspace keeps it, whichever workspace
- * the sign-in was started from: signing in again never moves it (moving is its own Move to in Settings, patchAccount).
+ * A sign-in can update only accounts in its own workspace. A move names the expected source explicitly.
+ * Reject the whole selection on a conflict, before replacing any tokens or saved numbers.
  */
-export function saveAccounts(user: string, next: Array<Omit<StoredAccount, "key" | "connectedAt"> & Partial<Pick<StoredAccount, "connectedAt">>>): StoredAccount[] {
+export function saveAccounts(user: string, next: Array<Omit<StoredAccount, "key" | "connectedAt"> & Partial<Pick<StoredAccount, "connectedAt">>>, moveFrom?: string | null): StoredAccount[] {
   const cur = readConnectors(user).accounts;
   const saved: StoredAccount[] = [];
   const accounts = [...cur];
@@ -89,7 +89,10 @@ export function saveAccounts(user: string, next: Array<Omit<StoredAccount, "key"
     const key = keyOf(a);
     const i = accounts.findIndex((x) => x.key === key);
     const old = i >= 0 ? accounts[i] : undefined;
-    const row: StoredAccount = { ...old, ...a, key, connectedAt: a.connectedAt ?? old?.connectedAt ?? Date.now(), projectId: old?.projectId ?? a.projectId };
+    if (moveFrom !== undefined) {
+      if (next.length !== 1 || !old || (old.projectId ?? null) !== moveFrom) return [];
+    } else if (old && old.projectId !== a.projectId) return [];
+    const row: StoredAccount = { ...old, ...a, key, connectedAt: a.connectedAt ?? old?.connectedAt ?? Date.now() };
     if (i >= 0) accounts[i] = row;
     else accounts.push(row);
     saved.push(row);
@@ -130,9 +133,9 @@ export function instagramLogin(user: string, username: string): { token: string;
   return { token: a.token, userId: a.platformId };
 }
 
-/** Any working Instagram login of this person (their own professional account), for Business Discovery reads of others. */
-export function anyInstagramLogin(user: string): { token: string; userId: string } | null {
-  const a = readConnectors(user).accounts.find((x) => x.platform === "instagram" && x.via === "login" && x.token && x.loginStatus !== "needs_reconnect" && !(x.expiresAt && x.expiresAt <= Date.now() && !x.refresh));
+/** Business Discovery uses a working Instagram login in the workspace that requested the read. */
+export function workspaceInstagramLogin(user: string, projectId?: string): { token: string; userId: string } | null {
+  const a = readConnectors(user).accounts.find((x) => x.projectId === projectId && x.platform === "instagram" && x.via === "login" && x.token && x.loginStatus !== "needs_reconnect" && !(x.expiresAt && x.expiresAt <= Date.now() && !x.refresh));
   return a?.token ? { token: a.token, userId: a.platformId } : null;
 }
 

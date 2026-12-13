@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -12,10 +12,10 @@ const { saveAccounts } = await import("../lib/connectors/store");
 
 const ana = createUser("ana", "password1");
 const key = `Bearer ${newApiKey(ana, "full")}`;
-const tool = async (name: string, args: Record<string, unknown> = {}) => {
+const tool = async (name: string, args: Record<string, unknown> = {}, workspace?: string, authorization = key) => {
   const r = await app.request("/api/mcp", {
     method: "POST",
-    headers: { authorization: key, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
   });
   return JSON.parse(((await r.json()) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text);
@@ -37,5 +37,25 @@ describe("channel_posts", () => {
     expect(by.youtube).toMatchObject({ status: "connected", stats: { followers: 12 }, posts: [{ views: 5, text: "Hi" }] });
     expect(by.x!.read).toBe(new Date(twoHoursAgo).toISOString().slice(0, 16).replace("T", " "));
     expect((await tool("channel_posts", { platform: "YouTube" })).accounts).toHaveLength(1);
+  });
+
+  it("only reports and refreshes logins from the chat's workspace", async () => {
+    const projects = path.join(process.env.DATA_DIR!, "workshop", "projects");
+    mkdirSync(projects, { recursive: true });
+    for (const id of ["north", "south"]) writeFileSync(path.join(projects, id + ".json"), JSON.stringify({ id, name: id, owner: "ana" }));
+    saveAccounts("ana", [
+      { platform: "facebook", platformId: "f1", handle: "north", via: "login", projectId: "north", pulledAt: Date.now() },
+      { platform: "facebook", platformId: "f2", handle: "south", via: "login", projectId: "south", expiresAt: 1 },
+    ]);
+    expect((await tool("channel_posts", {}, "north")).accounts).toMatchObject([{ handle: "north" }]);
+    const { mintJobToken, revokeJobTokens } = await import("../auth");
+    try {
+      const job = mintJobToken("ana", "social-setup");
+      expect((await tool("setup_status", {}, "south", `Bearer ${job}`)).logins).toMatchObject([{ handle: "south" }]);
+    } finally {
+      revokeJobTokens("social-setup");
+    }
+    const { findAccount } = await import("../lib/connectors/store");
+    expect(findAccount("ana", "facebook:f2")?.pulledAt).toBeUndefined();
   });
 });

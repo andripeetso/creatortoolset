@@ -24,6 +24,7 @@ import { routeFor } from "./lib/providers";
 import { deviceName } from "./lib/devices";
 import { dockSkills } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
+import { currentWorkspaceId } from "./lib/workspace-scope";
 import { myKeys } from "./my-keys";
 import { aiFor, aiScope } from "./ai-complete";
 import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
@@ -1617,13 +1618,14 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     },
     setup_status: async () => {
       const route = routeFor(user.username, user.role === "admin", "notes");
+      const workspace = await currentWorkspaceId(user);
       const keys = myKeys(user.username);
       const projects = await ws<Args[]>("/projects");
       return {
         ai: route
           ? { connected: true, name: route.instance.name, driver: route.instance.driver, on: deviceName(route.device) }
           : { connected: false, note: "No AI yet: connect Claude Code or Codex on a paired Mac (Settings → Providers)." },
-        logins: readConnectors(user.username).accounts.map((a) => ({ platform: a.platform, handle: a.handle, via: a.via })),
+        logins: readConnectors(user.username).accounts.filter((a) => a.projectId === workspace).map((a) => ({ platform: a.platform, handle: a.handle, via: a.via })),
         keys: MY_KEYS.map((k) => ({ env: k.env, name: k.name, what: k.what, saved: !!keys[k.env] })),
         projects: projects.length,
         ...setupView(await json<SetupView>("/api/setup")),

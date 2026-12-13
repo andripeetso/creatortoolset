@@ -31,13 +31,13 @@ beforeEach(() => {
   useWorkspace.setState({ projects: [{ id: "old", name: "Original" }, { id: "new", name: "Studio" }] as ReturnType<typeof useWorkspace.getState>["projects"] });
   view = {
     logins: { meta: true, google: true, tiktok: true }, apify: { configured: true, valid: true }, instagram: [], extras: { sessions: [] },
-    accounts: [{ ...page, key: "facebook:page", projectId: "old", via: "login", connectedAt: 1 }],
+    accounts: [], elsewhere: [{ ...page, key: "facebook:page", projectId: "old" }],
   };
   writes = [];
   writeText.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
   vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
-    if (path === "/api/connectors") return Response.json(view);
+    if (path === "/api/connectors?projectId=new&manage=1") return Response.json(view);
     writes.push({ url: path, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
     return Response.json({ url });
   });
@@ -61,7 +61,7 @@ it("offers a Page from another workspace before sign-in and only moves the chose
 });
 
 it("shows both workspaces and lets the person retry or explicitly move an existing Page after sign-in", async () => {
-  view.choose = { platform: "facebook", projectId: "new", options: [page, { ...page, platformId: "other", name: "Other Page" }] };
+  view.choose = { id: "pick", platform: "facebook", projectId: "new", options: [page, { ...page, platformId: "other", name: "Other Page" }] };
   await render();
   expect(document.body.textContent).toContain("Choose a Page");
   expect(document.body.textContent).toContain("Connected to Original");
@@ -71,7 +71,7 @@ it("shows both workspaces and lets the person retry or explicitly move an existi
   expect(writeText).toHaveBeenCalledWith(url);
   expect(writes[0].url).toContain("platform=facebook");
   await click("Move Tiny Acrobatics to Studio");
-  expect(writes[1]).toEqual({ url: "/api/connectors/choose", method: "POST", body: { key: "facebook:page", moveFrom: "old" } });
+  expect(writes[1]).toEqual({ url: "/api/connectors/choose?choice=pick&projectId=new", method: "POST", body: { key: "facebook:page", moveFrom: "old" } });
 });
 
 it.each([["YouTube", "google"], ["Instagram", "meta"], ["Facebook", "meta"], ["TikTok", "tiktok"]])("copies the %s sign-in for the original workspace without navigating", async (label, kind) => {

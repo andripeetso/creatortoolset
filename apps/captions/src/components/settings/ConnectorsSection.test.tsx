@@ -43,7 +43,7 @@ describe("ConnectorsSection platformRows", () => {
     expect(rows.find((r) => r.platform === "youtube")?.button).toBe("Add");
   });
 
-  it("falls back to all unassigned accounts when a workspace has none linked yet", () => {
+  it("keeps unassigned accounts out of a workspace, even when it has none linked yet", () => {
     const view = emptyView([
       account({ key: "facebook:unassigned-1", platform: "facebook", handle: "tinyacrobatics" }),
       account({ key: "facebook:unassigned-2", platform: "facebook", handle: "tinyacrobatics.live" }),
@@ -51,10 +51,8 @@ describe("ConnectorsSection platformRows", () => {
     ]);
 
     const rows = platformRows(view, "ws-1");
-    expect(rows.filter((r) => r.platform === "facebook").map((r) => r.account?.key)).toEqual([
-      "facebook:unassigned-1",
-      "facebook:unassigned-2",
-    ]);
+    expect(rows.filter((r) => r.platform === "facebook")).toMatchObject([{ button: "Add" }]);
+    expect(everyRow(view).filter((r) => r.platform === "facebook")).toHaveLength(3);
   });
 
   it("lists every account across all workspaces in everyRow", () => {

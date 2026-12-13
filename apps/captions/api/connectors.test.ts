@@ -78,7 +78,7 @@ describe("connectors", () => {
     expect(keys).toContain("facebook:p3");
     expect(keys).not.toContain("facebook:p2");
     expect(keys).not.toContain("instagram:ig2");
-    expect(readConnectors("ana").accounts.find((a) => a.key === "facebook:p1")?.token).toBe("t1");
+    expect(readConnectors("ana").accounts.find((a) => a.key === "facebook:p1")?.token).toBe("page-token");
     expect(((await (await app.request("/api/connectors")).json()) as { choose?: unknown }).choose).toBeUndefined();
   });
 
@@ -87,7 +87,7 @@ describe("connectors", () => {
     mkdirSync(projects, { recursive: true });
     for (const id of ["original", "target"]) writeFileSync(path.join(projects, id + ".json"), JSON.stringify({ owner: "ana", id, name: id }));
     const { saveAccounts } = await import("./lib/connectors/store");
-    saveAccounts("ana", [{ platform: "facebook", platformId: "existing", handle: "tinyacrobatics", via: "login", projectId: "original" }]);
+    saveAccounts("ana", [{ platform: "facebook", platformId: "existing", handle: "tinyacrobatics", via: "login", projectId: "original", token: "original-token" }]);
     let pages = [
       { id: "existing", name: "Tiny Acrobatics", access_token: "existing-token" },
       { id: "extra", name: "Other Page", access_token: "extra-token" },
@@ -104,16 +104,16 @@ describe("connectors", () => {
     };
     const account = (id: string) => readConnectors("ana").accounts.find((a) => a.key === "facebook:" + id);
     expect((await login()).headers.get("location")).toBe("/settings/connectors?pick=1");
-    const view = await (await app.request("/api/connectors")).json();
+    const view = await (await app.request("/api/connectors?projectId=target")).json();
     expect(view).toMatchObject({ choose: { projectId: "target", options: [{ platformId: "existing" }, { platformId: "extra" }] } });
     expect(JSON.stringify(view)).not.toContain("existing-token");
     expect(account("extra")).toBeUndefined();
-    await app.request("/api/connectors/choose", { method: "DELETE" });
-    expect(account("existing")?.projectId).toBe("original");
+    await app.request("/api/connectors/choose?projectId=target", { method: "DELETE" });
+    expect(account("existing")).toMatchObject({ projectId: "original", token: "original-token" });
 
     pages = pages.slice(0, 1);
     expect((await login()).headers.get("location")).toBe("/settings/connectors?pick=1");
-    const move = (moveFrom: string) => app.request("/api/connectors/choose", { method: "POST", body: JSON.stringify({ key: "facebook:existing", moveFrom }) });
+    const move = (moveFrom: string) => app.request("/api/connectors/choose?projectId=target", { method: "POST", body: JSON.stringify({ key: "facebook:existing", moveFrom }) });
     expect((await move("stale")).status).toBe(409);
     expect(account("existing")?.projectId).toBe("original");
     expect((await move("original")).status).toBe(201);

@@ -73,7 +73,7 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
   if ((await ownedProjects(u)).length) have.push("project");
   if (
     readConnectors(u).accounts.some(
-      (a) => a.platform === "instagram" && a.via === "login" && (!a.projectId || a.projectId === workspace) && (!a.loginStatus || a.loginStatus === "connected"),
+      (a) => a.platform === "instagram" && a.via === "login" && a.projectId === workspace && (!a.loginStatus || a.loginStatus === "connected"),
     )
   )
     have.push("instagram");

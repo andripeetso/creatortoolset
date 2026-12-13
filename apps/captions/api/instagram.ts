@@ -99,7 +99,7 @@ import {
   type Shelf,
 } from "./lib/instagram/research";
 import { accountOwnsPost, nextMineFlags, postInProject } from "./lib/instagram/mine";
-import { accountProjects, inProject, resolveProjectId, unlinkAccount } from "./lib/workshop/workspace";
+import { accountProjects, inProject, resolveProjectId, unlinkAccount, workspaceScope } from "./lib/workshop/workspace";
 import { workspaceContext, workspaceOf } from "./lib/workshop/context";
 import { instagramLogin } from "./lib/connectors/store";
 import { catalogNewestAt, insightIdsToRead, mergeCatalog, parseCatalogCount, updateRows } from "./lib/instagram/catalog";
@@ -722,7 +722,7 @@ const listedFor = (m: PostMeta, user: SessionUser) =>
   m.owner === user.username || (user.role === "admin" && !m.owner);
 
 const queryProjectId = (c: { req: { query: (k: string) => string | undefined } }) => {
-  const id = c.req.query("projectId") || "";
+  const id = c.req.query("projectId") || (c.req.query("all") ? "" : workspaceScope.getStore()?.id) || "";
   return okId(id) ? id : undefined;
 };
 
@@ -1824,7 +1824,7 @@ async function refreshProfile(
   user: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const info = await loadProfile(acc.username, url, mode, user, signal);
+  const info = await loadProfile(acc.username, url, mode, user, signal, acc.projectId);
   applyProfile(acc, info);
   await cacheAvatar(acc, info.profilePic, signal);
   // Business Discovery is Meta's Graph API too
@@ -1837,11 +1837,12 @@ async function loadProfile(
   mode: AccountPullMode,
   user: string,
   signal?: AbortSignal,
+  projectId?: string,
 ): Promise<ProfileInfo> {
   if (mode === "graph") return fetchMineProfile({ signal });
   if (mode === "session") return readSessionProfile(user, username, signal);
   if (mode === "discovery") {
-    const bd = await discovered(username, user, signal);
+    const bd = await discovered(username, user, signal, projectId);
     if (bd) return bd.profile;
     // an account Meta can't read (a personal one), with no working Apify key: the Instagram sign-in
     if ((await ingestGate(user)).mode === "session") return readSessionProfile(user, username, signal);
@@ -1866,7 +1867,7 @@ async function fetchAccountFeed(
   // the account's id is known after its first profile read: no second profile call
   if (mode === "session") return { items: await readSessionAccount(user, acc.username, cap, signal, /^\d+$/.test(acc.igUserId) ? acc.igUserId : undefined), more: false };
   if (mode === "discovery") {
-    const bd = await discovered(acc.username, user, signal);
+    const bd = await discovered(acc.username, user, signal, acc.projectId);
     if (bd) return withApifyReels(bd.items, url, user, cap, signal);
     if ((await ingestGate(user)).mode === "session") return { items: await readSessionAccount(user, acc.username, cap, signal), more: false };
   }
@@ -1902,19 +1903,21 @@ async function withApifyReels(
  * posts, free and official. Null when Meta cannot read it (a personal account, a handle it does not know) and the
  * person has an Apify key to read it instead; with no key the reason is the error.
  */
-async function discovered(handle: string, user: string, signal?: AbortSignal): Promise<{ profile: ProfileInfo; items: CatalogItem[] } | null> {
+async function discovered(handle: string, user: string, signal?: AbortSignal, projectId?: string): Promise<{ profile: ProfileInfo; items: CatalogItem[] } | null> {
   try {
-    return await withGraphCreds(discoveryCredsFor(user), () => fetchBusinessDiscovery(handle, { signal }));
+    const creds = discoveryCredsFor(user, projectId);
+    if (!creds) return null;
+    return await withGraphCreds(creds, () => fetchBusinessDiscovery(handle, { signal }));
   } catch (e) {
     if (signal?.aborted || !(await ingestGate(user)).ok) throw e;
     return null;
   }
 }
 
-async function accountPullMode(user: string, acc: { mine?: boolean; owner?: string }): Promise<AccountPullMode> {
+async function accountPullMode(user: string, acc: AccountMeta): Promise<AccountPullMode> {
   if (mineUsesGraph(acc)) return "graph";
   if (acc.mine && hasInstagramSession(user)) return "session";
-  if (discoveryCredsFor(user)) return "discovery";
+  if (discoveryCredsFor(user, acc.projectId)) return "discovery";
   const gate = await ingestGate(user);
   if (!gate.ok) throw new InstagramError(gate.error, "APIFY", false);
   return gate.mode;
@@ -4399,16 +4402,16 @@ async function addAccountFor(
     return { ok: false, error: "Paste an Instagram profile link or @username", status: 400 };
   }
   const existing = await findAccount(user, "", username);
+  const projectId = await resolveProjectId(user, opts.projectId);
   if (run === "now") {
     const pullingMine = mine || existing?.mine === true;
     // read through its own login, or through Business Discovery on the person's: no Apify key needed
-    if (!mineUsesGraph({ mine: pullingMine, owner: existing?.owner ?? user.username, username }) && !discoveryCredsFor(user.username)) {
+    if (!mineUsesGraph({ mine: pullingMine, owner: existing?.owner ?? user.username, username }) && !discoveryCredsFor(user.username, projectId)) {
       const gate = await ingestGate(user.username);
       if (!gate.ok) return { ok: false, error: gate.error, code: gate.code, status: 409 };
     }
   }
   const now = Date.now();
-  const projectId = await resolveProjectId(user, opts.projectId);
   let meta =
     existing ??
     ({
@@ -4561,7 +4564,7 @@ instagramApp.post("/accounts/:id/jobs", async (c) => {
       )
     : ["catalog"];
   if (!types.length) return c.json({ error: "Pick at least one job" }, 400);
-  if (!mineUsesGraph(meta) && !discoveryCredsFor(user.username)) {
+  if (!mineUsesGraph(meta) && !discoveryCredsFor(user.username, meta.projectId)) {
     const gate = await ingestGate(user.username);
     if (!gate.ok) return c.json({ error: gate.error, code: gate.code }, 409);
   }

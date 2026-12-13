@@ -86,17 +86,14 @@ type RowsView = Pick<ConnectorsView, "logins" | "apify" | "accounts" | "instagra
 
 /**
  * Social accounts for one workspace: each platform in the order of PLATFORMS, with all accounts linked to the workspace
- * (or unassigned accounts when none are linked yet), or its Add button. Instagram falls back to the Analyzer account
- * the workspace links (or the one marked Mine that no workspace links).
+ * or its Add button. An unassigned account is never shown as belonging to a workspace.
  */
 export function platformRows(view: RowsView, projectId?: string): PlatformRow[] {
   return PLATFORMS.flatMap((p): PlatformRow[] => {
-    const on = view.accounts.filter((a) => a.platform === p.id);
-    const inWorkspace = projectId ? on.filter((a) => a.projectId === projectId) : [];
-    const accounts = inWorkspace.length ? inWorkspace : on.filter((a) => !a.projectId);
+    const accounts = view.accounts.filter((a) => a.platform === p.id && a.projectId === projectId);
     if (accounts.length) return accounts.map((a) => accountRow(p, a));
     if (p.id === "instagram") {
-      const own = view.instagram.find((x) => !!projectId && x.projectId === projectId) ?? view.instagram.find((x) => x.mine && !x.projectId);
+      const own = view.instagram.find((x) => x.projectId === projectId && (projectId || x.mine));
       if (own) return [ownRow(p, own)];
     }
     return addRow(p);
@@ -141,7 +138,11 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   const editable = canChange(user, "instagram") || canChange(user, "workshop");
   const all = !pinned && w.all;
   const current = pinned ?? w.id;
-  const { data: view, error, refresh } = useCachedLoad<ConnectorsView>("/api/connectors", getConnectors, { own: true });
+  const windowProject = useWorkspace((s) => s.currentProjectId);
+  const destination = current ?? windowProject ?? undefined;
+  const { data: view, error, refresh } = useCachedLoad<ConnectorsView>("/api/connectors", () => getConnectors(destination, all), {
+    own: true, workspace: all ? `all:${destination ?? ""}` : destination,
+  });
   const [params, setParams] = useSearchParams();
   // The sign-in service is asked only when the person acts (Add, Sign in), never to draw the rows. `off`: the sign-ins it
   // then said it does not offer, said on their rows until the page is left; `asking`: the one being asked for now.
@@ -164,7 +165,11 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   // A sign-in started with Add finishes somewhere else: the Mac app sends it to the computer's browser. The server tells
   // this window when the account is saved (it announces "connectors") and the list reads itself again. `waiting`: the
   // newest sign-in there was when Add was pressed, and the platform it was for.
-  const waiting = useRef<{ since: number; platform: SocialPlatform } | null>(null);
+  const waiting = useRef<{ since: number; platform: SocialPlatform; projectId?: string } | null>(null);
+  useEffect(() => {
+    waiting.current = null;
+    setAdding(null);
+  }, [destination]);
   useEffect(() => {
     if (!view || waiting.current === null) return;
     // Existing Pages refresh together, before the person chooses one. None of those refreshes is an Add.
@@ -172,13 +177,12 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
       waiting.current = null;
       return;
     }
-    const fresh = signedInSince(view.accounts, waiting.current.since);
-    if (!fresh.length) return;
-    // accounts added before also get the new sign-in: only the platform asked for is named
-    const named = fresh.filter((a) => a.platform === waiting.current!.platform);
+    const { since, platform, projectId } = waiting.current;
+    const named = signedInSince(view.accounts, since).filter((a) => a.platform === platform && a.projectId === projectId);
+    if (!named.length) return;
     waiting.current = null;
     setAdding(null);
-    if (named.length) toast(`${named.map((a) => at(a.handle)).join(", ")} connected`);
+    toast(`${named.map((a) => at(a.handle)).join(", ")} connected`);
   }, [view]);
   // a sign-in that returned several accounts asks which one: the Add dialog gives way to that choice
   useEffect(() => {
@@ -194,7 +198,6 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   const watch = () => [4, 10, 25, 60].forEach((s) => window.setTimeout(() => void reload(), s * 1000));
   const act = (p: Promise<unknown>) => p.then(reload).catch((e) => saveFailed(msg(e)));
   // the workspace a new account goes to: the pinned or picked one; from All workspaces, the window's
-  const projectId = () => current ?? useWorkspace.getState().currentProjectId ?? undefined;
   const rowsOf = (view: ConnectorsView) => (all ? everyRow(view) : platformRows(view, current ?? undefined));
 
   // the sign-in comes back here with the result: say it once, then drop it from the address
@@ -237,25 +240,25 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   const rows = rowsOf(view);
   if (!compact && pinned && !rows.length) return null;
   // The same destination goes into both the browser navigation and the link copied for another browser.
-  const waitFor = (platform: SocialPlatform) => {
-    waiting.current = { since: newestSignIn(view.accounts), platform };
+  const waitFor = (platform: SocialPlatform, projectId?: string) => {
+    waiting.current = { since: newestSignIn(view.accounts.filter((a) => a.projectId === projectId && a.platform === platform)), platform, projectId };
   };
-  const choose = async (platform: SocialPlatform, destination = projectId()) => {
+  const choose = async (platform: SocialPlatform, projectId = destination) => {
     const login = loginOf(platform);
     if (!login || !(await offered(login, view))) return;
-    waitFor(platform);
-    window.location.assign(loginHref(login, { back, projectId: destination, platform }));
+    waitFor(platform, projectId);
+    window.location.assign(loginHref(login, { back, projectId, platform }));
   };
-  const copyButton = (platform: SocialPlatform, compact = false, destination = projectId()) => {
+  const copyButton = (platform: SocialPlatform, compact = false, projectId = destination, reconnect?: string) => {
     const login = loginOf(platform);
     if (!editable || !login || !view.logins[login] || off.includes(login)) return null;
-    const href = loginHref(login, { back, projectId: destination, platform });
-    return <CopySignInLink key={href} href={href} compact={compact} disabled={!!asking} onStart={() => waitFor(platform)} />;
+    const href = loginHref(login, { back, projectId, platform, reconnect });
+    return <CopySignInLink key={href} href={href} compact={compact} disabled={!!asking} onStart={() => waitFor(platform, projectId)} />;
   };
   const choice = view.choose;
   const retry = choice?.platform;
-  const picker = editable && choice && (
-    <ChooseAccountDialog choose={choice} accounts={view.accounts} onDone={() => void reload()}>
+  const picker = editable && choice && choice.projectId === destination && (
+    <ChooseAccountDialog key={choice.id} choose={choice} accounts={[...view.accounts, ...(view.elsewhere ?? [])]} onDone={() => void reload()}>
       {retry && (
         <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" disabled={!!asking} onClick={() => void choose(retry, choice.projectId)}>Sign in again</Button>
@@ -280,7 +283,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   // An account by its handle, read from its public page on the person's Apify key. Instagram's is the Analyzer's account
   // marked Mine, linked to the workspace when that workspace has no Instagram yet.
   const addByHandle = async (platform: SocialPlatform, handle: string) => {
-    const pid = projectId();
+    const pid = destination;
     if (platform === "instagram") {
       const acc = await addInstagram(handle, { mine: true, run: "now" });
       if (pid && !view.instagram.some((x) => x.projectId === pid)) await patchProject(pid, { accountId: acc.id });
@@ -292,7 +295,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   // A row menu's moves. With one workspace an account in none can still be put in it (the Workshop gets a linked account's numbers).
   const only = w.workspaces.length === 1 ? w.workspaces[0] : undefined;
   const moves = (a: ConnectedAccount): RowMenuItem[] => {
-    const move = (to: string | null) => act(linkAccount(a.key, to));
+    const move = (to: string | null) => act(linkAccount(a.key, to, a.projectId ?? null));
     return only && !a.projectId ? [{ label: `Move to ${only.name}`, onSelect: () => move(only.id) }] : moveItems(w.workspaces, a.projectId, move, false);
   };
   // Instagram's link is on the workspace record (its accountId), one account a workspace: it moves to a workspace of the
@@ -331,9 +334,8 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     return `platform-${platform}` as SearchRowId;
   };
 
-  const destination = projectId();
-  const available = editable && destination && (adding === "facebook" || adding === "instagram")
-    ? view.accounts.filter((a) => a.platform === adding && a.via === "login" && a.projectId !== destination)
+  const available = editable && destination
+    ? (view.elsewhere ?? view.accounts.filter((a) => a.via === "login")).filter((a) => a.platform === adding && a.projectId !== destination)
     : [];
   const card = (
     <Card>
@@ -368,7 +370,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
             back={back}
             tag={all}
             signIn={signIn(r.platform)}
-            copy={copyButton(r.platform, true, r.account.projectId)}
+            copy={copyButton(r.platform, true, r.account.projectId, r.account.key)}
             items={[
               ...(editable && r.platform === "facebook" ? [{ label: "Add another Page", onSelect: () => setAdding("facebook") }] : []),
               { label: "Read again", icon: <RefreshCw />, onSelect: () => void act(pullAccountNow(r.account!.key).then(watch)) },
@@ -404,7 +406,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         copy={adding && copyButton(adding)}
         existing={available.length > 0 && (
           <AccountChoices
-            options={available.map((a) => ({ ...a, followers: a.stats?.followers }))}
+            options={available}
             accounts={available}
             projectId={destination}
             onDone={() => { setAdding(null); void reload(); }}
@@ -467,7 +469,7 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
           {needsSignIn && login && (
             <>
               <Button asChild size="sm" variant="outline">
-                <a href={loginHref(login, { back, platform: a.platform, projectId: a.projectId })}>Sign in again</a>
+                <a href={loginHref(login, { back, platform: a.platform, projectId: a.projectId, reconnect: a.key })}>Sign in again</a>
               </Button>
               {copy}
             </>
@@ -482,17 +484,17 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
 /** Closing leaves all accounts in their original workspaces. */
 function ChooseAccountDialog({ choose, accounts, onDone, children }: {
   choose: NonNullable<ConnectorsView["choose"]>;
-  accounts: ConnectedAccount[];
+  accounts: NonNullable<ConnectorsView["elsewhere"]>;
   onDone: () => void;
   children: ReactNode;
 }) {
   return (
-    <SettingsDialog open onOpenChange={(o) => !o && void dropChoice().then(onDone).catch((e) => saveFailed(msg(e)))}>
+    <SettingsDialog open onOpenChange={(o) => !o && void dropChoice(choose).then(onDone).catch((e) => saveFailed(msg(e)))}>
       <SettingsDialogContent aria-describedby={undefined} className="max-h-[90vh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{choose.platform === "facebook" ? "Choose a Page" : "Choose an account"}</DialogTitle>
         </DialogHeader>
-        <AccountChoices options={choose.options} accounts={accounts} projectId={choose.projectId} fromLogin onDone={onDone} />
+        <AccountChoices options={choose.options} accounts={accounts} projectId={choose.projectId} choice={choose} onDone={onDone} />
         {children}
       </SettingsDialogContent>
     </SettingsDialog>

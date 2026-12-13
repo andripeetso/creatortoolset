@@ -7,6 +7,7 @@ import type { Project } from "./types";
 import { okId } from "./validate";
 import { sharedWith } from "../workspaces";
 import { writeJsonAtomic } from "../write-json";
+import { readConnectors } from "../connectors/store";
 
 /**
  * Account-level current project: the brand profile Analyzer and Workshop
@@ -35,13 +36,24 @@ export function inProject(
   return !record.projectId || record.projectId === projectId;
 }
 
+/** A saved primary account stops supplying posts here if its sign-in moved to another workspace. */
+export function projectAccount(project?: Pick<Project, "id" | "owner" | "accountId"> | null): string | null | undefined {
+  if (!project) return undefined;
+  if (!project.accountId) return null;
+  const login = readConnectors(project.owner).accounts.find((a) => a.platform === "instagram" && a.analyzerId === project.accountId);
+  return login?.projectId && login.projectId !== project.id ? null : project.accountId;
+}
+
 /**
- * Which project each of the user's Instagram accounts belongs to: the one that links it as its own
- * (Project.accountId). A second brand's account and posts stay out of the first brand's project.
+ * A workspace can have multiple Instagram sign-ins even though it has only one primary accountId.
+ * The sign-in's own workspace follows explicit moves, including for the first account marked Mine.
  */
 export async function accountProjects(username: string): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   for (const p of await ownedProjects(username)) if (p.accountId && !out.has(p.accountId)) out.set(p.accountId, p.id);
+  for (const a of readConnectors(username).accounts) {
+    if (a.platform === "instagram" && a.via === "login" && a.analyzerId && a.projectId) out.set(a.analyzerId, a.projectId);
+  }
   return out;
 }
 

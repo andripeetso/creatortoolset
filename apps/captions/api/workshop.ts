@@ -61,6 +61,7 @@ import {
   inProject,
   onFor,
   ownedProjects,
+  projectAccount,
   readUserMarker,
   resolveProjectId,
   setCurrentProjectId,
@@ -1335,8 +1336,6 @@ function resumableClaude(session: SessionMeta, before: string | undefined, sourc
   if ((cs.tokens ?? 0) > RESUME_MAX_TOKENS) return undefined; // grown too long: start over from the folder
   return cs;
 }
-/** The Instagram account a project's work reads: its linked one; a project with none reads none (never another brand's "my account"); no project = "my account". */
-const projectAccount = (project: Project | null | undefined): string | null | undefined => (project ? (project.accountId ?? null) : undefined);
 const contextKey = (project: Project | null, frameworks: Framework[], rules: Array<{ id: string; text: string }> = []) =>
   createHash("sha1").update(JSON.stringify([project, frameworks, rules.map((r) => [r.id, r.text])])).digest("hex");
 

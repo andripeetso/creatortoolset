@@ -3,7 +3,7 @@ import { Copy } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { chooseAccount, linkAccount, loginLink, type ConnectedAccount, type ConnectorsView } from "@/lib/connectors";
+import { chooseAccount, linkAccount, loginLink, type ConnectorsView } from "@/lib/connectors";
 import { undoable } from "@/lib/undo";
 import { inputCls, msg } from "./helpers";
 import { ListRow, SettingsDialog, SettingsDialogContent, saveFailed, useSettingsWorkspace } from "./ui";
@@ -73,28 +73,29 @@ export function CopySignInLink({ href, onStart, disabled, compact }: {
 }
 
 type Options = NonNullable<ConnectorsView["choose"]>["options"];
+type Existing = NonNullable<ConnectorsView["elsewhere"]>[number];
 
 /** One list for the results of a sign-in and the accounts already available before signing in. */
-export function AccountChoices({ options, accounts, projectId, fromLogin, onDone }: {
+export function AccountChoices({ options, accounts, projectId, choice, onDone }: {
   options: Options;
-  accounts: ConnectedAccount[];
+  accounts: Existing[];
   projectId?: string;
-  fromLogin?: boolean;
+  choice?: ConnectorsView["choose"];
   onDone: () => void;
 }) {
   const w = useSettingsWorkspace("list");
   const target = w.workspaces.find((p) => p.id === projectId);
   const [busy, setBusy] = useState<string | null>(null);
-  const pick = async (key: string, current?: ConnectedAccount) => {
+  const pick = async (key: string, current?: Existing) => {
     setBusy(key);
     try {
-      if (current && target) {
+      if (current && target && current.projectId !== target.id) {
         const from = current.projectId ?? null;
-        if (fromLogin) await chooseAccount(key, from);
+        if (choice) await chooseAccount(choice, key, from);
         else await linkAccount(key, target.id, from);
         undoable(`moved to ${target.name}`, () => linkAccount(key, from, target.id));
-      } else {
-        await chooseAccount(key);
+      } else if (choice) {
+        await chooseAccount(choice, key);
       }
       onDone();
     } catch (e) {
@@ -105,12 +106,13 @@ export function AccountChoices({ options, accounts, projectId, fromLogin, onDone
   };
   return (
     <div className="min-w-0 space-y-2">
-      {target && <p className="break-words text-sm font-medium">{fromLogin ? `For ${target.name}` : `Move to ${target.name}`}</p>}
+      {target && <p className="break-words text-sm font-medium">{choice ? `For ${target.name}` : `Move to ${target.name}`}</p>}
       <div className="max-h-[45vh] divide-y overflow-y-auto rounded-md border">
         {options.map((o) => {
           const key = `${o.platform}:${o.platformId}`;
           const current = accounts.find((a) => a.key === key);
           const move = current?.projectId && target && current.projectId !== target.id;
+          const reconnect = current && current.projectId === projectId;
           const label = o.name || o.handle;
           return (
             <ListRow
@@ -119,9 +121,9 @@ export function AccountChoices({ options, accounts, projectId, fromLogin, onDone
               title={o.name || at(o.handle)}
               subtitle={summaryOf(o.handle, o.followers)}
               status={current && (current.projectId ? `Connected to ${w.name(current.projectId)}` : "No workspace")}
-              actions={current && (!target || current.projectId === target.id) ? null : (
-                <Button size="sm" variant="outline" aria-label={move ? `Move ${label} to ${target.name}` : `Add ${label}`} disabled={!!busy} onClick={() => void pick(key, current)}>
-                  {busy === key ? (move ? "Moving" : "Adding") : (move ? "Move here" : "Add")}
+              actions={current && !target && !reconnect ? null : (
+                <Button size="sm" variant="outline" aria-label={move ? `Move ${label} to ${target.name}` : reconnect ? `Reconnect ${label}` : `Add ${label}`} disabled={!!busy} onClick={() => void pick(key, current)}>
+                  {busy === key ? (move ? "Moving" : "Connecting") : (move ? "Move here" : reconnect ? "Reconnect" : "Add")}
                 </Button>
               )}
             />
