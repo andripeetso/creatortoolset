@@ -1,6 +1,9 @@
 import path from "node:path";
 import { homedir } from "node:os";
-import { selectedImportFolder, folderIn, underFolder, type StorageFolder } from "../../contracts/storage";
+import { stat } from "node:fs/promises";
+import { serverKind } from "../lib/env";
+import { isThisMachine } from "../lib/devices";
+import { THIS_COMPUTER, selectedImportFolder, folderIn, underFolder, type StorageFolder } from "../../contracts/storage";
 import { storageOf } from "../devices-storage";
 import { libraryWorkspace } from "../work/server-work";
 import { listDevices } from "../lib/devices";
@@ -86,7 +89,14 @@ export async function destinations(actor: string, lib: string) {
   const of = await projectOf({ username: actor } as SessionUser);
   const ws = libraryWorkspace(lib) ?? of?.(undefined);
   const inWs = (f: StorageFolder) => !ws || folderIn(f, (w) => (of ? of(w) : w) === ws);
-  return listDevices((d) => d.owner === actor).map((d) => {
+  const computers = listDevices((d) => d.owner === actor).map(({ id, name }) => ({ id, name }));
+  // This Mac may have only a local Media folder, before the person connects any other computer.
+  if (
+    serverKind() === "mac" &&
+    (st.folders.some((f) => f.role === "footage" && f.origin.host === THIS_COMPUTER && inWs(f)) || !computers.some((d) => isThisMachine(d.id)))
+  )
+    computers.push({ id: THIS_COMPUTER, name: "This Mac" });
+  return computers.map((d) => {
     const at = (f: StorageFolder) => (f.origin.host === d.id ? (f.mountPath ?? f.origin.path) : f.reach[d.id]?.path);
     const f = selectedImportFolder(
       st,
@@ -137,19 +147,33 @@ export async function fileAcquisition(actor: string, r: SourceRequest, res: Sour
   let version = old ? String(old) : undefined;
   if (!version) {
     const blur = blurAtIntake(actor, r.lib, undefined, r.project);
-    const result = sendsFromComputer(r.lib, x.name, r.project, blur)
-      ? sendLater(r.lib, actor, {
-          filename: x.name,
-          fromPath: x.path,
-          device: r.computer,
-          size: x.size,
-          quick: x.quick,
-          sha256: x.sha256,
-          blur,
-          returnMatch: true,
-        })
-      : await indexOnMac(r.lib, actor, { ...x, device: r.computer, folder: dest.folder, blur }, { reportTrashed: true });
-    version = "versionId" in result ? result.versionId : "matchedVersion" in result ? result.matchedVersion : undefined;
+    if (serverKind() === "mac" && (r.computer === THIS_COMPUTER || isThisMachine(r.computer))) {
+      const { takeFile } = await import("./watch");
+      const info = await stat(x.path);
+      if (info.size !== x.size || !activeSource(r)) throw new Error("Check the original and selection before filing");
+      const result = await takeFile(
+        r.lib,
+        { mode: "reference", addedBy: actor, path: homePath(dest.root), blur },
+        x.path,
+        x.size,
+        Math.floor(info.mtimeMs),
+      );
+      version = result.versionId ?? undefined;
+    } else {
+      const result = sendsFromComputer(r.lib, x.name, r.project, blur)
+        ? sendLater(r.lib, actor, {
+            filename: x.name,
+            fromPath: x.path,
+            device: r.computer,
+            size: x.size,
+            quick: x.quick,
+            sha256: x.sha256,
+            blur,
+            returnMatch: true,
+          })
+        : await indexOnMac(r.lib, actor, { ...x, device: r.computer, folder: dest.folder, blur }, { reportTrashed: true });
+      version = "versionId" in result ? result.versionId : "matchedVersion" in result ? result.matchedVersion : undefined;
+    }
     if (!version) throw new Error("Check Trash or the original file");
     if (!activeSource(r)) throw new Error("The selection changed during indexing");
   }

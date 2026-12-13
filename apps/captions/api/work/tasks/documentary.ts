@@ -23,7 +23,8 @@ import {
 import { quickPrint } from "../files";
 import { keep, taskKind, TaskWaits, type TaskCtx } from "../tasks";
 import { inspectFrame } from "./review";
-import { env } from "../../lib/env";
+import { THIS_COMPUTER } from "../../../contracts/storage";
+import { serverKind, env } from "../../lib/env";
 
 const exec = promisify(execFile);
 const watch = (id: string) => "https://www.youtube.com/watch?v=" + id;
@@ -51,7 +52,7 @@ export async function discover(r: SourceRequest, ctx: TaskCtx): Promise<Candidat
   if (!q) throw new Error("Give search terms, an archive identifier or a video URL");
   if (r.provider === "archive") {
     const url = new URL("https://archive.org/advancedsearch.php");
-    url.searchParams.set("q", "(" + q + ") AND mediatype:" + (r.format === "image" ? "image" : "movies"));
+    url.searchParams.set("q", "(" + q + ") AND mediatype:" + (r.format === "image" ? "image" : r.format === "audio" ? "audio" : "movies"));
     for (const key of ["identifier", "creator", "title", "publicdate", "licenseurl"]) url.searchParams.append("fl[]", key);
     url.searchParams.set("output", "json");
     const { response } = (await archiveJson(url.href, ctx)) as { response: { docs: Record<string, string>[] } };
@@ -209,7 +210,13 @@ async function transfer(r: SourceRequest, ctx: TaskCtx, out: string, res: Source
     if (!/^[\w.-]+$/.test(id)) throw new Error("Choose an archive item");
     const meta = (await archiveJson("https://archive.org/metadata/" + id, ctx)) as { files: { name: string }[]; metadata: Record<string, string> };
     const file = meta.files.find((f) =>
-      r.file ? f.name === r.file : r.format === "image" && !r.start ? /\.(jpg|png)$/i.test(f.name) : /\.mp4$/i.test(f.name),
+      r.file
+        ? f.name === r.file
+        : r.format === "audio"
+          ? /\.(mp3|ogg|flac|wav|m4a)$/i.test(f.name)
+          : r.format === "image" && !r.start
+            ? /\.(jpg|png)$/i.test(f.name)
+            : /\.mp4$/i.test(f.name),
     );
     if (!file) throw new Error("No playable file on this archive item");
     input = "https://archive.org/download/" + id + "/" + file.name.split("/").map(encodeURIComponent).join("/");
@@ -346,7 +353,7 @@ export async function sourceWork(r: SourceRequest, ctx: TaskCtx) {
 export const samplesDir = (ref: string) => path.join(env.dataDir, "editor", "source-inspections", ref);
 taskKind<SourceRequest, SourceResult>(SOURCE_TASK, {
   can: (d, t) => d.id === t.input.computer,
-  canRunOnServer: (t) => isThisMachine(t.input.computer),
+  canRunOnServer: (t) => isThisMachine(t.input.computer) || (t.input.computer === THIS_COMPUTER && serverKind() === "mac"),
   calls: { target: async (t) => (activeSource(t.input) ? target(t.actor, t.input).catch(() => null) : null) },
   run: sourceWork,
   async apply(t, res, files) {

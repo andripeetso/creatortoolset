@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import type { SourceRequest } from "./source-jobs";
 import type { TaskCtx } from "../work/tasks";
 import type { ToolContext } from "../mcp-tools/types";
@@ -121,4 +121,59 @@ it("records only opened guidance, asks separately for the script and the take, a
   expect(requests).toEqual(["/api/editor/voice", "/api/editor/voice/saved/bank%3Arecording"]);
   await run("script", { text: "When did it work?", performance: "Pause." });
   await expect(run("production", args)).rejects.toThrow(/current script/);
+});
+
+it("uses the watcher on This Mac without registering a second computer", async () => {
+  const { THIS_COMPUTER } = await import("../../contracts/storage");
+  const config = await import("../lib/env");
+  const local = vi.spyOn(config, "serverKind").mockReturnValue("mac");
+  try {
+    const pathHere = path.join(dir, "Local");
+    writeFileSync(
+      path.join(dir, "storage", actor + ".json"),
+      JSON.stringify({
+        schemaVersion: 3,
+        folders: [
+          { id: "local", role: "footage", name: "Media", origin: { host: THIS_COMPUTER, path: pathHere }, make: true, createdAt: 0, reach: {} },
+        ],
+      }),
+    );
+    const r: SourceRequest = {
+      mode: "acquire",
+      format: "audio",
+      provider: "archive",
+      lib: "bank",
+      start: 0,
+      end: 1,
+      handles: 0,
+      ref: "",
+      origin: { id: "archive:music", kind: "archive", provider: "archive" },
+      computer: THIS_COMPUTER,
+      folder: "local",
+      project,
+      category: "category",
+    };
+    r.ref = sourceKey(r);
+    const dest = await target(actor, r);
+    r.dest = dest.dir;
+    d.prepare("INSERT INTO source_jobs(ref,library_id,actor,request) VALUES(?,?,?,?)").run(r.ref, r.lib, actor, JSON.stringify(r));
+    mkdirSync(dest.dir, { recursive: true });
+    const file = path.join(dest.dir, r.ref + ".m4a");
+    execFileSync(ffmpegCommand(), ["-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.1", "-c:a", "aac", file]);
+    writeFileSync(file + ".origin", JSON.stringify({ actual: 0 }));
+    const ctx: TaskCtx = {
+      dir,
+      where: "server",
+      signal: new AbortController().signal,
+      call: async () => dest,
+      file: async () => file,
+      beat: () => {},
+    };
+    const { result } = await sourceWork(r, ctx);
+    const id = await fileAcquisition(actor, r, result);
+    expect(d.prepare("SELECT source_path,mac_path FROM asset_versions WHERE id=?").get(id)).toEqual({ source_path: file, mac_path: null });
+    expect(d.prepare("SELECT version_id FROM watch_seen WHERE path=?").get(file)?.version_id).toBe(id);
+  } finally {
+    local.mockRestore();
+  }
 });
