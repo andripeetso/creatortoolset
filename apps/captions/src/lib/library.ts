@@ -447,6 +447,7 @@ export const pieceVersions = (pieces: Piece[]): string[] => pieces.flatMap((p) =
 
 export interface UploadResult {
   assetId?: string;
+  versionId?: string;
   duplicateOf?: string;
   /** already in the library, and placed into the folder it was dropped in */
   filed?: true;
@@ -463,10 +464,12 @@ const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
  * A file the Mac app knows the place of, added where it is (api/library/routes.ts in-place): asked again while the
  * server is still reading it. null when this server or library cannot take it in place: it is uploaded instead.
  */
-async function addInPlace(libraryId: string, where: string, size: number, collectionId?: string, asFilmed = false, askBlur = false, proxy?: "yes" | "no", finals = false, workspace?: string): Promise<UploadResult | null> {
+async function addInPlace(libraryId: string, where: string, size: number, collectionId?: string, asFilmed = false, askBlur = false, proxy?: "yes" | "no", finals = false, workspace?: string, signal?: AbortSignal): Promise<UploadResult | null> {
   for (let again = false; ; again = true) {
+    signal?.throwIfAborted();
     const r = await fetch(`/api/library/${libraryId}/in-place`, {
       method: "POST",
+      signal,
       headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
       body: JSON.stringify({ path: where, size, collectionId, ...(!collectionId && finals ? { finals: true } : {}), again, ...blurAsked(asFilmed, askBlur, proxy) }),
     });
@@ -593,11 +596,17 @@ export async function uploadFile(
    * no byte of it is sent; with no known path it is refused, never uploaded. `blur`: the library has Blur faces on;
    * `asFilmed`: the person unticked Blur faces for this import, the file's blur answer is no (contracts Blur).
    */
-  opts: { signal?: AbortSignal; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no"; finals?: boolean; workspace?: string } = {},
+  opts: { signal?: AbortSignal; onFinishing?: (finishing: boolean) => void; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no"; finals?: boolean; workspace?: string } = {},
 ): Promise<UploadResult> {
   const { signal, onMac } = opts;
   const wsHeader = opts.workspace ? { "X-CT-Workspace": opts.workspace } : undefined;
-  const where = knownPath === undefined ? await pathOnMac(file) : knownPath;
+  const where = knownPath === undefined ? await pathOnMac(file, onMac ? "picked" : "files") : knownPath;
+  signal?.throwIfAborted();
+  // Once a request can commit the file, losing its response would leave an untracked import.
+  const finishing = () => {
+    signal?.throwIfAborted();
+    opts.onFinishing?.(true);
+  };
   if (where) {
     onProgress(0, true);
     const onIndexProgress = (fraction: number, thumb?: string) => {
@@ -606,10 +615,13 @@ export async function uploadFile(
       onProgress(sent, true, thumb);
     };
     // camera RAW is always indexed on the Mac (server's /in-place and /uploads refuse it with RAW_FROM_COMPUTER)
-    if (RAW_FILE.test(file.name)) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, opts.workspace, opts.upload, onIndexProgress);
-    const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy, opts.finals, opts.workspace);
+    const index = () => indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, opts.workspace, opts.upload, onIndexProgress, finishing);
+    if (RAW_FILE.test(file.name)) return index();
+    finishing();
+    const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy, opts.finals, opts.workspace, signal);
     if (kept) return kept;
-    if (onMac || opts.macImage) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, opts.workspace, opts.upload, onIndexProgress);
+    opts.onFinishing?.(false);
+    if (onMac || opts.macImage) return index();
     onProgress(0, false);
   }
   if (onMac) throw new NotUploaded("Not added: where it is on this Mac is unknown. Drop it from Finder");
@@ -619,6 +631,7 @@ export async function uploadFile(
   // and this Mac may send it itself (send): it makes the proxy and the small files from the file where it is, and the
   // server takes them instead of the original, or with it when the library keeps originals. No bytes go from here then
   const quick = where && fromDevice ? await quickPrint(file) : undefined;
+  if (quick) finishing(); // send may register the file immediately
   const init = await fetch(`/api/library/${libraryId}/uploads`, {
     method: "POST",
     headers: { "content-type": "application/json", ...wsHeader },
@@ -634,11 +647,12 @@ export async function uploadFile(
       ...blurAsked(opts.asFilmed, opts.askBlur, opts.proxy),
     }),
     signal,
-  }).then((r) => json<{ id: string; offset: number; chunkSize: number; direct?: { partSize: number; urls: string[] }; sent?: true; assetId?: string; duplicateOf?: string; filed?: true }>(r));
+  }).then((r) => json<{ id: string; offset: number; chunkSize: number; direct?: { partSize: number; urls: string[] }; sent?: true; assetId?: string; versionId?: string; duplicateOf?: string; filed?: true }>(r));
   if (init.sent || init.duplicateOf) {
     onProgress(file.size);
-    return init.duplicateOf ? { duplicateOf: init.duplicateOf, ...(init.filed ? { filed: true as const } : {}) } : { assetId: init.assetId! };
+    return init.duplicateOf ? { duplicateOf: init.duplicateOf, ...(init.filed ? { filed: true as const } : {}) } : { assetId: init.assetId!, versionId: init.versionId };
   }
+  if (quick) opts.onFinishing?.(false);
   const url = `/api/library/uploads/${init.id}`;
   // cancelled: the server drops what it has (DELETE), so nothing picks it up again. A chunk the server is still
   // writing answers 409 until its connection has ended, so the drop is asked again for a few seconds
@@ -654,6 +668,7 @@ export async function uploadFile(
     if (init.direct) {
       // a bucket library: the parts go straight to the bucket, then the server joins them from their ETags
       const parts = await putDirect(file, init.direct, onProgress, signal);
+      finishing();
       return json<UploadResult>(
         await fetch(`${url}/finish`, { method: "POST", headers: { "content-type": "application/json", ...wsHeader }, body: JSON.stringify({ parts }), signal }),
       );
@@ -674,6 +689,7 @@ export async function uploadFile(
       }
       onProgress(offset);
     }
+    finishing();
     return json<UploadResult>(await fetch(`${url}/finish`, { method: "POST", headers: wsHeader, signal }));
   } finally {
     signal?.removeEventListener("abort", drop);

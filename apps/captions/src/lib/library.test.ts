@@ -124,6 +124,22 @@ describe("uploadFile from the Mac app on its own server", () => {
     expect(told).toEqual([[0, true]]);
   });
 
+  it("stops an interrupted in-place request before asking again", async () => {
+    const ctl = new AbortController();
+    const onFinishing = vi.fn();
+    const post = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(init.signal).toBe(ctl.signal);
+      expect(onFinishing).toHaveBeenCalledWith(true);
+      ctl.abort();
+      return new Response("{}", { status: 202 });
+    });
+    vi.stubGlobal("fetch", post);
+    await expect(uploadFile("lib_1", clip(), () => {}, undefined, picked.files[0]!.path, {
+      signal: ctl.signal, onFinishing,
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
   it("a Mac-app drop sends nothing unless Hosted media says so, so it is indexed in place (macIndexOnly); a browser or Hosted media on is not", async () => {
     const libs = (upload: string) => vi.fn(async () => new Response(JSON.stringify({ libraries: [{ id: "lib_1", settings: { upload } }] })));
     mac(picked);

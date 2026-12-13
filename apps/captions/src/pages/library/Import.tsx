@@ -505,7 +505,7 @@ export interface ImportLook {
 export function useImportQuestion({ serverHere, copyImports = false, onError }: { serverHere: boolean; copyImports?: boolean; onError: (e: string) => void }) {
   const prepare = async (files: File[], paths?: Map<File, string>): Promise<ImportLook> => {
     const from = addFrom(serverHere);
-    const known = paths ?? (from !== "browser" ? await pathsOnMac(files) : undefined);
+    const known = paths ?? (from !== "browser" ? await pathsOnMac(files, "picked") : undefined);
     return { from, paths: known?.size ? known : undefined };
   };
 

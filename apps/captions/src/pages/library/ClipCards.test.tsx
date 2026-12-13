@@ -187,12 +187,16 @@ describe("drop thumbnail handoff and queued/uploading visual states", () => {
     expect(host.querySelector('[data-transfer="queued"]')?.textContent).toBe("Queued");
     // thumbnail and aspect arrive via drop-thumbs AFTER assetId was handed off (e.g. fast sendLater)
     act(() => {
-      setDropPreview("drop_1", { thumb: "data:image/jpeg;base64,LOCAL", aspect: 16 / 9 });
+      setDropPreview(dropped.versionId, { thumb: "data:image/jpeg;base64,LOCAL", aspect: 16 / 9 });
     });
     const img = host.querySelector("img");
     expect(img?.getAttribute("src")).toBe("data:image/jpeg;base64,LOCAL");
     expect(img?.className).toContain("grayscale");
     expect(host.querySelector("button")?.className).toContain("aspect-[3/2]");
+
+    // A second version has its own picture and dimensions, even while its thumbnail is pending.
+    act(() => root.render(<GalleryTile asset={{ ...dropped, versionId: "blurred" }} onOpen={() => {}} ownShape={false} />));
+    expect(host.querySelector("img")).toBeNull();
 
     // once the server's real thumbUrl arrives, it replaces the local preview
     act(() => root.render(<GalleryTile asset={{ ...dropped, thumbUrl: "/api/library/media/v1/thumb", state: "ready" }} onOpen={() => {}} ownShape={false} />));
@@ -200,8 +204,8 @@ describe("drop thumbnail handoff and queued/uploading visual states", () => {
     expect(host.querySelector("[data-transfer]")).toBeNull();
 
     // AssetTile and AssetRow pick up the same cached drop thumbnail even after a new batch clears the queue
-    setDropPreview("drop_2", { thumb: "data:image/jpeg;base64,CACHED" });
-    const uploading: AssetCard = { ...dropped, id: "drop_2", preparing: { step: "send", running: true } };
+    setDropPreview("v2", { thumb: "data:image/jpeg;base64,CACHED" });
+    const uploading: AssetCard = { ...dropped, id: "drop_2", versionId: "v2", preparing: { step: "send", running: true } };
     act(() => root.render(<AssetTile asset={uploading} onOpen={() => {}} />));
     expect(host.querySelector("img")?.getAttribute("src")).toBe("data:image/jpeg;base64,CACHED");
     expect(host.querySelector('[data-transfer="uploading"]')?.textContent).toBe("Uploading");

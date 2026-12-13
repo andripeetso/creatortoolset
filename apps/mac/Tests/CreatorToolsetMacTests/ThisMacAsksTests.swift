@@ -54,6 +54,20 @@ final class ThisMacAsksTests: XCTestCase {
         XCTAssertEqual(failed?["problem"] as? String, "Couldn't install Codex.")
     }
 
+    func testRemotePickerOnlyReturnsTheCurrentFileInput() {
+        XCTAssertTrue(thisMacAsks.contains("picked"))
+        let picks = PanelPicks()
+        let first = URL(fileURLWithPath: "/media/earlier.jpg")
+        let batch = ["one.jpg", "two.mov"].map { URL(fileURLWithPath: "/media/" + $0) }
+        picks.remember([first], fromPanel: true)
+        picks.remember(batch, fromPanel: true)
+        picks.remember([URL(fileURLWithPath: "/media/other.jpg")], fromPanel: false)
+        XCTAssertEqual(picks.files(for: "picked", here: false), batch)
+        XCTAssertEqual(picks.files(for: "files", here: false), [])
+        XCTAssertTrue(picks.files(for: "files", here: true).contains(first))
+        XCTAssertEqual(rememberPicks(batch, in: [first], cap: 1), batch)
+    }
+
     func testPickedFilesAreKeptNewestFirstOnceEachAndOnlyForThisMacsServer() throws {
         XCTAssertTrue(thisMacAsks.contains("files"))
         let a = URL(fileURLWithPath: "/footage/A.mp4"), b = URL(fileURLWithPath: "/footage/B.mp4"), c = URL(fileURLWithPath: "/footage/C.mp4")
@@ -68,14 +82,12 @@ final class ThisMacAsksTests: XCTestCase {
         try Data(count: 1234).write(to: clip)
         let gone = folder.appendingPathComponent("gone.mp4")
 
-        let files = try XCTUnwrap(pickedFilesReply([clip, folder, gone], here: true)["files"] as? [[String: Any]])
+        let files = try XCTUnwrap(pickedFilesReply([clip, folder, gone])["files"] as? [[String: Any]])
         XCTAssertEqual(files.count, 1)   // the folder and the missing file are left out
         XCTAssertEqual(files[0]["path"] as? String, clip.path)
         XCTAssertEqual(files[0]["name"] as? String, "Tiny Acrobatics.mp4")
         XCTAssertEqual(files[0]["size"] as? Int, 1234)
         XCTAssertGreaterThan(files[0]["modified"] as? Double ?? 0, 1_600_000_000_000)
-        // a server that is not this Mac cannot read them: no paths
-        XCTAssertEqual((pickedFilesReply([clip], here: false)["files"] as? [Any])?.count, 0)
     }
 
     func testADragsFinderItemsComeWithTheirPathAndWhetherEachIsAFolder() throws {

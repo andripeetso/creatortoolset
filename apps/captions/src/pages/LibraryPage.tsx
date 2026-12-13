@@ -1,4 +1,4 @@
-import { startTransition, useEffect, useMemo, useRef, useState } from "react";
+import { startTransition, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
@@ -123,6 +123,10 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The libraries whose photos with no picture and stray strips this window has asked this Mac for, once a session (repairPictures, repairStrips). */
 const picturesRepaired = new Set<string>();
+
+function addedKeys() {
+  return new Set(useImportQueue.getState().items.filter((u) => u.status === "added").map((u) => u.key));
+}
 
 export default function LibraryPage() {
   // the lists are saved copies (lib/local-cache): they paint on the first frame and the change stream's library topic
@@ -480,10 +484,25 @@ export default function LibraryPage() {
     return addFilesRaw(files, paths);
   };
   useEffect(() => setError(null), [libId, open, trash]);
-  // A batch can outlive the view it started in. Refresh the current view, including the last file.
-  useImportRefresh(libId, () => {
-    void Promise.all([first.refreshAfterWrite(), folderList.refreshAfterWrite(), counts.refreshAfterWrite()]).catch((e) => setError(message(e)));
-  });
+  // A late date or automatic filing can put a clip on another page. Retire only the Added cards
+  // that predate a successful read. An older response arriving mid-batch cannot account for them.
+  const [settled, setSettled] = useState(addedKeys);
+  const [retrying, setRetrying] = useState(false);
+  const refreshImports = () => {
+    const added = addedKeys();
+    return Promise.allSettled([
+      first.refreshAfterWrite().then(() => setSettled(added)),
+      folderList.refreshAfterWrite(),
+      counts.refreshAfterWrite(),
+    ]);
+  };
+  const retryImports = () => {
+    setRetrying(true);
+    void refreshImports().finally(() => setRetrying(false));
+  };
+  useImportRefresh(libId, refreshImports);
+  const readError = first.error || folderList.error || counts.error;
+  const alertMessage = error ?? ((!libraries && libs.error) || (readError && "Could not refresh the library"));
 
   const saved = (l: LibrarySummary) => setLibraries((all) => all?.map((x) => (x.id === l.id ? l : x)) ?? all);
   const organize = useOrganize({ onSaved: saved, setFolders: folderList.set });
@@ -1217,12 +1236,6 @@ export default function LibraryPage() {
   const onPage = new Set(shown.map((a) => a.id));
   const inFolder = (u: QueueItem) =>
     !trash && !term && !picked && !source && u.libraryId === libId && (u.folderId ?? null) === into && (kind === "all" || kindOf(u.file.name) === kind);
-  // A late date or automatic filing can put a clip on another page. Retire its Added card on the next list read.
-  const settled = useMemo(() => {
-    const { items } = useImportQueue.getState();
-    return new Set(items.filter((u) => u.libraryId === libId && u.status === "added").map((u) => u.key));
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- snapshot when the list changes, not at every byte
-  }, [first.data, libId]);
   const visibleImport = (u: QueueItem) => inFolder(u) && !settled.has(u.key) && placeholderShown(u, (id) => onPage.has(id));
   const pending = useImportQueue((s) => s.items.some(visibleImport));
   const placeholders = pending && <ImportCards visible={visibleImport} aspect={view === "gallery" ? commonAspect(shown) : undefined} />;
@@ -1274,9 +1287,10 @@ export default function LibraryPage() {
         )}
 
         <main className="flex min-w-0 flex-1 flex-col gap-3 px-4 py-4 sm:px-6">
-          {(error ?? ((!libraries && libs.error) || (!first.data && first.error) || null)) && (
+          {alertMessage && (
             <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">
-              <span>{error ?? (libs.error || first.error)}</span>
+              <span>{alertMessage}</span>
+              {!error && readError && <Button variant="outline" size="sm" disabled={retrying} onClick={retryImports}>Retry</Button>}
               {error && (
                 <button type="button" aria-label="Dismiss" onClick={() => setError(null)} className="shrink-0 rounded p-0.5 text-red-400/80 hover:text-red-300">
                   <X className="h-4 w-4" />

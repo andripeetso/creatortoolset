@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowUp, Check, Clock, Copy, Loader2, Plus, RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { going } from "@/lib/import-queue";
+import { canCancelImport, going } from "@/lib/import-queue";
 import { aboutTime, aboutUsd } from "@/components/LibraryProcessing";
 import { kindOf, type AssetCard } from "@contracts/library";
 import { cn } from "@/lib/utils";
@@ -39,6 +39,7 @@ export const placeholderShown = (u: Upload, onPage: (assetId: string) => boolean
 /** A going card's step, with how far a copy, upload, or local index is (`part`: 0 to 1, null before progress starts). */
 export function stepWords(u: Upload, part: number | null): string {
   const pct = part === null ? "" : ` ${Math.round(part * 100)}%`;
+  if (u.finishing) return "Finishing";
   if (u.status === "waiting") return "Queued";
   if (u.status === "checking") return "Checking";
   if (u.status === "copying") return `Copying${pct}`;
@@ -88,7 +89,7 @@ export function PlaceholderTile({ upload: u, onRetry, onCancel, onDismiss, galle
   const part = (u.status === "copying" || u.status === "uploading") && u.sent > 0 ? Math.min(1, u.sent / Math.max(1, u.file.size)) : null;
   const pct = part === null ? null : Math.min(100, Math.max(0, Math.round(part * 100)));
   const Icon = KIND_ICON[kindOf(u.file.name)];
-  const close = going(u) ? onCancel : failed ? onDismiss : undefined;
+  const close = canCancelImport(u) ? onCancel : failed ? onDismiss : undefined;
   return (
     <div data-placeholder={u.status} className="group relative flex h-full flex-col gap-1.5" title={failed ? u.error : undefined}>
       {/* the clip cards' own frame colour; its height grows to the row's (flex-1), its shape the least */}
@@ -220,13 +221,15 @@ export function summaryLine(uploads: readonly Upload[], startedAt: number, now: 
   return parts.join(" · ");
 }
 
-export function ImportSummary({ line, onCancelAll }: { line: string; onCancelAll: () => void }) {
+export function ImportSummary({ line, onCancelAll, finishing }: { line: string; onCancelAll?: () => void; finishing?: boolean }) {
   return (
     <div role="status" className="flex items-center gap-3 text-xs text-zinc-500">
       <span>{line}</span>
-      <button type="button" className="underline-offset-4 hover:underline" onClick={onCancelAll}>
-        Cancel all
-      </button>
+      {onCancelAll && (
+        <button type="button" className="underline-offset-4 hover:underline" onClick={onCancelAll}>
+          {finishing ? "Cancel remaining" : "Cancel all"}
+        </button>
+      )}
     </div>
   );
 }

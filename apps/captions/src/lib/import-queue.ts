@@ -36,6 +36,8 @@ export interface QueueItem extends Upload {
 /** Still to go or on its way. */
 export const going = (u: Upload) => u.status === "waiting" || u.status === "checking" || u.status === "copying" || u.status === "uploading";
 
+export const canCancelImport = (u: Upload) => going(u) && !u.finishing;
+
 interface Queue {
   items: QueueItem[];
   /** when the current batch began (nothing was going before it): the pace of the line */
@@ -87,7 +89,7 @@ export function useImportRefresh(libraryId: string | undefined, refresh: () => v
 }
 
 const patch = (key: number, change: Partial<QueueItem>) => {
-  let assetId: string | undefined;
+  let versionId: string | undefined;
   let thumb: string | undefined;
   let aspect: number | undefined;
   useImportQueue.setState((s) => ({
@@ -95,19 +97,20 @@ const patch = (key: number, change: Partial<QueueItem>) => {
     items: s.items.map((u) => {
       if (u.key !== key) return u;
       const next = { ...u, ...change };
+      if (!going(next)) delete next.finishing;
       if (
-        next.assetId &&
-        (change.assetId !== undefined || change.thumb !== undefined || change.aspect !== undefined) &&
+        next.versionId &&
+        (change.versionId !== undefined || change.thumb !== undefined || change.aspect !== undefined) &&
         (next.thumb || next.aspect !== undefined)
       ) {
-        assetId = next.assetId;
+        versionId = next.versionId;
         thumb = next.thumb;
         aspect = next.aspect;
       }
       return next;
     }),
   }));
-  if (assetId) setDropPreview(assetId, { thumb, aspect });
+  if (versionId) setDropPreview(versionId, { thumb, aspect });
 };
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -195,13 +198,16 @@ export function retryImport(key: number): void {
   if (u) void send(u, true);
 }
 
-/** Cancel: the file stops (what reached the server is deleted) and never starts again by itself; Retry starts it. */
+/** Recheck even for a click on an older render. A file already being saved must still report its result. */
 export function cancelImports(keys: number[]): void {
-  for (const k of keys) {
-    cancelled.add(k);
-    controllers.get(k)?.abort();
+  const wanted = new Set(keys);
+  const stop = useImportQueue.getState().items.filter((u) => wanted.has(u.key) && canCancelImport(u));
+  if (!stop.length) return;
+  for (const { key } of stop) {
+    cancelled.add(key);
+    controllers.get(key)?.abort();
   }
-  useImportQueue.setState((s) => ({ items: s.items.map((u) => (keys.includes(u.key) && going(u) ? { ...u, status: "cancelled", error: undefined } : u)) }));
+  useImportQueue.setState((s) => ({ items: s.items.map((u) => (wanted.has(u.key) && canCancelImport(u) ? { ...u, status: "cancelled", error: undefined } : u)) }));
 }
 
 /** Dismiss: removes finished/failed items from the queue (e.g. a completed duplicate notice or failed card). */
@@ -220,6 +226,9 @@ async function send(u: QueueItem, retry = false): Promise<void> {
   // a cancelled run still finishing never writes over the Retry that came after it
   const mine = () => controllers.get(u.key) === ctl;
   const lib = u.libraryId;
+  const onFinishing = (finishing: boolean) => {
+    if (mine() && !ctl.signal.aborted) patch(u.key, { finishing });
+  };
   try {
     // The picker was resolved once before asking where to put these files. A later pick can change its answer.
     let here = u.path;
@@ -233,16 +242,18 @@ async function send(u: QueueItem, retry = false): Promise<void> {
     ctl.signal.throwIfAborted();
     if (dup) {
       if (u.folderId) {
-        const added = await gates.server(() =>
-          changeFolderItems(lib, u.folderId!, [dup], true).then(
+        const added = await gates.server(() => {
+          ctl.signal.throwIfAborted();
+          patch(u.key, { status: "uploading", finishing: true });
+          return changeFolderItems(lib, u.folderId!, [dup], true).then(
             (x) => x.added ?? 0,
             (e) => {
               const code = (e as { code?: string }).code;
               if (code === "not_found" || code === "conflict") return 0;
               throw e;
             },
-          ),
-        );
+          );
+        });
         ctl.signal.throwIfAborted();
         if (added > 0) {
           patch(u.key, { status: "added", sent: u.file.size, error: undefined, assetId: dup });
@@ -267,24 +278,11 @@ async function send(u: QueueItem, retry = false): Promise<void> {
         u.file,
         (sent, inPlace, thumb) => {
           if (ctl.signal.aborted || !mine()) return;
-          let assetId: string | undefined;
-          let aspect: number | undefined;
-          useImportQueue.setState((s) => ({
-            updatedAt: Date.now(),
-            items: s.items.map((x) => {
-              if (x.key !== u.key) return x;
-              if (x.assetId && thumb && !x.thumb) {
-                assetId = x.assetId;
-                aspect = x.aspect;
-              }
-              return { ...x, sent, inPlace, ...(thumb && !x.thumb ? { thumb } : {}) };
-            }),
-          }));
-          if (assetId && thumb) setDropPreview(assetId, { thumb, aspect });
+          patch(u.key, { sent, inPlace, ...(thumb ? { thumb } : {}) });
         },
         u.folderId,
         at ?? null,
-        { signal: ctl.signal, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload },
+        { signal: ctl.signal, onFinishing, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload },
       );
     });
     ctl.signal.throwIfAborted();
@@ -294,7 +292,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
         ? { status: "added", sent: u.file.size, assetId: r.duplicateOf }
         : r.duplicateOf || r.duplicate
           ? { status: "duplicate", sent: u.file.size, assetId: r.duplicateOf ?? undefined }
-          : { status: "added", sent: u.file.size, assetId: r.assetId },
+          : { status: "added", sent: u.file.size, assetId: r.assetId, versionId: r.versionId },
     );
     for (const fn of landed) fn(lib, u.folderId);
   } catch (e) {

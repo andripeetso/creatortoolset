@@ -352,8 +352,10 @@ describe("a photo", () => {
   it("keeps the imported picture visible while opening a photo before its server thumbnail is ready", async () => {
     try {
       await show(null, { ...photo, thumbUrl: undefined });
-      act(() => setDropPreview(photo.id, { thumb: "data:image/jpeg;base64,LOCAL" }));
+      act(() => setDropPreview(photo.versionId, { thumb: "data:image/jpeg;base64,LOCAL" }));
       expect(img().getAttribute("src")).toBe("data:image/jpeg;base64,LOCAL");
+      await show(null, { ...photo, versionId: "blurred", versionN: 2, thumbUrl: undefined });
+      expect(host.innerHTML).not.toContain("base64,LOCAL");
       await show(null);
       expect(img().getAttribute("src")).toBe(photo.thumbUrl);
     } finally {

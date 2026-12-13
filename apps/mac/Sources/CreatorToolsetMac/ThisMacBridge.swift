@@ -9,21 +9,36 @@ import Foundation
 /// "dropped" is answered by the window itself (AppWebView.dragItems). These have parts of their own:
 /// "install:<claude|codex>:<key>" (installAsk), "ai-install:<id>" (aiInstallAsk), "native-editor:…" (NativeEditorBridge.swift),
 /// and the Media Library's "import:…" (Import.swift).
-let thisMacAsks = ["state", "start", "access", "access:off", "folder", "folder:copy", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "connect", "connect.link", "connect.unlink", "ai-install-progress", "pair"]
+let thisMacAsks = ["state", "start", "access", "access:off", "folder", "folder:copy", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "picked", "connect", "connect.link", "connect.unlink", "ai-install-progress", "pair"]
 
 /// The files picked in this app's open panel for the page (Shell runOpenPanelWith), newest first, each once, at most
-/// `cap`: the page asks where they are after the panel closes, and a second pick must not lose the first's while that
+/// `cap` unless the current pick alone is larger. A second pick must not lose the first's while that
 /// one is still being added.
 func rememberPicks(_ new: [URL], in old: [URL], cap: Int = 1000) -> [URL] {
     let fresh = new.map(\.standardizedFileURL)
-    return Array((fresh + old.filter { !fresh.contains($0) }).prefix(cap))
+    let selected = Set(fresh)
+    return Array((fresh + old.filter { !selected.contains($0) }).prefix(max(cap, fresh.count)))
 }
 
-/// "files" from the page (src/lib/thisMac.ts pathOnMac): where each picked file is, so This Mac's server adds it in
-/// place instead of taking an upload. { files: [{ path, name, size, modified (ms) }] }; none for a server that is not
-/// this Mac (it cannot read them), and none for folders or files that are gone.
-func pickedFilesReply(_ urls: [URL], here: Bool) -> [String: Any] {
-    guard here else { return ["files": []] }
+/// "picked" lets the page index its selection on this computer even with a remote server.
+/// Never return the history of files granted to other tools or another page.
+final class PanelPicks {
+    private(set) var current: [URL] = []
+    private(set) var recent: [URL] = []
+
+    func remember(_ urls: [URL], fromPanel: Bool) {
+        if fromPanel { current = urls }
+        recent = rememberPicks(urls, in: recent)
+    }
+
+    func files(for ask: String, here: Bool) -> [URL] {
+        if ask == "picked" { return current }
+        return here ? recent : []
+    }
+}
+
+/// Match the chosen files to the page's File objects. Skip directories and missing files.
+func pickedFilesReply(_ urls: [URL]) -> [String: Any] {
     let files: [[String: Any]] = urls.compactMap { url in
         guard let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
               v.isRegularFile == true, let size = v.fileSize else { return nil }

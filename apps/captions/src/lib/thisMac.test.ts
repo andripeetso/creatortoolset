@@ -63,6 +63,17 @@ describe("where a picked file is on this Mac", () => {
     expect(paths.get(files[147]!)).toBe("/a/clip-147.mov");
   });
 
+  it("uses the old local lookup only when the current-selection request is unsupported", async () => {
+    const f = file("one.mov", 10);
+    const old = vi.fn(async (ask: string) => ask === "picked" ? { aiOn: false } : { files: [at("/media/one.mov", 10)] });
+    bridgeWith(old);
+    expect(await pathOnMac(f, "picked")).toBe("/media/one.mov");
+    const newer = vi.fn(async () => ({ files: [] }));
+    bridgeWith(newer);
+    expect(await pathOnMac(f, "picked")).toBeUndefined();
+    expect(newer).toHaveBeenCalledTimes(1);
+  });
+
   it("matches by name and size, and by the time it changed when two picked files share both", async () => {
     withBridge({ files: [at("/a/C0001.MP4", 10), at("/b/C0001.MP4", 10, 1_600_000_000_000), at("/a/C0002.MP4", 20)] });
     expect(await pathOnMac(file("C0002.MP4", 20))).toBe("/a/C0002.MP4");

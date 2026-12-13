@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
 import { toast } from "sonner";
 import type { TimelineSource } from "@contracts/editor";
 import { hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
@@ -9,7 +9,7 @@ import { addRefused, getAsset, getWatch, listLibraries } from "@/lib/library";
 import { addImports, retryImport, useImportQueue } from "@/lib/import-queue";
 import { isSupportedMediaFile, LocalClipRegistry, type LocalEntry } from "@/lib/nle/local-media";
 import type { NleSource, NleTimeline } from "@/lib/nle/model";
-import { pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { pathOnMac, pathsOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useWorkspace } from "@/lib/workspace";
 import { faceBlurOn } from "@/pages/library/face-blur";
 import { isServerHere, useImportQuestion, type ImportLook } from "@/pages/library/Import";
@@ -118,33 +118,25 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
   const [watch, setWatch] = useState<WatchStatus | null>(null);
   const [keys, setKeys] = useState<number[]>([]);
   const [registryRev, setRegistryRev] = useState(0);
-  const { items, startedAt, usd } = useImportQueue();
+  const { items, startedAt, updatedAt, usd } = useImportQueue();
   const scope = `${id}/${name}`;
-  const scopeRef = useRef(scope);
-  scopeRef.current = scope;
-
   const registryRef = useRef<LocalClipRegistry | null>(null);
-  if (!registryRef.current) registryRef.current = new LocalClipRegistry();
-  const prevScopeRef = useRef(scope);
+  const [previousScope, setPreviousScope] = useState(scope);
+  if (previousScope !== scope) {
+    setPreviousScope(scope);
+    setRegistryRev((r) => r + 1);
+    setKeys([]);
+  }
 
-  // Dispose blob URLs and start fresh when switching drafts
-  useEffect(() => {
-    if (prevScopeRef.current !== scope) {
-      prevScopeRef.current = scope;
-      registryRef.current?.dispose();
-      registryRef.current = new LocalClipRegistry();
-      setRegistryRev((r) => r + 1);
-      setKeys([]);
-    }
-  }, [scope]);
-
-  // Dispose blob URLs on unmount
-  useEffect(() => {
+  // A pending picker belongs to this draft's registry, even if the same draft is reopened later.
+  useLayoutEffect(() => {
+    const registry = new LocalClipRegistry();
+    registryRef.current = registry;
     return () => {
-      registryRef.current?.dispose();
+      registry.dispose();
       registryRef.current = null;
     };
-  }, []);
+  }, [scope]);
 
   // The edit's libraries of its workspace; the first is the one its bin lists and processed files go to
   useEffect(() => {
@@ -185,28 +177,21 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
   const reattachFile = useCallback(async (key: string, file: File): Promise<LocalEntry | null> => {
     const reg = registryRef.current;
     if (!reg) return null;
-    const localPath = thisMacBridge() ? await pathOnMac(file) : undefined;
+    const localPath = await pathOnMac(file, "picked");
+    if (reg !== registryRef.current) return null;
     const updated = await reg.reattach(key, file, localPath);
+    if (reg !== registryRef.current) return null;
     if (updated) setRegistryRev((r) => r + 1);
     return updated;
   }, []);
 
   /** Instant local staging: drop or pick any supported video, audio, or image and edit immediately. */
   const onFiles = (src: DataTransfer | File[], at?: { track: string; frame: number }) => {
-    if (!editable) return;
-    const scoped = scopeRef.current;
-    const alive = () => scopeRef.current === scoped;
+    const reg = registryRef.current;
+    if (!editable || !reg) return;
+    const alive = () => registryRef.current === reg;
     const read = Array.isArray(src)
-      ? (async () => {
-          const paths = new Map<File, string>();
-          if (thisMacBridge()) {
-            const found = await Promise.all(src.map((f) => pathOnMac(f)));
-            src.forEach((f, i) => {
-              if (found[i]) paths.set(f, found[i]!);
-            });
-          }
-          return { files: src, paths, holds: undefined as string | undefined };
-        })()
+      ? pathsOnMac(src, "picked").then((paths) => ({ files: src, paths, holds: undefined }))
       : readDropped(src, serverHere);
 
     void read.then(async ({ files, paths, holds }) => {
@@ -217,8 +202,6 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
         if (files.length) toast.error("No supported video, audio, or image files found");
         return;
       }
-      const reg = registryRef.current;
-      if (!reg) return;
       const fps = control.current?.getTimeline().timeline.fps ?? 25;
       const entries = await Promise.all(supported.map((f) => reg.register(f, paths.get(f), fps)));
       if (!alive()) return;
@@ -251,7 +234,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     for (const e of entries) {
       if (e.file && e.localPath) paths.set(e.file, e.localPath);
     }
-    const look = await importQ.prepare(files, paths.size ? paths : undefined);
+    const look = await importQ.prepare(files, paths);
     const outside = await importQ.outside(look, files);
     return { look, outside, start, libraryStart, blurOffered, proxyOffered, refusedReason };
   };
@@ -281,7 +264,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
       readOnly: library.readOnly,
     });
 
-    addImports(files, {
+    const newKeys = addImports(files, {
       libraryId: library.id,
       here,
       paths: prepared.look.paths,
@@ -291,17 +274,9 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     });
 
     const queueItems = useImportQueue.getState().items;
-    const map = new Map<string, number>();
-    const newKeys: number[] = [];
-    for (const e of attached) {
-      const match = queueItems.filter((u) => u.file === e.file).slice(-1)[0];
-      if (match) {
-        map.set(e.key, match.key);
-        newKeys.push(match.key);
-      }
-    }
-    setKeys((was) => [...was.filter((k) => queueItems.some((u) => u.key === k)), ...newKeys]);
-    return map;
+    const present = new Set(queueItems.map((item) => item.key));
+    setKeys((was) => [...was.filter((k) => present.has(k)), ...newKeys]);
+    return new Map(attached.map((entry, i) => [entry.key, newKeys[i]!]));
   };
 
   /** Resets a failed/cancelled queue item to waiting and triggers retryImport. */
@@ -312,8 +287,9 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     retryImport(queueKey);
   };
 
-  const batch = items.filter((u) => keys.includes(u.key));
-  const line = summaryLine(batch, startedAt, Date.now(), usd);
+  const selected = new Set(keys);
+  const batch = items.filter((u) => selected.has(u.key));
+  const line = summaryLine(batch, startedAt, updatedAt, usd);
 
   return {
     library,

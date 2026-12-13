@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { cancelImports, dismissImports, going, retryImport, useImportQueue, type QueueItem } from "@/lib/import-queue";
+import { canCancelImport, cancelImports, dismissImports, retryImport, useImportQueue, type QueueItem } from "@/lib/import-queue";
 import { cn } from "@/lib/utils";
 import { Near } from "./Near";
 import { ImportOutcome, ImportSummary, outcomeLine, PlaceholderTile, placeholderWide, summaryLine } from "./Placeholders";
@@ -9,7 +9,10 @@ export function ImportProgress({ libraryId, inFolder, filed }: { libraryId: stri
   const { items, startedAt, updatedAt, usd } = useImportQueue();
   const uploads = items.filter((u) => u.libraryId === libraryId);
   const line = summaryLine(uploads, startedAt, updatedAt, usd);
-  if (line) return <ImportSummary line={line} onCancelAll={() => cancelImports(uploads.filter(going).map((u) => u.key))} />;
+  if (line) {
+    const cancel = () => cancelImports(uploads.filter(canCancelImport).map((u) => u.key));
+    return <ImportSummary line={line} finishing={uploads.some((u) => u.finishing)} onCancelAll={uploads.some(canCancelImport) ? cancel : undefined} />;
+  }
   const folder = uploads.filter(inFolder);
   const outcome = outcomeLine(folder, filed);
   if (!outcome) return null;

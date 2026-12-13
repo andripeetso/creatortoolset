@@ -180,10 +180,9 @@ function drop(k: string) {
 
 // ---- one fetch per list, however many screens show it
 const watchers = new Map<string, Set<() => void>>();
-const inflight = new Map<string, Promise<unknown>>();
+const inflight = new Map<string, { read: Promise<unknown>; next?: Promise<unknown> }>();
 /** the seq a running fetch started at: a change at or before it is already in what it brings back */
 const inflightAt = new Map<string, Meta>();
-const again = new Set<string>();
 
 /**
  * Fetches a key now, or joins the fetch already running. `changedAt` is the seq of a change that must be in the
@@ -191,11 +190,17 @@ const again = new Set<string>();
  * A confirmed local write may arrive before its seq is known.
  */
 function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "write"): Promise<T> {
-  const running = inflight.get(k) as Promise<T> | undefined;
+  const running = inflight.get(k);
   if (running) {
+    if (running.next) return running.next as Promise<T>;
     const at = inflightAt.get(k);
-    if (changedAt === "write" || (changedAt !== undefined && (!at || at.boot !== boot() || at.seq < changedAt))) again.add(k);
-    return running;
+    const read = running.read as Promise<T>;
+    if (changedAt === undefined || (changedAt !== "write" && at && at.boot === boot() && at.seq >= changedAt)) return read;
+    // Return the fresh read, including its error. Callers waiting on the same old read join one follow-up.
+    const before = epoch;
+    const workspace = currentWorkspace();
+    const next = () => epoch === before && workspace === currentWorkspace() ? fetchInto(k, load) : read;
+    return (running.next = read.then(next, next));
   }
   const s = stamp(k); // taken now: a Clear while this waits for the stream must still win
   const ws = currentWorkspace(); // a per-workspace list answers for the workspace at send time: after a switch it is the other one's
@@ -210,9 +215,8 @@ function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "w
   })().finally(() => {
     inflight.delete(k);
     inflightAt.delete(k);
-    if (again.delete(k)) void fetchInto(k, load).catch(() => {});
   });
-  inflight.set(k, p);
+  inflight.set(k, { read: p });
   return p;
 }
 
@@ -269,25 +273,31 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
   const [local, setLocal] = useState<T | null>(null);
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const [error, setError] = useState("");
-  const loader = useRef(load);
+  const loader = useRef({ k, url, load });
+  const latestRequest = useRef(0);
   useLayoutEffect(() => {
-    loader.current = load;
+    loader.current = { k, url, load };
   });
 
-  const request = useCallback(async (afterWrite: boolean) => {
-    if (!url) return;
+  const request = useCallback(async (changedAt?: number | "write") => {
+    const current = loader.current;
+    if (!url || current.k !== k || current.url !== url) return;
+    const ticket = ++latestRequest.current;
+    const active = () => ticket === latestRequest.current && loader.current.k === k && loader.current.url === url;
     try {
-      // A queued read must keep this key's query even if the page switches folders in the meantime.
-      if (k) await fetchInto(k, loader.current, afterWrite ? "write" : undefined);
-      else setLocal(await loader.current());
-      setError("");
+      if (k) await fetchInto(k, current.load, changedAt);
+      else {
+        const next = await current.load();
+        if (active()) setLocal(next);
+      }
+      if (active()) setError("");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (active()) setError(e instanceof Error ? e.message : String(e));
       throw e;
     }
   }, [url, k]);
-  const refresh = useCallback(() => request(false), [request]);
-  const refreshAfterWrite = useCallback(() => request(true), [request]);
+  const refresh = useCallback(() => request(), [request]);
+  const refreshAfterWrite = useCallback(() => request("write"), [request]);
 
   // repaint when this key changes from anywhere (another screen's fetch, a warm-up, a page's own set)
   useEffect(() => {
@@ -305,8 +315,7 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
   // live: a change to its topics (from another tab, device or a background job) refetches it once
   useEffect(() => {
     if (!k || !topicKey) return;
-    const refetch = (latest: number) =>
-      void fetchInto(k, loader.current, latest).then(() => setError(""), (e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+    const refetch = (latest: number) => void request(latest).catch(() => {});
     const offs = topicKey.split(" ").map((t) =>
       onTopic(
         t,
@@ -318,7 +327,7 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
       ),
     );
     return () => offs.forEach((off) => off());
-  }, [k, topicKey, own]);
+  }, [k, topicKey, own, request]);
 
   const set = useCallback(
     (next: T | null | ((prev: T | null) => T | null)) => {

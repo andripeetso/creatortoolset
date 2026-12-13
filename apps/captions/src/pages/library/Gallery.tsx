@@ -21,7 +21,7 @@ const wide = (a: AssetCard, aspect?: number) =>
   a.width && a.height ? wideShape(a.width / a.height) : aspect !== undefined ? wideShape(aspect) : false;
 
 function GalleryCell({ asset: a, tile }: { asset: AssetCard; tile: (a: AssetCard, ownShape: boolean) => ReactNode }) {
-  const drop = useDropPreview(a.id, !(a.width && a.height));
+  const drop = useDropPreview(a.versionId, !(a.width && a.height));
   const isWide = wide(a, drop?.aspect);
   return (
     // the tile's own shape (GalleryTile): a place not drawn yet is exactly as big as the tile it stands for
@@ -55,7 +55,7 @@ export function GalleryGrid({ assets, size, tile, lead }: { assets: readonly Ass
 export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag; ownShape: boolean }) {
   const heard = useQuickPlay(a.id);
   const Icon = heard !== null ? Square : KIND_ICON[a.kind];
-  const drop = useDropPreview(a.id, !a.thumbUrl || !(a.width && a.height));
+  const drop = useDropPreview(a.versionId, !a.thumbUrl || !(a.width && a.height));
   const isWide = wide(a, drop?.aspect);
   const transfer = cardTransferState(a);
   const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";

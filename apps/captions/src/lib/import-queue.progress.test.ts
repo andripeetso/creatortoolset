@@ -32,7 +32,7 @@ vi.mock("@/lib/library", () => ({
 vi.mock("@/pages/library/Uploads", () => ({ alreadyThere: async () => null }));
 
 const { clearDropPreviews, getDropPreview } = await import("@/lib/drop-thumbs");
-const { addImports, cancelImports, resetImportQueue, retryImport, useImportQueue } = await import("./import-queue");
+const { addImports, cancelImports, onImported, resetImportQueue, retryImport, useImportQueue } = await import("./import-queue");
 
 afterEach(() => {
   vi.useRealTimers();
@@ -46,13 +46,40 @@ afterEach(() => {
 });
 
 describe("import-queue copy and indexing progress", () => {
+  it("cancels the rest of a batch but still reports the server's in-place result", async () => {
+    let finish!: () => void;
+    const saving = new Promise<void>((resolve) => { finish = resolve; });
+    m.uploadFile.mockImplementation(async (_lib, file, _progress, _folder, _path, opts) => {
+      if (file.name === "one.mov") opts.onFinishing(true);
+      await saving;
+      return { assetId: "one", versionId: "v1" };
+    });
+    const landed = vi.fn();
+    const off = onImported(landed);
+    try {
+      const files = ["one.mov", "two.mov"].map((name) => new File(["x"], name));
+      const keys = addImports(files, { libraryId: "lib_1", mac: true, cost: false, paths: new Map(files.map((f) => [f, "/media/" + f.name])) });
+      const items = () => useImportQueue.getState().items;
+      expect(items()[0]?.finishing).toBe(true);
+      cancelImports(keys);
+      expect(items().map((u) => u.status)).toEqual(["uploading", "cancelled"]);
+      expect(m.uploadFile.mock.calls[0]![5].signal.aborted).toBe(false);
+      finish();
+      await vi.waitFor(() => expect(items()[0]?.status).toBe("added"));
+      expect(landed).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+      off();
+    }
+  });
+
   it("hands off a picture and its shape from one decode without asking the picker again", async () => {
     const file = new File(["photo"], "Tiny.jpg", { type: "image/jpeg" });
     const preview = { thumb: "data:image/jpeg;base64,TINY", aspect: 1.5 };
     m.thumbOf.mockResolvedValueOnce(preview);
-    m.uploadFile.mockResolvedValueOnce({ assetId: "photo" });
+    m.uploadFile.mockResolvedValueOnce({ assetId: "photo", versionId: "v_photo" });
     const keys = addImports([file], { libraryId: "lib_1", mac: false, cost: false });
-    await vi.waitFor(() => expect(getDropPreview("photo")).toEqual(preview));
+    await vi.waitFor(() => expect(getDropPreview("v_photo")).toEqual(preview));
     expect(keys).toEqual(useImportQueue.getState().items.map((u) => u.key));
     expect(m.thumbOf).toHaveBeenCalledTimes(1);
     expect(m.uploadFile.mock.calls[0]![4]).toBeNull();
@@ -184,7 +211,7 @@ describe("import-queue copy and indexing progress", () => {
     m.uploadFile
       .mockImplementationOnce(async (_lib: string, _f: File, onProgress: (sent: number, inPlace?: boolean, thumb?: string) => void) => {
         onProgress(50, true, "data:image/jpeg;base64,BATCH1");
-        return { assetId: "ast_batch1" };
+        return { assetId: "ast_batch1", versionId: "v_batch1" };
       })
       .mockResolvedValueOnce({ assetId: "ast_batch2" });
 
@@ -196,7 +223,7 @@ describe("import-queue copy and indexing progress", () => {
     await vi.waitFor(() => expect(useImportQueue.getState().items.some((x) => x.assetId === "ast_batch2")).toBe(true));
 
     expect(useImportQueue.getState().items.some((x) => x.assetId === "ast_batch1")).toBe(false);
-    expect(getDropPreview("ast_batch1")?.thumb).toBe("data:image/jpeg;base64,BATCH1");
+    expect(getDropPreview("v_batch1")?.thumb).toBe("data:image/jpeg;base64,BATCH1");
   });
 
   it("skips browser thumbnail decoding for clips already actively indexing in place", async () => {

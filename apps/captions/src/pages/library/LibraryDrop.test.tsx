@@ -56,7 +56,7 @@ describe("a drop goes to the import rule, with no question", () => {
   it("a dropped folder keeps every kind the library supports (.mxf, .aif, .aiff, .caf, .mkv, .cr3) and skips non-media", async () => {
     const kept = ["cam.mxf", "mic.aif", "boom.aiff", "memo.caf", "screen.mkv", "shot.CR3"].map((n) => inFolder(n, `Shoot/${n}`));
     const { addFiles } = await drop(lib, { folders: ["/Volumes/Tiny/Shoot"], files: [...kept, inFolder(".DS_Store", "Shoot/.DS_Store"), inFolder("notes.txt", "Shoot/notes.txt")] });
-    expect(addFiles).toHaveBeenCalledWith(kept, undefined);
+    expect(addFiles).toHaveBeenCalledWith(kept, new Map());
   });
 
   it("a folder holding another workspace's Media folder is refused with the AI Editor's line, and nothing of it goes in", async () => {
@@ -69,6 +69,6 @@ describe("a drop goes to the import rule, with no question", () => {
 
   it("a loose file dropped by itself goes to addFiles as it is", async () => {
     const c = new File(["x"], "c.mov");
-    expect((await drop(lib, { folders: [], files: [c] })).addFiles).toHaveBeenCalledWith([c], undefined);
+    expect((await drop(lib, { folders: [], files: [c] })).addFiles).toHaveBeenCalledWith([c], new Map());
   });
 });

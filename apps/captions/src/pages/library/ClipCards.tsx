@@ -204,7 +204,7 @@ export function Heard({ at }: { at: number }) {
 export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag; ownShape?: boolean }) {
   const heard = useQuickPlay(a.id);
   const Icon = heard !== null ? Square : KIND_ICON[a.kind];
-  const drop = useDropPreview(a.id, !a.thumbUrl);
+  const drop = useDropPreview(a.versionId, !a.thumbUrl);
   const transfer = cardTransferState(a);
   const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
   const notice = fileLine(a);
@@ -321,7 +321,7 @@ const sizeWord = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 
 /** One clip in the list view: its picture, name and the step running on it, then the columns (LIST_COLS). */
 export function AssetRow({ asset: a, onOpen, drag }: { asset: AssetCard; onOpen: () => void; drag?: Drag }) {
   const Icon = KIND_ICON[a.kind];
-  const drop = useDropPreview(a.id, !a.thumbUrl);
+  const drop = useDropPreview(a.versionId, !a.thumbUrl);
   const transfer = cardTransferState(a);
   const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
   const cell = "truncate text-xs text-zinc-500";

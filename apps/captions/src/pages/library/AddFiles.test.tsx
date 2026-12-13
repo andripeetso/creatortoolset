@@ -84,6 +84,61 @@ async function mountAddFiles(onError = vi.fn()) {
 }
 
 describe("useAddFiles inline copy folder flow", () => {
+  it("keeps both video prompts when two drops finish checking together", async () => {
+    const { getApi } = await mountAddFiles();
+    const one = new File(["x"], "one.mov");
+    const two = new File(["y"], "two.mov");
+    m.addImports.mockReturnValueOnce([17]);
+    let batch!: Promise<number[][]>;
+    await act(async () => {
+      batch = Promise.all([getApi().add([one]), getApi().add([two])]);
+    });
+    await act(async () => buttonByText("Cancel")!.click());
+    await act(async () => buttonByText("Add")!.click());
+    expect(await batch).toEqual([[], [17]]);
+    expect(m.addImports).toHaveBeenCalledWith([two], expect.anything());
+    expect(getApi().checking).toBe(0);
+    expect(document.body.style.pointerEvents).not.toBe("none");
+  });
+
+  it("resolves every pending batch when leaving the page", async () => {
+    const { getApi } = await mountAddFiles();
+    let batch!: Promise<number[][]>;
+    await act(async () => {
+      batch = Promise.all(["one.mov", "two.mov"].map((name) => getApi().add([new File(["x"], name)])));
+    });
+    await act(async () => root!.unmount());
+    root = undefined;
+    expect(await batch).toEqual([[], []]);
+    expect(m.addImports).not.toHaveBeenCalled();
+  });
+
+  it("uses the current Mac selection once for a remote library with Upload off", async () => {
+    const files = [new File(["x"], "one.jpg"), new File(["y"], "two.mov")];
+    const postMessage = vi.fn(async (ask: string) => ({
+      files: ask === "picked" ? files.map(({ name, size }) => ({ name, size, path: "/media/" + name })) : [],
+    }));
+    (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage } } };
+    m.macReadFolders.mockResolvedValueOnce({ folders: [], reads: ["/media"], readGiven: true });
+    const { getApi } = await mountAddFiles();
+    await act(async () => { void getApi().add(files); });
+    await act(async () => buttonByText("Add")!.click());
+    expect(postMessage.mock.calls.filter(([ask]) => ask === "picked")).toHaveLength(1);
+    expect(m.addImports).toHaveBeenCalledWith(files, expect.objectContaining({
+      mac: true, paths: new Map(files.map((f) => [f, "/media/" + f.name])),
+    }));
+  });
+
+  it("never uses the last picker selection for a drop without a path", async () => {
+    const postMessage = vi.fn(async () => ({ files: [{ name: "one.jpg", size: 1, path: "/earlier/one.jpg" }] }));
+    (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage } } };
+    const { getApi } = await mountAddFiles();
+    const files = [new File(["x"], "one.jpg")];
+    await act(async () => { await getApi().add(files, new Map()); });
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(m.addImports).toHaveBeenCalledWith(files, expect.objectContaining({ paths: undefined }));
+  });
+
   it("reports a slow folder check and restores Add files after a failed read", async () => {
     const { getApi, onError } = await mountAddFiles();
     const files = [new File(["x"], "one.jpg"), new File(["x"], "two.mov")];

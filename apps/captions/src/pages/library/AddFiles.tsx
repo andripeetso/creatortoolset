@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { hostsNone, hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
 import { useAuth } from "@/lib/auth";
 import { addRefused } from "@/lib/library";
@@ -25,6 +25,17 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   const libId = library?.id;
   const [checking, setChecking] = useState(0);
   const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
+  const questions = useRef<ImportAsk[]>([]);
+  const nextId = useRef(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    const pending = questions.current;
+    return () => {
+      mounted.current = false;
+      for (const ask of pending.splice(0)) ask.done(null);
+    };
+  }, []);
   const serverHere = isServerHere(useAuth((s) => s.kind), watch);
   const importQ = useImportQuestion({ serverHere, copyImports: !!library?.settings.copyImports, onError });
   // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
@@ -62,6 +73,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     // the one sheet of an add (owner, 2026-11-24): processing, and copy or use in place for files from outside, asked
     // before anything is saved ("Use where they are" adds folders to Folder access only once Add is pressed)
     const outside = await importQ.outside(look, all);
+    if (!mounted.current) return [];
     const c = await chooseImport(all, outside);
     if (!c) return [];
     const copies = await importQ.answer(look, outside, c.copy, c.copyFolder);
@@ -87,9 +99,11 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     const canPickFolder = !outside.copyFolder && !!thisMacBridge();
     const onPickCopyFolder = canPickFolder ? () => pickCopyFolder(outside.outsidePaths) : undefined;
     const onReleaseCopyFolder = canPickFolder ? releaseCopyFolder : undefined;
-    return new Promise((done) =>
-      setImportAsk({
-        id: Date.now(),
+    // Two drops can finish their folder checks in the same render. Each must get its own answer.
+    return new Promise((done) => {
+      const pending = questions.current;
+      const ask: ImportAsk = {
+        id: ++nextId.current,
         count: files.length,
         start,
         blurOffered,
@@ -100,9 +114,16 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
         cameraCard: outside.cameraCard,
         onPickCopyFolder,
         onReleaseCopyFolder,
-        done: (c) => (setImportAsk(null), done(c && { ...c, start })),
-      }),
-    );
+        done: (c) => {
+          if (pending[0] === ask) {
+            pending.shift();
+            setImportAsk(pending[0] ?? null);
+          }
+          done(c && { ...c, start });
+        },
+      };
+      if (pending.push(ask) === 1) setImportAsk(ask);
+    });
   };
 
   // every file starts at once and waits only where its stage is full (lib/import-queue.ts); each has its card at once

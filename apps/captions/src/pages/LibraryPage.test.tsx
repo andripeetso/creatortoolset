@@ -194,7 +194,7 @@ vi.mock("./library/api", () => ({
 }));
 
 const { default: LibraryPage } = await import("./LibraryPage");
-const { resetImportQueue } = await import("@/lib/import-queue");
+const { resetImportQueue, useImportQueue } = await import("@/lib/import-queue");
 const { undoLatest } = await import("@/lib/undo");
 const { useAuth } = await import("@/lib/auth");
 
@@ -777,6 +777,24 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     expect(host.querySelectorAll("[data-placeholder]").length).toBe(0);
   });
 
+  it("shows Finishing and only lets Cancel remaining stop files that can still be stopped", async () => {
+    const host = await mount();
+    await act(async () => useImportQueue.setState({
+      items: ["one.mov", "two.mov"].map((name, key) => ({
+        key, file: new File(["x"], name), libraryId: "lib_tiny", mac: true, sent: 0,
+        status: "uploading", inPlace: true, finishing: key === 0,
+      })),
+    }));
+    expect(host.textContent).toContain("Finishing");
+    expect(host.querySelector('[aria-label="Cancel one.mov"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Cancel two.mov"]')).toBeTruthy();
+    const cancel = [...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel remaining");
+    await act(async () => cancel!.click());
+    expect(host.textContent).not.toContain("Cancel remaining");
+    expect(host.textContent).not.toContain("Cancel all");
+    expect(useImportQueue.getState().items.map((u) => u.status)).toEqual(["uploading", "cancelled"]);
+  });
+
   it("keeps the gallery clickable and hands a batch to processing in one refresh without a live notice", async () => {
     localStorage.setItem("library:view", "gallery");
     const host = await mount();
@@ -801,6 +819,39 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     expect(host.querySelector("[data-placeholder]")).toBeNull();
     expect(host.textContent).toContain("Tiny Acrobatics new");
     expect(bar()?.textContent).toContain("1 selected");
+  });
+
+  it("keeps Added visible and offers Retry when the read after a batch fails", async () => {
+    const previous = useAuth.getState().me;
+    useAuth.setState({ me: { username: "tiny", role: "admin", off: [], cloud: false } });
+    try {
+      const host = await mount();
+      const input = host.querySelector<HTMLInputElement>('input[type="file"][multiple]')!;
+      let release!: () => void;
+      server.listing = new Promise((r) => (release = r));
+      const add = () => input.dispatchEvent(new Event("change", { bubbles: true }));
+      Object.defineProperty(input, "files", { value: [new File(["x"], "one.jpg")], configurable: true });
+      await act(async () => void add());
+      const before = server.asked.length;
+      let reject!: (error: Error) => void;
+      server.listing = new Promise((_, fail) => (reject = fail));
+      Object.defineProperty(input, "files", { value: [new File(["x"], "two.jpg")] });
+      await act(async () => void add());
+      await act(async () => release());
+      expect(server.asked.length).toBe(before + 1);
+      await act(async () => reject(new Error("Library unavailable")));
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain("Could not refresh the library");
+      expect(host.querySelector('[data-placeholder="added"]')).toBeTruthy();
+      server.listing = undefined;
+      server.items.unshift(clip("new"));
+      await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+      expect(host.textContent).toContain("Tiny Acrobatics new");
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      expect(host.querySelector("[data-placeholder]")).toBeNull();
+    } finally {
+      server.listing = undefined;
+      act(() => void useAuth.setState({ me: previous }));
+    }
   });
 
   it("refreshes the current folder when the last upload finishes during an older read", async () => {

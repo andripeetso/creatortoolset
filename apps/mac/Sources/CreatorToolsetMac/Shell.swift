@@ -60,7 +60,7 @@ final class Shell: NSObject, ObservableObject {
         }
     }
     /// The files picked in the open panel for the page (rememberPicks, ThisMacBridge.swift): the page's "files" ask.
-    private var pickedFiles: [URL] = []
+    private var picks = PanelPicks()
     /// The servers added by address (Servers.swift) and the one the window shows: thisMacID, an added one's id, or nil
     /// (no server picked: the window asks to pick or add one).
     @Published private(set) var servers: [ServerEntry] = []
@@ -229,7 +229,7 @@ final class Shell: NSObject, ObservableObject {
         nativeEditor.getBaseURL = { [weak self] in self?.base ?? Self.noServer }
         nativeEditor.deviceIdForServer = { [weak self] url in self?.deviceID(for: url) ?? DeviceVault.deviceID(for: url) }
         nativeEditor.extraAllowedPaths = { [weak self, weak view] in
-            ((self?.pickedFiles ?? []) + (view?.droppedPlaces ?? [])).map(\.path)
+            ((self?.picks.recent ?? []) + (view?.droppedPlaces ?? [])).map(\.path)
         }
         nativeEditor.askFolder = { [weak view] folder, server in
             guard let view else { return false }
@@ -260,7 +260,7 @@ final class Shell: NSObject, ObservableObject {
             // Face Blur's page (FaceBlurBridge.swift): the files it may take are the ones picked or dropped in this window
             if faceBlurAsk(ask) == .pick { return self.faceBlurPick(in: view?.window, done) }
             if isFaceBlurAsk(ask) {
-                let allowed = Set((self.pickedFiles + (view?.droppedFiles ?? [])).map(\.path))
+                let allowed = Set((self.picks.recent + (view?.droppedFiles ?? [])).map(\.path))
                 if let trial = faceBlurAsk(ask), case .trial = trial {
                     Task { done(await FaceBlurTrial.shared.answer(trial, allowed: allowed)) }
                     return
@@ -337,7 +337,7 @@ final class Shell: NSObject, ObservableObject {
             }
             // the Media Library's imports (Import.swift): a copy reads only from this window's recent drops and picks
             if isImportAsk(ask) {
-                return Imports.shared.answer(ask, sources: (self.pickedFiles + (view?.droppedPlaces ?? [])).map(\.path), server: MediaFiles.serverKey(self.base), done: done)
+                return Imports.shared.answer(ask, sources: (self.picks.recent + (view?.droppedPlaces ?? [])).map(\.path), server: MediaFiles.serverKey(self.base), done: done)
             }
             // plug-ins (Plugins.swift): answered before the default below, which turns the AI on
             if isPluginAsk(ask) { return self.pluginAnswer(pluginAsk(ask), done: done) }
@@ -387,9 +387,13 @@ final class Shell: NSObject, ObservableObject {
             case "folder:copy": done(self.chooseFolder(copy: true))
             // Settings → Folders' "This Mac" on a server it isn't on yet (a press): paired, the AI left as it is
             case "pair": Task { if !self.pairedHere { try? await self.pairThisMac() }; self.syncRunners(); done(self.thisMacState()) }
-            case "files": done(pickedFilesReply(self.pickedFiles, here: self.runsHere && self.server != nil))
-            // Caption Studio's clips are kept and read on this Mac on any server (src/lib/persist.ts keepOnMac), as a drop's are
-            case "picked": done(pickedFilesReply(self.pickedFiles, here: true))
+            case "files", "picked":
+                let files = self.picks.files(for: ask, here: self.runsHere && self.server != nil)
+                // Reading metadata on an external drive can take seconds. Keep the window clickable.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let reply = pickedFilesReply(files)
+                    DispatchQueue.main.async { done(reply) }
+                }
             // an ask this app does not know answers as off: nothing is started
             default: done(["aiOn": false, "paired": false])
             }
@@ -1614,6 +1618,7 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        picks = PanelPicks()
         (webView as? AppWebView)?.wheelPageChanged()
         MicTest.stop(notify: false)
         dropExports()   // a new page (reload, another server): the old page's export went with it
@@ -1627,6 +1632,7 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        picks = PanelPicks()
         (webView as? AppWebView)?.wheelPageChanged()
         MicTest.stop(notify: false)
         dropExports()
@@ -1777,9 +1783,7 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         return nil
     }
 
-    /// Face Blur's Choose files (`faceblur:pick`): this app's own open panel, on whichever server the window shows. A file
-    /// input's pick is told to the page only on this Mac's own server ("files"); these paths go to the Face Blur page, for
-    /// its job on this Mac, and join the files Face Blur may take. { paths }, none when the panel is cancelled.
+    /// Face Blur's panel grants access separately from the page's file input.
     private func faceBlurPick(in window: NSWindow?, _ done: @escaping ([String: Any]) -> Void) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
@@ -1788,7 +1792,7 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         panel.allowedContentTypes = [.image, .movie]
         let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let self else { return done(["paths": [String]()]) }
-            self.pickedFiles = rememberPicks(panel.urls, in: self.pickedFiles)
+            self.picks.remember(panel.urls, fromPanel: false)
             done(["paths": panel.urls.map(\.path)])
         }
         if let window { panel.beginSheetModal(for: window, completionHandler: finish) } else { panel.begin(completionHandler: finish) }
@@ -1801,11 +1805,13 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseFiles = true
         panel.canChooseDirectories = parameters.allowsDirectories
+        let page = picks
+        let main = frame.isMainFrame
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             // remembered first: the page asks where they are ("files") as soon as it has them; and granted, so what the
             // library indexes from them is read here later (MediaFiles.grantPicked)
-            if response == .OK, let self {
-                self.pickedFiles = rememberPicks(panel.urls, in: self.pickedFiles)
+            if response == .OK, let self, main, page === self.picks, let url = webView.url, isSite(url, self.base) {
+                page.remember(panel.urls, fromPanel: true)
                 MediaFiles.grantPicked(panel.urls, server: MediaFiles.serverKey(self.base))
             }
             completionHandler(response == .OK ? panel.urls : nil)

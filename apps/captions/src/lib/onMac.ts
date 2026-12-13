@@ -309,7 +309,8 @@ export async function indexOnMac(
   workspace?: string,
   upload?: "no",
   onProgress?: (fraction: number, thumbDataUrl?: string) => void,
-): Promise<{ assetId?: string; duplicateOf?: string; filed?: true; duplicate?: true }> {
+  onFinishing?: () => void,
+): Promise<{ assetId?: string; versionId?: string; duplicateOf?: string; filed?: true; duplicate?: true }> {
   const needsBlur = blur && kindOf(file.name) !== "audio";
   const [quick, read, device, sha256] = await Promise.all([
     file instanceof File ? quickPrint(file) : file.quick,
@@ -318,13 +319,14 @@ export async function indexOnMac(
     needsBlur ? importHash([path]).then((h) => h[path]) : undefined,
   ]);
   signal?.throwIfAborted();
+  onFinishing?.();
   const r = await fetch(`/api/library/${libraryId}/on-mac`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
     body: JSON.stringify({ name: file.name, path, size: file.size, quick, device, collectionId, ...read, ...(file instanceof File ? { modified: file.lastModified } : {}), ...(sha256 ? { sha256 } : {}), ...(asFilmed ? { blur: false } : askBlur ? { blur: true } : {}), ...(proxy ? { proxy } : {}), ...(upload ? { upload } : {}) }),
     signal,
   });
-  const body = (await r.json().catch(() => ({}))) as { assetId?: string; duplicateOf?: string; filed?: true; duplicate?: true; error?: string; code?: string };
+  const body = (await r.json().catch(() => ({}))) as { assetId?: string; versionId?: string; duplicateOf?: string; filed?: true; duplicate?: true; error?: string; code?: string };
   if (!r.ok) throw Object.assign(new Error(body.error ?? "Could not add the file"), { code: body.code });
   return body;
 }

@@ -50,7 +50,8 @@ export function useLibraryDrop({
       readDropped(e.dataTransfer, readsFolders).then(
         ({ files, paths, holds }) => {
           if (holds) return onError(holds);
-          if (files.length) void addFiles(files, paths.size ? paths : undefined);
+          // Even an empty drop lookup is final. A previous picker selection may share a name and size.
+          if (files.length) void addFiles(files, paths);
         },
         (x: unknown) => onError(x instanceof Error ? x.message : String(x)),
       );

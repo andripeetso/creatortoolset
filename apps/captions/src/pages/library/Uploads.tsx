@@ -15,6 +15,8 @@ export interface Upload {
   copyTo?: string; // copied here first (the library's folder on this Mac), then taken in from there
   final?: boolean; // refused for good (too large for this server): no Retry
   assetId?: string; // the clip it became: its card takes the placeholder's place once it is on the page
+  versionId?: string; // the exact version represented by this file's local preview
+  finishing?: boolean; // the server may already have saved it, so keep tracking it through completion
   aspect?: number; // width / height from the preview
   thumb?: string; // a small picture of it once read (lib/onMac.ts thumbOf, a data: URL): on its card, never sent
 }

@@ -239,7 +239,7 @@ export function ClipPlayer({
       {pin.badge === "Original" && detail?.versions?.find((v) => v.id === a.versionId)?.blurred ? "Blurred" : pin.badge}
     </span>
   );
-  const drop = useDropPreview(a.id, !a.thumbUrl);
+  const drop = useDropPreview(a.versionId, !a.thumbUrl);
   const picture = a.thumbUrl ?? drop?.thumb;
   const turn = a.kind === "video" ? a.turn : undefined;
   const side = turn === 90 || turn === 270;
@@ -530,7 +530,7 @@ export function ClipImage({ asset: a, fill, check, retry, onLocalLoad }: {
   // An indexed file has no server source. Asking for it would always return "on_mac".
   const server = a.onMac ? undefined : `/api/library/media/${a.versionId}/source`;
   const src = check === null || reading ? undefined : [copy, local && fastLocalUrl(local), local, cached, server].find(available);
-  const drop = useDropPreview(a.id, !a.thumbUrl);
+  const drop = useDropPreview(a.versionId, !a.thumbUrl);
   const preview = [localThumb(a.thumbUrl), a.thumbUrl, drop?.thumb].find(available);
   const shown = src && loaded?.src === src ? src : preview;
   const failedAt = (url: string) => {

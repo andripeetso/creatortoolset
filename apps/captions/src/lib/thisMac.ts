@@ -155,23 +155,26 @@ async function pathAskOnMac(what: string): Promise<string | null | undefined> {
  * server can add it in place instead of taking an upload. Matched by name and size (and the time it was last changed
  * when two picked files share both). undefined in a browser, in a Mac app from before it could say (it answers every
  * unknown question with its state), on a server that is not this Mac, or when the match is not sure: then the page uploads.
- * `ask` "picked": told on a server that is not this Mac too, for a clip this Mac keeps and reads itself (lib/persist.ts keepOnMac).
+ * `ask` "picked": only the current file selection, including files indexed locally for a remote library.
  */
 export async function pathOnMac(file: File, ask: "files" | "picked" = "files"): Promise<string | undefined> {
   return (await pathsOnMac([file], ask)).get(file);
 }
 
-/** The Mac reads metadata for the entire picker history on each request. Match a batch against one snapshot. */
+/** Match a whole batch against a single snapshot from the Mac. */
 export async function pathsOnMac(files: readonly File[], ask: "files" | "picked" = "files"): Promise<Map<File, string>> {
   const paths = new Map<File, string>();
   const bridge = thisMacBridge();
   if (!bridge || !files.length) return paths;
   try {
-    const r = ((await bridge.postMessage(ask)) ?? {}) as unknown as { files?: unknown };
-    if (!Array.isArray(r.files)) return paths;
+    const read = async (name: string) => (await bridge.postMessage(name)) as unknown as { files?: unknown } | null;
+    let reply = await read(ask);
+    // Older apps support "files" on their own server. A real empty selection must stay empty.
+    if (ask === "picked" && !Array.isArray(reply?.files)) reply = await read("files");
+    if (!Array.isArray(reply?.files)) return paths;
     const picked = new Map<string, { path: string; modified: unknown }[]>();
     const key = (name: string, size: number) => `${size}:${name.normalize("NFC")}`;
-    for (const f of r.files) {
+    for (const f of reply.files) {
       if (typeof f?.path !== "string" || typeof f.name !== "string" || typeof f.size !== "number") continue;
       const k = key(f.name, f.size);
       const same = picked.get(k);
