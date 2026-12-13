@@ -20,7 +20,11 @@ const themed = (() => {
     return `rgb(var(--${name}) / <alpha-value>)`
   }
   const zinc = { ...colors.zinc, 950: "#0b0b10" } // the app's page colour
-  const out = { zinc: {}, text: {}, surface: {} }
+  // Small labels need more contrast than the matching decorative borders and icons.
+  const out = { zinc: {}, text: { zinc: {
+    500: vary("t-zinc-500", colors.zinc[400], colors.zinc[600]),
+    600: vary("t-zinc-600", "#92929c", "#62626c"),
+  } }, surface: {} }
   for (const n of Object.keys(mirror)) out.zinc[n] = vary(`zinc-${n}`, zinc[n], colors.zinc[mirror[n]])
   out.zinc[925] = vary("zinc-925", "#111116", "#f7f7f8")
   for (const h of hues) {
@@ -43,6 +47,9 @@ const themed = (() => {
       for (const n of shades) v[`--violet-${n}`] = pick(n, n)
       for (const n of [50, 100, 200, 300, 400]) v[`--t-violet-${n}`] = pick(n, mirror[n])
       for (const n of [800, 900, 950]) v[`--s-violet-${n}`] = pick(n, mirror[n])
+      // These 600 fills fall below 4.5:1 with white text. Keep the original hue for swatches.
+      if (["sky", "emerald", "amber", "orange", "teal", "lime", "cyan", "yellow"].includes(h))
+        v["--action-fill"] = "var(--violet-700)"
       base[`${sel}[data-tint="${h}"]`] = v
     }
   // The chat side in chat mode wears neutral greys, never a colour, whatever the workspace or the person's own colour
@@ -51,6 +58,7 @@ const themed = (() => {
     // Inherited colours have already resolved against the workspace on <html>.
     // Resolve them again here from the same neutral shades as the chat controls.
     const v = {
+      "--action-fill": "var(--violet-600)",
       "--tint": "rgb(var(--violet-600))",
       "--tint-text": "rgb(var(--t-violet-400))",
       "--workspace-tint": "var(--tint)",
@@ -159,11 +167,10 @@ module.exports = {
     // a page laid out for the room beside the chats in chat mode (lib/chat-mode.ts)
     addVariant("chat", "html[data-chat-mode] &");
     // Home's room (pages/ToolsetHome.tsx): the page's width after a docked chat, where the window's would overflow. The
-    // boxes go into one row from 1040px: Plan 2, Make 4, Distribute 1 needs 950px of the 94% it gets (1011px). From
-    // 900px, Home beside a chat ran past the window's edge and the window scrolled both ways (owner, 2026-11-15).
-    addVariant("hub", "@container hub (min-width: 1040px)");
+    // six standard tiles, their frames and two compact arrows fit in 94% of 880px.
+    addVariant("hub", "@container hub (min-width: 880px)");
     addVariant("hub-2xl", "@container hub (min-width: 1536px)");
-    addVariant("hub-narrow", "@container hub (max-width: 1039.98px)");
+    addVariant("hub-narrow", "@container hub (max-width: 879.98px)");
     // the Workshop's writing header (DocumentTabs): narrower than its tabs and its tools' names need side by side.
     // There the tools show their icons only, so the header stays one row at any width and nothing is cut off
     addVariant("docbar-narrow", "@container docbar (max-width: 43.99rem)");

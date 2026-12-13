@@ -169,7 +169,7 @@ export default function ToolsetHome() {
           {!ok && <Lock className="absolute -bottom-1 -right-1 h-4 w-4 rounded-full bg-zinc-900 p-0.5 text-zinc-300" />}
           {ok && running[dest] ? <Running chip={running[dest]} /> : null}
           {ok && (k === "workshop" ? showCounts && <WorkshopBadge /> : k !== "record" && k !== "finals" && <Badge n={waiting[k] ?? 0} means={BADGE_MEANS[k]} />)}
-          {ok && missing && <NeedsSetup what={missing} />}
+          {ok && missing && <span aria-hidden className="intro-late absolute -right-1 -top-1 h-3 w-3 rounded-full bg-amber-400" />}
         </span>
         <span className={`text-xs leading-tight transition-colors duration-200 group-hover:text-zinc-50 ${quiet ? "text-zinc-400" : "text-zinc-300"}`}>{NAME[k]}</span>
       </>
@@ -183,15 +183,22 @@ export default function ToolsetHome() {
         </div>
       );
     }
-    return dest.startsWith("https://") ? (
-      <a key={k} href={dest} title={p.desc} className={className}>
+    const link = dest.startsWith("https://") ? (
+      <a key={k} href={dest} title={missing ? undefined : p.desc} className={className}>
         {body}
       </a>
     ) : (
-      <Link key={k} to={dest} title={p.desc} onClick={(e) => openTool(e, dest)} className={className}>
+      <Link key={k} to={dest} title={missing ? undefined : p.desc} onClick={(e) => openTool(e, dest)} className={className}>
         {body}
       </Link>
     );
+    // A single tab stop. Pointer hover and keyboard focus explain the same setup dot.
+    return missing ? (
+      <Tooltip key={k}>
+        <TooltipTrigger asChild>{link}</TooltipTrigger>
+        <TooltipContent side="top" sideOffset={4} className="max-w-64 text-left">{missing}</TooltipContent>
+      </Tooltip>
+    ) : link;
   };
 
   // a plug-in's tile (lib/tools.ts withPluginTiles): its own icon, name and link; no status or badge
@@ -237,7 +244,7 @@ export default function ToolsetHome() {
       style={tintStyle}
       data-intro={beat ?? undefined}
       className={`home-hub relative isolate select-none flex min-h-dvh flex-col items-center bg-zinc-950 pt-safe pb-safe text-zinc-200 ${
-        phone ? "justify-start py-8" : "justify-center"
+        phone ? "justify-start gap-3" : "justify-center"
       }`}
     >
       {homeGlow && dark && ( // light: no glow (it banded and distracted there)
@@ -251,10 +258,9 @@ export default function ToolsetHome() {
       {/* the tool pages' own bar (components/AppBar.tsx) with no tool and an invisible edge, so the name, the arrows and
           the account sit exactly where they do on every tool page and never move between them */}
       {beat && <HomeIntro beat={beat} />}
-      <AppBar className="intro-bar absolute inset-x-0 top-0 mt-[env(safe-area-inset-top)] bg-transparent">
+      <AppBar className={phone ? "intro-bar bg-transparent" : "intro-bar absolute inset-x-0 top-0 mt-[env(safe-area-inset-top)] bg-transparent"}>
         {canUse(me, "instagram") || canUse(me, "workshop") ? <ProjectSwitcher /> : null}
       </AppBar>
-      {phone && <div className="h-16 shrink-0" />}
 
       {/* the boxes go by the room the page has, not the window: a chat docked to the right takes 400px of it. As
           much room above and below as the bar takes, so a tall column stays clear of the bar and a short one centred */}
@@ -307,7 +313,7 @@ export default function ToolsetHome() {
                   </>
                 )}
                 <h2 className="intro-label px-1 pb-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">{g.label}</h2>
-                <div className="flex items-start justify-center gap-4 hub:justify-evenly hub:gap-0">
+                <div className="home-tiles flex items-start justify-center gap-4 hub:justify-evenly hub:gap-0">
                   {nodes.map((node, j) => (
                     <Fragment key={j}>
                       {j > 0 && <ChevronRight className="intro-chev mt-6 h-4 w-4 shrink-0 text-zinc-700 hub-2xl:mt-7" />}
@@ -321,7 +327,7 @@ export default function ToolsetHome() {
         </div>
 
 
-        {/* one row whatever the number: the tools spread across the width from 1040 px of room, wrapping below */}
+        {/* Extras wrap independently so an extra plug-in never pushes out a tool */}
         {extraTiles.length > 0 && (
         <section className="intro-extras">
           <h2 className="intro-extras-head flex items-center gap-3 pb-2 text-[11px] font-medium uppercase tracking-wider text-zinc-600">
@@ -329,7 +335,7 @@ export default function ToolsetHome() {
             {extrasGroup?.label ?? "Extras"}
             <span className="h-px flex-1 bg-zinc-800/80" />
           </h2>
-          <div className="flex flex-wrap justify-center gap-x-2 gap-y-1 hub:grid hub:auto-cols-fr hub:grid-flow-col hub:justify-items-center hub:gap-0">
+          <div className="flex flex-wrap justify-center gap-x-2 gap-y-1 hub:justify-evenly hub:gap-x-0">
             {extraTiles.map((node, j) => (
               <div key={j} className="intro-extra flex" style={{ "--i": j } as CSSProperties}>{node}</div>
             ))}
@@ -340,31 +346,6 @@ export default function ToolsetHome() {
       </div>
 
     </div>
-  );
-}
-
-/**
- * A tool that needs setup: a small amber dot on its icon, nothing for one that is ready (owner, 2026-11-09). Hovering the
- * dot says what is missing in one line, the same words every screen uses (owner, 2026-11-10 and 11-11: "one specific
- * concrete statement"); opening the tool brings up its checklist (FirstOpen). The
- * dot's empty `title` keeps the tile's own description from showing under the tooltip; the ring around it is only a
- * larger place to point at.
- */
-function NeedsSetup({ what }: { what: string }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          role="img"
-          aria-label={what}
-          title=""
-          className="intro-late absolute -right-1 -top-1 h-3 w-3 rounded-full bg-amber-400 before:absolute before:-inset-2 before:content-['']"
-        />
-      </TooltipTrigger>
-      <TooltipContent side="top" sideOffset={6} className="max-w-64 text-left">
-        {what}
-      </TooltipContent>
-    </Tooltip>
   );
 }
 

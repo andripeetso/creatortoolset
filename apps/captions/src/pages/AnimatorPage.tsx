@@ -46,7 +46,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { EmptyCollection } from "@/components/EmptyCollection";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   ANIMATOR_STYLES_BASE,
@@ -233,6 +234,12 @@ function AnimatorList() {
   };
 
   const items = data?.items ?? null;
+  const newAnimation = editable && (
+    <Button size="sm" disabled={creating} onClick={() => void startNew()}>
+      {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+      New animation
+    </Button>
+  );
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -245,27 +252,20 @@ function AnimatorList() {
             </Button>
           )
         ) : (
-          editable && (
-            <Button size="sm" disabled={creating} onClick={() => void startNew()}>
-              {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-              New animation
-            </Button>
-          )
+          !!items?.length && newAnimation
         )}
       </AppBar>
 
-      <div className="mx-auto w-full max-w-6xl flex-1 px-4 pb-10 sm:px-6">
+      <Tabs value={tab} onValueChange={(t) => setParams(t === "styles" ? { tab: t } : {})} className="mx-auto w-full max-w-6xl flex-1 gap-0 px-4 pb-10 sm:px-6">
         <ToolIntro
           icon={Layers}
           title="Animator"
-          line="Layered motion graphics and transparent overlays — editable by hand and AI"
+          line="Layered motion graphics and transparent overlays"
         />
-        <Tabs value={tab} onValueChange={(t) => setParams(t === "styles" ? { tab: t } : {})} className="mb-4">
-          <TabsList>
-            <TabsTrigger value="animations">Animations</TabsTrigger>
-            <TabsTrigger value="styles">Animation styles</TabsTrigger>
-          </TabsList>
-        </Tabs>
+        <TabsList aria-label="Animator" className="mb-4">
+          <TabsTrigger value="animations">Animations</TabsTrigger>
+          <TabsTrigger value="styles">Animation styles</TabsTrigger>
+        </TabsList>
 
         {error && (
           <div data-no-ask className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-400">
@@ -276,157 +276,144 @@ function AnimatorList() {
           </div>
         )}
 
-        {tab === "styles" ? (
-          <>
-            {styles.data && (
-              <AnimationStyles
-                kind="animation"
-                base={ANIMATOR_STYLES_BASE}
-                styles={styles.data.styles}
-                open={openStyle}
-                onOpen={setOpenStyle}
-                onChanged={styles.refresh}
-                editable={editable}
-              />
-            )}
-            {!styles.data && styles.error && <p className="text-sm text-red-400">{styles.error}</p>}
-          </>
-        ) : items === null ? (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="h-52 animate-pulse rounded-xl border border-zinc-500/15 bg-zinc-500/5" />
-            ))}
-          </div>
-        ) : items.length === 0 ? (
-          <div data-no-ask className="flex select-none flex-col items-center gap-3 rounded-2xl border border-dashed border-zinc-500/25 px-6 py-16 text-center">
-            <Layers className="h-8 w-8 text-muted-foreground" />
-            <div className="space-y-1">
-              <p className="text-sm font-medium">No animations yet</p>
-              <p className="max-w-md text-xs text-muted-foreground">
-                Create an animation you can customize and render with transparent or solid backgrounds, or ask the assistant to build and refine one.
-              </p>
+        <TabsContent value="styles">
+          {styles.data && (
+            <AnimationStyles
+              kind="animation"
+              base={ANIMATOR_STYLES_BASE}
+              styles={styles.data.styles}
+              open={openStyle}
+              onOpen={setOpenStyle}
+              onChanged={styles.refresh}
+              editable={editable}
+            />
+          )}
+          {!styles.data && styles.error && <p className="text-sm text-red-400">{styles.error}</p>}
+        </TabsContent>
+        <TabsContent value="animations">
+          {items === null ? (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="h-52 animate-pulse rounded-xl border border-zinc-500/15 bg-zinc-500/5" />
+              ))}
             </div>
-            {editable && (
-              <Button size="sm" disabled={creating} onClick={() => void startNew()}>
-                {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-                New animation
-              </Button>
-            )}
-          </div>
-        ) : (
-          <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {items.map((item) => {
-              const busy = isBusy(item.status);
-              const styleName = item.styleId ? styleMap.get(item.styleId) : undefined;
-              const isEc = item.engine === "effectcraft";
-              return (
-                <li
-                  key={item.id}
-                  className="group relative flex flex-col overflow-hidden rounded-xl border border-zinc-500/20 bg-card transition-colors hover:border-violet-500/60"
-                >
-                  <Link to={`/animator/${item.id}`} className="flex flex-1 flex-col">
-                    <div
-                      className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-zinc-950"
-                      style={(item.clipMode ?? item.mode) === "overlay" ? DARK_CHECKER_STYLE : undefined}
-                    >
-                      {item.hasStill ? (
-                        <img
-                          src={animationStillUrl(item.id, "middle", item.rev)}
-                          alt={item.name}
-                          className="h-full w-full object-contain"
-                        />
-                      ) : item.hasPreview ? (
-                        <img
-                          src={animationPreviewUrl(item.id, item.rev)}
-                          alt={item.name}
-                          className="h-full w-full object-contain"
-                        />
-                      ) : (
-                        <div className="flex flex-col items-center gap-1.5 px-4 text-center">
-                          {busy ? (
-                            <Loader2 className="h-6 w-6 animate-spin text-violet-400" />
-                          ) : (
-                            <Layers className="h-6 w-6 text-zinc-500" />
+          ) : items.length === 0 ? (
+            <EmptyCollection icon={Layers} label="No animations">{newAnimation}</EmptyCollection>
+          ) : (
+            <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {items.map((item) => {
+                const busy = isBusy(item.status);
+                const styleName = item.styleId ? styleMap.get(item.styleId) : undefined;
+                const isEc = item.engine === "effectcraft";
+                return (
+                  <li
+                    key={item.id}
+                    className="group relative flex flex-col overflow-hidden rounded-xl border border-zinc-500/20 bg-card transition-colors hover:border-violet-500/60"
+                  >
+                    <Link to={`/animator/${item.id}`} className="flex flex-1 flex-col">
+                      <div
+                        className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-zinc-950"
+                        style={(item.clipMode ?? item.mode) === "overlay" ? DARK_CHECKER_STYLE : undefined}
+                      >
+                        {item.hasStill ? (
+                          <img
+                            src={animationStillUrl(item.id, "middle", item.rev)}
+                            alt={item.name}
+                            className="h-full w-full object-contain"
+                          />
+                        ) : item.hasPreview ? (
+                          <img
+                            src={animationPreviewUrl(item.id, item.rev)}
+                            alt={item.name}
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center gap-1.5 px-4 text-center">
+                            {busy ? (
+                              <Loader2 className="h-6 w-6 animate-spin text-violet-400" />
+                            ) : (
+                              <Layers className="h-6 w-6 text-zinc-500" />
+                            )}
+                            {item.text && (
+                              <span className="line-clamp-2 text-xs font-medium text-zinc-300">{item.text}</span>
+                            )}
+                          </div>
+                        )}
+                        <div className="absolute left-2 top-2 flex flex-wrap gap-1">
+                          {isEc && item.layerCount !== undefined && (
+                            <Badge variant="secondary" className="bg-violet-950/85 text-[10px] text-violet-200 backdrop-blur-sm">
+                              {item.layerCount} {item.layerCount === 1 ? "layer" : "layers"}
+                            </Badge>
                           )}
-                          {item.text && (
-                            <span className="line-clamp-2 text-xs font-medium text-zinc-300">{item.text}</span>
+                          <Badge variant="secondary" className="bg-black/75 text-[10px] text-white backdrop-blur-sm">
+                            {item.mode === "overlay" ? "Transparent WebM" : "Solid MP4"}
+                          </Badge>
+                          {item.watching && (
+                            <Badge variant="secondary" className="gap-1 bg-emerald-950/90 text-[10px] text-emerald-300 backdrop-blur-sm">
+                              <Radio className="h-2.5 w-2.5 animate-pulse" />
+                              Live Link
+                            </Badge>
+                          )}
+                          {item.status !== "done" && item.status !== "draft" && (
+                            <Badge
+                              variant={item.status === "failed" ? "destructive" : "secondary"}
+                              className="text-[10px]"
+                            >
+                              {STATUS_LABEL[item.status]}
+                            </Badge>
                           )}
                         </div>
-                      )}
-                      <div className="absolute left-2 top-2 flex flex-wrap gap-1">
-                        {isEc && item.layerCount !== undefined && (
-                          <Badge variant="secondary" className="bg-violet-950/85 text-[10px] text-violet-200 backdrop-blur-sm">
-                            {item.layerCount} {item.layerCount === 1 ? "layer" : "layers"}
-                          </Badge>
-                        )}
-                        <Badge variant="secondary" className="bg-black/75 text-[10px] text-white backdrop-blur-sm">
-                          {item.mode === "overlay" ? "Transparent WebM" : "Solid MP4"}
-                        </Badge>
-                        {item.watching && (
-                          <Badge variant="secondary" className="gap-1 bg-emerald-950/90 text-[10px] text-emerald-300 backdrop-blur-sm">
-                            <Radio className="h-2.5 w-2.5 animate-pulse" />
-                            Live Link
-                          </Badge>
-                        )}
-                        {item.status !== "done" && item.status !== "draft" && (
-                          <Badge
-                            variant={item.status === "failed" ? "destructive" : "secondary"}
-                            className="text-[10px]"
-                          >
-                            {STATUS_LABEL[item.status]}
-                          </Badge>
-                        )}
                       </div>
-                    </div>
-                    <div className="flex flex-1 flex-col gap-1 p-3">
-                      <span className="truncate pr-20 text-sm font-medium">{item.name}</span>
-                      <span className="text-xs text-muted-foreground">
-                        {item.width}×{item.height} · {item.seconds}s · {item.fps} fps
-                        {styleName ? ` · ${styleName}` : ""}
-                      </span>
-                      <span className="mt-auto pt-1 text-[11px] text-muted-foreground/80">
-                        Updated {timeAgo(item.updatedAt)}
-                      </span>
-                    </div>
-                  </Link>
-                  {editable && (
-                    <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1 opacity-90 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100">
-                      {isEc && ec?.app && (
+                      <div className="flex flex-1 flex-col gap-1 p-3">
+                        <span className="truncate pr-20 text-sm font-medium">{item.name}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {item.width}×{item.height} · {item.seconds}s · {item.fps} fps
+                          {styleName ? ` · ${styleName}` : ""}
+                        </span>
+                        <span className="mt-auto pt-1 text-[11px] text-muted-foreground/80">
+                          Updated {timeAgo(item.updatedAt)}
+                        </span>
+                      </div>
+                    </Link>
+                    {editable && (
+                      <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1 opacity-90 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100">
+                        {isEc && ec?.app && (
+                          <button
+                            type="button"
+                            title="Open in desktop editor"
+                            aria-label={`Open ${item.name} in desktop editor`}
+                            disabled={openingId === item.id}
+                            onClick={() => void quickOpenEditor(item)}
+                            className="rounded-md p-1.5 text-violet-400 hover:bg-violet-500/15 hover:text-violet-300"
+                          >
+                            {openingId === item.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          title="Open in desktop editor"
-                          aria-label={`Open ${item.name} in desktop editor`}
-                          disabled={openingId === item.id}
-                          onClick={() => void quickOpenEditor(item)}
-                          className="rounded-md p-1.5 text-violet-400 hover:bg-violet-500/15 hover:text-violet-300"
+                          aria-label={`Rename ${item.name}`}
+                          onClick={() => void renameItem(item)}
+                          className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"
                         >
-                          {openingId === item.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
+                          <Pencil className="h-3.5 w-3.5" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        aria-label={`Rename ${item.name}`}
-                        onClick={() => void renameItem(item)}
-                        className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete ${item.name}`}
-                        onClick={() => void removeItem(item)}
-                        className="rounded-md p-1.5 text-muted-foreground hover:bg-red-500/15 hover:text-red-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+                        <button
+                          type="button"
+                          aria-label={`Delete ${item.name}`}
+                          onClick={() => void removeItem(item)}
+                          className="rounded-md p-1.5 text-muted-foreground hover:bg-red-500/15 hover:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

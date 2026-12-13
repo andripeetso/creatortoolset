@@ -64,7 +64,7 @@ const PAGE = 30;
  * tap a post to watch it with its caption, numbers and idea. `known` is off until the posts have been read once
  * (a first visit, nothing saved yet): no count and no "nothing saved" then, since neither is known.
  */
-export function MobileAnalyzerLibrary({ posts, known, onChanged }: { posts: InstagramPost[]; known: boolean; onChanged?: () => void }) {
+export function MobileAnalyzerLibrary({ posts, known, onChanged, editable }: { posts: InstagramPost[]; known: boolean; onChanged: () => void; editable: boolean }) {
   const [shelf, setShelf] = useState<ShelfFilter | "due">("all");
   const [q, setQ] = useState("");
   const [limit, setLimit] = useState(PAGE);
@@ -80,6 +80,7 @@ export function MobileAnalyzerLibrary({ posts, known, onChanged }: { posts: Inst
 
   /** Run the posts again, one request each; the server queues them. */
   const run = async (list: InstagramPost[]) => {
+    if (!editable) return;
     setRunError("");
     setRunning((cur) => new Set([...cur, ...list.map((p) => p.id)]));
     for (const p of list) {
@@ -91,13 +92,13 @@ export function MobileAnalyzerLibrary({ posts, known, onChanged }: { posts: Inst
       }
     }
     setRunning(new Set());
-    onChanged?.();
+    onChanged();
   };
 
   return (
     <div>
       <p className="mb-2 text-xs text-zinc-500">In the Content Analyzer{known ? ` · ${posts.length}` : ""}</p>
-      {due.length > 0 && (
+      {editable && due.length > 0 && (
         <div className="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[13px] text-amber-200">
           <TriangleAlert className="h-4 w-4 shrink-0" />
           <span className="min-w-0 flex-1">
@@ -162,7 +163,7 @@ export function MobileAnalyzerLibrary({ posts, known, onChanged }: { posts: Inst
                 post={post}
                 running={running.has(post.id)}
                 onOpen={() => setOpenId(post.id)}
-                onRun={() => void run([post])}
+                onRun={editable ? () => void run([post]) : undefined}
               />
             </li>
           ))}
@@ -178,7 +179,7 @@ export function MobileAnalyzerLibrary({ posts, known, onChanged }: { posts: Inst
         </button>
       )}
       {open && (
-        <PostSheet post={open} running={running.has(open.id)} onRun={() => void run([open])} onClose={() => setOpenId(null)} />
+        <PostSheet post={open} running={running.has(open.id)} onRun={editable ? () => void run([open]) : undefined} onClose={() => setOpenId(null)} />
       )}
     </div>
   );
@@ -198,7 +199,7 @@ function RunButton({ running, onRun, label = "Run again" }: { running: boolean; 
   );
 }
 
-function PostRow({ post, running, onOpen, onRun }: { post: InstagramPost; running: boolean; onOpen: () => void; onRun: () => void }) {
+function PostRow({ post, running, onOpen, onRun }: { post: InstagramPost; running: boolean; onOpen: () => void; onRun?: () => void }) {
   const thumb = post.slides[0] ? thumbUrl(post.id, 0) : "";
   const handle = post.creator?.username;
   const health = postHealth(post);
@@ -230,12 +231,12 @@ function PostRow({ post, running, onOpen, onRun }: { post: InstagramPost; runnin
         </p>
       </div>
     </button>
-    {needsRun(health) && <RunButton running={running} onRun={onRun} label={health === "waiting" ? "Analyze" : "Retry"} />}
+    {onRun && needsRun(health) && <RunButton running={running} onRun={onRun} label={health === "waiting" ? "Analyze" : "Retry"} />}
     </div>
   );
 }
 
-function PostSheet({ post, running, onRun, onClose }: { post: InstagramPost; running: boolean; onRun: () => void; onClose: () => void }) {
+function PostSheet({ post, running, onRun, onClose }: { post: InstagramPost; running: boolean; onRun?: () => void; onClose: () => void }) {
   const [index, setIndex] = useState(0);
   const health = postHealth(post);
   const { plays, likes, comments } = post.counts;
@@ -265,7 +266,7 @@ function PostSheet({ post, running, onRun, onClose }: { post: InstagramPost; run
           <div className={`flex items-center gap-2 rounded-xl border border-zinc-800 px-3 py-2 text-[12px] ${HEALTH_TEXT[health]}`}>
             <HealthIcon health={health} />
             <span className="min-w-0 flex-1">{statusLine(post, health)}</span>
-            <RunButton running={running} onRun={onRun} />
+            {onRun && <RunButton running={running} onRun={onRun} />}
           </div>
         )}
         <SlideViewer post={post} index={index} onIndex={setIndex} />

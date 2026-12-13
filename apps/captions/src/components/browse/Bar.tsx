@@ -155,7 +155,7 @@ export function TrashLink({ to, title, drop }: { to: string; title: string; drop
 /** The top bar's New folder (its words on a phone: the icon only). */
 export function NewFolderButton({ onClick, label = "New folder", className }: { onClick: () => void; label?: string; className?: string }) {
   return (
-    <Button size="sm" variant="outline" aria-label={label} onClick={onClick} className={cn("border-zinc-800 bg-transparent max-sm:size-11 max-sm:p-0", className)}>
+    <Button size="sm" variant="outline" aria-label={label} title={label} onClick={onClick} className={cn("border-zinc-800 bg-transparent max-sm:size-11 max-sm:p-0", className)}>
       <FolderPlus /> <span className="hidden sm:inline">{label}</span>
     </Button>
   );

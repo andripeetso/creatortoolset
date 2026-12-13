@@ -518,7 +518,7 @@ export default function ReviewPage() {
               drop={{ enabled: editable, type: DRAG, onItems: trashMany, label: dragId && carried(dragId).length > 1 ? `Move ${carried(dragId).length} videos to trash` : "Move to trash" }}
             />
           )}
-          {!project && !trash && editable && <NewFolderButton label="New project" onClick={() => setAdding({ newProject: true })} />}
+          {!project && !trash && editable && <NewFolderButton className="bar-icon-action" label="New project" onClick={() => setAdding({ newProject: true })} />}
           {project && editable && (
             <ReviewShareButton
               share={project.share}
@@ -532,7 +532,7 @@ export default function ReviewPage() {
             />
           )}
           {!trash && editable && (
-            <Button size="sm" aria-label="Upload" onClick={() => setAdding({})} className="bg-violet-600 text-white hover:bg-violet-500 max-sm:size-11 max-sm:p-0">
+            <Button size="sm" aria-label="Upload" title="Upload" onClick={() => setAdding({})} className="bar-icon-action bg-violet-600 text-white hover:bg-violet-500 max-sm:size-11 max-sm:p-0">
               <UploadCloud /> <span className="hidden sm:inline">Upload</span>
             </Button>
           )}
@@ -618,7 +618,12 @@ export default function ReviewPage() {
         )}
         {trash ? (
           <TrashView editable={editable} onRestored={() => void load()} />
-        ) : shown === null || (projectsList.data === null && !projectsList.error) ? (
+        ) : (assets === null && assetsList.error) || (projectsList.data === null && projectsList.error) ? (
+          <p role="alert" className="mt-16 text-center text-sm text-red-400">
+            Could not load videos
+            <button type="button" className="ml-2 underline" onClick={() => void load()}>Retry</button>
+          </p>
+        ) : shown === null || projectsList.data === null ? (
           view === "list" ? (
             <div aria-hidden="true" className="flex flex-col gap-1.5">
               {[0, 1, 2, 3, 4].map((i) => (
@@ -634,6 +639,8 @@ export default function ReviewPage() {
           <p className="mt-16 text-center text-sm text-zinc-500">
             {rejected ? "No rejected videos" : "No finished videos"}
           </p>
+        ) : !editable && !error && shown.length === 0 && shownProjects.length === 0 ? (
+          <p className="mt-16 text-center text-sm text-zinc-500">{project ? "No videos" : "No videos in progress"}</p>
         ) : editable && shown.length === 0 && uploads.length === 0 && (project || shownProjects.length === 0) ? (
           <button
             onClick={() => setAdding({})}

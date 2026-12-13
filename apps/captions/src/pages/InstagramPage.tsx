@@ -916,7 +916,7 @@ export default function InstagramPage() {
   const editable = canChange(me, "instagram");
   const currentProjectId = useWorkspace((s) => s.currentProjectId);
   // the saved lists show at once and refresh underneath (lib/local-cache); keys carry the project and the filters
-  const { items: accounts, known: accountsKnown, setItems: setAccounts, refresh: loadAccounts } = useCachedList<InstagramAccount>(
+  const { items: accounts, known: accountsKnown, error: accountsError, setItems: setAccounts, refresh: loadAccounts } = useCachedList<InstagramAccount>(
     `instagram/accounts?p=${currentProjectId ?? ""}`,
     () => listAccounts(),
   );
@@ -981,7 +981,7 @@ export default function InstagramPage() {
           },
     [accountFilter, tagFilter, ideaFilter, savedForFilter, sort, libraryView],
   );
-  const { items: posts, known: postsKnown, setItems: setPosts, refresh: loadPosts } = useCachedList<InstagramPost>(
+  const { items: posts, known: postsKnown, error: postsError, setItems: setPosts, refresh: loadPosts } = useCachedList<InstagramPost>(
     `instagram/posts?${JSON.stringify(listQuery())}|p=${currentProjectId ?? ""}`,
     () => listPosts(listQuery()),
   );
@@ -992,17 +992,21 @@ export default function InstagramPage() {
   // answers the page is the full home (an open project never waits on this).
   const seenPostsIn = useRef<string | null | undefined>(undefined);
   if (posts.length) seenPostsIn.current = currentProjectId;
-  const [held, setHeld] = useState<{ project: string | null; any: boolean } | null>(null);
+  const [held, setHeld] = useState<{ project: string | null; any: boolean | null } | null>(null);
   const answered = held?.project === currentProjectId;
   const hasPosts = seenPostsIn.current === currentProjectId || (answered && !!held?.any);
   const started = accounts.length > 0 || hasPosts;
-  const fresh = accountsKnown && postsKnown && !started && answered;
+  const failed = (!postsKnown && postsError) || (!accountsKnown && accountsError) || (answered && held?.any === null);
+  const fresh = accountsKnown && postsKnown && !started && answered && !failed;
   useEffect(() => {
     if (!allowed || !accountsKnown || !postsKnown || hasPosts || answered) return;
     const project = currentProjectId;
-    listPosts({ shelf: "all", projectId: project })
-      .then((all) => setHeld({ project, any: all.length > 0 }))
-      .catch(() => {});
+    let live = true;
+    listPosts({ shelf: "all", projectId: project }).then(
+      (all) => { if (live) setHeld({ project, any: all.length > 0 }); },
+      () => { if (live) setHeld({ project, any: null }); },
+    );
+    return () => { live = false; };
   }, [allowed, accountsKnown, postsKnown, hasPosts, answered, currentProjectId]);
 
   const pinLibraryChrome = useCallback(() => {
@@ -1599,7 +1603,7 @@ export default function InstagramPage() {
                 </div>
               )}
             </div>
-            {needs ? (
+            {editable && needs ? (
               <p className="mt-3 flex items-center gap-2 text-xs text-zinc-400">
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
                 {needs}
@@ -1614,7 +1618,7 @@ export default function InstagramPage() {
             ) : null}
             {showAllAccounts && otherAccounts.length && !fresh ? (
               <div className="mt-3 rounded-xl border border-zinc-800 p-2">
-                {unpulledAccounts.length ? (
+                {editable && unpulledAccounts.length ? (
                   <div className="mb-2 flex flex-wrap items-center gap-2 px-1 pt-1 text-xs">
                     <button
                       type="button"
@@ -1920,6 +1924,13 @@ export default function InstagramPage() {
               )}
               </div>
             </div>
+            ) : failed ? (
+              <p role="alert" className="py-10 text-center text-sm text-red-400">
+                Could not load posts
+                <button type="button" className="ml-2 underline" onClick={() => { setHeld(null); refreshList(); refreshAccounts(); }}>Retry</button>
+              </p>
+            ) : !editable && postsKnown && answered ? (
+              <p className={libraryEmptyClass}>No posts</p>
             ) : null}
             {selected.size > 0 && (
               <div className="pointer-events-none fixed inset-x-0 bottom-[max(1rem,env(safe-area-inset-bottom))] z-40 flex justify-center px-4">

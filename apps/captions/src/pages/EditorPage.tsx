@@ -19,7 +19,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { droppedFiles, isMediaFile } from "@/components/assistant/draft";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { showAssistantNotice, useAssistant } from "@/lib/assistant";
 import { createEdit, createEmpty, deleteEdit, footageTarget, listAnimationStyles, listEdits, listStyles, openOf, patchEdit, restoreEdit, runEdit, timelineOf } from "@/lib/editor";
@@ -291,96 +291,95 @@ function EditorList() {
     };
   }, [tab]);
   // one row above every tab's body, so the tabs stay put when the body under them changes
-  const tabs = (
-    <Tabs value={tab} onValueChange={(t) => setParams(t === "edits" ? {} : { tab: t })} className="px-4 pt-4 sm:px-6">
-      <TabsList>
+  const screen = (bar: ReactNode, body: ReactNode) => (
+    <Tabs value={tab} onValueChange={(t) => setParams(t === "edits" ? {} : { tab: t })} className="min-h-dvh gap-0">
+      {bar}
+      <TabsList aria-label="Editor" className="ml-4 mt-4 sm:ml-6">
         <TabsTrigger value="edits">Edits</TabsTrigger>
         <TabsTrigger value="styles">Editing styles</TabsTrigger>
         <TabsTrigger value="animation">Animation styles</TabsTrigger>
       </TabsList>
+      {["edits", "styles", "animation"].map((value) => (
+        <TabsContent key={value} value={value} className="data-[state=active]:flex data-[state=active]:flex-col">
+          {tab === value && body}
+        </TabsContent>
+      ))}
     </Tabs>
   );
 
   if (tab === "animation") {
-    return (
-      <div className="flex min-h-dvh flex-col">
-        <AppBar tool="Editor">
-          {editable && !!animationList.data?.styles.length && (
-            <Button size="sm" onClick={() => setOpenAnimation("new")}>
-              <Plus className="h-4 w-4" />
-              New animation style
-            </Button>
-          )}
-        </AppBar>
-        {tabs}
-        <main className="flex w-full flex-1 flex-col gap-3 px-4 pb-4 pt-3 sm:px-6">
-          {animationList.data && <AnimationStyles styles={animationList.data.styles} open={openAnimation} onOpen={setOpenAnimation} onChanged={animationList.refresh} onChat={chat ? () => styleChat("animation") : undefined} editable={editable} />}
-          {!animationList.data && animationList.error && <p className="text-sm text-red-400">{animationList.error}</p>}
-        </main>
-      </div>
-    );
-  }
+    return screen(
+    <AppBar tool="Editor">
+      {editable && !!animationList.data?.styles.length && (
+        <Button size="sm" onClick={() => setOpenAnimation("new")}>
+          <Plus className="h-4 w-4" />
+          New animation style
+        </Button>
+      )}
+    </AppBar>,
+    <main className="flex w-full flex-1 flex-col gap-3 px-4 pb-4 pt-3 sm:px-6">
+      {animationList.data && <AnimationStyles styles={animationList.data.styles} open={openAnimation} onOpen={setOpenAnimation} onChanged={animationList.refresh} onChat={chat ? () => styleChat("animation") : undefined} editable={editable} />}
+      {!animationList.data && animationList.error && <p className="text-sm text-red-400">{animationList.error}</p>}
+    </main>,
+  );
+}
 
-  // only one tab is drawn at a time: the styles tab has its own bar button and nothing of the edits list
-  if (tab === "styles") {
-    return (
-      <div className="flex min-h-dvh flex-col">
-        <AppBar tool="Editor">
-          {editable && <SuggestButton onMade={(p) => void styleList.refresh().then(() => setOpenProposal(p))} onVideo={chat ? () => styleChat("suggest") : undefined} />}
-          {editable && !!styleList.data?.styles.length && (
-            <Button size="sm" onClick={() => setOpenStyle("new")}>
-              <Plus className="h-4 w-4" />
-              New editing style
-            </Button>
-          )}
-        </AppBar>
-        {tabs}
-        <main className="flex w-full flex-1 flex-col gap-3 px-4 pb-4 pt-3 sm:px-6">
-          {styleList.data && (
-            <EditingStyles
-              styles={styleList.data.styles}
-              open={openStyle}
-              onOpen={setOpenStyle}
-              onChanged={styleList.refresh}
-              onChat={chat ? () => styleChat("editing") : undefined}
-              defaultId={styleList.data.default ?? null}
-              proposals={styleList.data.proposals}
-              proposal={openProposal}
-              onProposal={setOpenProposal}
-              editable={editable}
-            />
-          )}
-          {!styleList.data && styleList.error && <p className="text-sm text-red-400">{styleList.error}</p>}
-        </main>
-      </div>
-    );
-  }
+// only one tab is drawn at a time: the styles tab has its own bar button and nothing of the edits list
+if (tab === "styles") {
+  return screen(
+    <AppBar tool="Editor">
+      {editable && <SuggestButton onMade={(p) => void styleList.refresh().then(() => setOpenProposal(p))} onVideo={chat ? () => styleChat("suggest") : undefined} />}
+      {editable && !!styleList.data?.styles.length && (
+        <Button size="sm" onClick={() => setOpenStyle("new")}>
+          <Plus className="h-4 w-4" />
+          New editing style
+        </Button>
+      )}
+    </AppBar>,
+    <main className="flex w-full flex-1 flex-col gap-3 px-4 pb-4 pt-3 sm:px-6">
+      {styleList.data && (
+        <EditingStyles
+          styles={styleList.data.styles}
+          open={openStyle}
+          onOpen={setOpenStyle}
+          onChanged={styleList.refresh}
+          onChat={chat ? () => styleChat("editing") : undefined}
+          defaultId={styleList.data.default ?? null}
+          proposals={styleList.data.proposals}
+          proposal={openProposal}
+          onProposal={setOpenProposal}
+          editable={editable}
+        />
+      )}
+      {!styleList.data && styleList.error && <p className="text-sm text-red-400">{styleList.error}</p>}
+    </main>,
+  );
+}
 
-  if (trash) {
-    return (
-      <div className="flex min-h-dvh flex-col">
-        <AppBar tool="Editor" to="/editor" trail="Trash" workspace />
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:px-6">
-          <EditorTrashView projectId={project} editable={editable} onChanged={() => void list.refresh()} />
-        </main>
-      </div>
-    );
-  }
-
-  const sidebar = <ToolFolderSidebar state={folders} top="All edits" />;
+if (trash) {
   return (
     <div className="flex min-h-dvh flex-col">
-      <AppBar tool="Editor" workspace>
-        {editable && (
-          <Button size="sm" variant="outline" onClick={() => setCleanupOpen(true)}>
-            <Trash2 className="h-4 w-4" />
-            Clean up
-          </Button>
-        )}
-        <TrashLink to="/editor?trash=1" title="Trash" />
-        {editable && <EditorDefaultsButton slots={["grade"]} />}
-      </AppBar>
-      {tabs}
+      <AppBar tool="Editor" to="/editor" trail="Trash" workspace />
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:px-6">
+        <EditorTrashView projectId={project} editable={editable} onChanged={() => void list.refresh()} />
+      </main>
+    </div>
+  );
+}
+
+const sidebar = <ToolFolderSidebar state={folders} top="All edits" />;
+return screen(
+    <AppBar tool="Editor" workspace>
+      {editable && (
+        <Button size="sm" variant="outline" onClick={() => setCleanupOpen(true)}>
+          <Trash2 className="h-4 w-4" />
+          Clean up
+        </Button>
+      )}
+      <TrashLink to="/editor?trash=1" title="Trash" />
+      {editable && <EditorDefaultsButton slots={["grade"]} />}
+    </AppBar>,
+    <>
       <div className="flex w-full flex-1">
         {/* stays put while the list scrolls, with its own scroll (the Media Library's sidebar) */}
         {anything && (
@@ -390,6 +389,9 @@ function EditorList() {
         )}
         <main className={cn("flex min-w-0 flex-1 flex-col gap-3 px-4 pb-4 pt-3 sm:px-6", over && anything && "rounded-xl bg-violet-500/10")}>
           {edits === null && !error && <GridFrame size="small" count={4} />}
+          {!editable && edits && !find.trim() && !by && !shown.length && !folders.folders.length && (
+            <p className="py-16 text-center text-sm text-zinc-500">No edits</p>
+          )}
           {editable && edits?.length === 0 && !anything && (
             <div className={cn("flex flex-col items-center gap-3 rounded-xl border border-dashed py-16 text-center transition-colors", over ? "border-violet-500 bg-violet-500/10" : "border-zinc-500/30")}>
               <Clapperboard className="h-6 w-6 text-zinc-500" aria-hidden="true" />
@@ -451,7 +453,7 @@ function EditorList() {
             </BrowseBar>
           )}
           <FolderTrail state={folders} top="All edits" />
-          {find.trim() && shown.length === 0 && folders.folders.length === 0 && <p className="py-16 text-center text-sm text-zinc-500">No matches</p>}
+          {(find.trim() || by) && shown.length === 0 && folders.folders.length === 0 && <p className="py-16 text-center text-sm text-zinc-500">No matches</p>}
           {(shown.length > 0 || folders.folders.length > 0) && view === "grid" && (
             <FolderGrid size="small">
               <ToolFolderCards state={folders} pictureOf={firstPicture} open={projectUrl} metaOf={(f) => projectMeta(f.id)} />
@@ -508,7 +510,7 @@ function EditorList() {
       </div>
       <NewEditSheet open={creating} onClose={() => setCreating(false)} start={start} styles={styleList.data} onStyles={styleList.refresh} dropped={dropped} />
       {editable && <CleanupDialog open={cleanupOpen} onOpenChange={setCleanupOpen} projectId={project} onChanged={() => void list.refresh()} />}
-    </div>
+    </>,
   );
 }
 

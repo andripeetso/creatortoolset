@@ -106,6 +106,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     applyWorkspace(readCached<Workspace>(me(), WORKSPACE_KEY), asked !== switches);
   },
   select: async (id) => {
+    // A plain browser can browse workspaces without writing the account's default.
+    if (useAuth.getState().me?.viewOnly) return get().view(id);
     // the switch shows at once and the server is told after: on a busy server the click used to look dead for seconds
     const before = get().currentProjectId;
     const asked = ++switches;
@@ -244,8 +246,17 @@ export function shadesOf(hex: string): Record<(typeof SHADES)[number], string> {
  */
 export function customTintCss(hex: string): string {
   const s = shadesOf(hex);
+  // Keep the first shade with at least 4.5:1 contrast against a white label.
+  const fill = [s[600], s[700], s[800], s[900]].find((rgb) => {
+    const [r, g, b] = rgb.split(" ").map((v) => {
+      const c = Number(v) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 1.05 / (0.2126 * r! + 0.7152 * g! + 0.0722 * b! + 0.05) >= 4.5;
+  });
   const vars = (dark: boolean) =>
     [
+      `--action-fill:${fill ?? s[950]}`,
       ...SHADES.map((n) => `--violet-${n}:${s[n]}`),
       ...([50, 100, 200, 300, 400] as const).map((n) => `--t-violet-${n}:${s[dark ? n : MIRROR[n]]}`),
       ...([800, 900, 950] as const).map((n) => `--s-violet-${n}:${s[dark ? n : MIRROR[n]]}`),

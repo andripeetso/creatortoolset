@@ -25,7 +25,7 @@ html.mac-app [data-titlebar]:not(:has([data-page-title]:empty)) [data-home-link]
   width: 1.875rem;
   color: hsl(var(--muted-foreground));
 }
-html.mac-app [data-titlebar]:not(:has([data-page-title]:empty)) [data-home-link] > span { display: none; }
+html.mac-app [data-titlebar]:not(:has([data-page-title]:empty)) [data-home-link] > :not(.lucide-house) { display: none; }
 html.mac-app [data-titlebar]:not(:has([data-page-title]:empty)) [data-home-link] > .lucide-house { display: block; }
 html.mac-app [data-history-arrows] { gap: 0; }
 html.mac-app [data-page-title]:not(:empty) {
@@ -133,6 +133,19 @@ html.mac-app[data-chat-mode] main [data-bar-actions] { max-width: 100%; flex-wra
   html.mac-app [data-bar-actions] { gap: .25rem; }
   html.mac-app [data-bar-account] { gap: .125rem; }
   html.mac-app [data-bar-account] [role="status"] { max-width: 5rem; }
+}
+
+/* In a narrow pane, let the actions wrap before the tool switcher disappears. */
+@container titlebar (max-width: 40rem) {
+  html.mac-app [data-page-title]:not(:empty) { min-width: 6rem; flex-basis: 6rem; }
+  html.mac-app [data-page-title]:has([data-bar-trail]) { flex-basis: 12rem; }
+  html.mac-app [data-bar-actions] { flex-wrap: wrap; max-width: 100%; }
+  html.mac-app [data-bar-actions] .bar-icon-action { width: 2rem; padding-inline: 0; }
+  html.mac-app [data-bar-actions] .bar-icon-action > span { display: none; }
+}
+html.mac-app[data-pane~="lt-md"] main [data-appbar] {
+  height: auto;
+  flex-wrap: wrap;
 }
 
 /* The same menu frame and selection treatment for mouse and keyboard navigation.

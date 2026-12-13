@@ -175,7 +175,7 @@ const pageWidth = () => document.documentElement.clientWidth || window.innerWidt
  * For the one component that draws the chats (AssistantDock): the layout for this window, kept on <html> while `active`
  * (data-chat-mode, --chat-w, data-pane) so the page and its breakpoints follow, and `shown` in the store for the screens.
  */
-export function useChatModeLayout(active: boolean): ChatLayout {
+export function useChatModeLayout(active: boolean, dockWidth = 0): ChatLayout {
   const w = useChatMode((s) => s.w);
   const page = useChatMode((s) => s.page);
   const bare = useChatMode((s) => s.bare);
@@ -191,8 +191,12 @@ export function useChatModeLayout(active: boolean): ChatLayout {
   const layout = chatLayout({ w: drag || w, page, bare, lw }, win, need);
   // before the browser draws: a switch is one picture of the old screen and one of the new (washTo)
   useLayoutEffect(() => {
-    if (!active) return;
     const root = document.documentElement;
+    if (!active) {
+      if (!dockWidth) return;
+      root.dataset.pane = paneBelow(win - dockWidth);
+      return () => { delete root.dataset.pane; };
+    }
     root.dataset.chatMode = layout.full ? "full" : "";
     // a page that is not drawn is not heard either
     if (layout.full) for (const m of document.querySelectorAll<HTMLMediaElement>("main video, main audio")) m.pause();
@@ -209,7 +213,7 @@ export function useChatModeLayout(active: boolean): ChatLayout {
       root.style.removeProperty("--chat-w");
       useChatMode.setState({ shown: false, pane: null });
     };
-  }, [active, layout.chat, layout.full, layout.list, win]);
+  }, [active, dockWidth, layout.chat, layout.full, layout.list, win]);
   return layout;
 }
 

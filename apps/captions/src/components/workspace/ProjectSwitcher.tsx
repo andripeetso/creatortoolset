@@ -1,5 +1,6 @@
 import { Link } from "react-router";
 import { Check, ChevronDown, PanelsTopLeft, Plus } from "lucide-react";
+import { useMe } from "@/lib/auth";
 import { isPhoneHub } from "@/lib/mobile";
 import { currentProject, PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
 import {
@@ -18,11 +19,12 @@ import {
 export function ProjectSwitcher() {
   const currentProjectId = useWorkspace((s) => s.currentProjectId);
   const projects = useWorkspace((s) => s.projects);
+  const viewOnly = useMe()?.viewOnly;
   const loaded = useWorkspace((s) => s.loaded);
   const select = useWorkspace((s) => s.select);
   const project = useWorkspace(currentProject);
 
-  if (!loaded) return null;
+  if (!loaded || (viewOnly && !projects.length)) return null;
 
   return (
     <DropdownMenu>
@@ -61,19 +63,21 @@ export function ProjectSwitcher() {
             </DropdownMenuItem>
           ))
         )}
-        <DropdownMenuSeparator />
+        {!viewOnly && <DropdownMenuSeparator />}
         {/* start a new one from here: it opens the form, and a new project is the one picked. Not on a phone, where
             projects are made on the computer */}
-        {projects.length > 0 && !isPhoneHub() && (
+        {!viewOnly && projects.length > 0 && !isPhoneHub() && (
           <DropdownMenuItem asChild>
             <Link to="/projects?add=1">
               <Plus className="size-3.5" /> New workspace…
             </Link>
           </DropdownMenuItem>
         )}
-        <DropdownMenuItem asChild>
-          <Link to="/projects">Manage workspaces…</Link>
-        </DropdownMenuItem>
+        {!viewOnly && (
+          <DropdownMenuItem asChild>
+            <Link to="/projects">Manage workspaces…</Link>
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

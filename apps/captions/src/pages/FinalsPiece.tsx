@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
-import { canUse, useMe } from "@/lib/auth";
+import { canChange, canUse, useMe } from "@/lib/auth";
 import {
   AlertCircle,
   ArrowDown,
@@ -832,11 +832,11 @@ export function PieceEditor({
 
         <div className="flex min-w-0 flex-col gap-5 p-4 sm:p-5">
           {error && <p className="text-sm text-red-500">{error}</p>}
-          {readOnly && <p className="text-sm text-zinc-500">Read only: some versions in this piece are not visible to this account.</p>}
+          {readOnly && <p className="text-sm text-zinc-500">{piece.writable === false ? "Read only: some versions in this piece are not visible to this account." : "Read only"}</p>}
 
           <div className="flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate text-xs text-zinc-500">
-              {piece.items.length === 0 ? `No ${noun}s — drop files here to upload` : many ? (kind === "carousel" ? "Slides" : "Versions") : !readOnly ? `Drop files anywhere to upload more ${noun}s` : ""}
+              {piece.items.length === 0 ? (readOnly ? `No ${noun}s` : `No ${noun}s — drop files here to upload`) : many ? (kind === "carousel" ? "Slides" : "Versions") : !readOnly ? `Drop files anywhere to upload more ${noun}s` : ""}
             </span>
             <input
               ref={swapFile}
@@ -863,9 +863,9 @@ export function PieceEditor({
                 e.target.value = "";
               }}
             />
-            <Button size="sm" variant="outline" disabled={locked} onClick={() => files.current?.click()}>
+            {!readOnly && <Button size="sm" variant="outline" disabled={locked} onClick={() => files.current?.click()}>
               <Upload className="h-4 w-4" /> Upload {noun}s
-            </Button>
+            </Button>}
           </div>
 
           {uploadQueue.length > 0 && (
@@ -1578,7 +1578,7 @@ export default function FinalsPiecePage() {
             piece={piece}
             cards={cards}
             loadOthers={loadOthers}
-            readOnly={!piece.writable}
+            readOnly={!canChange(me, "media") || !!library.readOnly || !piece.writable}
             onPiece={(next) => setFound({ library, piece: { ...next, writable: piece.writable } })}
             onGone={close}
             onReload={reload}

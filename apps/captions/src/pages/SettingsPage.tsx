@@ -312,7 +312,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                 {navBlocks(navList).map((block, bi) => (
                   <div key={bi} className={cn("flex flex-col gap-0.5", bi > 0 && "mt-4")}>
                     {block.heading && (
-                      <span className={cn("px-2.5 pb-1 text-xs font-medium text-sidebar-foreground/60", !railOpen && "max-md:hidden")}>{block.heading}</span>
+                      <span className={cn("px-2.5 pb-1 text-xs font-medium text-sidebar-foreground/80", !railOpen && "max-md:hidden")}>{block.heading}</span>
                     )}
                     {block.items.map((s) => {
                       const SectionIcon = s.icon;

@@ -12,7 +12,8 @@ import { FolderTrail, MoveToMenu, ToolFolderCards, ToolFolderRows } from "@/comp
 import { byName, matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
 import { DesignThumb } from "@/components/design/DesignThumb";
 import { Button } from "@/components/ui/button";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { EmptyCollection } from "@/components/EmptyCollection";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showAssistantNotice, useAssistant } from "@/lib/assistant";
 import { addPicture, createDesign, deleteDesign, isPicture, listDesigns, pictureFrames, pictureSize, saveDesign } from "@/lib/designs";
 import { confirmDialog } from "@/lib/dialogs";
@@ -81,6 +82,7 @@ export default function DesignsPage() {
     return () => void (live = false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wanted]);
+  const [creating, setCreating] = useState(false);
   const [designs, setDesigns] = useState<DesignListed[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useBrowseView("design");
@@ -127,14 +129,19 @@ export default function DesignsPage() {
   };
 
   const start = async () => {
+    if (!editable || creating) return;
+    setCreating(true);
     try {
       // an empty canvas: no frame yet (the size is only what a frame made by a click starts as)
       const d = await createDesign({ format: "portrait", blank: true, pages: 0, name: "Untitled design", project: useWorkspace.getState().currentProjectId ?? undefined });
+      if (workspace !== currentWorkspace()) return;
       // made with a folder open: it is in that folder
       if (folders.open) await folders.move([d.id], folders.open, false).catch(() => {});
-      navigate(`/design/${d.id}`);
+      if (workspace === currentWorkspace()) navigate(`/design/${d.id}`);
     } catch (e) {
-      setError(message(e));
+      if (workspace === currentWorkspace()) setError(message(e));
+    } finally {
+      setCreating(false);
     }
   };
   /** Pictures dropped on the page: a new canvas named after the first, a frame for each (the picture's size, the picture filling it), opened. */
@@ -165,6 +172,11 @@ export default function DesignsPage() {
     if (yes) await deleteDesign(d.id).then(load, (e) => setError(message(e)));
   };
   /** A design's own buttons: move it to a folder, rename it, delete it. `on`: the classes of one button. */
+  const newDesign = editable && (
+    <Button size="sm" disabled={creating} onClick={() => void start()}>
+      <Plus className="h-4 w-4" /> New design
+    </Button>
+  );
   const actions = (d: DesignListed, on: string, danger: string) => !editable ? null : (
     <>
       <MoveToMenu state={folders} id={d.id} className={on} />
@@ -207,105 +219,99 @@ export default function DesignsPage() {
         ) : (
           <>
             {editable && !!designs?.length && <NewFolderButton onClick={() => void folders.newFolder()} />}
-            {editable && <Button size="sm" onClick={() => void start()}>
-              <Plus className="h-4 w-4" />
-              New design
-            </Button>}
+            {!!designs?.length && newDesign}
           </>
         )}
       </AppBar>
-      <div className="mx-auto w-full max-w-6xl flex-1 px-4 pb-10 sm:px-6">
+      <Tabs value={tab} onValueChange={(t) => setParams(t === "styles" ? { tab: t } : {})} className="mx-auto w-full max-w-6xl flex-1 gap-0 px-4 pb-10 sm:px-6">
         <ToolIntro icon={PenTool} title="Designer" line="Carousels, covers and thumbnails, designed in layers you can edit" />
-        <Tabs value={tab} onValueChange={(t) => setParams(t === "styles" ? { tab: t } : {})} className="mb-4">
-          <TabsList>
-            <TabsTrigger value="canvases">Designs</TabsTrigger>
-            <TabsTrigger value="styles">Carousel styles</TabsTrigger>
-          </TabsList>
-        </Tabs>
+        <TabsList aria-label="Designer" className="mb-4">
+          <TabsTrigger value="canvases">Designs</TabsTrigger>
+          <TabsTrigger value="styles">Carousel styles</TabsTrigger>
+        </TabsList>
         {error && <p className="mb-4 text-sm text-red-400">{error}</p>}
-        {tab === "styles" ? (
-          <>
-            {styles.data && <AnimationStyles kind="carousel" styles={styles.data.styles} open={openStyle} onOpen={setOpenStyle} onChanged={styles.refresh} onChat={chat ? carouselChat : undefined} editable={editable} />}
-            {!styles.data && styles.error && <p className="text-sm text-red-400">{styles.error}</p>}
-          </>
-        ) : designs?.length === 0 ? (
-          <p className="py-16 text-center text-sm text-zinc-500">
-            No designs
-          </p>
-        ) : (
-          designs && (
-            <>
-              <FolderTrail state={folders} top="Designs" />
-              <BrowseBar
-                search={{ value: find, onChange: setFind, placeholder: "Search designs (⌘K)" }}
-                sort={{
-                  value: sort,
-                  onChange: (v) => {
-                    setSort(v);
-                    persistSort(SORT_KEY, v);
-                  },
-                  label: "Sort designs",
-                  options: [
-                    { id: "recent", label: "Recent" },
-                    { id: "name", label: "Name" },
-                  ],
-                }}
-                view={{ value: view, onChange: setView }}
-              />
-              {find.trim() && listed.length === 0 && folders.folders.length === 0 && <p className="py-10 text-center text-sm text-zinc-500">No matches</p>}
-              {!find.trim() && folders.open && listed.length === 0 && folders.folders.length === 0 && <p className="py-10 text-center text-sm text-zinc-500">No designs</p>}
-              {view === "grid" ? (
-                <FolderGrid size="small">
-                  <ToolFolderCards state={folders} pictureOf={() => undefined} aspect="square" />
-                  {listed.map((d) => (
-                    <div key={d.id} data-design={d.id} className="group relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-violet-500/60">
-                      <Link to={`/design/${d.id}`} aria-label={`Open ${d.name}`} {...folders.drag(d.id)} className="block w-full text-left">
-                        <div className="relative flex aspect-square items-center justify-center overflow-hidden bg-zinc-950 p-4">
-                          <PenTool className="absolute inset-0 m-auto h-8 w-8 text-zinc-700" />
-                          <div className="relative flex h-full w-full items-center justify-center">
-                            <DesignThumb id={d.id} stamp={d.updatedAt} width={d.width} height={d.height} tile={TILE} />
+        <TabsContent value="styles">
+          {styles.data && <AnimationStyles kind="carousel" styles={styles.data.styles} open={openStyle} onOpen={setOpenStyle} onChanged={styles.refresh} onChat={chat ? carouselChat : undefined} editable={editable} />}
+          {!styles.data && styles.error && <p className="text-sm text-red-400">{styles.error}</p>}
+        </TabsContent>
+        <TabsContent value="canvases">
+          {designs?.length === 0 ? (
+            <EmptyCollection icon={PenTool} label="No designs">{newDesign}</EmptyCollection>
+          ) : (
+            designs && (
+              <>
+                <FolderTrail state={folders} top="Designs" />
+                <BrowseBar
+                  search={{ value: find, onChange: setFind, placeholder: "Search designs (⌘K)" }}
+                  sort={{
+                    value: sort,
+                    onChange: (v) => {
+                      setSort(v);
+                      persistSort(SORT_KEY, v);
+                    },
+                    label: "Sort designs",
+                    options: [
+                      { id: "recent", label: "Recent" },
+                      { id: "name", label: "Name" },
+                    ],
+                  }}
+                  view={{ value: view, onChange: setView }}
+                />
+                {find.trim() && listed.length === 0 && folders.folders.length === 0 && <p className="py-10 text-center text-sm text-zinc-500">No matches</p>}
+                {!find.trim() && folders.open && listed.length === 0 && folders.folders.length === 0 && <p className="py-10 text-center text-sm text-zinc-500">No designs</p>}
+                {view === "grid" ? (
+                  <FolderGrid size="small">
+                    <ToolFolderCards state={folders} pictureOf={() => undefined} aspect="square" />
+                    {listed.map((d) => (
+                      <div key={d.id} data-design={d.id} className="group relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-violet-500/60">
+                        <Link to={`/design/${d.id}`} aria-label={`Open ${d.name}`} {...folders.drag(d.id)} className="block w-full text-left">
+                          <div className="relative flex aspect-square items-center justify-center overflow-hidden bg-zinc-950 p-4">
+                            <PenTool className="absolute inset-0 m-auto h-8 w-8 text-zinc-700" />
+                            <div className="relative flex h-full w-full items-center justify-center">
+                              <DesignThumb id={d.id} stamp={d.updatedAt} width={d.width} height={d.height} tile={TILE} />
+                            </div>
                           </div>
-                        </div>
-                        <div className="px-3.5 py-3">
-                          <p className="truncate text-sm font-medium text-zinc-100">{d.name}</p>
-                          <p className="mt-1 truncate text-xs text-zinc-500">
-                            {framesOf(d)} · {timeAgo(d.updatedAt)}
-                          </p>
-                        </div>
-                      </Link>
-                      {connection(d, "-mt-2 truncate px-3.5 pb-3 text-xs text-zinc-500")}
-                      <div className="absolute right-1.5 top-1.5 flex gap-1 rounded-md bg-black/60 p-0.5 text-white opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-                        {actions(d, "rounded p-1 hover:bg-white/20", "rounded p-1 hover:bg-red-600")}
-                      </div>
-                    </div>
-                  ))}
-                </FolderGrid>
-              ) : (
-                <div className="flex flex-col gap-1.5">
-                  <ToolFolderRows state={folders} />
-                  {listed.map((d) => (
-                    <div key={d.id} data-design={d.id} {...folders.drag(d.id)}>
-                      <ListRow>
-                        <RowLink to={`/design/${d.id}`}>
-                          <PenTool className="h-4 w-4 shrink-0 text-zinc-500" />
-                          <span className="min-w-0 flex-1 truncate text-sm text-zinc-100">{d.name}</span>
-                        </RowLink>
-                        {connection(d, "hidden min-w-0 max-w-[40%] shrink truncate text-[11px] text-zinc-500 sm:block")}
-                        <Link to={`/design/${d.id}`} tabIndex={-1} className="shrink-0 text-[11px] tabular-nums text-zinc-500">
-                          {framesOf(d)} · {timeAgo(d.updatedAt)}
+                          <div className="px-3.5 py-3">
+                            <p className="truncate text-sm font-medium text-zinc-100">{d.name}</p>
+                            <p className="mt-1 truncate text-xs text-zinc-500">
+                              {framesOf(d)} · {timeAgo(d.updatedAt)}
+                            </p>
+                          </div>
                         </Link>
-                        <span className="flex shrink-0 gap-0.5 text-zinc-600 opacity-0 focus-within:opacity-100 group-hover:opacity-100">
-                          {actions(d, "rounded p-1.5 hover:bg-zinc-800 hover:text-zinc-200", "rounded p-1.5 hover:bg-zinc-800 hover:text-red-400")}
-                        </span>
-                      </ListRow>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )
-        )}
-      </div>
+                        {connection(d, "-mt-2 truncate px-3.5 pb-3 text-xs text-zinc-500")}
+                        <div className="absolute right-1.5 top-1.5 flex gap-1 rounded-md bg-black/60 p-0.5 text-white opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                          {actions(d, "rounded p-1 hover:bg-white/20", "rounded p-1 hover:bg-red-600")}
+                        </div>
+                      </div>
+                    ))}
+                  </FolderGrid>
+                ) : (
+                  <div className="flex flex-col gap-1.5">
+                    <ToolFolderRows state={folders} />
+                    {listed.map((d) => (
+                      <div key={d.id} data-design={d.id} {...folders.drag(d.id)}>
+                        <ListRow>
+                          <RowLink to={`/design/${d.id}`}>
+                            <PenTool className="h-4 w-4 shrink-0 text-zinc-500" />
+                            <span className="min-w-0 flex-1 truncate text-sm text-zinc-100">{d.name}</span>
+                          </RowLink>
+                          {connection(d, "hidden min-w-0 max-w-[40%] shrink truncate text-[11px] text-zinc-500 sm:block")}
+                          <Link to={`/design/${d.id}`} tabIndex={-1} className="shrink-0 text-[11px] tabular-nums text-zinc-500">
+                            {framesOf(d)} · {timeAgo(d.updatedAt)}
+                          </Link>
+                          <span className="flex shrink-0 gap-0.5 text-zinc-600 opacity-0 focus-within:opacity-100 group-hover:opacity-100">
+                            {actions(d, "rounded p-1.5 hover:bg-zinc-800 hover:text-zinc-200", "rounded p-1.5 hover:bg-zinc-800 hover:text-red-400")}
+                          </span>
+                        </ListRow>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

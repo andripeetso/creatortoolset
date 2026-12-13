@@ -2,6 +2,14 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Solid actions share a fill that supports white text. Keep the contrast on hover. */
+.bg-violet-600.text-white {
+  background-color: rgb(var(--action-fill, var(--violet-600)));
+}
+.bg-violet-600.text-white.hover\:bg-violet-500:hover {
+  background-color: color-mix(in srgb, rgb(var(--action-fill, var(--violet-600))) 88%, black);
+}
+
 /* Controls aren't text: like a native app, Cmd+A or a drag selects only what's worth copying (replies, scripts,
    transcripts), never buttons, links, tiles or headers. Zero specificity, so `select-text` (links in a reply) and
    anything editable win. */
@@ -560,6 +568,14 @@ html:not(.dark) [data-nle] ::-webkit-scrollbar-thumb { background: #3f3f46; }
 }
 .stop-box { display: none; }
 .home-hub .stop-row:has(.stop-box[data-open]) { --stop: 1; }
+/* Make has three tiles. Keep the tap areas and give up decorative arrows first. */
+@container hub (max-width: 419px) {
+  .home-tiles { gap: 0; flex-wrap: wrap; justify-content: space-evenly; }
+  .home-tiles .intro-chev { display: none; }
+}
+@container hub (min-width: 880px) and (max-width: 1039.98px) {
+  .home-hub .intro-link { width: 4rem; }
+}
 @container hub (min-width: 1192px) {
   .home-hub .stop-row { transition: --stop 420ms cubic-bezier(0.22, 1, 0.36, 1); }
   .home-hub .stop-count { display: none; }

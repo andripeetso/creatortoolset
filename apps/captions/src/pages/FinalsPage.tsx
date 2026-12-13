@@ -16,6 +16,7 @@ import { ClipShare } from "./library/ClipShare";
 import { PostingForm } from "./FinalsPiece";
 import { FinalsUploadDialog } from "./FinalsUploadDialog";
 import { PLATFORMS } from "@contracts/connectors";
+import { canChange, useMe } from "@/lib/auth";
 import { undoable } from "@/lib/undo";
 import { PIECE_KINDS, type AssetCard, type Collection, type LibrarySummary, type Piece, type PieceKind } from "@contracts/library";
 import { LibraryFacetBar } from "@/components/LibraryFacetBar";
@@ -141,8 +142,8 @@ export function FinalsView({
   onFacets: (next: Record<string, string[]>) => void;
   /** Workshop sessions linked to pieces, by piece id: the Ready to post badge and the post description */
   workshop?: Record<string, WorkshopFinal>;
-  /** a piece's right-click menu; none in a Media Library this account only looks at */
-  actions?: PieceActions;
+  /** A viewer can still open and download a piece. */
+  actions?: PieceMenuActions;
 }) {
   const [kind, setKind] = useState<FinalsKind | null>(null);
   const [view, setView] = useBrowseView("finals");
@@ -276,6 +277,8 @@ export interface PieceActions {
   onTrash: (piece: Piece) => void;
 }
 
+type PieceMenuActions = PieceActions | Pick<PieceActions, "onDownload">;
+
 /** One shared right-click menu for the grid and list, mounted only while open. */
 function PiecePointMenu({
   piece,
@@ -287,7 +290,7 @@ function PiecePointMenu({
   piece: Piece;
   at: { x: number; y: number };
   into: Piece[];
-  actions: PieceActions;
+  actions: PieceMenuActions;
   onClose: () => void;
 }) {
   const has = piece.items.length > 0;
@@ -301,40 +304,42 @@ function PiecePointMenu({
       {has && (
         <DropdownMenuItem onSelect={() => actions.onDownload(piece)}>Download</DropdownMenuItem>
       )}
-      <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share</DropdownMenuItem>
-      {has && !piece.items.some((i) => i.postings.length > 0) && (
-        <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Mark as posted</DropdownMenuItem>
-      )}
-      {has && <DropdownMenuItem onSelect={() => actions.onPostLink(piece)}>Add post link</DropdownMenuItem>}
-      <DropdownMenuSub>
-        <DropdownMenuSubTrigger>Type</DropdownMenuSubTrigger>
-        <DropdownMenuSubContent>
-          <DropdownMenuRadioGroup value={piece.kind ?? "auto"} onValueChange={(v) => typeOf(v) !== (piece.kind ?? null) && actions.onKind(piece, typeOf(v))}>
-            {TYPE_CHOICES.map((c) => (
-              <DropdownMenuRadioItem key={c.value} value={c.value}>
-                {c.label}
-              </DropdownMenuRadioItem>
-            ))}
-          </DropdownMenuRadioGroup>
-        </DropdownMenuSubContent>
-      </DropdownMenuSub>
-      {into.length > 0 && (
+      {"onShare" in actions && <>
+        <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share</DropdownMenuItem>
+        {has && !piece.items.some((i) => i.postings.length > 0) && (
+          <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Mark as posted</DropdownMenuItem>
+        )}
+        {has && <DropdownMenuItem onSelect={() => actions.onPostLink(piece)}>Add post link</DropdownMenuItem>}
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger>Merge piece</DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
-            {into.map((o) => (
-              <DropdownMenuItem key={o.id} onSelect={() => actions.onMerge(piece, o)}>
-                <span className="min-w-0 flex-1 truncate">{o.label}</span>
-                <span className="text-xs text-zinc-500">{o.items.length}</span>
-              </DropdownMenuItem>
-            ))}
+          <DropdownMenuSubTrigger>Type</DropdownMenuSubTrigger>
+          <DropdownMenuSubContent>
+            <DropdownMenuRadioGroup value={piece.kind ?? "auto"} onValueChange={(v) => typeOf(v) !== (piece.kind ?? null) && actions.onKind(piece, typeOf(v))}>
+              {TYPE_CHOICES.map((c) => (
+                <DropdownMenuRadioItem key={c.value} value={c.value}>
+                  {c.label}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
-      )}
-      <DropdownMenuSeparator />
-      <DropdownMenuItem variant="destructive" onSelect={() => actions.onTrash(piece)}>
-        <Trash2 /> Move to trash
-      </DropdownMenuItem>
+        {into.length > 0 && (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>Merge piece</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
+              {into.map((o) => (
+                <DropdownMenuItem key={o.id} onSelect={() => actions.onMerge(piece, o)}>
+                  <span className="min-w-0 flex-1 truncate">{o.label}</span>
+                  <span className="text-xs text-zinc-500">{o.items.length}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        )}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem variant="destructive" onSelect={() => actions.onTrash(piece)}>
+          <Trash2 /> Move to trash
+        </DropdownMenuItem>
+      </>}
     </PointMenu>
   );
 }
@@ -517,6 +522,7 @@ export default function FinalsPage() {
   const [dropOver, setDropOver] = useState(false);
   const library = libraries?.[0] ?? null;
   const libId = library?.id;
+  const editable = canChange(useMe(), "media") && !!library && !library.readOnly;
   const collections = useCachedLoad<Collection[]>(libId ? `/api/library/${libId}/collections` : null, () => listCollections(libId!));
   // undefined: not read yet; null: the library has no Finals collection (nothing is created on read)
   const finals = collections.data ? (collections.data.find(isFinals) ?? null) : undefined;
@@ -552,10 +558,12 @@ export default function FinalsPage() {
   const reading = !!finals && !trashView && !lists;
   const error = failed ?? ((libraries ? null : libs.error) || (finals === undefined && collections.error) || (!lists && shown.error) || null);
 
-  const actions = useMemo<PieceActions | undefined>(() => {
-    if (!library || library.readOnly) return undefined;
+  const actions = useMemo<PieceMenuActions | undefined>(() => {
+    if (!library) return undefined;
+    const onDownload = (p: Piece) => void saveChecked(pieceSaveUrl(library.id, p)).then((said) => said && setError(said));
+    if (!editable) return { onDownload };
     return {
-      onDownload: (p) => void saveChecked(pieceSaveUrl(library.id, p)).then((said) => said && setError(said)),
+      onDownload,
       onShare: setSharing,
       onPostLink: setPosting,
       onPosted: (p) => post(library.id, p, { platform: PLATFORMS[0].id }, "marked as posted"),
@@ -586,9 +594,9 @@ export default function FinalsPage() {
           (e: unknown) => setError(message(e)),
         ),
     };
-  }, [library, post, refreshShown]);
+  }, [editable, library, post, refreshShown]);
 
-  const canPageDrop = !!library && !library.readOnly && !trashView && !upload;
+  const canPageDrop = editable && !trashView && !upload;
 
   return (
     <div
@@ -626,7 +634,7 @@ export default function FinalsPage() {
                 Trash{trashView ? ` (${trashed.length})` : ""}
               </Button>
               <div className="flex-1" />
-              {!library.readOnly && (
+              {editable && (
                 <Button size="sm" variant="default" onClick={() => setUpload({ files: [] })}>
                   <Upload className="h-4 w-4" /> Upload
                 </Button>
@@ -635,7 +643,7 @@ export default function FinalsPage() {
             {trashView ? (
               <TrashList
                 pieces={trashed}
-                onRestore={(p) =>
+                onRestore={!editable ? undefined : (p) =>
                   void restorePiece(library.id, p.id)
                     .then(() => trash.refresh())
                     .catch((e) => setError(message(e)))
@@ -655,7 +663,7 @@ export default function FinalsPage() {
           </>
         )}
       </main>
-      {dropOver && (
+      {canPageDrop && dropOver && (
         <div className="pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-violet-500 bg-background/85 backdrop-blur-xs">
           <div className="flex flex-col items-center gap-2 text-center">
             <UploadCloud className="h-8 w-8 text-violet-500" />
@@ -664,7 +672,7 @@ export default function FinalsPage() {
           </div>
         </div>
       )}
-      {library && upload && (
+      {editable && library && upload && (
         <FinalsUploadDialog
           libraryId={library.id}
           finalsId={finals?.id ?? null}
@@ -679,7 +687,7 @@ export default function FinalsPage() {
           onOpenSession={(path) => nav?.navigator.push(path)}
         />
       )}
-      {library && sharing && (
+      {editable && library && sharing && (
         <ClipShare
           libraryId={library.id}
           assetId=""
@@ -691,7 +699,7 @@ export default function FinalsPage() {
           onOpenChange={(o) => !o && setSharing(null)}
         />
       )}
-      <Dialog open={!!posting} onOpenChange={(o) => !o && setPosting(null)}>
+      <Dialog open={editable && !!posting} onOpenChange={(o) => !o && setPosting(null)}>
         <DialogContent className="sm:max-w-md" onCloseAutoFocus={(e) => e.preventDefault()}>
           <DialogTitle>Add post link</DialogTitle>
           {library && posting && (
@@ -727,7 +735,7 @@ function FinalsFrame() {
 }
 
 /** The Finals trash: each piece with its restore button. Gone for good 5 days after it went here. */
-function TrashList({ pieces, onRestore }: { pieces: Piece[]; onRestore: (piece: Piece) => void }) {
+function TrashList({ pieces, onRestore }: { pieces: Piece[]; onRestore?: (piece: Piece) => void }) {
   if (!pieces.length) return <p className="py-16 text-center text-sm text-zinc-500">No pieces in the trash</p>;
   return (
     <ul aria-label="Finals trash" className="flex flex-col divide-y divide-zinc-500/25 rounded-xl border border-zinc-500/25">
@@ -745,9 +753,9 @@ function TrashList({ pieces, onRestore }: { pieces: Piece[]; onRestore: (piece: 
             {p.merged ? `Merged into ${p.merged.into || "a piece"} · ` : ""}
             {p.merged?.versions ?? p.items.length} {(p.merged?.versions ?? p.items.length) === 1 ? "version" : "versions"}
           </span>
-          <Button size="sm" variant="outline" onClick={() => onRestore(p)}>
+          {onRestore && <Button size="sm" variant="outline" onClick={() => onRestore(p)}>
             <RotateCcw className="h-4 w-4" /> Restore
-          </Button>
+          </Button>}
         </li>
       ))}
     </ul>

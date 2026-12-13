@@ -663,6 +663,123 @@ describe.skipIf(!enabled).sequential("first video", () => {
     }, 300_000);
   }
 
+  it("keeps Review and Trash separate beside the docked assistant", async () => {
+    const review = await context.newPage();
+    try {
+      await review.setViewportSize({ width: 960, height: 640 });
+      await review.goto("/review");
+      await review.evaluate(() => document.documentElement.classList.add("mac-app"));
+      await review.getByRole("button", { name: /^Open the assistant/ }).click();
+      await review.getByRole("button", { name: "Dock to the side" }).click();
+      const tool = review.locator("[data-page-title] button");
+      const bar = review.locator("[data-titlebar]");
+      for (const width of [1040, 1060, 960]) {
+        await review.setViewportSize({ width, height: 640 });
+        await review.waitForFunction(() => document.querySelector("[data-titlebar]")!.clientWidth === innerWidth - 400);
+        expect(await tool.locator("h1").evaluate((h) => h.clientWidth >= h.scrollWidth)).toBe(true);
+        expect(await bar.evaluate((header) => {
+          const right = header.getBoundingClientRect().right;
+          return [...header.querySelectorAll("button, a")].every((control) => {
+            const r = control.getBoundingClientRect();
+            return !r.width || (r.right <= right && control.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)));
+          });
+        })).toBe(true);
+      }
+      await tool.click();
+      await review.getByRole("menu").first().waitFor();
+      expect(new URL(review.url()).searchParams.has("trash")).toBe(false);
+      await review.keyboard.press("Escape");
+      await review.getByRole("button", { name: "Float over the page" }).click();
+    } finally {
+      await review.close();
+    }
+  }, 25_000);
+
+  it("keeps white Upload text readable for every preset colour", async () => {
+    const review = await context.newPage();
+    try {
+      await review.goto("/review");
+      const upload = review.getByRole("button", { name: "Upload", exact: true });
+      await upload.waitFor();
+      const { PROJECT_COLORS } = await import("./lib/workshop/validate");
+      const contrast = () => upload.evaluate((button, tints) => {
+        button.style.transition = "none";
+        const pixel = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+        const luminance = (colour: string) => {
+          pixel.fillStyle = colour;
+          pixel.fillRect(0, 0, 1, 1);
+          const rgb = pixel.getImageData(0, 0, 1, 1).data;
+          return [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
+            const c = rgb[i]! / 255;
+            return sum + weight * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+          }, 0);
+        };
+        const results: number[] = [];
+        for (const tint of tints) {
+          document.documentElement.dataset.tint = tint;
+          const style = getComputedStyle(button);
+          results.push((luminance(style.color) + 0.05) / (luminance(style.backgroundColor) + 0.05));
+        }
+        return Math.min(...results);
+      }, PROJECT_COLORS);
+      expect(await contrast()).toBeGreaterThanOrEqual(4.5);
+      await upload.hover();
+      expect(await contrast()).toBeGreaterThanOrEqual(4.5);
+    } finally {
+      await review.close();
+    }
+  }, 20_000);
+
+  it("keeps the phone Home tiles clear of the header and hides unavailable editing actions", async () => {
+    const phone = await browser.newContext({ baseURL, viewport: { width: 320, height: 720 }, isMobile: true, hasTouch: true });
+    try {
+      await logIn(phone);
+      const viewer = await phone.newPage();
+      await viewer.goto("/m");
+      await viewer.getByText("Media Library", { exact: true }).first().waitFor();
+      const fits = await viewer.evaluate(() => {
+        const actions = document.querySelector("[data-bar-actions]")!.getBoundingClientRect();
+        const tiles = [...document.querySelectorAll(".intro-tile a")];
+        return tiles.length > 0 && tiles.every((tile) => {
+          const box = tile.closest("section")!.getBoundingClientRect();
+          const r = tile.getBoundingClientRect();
+          return actions.bottom <= box.top && r.left >= box.left && r.right <= box.right;
+        });
+      });
+      expect(fits).toBe(true);
+      await viewer.goto("/analyzer");
+      await viewer.getByPlaceholder("Search post descriptions", { exact: false }).waitFor();
+      expect(await viewer.locator("textarea").count()).toBe(0);
+      await viewer.goto("/workshop");
+      await viewer.getByText("Projects", { exact: true }).first().waitFor();
+      expect(await viewer.getByRole("button", { name: "Edit", exact: true }).count()).toBe(0);
+    } finally {
+      await phone.close();
+    }
+  }, 25_000);
+
+  it("connects the selected tool tab to its panel after a keyboard switch", async () => {
+    const viewer = await context.newPage();
+    viewer.setDefaultTimeout(5_000);
+    try {
+      for (const path of ["/design", "/animator", "/editor"]) {
+        await viewer.goto(path);
+        const tabs = viewer.getByRole("tab");
+        await viewer.locator('[role="tab"]').first().waitFor();
+        await viewer.keyboard.press("Escape");
+        await tabs.first().focus();
+        await viewer.keyboard.press("ArrowRight");
+        await viewer.waitForFunction(() => document.querySelectorAll('[role="tab"]')[1]?.getAttribute("aria-selected") === "true");
+        expect(await tabs.nth(1).evaluate((el) => {
+          const panel = document.getElementById(el.getAttribute("aria-controls")!);
+          return panel?.getAttribute("aria-labelledby") === el.id && !panel.hidden;
+        })).toBe(true);
+      }
+    } finally {
+      await viewer.close();
+    }
+  }, 30_000);
+
   it("keeps a signed-in plain browser view-only", async () => {
     const plain = await browser.newContext({ baseURL });
     await logIn(plain);

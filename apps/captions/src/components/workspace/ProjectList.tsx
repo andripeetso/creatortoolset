@@ -19,7 +19,7 @@ import {
   type WorkshopProject,
 } from "@/lib/workshop";
 import { PROJECT_ACCOUNTS_KEY, PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
-import { useMe } from "@/lib/auth";
+import { canChange, useMe } from "@/lib/auth";
 import { confirmDialog } from "@/lib/dialogs";
 
 /**
@@ -32,7 +32,9 @@ export function ProjectList({ current: only }: { current?: boolean } = {}) {
   const currentProjectId = useWorkspace((s) => s.currentProjectId);
   const select = useWorkspace((s) => s.select);
   const projects = only ? all.filter((p) => p.id === currentProjectId) : all;
-  const me = useMe()?.username;
+  const account = useMe();
+  const me = account?.username;
+  const editable = only ? canChange(account, "workshop") : !account?.viewOnly;
   const [editing, setEditing] = useState<string | "new" | null>(null);
   // the workspace just created: step 2, its accounts, in a window of its own (skippable)
   const [made, setMade] = useState<string | null>(null);
@@ -43,11 +45,11 @@ export function ProjectList({ current: only }: { current?: boolean } = {}) {
   useEffect(() => {
     const edit = params.get("add") === "1" ? "new" : params.get("edit");
     const accounts = params.get("accounts");
-    if ((!edit && !accounts) || only) return;
+    if (!editable || (!edit && !accounts) || only) return;
     if (edit) setEditing(edit);
     if (accounts) setMade(accounts);
     setParams((p) => (p.delete("add"), p.delete("edit"), p.delete("accounts"), p), { replace: true });
-  }, [params, setParams, only]);
+  }, [params, setParams, only, editable]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // every project's accounts, from their saved copy (warmed at sign-in), live
@@ -83,11 +85,11 @@ export function ProjectList({ current: only }: { current?: boolean } = {}) {
           if (files.length) await addProjectFiles(id, files);
         });
   // making one: only its form shows
-  const making = editing === "new";
+  const making = editable && editing === "new";
 
   return (
     <section>
-      {!making && !only && (
+      {editable && !making && !only && (
         <div className="mb-3 flex justify-end">
           <Button size="sm" variant="outline" disabled={busy} onClick={() => setEditing("new")}>
             <Plus /> New workspace
@@ -96,7 +98,7 @@ export function ProjectList({ current: only }: { current?: boolean } = {}) {
       )}
       {error ? <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">{error}</p> : null}
       <div className="flex flex-col gap-2">
-        {editing === "new" ? (
+        {making ? (
           <ProjectForm busy={busy} onSave={(f, files) => save("new", f, files)} onCancel={() => setEditing(null)}>
           </ProjectForm>
         ) : null}
@@ -104,7 +106,7 @@ export function ProjectList({ current: only }: { current?: boolean } = {}) {
           <p className="py-10 text-center text-sm text-muted-foreground">{only ? "No workspace" : "No workspaces"}</p>
         ) : null}
         {projects.map((p) =>
-          editing === p.id ? (
+          editable && editing === p.id ? (
             <ProjectForm key={p.id} initial={p} busy={busy} onSave={(f, files) => save(p.id, f, files)} onCancel={() => setEditing(null)} />
           ) : making ? null : (
             <ProjectRow
@@ -115,14 +117,14 @@ export function ProjectList({ current: only }: { current?: boolean } = {}) {
               busy={busy}
               onUse={() => void select(p.id)}
               // a workspace the team's owner gave this person (Settings → Team) is used, never changed
-              onEdit={me && p.owner !== me ? undefined : () => setEditing(p.id)}
-              onDelete={only || (me && p.owner !== me) ? undefined : () => void run(() => askDelete(p))}
+              onEdit={!editable || (me && p.owner !== me) ? undefined : () => setEditing(p.id)}
+              onDelete={!editable || only || (me && p.owner !== me) ? undefined : () => void run(() => askDelete(p))}
               badge={!only}
             />
           ),
         )}
       </div>
-      {made ? <AccountsStep project={projects.find((p) => p.id === made)} id={made} busy={busy} error={error} onClose={() => setMade(null)} /> : null}
+      {editable && made ? <AccountsStep project={projects.find((p) => p.id === made)} id={made} busy={busy} error={error} onClose={() => setMade(null)} /> : null}
     </section>
   );
 }

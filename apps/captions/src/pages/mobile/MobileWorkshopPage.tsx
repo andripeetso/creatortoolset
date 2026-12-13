@@ -8,7 +8,7 @@ import { ProjectList } from "@/components/workspace/ProjectList";
 import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { DesktopHint } from "@/components/mobile/DesktopHint";
 import { MarkdownBody } from "@/components/MarkdownBody";
-import { canUse, useAuth, useMe } from "@/lib/auth";
+import { canChange, canUse, useAuth, useMe } from "@/lib/auth";
 import { timeAgo } from "@/lib/exports";
 import { toolsetHomePath } from "@/lib/mobile";
 import { cornerTaken } from "@/lib/dock-place";
@@ -75,6 +75,7 @@ export default function MobileWorkshopPage() {
   const me = useMe();
   const allowed = canUse(me, "workshop");
   const currentProjectId = useWorkspace((s) => s.currentProjectId);
+  const editable = canChange(me, "workshop");
   // the desktop list's saved copy (lib/local-cache): paints at once, live
   const list = useCachedLoad<SessionRow[]>(allowed ? `workshop/sessions?p=${currentProjectId ?? ""}` : null, listSessions);
   const sessions = list.data ?? [];
@@ -89,12 +90,12 @@ export default function MobileWorkshopPage() {
           </div>
           <div className="min-w-0">
             <h1 className="text-xl font-semibold tracking-tight">Content Workshop</h1>
-            <p className="text-sm text-zinc-500">Read projects and change pieces</p>
+            {editable && <p className="text-sm text-zinc-500">Read projects and change pieces</p>}
           </div>
         </div>
 
         <DesktopHint>
-          Search, sources and drafts are in the Content Workshop on a computer.
+          {me?.viewOnly ? "Open Content Workshop in the Mac app to make changes." : editable ? "Search, sources and drafts are in Content Workshop on a computer." : "Read only"}
         </DesktopHint>
 
         <section>
@@ -152,6 +153,7 @@ export function MobileWorkshopSessionPage() {
   const me = useMe();
   const allowed = canUse(me, "workshop");
   const currentProjectId = useWorkspace((s) => s.currentProjectId);
+  const editable = canChange(me, "workshop");
   const selectProject = useWorkspace((s) => s.select);
   const aligned = useRef(false);
   const boundProjectId = useRef<string | null>(null);
@@ -203,7 +205,7 @@ export function MobileWorkshopSessionPage() {
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || !activeId || thinking) return;
+    if (!editable || !text || !activeId || thinking || sending) return;
     setSending(true);
     setError(null);
     try {
@@ -238,7 +240,7 @@ export function MobileWorkshopSessionPage() {
       <div className="mx-auto flex w-full max-w-md flex-col gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-          <p className="mt-1 text-sm text-zinc-500">Ask for changes to the open piece</p>
+          {editable && <p className="mt-1 text-sm text-zinc-500">Ask for changes to the open piece</p>}
         </div>
 
         {shownError && <p className="text-xs text-red-400">{shownError}</p>}
@@ -324,7 +326,7 @@ export function MobileWorkshopSessionPage() {
           </ul>
         )}
 
-        {active && (
+        {active && editable && (
           <div
             // it stays in the window's bottom right corner: the assistant's bubble sits above it, not over Send (dock-place.ts)
             ref={cornerTaken}

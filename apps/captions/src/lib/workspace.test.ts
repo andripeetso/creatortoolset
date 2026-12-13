@@ -21,6 +21,19 @@ describe("switching project", () => {
     useWorkspace.setState({ currentProjectId: "tiny-acrobatics", projects, loaded: true });
   });
 
+  it("switches only this window in a plain browser", async () => {
+    useAuth.setState({ me: { ...useAuth.getState().me!, viewOnly: true } });
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    try {
+      await useWorkspace.getState().select("tiny-homes");
+      expect(useWorkspace.getState().currentProjectId).toBe("tiny-homes");
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("is not undone by an answer that was asked for before the switch", async () => {
     const load = held();
     const patch = held();

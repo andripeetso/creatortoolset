@@ -22,6 +22,12 @@ describe("a colour of the person's own", () => {
     expect(accentTones("sky")).toMatchObject({ rgb: "2 132 199" });
   });
 
+  it("keeps custom swatches intact and darkens only the solid action fill for white labels", () => {
+    expect(customTintCss("#ffffff")).toContain("--action-fill:112 112 112");
+    expect(customTintCss("#ffffff")).toContain("--violet-500:255 255 255");
+    expect(customTintCss("#27272a")).toContain(`--action-fill:${shadesOf("#27272a")[600]}`);
+  });
+
   it("writes the same variables a project colour has, with pale and deep swapped for the light theme", () => {
     const css = customTintCss("#ff0000");
     const s = shadesOf("#ff0000");

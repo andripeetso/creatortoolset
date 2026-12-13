@@ -363,7 +363,7 @@ export function AssistantDock() {
 
   // chat mode: the chats take the left of the window and the page moves over by as much, laid out for the room it has left
   const showChatMode = real && chatMode;
-  const layout = useChatModeLayout(showChatMode);
+  const layout = useChatModeLayout(showChatMode, docked ? DOCK_W : 0);
   useChatModeKey(real);
   const currentKey = activeDraft ? `draft:${activeDraft.id}` : view?.id;
   // The newest message in view (useFollowEnd). After the chat-mode layout above, which gives the list its width, and so
