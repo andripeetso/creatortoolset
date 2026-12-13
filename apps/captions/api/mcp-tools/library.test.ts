@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -552,6 +552,30 @@ describe("narration timing", () => {
       expect(jobs()).toEqual([...before, { kind: "wave", state: "queued" }]);
     } finally {
       libraryDb().prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'wave'").run(id);
+    }
+  });
+
+  it("repairs a completed wave with no samples but keeps an actual quiet recording", async () => {
+    const { blobs } = await import("../library/db");
+    const id = "clip-broll-v1";
+    const db = libraryDb();
+    const args = { version_ids: [id] };
+    const save = async (key: string, peaks: number[]) => {
+      const file = path.join(process.env.DATA_DIR!, "wave.json");
+      writeFileSync(file, JSON.stringify({ perSecond: 10, peaks }));
+      await blobs.put(key, file);
+      db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key) VALUES (?, 'wave', ?)").run(id, key);
+    };
+    try {
+      await save("fixtures/absent.json", []);
+      db.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES (?, ?, 'wave', 'done', 'ana')").run(LIB, id);
+      expect((await tool(key, "voice_prepare", args)).value).toMatchObject({ pending: [id] });
+      expect(db.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'wave'").get(id)).toEqual({ state: "queued" });
+      await save("fixtures/quiet.json", [0, 0, 0]);
+      expect((await tool(key, "voice_prepare", args)).value).toMatchObject({ ready: [id], pending: [] });
+    } finally {
+      db.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'wave'").run(id);
+      db.prepare("DELETE FROM derivatives WHERE version_id = ? AND kind = 'wave'").run(id);
     }
   });
 

@@ -10,11 +10,16 @@ type Timing = {
 };
 const seconds = (n: number) => Math.round(n * 1000) / 1000;
 
+export function hasWaveform(wave: unknown): wave is { perSecond: number; peaks: number[] } {
+  const { perSecond, peaks } = (wave ?? {}) as { perSecond?: number; peaks?: number[] };
+  return typeof perSecond === "number" && Number.isFinite(perSecond) && perSecond > 0 &&
+    Array.isArray(peaks) && peaks.length > 0 && peaks.every(p => Number.isFinite(p) && p >= 0 && p <= 1);
+}
+
 /** Use the library's measured peaks on dry narration. A transcript is a fallback, never proof of silence. */
 export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: Segment[], duration: number | undefined, minimum: number): Timing | null {
-  const { perSecond, peaks } = (wave ?? {}) as { perSecond?: number; peaks?: number[] };
-  const measured = typeof perSecond === "number" && Number.isFinite(perSecond) && perSecond > 0 &&
-    Array.isArray(peaks) && peaks.length > 0 && peaks.every(p => Number.isFinite(p) && p >= 0 && p <= 1);
+  const measured = hasWaveform(wave);
+  const perSecond = measured ? wave.perSecond : 0;
   const pauses: Gap[] = [];
   let first: number | undefined;
   let end = 0;
@@ -27,6 +32,7 @@ export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: 
   }
   if (measured) {
     // Approximately -41 dBFS. A peak can occupy any part of its bin, so this undercounts quiet at both edges.
+    const { peaks } = wave;
     peaks.forEach((p, i) => { if (p > 0.009) sound(i / perSecond, (i + 1) / perSecond); });
     duration = duration && Math.abs(duration - peaks.length / perSecond) <= 1 / perSecond ? duration : peaks.length / perSecond;
   } else if (words?.length) {

@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { storedVoiceWave } from "../editor/voice";
 import { joinTimings, voiceTiming } from "../editor/voice-check";
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
@@ -449,8 +449,7 @@ export const libraryTools: ToolModule = {
       const results = new Map<string, ReturnType<typeof voiceTiming>>();
       for (const r of visible) {
         const id = r.version_id;
-        const key = mediaFile(id, "wave")?.key;
-        const wave: unknown = key ? await blobs.localCopy(key).then(f => readFile(f, "utf8")).then(s => JSON.parse(s)).catch(() => null) : null;
+        const wave = await storedVoiceWave(id);
         results.set(id, voiceTiming(wave, wordsOf(db, id), segmentsOf(db, id), parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes })?.durationS, minimum));
       }
       const takes = ids.map(id => results.get(id) ?? null);

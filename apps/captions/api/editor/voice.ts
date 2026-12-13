@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono, type Context } from "hono";
@@ -9,7 +9,8 @@ import { creditBack, creditOut, isOutOfCredits } from "../credits";
 import { taskFor } from "../work/tasks";
 import { wakeWorker } from "../library/wake";
 import { ensureLibrary, inAskedWorkspace, librariesHere, mainSourceFor, mayAdd, mayWrite } from "../library/access";
-import { libraryDb } from "../library/db";
+import { blobs, libraryDb } from "../library/db";
+import { hasWaveform } from "./voice-check";
 import { enqueueJob } from "../library/jobs";
 import { probe } from "../library/media/probe";
 import { resolveProjectId } from "../lib/workshop/workspace";
@@ -233,6 +234,14 @@ voiceApp.get("/saved/:save", async (c) => {
   return c.json({ ...saved, libraryId: lib });
 });
 
+/** Only after checking the caller can see this version. Old workers could save an empty peaks list
+ * for an audio file indexed in place without a codec. Its database row alone is not proof of a usable wave. */
+export async function storedVoiceWave(id: string): Promise<unknown> {
+  const row = libraryDb().prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'wave'").get(id) as { storage_key?: string } | undefined;
+  if (!row?.storage_key) return null;
+  return blobs.localCopy(row.storage_key).then(f => readFile(f, "utf8")).then(s => JSON.parse(s)).catch(() => null);
+}
+
 // Explicitly prepare older takes indexed in place. Queue only the existing waveform job on a computer
 // with access to the audio. The read-only pause check itself never schedules work.
 voiceApp.post("/prepare", async (c) => {
@@ -246,14 +255,13 @@ voiceApp.post("/prepare", async (c) => {
   const db = libraryDb();
   const find = db.prepare(`SELECT a.id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
     WHERE v.id = ? AND a.kind IN ('audio', 'video') AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`);
-  const existing = db.prepare("SELECT 1 FROM derivatives WHERE version_id = ? AND kind = 'wave' AND storage_key IS NOT NULL");
   const ready: string[] = [], pending: string[] = [], unavailable: string[] = [];
   for (const id of new Set<string>(ids)) {
     const row = find.get(id) as { id: string; library_id: string } | undefined;
     if (!row || !libraries.has(row.library_id) || !(await mayAdd(user, row.library_id)) ||
         !(await mayWrite(user.username, row.library_id, row.id, id))) {
       unavailable.push(id);
-    } else if (existing.get(id)) {
+    } else if (hasWaveform(await storedVoiceWave(id))) {
       ready.push(id);
     } else {
       enqueueJob(db, row.library_id, id, "wave", user.username, true);
