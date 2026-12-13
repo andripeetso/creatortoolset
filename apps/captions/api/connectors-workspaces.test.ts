@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -23,6 +23,7 @@ app.use("*", async (c, next) => {
 });
 app.route("/api/connectors", connectorsCallbackApp);
 app.route("/api/connectors", connectorsApp);
+app.route("/api/instagram", (await import("./instagram")).instagramApp);
 
 beforeEach(() => {
   dropConnectors(owner);
@@ -37,7 +38,11 @@ beforeEach(() => {
     return Response.json({ data: [] });
   });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 const view = async (id: string, query = "") => await (await app.request("/api/connectors" + query, { headers: { "X-CT-Workspace": id } })).json() as ConnectorsView;
 const login = async (project: string, extra = "") => {
@@ -67,6 +72,32 @@ it("keeps two pending sign-ins independent and never applies an old choice to a 
   expect((await view("north")).accounts.map((a) => a.key)).toEqual(["facebook:one"]);
   expect((await view("south")).accounts.map((a) => a.key)).toEqual(["facebook:two"]);
   expect((await view("south", "?all=1")).accounts).toHaveLength(2);
+});
+
+it("keeps a Facebook picker open when Instagram finishes in the same workspace", async () => {
+  await login("south");
+  const choice = (await view("north", "?all=1")).choose!;
+  expect(choice.projectId).toBe("south");
+  const start = await app.request("/api/connectors/login/meta?platform=instagram&projectId=south");
+  const state = new URL(start.headers.get("location")!).searchParams.get("state");
+  const done = await app.request(`/api/connectors/callback/meta?state=${state}&code=abc`);
+  expect(done.headers.get("location")).toContain("connected=1");
+  expect((await view("south")).choose?.id).toBe(choice.id);
+  expect((await choose("south", choice.id, "facebook:one")).status).toBe(201);
+});
+
+it("dismisses an expired picker but cannot remove a later one", async () => {
+  const t = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(t);
+  await login("north");
+  clock.mockReturnValue(t + 899_999);
+  const id = (await view("north")).choose!.id;
+  clock.mockReturnValue(t + 900_000);
+  expect((await view("north")).choose).toBeUndefined();
+  expect((await choose("north", id)).status).toBe(200);
+  await login("north");
+  expect((await choose("north", id)).status).toBe(409);
+  expect((await choose("north", (await view("north")).choose!.id)).status).toBe(200);
 });
 
 it("reconnects just the named Page without touching another workspace or the linked Instagram", async () => {
@@ -104,4 +135,57 @@ it("keeps the Analyzer, Workshop and discovery reads with the Instagram sign-in 
   expect(projectAccount(primary)).toBeNull();
   expect((await accountProjects(user)).get("first")).toBe("south");
   expect(workspaceInstagramLogin(user, "north")).toBeNull();
+});
+
+it("moves the saved primary with Instagram, restores it on Undo and keeps the old workspace clear on disconnect", async () => {
+  const { accountProjects } = await import("./lib/workshop/workspace");
+  const primary = (id: string) => JSON.parse(readFileSync(path.join(projects, id + ".json"), "utf8")).accountId;
+  writeFileSync(path.join(projects, "north.json"), JSON.stringify({ id: "north", owner, accountId: "first" }));
+  saveAccounts(owner, [{ platform: "instagram", platformId: "ig", analyzerId: "first", projectId: "north", handle: "tinyacrobatics", via: "login" }]);
+  const url = "/api/connectors/accounts/instagram%3Aig";
+  const move = async (moveFrom: string, projectId: string) => {
+    const r = await app.request(url, { method: "PATCH", body: JSON.stringify({ projectId, moveFrom }) });
+    expect(r.status).toBe(200);
+    expect(primary(moveFrom)).toBeUndefined();
+    expect(primary(projectId)).toBe("first");
+  };
+  await move("north", "south");
+  await move("south", "north");
+  await move("north", "south");
+  await app.request(url, { method: "DELETE" });
+  expect((await accountProjects(owner)).get("first")).toBe("south");
+});
+
+it("adding an Instagram handle cannot borrow a different workspace's login", async () => {
+  writeFileSync(path.join(projects, "studio.json"), JSON.stringify({ id: "studio", owner }));
+  saveAccounts(owner, [{ platform: "instagram", platformId: "ig", projectId: "north", handle: "tinyacrobatics", via: "login", token: "original" }]);
+  const r = await app.request("/api/instagram/accounts", { method: "POST", headers: { "X-CT-Workspace": "north" },
+    body: JSON.stringify({ username: "tinyacrobatics", mine: true, run: "now", projectId: "studio" }) });
+  expect(r.status).toBe(409);
+  expect(await r.json()).toMatchObject({ error: expect.stringContaining("Move it") });
+});
+
+it("keeps a rotated TikTok login across a move but never replaces a newer login", async () => {
+  vi.stubEnv("TIKTOK_CLIENT_KEY", "app");
+  vi.stubEnv("TIKTOK_CLIENT_SECRET", "secret");
+  const url = "/api/connectors/accounts/tiktok%3Att";
+  const original = { platform: "tiktok" as const, platformId: "tt", handle: "tinyacrobatics", via: "login" as const, token: "old", refresh: "before", expiresAt: Date.now() + 1000 };
+  for (const reconnect of [false, true]) {
+    const source = reconnect ? "south" : "north";
+    saveAccounts(owner, [{ ...original, projectId: source }]);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const renew = vi.fn(async () => {
+      await pending;
+      return Response.json({ access_token: "fresh", refresh_token: "rotated", expires_in: 3600 });
+    });
+    vi.stubGlobal("fetch", renew);
+    await app.request(url + "/pull", { method: "POST" });
+    expect(renew).toHaveBeenCalledOnce();
+    if (reconnect) saveAccounts(owner, [{ ...original, projectId: source, token: "new", refresh: "newer", connectedAt: Date.now() + 1 }]);
+    else await app.request(url, { method: "PATCH", body: JSON.stringify({ moveFrom: source, projectId: "south" }) });
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(findAccount(owner, "tiktok:tt")).toMatchObject({ projectId: "south", refresh: reconnect ? "newer" : "rotated" });
+  }
 });

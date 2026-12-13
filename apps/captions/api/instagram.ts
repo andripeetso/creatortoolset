@@ -101,7 +101,7 @@ import {
 import { accountOwnsPost, nextMineFlags, postInProject } from "./lib/instagram/mine";
 import { accountProjects, inProject, resolveProjectId, unlinkAccount, workspaceScope } from "./lib/workshop/workspace";
 import { workspaceContext, workspaceOf } from "./lib/workshop/context";
-import { instagramLogin } from "./lib/connectors/store";
+import { instagramLogin, readConnectors } from "./lib/connectors/store";
 import { catalogNewestAt, insightIdsToRead, mergeCatalog, parseCatalogCount, updateRows } from "./lib/instagram/catalog";
 import { publicGridReader } from "./lib/connectors/provider";
 import { IG_ROOT, InstagramError, igCredsDir, igUserFile } from "./lib/instagram/base";
@@ -4403,6 +4403,13 @@ async function addAccountFor(
   }
   const existing = await findAccount(user, "", username);
   const projectId = await resolveProjectId(user, opts.projectId);
+  if (mine && opts.projectId && projectId !== opts.projectId) return { ok: false, error: "Workspace changed. Try again.", status: 409 };
+  const login = readConnectors(user.username).accounts.find(a =>
+    a.platform === "instagram" && a.via === "login" && a.handle.toLowerCase() === username.toLowerCase());
+  const linked = login ? login.projectId : existing && (await accountProjects(user.username)).get(existing.id);
+  if ((login || linked) && linked !== projectId) {
+    return { ok: false, error: "This Instagram account is linked elsewhere. Move it in Settings → Social accounts first.", status: 409 };
+  }
   if (run === "now") {
     const pullingMine = mine || existing?.mine === true;
     // read through its own login, or through Business Discovery on the person's: no Apify key needed

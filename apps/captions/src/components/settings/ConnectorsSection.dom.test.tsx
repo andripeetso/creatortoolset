@@ -28,7 +28,7 @@ const click = async (name: string) => {
 
 beforeEach(() => {
   useAuth.setState({ me: { username: "ana", role: "admin", cloud: false, off: [] } });
-  useWorkspace.setState({ projects: [{ id: "old", name: "Original" }, { id: "new", name: "Studio" }] as ReturnType<typeof useWorkspace.getState>["projects"] });
+  useWorkspace.setState({ currentProjectId: "new", projects: [{ id: "old", name: "Original" }, { id: "new", name: "Studio" }] as ReturnType<typeof useWorkspace.getState>["projects"] });
   view = {
     logins: { meta: true, google: true, tiktok: true }, apify: { configured: true, valid: true }, instagram: [], extras: { sessions: [] },
     accounts: [], elsewhere: [{ ...page, key: "facebook:page", projectId: "old" }],
@@ -37,7 +37,7 @@ beforeEach(() => {
   writeText.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
   vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
-    if (path === "/api/connectors?projectId=new&manage=1") return Response.json(view);
+    if (path === "/api/connectors?projectId=new&manage=1" || path === "/api/connectors?projectId=new&all=1") return Response.json(view);
     writes.push({ url: path, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
     return Response.json({ url });
   });
@@ -48,6 +48,14 @@ afterEach(() => {
   act(() => root.unmount());
   document.body.innerHTML = "";
   vi.unstubAllGlobals();
+});
+
+it("uses the row's workspace for a copied link in All workspaces", async () => {
+  view.accounts = [{ ...page, key: "facebook:page", via: "apify", connectedAt: 1, projectId: "old" }];
+  await act(async () => root.render(<MemoryRouter><ConnectorsSection /></MemoryRouter>));
+  expect(document.body.textContent).toContain("Original");
+  await click("Copy sign-in link");
+  expect(writes[0]?.url).toContain("projectId=old&platform=facebook");
 });
 
 it("offers a Page from another workspace before sign-in and only moves the chosen Page", async () => {

@@ -149,7 +149,9 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   const [off, setOff] = useState<LoginKind[]>([]);
   const [asking, setAsking] = useState<LoginKind | null>(null);
   // the platform whose Add dialog is open
-  const [adding, setAdding] = useState<SocialPlatform | null>(null);
+  const [add, setAdding] = useState<{ platform: SocialPlatform; projectId?: string } | null>(null);
+  const adding = add?.platform ?? null;
+  const addTo = add?.projectId ?? destination;
   const offered = async (kind: LoginKind, view: ConnectorsView): Promise<boolean> => {
     if (!view.logins[kind]) return false;
     // this server's own app: nothing to ask
@@ -172,12 +174,11 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   }, [destination]);
   useEffect(() => {
     if (!view || waiting.current === null) return;
-    // Existing Pages refresh together, before the person chooses one. None of those refreshes is an Add.
-    if (view.choose) {
+    const { since, platform, projectId } = waiting.current;
+    if (view.choose && view.choose.projectId === projectId && view.choose.platform === platform) {
       waiting.current = null;
       return;
     }
-    const { since, platform, projectId } = waiting.current;
     const named = signedInSince(view.accounts, since).filter((a) => a.platform === platform && a.projectId === projectId);
     if (!named.length) return;
     waiting.current = null;
@@ -257,7 +258,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   };
   const choice = view.choose;
   const retry = choice?.platform;
-  const picker = editable && choice && choice.projectId === destination && (
+  const picker = editable && choice && (all || choice.projectId === destination) && (
     <ChooseAccountDialog key={choice.id} choose={choice} accounts={[...view.accounts, ...(view.elsewhere ?? [])]} onDone={() => void reload()}>
       {retry && (
         <div className="flex flex-wrap gap-2">
@@ -283,9 +284,9 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   // An account by its handle, read from its public page on the person's Apify key. Instagram's is the Analyzer's account
   // marked Mine, linked to the workspace when that workspace has no Instagram yet.
   const addByHandle = async (platform: SocialPlatform, handle: string) => {
-    const pid = destination;
+    const pid = addTo;
     if (platform === "instagram") {
-      const acc = await addInstagram(handle, { mine: true, run: "now" });
+      const acc = await addInstagram(handle, { mine: true, run: "now", projectId: pid });
       if (pid && !view.instagram.some((x) => x.projectId === pid)) await patchProject(pid, { accountId: acc.id });
     } else await addHandle(platform, handle, pid);
     await reload();
@@ -308,14 +309,14 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     ...w.workspaces.filter((p) => (!me || p.owner === me) && !p.accountId).map((p) => ({ label: `Move to ${p.name}`, onSelect: () => act(moveOwn(own, p.id)) })),
   ];
   // an account not signed in to: Sign in where this server has the platform's sign-in, never "Connected"
-  const signIn = (platform: SocialPlatform) => {
+  const signIn = (platform: SocialPlatform, projectId?: string) => {
     const login = loginOf(platform);
     return login && view.logins[login] ? (
       <>
-        <Button size="sm" variant="outline" aria-label={`Sign in to ${platform}`} disabled={asking === login} onClick={() => void choose(platform)}>
+        <Button size="sm" variant="outline" aria-label={`Sign in to ${platform}`} disabled={asking === login} onClick={() => void choose(platform, projectId)}>
           Sign in
         </Button>
-        {copyButton(platform, true)}
+        {copyButton(platform, true, projectId)}
       </>
     ) : null;
   };
@@ -334,8 +335,8 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     return `platform-${platform}` as SearchRowId;
   };
 
-  const available = editable && destination
-    ? (view.elsewhere ?? view.accounts.filter((a) => a.via === "login")).filter((a) => a.platform === adding && a.projectId !== destination)
+  const available = editable && addTo
+    ? (view.elsewhere ?? view.accounts.filter((a) => a.via === "login")).filter((a) => a.platform === adding && a.projectId !== addTo)
     : [];
   const card = (
     <Card>
@@ -355,7 +356,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
             }
             actions={
               <>
-                {r.own.signedIn ? <InUse>Signed in</InUse> : signIn(r.platform)}
+                {r.own.signedIn ? <InUse>Signed in</InUse> : signIn(r.platform, r.own.projectId)}
                 {/* not the person's own account after it: the Analyzer keeps it as a followed account, no workspace links it */}
                 <RowMenu label={`${at(r.own.handle)} actions`} items={[...ownMoves(r.own), disconnect(r.own.handle, () => void act(patchInstagram(r.own!.id, { mine: false })))]} />
               </>
@@ -369,10 +370,10 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
             a={r.account}
             back={back}
             tag={all}
-            signIn={signIn(r.platform)}
+            signIn={signIn(r.platform, r.account.projectId)}
             copy={copyButton(r.platform, true, r.account.projectId, r.account.key)}
             items={[
-              ...(editable && r.platform === "facebook" ? [{ label: "Add another Page", onSelect: () => setAdding("facebook") }] : []),
+              ...(editable && r.platform === "facebook" ? [{ label: "Add another Page", onSelect: () => setAdding({ platform: "facebook", projectId: r.account!.projectId }) }] : []),
               { label: "Read again", icon: <RefreshCw />, onSelect: () => void act(pullAccountNow(r.account!.key).then(watch)) },
               ...moves(r.account),
               disconnect(r.account.handle, () => void act(disconnectAccount(r.account!.key))),
@@ -387,7 +388,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
             subtitle={r.summary}
             actions={
               r.button && (
-                <Button size="sm" variant="outline" aria-label={`${r.button} ${r.label}`} onClick={() => setAdding(r.platform)}>
+                <Button size="sm" variant="outline" aria-label={`${r.button} ${r.label}`} onClick={() => setAdding({ platform: r.platform })}>
                   {r.button}
                 </Button>
               )
@@ -402,13 +403,13 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         onKey={() => void reload()}
         busy={!!asking}
         onClose={() => setAdding(null)}
-        onSignIn={(p) => void choose(p)}
-        copy={adding && copyButton(adding)}
+        onSignIn={(p) => void choose(p, addTo)}
+        copy={adding && copyButton(adding, false, addTo)}
         existing={available.length > 0 && (
           <AccountChoices
             options={available}
             accounts={available}
-            projectId={destination}
+            projectId={addTo}
             onDone={() => { setAdding(null); void reload(); }}
           />
         )}
@@ -489,7 +490,7 @@ function ChooseAccountDialog({ choose, accounts, onDone, children }: {
   children: ReactNode;
 }) {
   return (
-    <SettingsDialog open onOpenChange={(o) => !o && void dropChoice(choose).then(onDone).catch((e) => saveFailed(msg(e)))}>
+    <SettingsDialog open onOpenChange={(o) => !o && void dropChoice(choose).catch((e) => saveFailed(msg(e))).finally(onDone)}>
       <SettingsDialogContent aria-describedby={undefined} className="max-h-[90vh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{choose.platform === "facebook" ? "Choose a Page" : "Choose an account"}</DialogTitle>

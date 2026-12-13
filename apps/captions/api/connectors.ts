@@ -13,7 +13,7 @@ import { findAccount, newState, patchAccount, publicAccount, readConnectors, rem
 import { publicApifyStatus, readApify } from "./lib/instagram/apify";
 import { mineUsesGraph } from "./lib/instagram/graph";
 import { addLoginAccount, allAccounts } from "./instagram";
-import { accountProjects, getWorkspace } from "./lib/workshop/workspace";
+import { accountProjects, getWorkspace, syncInstagramPrimary } from "./lib/workshop/workspace";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { announce } from "./lib/sync";
 import { findUser, listUsers, LOCAL_USER, type SessionUser } from "./users";
@@ -30,15 +30,23 @@ const KINDS: LoginKind[] = ["meta", "google", "tiktok"];
 const STATE_MS = 15 * 60_000;
 const states = new Map<string, { user: string; kind: LoginKind; issuer: Issuer; projectId?: string; verifier?: string; at: number; back: string; want?: SocialPlatform; reconnect?: string }>();
 type Fresh = Parameters<typeof saveAccounts>[1][number];
-/** Keep the choice tied to the workspace that started the sign-in, even if another window is open. */
-const picks = new Map<string, { id: string; at: number; platform?: SocialPlatform; projectId?: string; options: Fresh[] }>();
-const slot = (user: string, projectId?: string) => JSON.stringify([user, projectId]);
-const pickOf = (key: string) => {
-  const p = picks.get(key);
-  return p && Date.now() - p.at < STATE_MS ? p : undefined;
+/** Different platforms can finish in separate tabs. Show one picker at a time, oldest first. */
+const picks = new Map<string, { id: string; user: string; at: number; platform?: SocialPlatform; projectId?: string; options: Fresh[] }>();
+const slot = (user: string, projectId?: string, platform?: SocialPlatform) => JSON.stringify([user, projectId, platform]);
+const pickOf = (user: string, projectId?: string, all = false, id?: string) => {
+  for (const p of picks.values()) {
+    if (p.user === user && (all || p.projectId === projectId) && (!id || p.id === id) && Date.now() - p.at < STATE_MS) return p;
+  }
 };
 const destination = async (c: Context<{ Variables: AuthVars }>) => c.req.query("projectId") || await currentWorkspaceId(c.get("user"));
 const accountKey = (a: Fresh) => `${a.platform}:${a.platformId}`;
+
+async function moved(user: string, account: StoredAccount) {
+  if (account.platform !== "instagram" || !account.analyzerId) return;
+  await syncInstagramPrimary(user, account.key);
+  announce(user, "workshop");
+  announce(user, "instagram");
+}
 
 const nobody = (u: SessionUser) => u.role === "visitor";
 
@@ -54,7 +62,7 @@ async function view(c: Context<{ Variables: AuthVars }>): Promise<ConnectorsView
   const all = c.req.query("all") === "1";
   const here = (a: { projectId?: string }) => all || a.projectId === projectId;
   const accounts = readConnectors(user.username).accounts;
-  const pick = pickOf(slot(user.username, projectId));
+  const pick = pickOf(user.username, projectId, all);
   return {
     // known without asking the sign-in service: it is asked when the person presses Add (/apps/:kind), never for a list
     logins: loginsHere(),
@@ -182,13 +190,13 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
       return old && old.projectId !== st.projectId;
     });
     if (st.reconnect && (elsewhere || !findAccount(user, st.reconnect))) throw new Error("Account changed. Try again.");
-    const key = slot(user, st.projectId);
+    const key = slot(user, st.projectId, st.want);
     if (elsewhere || new Set(options.map((a) => a.platform)).size < options.length) {
-      picks.set(key, { id: newState(), at: Date.now(), platform: st.want, projectId: st.projectId, options });
+      picks.set(key, { user, id: newState(), at: Date.now(), platform: st.want, projectId: st.projectId, options });
       announce(user, "connectors");
       return back("pick=1");
     }
-    picks.delete(key);
+    if (!st.reconnect) picks.delete(key);
     const saved = saveAccounts(user, options);
     announce(user, "connectors");
     for (const a of saved) void pullOne(user, a.key);
@@ -202,16 +210,19 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
 connectorsApp.on(["POST", "DELETE"], "/choose", async (c) => {
   const user = c.get("user").username;
   const projectId = await destination(c);
-  const key = slot(user, projectId);
   const body = (await c.req.json().catch(() => null)) as { key?: unknown; keys?: unknown; moveFrom?: unknown } | null;
-  const pending = pickOf(key);
   const id = c.req.query("choice");
-  if (id && pending?.id !== id) return c.json({ error: "Sign-in changed. Try again." }, 409);
+  const pending = pickOf(user, projectId, false, id);
+  if (!pending) {
+    if (id && pickOf(user, projectId)) return c.json({ error: "Sign-in changed. Try again." }, 409);
+    return c.req.method === "DELETE" ? c.json({ ok: true }) : c.json({ error: "Account not found" }, 404);
+  }
+  const key = slot(user, projectId, pending.platform);
   if (c.req.method === "DELETE") {
     picks.delete(key);
+    announce(user, "connectors");
     return c.json({ ok: true });
   }
-  if (!pending) return c.json({ error: "Account not found" }, 404);
   const many = Array.isArray(body?.keys);
   const wanted = new Set(Array.isArray(body?.keys) ? body.keys : [body?.key]);
   if (!wanted.size) return c.json({ error: "Choose at least one account" }, 400);
@@ -223,6 +234,7 @@ connectorsApp.on(["POST", "DELETE"], "/choose", async (c) => {
   const saved = saveAccounts(user, selected, from);
   if (!saved.length) return c.json({ error: "Workspace changed. Try again." }, 409);
   picks.delete(key);
+  if (from !== undefined) await moved(user, saved[0]!);
   announce(user, "connectors");
   for (const a of saved) void pullOne(user, a.key);
   return many ? c.json({ accounts: saved.map(publicAccount) }, 201) : c.json(publicAccount(saved[0]!), 201);
@@ -252,6 +264,7 @@ connectorsApp.patch("/accounts/:key", async (c) => {
   if (body.moveFrom !== undefined && (findAccount(user.username, c.req.param("key"))?.projectId ?? null) !== body.moveFrom)
     return c.json({ error: "Workspace changed. Try again." }, 409);
   const a = patchAccount(user.username, c.req.param("key"), { projectId });
+  if (a) await moved(user.username, a);
   return a ? c.json(publicAccount(a)) : c.json({ error: "Not found" }, 404);
 });
 
@@ -277,7 +290,8 @@ async function pullOne(user: SessionUser | string, key: string): Promise<void> {
   if (!a) return;
   const id = `${name}/${key}`;
   const running = pulling.get(id);
-  if (running && running.connectedAt === a.connectedAt && running.token === a.token && running.projectId === a.projectId) return;
+  if (running && running.connectedAt === a.connectedAt && running.token === a.token && running.refresh === a.refresh &&
+      (running.projectId === a.projectId || a.refresh)) return;
   pulling.set(id, a);
   // A slower read (or token renewal) from before a reconnect must never overwrite the new sign-in.
   const current = () => {
@@ -290,15 +304,22 @@ async function pullOne(user: SessionUser | string, key: string): Promise<void> {
       const who = typeof user !== "string" ? user : rec ? sessionOf(rec) : user === LOCAL_USER.username ? LOCAL_USER : null;
       const analyzerId = who ? await addLoginAccount(who, a.handle, a.projectId) : undefined;
       if (!current()) return;
-      if (analyzerId) patchAccount(name, key, { analyzerId });
+      if (analyzerId) {
+        const linked = patchAccount(name, key, { analyzerId });
+        if (linked) await moved(name, linked);
+        if (!current()) return;
+      }
     }
     if (a.via === "login" && a.expiresAt && a.expiresAt <= Date.now() && !a.refresh) {
       patchAccount(name, key, { loginStatus: "needs_reconnect", pullError: "Sign-in expired", pulledAt: Date.now() });
       return;
     }
     const fresh = a.via === "login" ? await freshToken(a, a.issuer === "service" ? serviceRefresh : refreshGrant) : {};
-    if (!current()) return;
-    if (fresh.token !== a.token) patchAccount(name, key, fresh); // TikTok's refresh token changes on every refresh: keep the new one at once
+    // A move keeps the login. Save its rotated credentials even when the old workspace's read is obsolete.
+    const now = findAccount(name, key);
+    if (pulling.get(id) !== a || !now || now.connectedAt !== a.connectedAt || now.token !== a.token || now.refresh !== a.refresh) return;
+    if (fresh.token !== a.token || fresh.refresh !== a.refresh) patchAccount(name, key, fresh);
+    if (now.projectId !== a.projectId) return;
     const got = await pullAccount({ ...a, ...fresh } as StoredAccount, name);
     if (!current()) return;
     patchAccount(name, key, { stats: got.stats, posts: got.posts.sort((x, y) => y.at - x.at).slice(0, 100), ...(got.videos ? { videos: got.videos } : {}), ...(got.snapshots ? { snapshots: got.snapshots } : {}), ...(got.daily ? { daily: got.daily } : {}), name: got.name || a.name, avatar: got.avatar || a.avatar, pulledAt: Date.now(), pullError: undefined, loginStatus: "connected" });

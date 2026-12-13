@@ -1264,10 +1264,10 @@ export const listAccounts = (q = "", opts: { projectId?: string | null } = {}) =
   return fetch(`/api/instagram/accounts${qs ? `?${qs}` : ""}`).then((r) => json<InstagramAccount[]>(r));
 };
 
-export const addAccount = (urlOrUsername: string, opts: { run?: RunWhen; count?: number; mine?: boolean } = {}) =>
+export const addAccount = (urlOrUsername: string, opts: { run?: RunWhen; count?: number; mine?: boolean; projectId?: string } = {}) =>
   fetch(
     "/api/instagram/accounts",
-    jsonInit({ url: urlOrUsername, run: opts.run, count: opts.count, mine: opts.mine || undefined, ...projectBody() }),
+    jsonInit({ url: urlOrUsername, run: opts.run, count: opts.count, mine: opts.mine || undefined, ...projectBody(opts.projectId) }),
   ).then((r) => json<InstagramAccount>(r));
 
 export const patchAccount = (id: string, patch: { mine?: boolean }) =>

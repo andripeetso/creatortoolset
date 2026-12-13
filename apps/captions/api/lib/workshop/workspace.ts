@@ -17,6 +17,26 @@ import { readConnectors } from "../connectors/store";
  * $DATA_DIR/workshop/users/<username>.json  { seeded, currentProjectId }
  */
 
+const chains = new Map<string, Promise<unknown>>();
+
+/** Serialize read-modify-write per session so notes, sources and drafts never clobber each other. */
+export function chained<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const prev = chains.get(id) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  chains.set(id, tail);
+  // the map keeps only sessions with work queued: a tail nothing queued behind is dropped
+  void tail.then(() => {
+    if (chains.get(id) === tail) chains.delete(id);
+  });
+  return next;
+}
+/** Sessions with a write queued (for tests: the map does not grow without bound). */
+export const chainsOpen = () => chains.size;
+
 const USERS = path.join(env.dataDir, "workshop", "users");
 const PROJECTS = path.join(env.dataDir, "workshop", "projects");
 
@@ -55,6 +75,25 @@ export async function accountProjects(username: string): Promise<Map<string, str
     if (a.platform === "instagram" && a.via === "login" && a.analyzerId && a.projectId) out.set(a.analyzerId, a.projectId);
   }
   return out;
+}
+
+/** Follow an Instagram move (including Undo) without replacing the destination's existing primary. */
+export function syncInstagramPrimary(username: string, key: string): Promise<void> {
+  return chained(`projects:${username}`, async () => {
+    const projects = await ownedProjects(username);
+    const account = readConnectors(username).accounts.find(a => a.key === key);
+    if (!account?.analyzerId) return;
+    for (const p of projects) {
+      if (p.id === account.projectId) {
+        if (p.accountId) continue;
+        p.accountId = account.analyzerId;
+      } else {
+        if (p.accountId !== account.analyzerId) continue;
+        delete p.accountId;
+      }
+      await writeJsonAtomic(projectPath(p.id), { ...p, updatedAt: Date.now() });
+    }
+  });
 }
 
 /** The account is not this user's own after all: no project of theirs keeps it as its Instagram. */

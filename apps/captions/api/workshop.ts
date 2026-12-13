@@ -57,6 +57,7 @@ import { inJob, keepJob, saved } from "./lib/workshop/job";
 import { IllegalTransition } from "./lib/transition";
 import { pluginCheckPosted, pluginFinalsVersions } from "./lib/plugin";
 import {
+  chained,
   getWorkspace,
   inProject,
   onFor,
@@ -776,27 +777,7 @@ const draftJsonPath = (id: string, draftId: string) => path.join(sessionDir(id),
 
 /** Drafts whose generation is running in this process. */
 const generating = new Set<string>();
-const chains = new Map<string, Promise<unknown>>();
-
-export { chained as withWorkshopSession };
-
-/** Serialize read-modify-write per session so notes, sources and drafts never clobber each other. */
-function chained<T>(id: string, fn: () => Promise<T>): Promise<T> {
-  const prev = chains.get(id) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
-  const tail = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  chains.set(id, tail);
-  // the map keeps only sessions with work queued: a tail nothing queued behind is dropped
-  void tail.then(() => {
-    if (chains.get(id) === tail) chains.delete(id);
-  });
-  return next;
-}
-/** Sessions with a write queued (for tests: the map does not grow without bound). */
-export const chainsOpen = () => chains.size;
+export { chained as withWorkshopSession, chainsOpen } from "./lib/workshop/workspace";
 
 const RESTART_MSG = "Interrupted by a server restart — regenerate.";
 
@@ -2487,7 +2468,7 @@ workshopApp.post("/projects/draft-notes", async (c) => {
   return keptAlive(c, draft);
 });
 
-workshopApp.patch("/projects/:id", async (c) => {
+workshopApp.patch("/projects/:id", (c) => chained(`projects:${c.get("user").username}`, async () => {
   const user = c.get("user");
   const project = await readProject(c.req.param("id"), user);
   if (!project) return c.json({ error: "Not found" }, 404);
@@ -2505,7 +2486,7 @@ workshopApp.patch("/projects/:id", async (c) => {
   } catch (e) {
     return c.json({ error: errorMessage(e) }, 400);
   }
-});
+}));
 
 /** What deleting the workspace deletes with it, for the delete confirm (lib/workspace-delete.ts). Its owner only. */
 workshopApp.get("/projects/:id/contents", async (c) => {
