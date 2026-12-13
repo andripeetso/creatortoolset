@@ -127,29 +127,7 @@ final class NativeDesignerBridge {
     // wired by Shell
     var getSite: (() async -> Site)?
     var dispatchEvent: (([String: Any]) -> Void)?
-    weak var webView: AppWebView? {
-        didSet {
-            themeWatch = webView?.observe(\.themeColor) { [weak self] page, _ in
-                Task { @MainActor [weak self, weak page] in
-                    guard let self, self.isRunning else { return }
-                    await self.acquire()
-                    defer { self.release() }
-                    // An open or a save may have finished in the meantime. Read the latest colour.
-                    guard let page, page === self.webView, self.activeDesignId != nil else { return }
-                    await self.applyTheme()
-                }
-            }
-        }
-    }
-    private var themeWatch: NSKeyValueObservation?
-
-    /// Settings → Appearance sets the page's theme-color for Light, Dark and changes to System.
-    /// Only the interface follows it. The colour of a saved page belongs to the design.
-    private func applyTheme() async {
-        let dark = webView?.themeColor?.usingColorSpace(.sRGB).map { $0.brightnessComponent < 0.5 }
-            ?? (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
-        _ = try? await run(dark ? "view.themeDark" : "view.themeLight", timeout: 5)
-    }
+    weak var webView: AppWebView?
 
     private var view: EmbeddedEditorView?
     private var controlPort: UInt16?
@@ -263,6 +241,12 @@ final class NativeDesignerBridge {
         if rawAsk.hasPrefix(prefix) {
             guard let body = try? JSONSerialization.jsonObject(with: Data(rawAsk.dropFirst(prefix.count).utf8)) as? [String: Any],
                   let key = body["scope"] as? String, !key.isEmpty, let action = body["action"] as? String else { return invalid }
+            // Light and System can have the same page colour but a different checkmark in Preferences.
+            if action == "theme-system" || action == "theme-fixed" {
+                guard key == activeScope, let webView, let view, webView.editorView === view else { return invalid }
+                view.followAppearance(of: webView, system: action == "theme-system")
+                return ["ok": true]
+            }
             scope = key
             command = "native-designer:" + action
             discard = body["discard"] as? Bool == true
@@ -329,19 +313,23 @@ final class NativeDesignerBridge {
         let made = EmbeddedEditorView(embed)
         webView?.editorView = made   // under the page, at its slot: the Designer starts at its real size
         do {
-            try made.start(port: port, token: token, dataDir: "designer")
+            try made.start(port: port, token: token, dataDir: "designer", root: workRoot)
         } catch {
             webView?.editorView = nil
             throw error
         }
         view = made
+        made.onThemeChoice = { [weak self] choice in
+            guard let self, let id = self.activeDesignId, self.webView?.editorView === self.view else { return }
+            self.emit(["type": "theme", "designId": id, "choice": choice])
+        }
         controlPort = port
         controlToken = token
         AppLog.write("[native-designer] started in the window, control server on 127.0.0.1:\(port)")
     }
 
     /// One request to the Designer.
-    private func rpc(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 30) async throws -> Any {
+    func rpc(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 30) async throws -> Any {
         guard let port = controlPort, let token = controlToken else { throw NativeEditorRPCError.remoteError("The Designer is not running.") }
         let payload: [String: Any] = ["token": token, "method": method, "params": params, "timeoutMs": Int(timeout * 1000)]
         guard JSONSerialization.isValidJSONObject(payload), var line = try? JSONSerialization.data(withJSONObject: payload) else {
@@ -413,8 +401,8 @@ final class NativeDesignerBridge {
         let gen = generation
         do {
             try ensureRunning()
+            if let webView { view?.followAppearance(of: webView) }
             guard let site = await getSite?() else { throw SiteError.status(0) }
-            await applyTheme()
             // open here already: its changes stay as they are. Its tab is opened again if it was closed there, and
             // brought to the front if another was
             if activeDesignId == designId, activeBase == site.base, let doc = activeDoc {

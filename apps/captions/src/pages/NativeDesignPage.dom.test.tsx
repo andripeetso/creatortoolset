@@ -1,9 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Design } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
+import { ShareThemeProvider } from "@/components/ShareTheme";
+import { SHARE_THEME_KEY } from "@/lib/share-theme";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -109,6 +112,48 @@ afterEach(async () => {
 });
 
 describe("where a design opens", () => {
+  it("only the open Designer can change the app's appearance and the choice persists", async () => {
+    macApp(true);
+    served = kept;
+    const rootElement = document.documentElement;
+    const meta = document.createElement("meta");
+    meta.name = "theme-color";
+    document.head.append(meta);
+    const storage = new Map([[SHARE_THEME_KEY, "light"]]);
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    try {
+      await act(async () => root!.render(
+        <MemoryRouter><ShareThemeProvider><DesignGate id={kept.id} page={() => null} /></ShareThemeProvider></MemoryRouter>,
+      ));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+      const scope = scoped.find((a) => a.action.startsWith("open:"))!.scope;
+      expect(scoped).toContainEqual({ action: "theme-fixed", scope });
+      const event = { type: "theme", designId: kept.id, scope, choice: "dark" };
+      await says({ ...event, scope: "previous" });
+      await says({ ...event, scope: undefined });
+      await says({ ...event, choice: "invalid" });
+      expect(localStorage.getItem(SHARE_THEME_KEY)).toBe("light");
+      await says(event);
+      expect(meta.content).toBe("#0b0b10");
+      expect(rootElement.classList.contains("dark")).toBe(true);
+      expect(localStorage.getItem(SHARE_THEME_KEY)).toBe("dark");
+      await says({ ...event, choice: "light" });
+      expect(meta.content).toBe("#fafafa");
+      await says({ ...event, choice: "system" });
+      expect(localStorage.getItem(SHARE_THEME_KEY)).toBe("system");
+      expect(scoped).toContainEqual({ action: "theme-system", scope });
+      expect(scoped.filter((a) => a.action.startsWith("open:"))).toHaveLength(1);
+    } finally {
+      meta.remove();
+      vi.unstubAllGlobals();
+      rootElement.classList.remove("dark");
+      rootElement.style.removeProperty("color-scheme");
+    }
+  });
+
   it("with no Designer here: the page's own designer, and a design the Designer keeps as its frames' pictures", async () => {
     macApp(false);
     await show(plain);

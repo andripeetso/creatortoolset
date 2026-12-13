@@ -3,13 +3,14 @@ import { Download, X } from "lucide-react";
 import { toast } from "sonner";
 import { framesReady, DESIGN_LIMITS, type Design } from "@contracts/design";
 import { AppBar } from "@/components/AppBar";
+import { useShareTheme } from "@/components/ShareTheme";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
 import { nativeScript, type NativeScript } from "@/lib/design/native-script";
 import { copyForConversion, DesignChanged, getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
-import { closeNativeDesigner, designerFonts, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerViewport } from "@/lib/native-designer";
+import { closeNativeDesigner, designerFonts, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
 import type { NativeViewport } from "@/lib/native-editor";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
 import { zipStored } from "@/lib/story-split";
@@ -137,6 +138,7 @@ function NativeDesignPage({ design: first, onOld, onDone, copy, changed, onChang
   copy?: CopyNavigation;
 }) {
   const [design, setDesign] = useState(first);
+  const { choice, setChoice } = useShareTheme();
   const [naming, setNaming] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
   const queuedName = useRef<string | null>(null);
@@ -375,10 +377,17 @@ function NativeDesignPage({ design: first, onOld, onDone, copy, changed, onChang
     return () => clearTimeout(timer);
   }, [phase, otherAt, busy, saved, pending, error, save, saveAttempt]);
 
+  const systemTheme = choice === "system";
+  useEffect(() => {
+    if (phase === "open" && scope.current) void setNativeDesignerSystemTheme(scope.current, systemTheme);
+  }, [phase, systemTheme]);
+
   useEffect(() => onNativeDesignerEvent((e) => {
     const key = scope.current;
     if (!key || e.designId !== first.id || (e.scope && e.scope !== key)) return;
-    if (e.type === "dirty") {
+    if (e.type === "theme") {
+      if (e.scope === key) setChoice(e.choice);
+    } else if (e.type === "dirty") {
       dirty.current = e.dirty;
       setSaveAttempt((n) => n + 1);
       setSaved((s) => s === "saving" ? s : e.dirty ? "unsaved" : "saved");
@@ -395,7 +404,7 @@ function NativeDesignPage({ design: first, onOld, onDone, copy, changed, onChang
       if (e.changed) void conflict(key);
       else setError(e.error ?? "The design was not saved");
     }
-  }), [first.id, conflict]);
+  }), [first.id, conflict, setChoice]);
 
   const rename = (typed: string) => {
     if (renaming || phase !== "open") return;

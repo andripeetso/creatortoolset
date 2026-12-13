@@ -33,6 +33,7 @@ void dg_embed_destroy(void *designer);
  *
  *   {"t":"resize","w":1200,"h":700,"scale":2}
  *   {"t":"visible","on":true}                  off: frames still run (the control server is answered), nothing is drawn
+ *   {"t":"theme","dark":true,"system":false}   the resolved appearance and whether Settings follows the system
  *   {"t":"focus","on":true}                    the view has the keyboard
  *   {"t":"move","x":10,"y":20}
  *   {"t":"button","x":10,"y":20,"b":0,"down":true,"mods":0}      b: 0 left, 1 right, 2 middle
@@ -53,7 +54,8 @@ void dg_embed_event(void *designer, const char *event_json);
  *   {"after": 16,            milliseconds until it wants the next frame: 0 at once, -1 not before it wakes the host
  *    "cursor": "default",    default, none, pointer, text, crosshair, grab, grabbing, not-allowed, ew-resize,
  *                            ns-resize, move, wait
- *    "ime": {"x":1,"y":2,"w":3,"h":18}}   where text is being typed, for the input system's window; null when nowhere
+ *    "ime": {"x":1,"y":2,"w":3,"h":18},   where text is being typed, for the input system's window; null when nowhere
+ *    "themeChoice": "light"}               only when the user asks the host to switch to light, dark or system
  */
 const char *dg_embed_frame(void *designer);
 

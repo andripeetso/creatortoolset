@@ -1,4 +1,5 @@
 import type { NativeViewport } from "@/lib/native-editor";
+import type { ThemeChoice } from "@/components/ShareTheme";
 import type { NativeScript } from "@/lib/design/native-script";
 import { thisMacBridge } from "@/lib/thisMac";
 
@@ -20,6 +21,7 @@ export interface NativeDesignerStatus {
 }
 
 export type NativeDesignerEvent = { scope?: string } & (
+  | { type: "theme"; designId: string; choice: ThemeChoice }
   | { type: "selection"; designId: string; ids: number[] }
   | { type: "dirty"; designId: string; dirty: boolean }
   | { type: "saved"; designId: string; frames: number; pending?: boolean; /** the save's Design.native.at */ at?: number }
@@ -67,6 +69,8 @@ export const openNativeDesigner = (scope: string, opts: { designId: string; rect
 
 export const setNativeDesignerViewport = (scope: string, viewport: NativeViewport) => scoped(scope, "viewport:" + JSON.stringify(viewport));
 
+export const setNativeDesignerSystemTheme = (scope: string, system: boolean) => scoped(scope, system ? "theme-system" : "theme-fixed");
+
 export const saveNativeDesigner = (scope: string, frames: boolean | "over" | "original", expected?: number) =>
   scoped(scope, typeof frames === "string" ? "save-" + frames : frames ? "save" : "save-quick", expected);
 
@@ -96,12 +100,13 @@ export function designerFonts(own: readonly { id: string }[]): string[] {
   return [...app, ...own.map((f) => `/api/designs/fonts/${f.id}`)];
 }
 
-const EVENTS = new Set<NativeDesignerEvent["type"]>(["dirty", "saved", "save_error", "closed", "selection"]);
+const EVENTS = new Set<NativeDesignerEvent["type"]>(["dirty", "saved", "save_error", "closed", "selection", "theme"]);
 
 /** What the Designer says by itself: the open design changed, was saved, or was closed. Returns the unsubscribe. */
 export function onNativeDesignerEvent(handler: (e: NativeDesignerEvent) => void): () => void {
   const listen = (ev: Event) => {
     const detail = (ev as CustomEvent<unknown>).detail as Partial<NativeDesignerEvent> | null;
+    if (detail?.type === "theme" && detail.choice !== "light" && detail.choice !== "dark" && detail.choice !== "system") return;
     if (detail && typeof detail === "object" && typeof detail.designId === "string" && EVENTS.has(detail.type as NativeDesignerEvent["type"])) handler(detail as NativeDesignerEvent);
   };
   window.addEventListener("mac-native-designer", listen);

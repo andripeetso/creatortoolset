@@ -43,6 +43,7 @@ struct EditorFrame: Equatable {
     /// Milliseconds until it wants the next frame: 0 at once, -1 not before it wakes this app.
     var after = -1.0
     var cursor = "default"
+    var themeChoice: String?
     /// Where text is being typed, in the view's points from its top left; nil when nowhere.
     var ime: CGRect?
 
@@ -50,6 +51,7 @@ struct EditorFrame: Equatable {
         guard let reply = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return }
         after = reply["after"] as? Double ?? -1
         cursor = reply["cursor"] as? String ?? "default"
+        themeChoice = reply["themeChoice"] as? String
         if let at = reply["ime"] as? [String: Any], let x = at["x"] as? Double, let y = at["y"] as? Double,
            let w = at["w"] as? Double, let h = at["h"] as? Double {
             ime = CGRect(x: x, y: y, width: w, height: h)
@@ -94,12 +96,12 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
 
     /// Makes the editor in this view's layer, with its control server on `port`. `dataDir`: the folder in this app's
     /// own (Application Support) where what the person set in it is kept.
-    func start(port: UInt16, token: String, dataDir: String = "editor") throws {
+    func start(port: UInt16, token: String, dataDir: String = "editor", root: URL = appSupport) throws {
         let size = bounds.isEmpty ? CGSize(width: 1200, height: 700) : bounds.size
         metal.contentsScale = scale
         let config: [String: Any] = ["width": Double(size.width), "height": Double(size.height), "scale": Double(scale),
                                      "controlPort": Int(port), "controlToken": token,
-                                     "dataDir": appSupport.appendingPathComponent(dataDir).path]
+                                     "dataDir": root.appendingPathComponent(dataDir).path]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         guard let made = embed.create(Unmanaged.passUnretained(metal).toOpaque(), json) else {
             let why = embed.lastError().map { String(cString: $0) } ?? ""
@@ -122,6 +124,7 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
     func destroy() -> Bool {
         guard let editor, !calling else { return false }
         self.editor = nil
+        themeWatch = nil
         watching.forEach(NotificationCenter.default.removeObserver)
         watching = []
         link?.invalidate()
@@ -142,6 +145,24 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
             }
         }
         return true
+    }
+
+    // MARK: Designer appearance
+
+    var onThemeChoice: ((String) -> Void)?
+    private var themeWatch: NSKeyValueObservation?
+
+    /// Settings → Appearance sets theme-color, including when System changes. Send it with the
+    /// view's other state so a delayed frame still receives it without waiting on a document save.
+    func followAppearance(of web: AppWebView, system: Bool = false) {
+        themeWatch = web.observe(\.themeColor, options: [.initial]) { [weak self] page, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.page === page else { return }
+                let dark = page.themeColor?.usingColorSpace(.sRGB).map { $0.brightnessComponent < 0.5 }
+                    ?? (page.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+                self.send(["t": "theme", "dark": dark, "system": system])
+            }
+        }
     }
 
     // MARK: Events in
@@ -201,6 +222,7 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
         while !held.isEmpty { embed.event(editor, held.removeFirst()) }
         let reply = EditorFrame(embed.frame(editor).map { String(cString: $0) } ?? "")
         calling = false
+        if let choice = reply.themeChoice { onThemeChoice?(choice) }
         if reply.ime != last.ime { inputContext?.invalidateCharacterCoordinates() }
         last = reply
         showCursor()

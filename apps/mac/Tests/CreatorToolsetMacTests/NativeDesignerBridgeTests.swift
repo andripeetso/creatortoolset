@@ -234,34 +234,88 @@ final class NativeDesignerBridgeTests: XCTestCase {
 
     @MainActor
     func testDesignerFollowsThePageAtOpenAndWhenAppearanceChangesWithoutReopening() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let fake = FakeSite()
-        fake.answer = { _ in (200, #"{"id":"\#(self.design)","name":"Cover","native":{"at":1000,"size":8,"frames":[]}}"#) }
-        fake.bytes = { $0.path.contains("/native?v=") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
-        let designer = Designer()
-        let switched = expectation(description: "The open Designer switched to dark")
-        let control = MockControlServer(token: "test") { call in
-            let reply = designer.answer(call)
-            if call.params["command"] as? String == "view.themeDark" { switched.fulfill() }
-            return reply
+        guard ProcessInfo.processInfo.environment["CT_DESIGNER_DYLIB"] != nil else {
+            throw XCTSkip("Set CT_DESIGNER_DYLIB to test the embedded Designer.")
         }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
         let web = AppWebView()
+        defer { web.configuration.userContentController.removeAllScriptMessageHandlers() }
         let loaded = keyValueObservingExpectation(for: web, keyPath: "themeColor")
         web.loadHTMLString("<meta name='theme-color' content='#fafafa'>", baseURL: nil)
         await fulfillment(of: [loaded], timeout: 5)
+
+        let fake = FakeSite()
+        fake.answer = { request in
+            if request.method == "GET" { return (200, #"{"id":"\#(self.design)","name":"Cover","updatedAt":1}"#) }
+            return (200, #"{"native":{"at":2,"revision":"00000000-0000-4000-8000-000000000001","frames":[{"id":2,"w":0}]}}"#)
+        }
         let bridge = NativeDesignerBridge()
         bridge.webView = web
         bridge.workRoot = root
         bridge.getSite = { Site(base: fake.url, cookies: []) }
-        bridge.attachForTesting(port: control.port, token: "test")
-        let opened = await bridge.handleAsk(#"native-designer:open:{"designId":"\#(design)","rect":\#(rect)}"#)
+        defer { bridge.terminateSynchronously() }
+        func ask(_ action: String, scope: String = "current") async throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        let opened = try await ask(#"""
+        open:{"designId":"\#(design)","rect":\#(rect),"script":{"pictures":[],"steps":[
+            {"command":"node.create","params":{"type":"frame","name":"Cover","width":120,"height":160}}
+        ]}}
+        """#)
         XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
-        XCTAssertTrue(designer.commands.contains { $0.command == "view.themeLight" })
+        let saved = await bridge.save(frames: true)
+        XCTAssertEqual(saved["ok"] as? Bool, true, "\(saved)")
+        let view = try XCTUnwrap(web.editorView)
+        func checkTheme(dark: Bool) async throws {
+            // ui.inspect is answered before layout. Let the frame that received the input finish first.
+            _ = try await bridge.rpc("ui.inspect")
+            let state = try await bridge.rpc("ui.inspect") as? [String: Any]
+            XCTAssertEqual(state?["dark"] as? Bool, dark)
+            XCTAssertEqual((state?["tabs"] as? [Any])?.count, 1)
+            XCTAssertTrue(web.editorView === view)
+        }
+        func setAppearance(dark: Bool) async throws {
+            let changed = keyValueObservingExpectation(for: web, keyPath: "themeColor")
+            let color = dark ? "#0b0b10" : "#fafafa"
+            _ = try await web.evaluateJavaScript("document.querySelector('meta').content = '\(color)'")
+            await fulfillment(of: [changed], timeout: 5)
+            try await checkTheme(dark: dark)
+        }
+        try await checkTheme(dark: false)
+        let stale = try await ask("theme-system", scope: "previous")
+        XCTAssertEqual(stale["ok"] as? Bool, false)
+        let following = try await ask("theme-system")
+        XCTAssertEqual(following["ok"] as? Bool, true)
+        try await setAppearance(dark: true)
+        try await setAppearance(dark: false)
 
-        _ = try await web.evaluateJavaScript("document.querySelector('meta').content = '#0b0b10'")
-        await fulfillment(of: [switched], timeout: 5)
-        XCTAssertEqual(designer.commands.filter { $0.command == "file.open" }.count, 1)
+        // The moon button requests a change. Until the page accepts it, the Designer stays light.
+        let requested = expectation(description: "The moon button asked the page for Dark")
+        bridge.dispatchEvent = { event in
+            if event["type"] as? String == "theme" {
+                XCTAssertEqual(event["choice"] as? String, "dark")
+                XCTAssertEqual(event["designId"] as? String, self.design)
+                XCTAssertEqual(event["scope"] as? String, "current")
+                requested.fulfill()
+            }
+        }
+        // The windowless host starts at 1200 × 700. The theme button is 26 points from the right edge.
+        view.send(["t": "focus", "on": true])
+        view.send(["t": "move", "x": 1174, "y": 20])
+        _ = try await bridge.rpc("ui.inspect")
+        for down in [true, false] {
+            view.send(["t": "button", "x": 1174, "y": 20, "b": 0, "down": down])
+            _ = try await bridge.rpc("ui.inspect")
+        }
+        await fulfillment(of: [requested], timeout: 5)
+        try await checkTheme(dark: false)
+        let fixed = try await ask("theme-fixed")
+        XCTAssertEqual(fixed["ok"] as? Bool, true)
+        try await setAppearance(dark: true)
+        await bridge.pollOnce()
         XCTAssertFalse(bridge.isDirty)
         await bridge.close()
     }

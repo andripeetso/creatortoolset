@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 import XCTest
 @testable import CreatorToolsetMac
 
@@ -73,6 +74,26 @@ final class EmbeddedEditorTests: XCTestCase {
         XCTAssertEqual(frame.ime, CGRect(x: 1, y: 2, width: 3, height: 18))
         XCTAssertNil(EditorFrame(#"{"after":0,"cursor":"default","ime":null}"#).ime)
         XCTAssertEqual(EditorFrame("").after, -1, "no answer: no frame until the editor wakes the app")
+    }
+
+    @MainActor func testAppearanceReachesTheViewEvenBeforeItCanDraw() async throws {
+        let page = AppWebView()
+        defer { page.configuration.userContentController.removeAllScriptMessageHandlers() }
+        let loaded = keyValueObservingExpectation(for: page, keyPath: "themeColor")
+        page.loadHTMLString("<meta name='theme-color' content='#0b0b10'>", baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 5)
+        let view = EmbeddedEditorView(Told.embed)
+        view.page = page
+        try view.start(port: 51234, token: "test")
+        defer { view.destroy() }
+        let before = Told.frames
+        Told.events = []
+        view.followAppearance(of: page)
+        view.followAppearance(of: page, system: true)
+        let events = try Told.events.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(events.compactMap { $0["dark"] as? Bool }, [true, true])
+        XCTAssertEqual(events.compactMap { $0["system"] as? Bool }, [false, true])
+        XCTAssertEqual(Told.frames, before)
     }
 
     @MainActor func testViewSendsEventsOneAtATimeAndRunsFramesWithNoWindow() throws {

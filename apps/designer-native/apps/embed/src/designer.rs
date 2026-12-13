@@ -156,6 +156,8 @@ pub struct Designer {
     scale: f32,
     /// The pixel size the surface is configured for; `None` when it must be configured again.
     configured: Option<(u32, u32)>,
+    /// The app resolves System too. Its choice stays in force while a request from the toolbar goes back to it.
+    host_theme: Option<(&'static str, egui::Theme)>,
     visible: bool,
     focused: bool,
     translator: Translator,
@@ -258,6 +260,7 @@ impl Designer {
             size: vec2(config.width, config.height),
             scale: config.scale.max(0.5),
             configured: None,
+            host_theme: None,
             visible: true,
             focused: false,
             translator: Translator::default(),
@@ -310,6 +313,10 @@ impl Designer {
                 self.scale = scale.max(0.5);
                 self.configured = None;
             }
+            HostEvent::Theme { dark, system } => {
+                let (choice, color) = if *dark { ("dark", egui::Theme::Dark) } else { ("light", egui::Theme::Light) };
+                self.host_theme = Some((if *system { "system" } else { choice }, color));
+            }
             HostEvent::Visible { on } => {
                 self.visible = *on;
                 self.hidden.store(!on, Ordering::Relaxed);
@@ -344,11 +351,28 @@ impl Designer {
 
     /// Runs one frame and draws it when the view shows. What the host does next, as the header's JSON.
     pub fn run_frame(&mut self) -> String {
+        // Apply the latest appearance before layout, even after a long pause between frames.
+        // A theme command from the editor itself requests an app-wide change at the end of this frame.
+        let mut host_theme = self.host_theme.map(|(choice, _)| choice);
+        if let Some(theme) = host_theme
+            && self.fig.session.prefs.theme != theme
+        {
+            let command = match theme {
+                "system" => "view.themeSystem",
+                "dark" => "view.themeDark",
+                _ => "view.themeLight",
+            };
+            if let Err(error) = self.fig.session.execute(command, &json!({})) {
+                log::warn!("Could not apply the app theme: {error}");
+                host_theme = None; // retry next frame without reporting the stale preference as a click
+            }
+        }
         let now = Instant::now();
         let pixels_per_point = self.scale * self.ctx.zoom_factor();
         let (w, h) = self.pixels();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32, h as f32) / pixels_per_point);
         let mut raw = egui::RawInput {
+            system_theme: self.host_theme.map(|(_, color)| color),
             screen_rect: Some(screen),
             max_texture_side: Some(self.render.device.limits().max_texture_dimension_2d as usize),
             time: Some(self.started.elapsed().as_secs_f64()),
@@ -409,7 +433,11 @@ impl Designer {
             let r = ime.cursor_rect;
             json!({"x": r.min.x * zoom, "y": r.min.y * zoom, "w": r.width() * zoom, "h": r.height() * zoom})
         });
-        json!({"after": after, "cursor": cursor(output.platform_output.cursor_icon), "ime": ime}).to_string()
+        let mut reply = json!({"after": after, "cursor": cursor(output.platform_output.cursor_icon), "ime": ime});
+        if host_theme.is_some_and(|theme| self.fig.session.prefs.theme != theme) {
+            reply["themeChoice"] = json!(self.fig.session.prefs.theme);
+        }
+        reply.to_string()
     }
 
     /// What the frame asks of its window, which here is the host's view: the screenshots it wants (returned, for
