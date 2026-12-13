@@ -2,7 +2,7 @@ import { useState } from "react";
 import { hostsNone, hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
 import { useAuth } from "@/lib/auth";
 import { addRefused } from "@/lib/library";
-import { addImports, useImportQueue } from "@/lib/import-queue";
+import { addImports } from "@/lib/import-queue";
 import { thisMacBridge } from "@/lib/thisMac";
 import { isServerHere, pickCopyFolder, releaseCopyFolder, useImportQuestion } from "./Import";
 import { fileLooks, ImportChoices, importOptions, type ImportAsk, type ImportChoice, type Processing } from "./ImportChoices";
@@ -23,6 +23,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   onError: (message: string) => void;
 }) {
   const libId = library?.id;
+  const [checking, setChecking] = useState(0);
   const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
   const serverHere = isServerHere(useAuth((s) => s.kind), watch);
   const importQ = useImportQuestion({ serverHere, copyImports: !!library?.settings.copyImports, onError });
@@ -42,6 +43,18 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
       return [];
     }
     const all = Array.from(files); // before the picker is cleared
+    setChecking((n) => n + all.length);
+    try {
+      return await prepare(all, paths);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : "Could not add files");
+      return [];
+    } finally {
+      setChecking((n) => n - all.length);
+    }
+  };
+
+  const prepare = async (all: File[], paths?: Map<File, string>) => {
     const look = await importQ.prepare(all, paths);
     // picked or dropped in the Mac app on its own server: they are added where they are (lib/library.ts uploadFile)
     // indexed on this Mac: nothing uploads either
@@ -96,10 +109,8 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   const queue = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { upload?: boolean; start: Processing }): number[] => {
     if (!libId) return [];
     const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac: onMacNow(), hostsOriginals: hostsOriginals(sent()), readOnly: library?.readOnly });
-    addImports(files, { libraryId: libId, folderId: folder ?? undefined, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
-    const items = useImportQueue.getState().items;
-    return files.flatMap((f) => items.filter((u) => u.file === f).slice(-1).map((u) => u.key));
+    return addImports(files, { libraryId: libId, folderId: folder ?? undefined, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
   };
 
-  return { add, dialog: <ImportChoices ask={importAsk} /> };
+  return { add, checking: importAsk ? 0 : checking, dialog: <ImportChoices ask={importAsk} /> };
 }

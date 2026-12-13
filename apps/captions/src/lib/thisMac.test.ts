@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setCurrentWorkspace } from "./current-workspace";
-import { allowOtherDevices, cacheFolder, chooseCacheFolder, chooseCopyFolderOnMac, droppedOnMac, installInMacAi, onThisMac, pathOnMac } from "./thisMac";
+import { allowOtherDevices, cacheFolder, chooseCacheFolder, chooseCopyFolderOnMac, droppedOnMac, installInMacAi, onThisMac, pathOnMac, pathsOnMac } from "./thisMac";
 
 const bridgeWith = (postMessage: (m: string) => Promise<unknown>) => vi.stubGlobal("window", { webkit: { messageHandlers: { thisMac: { postMessage } } } });
 
@@ -50,6 +50,18 @@ describe("Install through the Mac app", () => {
 describe("where a picked file is on this Mac", () => {
   const file = (name: string, size: number, lastModified = 1_700_000_000_000) => new File([new Uint8Array(size)], name, { lastModified });
   const at = (path: string, size: number, modified = 1_700_000_000_000) => ({ path, name: path.split("/").pop(), size, modified });
+
+  it("matches a mixed batch with one picker read and leaves ambiguous files unmatched", async () => {
+    const files = Array.from({ length: 148 }, (_, i) => file(`clip-${i}.${i % 2 ? "mov" : "jpg"}`, i));
+    const picked = files.map((f) => at(`/a/${f.name}`, f.size));
+    const ask = vi.fn(async () => ({ files: [...picked, at("/b/clip-0.jpg", 0)] }));
+    bridgeWith(ask);
+    const paths = await pathsOnMac(files);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(paths.size).toBe(147);
+    expect(paths.get(files[0]!)).toBeUndefined();
+    expect(paths.get(files[147]!)).toBe("/a/clip-147.mov");
+  });
 
   it("matches by name and size, and by the time it changed when two picked files share both", async () => {
     withBridge({ files: [at("/a/C0001.MP4", 10), at("/b/C0001.MP4", 10, 1_600_000_000_000), at("/a/C0002.MP4", 20)] });

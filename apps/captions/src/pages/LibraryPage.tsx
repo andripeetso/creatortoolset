@@ -1,4 +1,4 @@
-import { startTransition, useEffect, useRef, useState } from "react";
+import { startTransition, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
@@ -61,8 +61,9 @@ import { libraryFacets } from "@/lib/library-slots";
 import { warmThumbs } from "@/lib/warm-thumbs";
 import { ClipPanel } from "./library/ClipPanel";
 import { AssetRow, AssetTile, LIST_CONTAINER, PhotoMasonry, RowFrame, TileFrame } from "./library/ClipCards";
-import { ImportOutcome, ImportSummary, PlaceholderTile, commonAspect, going, outcomeLine, placeholderShown, placeholderWide, summaryLine } from "./library/Placeholders";
-import { cancelImports, dismissImports, onImported, retryImport, useImportQueue } from "@/lib/import-queue";
+import { commonAspect, placeholderShown } from "./library/Placeholders";
+import { ImportCards, ImportProgress } from "./library/ImportProgress";
+import { useImportQueue, useImportRefresh, type QueueItem } from "@/lib/import-queue";
 import { ClipView } from "./library/ClipView";
 import { FoundInClips } from "./library/FoundInClips";
 import { clipHref, folderMoveOptions, folderTo, foldersAt, holdsClips, moveOptions, moveSteps, takesFolders, trailOf } from "./library/folders";
@@ -112,7 +113,7 @@ import { cardColumns, LibraryViewMenu, useCardSize, useLibraryView } from "./lib
  * from the top, in the folder when one is open: titles and tags (FTS5, api/library/query.ts) and what is said in the
  * clips (api/library/search.ts), where a moment found (a line said, a shot, a timeline moment) opens the preview at its second. A card opens its preview; dragged
  * onto a folder or a tab it moves there, at once on screen (./library/moves.ts), with Undo. Right-click on the empty
- * space: New folder (in the folder open), Upload. Uploads go in one at a time, from the tray. A card being prepared updates when the server
+ * space: New folder (in the folder open), Upload. The import queue keeps going across pages. A card being prepared updates when the server
  * finishes it (the change stream), without polling. Finals has its own tool (/finals): its folder is not shown here.
  */
 
@@ -136,9 +137,6 @@ export default function LibraryPage() {
   const [roll, setRoll] = useState<Roll | null>(null);
   const [facets, setFacets] = useState<Record<string, string[]>>({}); // plug-in sidebar filters picked so far
   const [filters, setFilters] = useState<LibraryFilters>({}); // tags, when, where (./library/Filters.tsx)
-  // a drop's files, going in side by side: the app's own queue (lib/import-queue.ts), so leaving this page keeps them
-  // going and coming back shows their cards and the line as they are
-  const queue = useImportQueue();
   const [sharing, setSharing] = useState<AssetCard | null>(null); // the clip whose share box is open (right-click Share…)
   const [setting, setSetting] = useState<Collection | null>(null); // the folder whose Folder settings is open
   const [tabSettings, setTabSettings] = useState(false);
@@ -183,7 +181,7 @@ export default function LibraryPage() {
   }, [libId]);
   const [hiddenTabs, hideTab] = useHiddenTabs(libId);
   // this library's files on their way in (the queue is the whole app's)
-  const uploads = queue.items.filter((u) => u.libraryId === libId);
+  const hasUploads = useImportQueue((s) => s.items.some((u) => u.libraryId === libId));
   /** a workspace given to this person by its owner, or the Media Library on Read for them: to look at and download from,
    *  never change (the server refuses). `canAdd`: the owner's library takes their uploads all the same (Read & write). */
   const me = useMe();
@@ -337,7 +335,7 @@ export default function LibraryPage() {
     sourceList?.length === 0 &&
     !watch?.folders.length &&
     !storageError && !remoteFolders &&
-    !uploads.length &&
+    !hasUploads &&
     trashPeek.data?.items.length === 0;
   // nothing at all yet (no clip and no folder): the page is the drop box, with no toolbar (11-19, Andri)
   const bare = firstScreen && !collections.some(holdsClips);
@@ -476,23 +474,16 @@ export default function LibraryPage() {
   const macRemote = !!thisMacBridge() && !serverHere;
   const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
   // the add of files: the sheet, then the import queue (./library/AddFiles.tsx), the same in the AI Editor's Media Pool
-  const { add: addFilesRaw, dialog: importDialog } = useAddFiles({ library, watch, folder: into, folderBlur: openFolder?.blur, faceBlur, onError: setError });
+  const { add: addFilesRaw, checking, dialog: importDialog } = useAddFiles({ library, watch, folder: into, folderBlur: openFolder?.blur, faceBlur, onError: setError });
   const addFiles = (files: FileList | File[] | null, paths?: Map<File, string>) => {
     setError(null);
     return addFilesRaw(files, paths);
   };
   useEffect(() => setError(null), [libId, open, trash]);
-  // a file of this library went in: its clips (and the folder's count) read again
-  useEffect(
-    () =>
-      onImported((lib, folderId) => {
-        if (lib !== libId) return;
-        reload();
-        if (folderId) reloadFolders();
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload and reloadFolders read the page's current lists
-    [libId],
-  );
+  // A batch can outlive the view it started in. Refresh the current view, including the last file.
+  useImportRefresh(libId, () => {
+    void Promise.all([first.refreshAfterWrite(), folderList.refreshAfterWrite(), counts.refreshAfterWrite()]).catch((e) => setError(message(e)));
+  });
 
   const saved = (l: LibrarySummary) => setLibraries((all) => all?.map((x) => (x.id === l.id ? l : x)) ?? all);
   const organize = useOrganize({ onSaved: saved, setFolders: folderList.set });
@@ -1104,6 +1095,7 @@ export default function LibraryPage() {
   const serverHas = serverKind === "mac" || !library || !hostsNone(library.settings.upload);
   // a sound plays in place on a click (quick-play.ts); a plug-in source's item has no file here to play (openClip)
   const playOf = (a: AssetCard) => (a.kind === "audio" && !a.review && !a.id.startsWith("ext_") ? () => void toggleQuickPlay(a, serverHas) : undefined);
+  const destinations = moveOptions(collections, into);
   const menuFor = (a: AssetCard) =>
     a.id.startsWith("ext_") ? undefined : (
       <ClipMenu
@@ -1115,7 +1107,7 @@ export default function LibraryPage() {
             ? { on: offline.versions.includes(a.versionId), set: (on) => void keepOffline({ version: a.versionId }, on) }
             : undefined
         }
-        moveTo={moveOptions(collections, into)}
+        moveTo={destinations}
         tags={tags}
         count={carried(a).length}
         on={{
@@ -1222,31 +1214,20 @@ export default function LibraryPage() {
   // a drop's files as cards (./library/Placeholders.tsx), first in the folder they were dropped in, until each clip's own card is here.
   // Under a kind's tab the files of that kind (with All hidden a drop showed no card at all, so no copy was seen to
   // run); none while a search, a roll or a filter narrows the list
-  const onPage = (id: string) => shown.some((a) => a.id === id);
-  const folderUploads =
-    trash || term || picked || source ? [] : uploads.filter((u) => (u.folderId ?? null) === (into ?? null) && (kind === "all" || kindOf(u.file.name) === kind));
-  // an added file's card waits for its clip's own card, and that one may never come here: a library that files clips
-  // by itself puts it in its shoot's folder, and a late date puts it on a later page. So the card stays until the list
-  // is next read, with the clip or without it
-  const [settled, setSettled] = useState<readonly number[]>([]);
-  useEffect(() => {
-    const now = uploads.filter((u) => u.status === "added" && !settled.includes(u.key)).map((u) => u.key);
-    if (now.length) setSettled((was) => [...was, ...now]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the list read again is the moment; the uploads are read as they are then
-  }, [first.data]);
-  const pending = folderUploads.filter((u) => placeholderShown(u, onPage) && !settled.includes(u.key));
+  const onPage = new Set(shown.map((a) => a.id));
+  const inFolder = (u: QueueItem) =>
+    !trash && !term && !picked && !source && u.libraryId === libId && (u.folderId ?? null) === into && (kind === "all" || kindOf(u.file.name) === kind);
+  // A late date or automatic filing can put a clip on another page. Retire its Added card on the next list read.
+  const settled = useMemo(() => {
+    const { items } = useImportQueue.getState();
+    return new Set(items.filter((u) => u.libraryId === libId && u.status === "added").map((u) => u.key));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- snapshot when the list changes, not at every byte
+  }, [first.data, libId]);
+  const visibleImport = (u: QueueItem) => inFolder(u) && !settled.has(u.key) && placeholderShown(u, (id) => onPage.has(id));
+  const pending = useImportQueue((s) => s.items.some(visibleImport));
+  const placeholders = pending && <ImportCards visible={visibleImport} aspect={view === "gallery" ? commonAspect(shown) : undefined} />;
   // the folders above the clips, where the clips are not in the same grid (the Gallery, photos)
   const folderCards = shownFolders.length > 0 && <FolderGrid size="small" columns={columns}>{shownFolders.map((c) => <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />)}</FolderGrid>;
-  const placeholders = pending.map((u) => <PlaceholderTile key={`up-${u.key}`} upload={u} onRetry={() => retryImport(u.key)} onCancel={() => cancelImports([u.key])} onDismiss={() => dismissImports([u.key])} />);
-  // in the Gallery each takes its clip's cell: the file's own shape once read, the library's usual one before
-  const usual = commonAspect(shown);
-  const galleryLead = pending.map((u) => {
-    const wide = placeholderWide(u, usual);
-    return { key: `up-${u.key}`, wide, node: <PlaceholderTile gallery wide={wide} upload={u} onRetry={() => retryImport(u.key)} onCancel={() => cancelImports([u.key])} onDismiss={() => dismissImports([u.key])} /> };
-  });
-  const importLine = summaryLine(uploads, queue.startedAt, Date.now(), queue.usd);
-  const importOutcome = outcomeLine(folderUploads, !!into);
-  const importFailed = folderUploads.some((u) => u.status === "failed");
   const tile = (a: AssetCard) => (
     <ClipPick key={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
       <AssetTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={kind === "image"} />
@@ -1446,7 +1427,7 @@ export default function LibraryPage() {
                 {library && !readOnly && <LibraryHealthButton library={library} open={statusOpen} onOpen={() => setStatusOpen(true)} />}
                 {changing && (!smart || !!nestHere) && <NewFolderButton className="h-8" onClick={() => void newFolder()} />}
                 {mayAdd && (
-                  <Button size="sm" className="h-8" onClick={chooseFiles}>
+                  <Button size="sm" className="h-8" disabled={checking > 0} onClick={chooseFiles}>
                     <Upload className="h-4 w-4" />
                     {addWord}
                   </Button>
@@ -1492,15 +1473,9 @@ export default function LibraryPage() {
                     {scanError && <button className="ml-2 underline" disabled={looking} onClick={() => void lookNow()}>Retry</button>}
                   </p>
                 )}
-                {importLine && <ImportSummary line={importLine} onCancelAll={() => cancelImports(uploads.filter(going).map((u) => u.key))} />}
+                {checking > 0 && <p role="status" className="text-xs text-zinc-500">Checking {checking.toLocaleString()} {checking === 1 ? "file" : "files"}</p>}
+                <ImportProgress libraryId={library.id} inFolder={inFolder} filed={!!into} />
                 <LibraryProgressBar libraryId={library.id} />
-                {!importLine && importOutcome && (
-                  <ImportOutcome
-                    line={importOutcome}
-                    error={importFailed}
-                    onDismiss={() => dismissImports(folderUploads.filter((u) => u.status === "failed" || u.status === "duplicate").map((u) => u.key))}
-                  />
-                )}
                 {!firstScreen && !settling && <CantRead {...waitingFolders} />}
                 {statusOpen && !readOnly && (
                   <LibraryStatusDialog
@@ -1550,13 +1525,13 @@ export default function LibraryPage() {
 
                 {(searching ? !found : !first.data) || settling ? (
                   view === "list" ? <RowFrame /> : <TileFrame columns={columns} />
-                ) : shown.length > 0 || shownFolders.length > 0 || placeholders.length > 0 ? (
+                ) : shown.length > 0 || shownFolders.length > 0 || pending ? (
                   view === "list" ? (
                     <div className="flex flex-col gap-1.5" style={LIST_CONTAINER}>
                       {shownFolders.map((c) => (
                         <FolderRow key={c.id} {...folderProps(c)} />
                       ))}
-                      {placeholders.length > 0 && <div className="grid grid-cols-[repeat(auto-fill,minmax(140px,1fr))] gap-2">{placeholders}</div>}
+                      {pending && <div className="grid grid-cols-[repeat(auto-fill,minmax(140px,1fr))] gap-2">{placeholders}</div>}
                       {shown.length > 0 && (
                         <ListHeader sort={sort} onSort={pickSort} />
                       )}
@@ -1575,7 +1550,7 @@ export default function LibraryPage() {
                       {folderCards}
                     <GalleryGrid
                       assets={shown}
-                      lead={galleryLead}
+                      lead={placeholders}
                       size={cardSize}
                       tile={(a, ownShape) => (
                         <ClipPick key={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
@@ -1588,7 +1563,7 @@ export default function LibraryPage() {
                     // photos in their own proportions, folders above them
                     <div className="flex flex-col gap-3">
                       {folderCards}
-                      {placeholders.length > 0 && <FolderGrid size="small" columns={columns}>{placeholders}</FolderGrid>}
+                      {pending && <FolderGrid size="small" columns={columns}>{placeholders}</FolderGrid>}
                       <PhotoMasonry assets={shown} size={cardSize} tile={tile} />
                     </div>
                   ) : (
@@ -1643,7 +1618,7 @@ export default function LibraryPage() {
           all={next || pickedCards.length < pickable.length ? (pickingAll === pageKey ? "busy" : "more") : "all"}
           inTrash={trash}
           readOnly={readOnly}
-          moveTo={moveOptions(collections, into)}
+          moveTo={destinations}
           tags={tags}
           redo={redoKinds(library.settings)}
           on={{
@@ -1703,7 +1678,7 @@ export default function LibraryPage() {
               inTrash={trash}
               readOnly={readOnly}
               mayKeepAsFilmed={!!library?.mayKeepAsFilmed}
-              moveTo={moveOptions(collections, into)}
+              moveTo={destinations}
               onTrash={(t) => void trashMany([preview], t)}
               onPrev={previousClip && (() => openClip(previousClip))}
               onNext={nextClip && (() => openClip(nextClip))}

@@ -84,6 +84,27 @@ async function mountAddFiles(onError = vi.fn()) {
 }
 
 describe("useAddFiles inline copy folder flow", () => {
+  it("reports a slow folder check and restores Add files after a failed read", async () => {
+    const { getApi, onError } = await mountAddFiles();
+    const files = [new File(["x"], "one.jpg"), new File(["x"], "two.mov")];
+    let fail!: () => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => {
+      fail = () => resolve(new Response("{}", { status: 503 }));
+    }));
+    let pending!: Promise<number[]>;
+    await act(async () => {
+      pending = getApi().add(files, new Map(files.map((f) => [f, `/media/${f.name}`])));
+    });
+    expect(getApi().checking).toBe(2);
+    await act(async () => {
+      fail();
+      expect(await pending).toEqual([]);
+    });
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("Could not read"));
+    expect(getApi().checking).toBe(0);
+    expect(m.addImports).not.toHaveBeenCalled();
+  });
+
   it("picks a folder inline, rejects a pre-existing source folder without wiping its read grant, then registers and queues on Add", async () => {
     const file = new File(["x"], "clip.mov");
     const paths = new Map([[file, "/Volumes/Card/DCIM/clip.mov"]]);

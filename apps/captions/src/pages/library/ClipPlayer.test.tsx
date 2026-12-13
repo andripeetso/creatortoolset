@@ -6,6 +6,7 @@ import type { AssetCard, AssetDetail } from "@contracts/library";
 import type { PlaceCheck } from "@contracts/places";
 import { useAuth } from "@/lib/auth";
 import { localThumb } from "@/lib/local-thumbs";
+import { clearDropPreviews, setDropPreview } from "@/lib/drop-thumbs";
 import { clearPhotoCache } from "@/lib/photo-cache";
 import { ClipImage, ClipPlayer } from "./ClipPlayer";
 
@@ -347,6 +348,18 @@ describe("a photo", () => {
   const img = () => host.querySelector("button img")!;
   const retry = vi.fn(async () => ({}));
   const show = (check: PlaceCheck | null = original, asset = photo) => act(async () => r.render(<ClipImage asset={asset} fill check={check} retry={retry} />));
+
+  it("keeps the imported picture visible while opening a photo before its server thumbnail is ready", async () => {
+    try {
+      await show(null, { ...photo, thumbUrl: undefined });
+      act(() => setDropPreview(photo.id, { thumb: "data:image/jpeg;base64,LOCAL" }));
+      expect(img().getAttribute("src")).toBe("data:image/jpeg;base64,LOCAL");
+      await show(null);
+      expect(img().getAttribute("src")).toBe(photo.thumbUrl);
+    } finally {
+      act(() => clearDropPreviews());
+    }
+  });
 
   it("does not open a mismatched read via the unchecked local URL", async () => {
     useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });

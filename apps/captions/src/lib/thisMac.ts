@@ -158,19 +158,36 @@ async function pathAskOnMac(what: string): Promise<string | null | undefined> {
  * `ask` "picked": told on a server that is not this Mac too, for a clip this Mac keeps and reads itself (lib/persist.ts keepOnMac).
  */
 export async function pathOnMac(file: File, ask: "files" | "picked" = "files"): Promise<string | undefined> {
+  return (await pathsOnMac([file], ask)).get(file);
+}
+
+/** The Mac reads metadata for the entire picker history on each request. Match a batch against one snapshot. */
+export async function pathsOnMac(files: readonly File[], ask: "files" | "picked" = "files"): Promise<Map<File, string>> {
+  const paths = new Map<File, string>();
   const bridge = thisMacBridge();
-  if (!bridge) return undefined;
+  if (!bridge || !files.length) return paths;
   try {
     const r = ((await bridge.postMessage(ask)) ?? {}) as unknown as { files?: unknown };
-    const picked = Array.isArray(r.files) ? (r.files as { path?: unknown; name?: unknown; size?: unknown; modified?: unknown }[]) : [];
-    // one form of accented letters on both sides: the Mac's file names and the page's may differ (õ, ä)
-    const name = file.name.normalize("NFC");
-    const same = picked.filter((f) => typeof f?.path === "string" && typeof f.name === "string" && f.name.normalize("NFC") === name && f.size === file.size);
-    const one = same.length > 1 ? same.filter((f) => Math.abs(Number(f.modified) - file.lastModified) < 2000) : same;
-    return one.length === 1 ? (one[0].path as string) : undefined;
+    if (!Array.isArray(r.files)) return paths;
+    const picked = new Map<string, { path: string; modified: unknown }[]>();
+    const key = (name: string, size: number) => `${size}:${name.normalize("NFC")}`;
+    for (const f of r.files) {
+      if (typeof f?.path !== "string" || typeof f.name !== "string" || typeof f.size !== "number") continue;
+      const k = key(f.name, f.size);
+      const same = picked.get(k);
+      if (same) same.push(f);
+      else picked.set(k, [f]);
+    }
+    for (const file of files) {
+      const same = picked.get(key(file.name, file.size));
+      if (!same) continue;
+      const one = same.length > 1 ? same.filter((f) => Math.abs(Number(f.modified) - file.lastModified) < 2000) : same;
+      if (one.length === 1) paths.set(file, one[0]!.path);
+    }
   } catch {
-    return undefined;
+    // An older app may not answer this request.
   }
+  return paths;
 }
 
 /**

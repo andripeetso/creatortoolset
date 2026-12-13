@@ -1,6 +1,6 @@
-import { AlertCircle, ArrowUp, Check, Clock, Copy, Loader2, MoreHorizontal, Plus, RotateCcw } from "lucide-react";
+import { AlertCircle, ArrowUp, Check, Clock, Copy, Loader2, Plus, RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { going } from "@/lib/import-queue";
 import { aboutTime, aboutUsd } from "@/components/LibraryProcessing";
 import { kindOf, type AssetCard } from "@contracts/library";
 import { cn } from "@/lib/utils";
@@ -14,7 +14,7 @@ import type { Upload } from "./Uploads";
  * state is a frosted chip, edge accent, and picture treatment: waiting, dimmed and desaturated, Queued; working, full
  * colour with a violet ring, step/percent chip, radial transfer ring when progress is counted, and a bar along its foot;
  * added, full colour with an emerald ring and check until the clip's own card takes its place; failed, dimmed with a
- * red wash/ring, "Not added", and Retry. Cancel is in its menu. Above the grid one quiet line counts them, with Cancel
+ * red wash/ring, "Not added", and Retry. The corner button cancels a transfer or dismisses a failure. Above the grid one quiet line counts them, with Cancel
  * all. There is no list of uploads. A card is the size its clip's card will be, so nothing moves when it takes its
  * place (11-19, Andri: "fill the row height"): in the Gallery the file's own shape (tall: a cell, wide: two) once read,
  * the library's usual shape before; in the other views the clip card's frame. It fills its row's height either way.
@@ -29,8 +29,6 @@ export function commonAspect(cards: readonly Pick<AssetCard, "width" | "height">
 /** Wide in the Gallery: two cells like a wide clip's card. */
 export const placeholderWide = (u: Upload, usual: number) => wideShape(u.aspect ?? usual);
 
-/** Still to go or on its way. */
-export const going = (u: Upload) => u.status === "waiting" || u.status === "checking" || u.status === "copying" || u.status === "uploading";
 const working = (u: Upload) => u.status === "checking" || u.status === "copying" || u.status === "uploading";
 const done = (u: Upload) => u.status === "added" || u.status === "duplicate";
 
@@ -90,7 +88,7 @@ export function PlaceholderTile({ upload: u, onRetry, onCancel, onDismiss, galle
   const part = (u.status === "copying" || u.status === "uploading") && u.sent > 0 ? Math.min(1, u.sent / Math.max(1, u.file.size)) : null;
   const pct = part === null ? null : Math.min(100, Math.max(0, Math.round(part * 100)));
   const Icon = KIND_ICON[kindOf(u.file.name)];
-  const showMenu = going(u) || (failed && (!u.final || !!onDismiss));
+  const close = going(u) ? onCancel : failed ? onDismiss : undefined;
   return (
     <div data-placeholder={u.status} className="group relative flex h-full flex-col gap-1.5" title={failed ? u.error : undefined}>
       {/* the clip cards' own frame colour; its height grows to the row's (flex-1), its shape the least */}
@@ -190,24 +188,15 @@ export function PlaceholderTile({ upload: u, onRetry, onCancel, onDismiss, galle
             )}
           </div>
         )}
-        {showMenu && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon"
-                variant="ghost"
-                aria-label={`More for ${u.file.name}`}
-                className="absolute right-1.5 top-1.5 h-6 w-6 rounded-md bg-black/65 text-white backdrop-blur-md ring-1 ring-white/15 opacity-0 transition-opacity hover:bg-black/85 hover:text-white group-hover:opacity-100 focus-visible:opacity-100"
-              >
-                <MoreHorizontal className="h-3.5 w-3.5" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {failed && !u.final && <DropdownMenuItem onSelect={onRetry}>Retry</DropdownMenuItem>}
-              {failed && onDismiss && <DropdownMenuItem onSelect={onDismiss}>Dismiss</DropdownMenuItem>}
-              {going(u) && <DropdownMenuItem onSelect={onCancel}>Cancel</DropdownMenuItem>}
-            </DropdownMenuContent>
-          </DropdownMenu>
+        {close && (
+          <button
+            type="button"
+            onClick={close}
+            aria-label={`${failed ? "Dismiss" : "Cancel"} ${u.file.name}`}
+            className="absolute right-1.5 top-1.5 grid size-6 place-items-center rounded-md bg-black/65 text-white opacity-0 hover:bg-black/85 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+          >
+            <X className="size-3.5" />
+          </button>
         )}
       </div>
       {!gallery && <p className="truncate text-xs font-medium text-zinc-600 dark:text-zinc-400">{u.file.name}</p>}

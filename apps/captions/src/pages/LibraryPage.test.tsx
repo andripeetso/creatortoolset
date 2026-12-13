@@ -58,6 +58,8 @@ const server = vi.hoisted(() => ({
   gate: undefined as Promise<void> | undefined,
   /** a test holds every upload until it lets go */
   uploading: undefined as Promise<void> | undefined,
+  listing: undefined as Promise<void> | undefined,
+  preparing: 0,
   /** redo asks: the kind, the clips ("all" = the library) and whether it was only a count */
   redone: [] as { kinds: string[]; ids: string[] | "all"; count: boolean }[],
   retriedClips: [] as string[][],
@@ -103,6 +105,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
   listAssets: async (_: string, q: { trashed?: boolean; roll?: "a" | "b"; unfiled?: boolean; cursor?: string }) => {
     server.asked.push(q);
     const items = ((q.trashed ? server.trash : server.items) as Card[]).filter((x) => (!q.roll || x.roll === q.roll) && !(q.unfiled && server.filed.has(x.id)));
+    if (server.listing) await server.listing;
     if (!server.pageSize) return { items, next: null };
     const at = Number(q.cursor ?? 0);
     const end = at + server.pageSize;
@@ -136,7 +139,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
     server.scans++;
     return { added: 2, settling: 1 };
   },
-  getProgress: async () => ({ done: 0, left: 0, clips: 0, seconds: 0, waiting: [] }),
+  getProgress: async () => ({ done: 0, left: server.preparing, clips: server.preparing, seconds: 0, waiting: [] }),
   getLibraryStorage: async () => ({ kind: "local", keysSet: false, serverBucket: false, locked: true, days: [] }),
   listTags: async () => [{ tag: "beach", count: 2 }],
   listPlaces: async () => [],
@@ -217,6 +220,8 @@ beforeEach(() => {
   server.restored = undefined;
   server.gate = undefined;
   server.uploading = undefined;
+  server.listing = undefined;
+  server.preparing = 0;
   server.redone = [];
   server.retriedClips = [];
   server.pageSize = 0;
@@ -772,6 +777,60 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     expect(host.querySelectorAll("[data-placeholder]").length).toBe(0);
   });
 
+  it("keeps the gallery clickable and hands a batch to processing in one refresh without a live notice", async () => {
+    localStorage.setItem("library:view", "gallery");
+    const host = await mount();
+    const input = host.querySelector<HTMLInputElement>('input[type="file"][multiple]')!;
+    let finish!: () => void;
+    server.uploading = new Promise((r) => (finish = r));
+    const files = Array.from({ length: 12 }, (_, i) => new File(["x"], i ? `photo-${i}.jpg` : "video.mov"));
+    Object.defineProperty(input, "files", { value: files });
+    await act(async () => void input.dispatchEvent(new Event("change", { bubbles: true })));
+    await pressAdd();
+    expect(document.body.style.pointerEvents).not.toBe("none");
+    expect(host.querySelectorAll("[data-placeholder]")).toHaveLength(files.length);
+    await click(cards(host)[0]!, { metaKey: true });
+    expect(bar()?.textContent).toContain("1 selected");
+    const before = server.asked.length;
+    server.preparing = files.length;
+    server.items.unshift(clip("new"));
+    await act(async () => finish());
+    await settle();
+    expect(server.asked).toHaveLength(before + 1);
+    expect(host.textContent).toContain("Preparing 12 clips");
+    expect(host.querySelector("[data-placeholder]")).toBeNull();
+    expect(host.textContent).toContain("Tiny Acrobatics new");
+    expect(bar()?.textContent).toContain("1 selected");
+  });
+
+  it("refreshes the current folder when the last upload finishes during an older read", async () => {
+    const previous = useAuth.getState().me;
+    useAuth.setState({ me: { username: "tiny", role: "admin", off: [], cloud: false } });
+    try {
+      server.folders = [{ id: "col_a", name: "Trip", kind: "manual", parentId: null, count: 3 }];
+      const host = await mount();
+      let finish!: () => void;
+      server.uploading = new Promise((r) => (finish = r));
+      const input = host.querySelector<HTMLInputElement>('input[type="file"][multiple]')!;
+      Object.defineProperty(input, "files", { value: [new File(["x"], "pic.jpg")] });
+      await act(async () => void input.dispatchEvent(new Event("change", { bubbles: true })));
+      expect(server.uploaded).toEqual(["pic.jpg"]);
+      let release!: () => void;
+      server.listing = new Promise((r) => (release = r));
+      const trip = [...host.querySelectorAll("a")].find((a) => a.textContent?.includes("Trip"));
+      await act(async () => trip!.click());
+      expect(server.asked.at(-1)).toMatchObject({ collectionId: "col_a" });
+      server.items = [clip("latest")];
+      await act(async () => finish());
+      await act(async () => release());
+      await settle();
+      expect(server.asked.slice(-2)).toMatchObject([{ collectionId: "col_a" }, { collectionId: "col_a" }]);
+      expect(host.textContent).toContain("Tiny Acrobatics latest");
+    } finally {
+      act(() => void useAuth.setState({ me: previous }));
+    }
+  });
+
   it("under the Gallery's Videos tab a dropped video has its card while it goes in, a photo dropped with it has none there", async () => {
     server.settings = { organize: "own" };
     localStorage.setItem("library:view", "gallery");
@@ -811,6 +870,9 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     await settle();
     expect(back.querySelectorAll("[data-placeholder]").length).toBe(3);
     expect(back.querySelector('[role="status"]')?.textContent).toContain("Adding 3 clips · 0 done");
+    await act(async () => back.querySelector<HTMLButtonElement>('[aria-label="Cancel Tiny two.mp4"]')!.click());
+    expect(back.querySelectorAll("[data-placeholder]")).toHaveLength(2);
+    expect(back.textContent).toContain("Adding 2 clips");
     await act(async () => void [...back.querySelectorAll("button")].find((b) => b.textContent === "Cancel all")!.click());
     expect(back.querySelectorAll("[data-placeholder]").length).toBe(0);
     expect(back.textContent).not.toContain("Adding 3 clips");

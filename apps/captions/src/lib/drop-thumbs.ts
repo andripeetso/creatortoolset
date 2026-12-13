@@ -1,7 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 
 /**
- * Local previews made in the browser for files just dropped (lib/onMac.ts thumbOf & shapeOf),
+ * Local previews made in the page for files just dropped (lib/onMac.ts thumbOf),
  * carried over by assetId after the placeholder hands off to the real AssetCard so queued and
  * uploading clips keep their thumbnail and shape until the server's own thumb and probe arrive.
  */

@@ -188,12 +188,13 @@ const again = new Set<string>();
 /**
  * Fetches a key now, or joins the fetch already running. `changedAt` is the seq of a change that must be in the
  * answer: a running fetch that started before it runs once more after (a plain join never does).
+ * A confirmed local write may arrive before its seq is known.
  */
-function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number): Promise<T> {
+function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "write"): Promise<T> {
   const running = inflight.get(k) as Promise<T> | undefined;
   if (running) {
     const at = inflightAt.get(k);
-    if (changedAt !== undefined && (!at || at.boot !== boot() || at.seq < changedAt)) again.add(k);
+    if (changedAt === "write" || (changedAt !== undefined && (!at || at.boot !== boot() || at.seq < changedAt))) again.add(k);
     return running;
   }
   const s = stamp(k); // taken now: a Clear while this waits for the stream must still win
@@ -273,10 +274,11 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
     loader.current = load;
   });
 
-  const refresh = useCallback(async () => {
+  const request = useCallback(async (afterWrite: boolean) => {
     if (!url) return;
     try {
-      if (k) await fetchInto(k, () => loader.current());
+      // A queued read must keep this key's query even if the page switches folders in the meantime.
+      if (k) await fetchInto(k, loader.current, afterWrite ? "write" : undefined);
       else setLocal(await loader.current());
       setError("");
     } catch (e) {
@@ -284,6 +286,8 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
       throw e;
     }
   }, [url, k]);
+  const refresh = useCallback(() => request(false), [request]);
+  const refreshAfterWrite = useCallback(() => request(true), [request]);
 
   // repaint when this key changes from anywhere (another screen's fetch, a warm-up, a page's own set)
   useEffect(() => {
@@ -302,7 +306,7 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
   useEffect(() => {
     if (!k || !topicKey) return;
     const refetch = (latest: number) =>
-      void fetchInto(k, () => loader.current(), latest).then(() => setError(""), (e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+      void fetchInto(k, loader.current, latest).then(() => setError(""), (e: unknown) => setError(e instanceof Error ? e.message : String(e)));
     const offs = topicKey.split(" ").map((t) =>
       onTopic(
         t,
@@ -325,7 +329,7 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
     [k],
   );
 
-  return { data: k ? read<T>(k) : local, error, refresh, set };
+  return { data: k ? read<T>(k) : local, error, refresh, refreshAfterWrite, set };
 }
 
 /** useCachedLoad for a list: `items` is [] until something is known (`known` says which); `setItems` takes a list or an updater. */

@@ -32,23 +32,22 @@ function GalleryCell({ asset: a, tile }: { asset: AssetCard; tile: (a: AssetCard
 }
 
 /** `size`: the folders view's card size (views.tsx); a tall clip here is about half a card. */
-/** `lead`: cards before the clips (a drop's files going in, ./Placeholders.tsx), one cell, two when `wide` like a clip's. */
-export function GalleryGrid({ assets, size, tile, lead = [] }: { assets: readonly AssetCard[]; size?: number | null; tile: (a: AssetCard, ownShape: boolean) => ReactNode; lead?: readonly { key: string; wide: boolean; node: ReactNode }[] }) {
-  if (!lead.length && assets.length && assets.every((a) => a.kind === "image")) return <PhotoMasonry assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />;
+/** `lead`: files going in, sized like the clips (./ImportProgress.tsx). */
+export function GalleryGrid({ assets, size, tile, lead }: { assets: readonly AssetCard[]; size?: number | null; tile: (a: AssetCard, ownShape: boolean) => ReactNode; lead?: ReactNode }) {
+  const photos = assets.length > 0 && assets.every((a) => a.kind === "image");
   return (
-    <div
-      className={cn("grid grid-flow-row-dense gap-2", size ? "" : "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]")}
-      style={size ? cardColumns(Math.round(size * 0.45)) : undefined}
-    >
-      {lead.map((l) => (
-        <div key={l.key} className={cn("min-w-0", l.wide && "col-span-2")}>
-          {l.node}
+    <>
+      {(!photos || lead) && (
+        <div
+          className={cn("grid grid-flow-row-dense gap-2", size ? "" : "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]")}
+          style={size ? cardColumns(Math.round(size * 0.45)) : undefined}
+        >
+          {lead}
+          {!photos && assets.map((a) => <GalleryCell key={a.id} asset={a} tile={tile} />)}
         </div>
-      ))}
-      {assets.map((a) => (
-        <GalleryCell key={a.id} asset={a} tile={tile} />
-      ))}
-    </div>
+      )}
+      {photos && <PhotoMasonry assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />}
+    </>
   );
 }
 

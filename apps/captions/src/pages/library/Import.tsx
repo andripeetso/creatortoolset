@@ -9,7 +9,7 @@ import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } fro
 import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, readWhereTheyAre, unchooseCopyFolder } from "@/lib/local-files";
 import { addFromMac, indexOnMac, quickPrint, type MacFile } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
-import { chooseCopyFolderOnMac, importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pairThisMac, pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { chooseCopyFolderOnMac, importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pairThisMac, pathOnMac, pathsOnMac, thisMacBridge } from "@/lib/thisMac";
 import { onTopic } from "@/lib/sync";
 import { WORDS } from "@/lib/wording";
 
@@ -505,13 +505,8 @@ export interface ImportLook {
 export function useImportQuestion({ serverHere, copyImports = false, onError }: { serverHere: boolean; copyImports?: boolean; onError: (e: string) => void }) {
   const prepare = async (files: File[], paths?: Map<File, string>): Promise<ImportLook> => {
     const from = addFrom(serverHere);
-    let known = paths;
-    if (!known && from !== "browser") {
-      const found = await Promise.all(files.map((f) => pathOnMac(f)));
-      known = new Map(files.flatMap((f, i) => (found[i] ? [[f, found[i]!] as const] : [])));
-    }
-    if (known && !known.size) known = undefined;
-    return { from, paths: known };
+    const known = paths ?? (from !== "browser" ? await pathsOnMac(files) : undefined);
+    return { from, paths: known?.size ? known : undefined };
   };
 
   // the files from outside every folder this Mac reads that a copy is possible for (an older Mac app can't copy: they are
@@ -549,8 +544,8 @@ export function useImportQuestion({ serverHere, copyImports = false, onError }: 
     chosenFolder?: string | PickedCopyFolder,
   ): Promise<Map<File, string> | null> => {
     if (!o.files.length) return new Map();
-    const left = await keepWhereTheyAre(o.files.map((f) => look.paths!.get(f)!), o.readGiven, copy);
-    const want = o.files.filter((f) => left.includes(look.paths!.get(f)!));
+    const left = new Set(await keepWhereTheyAre(o.files.map((f) => look.paths!.get(f)!), o.readGiven, copy));
+    const want = o.files.filter((f) => left.has(look.paths!.get(f)!));
     if (!want.length) return new Map();
     const wantPaths = want.map((f) => look.paths!.get(f)!);
     const dir = await copyTarget(o.rows, undefined, undefined, wantPaths, chosenFolder).catch((e: unknown) => (onError(e instanceof Error ? e.message : String(e)), null));

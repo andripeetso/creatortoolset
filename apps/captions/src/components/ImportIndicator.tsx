@@ -7,11 +7,14 @@ import { summaryLine } from "@/pages/library/Placeholders";
  * a click away from the Library, where its cards are. Nothing on the Library page itself (its own line is there).
  */
 export function ImportIndicator() {
-  const { items, startedAt, usd } = useImportQueue();
   const { pathname } = useLocation();
+  return pathname.startsWith("/library") ? null : <ActiveImportIndicator />;
+}
+
+function ActiveImportIndicator() {
   const navigate = useNavigate();
-  const line = summaryLine(items, startedAt, Date.now(), usd);
-  if (!line || pathname.startsWith("/library")) return null;
+  const line = useImportQueue(({ items, startedAt, updatedAt, usd }) => summaryLine(items, startedAt, updatedAt, usd));
+  if (!line) return null;
   return (
     <button
       type="button"

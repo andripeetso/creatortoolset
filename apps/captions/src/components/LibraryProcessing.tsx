@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { getProgress, getWatch, stopLibrary } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
+import { useImportRefresh } from "@/lib/import-queue";
 import { cn } from "@/lib/utils";
 import { ownMacLine } from "@/lib/wording";
 import { hasThisMac, useThisMac } from "@/components/settings/ThisMacSection";
@@ -145,6 +146,7 @@ const needsYou = (w: Waiting) => (!w.limit && !w.computer && !w.away && !w.wait)
 export function LibraryProgressBar({ libraryId }: { libraryId: string }) {
   // own: a Retry, Make or Cancel pressed in this window changes it too, so it moves at once, not at the next job
   const progress = useCachedLoad<LibraryProgress>(`/api/library/${libraryId}/progress`, () => getProgress(libraryId), { own: true });
+  useImportRefresh(libraryId, () => void progress.refreshAfterWrite().catch(() => {}));
   const p = progress.data;
   const [stopping, setStopping] = useState<"busy" | "failed" | null>(null);
   // in the Mac app, this Mac's own switch: asked only while a wait names its computers as offline

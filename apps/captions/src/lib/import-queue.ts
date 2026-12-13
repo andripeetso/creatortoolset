@@ -1,10 +1,10 @@
+import { useEffect, useEffectEvent } from "react";
 import { create } from "zustand";
 import { kindOf } from "@contracts/library";
 import { setDropPreview } from "@/lib/drop-thumbs";
 import { audioOf, changeFolderItems, checkUpload, getEstimate, uploadFile } from "@/lib/library";
-import { quickPrint, shapeOf, thumbOf } from "@/lib/onMac";
-import { importCancel, importCopy, importProgress, NOT_A_COPY_FOLDER, pathOnMac, trackImportCopy } from "@/lib/thisMac";
-import { going } from "@/pages/library/Placeholders";
+import { quickPrint, thumbOf } from "@/lib/onMac";
+import { importCancel, importCopy, importProgress, NOT_A_COPY_FOLDER, trackImportCopy } from "@/lib/thisMac";
 import { alreadyThere, type Upload } from "@/pages/library/Uploads";
 import { importGates, volumeOf } from "@/pages/library/import-pool";
 
@@ -33,15 +33,21 @@ export interface QueueItem extends Upload {
   proxy?: "yes" | "no";
 }
 
+/** Still to go or on its way. */
+export const going = (u: Upload) => u.status === "waiting" || u.status === "checking" || u.status === "copying" || u.status === "uploading";
+
 interface Queue {
   items: QueueItem[];
   /** when the current batch began (nothing was going before it): the pace of the line */
   startedAt: number;
+  /** Measure the batch's pace when the queue advances, independently of page renders. */
+  updatedAt: number;
   /** the batch's estimate in dollars; null when none was asked (Effort Off) or it hasn't answered */
   usd: number | null;
 }
 
-export const useImportQueue = create<Queue>(() => ({ items: [], startedAt: 0, usd: null }));
+const empty: Queue = { items: [], startedAt: 0, updatedAt: 0, usd: null };
+export const useImportQueue = create<Queue>(() => empty);
 
 const gates = importGates();
 const controllers = new Map<number, AbortController>();
@@ -56,11 +62,36 @@ export function onImported(fn: (libraryId: string, folderId?: string) => void): 
   return () => void landed.delete(fn);
 }
 
+/** Keep showing results during a long batch and flush the last change even without a live connection.
+ * Use the current folder and filters when the timer fires. */
+export function useImportRefresh(libraryId: string | undefined, refresh: () => void) {
+  const update = useEffectEvent(refresh);
+  useEffect(() => {
+    if (!libraryId) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      update();
+    };
+    const off = onImported((lib) => {
+      if (lib !== libraryId) return;
+      if (useImportQueue.getState().items.some((u) => u.libraryId === lib && going(u))) timer ??= setTimeout(run, 750);
+      else run();
+    });
+    return () => {
+      clearTimeout(timer);
+      off();
+    };
+  }, [libraryId]);
+}
+
 const patch = (key: number, change: Partial<QueueItem>) => {
   let assetId: string | undefined;
   let thumb: string | undefined;
   let aspect: number | undefined;
   useImportQueue.setState((s) => ({
+    updatedAt: Date.now(),
     items: s.items.map((u) => {
       if (u.key !== key) return u;
       const next = { ...u, ...change };
@@ -106,7 +137,7 @@ export interface AddOptions {
 }
 
 /** Starts every file at once; each waits only where its stage is full, and has its card at once. */
-export function addImports(files: File[], o: AddOptions): void {
+export function addImports(files: File[], o: AddOptions): number[] {
   const added: QueueItem[] = files.map((file) => ({
     key: ++lastKey,
     libraryId: o.libraryId,
@@ -128,7 +159,8 @@ export function addImports(files: File[], o: AddOptions): void {
   useImportQueue.setState((s) => {
     // a new batch (nothing going): the count, the pace and the cost start again
     const fresh = !s.items.some(going);
-    return { items: [...s.items.filter((u) => going(u) || u.status === "failed"), ...added], ...(fresh ? { startedAt: Date.now(), usd: null } : {}) };
+    const now = Date.now();
+    return { items: [...s.items.filter((u) => going(u) || u.status === "failed"), ...added], updatedAt: now, ...(fresh ? { startedAt: now, usd: null } : {}) };
   });
   if (o.cost)
     void getEstimate(o.libraryId, { clips: files.length, bytes: files.reduce((n, f) => n + f.size, 0), ...audioOf(files) }).then(
@@ -136,21 +168,13 @@ export function addImports(files: File[], o: AddOptions): void {
       () => {},
     );
   for (const u of added) void send(u);
-  void shapes(added);
   void pictures(added);
-}
-
-/** Each file's shape, one after another (metadata only), so its card takes it as soon as it is known. */
-async function shapes(items: readonly QueueItem[]): Promise<void> {
-  for (const u of items) {
-    const aspect = await shapeOf(u.file);
-    if (aspect) patch(u.key, { aspect });
-  }
+  return added.map((u) => u.key);
 }
 
 const THUMB_CONCURRENCY = 3;
 
-/** Each file's card picture, bounded beside the shapes (a frame takes longer than metadata); cancelled and duplicate files are skipped. */
+/** Decode each preview once, a few at a time. Indexing in place supplies its own picture. */
 async function pictures(items: readonly QueueItem[]): Promise<void> {
   let i = 0;
   const worker = async () => {
@@ -158,8 +182,8 @@ async function pictures(items: readonly QueueItem[]): Promise<void> {
       const u = items[i++]!;
       const now = useImportQueue.getState().items.find((x) => x.key === u.key);
       if (!now || now.status === "cancelled" || now.status === "duplicate" || now.thumb || (now.status === "uploading" && now.inPlace)) continue;
-      const thumb = await thumbOf(u.file, now.path ?? u.path);
-      if (thumb) patch(u.key, { thumb });
+      const preview = await thumbOf(u.file, now.path ?? u.path);
+      if (preview && !cancelled.has(u.key)) patch(u.key, preview);
     }
   };
   await Promise.all(Array.from({ length: Math.min(THUMB_CONCURRENCY, items.length) }, worker));
@@ -197,7 +221,8 @@ async function send(u: QueueItem, retry = false): Promise<void> {
   const mine = () => controllers.get(u.key) === ctl;
   const lib = u.libraryId;
   try {
-    let here = u.path ?? (await pathOnMac(u.file));
+    // The picker was resolved once before asking where to put these files. A later pick can change its answer.
+    let here = u.path;
     // a file in the library already never goes, nor is taken in where it is (a failed check: the server checks too).
     // Indexed on the Mac it is matched by its first and last MiB, so no gigabytes are hashed here
     const dup = u.mac || (u.macImage && here)
@@ -245,6 +270,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
           let assetId: string | undefined;
           let aspect: number | undefined;
           useImportQueue.setState((s) => ({
+            updatedAt: Date.now(),
             items: s.items.map((x) => {
               if (x.key !== u.key) return x;
               if (x.assetId && thumb && !x.thumb) {
@@ -257,7 +283,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
           if (assetId && thumb) setDropPreview(assetId, { thumb, aspect });
         },
         u.folderId,
-        at,
+        at ?? null,
         { signal: ctl.signal, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload },
       );
     });
@@ -314,5 +340,5 @@ export function resetImportQueue(): void {
   for (const c of controllers.values()) c.abort();
   controllers.clear();
   cancelled.clear();
-  useImportQueue.setState({ items: [], startedAt: 0, usd: null });
+  useImportQueue.setState(empty);
 }

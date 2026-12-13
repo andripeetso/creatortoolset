@@ -130,6 +130,21 @@ describe("playback time in the gallery, grid and list", () => {
 
 describe("a photo with no picture", () => {
   const photo: AssetCard = { ...card, kind: "image", title: "Cartwheel.heic", durationS: undefined, thumbUrl: undefined, spriteUrl: undefined };
+  it("tries the server thumbnail once when a Mac cache read fails", () => {
+    const url = "/api/library/media/v1/thumb";
+    document.documentElement.dataset.macLocalThumbs = "1";
+    try {
+      show({ ...photo, thumbUrl: url });
+      const img = host.querySelector("img")!;
+      expect(img.src).toMatch(/^ctlocal:\/\/thumb\//);
+      img.dispatchEvent(new Event("error"));
+      expect(img.getAttribute("src")).toBe(url);
+      img.dispatchEvent(new Event("load"));
+      expect(img.hasAttribute("data-in")).toBe(true);
+    } finally {
+      delete document.documentElement.dataset.macLocalThumbs;
+    }
+  });
   it("says No picture yet, once, on a photo that is in; nothing while it is being prepared or once it has one", () => {
     show(photo);
     expect(host.textContent?.match(/No picture yet/g)).toHaveLength(1);

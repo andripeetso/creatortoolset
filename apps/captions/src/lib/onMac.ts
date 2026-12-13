@@ -1,5 +1,5 @@
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, SPRITE_FRAMES, SPRITE_SIDE, type LibraryUpload } from "@contracts/library";
-import { importHash, importIndex, importThumb, macMediaUrl, pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { importHash, importIndex, importThumb, macMediaUrl, thisMacBridge } from "@/lib/thisMac";
 
 /**
  * A file indexed where it is on this Mac, for a server that is not on it (api/library/on-mac.ts). The Mac app's window
@@ -89,49 +89,15 @@ async function seek(el: HTMLVideoElement, t: number, duration: number, signal?: 
   });
 }
 
-/**
- * A file's shape (width / height) from its metadata only, fast and before anything is sent: a picture as decoded, a video
- * as it plays (turned the way it was filmed). null for sound, or when it can't be read in `ms`.
- */
-export async function shapeOf(file: File, ms = 5000): Promise<number | null> {
-  const url = URL.createObjectURL(file);
-  const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(new Error("timed out")), ms);
-  try {
-    const kind = kindOf(file.name);
-    if (file.type.startsWith("image/") || kind === "image") {
-      const img = new Image();
-      img.src = url;
-      await Promise.race([img.decode(), new Promise((_, no) => stop.signal.addEventListener("abort", no, { once: true }))]);
-      return img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : null;
-    }
-    if (file.type.startsWith("audio/") || kind === "audio") return null;
-    const el = document.createElement("video");
-    el.muted = true;
-    el.preload = "metadata";
-    el.src = url;
-    await once(el, "loadedmetadata", stop.signal);
-    const shape = el.videoWidth && el.videoHeight ? el.videoWidth / el.videoHeight : null;
-    el.removeAttribute("src");
-    el.load();
-    return shape;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-    URL.revokeObjectURL(url);
-  }
-}
-
 /** A drop's card picture is this wide: a Gallery cell on a 2x screen. */
 const CARD_PICTURE = 320;
 
 /**
  * A small picture of a file (a data: URL) for its card while it goes in, made in the page and never sent: a picture as
  * decoded (or via macOS for HEIC/RAW when `path` is known), a video's frame a tenth in (readIndex's own card picture).
- * null for sound/docs, or when it can't be read in `ms`.
+ * Read its shape from the same decode. null for sound/docs, or when it can't be read in `ms`.
  */
-export async function thumbOf(file: File, path?: string, ms = 8000): Promise<string | null> {
+export async function thumbOf(file: File, path?: string, ms = 8000): Promise<{ thumb: string; aspect: number } | null> {
   const kind = kindOf(file.name);
   const isImage = file.type.startsWith("image/") || kind === "image";
   const isVideo = file.type.startsWith("video/") || kind === "video";
@@ -140,7 +106,7 @@ export async function thumbOf(file: File, path?: string, ms = 8000): Promise<str
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(new Error("timed out")), ms);
   const jpeg = async (src: CanvasImageSource, w: number, h: number) =>
-    w && h ? `data:image/jpeg;base64,${await toB64(draw(src, w, h, CARD_PICTURE), 0.72)}` : null;
+    w && h ? { thumb: `data:image/jpeg;base64,${await toB64(draw(src, w, h, CARD_PICTURE), 0.72)}`, aspect: w / h } : null;
   const raceAbort = <T,>(p: Promise<T>) =>
     Promise.race([p, new Promise<never>((_, no) => stop.signal.addEventListener("abort", () => no(stop.signal.reason), { once: true }))]);
   try {
@@ -165,9 +131,8 @@ export async function thumbOf(file: File, path?: string, ms = 8000): Promise<str
           if (stop.signal.aborted) return null;
         }
       }
-      const here = path ?? (await raceAbort(pathOnMac(file)));
-      const made = here ? await raceAbort(importThumb(here, CARD_PICTURE)) : null;
-      return made?.thumb ? `data:image/jpeg;base64,${made.thumb}` : null;
+      const made = path ? await raceAbort(importThumb(path, CARD_PICTURE)) : null;
+      return made?.thumb && made.width && made.height ? { thumb: `data:image/jpeg;base64,${made.thumb}`, aspect: made.width / made.height } : null;
     }
     const el = document.createElement("video");
     el.muted = true;

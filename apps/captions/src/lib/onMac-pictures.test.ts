@@ -82,13 +82,14 @@ describe("repairPictures", () => {
 describe("thumbOf", () => {
   it("returns a data URL for decodable images, falls back to macOS importThumb for HEIC/RAW, and returns null for audio/docs", async () => {
     const jpg = await thumbOf(new File(["x"], "photo.jpg", { type: "image/jpeg" }), "/Volumes/Tiny/photo.jpg");
-    expect(jpg).toMatch(/^data:image\/jpeg;base64,/);
+    expect(jpg?.thumb).toMatch(/^data:image\/jpeg;base64,/);
+    expect(jpg?.aspect).toBe(4 / 3);
     expect(h.thumb).not.toHaveBeenCalled();
 
     h.decodes = false;
     h.thumb.mockResolvedValue({ thumb: "/9j/HEIC==", width: 3024, height: 4032 });
     const heic = await thumbOf(new File(["x"], "IMG_0001.HEIC", { type: "image/heic" }), "/Volumes/Tiny/IMG_0001.HEIC");
-    expect(heic).toBe("data:image/jpeg;base64,/9j/HEIC==");
+    expect(heic).toEqual({ thumb: "data:image/jpeg;base64,/9j/HEIC==", aspect: 3 / 4 });
     expect(h.thumb).toHaveBeenCalledWith("/Volumes/Tiny/IMG_0001.HEIC", 320);
 
     expect(await thumbOf(new File(["x"], "voice.wav", { type: "audio/wav" }))).toBeNull();

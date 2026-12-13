@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Upload } from "@/pages/library/Uploads";
 
 const mockLibrary = vi.hoisted(() => ({
   audioOf: vi.fn(() => ({})),
@@ -16,7 +15,6 @@ const mockUploads = vi.hoisted(() => ({
 vi.mock("@/lib/library", () => mockLibrary);
 vi.mock("@/lib/onMac", () => ({
   quickPrint: vi.fn(async () => "a".repeat(64)),
-  shapeOf: vi.fn(async () => undefined),
   thumbOf: vi.fn(async () => null),
 }));
 vi.mock("@/lib/thisMac", () => ({
@@ -24,10 +22,6 @@ vi.mock("@/lib/thisMac", () => ({
   importCopy: vi.fn(),
   importProgress: vi.fn(),
   NOT_A_COPY_FOLDER: "NOT_A_COPY_FOLDER",
-  pathOnMac: vi.fn(async () => undefined),
-}));
-vi.mock("@/pages/library/Placeholders", () => ({
-  going: (u: Upload) => u.status === "waiting" || u.status === "checking" || u.status === "copying" || u.status === "uploading",
 }));
 vi.mock("@/pages/library/Uploads", () => mockUploads);
 

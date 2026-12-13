@@ -70,7 +70,12 @@ export function ThumbImg({ src, className, style, dim }: { src: string; classNam
       // a picture already decoded (the browser's or this Mac's copy) is shown at once, with no fade
       ref={(el) => void (el?.complete && el.naturalWidth && shown(el))}
       onLoad={(e) => shown(e.currentTarget)}
-      onError={(e) => shown(e.currentTarget)}
+      onError={(e) => {
+        // A failed read from the Mac's cache must not leave a blank tile until the window reloads.
+        const img = e.currentTarget;
+        if (img.src.startsWith("ctlocal://thumb/")) img.src = src;
+        else shown(img);
+      }}
       style={style}
       className={cn("opacity-0 transition-opacity duration-200", dim ? "data-[in]:opacity-40" : "data-[in]:opacity-100", className)}
     />

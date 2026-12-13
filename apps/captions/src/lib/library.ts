@@ -585,8 +585,8 @@ export async function uploadFile(
   file: File,
   onProgress: (sent: number, inPlace?: boolean, thumb?: string) => void,
   collectionId?: string,
-  /** where the file is on this Mac, when the page knows it already (a Finder drop) */
-  knownPath?: string,
+  /** Where the file is on this Mac. null means the picker already checked and found no definite match. */
+  knownPath?: string | null,
   /**
    * `signal`: Cancel; the upload stops, what reached the server is deleted, and it never resumes by itself.
    * `onMac`: the Mac app with a server elsewhere and uploading off: the file is indexed where it is (lib/onMac.ts) and
@@ -597,7 +597,7 @@ export async function uploadFile(
 ): Promise<UploadResult> {
   const { signal, onMac } = opts;
   const wsHeader = opts.workspace ? { "X-CT-Workspace": opts.workspace } : undefined;
-  const where = knownPath ?? (await pathOnMac(file));
+  const where = knownPath === undefined ? await pathOnMac(file) : knownPath;
   if (where) {
     onProgress(0, true);
     const onIndexProgress = (fraction: number, thumb?: string) => {

@@ -6,12 +6,11 @@ const m = vi.hoisted(() => ({
   importProgress: vi.fn(),
   importCancel: vi.fn(async () => ({})),
   uploadFile: vi.fn(),
-  thumbOf: vi.fn(async () => null as string | null),
+  thumbOf: vi.fn(async () => null as { thumb: string; aspect: number } | null),
 }));
 
 vi.mock("@/lib/thisMac", async (orig) => ({
   ...(await orig<typeof import("@/lib/thisMac")>()),
-  pathOnMac: async () => undefined,
   importCopy: m.importCopy,
   importProgress: m.importProgress,
   importCancel: m.importCancel,
@@ -19,7 +18,6 @@ vi.mock("@/lib/thisMac", async (orig) => ({
 
 vi.mock("@/lib/onMac", () => ({
   quickPrint: async () => "q",
-  shapeOf: async () => null,
   thumbOf: m.thumbOf,
 }));
 
@@ -48,6 +46,18 @@ afterEach(() => {
 });
 
 describe("import-queue copy and indexing progress", () => {
+  it("hands off a picture and its shape from one decode without asking the picker again", async () => {
+    const file = new File(["photo"], "Tiny.jpg", { type: "image/jpeg" });
+    const preview = { thumb: "data:image/jpeg;base64,TINY", aspect: 1.5 };
+    m.thumbOf.mockResolvedValueOnce(preview);
+    m.uploadFile.mockResolvedValueOnce({ assetId: "photo" });
+    const keys = addImports([file], { libraryId: "lib_1", mac: false, cost: false });
+    await vi.waitFor(() => expect(getDropPreview("photo")).toEqual(preview));
+    expect(keys).toEqual(useImportQueue.getState().items.map((u) => u.key));
+    expect(m.thumbOf).toHaveBeenCalledTimes(1);
+    expect(m.uploadFile.mock.calls[0]![4]).toBeNull();
+  });
+
   it("advances copy progress smoothly and never rewinds when importProgress returns { bytes: 0, of: 0 }", async () => {
     vi.useFakeTimers();
     const file = new File([new Uint8Array(1000)], "DJI_0001.MP4", { type: "video/mp4" });
