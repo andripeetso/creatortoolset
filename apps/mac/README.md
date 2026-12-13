@@ -254,6 +254,10 @@ build script.
 
 ## Download and updates
 
+**Creator Toolset → About Creator Toolset** shows the app version and build, Mac model, chip, memory, and macOS
+version and build. **Copy Details** copies those lines. In a release, the same window lets you check for updates
+and opens the release notes, source code, and license for the installed version.
+
 Releases are on this repository's GitHub Releases page. `scripts/release.sh <version>` builds the app from a clean
 checkout of the current (pushed) commit, signs and notarizes it, and makes a draft release with three files: the
 disk image, `appcast.xml` (the update feed) and the source of the bundled FFmpeg. Try the disk image, then publish

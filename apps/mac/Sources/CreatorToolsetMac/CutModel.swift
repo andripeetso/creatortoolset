@@ -15,8 +15,7 @@ final class CutModel: @unchecked Sendable {
     /// or not at all, has none and reads as before.
     static let url = modelURL(feed: Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String)
     static func modelURL(feed: String?) -> URL? {
-        guard let feed, let r = feed.range(of: "/releases/latest/download/appcast.xml"), feed.hasPrefix("https://github.com/") else { return nil }
-        return URL(string: feed[..<r.lowerBound] + "/releases/download/transnetv2-coreml-1/TransNetV2.mlpackage.zip")
+        releaseRepository(feed: feed)?.appending(path: "releases/download/transnetv2-coreml-1/TransNetV2.mlpackage.zip")
     }
     static let sha256 = "65a31dca3d3f1a74e52822a7b832a57bb9b41a0ccd37de2997abe2b1193f0bde"
     /// Its frames (cuts.ts TW, TH), RGB 0-255; WIN at once, answering for the middle NEW (PAD on each side).

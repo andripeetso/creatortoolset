@@ -96,6 +96,14 @@ private struct SecondaryScenes: Scene {
     let updater: SPUUpdater
 
     var body: some Scene {
+        Window("About \(AboutDetails.appName)", id: "about") {
+            AboutView()
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+        .commandsRemoved()
+
         Window("This Mac", id: "this-mac") {
             ThisMacView(shell: shell)
         }
@@ -121,7 +129,8 @@ private extension Scene {
         defaultSize(roomyWindowFrame(screen: NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)).size)
             .windowStyle(.hiddenTitleBar)
             .commands {
-                CommandGroup(after: .appInfo) {
+                CommandGroup(replacing: .appInfo) {
+                    Button("About \(AboutDetails.appName)") { shell.openWindowID?("about") }
                     UpdateMenuItem { updater.checkForUpdates() }
                 }
                 // the one Settings: the server's own (This Mac is a section there, and in the Servers menu)

@@ -960,6 +960,15 @@ func macHostName() -> String {
     return String(cString: name).lowercased()
 }
 
+/// Read a single hardware or OS string without collecting the rest of the machine report.
+func macSystemString(_ name: String) -> String? {
+    var size = 0
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+    var chars = [CChar](repeating: 0, count: size)
+    guard sysctlbyname(name, &chars, &size, nil, 0) == 0, chars[0] != 0 else { return nil }
+    return String(cString: chars)
+}
+
 /// This Mac for the site's Devices page (`Machine` in apps/captions/contracts/providers.ts): chip, cores, memory, load,
 /// and the disks it keeps files on.
 func machineReport() -> [String: Any] {
@@ -970,11 +979,7 @@ func machineReport() -> [String: Any] {
         "cpus": info.processorCount,
         "memGb": (Double(info.physicalMemory) / 1_073_741_824 * 10).rounded() / 10,
     ]
-    var size = 0
-    if sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 0 {
-        var chars = [CChar](repeating: 0, count: size)
-        if sysctlbyname("machdep.cpu.brand_string", &chars, &size, nil, 0) == 0 { out["cpu"] = String(cString: chars) }
-    }
+    out["cpu"] = macSystemString("machdep.cpu.brand_string")
     var load = [Double](repeating: 0, count: 3)
     if getloadavg(&load, 3) > 0 { out["load"] = min(1, (load[0] / Double(max(1, info.processorCount)) * 1000).rounded() / 1000) }
     out["disks"] = DiskCache.shared.current()

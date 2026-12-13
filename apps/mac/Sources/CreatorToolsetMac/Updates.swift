@@ -4,6 +4,13 @@ import AppKit
 import Sparkle
 import SwiftUI
 
+/// release.sh points the updater at the repository that published this copy.
+func releaseRepository(feed: String?) -> URL? {
+    guard let feed, feed.hasPrefix("https://github.com/"),
+          let suffix = feed.range(of: "/releases/latest/download/appcast.xml") else { return nil }
+    return URL(string: String(feed[..<suffix.lowerBound]))
+}
+
 /// Sparkle opens its "You're up to date" and error alerts modal from inside a main-queue block, and no other main-queue
 /// block runs until they close: dictation stayed on Listening, its key presses held back. They open from the run loop.
 final class UpdateDriver: SPUStandardUserDriver {
