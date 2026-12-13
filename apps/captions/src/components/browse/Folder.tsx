@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Folder as FolderIcon, Trash2, type LucideIcon } from "lucide-react";
 import { Picture } from "@/components/Picture";
+import { ThumbImg } from "@/components/ThumbImg";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -148,7 +149,11 @@ export function FolderCard({ covers, lines, aspect = "video", ...p }: FolderProp
                 shown.length > 2 ? "grid-rows-2" : "grid-rows-1",
               )}
             >
-              {shown.map((c) => (
+              {shown.map((c) => c.src.startsWith("/api/library/media/") ? (
+                <span key={c.key ?? c.src} className="relative min-h-0 overflow-hidden" style={c.hidden ? { opacity: 0 } : undefined}>
+                  <ThumbImg src={c.src} lazy className="h-full w-full object-cover" />
+                </span>
+              ) : (
                 <Picture key={c.key ?? c.src} src={c.src} alt="" className="h-full min-h-0 w-full object-cover" style={c.hidden ? { opacity: 0 } : undefined} />
               ))}
             </div>

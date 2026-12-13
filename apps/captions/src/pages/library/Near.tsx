@@ -1,18 +1,20 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ImageOff } from "lucide-react";
-import { localThumb } from "@/lib/local-thumbs";
+import { thumbFill } from "@/components/ThumbImg";
+import { openingCount } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 
-/** Mount only nearby clips. Use pixels because percentage root margins are relative to the viewport's width. */
-const margin = () => Math.round(window.innerHeight * 1.25);
-const onChange = new Map<Element, (near: boolean) => void>();
+// The observer supplies the height on exit. Reading layout in every card's render stalls scrolling.
+const onChange = new Map<Element, (entry: IntersectionObserverEntry) => void>();
 let watcher: IntersectionObserver | null = null;
-function watch(el: Element, set: (near: boolean) => void): () => void {
-  watcher ??= new IntersectionObserver((seen) => seen.forEach((s) => onChange.get(s.target)?.(s.isIntersecting)), { rootMargin: `${margin()}px 0px` });
-  onChange.set(el, set);
+function watch(el: Element, change: (entry: IntersectionObserverEntry) => void): () => void {
+  watcher ??= new IntersectionObserver((seen) => seen.forEach((s) => onChange.get(s.target)?.(s)), {
+    rootMargin: `${Math.round(window.innerHeight * 1.5)}px 0px`,
+  });
+  onChange.set(el, change);
   watcher.observe(el);
   return () => {
     onChange.delete(el);
+    recent.delete(el);
     watcher?.unobserve(el);
     if (!onChange.size) {
       watcher?.disconnect();
@@ -21,80 +23,60 @@ function watch(el: Element, set: (near: boolean) => void): () => void {
   };
 }
 
-const typical = new Map<string, number>();
-export const thumbFill = "bg-gradient-to-br from-zinc-800 via-zinc-900 to-zinc-800";
+// Keep a screen of recently passed tiles mounted for a quick reversal. A long scroll releases the
+// oldest ones as it goes, even if the pointer never stops moving.
+const recent = new Map<Element, () => void>();
+const KEEP = openingCount(true);
 
-/**
- * Gallery cells have a known shape at every width. Leave it in place even when the contents go away.
- * Rows and captioned cards measure their own height and use it again while off screen.
- */
-export function Near({ children, className, size, same, fixed }: {
+/** Start the leading cards on the first render. The shared observer handles the rest, including a
+ * restored scroll position. Fixed gallery slots always keep their shape. */
+export function Near({ children, className, size, same, fixed, index }: {
   children: () => ReactNode;
   className?: string;
   size?: CSSProperties;
-  same?: string;
+  same?: "row" | "tile";
   fixed?: boolean;
+  index: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const own = useRef<number | undefined>(undefined);
-  const [near, setNear] = useState(() => typeof IntersectionObserver === "undefined");
+  const [near, setNear] = useState(() => index < openingCount(!!fixed) || typeof IntersectionObserver === "undefined");
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || typeof IntersectionObserver === "undefined") return;
-    const r = el.getBoundingClientRect();
-    // Start visible pictures before paint. The observer brings in the rest of the buffer.
-    if (r.bottom >= 0 && r.top <= window.innerHeight) setNear(true);
-    return watch(el, setNear);
+    let seen = false;
+    return watch(el, (entry) => {
+      if (entry.isIntersecting) {
+        seen = true;
+        recent.delete(el);
+        setNear(true);
+      } else if (seen) {
+        own.current = entry.boundingClientRect.height;
+        recent.set(el, () => setNear(false));
+        if (recent.size > KEEP) {
+          const [oldest, release] = recent.entries().next().value!;
+          recent.delete(oldest);
+          release();
+        }
+      } else {
+        setNear(false);
+      }
+    });
   }, []);
-  useLayoutEffect(() => {
-    if (fixed || !near) return;
-    const height = ref.current?.offsetHeight;
-    if (height) {
-      own.current = height;
-      if (same) typical.set(same, height);
-    }
-  });
-  const height = own.current ?? (same ? typical.get(same) : undefined);
+  const height = own.current || (same === "row" ? 58 : undefined);
+  const tile = !near && same === "tile" && !height;
   return (
     <div
       ref={ref}
-      className={cn(className, !near && "rounded-md bg-zinc-800")}
-      style={fixed ? size : near ? undefined : height ? { height } : (size ?? { height: 160 })}
+      className={cn(className, !near && !tile && ["rounded-md", thumbFill])}
+      style={fixed ? size : near ? undefined : height ? { height } : size}
     >
-      {near ? children() : null}
+      {near ? children() : tile ? (
+        <div aria-hidden className="flex flex-col gap-1.5">
+          <div className={cn("aspect-video rounded-lg", thumbFill)} />
+          <div className="h-5 w-2/3 rounded bg-zinc-800/50" />
+        </div>
+      ) : null}
     </div>
-  );
-}
-
-function showComplete(img: HTMLImageElement | null) {
-  if (img?.complete && img.naturalWidth) img.dataset.in = "";
-}
-
-/** A cached thumbnail paints immediately. Keep a quiet fill until the image is ready, including during
- * the fallback from a failed local read. A replacement version always starts with a fresh image. */
-export function ThumbImg({ src, className, style, dim }: { src: string; className?: string; style?: CSSProperties; dim?: boolean }) {
-  const [failed, setFailed] = useState<string>();
-  const url = localThumb(src);
-  return (
-    <>
-      <img
-        key={url}
-        src={url}
-        alt=""
-        decoding="async"
-        ref={showComplete}
-        onLoad={(e) => { e.currentTarget.dataset.in = ""; }}
-        onError={(e) => {
-          const img = e.currentTarget;
-          if (img.src.startsWith("ctlocal://thumb/")) img.src = src;
-          else setFailed(src);
-        }}
-        style={style}
-        className={cn("peer opacity-0", dim ? "data-[in]:opacity-40" : "data-[in]:opacity-100", className)}
-      />
-      <span aria-hidden className={cn("pointer-events-none absolute inset-0 grid place-items-center peer-data-[in]:hidden", thumbFill)}>
-        {failed === src && <ImageOff className="h-5 w-5 text-zinc-500" />}
-      </span>
-    </>
   );
 }

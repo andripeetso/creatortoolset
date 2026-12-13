@@ -54,10 +54,25 @@ const point = (type: string, clientX: number, pointerType = "mouse") =>
 function show(a: AssetCard) {
   act(() => root.render(<AssetTile asset={a} onOpen={() => {}} />));
   picture().getBoundingClientRect = () => ({ left: 100, width: 200, top: 0, height: 112, right: 300, bottom: 112, x: 100, y: 0, toJSON() {} });
-  act(() => void picture().dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }))); // the strip loads on the first hover
+  act(() => void picture().dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" })));
 }
 
 describe("a card's hover scrub", () => {
+  it("skips strips when scrolling under the pointer or swiping past a clip", () => {
+    const load = vi.spyOn(FakeImage.prototype, "src", "set");
+    try {
+      show({ ...card, spriteUrl: "/api/library/media/scroll/sprite" });
+      point("pointermove", 125, "touch");
+      expect(load).not.toHaveBeenCalled();
+      point("pointermove", 125);
+      point("pointermove", 150);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(scrub()).toBeTruthy();
+    } finally {
+      load.mockRestore();
+    }
+  });
+
   it("shows the frame under the pointer from the one strip, and the thumbnail again on leaving", () => {
     show(card);
     expect(scrub()).toBeNull();
@@ -130,6 +145,39 @@ describe("playback time in the gallery, grid and list", () => {
 
 describe("a photo with no picture", () => {
   const photo: AssetCard = { ...card, kind: "image", title: "Cartwheel.heic", durationS: undefined, thumbUrl: undefined, spriteUrl: undefined };
+  it("starts the leading pictures without measuring every slot and keeps a bounded set on a quick scroll back", () => {
+    let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
+    const slots: Element[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: typeof notify) { notify = callback; }
+      observe(el: Element) { slots.push(el); }
+      unobserve() {}
+      disconnect() {}
+    });
+    const measure = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    try {
+      const assets = Array.from({ length: 100 }, (_, i) => ({ ...card, id: String(i), versionId: `v${i}`, thumbUrl: `/api/library/media/v${i}/thumb` }));
+      act(() => root.render(<GalleryGrid assets={assets} tile={(a) => <GalleryTile asset={a} ownShape={false} onOpen={() => {}} />} />));
+      expect(measure).not.toHaveBeenCalled();
+      expect(slots[0]!.querySelector("img")).toBeTruthy();
+      expect(slots.at(-1)!.querySelector("img")).toBeNull();
+      const pass = (targets: Element[], isIntersecting: boolean) =>
+        act(() => notify(targets.map((target) => ({ target, isIntersecting, boundingClientRect: new DOMRect(0, 0, 150, 200) }))));
+      pass(slots, true);
+      const last = slots.at(-1)!;
+      const img = last.querySelector("img")!;
+      img.dispatchEvent(new Event("load"));
+      pass(slots, false);
+      expect(slots[0]!.querySelector("img")).toBeNull();
+      pass([last], true);
+      expect(last.querySelector("img")).toBe(img);
+      expect(img.hasAttribute("data-in")).toBe(true);
+    } finally {
+      measure.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("reserves the exact gallery shape after unmounting a distant photo and on its return", () => {
     let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
     vi.stubGlobal("IntersectionObserver", class {

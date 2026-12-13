@@ -222,6 +222,8 @@ describe("folders and collections", () => {
       seed(`pic${n}`, `Picture ${n}`, "owner-a");
       d.prepare("INSERT INTO derivatives (version_id, kind, storage_key) VALUES (?, 'thumb', 'k')").run(`pic${n}-v1`);
     }
+    d.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'pic5-v1'").run(JSON.stringify({ turn: 90 }));
+    d.prepare("UPDATE derivatives SET bytes = 321 WHERE version_id = 'pic5-v1' AND kind = 'thumb'").run();
     const trip = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Trip" }));
     const day = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Day 1", parentId: trip.id }));
     const inner = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Morning", parentId: day.id }));
@@ -229,7 +231,10 @@ describe("folders and collections", () => {
     await call("owner-a", "POST", `/api/library/lib_a/collections/${day.id}/items`, { assetIds: ["pic5", "e3"] });
     const listed = (await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections;
     expect(listed.find((c: any) => c.id === trip.id).covers).toEqual(["pic1", "pic2", "pic3", "pic4"].map((p) => `/api/library/media/${p}-v1/thumb`));
-    expect(listed.find((c: any) => c.id === day.id).covers).toEqual(["/api/library/media/pic5-v1/thumb"]); // e3 has no picture
+    const cover = listed.find((c: any) => c.id === day.id).covers;
+    expect(cover).toEqual(["/api/library/media/pic5-v1/thumb?t=90&v=321"]); // e3 has no picture
+    const page = await data(call("owner-a", "GET", `/api/library/lib_a/assets?collectionId=${day.id}`));
+    expect(page.items.find((a: any) => a.id === "pic5").thumbUrl).toBe(cover[0]);
 
     const assets = () => d.prepare("SELECT id, title, trashed_at FROM assets ORDER BY id").all();
     const before = assets();
@@ -624,7 +629,7 @@ describe("counts respect viewer policies", () => {
     const beforeManual = beforeList.find((c) => c.id === manual.id)!;
     const beforeSmart = beforeList.find((c) => c.kind === "smart" && c.name === "A-roll")!;
     expect(beforeManual.count).toBe(2);
-    expect(beforeManual.covers).toContain("/api/library/media/col_pol_hid-v1/thumb");
+    expect(beforeManual.covers).toContain("/api/library/media/col_pol_hid-v1/thumb?v=10");
 
     registerLibrarySlot("test-collections-policy", {
       policies: [{ sourceId: "library", canSee: (_v, a) => a.assetId !== "col_pol_hid" }],
@@ -640,9 +645,9 @@ describe("counts respect viewer policies", () => {
       const afterManual = afterList.find((c) => c.id === manual.id)!;
       const afterSmart = afterList.find((c) => c.id === beforeSmart.id)!;
       expect(afterManual.count).toBe(1);
-      expect(afterManual.covers).toEqual(["/api/library/media/col_pol_vis-v1/thumb"]);
+      expect(afterManual.covers).toEqual(["/api/library/media/col_pol_vis-v1/thumb?v=10"]);
       expect(afterSmart.count).toBe(beforeSmart.count - 1);
-      expect(afterSmart.covers ?? []).not.toContain("/api/library/media/col_pol_hid-v1/thumb");
+      expect(afterSmart.covers ?? []).not.toContain("/api/library/media/col_pol_hid-v1/thumb?v=10");
     } finally {
       resetLibrarySlots();
     }

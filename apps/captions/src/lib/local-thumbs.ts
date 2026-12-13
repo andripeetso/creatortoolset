@@ -2,6 +2,9 @@
 // apps/mac TitleBar.swift; ThumbCache.swift answers ctlocal://thumb/). Only the server's own thumb and sprite paths are
 // turned; anything else, an older app, a browser or an `ext_` item is returned as it is.
 
+/** Leading pictures to start before the visibility observer runs, also used at app startup. */
+export const openingCount = (gallery: boolean) => gallery ? 48 : 24;
+
 /** The Mac app that keeps thumbs on this Mac answers ctlocal://thumb/ (mark 1 or more). */
 export const localThumbsMark = () =>
   typeof document === "undefined" ? 0 : Number(document.documentElement.dataset.macLocalThumbs) || 0;

@@ -12,7 +12,7 @@ import { askFolderName, askRename } from "@/components/browse/browse";
 import { FolderCard, FolderRow, type FolderProps } from "@/components/browse/Folder";
 import { FolderGrid } from "@/components/browse/Grid";
 import { FolderTrail } from "@/components/browse/ToolFolders";
-import { persistSort, storedSort } from "@/components/browse/views";
+import { persistSort } from "@/components/browse/views";
 import { LibrarySetup } from "./library/Setup";
 import { LibraryProgressBar } from "@/components/LibraryProcessing";
 import { LibraryHealthButton, LibraryStatusDialog } from "./library/Health";
@@ -91,7 +91,8 @@ import { DRAG, putBack, ROLL_LABEL, rollOfFolder, takeOut, takesRoll, type Roll 
 import type { AssistantRef } from "@contracts/assistant";
 import { CLIP_CARDS, LIBRARY_REFS, type DraggedClip } from "@/lib/chat-clips";
 import { ActiveFilters, LibrarySidebar, SidebarSheet, sidebarPicked } from "./library/Sidebar";
-import { ListHeader, SORT_IDS, SortControls } from "./library/SortControls";
+import { ListHeader, SortControls } from "./library/SortControls";
+import { initialSort, libraryPageKey, SORT_KEY } from "./library/opening-pictures";
 import { noBrowserMenu, SpaceMenu } from "./library/SpaceMenu";
 import { InstagramAdd } from "./library/InstagramAdd";
 import { LibraryTabs, useHiddenTabs, withHidden, type Tab } from "./library/Tabs";
@@ -117,8 +118,6 @@ import { cardColumns, LibraryViewMenu, useCardSize, useLibraryView } from "./lib
  * space: New folder (in the folder open), Upload. The import queue keeps going across pages. A card being prepared updates when the server
  * finishes it (the change stream), without polling. Finals has its own tool (/finals): its folder is not shown here.
  */
-
-const SORT_KEY = "library:sort";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -151,7 +150,7 @@ export default function LibraryPage() {
   const [startAt, setStartAt] = useState(0); // the second the preview opens at (a line said in it)
   const [found, setFound] = useState<{ hits: SearchHit[]; meaningGettingReady: boolean; meaningFailed?: string; meaningNeedsKey?: "add" | "ask" } | null>(null); // a search's answer
   const [error, setError] = useState<string | null>(null);
-  const [sort, setSort] = useState(() => storedSort(SORT_KEY, SORT_IDS));
+  const [sort, setSort] = useState(initialSort);
   // the one sort: Sort by, its order button and the list's headers all write it
   const pickSort = (v: LibrarySort) => {
     setSort(v);
@@ -272,7 +271,7 @@ export default function LibraryPage() {
     ...filters,
     ...(locationUsesOffline && offline.versions.length ? { versions: offline.versions } : {}),
   };
-  const pageKey = libId ? `/api/library/${libId}/assets?view=${encodeURIComponent(JSON.stringify(query))}` : null;
+  const pageKey = libId ? libraryPageKey(libId, query) : null;
   // A dense gallery can show more than the default 60 clips in one screen. Save a full page on
   // this device and ask for the same size on scroll. Page size does not change the view's identity.
   const listing = view === "gallery" ? { ...query, limit: 200 } : query;
@@ -1584,8 +1583,8 @@ export default function LibraryPage() {
                       {shown.length > 0 && (
                         <ListHeader sort={sort} onSort={pickSort} />
                       )}
-                      {shown.map((a) => (
-                        <Near key={a.id} same="row">
+                      {shown.map((a, i) => (
+                        <Near key={a.id} same="row" index={i}>
                           {() => (
                             <ClipPick row id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
                               <AssetRow asset={a} onOpen={() => openClip(a)} drag={dragOf(a)} />
@@ -1621,8 +1620,8 @@ export default function LibraryPage() {
                         <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />
                       ))}
                       {placeholders}
-                      {shown.map((a) => (
-                        <Near key={a.id} className="min-w-0" same="tile">
+                      {shown.map((a, i) => (
+                        <Near key={a.id} className="min-w-0" same="tile" index={i}>
                           {() => tile(a)}
                         </Near>
                       ))}

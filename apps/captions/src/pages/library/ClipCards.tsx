@@ -7,7 +7,8 @@ import { libraryBadges } from "@/lib/library-slots";
 import { localThumb } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
-import { Near, ThumbImg } from "./Near";
+import { ThumbImg, thumbFill } from "@/components/ThumbImg";
+import { Near } from "./Near";
 import { playbackTime } from "./clip";
 import { stopQuickPlay, useQuickPlay } from "./quick-play";
 
@@ -39,9 +40,10 @@ export function cardTransferState(a: Pick<AssetCard, "state" | "preparing" | "fa
 
 export function transferRingClass(a: Pick<AssetCard, "state" | "failed">, transfer: CardTransfer | null, groupHover = false): string {
   const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
-  if (active) return groupHover ? "ring-violet-500/75 shadow-[0_0_0_1px_rgba(139,92,246,0.22)] group-hover:ring-violet-400" : "ring-violet-500/75 shadow-[0_0_0_1px_rgba(139,92,246,0.22)] hover:ring-violet-400";
-  if (a.state === "failed" || a.failed?.step === "send") return groupHover ? "ring-red-500/70 group-hover:ring-red-400" : "ring-red-500/70 hover:ring-red-400";
-  return groupHover ? "ring-zinc-500/20 group-hover:ring-zinc-400/60" : "ring-zinc-500/20 hover:ring-zinc-400/60";
+  if (active) return groupHover ? "ring-violet-500/75 shadow-[0_0_0_1px_rgba(139,92,246,0.22)] group-hover:ring-violet-400" : "ring-1 ring-violet-500/75 shadow-[0_0_0_1px_rgba(139,92,246,0.22)] hover:ring-violet-400";
+  if (a.state === "failed" || a.failed?.step === "send") return groupHover ? "ring-red-500/70 group-hover:ring-red-400" : "ring-1 ring-red-500/70 hover:ring-red-400";
+  // An outline avoids painting a box shadow for every picture during scrolling.
+  return groupHover ? "ring-zinc-500/20 group-hover:ring-zinc-400/60" : "outline outline-1 outline-zinc-500/20 hover:outline-zinc-400/60";
 }
 
 export function transferImgClass(transfer: CardTransfer | null, forThumbImg: boolean): string {
@@ -127,8 +129,8 @@ export function TileFrame({ columns }: { columns?: CSSProperties }) {
     <ul aria-hidden="true" className={columns ? "grid gap-3" : "grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"} style={columns}>
       {Array.from({ length: 8 }, (_, i) => (
         <li key={i} className="flex flex-col gap-1.5">
-          <div className="aspect-video w-full rounded-lg bg-zinc-900 ring-1 ring-zinc-500/20" />
-          <div className="h-5" />
+          <div className={cn("aspect-video w-full rounded-lg ring-1 ring-zinc-500/20", thumbFill)} />
+          <div className="h-5 w-2/3 rounded bg-zinc-800/50" />
         </li>
       ))}
     </ul>
@@ -152,8 +154,8 @@ export const frameStyle = (url: string, i: number, cell: number, box: number): C
 const cells = new Map<string, number>();
 /**
  * A strip's frame shape (width / height) once its picture is here, null before. With `near` the picture loads when the
- * pointer first comes over that element (the picture shows until then); without it, at once. Strips are about three
- * times a picture's size: loading one for every card scrolled past took the bandwidth the pictures needed.
+ * mouse moves across that element. Scrolling a card under a stationary pointer also fires pointerenter,
+ * but should never load a whole strip. Without an element the picture loads at once.
  */
 export function useStrip(url: string | undefined, near?: RefObject<Element | null>): number | null {
   const [cell, setCell] = useState<number | null>(null);
@@ -171,10 +173,15 @@ export function useStrip(url: string | undefined, near?: RefObject<Element | nul
       img.src = localThumb(url) ?? url;
     };
     const el = near?.current;
-    if (el) el.addEventListener("pointerenter", load, { once: true });
+    const move = (event: Event) => {
+      if ((event as PointerEvent).pointerType !== "mouse") return;
+      el?.removeEventListener("pointermove", move);
+      load();
+    };
+    if (el) el.addEventListener("pointermove", move);
     else load();
     return () => {
-      el?.removeEventListener("pointerenter", load);
+      el?.removeEventListener("pointermove", move);
       if (img) img.onload = null;
     };
   }, [url, near]);
@@ -425,8 +432,8 @@ export function PhotoMasonry({ assets, tile, size, gallery }: { gallery?: boolea
     <div ref={box} className="flex items-start gap-3">
       {columns.map((c, i) => (
         <div key={i} className="flex min-w-0 flex-1 flex-col gap-3">
-          {c.map((a) => (
-            <Near key={a.id} fixed={gallery} size={{ aspectRatio: gallery ? `${a.width || 4} / ${a.height || 3}` : String(1 / tall(a)) }}>
+          {c.map((a, row) => (
+            <Near key={a.id} index={row * cols + i} fixed={gallery} size={{ aspectRatio: gallery ? `${a.width || 4} / ${a.height || 3}` : String(1 / tall(a)) }}>
               {() => tile(a)}
             </Near>
           ))}

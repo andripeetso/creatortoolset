@@ -26,6 +26,7 @@ import DesignPage from "./pages/DesignPage";
 import DesignsPage from "./pages/DesignsPage";
 import AnimatorPage from "./pages/AnimatorPage";
 import LibraryPage from "./pages/LibraryPage";
+import { prepareOpeningPictures } from "./pages/library/opening-pictures";
 import FinalsPage from "./pages/FinalsPage";
 import FinalsPiecePage from "./pages/FinalsPiece";
 import ScreenRecorderPage from "./pages/ScreenRecorderPage";
@@ -266,7 +267,11 @@ function ExportsSync({ onPhone, publicPage }: { onPhone: boolean; publicPage: bo
  *  browser is idle, loads the route code that is lazy so no tool waits for its chunk. */
 function WarmCaches() {
   const signedIn = useAuth((s) => s.me?.username ?? null);
+  const media = useAuth((s) => canUse(s.me, "media"));
   const project = useWorkspace((s) => s.currentProjectId);
+  useEffect(() => {
+    if (signedIn && media) return prepareOpeningPictures(signedIn);
+  }, [signedIn, media, project]);
   useEffect(() => {
     if (!signedIn) return;
     let live = true;

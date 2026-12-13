@@ -21,7 +21,8 @@ import { blobs, isFinalsCollection, libraryDb, libraryStore } from "./db";
 import { withPinnedCache } from "./storage/cache";
 import { frameAt, frameWaits, whenFramed, type FrameInput } from "../lib/clip-frame";
 import { externalCanSee, externalRefById } from "./refs";
-import { FINISHED, KINDS, ROLL_SUBTREE } from "./query";
+import { FINISHED, KINDS, ROLL_SUBTREE, thumbnailUrl } from "./query";
+import { asTurn } from "./turn";
 import { assetRef, canSee, libraryGatedByPlugin } from "./sources";
 import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll, unfileAssetsRoll, unfileFolderRoll } from "./roll";
 import { workspaceIdOf } from "./describe";
@@ -136,7 +137,7 @@ interface CollectionItemSummary {
 
 // GET /api/library/:id/collections → every folder and collection, flat; the client nests them by parentId. A folder's
 // card shows up to four pictures of its clips (the media route checks each viewer, as it does for the grid).
-// Batched into two queries total + in-memory subtree traversal (no per-folder recursive CTE N+1).
+// Batched reads and in-memory subtree traversal. Look up picture revisions only for the chosen covers.
 collectionApp.get("/:id/collections", async (c) => {
   const libraryId = c.req.param("id");
   const viewer = await readerOf(c.get("user").username, libraryId);
@@ -222,7 +223,7 @@ collectionApp.get("/:id/collections", async (c) => {
          ORDER BY a.created_at DESC, a.id`,
       )
     : null;
-  const thumbs = (vs: { v: string }[]) => vs.map((p) => `/api/library/media/${p.v}/thumb`);
+  const versions = (vs: { v: string }[]) => vs.map((p) => p.v);
 
   const collections: Collection[] = [];
   for (const r of rows) {
@@ -255,7 +256,7 @@ collectionApp.get("/:id/collections", async (c) => {
           if (coverIds.length >= 4) break;
         }
       }
-      const covers = thumbs(coverIds);
+      const covers = versions(coverIds);
       const sounds = covers.length
         ? undefined
         : (itemsByCol.get(r.id) ?? [])
@@ -276,7 +277,7 @@ collectionApp.get("/:id/collections", async (c) => {
         toCollection(
           r,
           (rollCount!.get(libraryId, roll, libraryId, other, libraryId, roll) as { n: number }).n,
-          thumbs(rollPictures!.all(libraryId, roll, libraryId, other, libraryId, roll) as { v: string }[]),
+          versions(rollPictures!.all(libraryId, roll, libraryId, other, libraryId, roll) as { v: string }[]),
         ),
       );
       continue;
@@ -295,9 +296,22 @@ collectionApp.get("/:id/collections", async (c) => {
         coverIds.push({ v: cand.current_version_id });
       }
     }
-    collections.push(toCollection(r, count, thumbs(coverIds)));
+    collections.push(toCollection(r, count, versions(coverIds)));
   }
 
+  // Resolve the visible version ids in a single pass, preserving each folder's cover order.
+  const ids = new Set(collections.flatMap((c) => c.covers ?? []));
+  if (ids.size) {
+    const pictures = db().prepare(
+      `SELECT v.id, json_extract(v.probe, '$.turn') AS turn, d.bytes
+       FROM asset_versions v JOIN derivatives d ON d.version_id = v.id AND d.kind = 'thumb'
+       WHERE v.id IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify([...ids])) as { id: string; turn: number | null; bytes: number | null }[];
+    const urls = new Map(pictures.map((p) => [p.id, thumbnailUrl(p.id, asTurn(p.turn), p.bytes)]));
+    for (const folder of collections) {
+      if (folder.covers) folder.covers = folder.covers.flatMap((id) => urls.get(id) ?? []);
+    }
+  }
   return c.json({ collections });
 });
 

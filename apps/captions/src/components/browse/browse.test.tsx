@@ -43,6 +43,24 @@ const ITEM = "application/x-test-item";
 const drop = (over: Partial<FolderDrop> = {}): FolderDrop => ({ type: ITEM, onItems: vi.fn(), onFiles: vi.fn(), label: "Move into this folder", ...over });
 
 describe("FolderCard", () => {
+  it("uses the same Mac copy as a Media Library card, with a fill until the fallback has loaded", () => {
+    document.documentElement.dataset.macLocalThumbs = "3";
+    try {
+      const src = "/api/library/media/v1/thumb?t=90&v=123";
+      const el = render(<FolderCard name="Trip" to="/f" covers={[{ src }]} />);
+      const img = el.querySelector("img")!;
+      expect(img.src).toMatch(/^ctlocal:\/\/thumb\//);
+      expect(img.nextElementSibling?.querySelector("svg")).toBeTruthy();
+      act(() => void img.dispatchEvent(new Event("error")));
+      expect(img.getAttribute("src")).toBe(src);
+      expect(img.hasAttribute("data-in")).toBe(false);
+      act(() => void img.dispatchEvent(new Event("load")));
+      expect(img.hasAttribute("data-in")).toBe(true);
+    } finally {
+      delete document.documentElement.dataset.macLocalThumbs;
+    }
+  });
+
   it("shows up to four pictures from inside it, its name and its count, and opens on click", () => {
     const el = render(
       <FolderCard name="Rolling practice" to="/review?p=1" meta="4 videos" covers={["a", "b", "c", "d", "e"].map((s) => ({ src: `/t/${s}`, hidden: s === "b" }))} />,

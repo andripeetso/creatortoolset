@@ -3,7 +3,8 @@ import { Square } from "lucide-react";
 import { failedWords, LIBRARY_WORDS, type AssetCard } from "@contracts/library";
 import { useDropPreview } from "@/lib/drop-thumbs";
 import { cn } from "@/lib/utils";
-import { Near, ThumbImg, thumbFill } from "./Near";
+import { ThumbImg, thumbFill } from "@/components/ThumbImg";
+import { Near } from "./Near";
 import { cardColumns } from "./views";
 import { stopQuickPlay, useQuickPlay } from "./quick-play";
 import { across, CardStateOverlay, Heard, cardTransferState, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
@@ -20,25 +21,27 @@ export const wideShape = (aspect: number) => aspect > 1.1;
 const wide = (a: AssetCard, aspect?: number) =>
   a.width && a.height ? wideShape(a.width / a.height) : aspect !== undefined ? wideShape(aspect) : false;
 
-function GalleryCell({ asset: a, tile }: { asset: AssetCard; tile: (a: AssetCard, ownShape: boolean) => ReactNode }) {
+function GalleryCell({ asset: a, index, tile }: { asset: AssetCard; index: number; tile: (a: AssetCard, ownShape: boolean) => ReactNode }) {
   const drop = useDropPreview(a.versionId, !(a.width && a.height));
   const isWide = wide(a, drop?.aspect);
   return (
     // the tile's own shape (GalleryTile): a place not drawn yet is exactly as big as the tile it stands for
-    <Near fixed className={cn("min-w-0", isWide && "col-span-2")} size={{ aspectRatio: isWide ? "3 / 2" : "3 / 4" }}>
+    <Near fixed index={index} className={cn("min-w-0", isWide && "col-span-2")} size={{ aspectRatio: isWide ? "3 / 2" : "3 / 4" }}>
       {() => tile(a, false)}
     </Near>
   );
 }
 
+const galleryColumns = (size?: number | null) => ({
+  className: cn("grid grid-flow-row-dense gap-2", !size && "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]"),
+  style: size ? cardColumns(Math.round(size * 0.45)) : undefined,
+});
+
 /** Fill the open gallery at the chosen density until the listing gives each tile its own shape. */
 export function GalleryFrame({ size }: { size?: number | null }) {
+  const columns = galleryColumns(size);
   return (
-    <div
-      aria-hidden
-      className={cn("grid gap-3 overflow-hidden", size ? "" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4")}
-      style={{ ...(size ? cardColumns(Math.round(size * 0.45)) : {}), maxHeight: "100dvh" }}
-    >
+    <div aria-hidden className={cn(columns.className, "max-h-dvh overflow-hidden")} style={columns.style}>
       {Array.from({ length: 96 }, (_, i) => (
         <div key={i} className={cn("aspect-[3/4] rounded-md", thumbFill)} />
       ))}
@@ -53,12 +56,9 @@ export function GalleryGrid({ assets, size, tile, lead }: { assets: readonly Ass
   return (
     <>
       {(!photos || lead) && (
-        <div
-          className={cn("grid grid-flow-row-dense gap-2", size ? "" : "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]")}
-          style={size ? cardColumns(Math.round(size * 0.45)) : undefined}
-        >
+        <div {...galleryColumns(size)}>
           {lead}
-          {!photos && assets.map((a) => <GalleryCell key={a.id} asset={a} tile={tile} />)}
+          {!photos && assets.map((a, i) => <GalleryCell key={a.id} asset={a} index={i} tile={tile} />)}
         </div>
       )}
       {photos && <PhotoMasonry gallery assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />}
@@ -99,7 +99,7 @@ export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asse
       {...scrub}
       style={ownShape ? { aspectRatio: `${a.width || 4} / ${a.height || 3}` } : undefined}
       className={cn(
-        "gallery-tile group relative block w-full overflow-hidden rounded-md bg-zinc-900 text-left ring-1 transition",
+        "gallery-tile group relative block w-full overflow-clip rounded-md bg-zinc-900 text-left focus-visible:outline-2 focus-visible:outline-violet-400",
         !ownShape && (isWide ? "aspect-[3/2]" : "aspect-[3/4]"),
         transferRingClass(a, transfer),
       )}
@@ -163,7 +163,7 @@ export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asse
       )}
       <span
         className={cn(
-          "pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-2 pt-5 text-xs font-medium text-white transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
+          "pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-2 pt-5 text-xs font-medium text-white group-hover:opacity-100 group-focus-visible:opacity-100",
           !onPlay && "opacity-0",
           active ? "pb-2.5" : "pb-1.5",
         )}

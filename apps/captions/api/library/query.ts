@@ -362,6 +362,10 @@ const query = (q: Record<string, string | number | undefined>) => {
   return s ? `?${s}` : "";
 };
 
+/** Folder covers and clip cards share one cached picture, including after a turn or a rebuild. */
+export const thumbnailUrl = (version: string, turn: number, bytes?: number | null) =>
+  `/api/library/media/${version}/thumb${query({ t: turn || undefined, v: bytes || undefined })}`;
+
 /** A row as the browser sees it. The probe is read field by field: GPS and other tags never leave the server. */
 export function toCard(r: CardRow): AssetCard {
   const p = (r.probe ? JSON.parse(r.probe) : {}) as Partial<ProbeSummary>;
@@ -388,7 +392,7 @@ export function toCard(r: CardRow): AssetCard {
     ...(r.held ? { held: true as const } : {}),
     ...(r.blur ? { blur: r.blur } : {}),
     ...(r.blur === "no" && (r.blur_note === "none" || r.blur_note === "skipped") ? { blurNote: r.blur_note } : {}),
-    ...(r.has_thumb ? { thumbUrl: `/api/library/media/${r.version_id}/thumb${query({ t: turn || undefined, v: r.thumb_v || undefined })}` } : {}),
+    ...(r.has_thumb ? { thumbUrl: thumbnailUrl(r.version_id, turn, r.thumb_v) } : {}),
     // a strip made again in the clip's shape has a new address too (its frame size), so no window keeps the old one
     ...(r.has_sprite ? { spriteUrl: `/api/library/media/${r.version_id}/sprite${query({ t: turn || undefined, s: r.sprite_cell ?? undefined, v: r.sprite_v || undefined })}` } : {}),
     tags: split(r.tags),

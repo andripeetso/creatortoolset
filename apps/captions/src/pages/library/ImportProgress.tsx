@@ -25,7 +25,7 @@ export function ImportProgress({ libraryId, inFolder, filed }: { libraryId: stri
   );
 }
 
-const ImportCard = memo(function ImportCard({ item, aspect }: { item: QueueItem; aspect?: number }) {
+const ImportCard = memo(function ImportCard({ item, aspect, index }: { item: QueueItem; aspect?: number; index: number }) {
   const wide = aspect !== undefined && placeholderWide(item, aspect);
   const card = () => (
     <PlaceholderTile
@@ -38,7 +38,7 @@ const ImportCard = memo(function ImportCard({ item, aspect }: { item: QueueItem;
     />
   );
   return aspect === undefined ? card() : (
-    <Near className={cn("min-w-0", wide && "col-span-2")} size={{ aspectRatio: wide ? "3 / 2" : "3 / 4" }}>
+    <Near index={index} className={cn("min-w-0", wide && "col-span-2")} size={{ aspectRatio: wide ? "3 / 2" : "3 / 4" }}>
       {card}
     </Near>
   );
@@ -46,5 +46,5 @@ const ImportCard = memo(function ImportCard({ item, aspect }: { item: QueueItem;
 
 export function ImportCards({ visible, aspect }: { visible: (u: QueueItem) => boolean; aspect?: number }) {
   const items = useImportQueue((s) => s.items);
-  return items.filter(visible).map((u) => <ImportCard key={u.key} item={u} aspect={aspect} />);
+  return items.filter(visible).map((u, i) => <ImportCard key={u.key} item={u} aspect={aspect} index={i} />);
 }
