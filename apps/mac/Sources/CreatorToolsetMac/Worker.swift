@@ -284,7 +284,7 @@ func descendantPids(of root: pid_t) -> [pid_t] {
 
 /// Stops a spawned `Process` and its entire descendant tree: snapshots descendants via `proc_listchildpids`,
 /// sends SIGTERM to its process group (when it leads its own group) and all descendants, waits up to `grace`
-/// seconds, escalates to SIGKILL for any survivors, and reaps the direct child.
+/// seconds, escalates to SIGKILL for any survivors, and lets Foundation reap the direct child.
 func terminateTree(_ process: Process, grace: TimeInterval = 2) {
     let pid = process.processIdentifier
     guard pid > 0, process.isRunning else { return }
@@ -327,16 +327,12 @@ func terminateTree(_ process: Process, grace: TimeInterval = 2) {
             kill(child, SIGKILL)
         }
     }
-    if !process.isRunning {
-        process.waitUntilExit()
-    } else {
-        let killDeadline = Date().addingTimeInterval(2)
-        while process.isRunning && Date() < killDeadline {
-            usleep(20_000)
-        }
-        if !process.isRunning {
-            process.waitUntilExit()
-        }
+    // Stop runs on a different thread from launch. Once Foundation reports the
+    // child has exited, waitUntilExit can still block that thread's run loop and
+    // strand the reply waiting for the termination group.
+    let killDeadline = Date().addingTimeInterval(2)
+    while process.isRunning && Date() < killDeadline {
+        usleep(20_000)
     }
 }
 
