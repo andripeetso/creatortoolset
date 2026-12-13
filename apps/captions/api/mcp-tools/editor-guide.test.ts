@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { EDIT_FORMATS, defaultPolicyFor } from "../../contracts/editor-policy";
+import { VIDEO_SKILLS, videoSkills } from "../../contracts/video-skills";
 import { directorChecklistFor } from "../editor/house";
 import { annotationsOf, listToolsForSession } from "../mcp";
 import { guideFor } from "./editor-guide";
@@ -19,6 +20,27 @@ describe("new video guidance", () => {
       return guide.first_move;
     });
     expect(new Set(moves).size).toBe(EDIT_FORMATS.length);
+  });
+
+  it("opens only the requested skill, including when the source is another format", () => {
+    expect(new Set(videoSkills.map(s => s.id)).size).toBe(EDIT_FORMATS.length);
+    for (const skill of videoSkills) {
+      const guide = guideFor({ brief: "From my interview", format: skill.format });
+      expect(guide.skill).toMatchObject({ name: skill.name, cut: skill.cut });
+      expect(guide.first_move).toBe(skill.start);
+      expect(guide.review).toContain(skill.check);
+    }
+    const doc = guideFor({ brief: "A faceless doc about a fishing town" });
+    expect(doc.skill?.prepare).toEqual(VIDEO_SKILLS.documentary.prepare);
+    const reel = guideFor({ brief: "Make a reel from my online documentary" });
+    expect(reel.skill?.name).toBe(VIDEO_SKILLS.short_talking.name);
+    expect(reel.skill?.prepare).toBeUndefined();
+    expect(reel.delivery).toBeUndefined();
+    const intro = guideFor({ brief: "Just the opening", format: "documentary", passes: false });
+    expect(intro.skill?.cut).toBe(doc.skill?.cut);
+    expect(intro.skill?.prepare).toBeUndefined();
+    expect(intro.delivery).toBeUndefined();
+    expect(guideFor({ brief: "Enjoy this" }).skill).toBeUndefined();
   });
 
   it("directs the narration, clock and choice of a fresh visual approach for a documentary", () => {

@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { VIDEO_SKILLS } from "@contracts/video-skills";
 import { SkillsView } from "./SkillsView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -14,7 +15,7 @@ vi.mock("@/lib/local-cache", () => ({
 it("skills are one list, each tagged with where it is used, and a skill file dropped on it opens Add filled in", async () => {
   const host = document.body.appendChild(document.createElement("div"));
   act(() => createRoot(host).render(<SkillsView />));
-  expect([...host.querySelectorAll("h2")].map((h) => h.textContent)).toEqual(["Skills"]);
+  expect([...host.querySelectorAll("h2")].map((h) => h.textContent)).toEqual(["Skills", "Built-in video skills"]);
   expect([...host.querySelectorAll('[data-slot="badge"]')].map((b) => b.textContent)).toEqual(["Assistant", "Editor", "Content Workshop checks"]);
 
   const file = new File(["---\nname: Faceless documentary\ndescription: Use for a narrated video.\n---\n\n# Faceless documentary\n\nThe narration is the clock."], "SKILL.md", { type: "text/markdown" });
@@ -31,6 +32,19 @@ it("skills are one list, each tagged with where it is used, and a skill file dro
   expect(document.querySelector('[aria-label="Tool"]')!.textContent).toBe("Assistant");
   expect(document.querySelector<HTMLInputElement>('input[aria-label="When to use it"]')!.value).toBe("Use for a narrated video.");
   expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Skill"]')!.value).toContain("The narration is the clock.");
+});
+
+it("shows the Editor's process as read-only steps and keeps it off unrelated tool pages", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  act(() => root.render(<SkillsView places={["editor.script"]} />));
+  const doc = [...host.querySelectorAll("details")].find(el => el.querySelector("summary")?.textContent?.includes("Online documentary"))!;
+  expect(doc.textContent).toContain(VIDEO_SKILLS.documentary.cut);
+  expect(doc.querySelector("button,input")).toBeNull();
+  act(() => root.render(<SkillsView places={["workshop.review"]} />));
+  expect(host.textContent).not.toContain("Online documentary");
+  act(() => root.unmount());
+  host.remove();
 });
 
 it("offers an update to a matching personal skill in its current tool without saving it", async () => {

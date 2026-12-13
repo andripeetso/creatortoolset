@@ -6,6 +6,7 @@ import {
   type AssistantRefInput,
   type AssistantRefKind,
 } from "../contracts/assistant";
+import { videoSkillById } from "../contracts/video-skills";
 import { mayUse, type SessionUser } from "./users";
 import { librariesHere } from "./library/access";
 import { libraryDb } from "./library/db";
@@ -223,6 +224,12 @@ export async function resolveRefs(
         break;
       }
       case "skill": {
+        const video = videoSkillById(ref.id);
+        if (video) {
+          if (!mayUse(user, "editor")) return null;
+          out.push({ kind: "skill", id: video.id, title: video.name, detail: "Built-in video skill" });
+          break;
+        }
         if (!skillsList) skillsList = await dockSkills(user.username);
         const s = skillsList.find((x) => x.id === ref.id);
         if (!s) return null;
@@ -243,7 +250,7 @@ const quote = (s: string) => JSON.stringify(s);
 
 /** Fact lines for `newestFacts` in api/assistant.ts: exact ids and tool parameters for every tagged item. */
 export function refsSaid(refs: AssistantRef[]): string {
-  const skills = refs.filter((r) => r.kind === "skill");
+  const skills = refs.filter((r) => r.kind === "skill" && !videoSkillById(r.id));
   const others = refs.filter((r) => r.kind !== "skill");
   const lines: string[] = [];
   if (others.length) {
@@ -272,6 +279,12 @@ export function refsSaid(refs: AssistantRef[]): string {
       }
     });
     lines.push(`The user tagged ${others.length === 1 ? "this item" : "these items"} from their workspace: ${described.join("; ")}. Use these exact ids directly with your tools.`);
+  }
+  for (const ref of refs) {
+    const video = ref.kind === "skill" && videoSkillById(ref.id);
+    if (video) lines.push(
+      `The user selected the built-in ${quote(video.name)} skill. Call editor_guide with format=${quote(video.format)} and the original brief. Apply only the requested part of the process. Use passes=false for a focused task. Keep the creator’s style choices.`,
+    );
   }
   if (skills.length) {
     lines.push(

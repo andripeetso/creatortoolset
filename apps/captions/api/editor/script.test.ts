@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Sentence, Timeline } from "../../contracts/editor";
+import { VIDEO_SKILLS } from "../../contracts/video-skills";
 
 vi.mock("../ai-complete", async (real) => {
   const m = await real<typeof import("../ai-complete")>();
@@ -186,7 +187,9 @@ describe("AI Editor script: the prompt", () => {
 describe("AI Editor script: the step", () => {
   it("runs on the creator's AI and saves lines and plans", async () => {
     vi.mocked(aiFor).mockReturnValueOnce({ only: ["anthropic"], apiKey: "test", mac: { label: "AI Editor script" } });
-    vi.mocked(completeWithFallback).mockImplementationOnce(async (_s, user, _c, parse) => {
+    vi.mocked(completeWithFallback).mockImplementationOnce(async (system, user, _c, parse) => {
+      expect(system).toContain(VIDEO_SKILLS.short_talking.cut);
+      expect(system).not.toContain(VIDEO_SKILLS.documentary.cut);
       expect(user).toContain("A reel for parents of crawlers.");
       return parse(JSON.stringify(answer));
     });

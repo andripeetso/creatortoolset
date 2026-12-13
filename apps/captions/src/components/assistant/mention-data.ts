@@ -16,6 +16,7 @@ import type { AssistantRef, AssistantRefKind } from "@contracts/assistant";
 import type { AnimationStylesView, EditingStylesView } from "@contracts/editor-styles";
 import type { AssetCard, Collection } from "@contracts/library";
 import { placeOf, type Skill } from "@contracts/skills";
+import { videoSkills } from "@contracts/video-skills";
 import { canUse, useMe } from "@/lib/auth";
 import { refKey, type DraggedClip } from "@/lib/chat-clips";
 import { listEdits } from "@/lib/editor";
@@ -436,6 +437,13 @@ function readCachedCatalog(cacheKey: string): { catalog: MentionCatalog; loaded:
   return { catalog: { items, libraryIds, subfolders }, loaded };
 }
 
+const builtInChoices: SkillChoice[] = videoSkills.map(({ id, name, when }) => ({
+  key: refKey({ kind: "skill", id }),
+  ref: { kind: "skill", id, title: name, detail: "Built-in video skill" },
+  name,
+  when: `Built-in · ${when}`,
+}));
+
 async function fetchSkillChoices(workspaceId: string | null | undefined): Promise<SkillChoice[]> {
   try {
     const { skills } = await listSkills();
@@ -652,7 +660,7 @@ export function useMentionCatalog(
     catalog: state.catalog,
     loadedCats: state.loaded,
     allowedCategories,
-    skills,
+    skills: perms.editor && mode === "skill" ? [...skills, ...builtInChoices] : skills,
     loading,
     drillItems,
     drillLoading,

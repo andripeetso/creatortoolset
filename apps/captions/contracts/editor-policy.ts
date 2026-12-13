@@ -310,7 +310,7 @@ export interface PolicyInferenceInput {
 }
 
 function namedFormat(text: string): EditFormat | undefined {
-  if (/\b(documentary|mini[- ]?doc|docuseries|short film|(?:youtube|feature|short|video|long[- ]form) doc)\b/.test(text)) return "documentary";
+  if (/\b(documentary|mini[- ]?doc|docuseries|docu|short film|non[- ]?fiction (?:film|video)|(?:youtube|online|faceless|feature|short|video|long[- ]form) doc)\b/.test(text)) return "documentary";
   if (/\b(visualizer|audio[- ]?reactive|waveform|spectrum|background video)\b/.test(text)) return "visualizer_graphic";
   if (/\b(slideshow|photo essay|photo montage|gallery)\b/.test(text)) return "slideshow";
   if (/\b(montage|recap|music video|hype|sizzle|beat[- ]?sync)\b/.test(text)) return "montage_music";

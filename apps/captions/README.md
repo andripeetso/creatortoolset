@@ -20,6 +20,18 @@ server, so every tool shares a sign-in and a data folder. Each tool has its own 
 `api/boot.ts` mounts the routes, applies the sign-in gate and the per-account tool switches, and serves the
 built app. Feature notes are in `docs/features/`; the design notes for each tool are in `docs/`.
 
+## Built-in video skills
+
+Describe the intended video in Assistant, or type `/` and choose a skill. Browse the steps in **Community → Skills**
+or **Settings → AI Editor**. For example, choose **Online documentary** to plan a film from interviews, a script
+or archival footage. To cut a reel from that film, choose **Talking short**. The process follows the output.
+Give any style choices in the brief or use an editing style. A new opening can have its own treatment while
+retaining the approved narration.
+
+The built-in processes in `contracts/video-skills.ts` are available without an import. They use no personal
+skill slots. The Assistant opens the matching process through `editor_guide`. The Editor uses the cut guidance
+when choosing takes and shots, and the review criteria when checking a first cut. Personal skills still apply.
+
 ## Run it locally
 
 Requirements: Node.js 22 or newer, pnpm 10 (from the repository root, `corepack enable`), and `ffmpeg` (6.1 or newer) and `zip`

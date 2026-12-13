@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Edit } from "../../contracts/editor";
 import { LEARNED_PROMPT_MAX, MAX_EDITING_STYLES, STYLE_NAME_MAX, STYLE_NOTES_MAX, type EditingStyle, type EditingStylesView, type StyleLearned } from "../../contracts/editor-styles";
 import type { Pack } from "../../contracts/packs";
+import { cutGuidance } from "../../contracts/video-skills";
 import { energy, FPS, lines, plans, probe, sentences, words } from "./golden/pauses";
 
 vi.mock("../ai-complete", async (real) => {
@@ -340,9 +341,9 @@ describe.skipIf(rootReplaced)("Editing styles: what reaches the script step", ()
 
   it("the notes go in once, after the app's text and the packs' text, marked as the author's own; the rest of the prompt is the same", async () => {
     await clear("maker");
-    // this account's prompt with no style: the app's own text, then its packs' (the one installed here and the one every new account gets)
+    // The base prompt and selected video skill precede installed packs and the person's own choices.
     const before = await sent({});
-    expect(before.system.startsWith(`${golden.plain.system}\n\nInstructions from packs the author installed for the script.`)).toBe(true);
+    expect(before.system.startsWith(`${golden.plain.system}\n\n${cutGuidance("short_talking")}\n\nInstructions from packs the author installed for the script.`)).toBe(true);
     expect(before.system.endsWith("Never end on a black or empty frame.")).toBe(true);
     expect(before.user).toBe(golden.plain.user);
 

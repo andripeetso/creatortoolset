@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FootageIndex, IndexSource, SongBeats } from "../../contracts/edit-plan";
 import { defaultPolicyFor } from "../../contracts/editor";
+import { VIDEO_SKILLS } from "../../contracts/video-skills";
 
 vi.mock("../ai-complete", async (real) => {
   const m = await real<typeof import("../ai-complete")>();
@@ -170,6 +171,18 @@ describe("the plan: checked and repaired, never trusted", () => {
     expect(repairPlan({ w: 1920, h: 1080, shots: [{ src: "S1", dur: 1 }] }, ctx({ fixedSize: true })).plan).toMatchObject({ w: 1080, h: 1920 });
     expect(parsePlans('```json\n{"kind":"recap","shots":[{"src":"S1","dur":2}]}\n```')).toHaveLength(1);
     expect(() => parsePlans('{"plans":[{"shots":[]}]}')).toThrow("The AI's answer has no shots");
+  });
+
+  it("uses just the selected format's cut guidance alongside a personal style", () => {
+    const input = { brief: "Keep the same opening", versions: 1, targetS: 0, setup: "", index: index(), words: {}, gen: [], packText: "Use our own titles." };
+    const doc = planPrompt({ ...input, policy: defaultPolicyFor("documentary") });
+    expect(doc.system).toContain(VIDEO_SKILLS.documentary.cut);
+    expect(doc.system).toContain(input.packText);
+    expect(doc.user).toContain(input.brief);
+    expect(doc.system).not.toContain(VIDEO_SKILLS.documentary.prepare![0]);
+    const demo = planPrompt({ ...input, policy: defaultPolicyFor("screen_demo") });
+    expect(demo.system).toContain(VIDEO_SKILLS.screen_demo.cut);
+    expect(demo.system).not.toContain(VIDEO_SKILLS.documentary.cut);
   });
 
   it("asks with the brief, the setup, every source by tag and the song's beats in the edit's time", () => {

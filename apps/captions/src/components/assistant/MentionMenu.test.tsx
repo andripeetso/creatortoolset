@@ -204,6 +204,16 @@ describe("Composer @ and / MentionMenu", () => {
     expect(getDraft().refs).toEqual([]);
   });
 
+  it("finds the built-in documentary by subject and inserts the stable format reference", async () => {
+    const { textarea, getDraft } = mountBox();
+    typeIn(textarea, "Use /faceless");
+    await flush();
+    const option = host!.querySelector<HTMLElement>('[role="option"]')!;
+    expect(option.textContent).toContain("/Online documentary");
+    act(() => option.click());
+    expect(getDraft().refs).toEqual([{ kind: "skill", id: "video:documentary", title: "Online documentary", detail: "Built-in video skill" }]);
+  });
+
   it("opens two-column @ browser, switches categories lazily, drills into projects and nested folders, and searches flat across everything", async () => {
     const { textarea, getDraft } = mountBox();
     const fetchMock = vi.mocked(globalThis.fetch);

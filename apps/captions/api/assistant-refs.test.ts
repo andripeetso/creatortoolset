@@ -151,6 +151,22 @@ describe("tagged refs on POST /api/assistant/turn", () => {
     await p.answer(job.id, "On it.");
   });
 
+  it("routes a built-in independently of a personal skill with the same title", async () => {
+    const p = await person("nell");
+    const ref = { kind: "skill", id: "video:documentary", title: "Untrusted title" };
+    expect((await p.send({ refs: [{ ...ref, id: "video:unknown" }] })).status).toBe(400);
+    const personal = await p.addSkill({ name: "Online documentary", when: "For this series", body: "Keep the series opening.", place: "assistant" });
+    const own = { kind: "skill", id: (await personal.json() as { id: string }).id };
+    const result = await p.send({ text: "Cut only the opening", refs: [ref, own] });
+    expect(result.status).toBe(202);
+    expect((await result.json() as View).messages.at(-2)?.refs?.[0]).toMatchObject({ id: ref.id, title: "Online documentary" });
+    const job = await p.claim();
+    expect(job.user).toContain('editor_guide with format="documentary"');
+    expect(job.user).toContain("Call skill_read with that name");
+    expect(job.user).not.toContain("Untrusted title");
+    await p.answer(job.id, "Done");
+  });
+
   it("refuses items from another user's workspace or missing IDs, and allows a ref alone with empty text", async () => {
     const p = await person("bea");
     await person("cal");
@@ -307,6 +323,7 @@ describe("tagged refs on POST /api/assistant/turn", () => {
 
     setOff(findUser("hal")!, ["media", "editor", "review"]);
 
+    expect((await p.send({ refs: [{ kind: "skill", id: "video:documentary" }] })).status).toBe(400);
     expect((await p.send({ refs: [{ kind: "libraryFolder", id: "col_hal" }] })).status).toBe(400);
     expect((await p.send({ refs: [{ kind: "editingStyle", id: styleId }] })).status).toBe(400);
     expect((await p.send({ refs: [{ kind: "review", id: revId }] })).status).toBe(400);

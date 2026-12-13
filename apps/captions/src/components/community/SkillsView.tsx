@@ -1,5 +1,5 @@
 import { useRef, useState, type DragEvent, type ReactNode } from "react";
-import { FileText, Globe, Pencil, Plus, Trash2 } from "lucide-react";
+import { ChevronRight, FileText, Globe, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   SKILL_LIMITS,
@@ -18,6 +18,7 @@ import {
   type SkillPlace,
 } from "@contracts/skills";
 import { isPackSkillSlot } from "@contracts/packs";
+import { videoSkills } from "@contracts/video-skills";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -74,6 +75,7 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
     return <Card>{data.error ? <ErrorRow title="Could not load skills" detail={data.error} retry={() => void reload()} /> : <LoadingRow />}</Card>;
   const own = data.data.skills.filter((s) => places.includes(placeOf(s)));
   const shared = (data.data.shared ?? []).filter((s) => places.includes(s.place));
+  const showVideo = places.includes("editor.script");
   // on a tool's own page with one place the tag would only say the page's name again
   const tagOf = (p: SkillPlace) => (places.length > 1 ? placeLabel(p) : undefined);
   return (
@@ -97,7 +99,7 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
           }
         >
           <Card>
-            {own.length === 0 && shared.length === 0 && <EmptyRow title="No skills" />}
+            {own.length === 0 && shared.length === 0 && <EmptyRow title={showVideo ? "No added skills" : "No skills"} />}
             {own.map((s) => (
               <OwnRow key={s.id} skill={s} tag={tagOf(placeOf(s))} onEdit={() => setEditing({ skill: s })} onPublish={() => setPublishing(s)} onChanged={reload} />
             ))}
@@ -106,6 +108,7 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
             ))}
           </Card>
         </Section>
+        {showVideo && <VideoSkills />}
       </div>
       {editing && (
         <SkillDialog
@@ -122,6 +125,30 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
       )}
       {publishing && <PublishDialog item={{ kind: "skill", id: publishing.id, defaultName: publishing.name }} onClose={() => setPublishing(null)} />}
     </>
+  );
+}
+
+function VideoSkills() {
+  return (
+    <Section title="Built-in video skills" className="mt-6">
+      <p className="text-sm text-muted-foreground">The Editor uses the video format to choose a process, or you can select one with / in Assistant.</p>
+      <Card>
+        {videoSkills.map((skill) => (
+          <details key={skill.id} className="group">
+            <summary className="flex cursor-pointer list-none items-center gap-3 rounded-lg px-3 py-2.5 hover:bg-accent/50 sm:px-4 [&::-webkit-details-marker]:hidden">
+              <ChevronRight className="size-4 shrink-0 text-muted-foreground group-open:rotate-90" aria-hidden />
+              <span>
+                <span className="block text-sm font-medium">{skill.name}</span>
+                <span className="block text-xs text-muted-foreground">{skill.when}</span>
+              </span>
+            </summary>
+            <ol className="ms-10 list-decimal space-y-2 pb-4 pe-4 ps-4 text-sm leading-relaxed marker:text-muted-foreground sm:ms-11">
+              {[skill.start, ...(skill.prepare ?? []), skill.cut, skill.check].map((step) => <li key={step}>{step}</li>)}
+            </ol>
+          </details>
+        ))}
+      </Card>
+    </Section>
   );
 }
 

@@ -1,3 +1,4 @@
+import { VIDEO_SKILLS } from "../../contracts/video-skills";
 import type { EditFormat, EditPolicy } from "../../contracts/editor-policy";
 
 /**
@@ -6,15 +7,15 @@ import type { EditFormat, EditPolicy } from "../../contracts/editor-policy";
  */
 
 /** Keep only the routing decision in the two general prompts. */
-export const EDIT_START = `When asked to make a new video, call editor_guide first, before media_search, ask_folder or editor_create. Pass the creator's own words. Infer the intended result, even if unnamed. A reel from a podcast is a reel. A real story told through narration and archive is a documentary, even on YouTube. For chapters, sourcing or a new series look, set passes=true. Recommend a plan and review one sample before scaling a large project unless the creator chose another workflow. Skip this for revisions, feedback, titles, captions and other routine tasks. Leave finished work alone when feedback is for next time.`;
+export const EDIT_START = `For a new video or an explicit video skill, call editor_guide first to open the matching built-in process, before media_search, ask_folder or editor_create. Pass the creator's own words. Infer the intended result, even if unnamed. A reel from a podcast is a reel. A real story told through narration and archive is a documentary, even on YouTube. For chapters, sourcing or a new series look, set passes=true. Recommend a plan and review one sample before scaling a large project unless the creator chose another workflow. Skip this for routine revisions, feedback, titles and captions unless a skill was requested. Leave finished work alone when feedback is for next time.`;
 
 /** Returned on demand for substantial productions, across formats. */
 export const LARGE_EDIT_GUIDE = `Guide the creator in passes. Follow explicit instructions for an uninterrupted run or an already approved workflow. Pick up at the current pass.
 - Enter planning before production on a new large brief. Research and inspect first. Keep the supplied story, chapter order and creator's position intact. Compare recorded duration with the target. Put alternative premises or script changes up for a separate decision.
 - Look for a named original or reference in the brief, front matter, links and attachments. Inspect the opening closely and sample later scenes with sound. Cite moments that show pacing, typography, archive treatment, camera or cursor moves and transitions. Distinguish what you observed from new ideas. If missing, offer to analyze a reference. Never claim to have watched what you could not access.
-- Present a short plan for comment and approval before recording narration, generating assets, cutting or rendering. Use present_edit_plan when available. Give target_s and covered_s when known, or state the gap in words. Count only distinct usable pictures. A shot seen in a reference is not in hand. Build one representative sequence from verified material, with extra care for the opening. If it needs a new shot, say so and show how the sample works without it. Offer distinct visual treatments for the same moment and recommend one. Show the actual process or event when possible.
+- Present a short plan for comment and approval before recording narration, generating assets, cutting or rendering. Use present_edit_plan when available. Give target_s and covered_s when known, or state the gap in words. Count only distinct usable pictures. A shot seen in a reference is not in hand. Build one representative sequence from verified material, with extra care for the opening. If it needs a new shot, say so and show how the sample works without it. If the look is open, offer distinct visual treatments for the same moment and recommend one. Show the actual process or event when possible.
 - A request for the whole video is not approval of the plan. Comments alone mean revise and show the plan again. A clear choice of a look in the creator's own words can include refinements. Inspect their supplied footage, overlays and sound folders first. Follow their directions on intensity and exclusions even when the reference uses a stronger effect.
-- Once the plan is approved, make just the agreed sample. Show it after watching and listening through it. Ask one concrete question about the result before expanding it. Record confirmed choices with an example, pacing, sources, intensity and exclusions in the project's notes. Reuse those decisions for later episodes and keep pending ideas separate.
+- Once the plan is approved, make just the agreed sample. Show it after watching and listening through it. Ask one concrete question about the result before expanding it. Record confirmed choices with an example, pacing, sources, intensity and exclusions in the project's notes. Carry only agreed series choices into later episodes. Keep episode choices and pending ideas separate.
 - Find the series direction in workspace_files, memory or the creator’s named reference folder. Keep an editable production log with the script path, agreed look, actual source ranges, cue times, missing shots, stage and requested deliverables. Carry it in work_checkpoint evidence. Track the remaining work until the creator’s requested outputs are verified. Use status=working for unfinished passes, status=waiting at sample review and status=complete on final delivery.
 - For a narrated documentary, use editor_guide's narration pass. Review script changes separately. Keep delivery marks out of speech, audition the difficult line and check measured pauses before adding any space at a join.
 - Build the story and voice first, then pictures by section, then graphics and sound. Keep an editable shot list with source, in/out, purpose and sound cue. For a recognizable event, find its actual sound and time the onset to the visible result. Let it be heard over the score.
@@ -98,5 +99,6 @@ export function houseRulesFor(policy?: EditPolicy | null): string {
 /** Policy-aware checklist for the Director's pass. */
 export function directorChecklistFor(policy?: EditPolicy | null): string {
   if (!policy) return FORMAT_CHECKLIST.custom;
-  return FORMAT_CHECKLIST[policy.format] ?? FORMAT_CHECKLIST.custom;
+  const format = policy.format;
+  return [FORMAT_CHECKLIST[format] ?? FORMAT_CHECKLIST.custom, VIDEO_SKILLS[format]?.check].filter(Boolean).join(" ");
 }

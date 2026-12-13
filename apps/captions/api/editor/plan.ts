@@ -10,6 +10,7 @@ import { languageCode } from "../../contracts/voice";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { packInstructions } from "../lib/packs";
+import { cutGuidance } from "../../contracts/video-skills";
 import { skillText } from "../lib/skills";
 import { CONTEXT_MAX, footageProfile, workspaceContext, workspaceOf } from "../lib/workshop/context";
 import { libraryDb } from "../library/db";
@@ -731,7 +732,8 @@ export function planPrompt(i: PlanInput): { system: string; user: string } {
     parts.push(
       `A shot can also be a clip made from nothing, moving to the sound under it: {"generate":{"style":"one of the styles","palette":["#rrggbb"],"seed":1},"dur":2} in place of src and in. Styles:\n${i.gen.map((g) => `- ${g.id}: ${g.line}`).join("\n")}`,
     );
-  return { system: i.packText ? `${SYSTEM}\n\n${i.packText}` : SYSTEM, user: parts.join("\n\n") };
+  const system = [SYSTEM, i.policy && cutGuidance(i.policy.format), i.packText].filter(Boolean).join("\n\n");
+  return { system, user: parts.join("\n\n") };
 }
 
 /** An answer with no shots: asked again (the AI call's tries), and when every try says it, planStep cuts the footage in turn. */
