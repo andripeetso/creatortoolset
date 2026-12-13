@@ -144,7 +144,7 @@ export function NewFolderDialog({
     // unchecked, what was typed or picked under it makes nothing: a plain folder
     const r = auto ? rule.trim() : "";
     const query = auto ? preset?.query : undefined;
-    const parent = parentId ? { parentId } : {};
+    const parent = parentId ? { parentId } : tab ? { tab: true } : {};
     const current = ++request.current;
     setBusy(true);
     try {
@@ -159,8 +159,8 @@ export function NewFolderDialog({
     }
   };
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent aria-describedby={undefined} className="sm:max-w-md">
+    <Dialog open={open} onOpenChange={(o) => !o && !busy && onClose()}>
+      <DialogContent showCloseButton={!busy} aria-describedby={undefined} className="sm:max-w-md">
         <form onSubmit={(e) => void create(e)} className="flex flex-col gap-3">
           <DialogTitle className="text-base">{tab ? "New tab" : "New folder"}</DialogTitle>
           {tab && <p className="text-sm text-muted-foreground">Create a folder and pin it to the Gallery for everyone in this library.</p>}
@@ -202,7 +202,7 @@ export function NewFolderDialog({
           </SmartFolderFields>
           {error && <p className="text-sm text-red-400">{error}</p>}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
               Cancel
             </Button>
             <Button type="submit" disabled={busy || !name.trim() || (auto && !preset?.query && !rule.trim())}>

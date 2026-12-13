@@ -1,7 +1,7 @@
 import { startTransition, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { Activity, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
+import { Activity, Folder, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
 import type { AssetCard, AssetKind, AssetPage, Collection, LibrarySort, LibrarySummary, SearchHit, WatchStatus } from "@contracts/library";
 import { ScanStatus } from "./library/ScanStatus";
 import { LIBRARY_SETUP_DONE, hostsNone, hostsOriginals, hostsProxies, kindOf, LIBRARY_WORDS, uploadSent } from "@contracts/library";
@@ -33,7 +33,8 @@ import {
   listCollections,
   listLibraries,
   listSources,
-  changeFolderItems,
+  fileClips,
+  undoFiling,
   moveCollection,
   orderCollections,
   renameCollection,
@@ -126,6 +127,27 @@ const picturesRepaired = new Set<string>();
 
 function addedKeys() {
   return new Set(useImportQueue.getState().items.filter((u) => u.status === "added").map((u) => u.key));
+}
+
+// The context menu mounts its contents only when opened. Build one list of destinations then.
+function MoveFolderMenu({ folders, folder, onMove }: {
+  folders: Collection[];
+  folder: Collection;
+  onMove: (c: Collection, to: { id: string | null; name: string }) => void;
+}) {
+  const options = rollOfFolder(folder) ? [] : folderMoveOptions(folders, folder);
+  return options.length ? (
+    <ContextMenuSub>
+      <ContextMenuSubTrigger>Move to</ContextMenuSubTrigger>
+      <ContextMenuSubContent className="max-h-80 overflow-y-auto">
+        {options.map((o) => (
+          <ContextMenuItem key={o.id ?? "top"} style={{ paddingLeft: 8 + o.depth * 12 }} onSelect={() => onMove(folder, o)}>
+            {o.name}
+          </ContextMenuItem>
+        ))}
+      </ContextMenuSubContent>
+    </ContextMenuSub>
+  ) : null;
 }
 
 export default function LibraryPage() {
@@ -316,12 +338,20 @@ export default function LibraryPage() {
   // the top-level folders that can be tabs of the Gallery (the A-roll and B-roll folders have their own), and the ones
   // that are: a folder is a tab only when the person made it one (owner, 2026-12-11: a tab for every top-level folder
   // filled the row). `tabRow`: their ids in the row's order
-  const topFolders = browsable.filter((c) => c.parentId === null && !rollOfFolder(c));
+  // Keep the latest choice visible even if an earlier write triggers a background refresh.
+  const [pendingTabs, setPendingTabs] = useState<{ library: string; ids: string[] } | null>(null);
+  const tabSaves = useRef(Promise.resolve());
+  const pendingOrder = pendingTabs && pendingTabs.library === libId ? new Map(pendingTabs.ids.map((id, i) => [id, i])) : null;
+  const roots = browsable.filter((c) => c.parentId === null && !rollOfFolder(c));
+  const topFolders = pendingOrder
+    ? roots.map((c): Collection => ({ ...c, tab: pendingOrder.has(c.id) ? true : undefined }))
+        .sort((a, b) => (pendingOrder.get(a.id) ?? pendingOrder.size) - (pendingOrder.get(b.id) ?? pendingOrder.size))
+    : roots;
   const tabRow = topFolders.filter((c) => c.tab).map((c) => c.id);
   // a folder whose tab is in the row now: a roll's unless hidden, a folder made a tab unless hidden in this browser
   const hasTab = (c: Collection) => {
     const r = rollOfFolder(c);
-    return r ? !hiddenTabs.includes(r) : !!c.tab && !hiddenTabs.includes(c.id);
+    return r ? !hiddenTabs.includes(r) : (pendingOrder?.has(c.id) ?? !!c.tab) && !hiddenTabs.includes(c.id);
   };
   // A kind, roll or filter asks for matching media. A text search also finds folders by name.
   const shownFolders =
@@ -600,21 +630,6 @@ export default function LibraryPage() {
       1,
     );
   };
-  const moveFolderItem = (c: Collection) => {
-    const options = rollOfFolder(c) ? [] : folderMoveOptions(browsable, c);
-    return options.length > 0 ? (
-      <ContextMenuSub>
-        <ContextMenuSubTrigger>Move to</ContextMenuSubTrigger>
-        <ContextMenuSubContent className="max-h-80 overflow-y-auto">
-          {options.map((o) => (
-            <ContextMenuItem key={o.id ?? "top"} style={{ paddingLeft: 8 + o.depth * 12 }} onSelect={() => moveFolder(c, o)}>
-              {o.name}
-            </ContextMenuItem>
-          ))}
-        </ContextMenuSubContent>
-      </ContextMenuSub>
-    ) : null;
-  };
   // gone at once, with Undo (api/library/collections.ts puts it back as it was): its folders move up one level, its
   // clips stay in the library. They do not go into the folder above: a share or a grant on that one would then show them
   // to someone new
@@ -681,98 +696,65 @@ export default function LibraryPage() {
     };
   };
 
-  // clips dragged onto a folder or a tab, moved from their window, the bar or their menu: into that folder, out of the
-  // one open (`from`). The view changes the moment they are dropped and the notice shows with Undo; Undo puts them back
-  // the moment it is pressed, then asks the server. A request that fails puts them back and says so
+  // Undo uses the exact memberships, automatic filing flags and rolls changed by this request.
+  const file = async (lib: string, ids: string[], action: Parameters<typeof fileClips>[2], what: string, back: () => void) => {
+    picks.clear();
+    const refresh = () => {
+      reloadFolders();
+      void counts.refreshAfterWrite().catch((e) => setError(message(e)));
+    };
+    try {
+      const { changed, undo } = await fileClips(lib, ids, action);
+      if (!undo) {
+        back();
+        toast("roll" in action ? "No eligible clips to change" : "No clips changed");
+        return;
+      }
+      if (changed < ids.length) reload();
+      refresh();
+      undoable(what, async () => {
+        await undoFiling(lib, undo);
+        back();
+        refresh();
+        reload();
+      }, changed);
+    } catch (e) {
+      back();
+      setError(`Could not update the clips: ${message(e)}`);
+      reloadFolders();
+    }
+  };
+
   /** `toName`: the folder's name when it is too new for the list on screen (New folder with clips) */
   const move = (ids: string[], to: string | null, from: string | null = into, toName?: string): Promise<void> => {
     if (!libId || readOnly) return Promise.resolve();
-    const lib = libId;
     const r = rollOfFolder(collections.find((c) => c.id === to));
     if (r) return fileAs(ids, r);
     const step = moveSteps(from, to);
     if (!step.add && !step.remove) return Promise.resolve();
-    const send = async () => {
-      const result = step.add ? await changeFolderItems(lib, step.add, ids, true) : undefined;
-      if (step.remove) await changeFolderItems(lib, step.remove, ids, false);
-      return result?.addedIds ?? (result?.added === ids.length ? ids : []);
-    };
-    // gone from this view: the folder open, or the top level's clips in no folder
     const back = from === into && (!!into || !!folder.unfiled) ? takeCards(ids) : () => {};
-    picks.clear();
-    const sent = send();
-    sent.then(reloadFolders, (e) => {
-      back();
-      setError(`Could not move the clips: ${message(e)}`);
-      reloadFolders();
-    });
     const name = toName ?? (to ? collections.find((c) => c.id === to)?.name : null);
-    undoable(
-      name ? `${from ? "moved" : "added"} to ${name}` : "moved",
-      async () => {
-        back();
-        const added = await sent;
-        if (step.remove) await changeFolderItems(lib, step.remove, ids, true);
-        if (step.add && added.length) await changeFolderItems(lib, step.add, added, false);
-        reloadFolders();
-      },
-      ids.length,
-    );
-    return sent.then(() => {}, () => {});
+    return file(libId, ids, step, name ? `${from ? "moved" : "added"} to ${name}` : "moved", back);
   };
 
-  // clips dropped on A-roll or B-roll are filed so (api/library/roll.ts): at once on screen, Undo files them as nothing
-  // again and the sort decides. Photos and finished work have no roll
+  // A roll tab edits the clip directly, even when the tab is just a filter.
   const viewRoll = rollOfFolder(smart) ?? roll;
   const fileAs = (ids: string[], r: Roll): Promise<void> => {
     if (!libId || readOnly) return Promise.resolve();
-    const lib = libId;
     const label = collections.find((c) => rollOfFolder(c) === r)?.name ?? ROLL_LABEL[r];
-    const known = ids.map((id) => items.find((a) => a.id === id)).filter((a): a is AssetCard => !!a);
-    const fit = known.length === ids.length ? known.filter(takesRoll) : null; // a card not on screen: the server decides
-    if (fit && !fit.length) return (toast("Photos and finished videos have no A-roll or B-roll"), Promise.resolve());
-    const these = fit ? fit.filter((a) => a.roll !== r).map((a) => a.id) : ids;
+    const known = new Map(items.map((a) => [a.id, a]));
+    const fit = ids.filter((id) => {
+      const card = known.get(id);
+      return !card || takesRoll(card);
+    });
+    if (!fit.length) return (toast("Photos and finished videos have no A-roll or B-roll"), Promise.resolve());
+    const these = fit.filter((id) => known.get(id)?.roll !== r);
     if (!these.length) return (toast(`Already ${label}`), Promise.resolve());
-    picks.clear();
-    // out of the other roll's view, else marked with its new roll
-    const was = new Map(known.map((a) => [a.id, a.roll]));
-    const back =
-      viewRoll && viewRoll !== r
-        ? takeCards(these)
-        : (changeCards((all) => all.map((x) => (these.includes(x.id) ? { ...x, roll: r } : x))),
-          () => changeCards((all) => all.map((x) => (these.includes(x.id) ? { ...x, roll: was.get(x.id) } : x))));
-    const sent = (async () => {
-      const f = collections.find((c) => rollOfFolder(c) === r) ?? (await createCollection(lib, { name: label, kind: "smart", query: { roll: r } }));
-      const res = (await changeFolderItems(lib, f.id, these, true)) as { added?: number };
-      return { folder: f.id, added: res.added ?? 0 };
-    })();
-    sent.then(
-      ({ added }) => {
-        if (!added) {
-          back();
-          toast("Photos and finished videos have no A-roll or B-roll");
-        } else if (added < these.length) reload();
-        reloadFolders();
-      },
-      (e) => {
-        back();
-        setError(`Could not file as ${label}: ${message(e)}`);
-      },
-    );
-    undoable(
-      `filed as ${label}`,
-      async () => {
-        back();
-        const { folder: f } = await sent;
-        await changeFolderItems(lib, f, these, false);
-        reload();
-      },
-      these.length,
-    );
-    return sent.then(
-      () => {},
-      () => {},
-    );
+    if (viewRoll && viewRoll !== r) return file(libId, these, { roll: r }, `filed as ${label}`, takeCards(these));
+    const was = new Map(these.map((id) => [id, known.get(id)?.roll]));
+    changeCards((all) => all.map((x) => was.has(x.id) ? { ...x, roll: r } : x));
+    return file(libId, these, { roll: r }, `filed as ${label}`, () =>
+      changeCards((all) => all.map((x) => was.has(x.id) ? { ...x, roll: was.get(x.id) } : x)));
   };
 
   // the search on screen at the top level, kept as a saved search that runs it again (in a folder it would not be the same)
@@ -837,7 +819,7 @@ export default function LibraryPage() {
     menu:
       !readOnly || thisMacDevice() ? (
         <>
-          {!readOnly && moveFolderItem(c)}
+          {!readOnly && <MoveFolderMenu folders={browsable} folder={c} onMove={moveFolder} />}
           {settingsItem(c)}
         </>
       ) : undefined,
@@ -847,7 +829,7 @@ export default function LibraryPage() {
     <>
       {hideItem(tabId)}
       {!readOnly && <ContextMenuItem onSelect={() => void renameFolder(c)}>Rename</ContextMenuItem>}
-      {!readOnly && moveFolderItem(c)}
+      {!readOnly && <MoveFolderMenu folders={browsable} folder={c} onMove={moveFolder} />}
       {settingsItem(c)}
       {!readOnly && (
         <>
@@ -861,13 +843,26 @@ export default function LibraryPage() {
   );
   // the tab row: these folders in this order, at once on screen, kept by the server for everyone
   const setTabRow = (ids: string[]) => {
-    const before = folderList.data;
-    const at = (id: string) => (ids.includes(id) ? ids.indexOf(id) : ids.length);
-    folderList.set((all) => all && all.map((c) => ({ ...c, tab: ids.includes(c.id) ? (true as const) : undefined })).sort((a, b) => at(a.id) - at(b.id)));
-    return orderCollections(libId!, ids).then(reloadFolders, (e) => {
-      folderList.set(before);
-      setError(message(e));
+    if (!libId || readOnly) return;
+    const next = { library: libId, ids };
+    setPendingTabs(next);
+    // Each save replaces the whole row. Send them in order and read back only the final row.
+    const save: Promise<void> = tabSaves.current.then(async () => {
+      try {
+        await orderCollections(libId, ids);
+      } catch (e) {
+        if (tabSaves.current === save) setError(message(e));
+      }
+      if (tabSaves.current !== save) return;
+      try {
+        await folderList.refreshAfterWrite();
+      } catch (e) {
+        if (tabSaves.current === save) setError(message(e));
+      } finally {
+        setPendingTabs((current) => current === next ? null : current);
+      }
     });
+    tabSaves.current = save;
   };
   /** a folder's tab on or off: on, it goes last in the row; off, it is a card under the tabs again */
   const showFolderTab = (id: string, on: boolean) => {
@@ -916,7 +911,7 @@ export default function LibraryPage() {
               drag: f ? setFolderDrag(f) : undefined,
             };
           }),
-          // Don't repeat a folder tab already called Videos, Photos or Audio.
+          // A folder with the same name never replaces the library-wide filter.
           ...(
             [
               ["video", "videos", "Videos"],
@@ -926,7 +921,7 @@ export default function LibraryPage() {
           ).flatMap(([k, id, label]): Tab[] => {
             const count = counts.data?.[k] ?? 0;
             const named = topFolders.some((c) => hasTab(c) && c.name.trim().toLowerCase() === label.toLowerCase());
-            return count > 0 && !named ? [{ id, label, count, active: !open && kind === k && !roll, onOpen: () => go(null, k), menu: hideItem(id) }] : [];
+            return count > 0 ? [{ id, label: named ? `All ${label.toLowerCase()}` : label, count, active: !open && kind === k && !roll, onOpen: () => go(null, k), menu: hideItem(id) }] : [];
           }),
           // the folders made tabs, in the order they were dragged into
           ...topFolders
@@ -936,7 +931,7 @@ export default function LibraryPage() {
                 id: c.id,
                 label: c.name,
                 count: c.count,
-                icon: c.rule || c.kind === "smart" ? FolderCog : undefined,
+                icon: c.rule || c.kind === "smart" ? FolderCog : Folder,
                 active: topOpen === c.id,
                 onOpen: () => go(c.id),
                 onItems: readOnly || !holdsClips(c) ? undefined : (ids) => void move(ids, c.id),
@@ -956,7 +951,7 @@ export default function LibraryPage() {
     setTabbing(true);
     newFolder(null);
   };
-  const newTab = changing && <ContextMenuItem onSelect={createTab}>New tab</ContextMenuItem>;
+  const newTab = changing && <ContextMenuItem disabled={!!pendingOrder} onSelect={createTab}>New tab</ContextMenuItem>;
   const tabSettingsItem = <ContextMenuItem onSelect={() => setTabSettings(true)}>Tab settings</ContextMenuItem>;
   // the tab row's own items (New tab on top, Tab settings last), in every tab's menu too: a full row has no empty space
   // to right-click
@@ -1277,7 +1272,7 @@ export default function LibraryPage() {
   );
   const tile = (a: AssetCard) => (
     <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
-      <AssetTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={kind === "image"} />
+      <AssetTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} />
     </ClipPick>
   );
 
@@ -1710,6 +1705,7 @@ export default function LibraryPage() {
         first={firstTab}
         onFirst={setFirstTab}
         onNew={changing ? createTab : undefined}
+        saving={!!pendingOrder}
         hidden={[...hiddenTabs, ...(readOnly ? [] : topFolders.filter((c) => !c.tab).map((c) => c.id))]}
         onShow={(id, on) => (!on ? hide(id) : rowFolder(id) ? showFolderTab(id, true) : hideTab(id, false))}
         onClose={() => setTabSettings(false)}
@@ -1718,11 +1714,8 @@ export default function LibraryPage() {
         onClose={() => (setCreating(undefined), setTabbing(false))}
         onCreated={(made) => {
           const r = rollOfFolder(made);
-          if (tabbing && !r) void setTabRow([...tabRow, made.id]);
-          else {
-            if (r) hideTab(r, false);
-            reloadFolders();
-          }
+          if (r) hideTab(r, false);
+          reloadFolders();
           if (view === "gallery" && !tabbing) {
             folderList.set((all) => all && [...all, made]);
             setQ("");

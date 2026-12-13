@@ -15,6 +15,7 @@ export function FolderSections({ folders, folderProps, columns, list, compact, s
   searching: boolean;
 }) {
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [open, setOpen] = useState<Record<string, boolean>>({});
   const groups = [
     { label: "Folders", icon: Folder, items: folders.filter((c) => !c.shoot && c.kind === "manual" && !c.rule) },
     { label: "Smart folders", icon: FolderCog, items: folders.filter((c) => c.kind === "smart" || c.rule) },
@@ -47,15 +48,20 @@ export function FolderSections({ folders, folderProps, columns, list, compact, s
       {selected && contents(selected.items)}
     </>
   );
-  return groups.map(({ label, icon: Icon, items }) => (
-    <details key={label} open={searching || label !== "Shoots" || groups.length === 1} className="group/section">
-      <summary className="flex cursor-pointer list-none items-center gap-2 py-1 text-sm font-medium [&::-webkit-details-marker]:hidden">
-        <Icon className="size-4 text-muted-foreground" />
-        {label}
-        <span className="text-xs tabular-nums text-muted-foreground">{items.length}</span>
-        <ChevronDown className="size-3.5 -rotate-90 text-muted-foreground group-open/section:rotate-0" />
-      </summary>
-      <div className="pt-2">{contents(items)}</div>
-    </details>
-  ));
+  return groups.map(({ label, icon: Icon, items }) => {
+    const key = searching ? `search-${label}` : label;
+    const visible = open[key] ?? (searching || label !== "Shoots" || groups.length === 1);
+    return (
+      <section key={label}>
+        <button type="button" aria-expanded={visible} onClick={() => setOpen({ ...open, [key]: !visible })}
+          className="flex w-full items-center gap-2 py-1 text-sm font-medium">
+          <Icon className="size-4 text-muted-foreground" />
+          {label}
+          <span className="text-xs tabular-nums text-muted-foreground">{items.length}</span>
+          <ChevronDown className={cn("size-3.5 text-muted-foreground", !visible && "-rotate-90")} />
+        </button>
+        {visible && <div className="pt-2">{contents(items)}</div>}
+      </section>
+    );
+  });
 }

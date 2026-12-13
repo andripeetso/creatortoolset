@@ -136,7 +136,7 @@ describe("playback time in the gallery, grid and list", () => {
     { kind: "video", durationS: undefined, expected: null },
   ] as const)("shows $expected for $kind with duration $durationS", ({ kind, durationS, expected }) => {
     const props = { asset: { ...card, kind, durationS }, onOpen: () => {} };
-    for (const view of [<GalleryTile {...props} ownShape />, <AssetTile {...props} ownShape />, <AssetRow {...props} />]) {
+    for (const view of [<GalleryTile {...props} ownShape />, <AssetTile {...props} />, <AssetRow {...props} />]) {
       act(() => root.render(view));
       expect(host.textContent?.match(/\d+:\d\d/)?.[0] ?? null).toBe(expected);
     }

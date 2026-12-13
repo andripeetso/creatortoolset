@@ -128,17 +128,19 @@ vi.mock("@/lib/library", async (importOriginal) => ({
     server.searched.push(q);
     return { hits: server.items.map((asset) => ({ asset })), meaningGettingReady: false };
   },
-  changeFolderItems: async (...a: unknown[]) => {
-    server.changed.push(a);
-    await server.gate; // a test holds the answer to see the page before it
-    const addedIds = (a[2] as string[]).filter((id) => !server.filed.has(id));
-    return { added: addedIds.length, addedIds };
+  fileClips: async (lib: string, ids: string[], action: { add?: string; remove?: string; roll?: string }) => {
+    server.changed.push([lib, ids, action]);
+    await server.gate;
+    const changed = ids.filter((id) => !action.add || action.remove || !server.filed.has(id));
+    return { changed: changed.length, undo: changed.length ? "saved-filing" : undefined };
   },
+  undoFiling: async (lib: string, token: string) => void server.changed.push(["undo", lib, token]),
   listCollections: async () => server.folders,
   createCollection: async (_: string, input: object) => {
     const made = { id: "new_folder", kind: "manual", parentId: null, ...input };
-    server.folders.push(made);
     server.changed.push(["create", input]);
+    await server.gate;
+    server.folders.push(made);
     return made;
   },
   listSources: async () => server.sources,
@@ -154,6 +156,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
   renameCollection: async (_: string, id: string, name: string) => void server.changed.push(["rename", id, name]),
   orderCollections: async (_: string, ids: string[]) => {
     server.changed.push(["order", ids]);
+    if (ids.length === 1) await server.gate;
     server.folders = (server.folders as { id: string }[]).map((f) => ({ ...f, tab: ids.includes(f.id) || undefined }));
   },
   folderBlur: async (_: string, id: string, blur: string | null) => void server.changed.push(["blur", id, blur]),
@@ -549,10 +552,7 @@ describe("Media Library folders", () => {
     expect(link(host, "Apples")).toBeUndefined();
     expect(server.asked.at(-1)).toMatchObject({ collectionId: "col_t" });
     await act(async () => drop(link(host, "Beach")!, "one"));
-    expect(server.changed).toEqual([
-      ["lib_tiny", "col_b", ["one"], true],
-      ["lib_tiny", "col_t", ["one"], false],
-    ]);
+    expect(server.changed).toEqual([["lib_tiny", ["one"], { add: "col_b", remove: "col_t" }]]);
   });
 
   it("a saved search takes no drops; opened, it runs its search (what is said too) and has no New folder", async () => {
@@ -1100,6 +1100,24 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(card(host, "A-roll")).toBeDefined();
   });
 
+  it.each(["folders", "list"])("%s skips collapsed shoots and builds move choices only for the open menu", async (view) => {
+    localStorage.setItem("library:view", view);
+    server.folders = [folders[2], ...Array.from({ length: 499 }, (_, i) => ({
+      id: "shoot" + i, name: "Shoot " + i, kind: "manual", parentId: null, count: 1, shoot: true,
+    }))];
+    const options = vi.spyOn(await import("./library/folders"), "folderMoveOptions");
+    try {
+      const host = await mount();
+      expect(host.textContent).not.toContain("Shoot 498");
+      expect(options).not.toHaveBeenCalled();
+      await act(async () => void rightClick(card(host, "Music")!));
+      expect(menuItem("Move to")).toBeDefined();
+      expect(options).toHaveBeenCalledTimes(1);
+    } finally {
+      options.mockRestore();
+    }
+  });
+
   it.each(["folders", "list"])("%s separates folders and unfiled clips with and without subfolders", async (view) => {
     localStorage.setItem("library:view", view);
     server.folders = folders;
@@ -1170,17 +1188,57 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
     expect(button("Create").disabled).toBe(true);
     await type(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!, "A complete demonstration");
+    let finish!: () => void;
+    server.gate = new Promise((resolve) => (finish = resolve));
     await act(async () => button("Create").click());
-    expect(server.changed).toEqual([["create", { name: "Demos", rule: "A complete demonstration" }], ["order", ["new_folder"]]]);
+    expect(button("Cancel").disabled).toBe(true);
+    await act(async () => {
+      button("Cancel").click();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(button("Create").disabled).toBe(true);
+    await act(async () => finish());
+    await settle();
+    expect(server.changed).toEqual([["create", { name: "Demos", rule: "A complete demonstration", tab: true }]]);
+    expect(tab(host, "new_folder")?.textContent).toBe("Demos");
   });
 
-  it("a folder's tab called Photos is the only Photos tab", async () => {
+  it("keeps the active media filter and distinguishes it from a newly pinned folder of the same name", async () => {
     localStorage.setItem("library:view", "gallery");
-    server.folders = [...folders, { id: "col_p", name: "Photos", parentId: null, kind: "manual", count: 1, kinds: { image: 1 }, tab: true, createdBy: "admin" }];
-    server.items = [clip("pic", { kind: "image" })];
+    server.folders = [{ id: "custom", name: "Videos", parentId: null, kind: "manual", count: 1 }];
+    server.items = [clip("first"), clip("second")];
     const host = await mount();
-    expect([...host.querySelectorAll('nav[aria-label="Library tabs"] button')].map((b) => b.textContent)).toEqual(["All", "A-roll0", "B-roll0", "Photos1"]);
-    expect(tab(host, "col_p")).not.toBeNull();
+    await act(async () => tab(host, "videos")!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Tab settings"]')!.click());
+    const toggles = document.querySelectorAll<HTMLElement>('[role="switch"][aria-label="Videos"]');
+    await act(async () => toggles[toggles.length - 1]!.click());
+    expect(tab(host, "videos")?.textContent).toBe("All videos2");
+    expect(tab(host, "videos")?.getAttribute("aria-current")).toBe("page");
+    expect(tab(host, "custom")?.textContent).toBe("Videos1");
+    await act(async () => tab(host, "custom")!.click());
+    expect(server.asked.at(-1)?.collectionId).toBe("custom");
+    await act(async () => tab(host, "videos")!.click());
+    expect(server.asked.at(-1)?.kind).toEqual(["video"]);
+    expect(server.asked.at(-1)?.collectionId).toBeUndefined();
+  });
+
+  it("saves fast pin changes in order and keeps the latest selection visible while saving", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = [...folders, { id: "other", name: "Other", parentId: null, kind: "manual" }];
+    const host = await mount();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Tab settings"]')!.click());
+    let finish!: () => void;
+    server.gate = new Promise((resolve) => (finish = resolve));
+    for (const name of ["Music", "Other"]) {
+      await act(async () => document.querySelector<HTMLElement>(`[role="switch"][aria-label="${name}"]`)!.click());
+    }
+    expect(server.changed).toEqual([["order", ["col_m"]]]);
+    expect(tab(host, "other")).not.toBeNull();
+    await act(async () => finish());
+    await settle();
+    expect(server.changed.at(-1)).toEqual(["order", ["col_m", "other"]]);
+    expect(tab(host, "other")).not.toBeNull();
+    expect(tab(host, "col_m")).not.toBeNull();
   });
 
   it("someone who may only look hides a folder's tab in their own browser: nothing is sent, and Tab settings brings it back", async () => {
@@ -1238,14 +1296,12 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     await expand(host);
     await act(async () => dropOn(card(host, "Music")!, "one"));
     expect(host.textContent).toContain("Tiny Acrobatics one");
-    act(() => void undoLatest());
-    expect(host.textContent).toContain("Tiny Acrobatics one");
-    answer();
-    await settle();
+    await act(async () => answer());
+    await act(async () => void undoLatest());
     await settle();
     expect(server.changed).toEqual([
-      ["lib_tiny", "col_m", ["one"], true],
-      ["lib_tiny", "col_m", ["one"], false],
+      ["lib_tiny", ["one"], { add: "col_m" }],
+      ["undo", "lib_tiny", "saved-filing"],
     ]);
   });
 
@@ -1259,24 +1315,26 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     await act(async () => dropOn(card(host, "Music")!, "one,two"));
     await act(async () => void undoLatest());
     expect(server.changed).toEqual([
-      ["lib_tiny", "col_m", ["one", "two"], true],
-      ["lib_tiny", "col_m", ["two"], false],
+      ["lib_tiny", ["one", "two"], { add: "col_m" }],
+      ["undo", "lib_tiny", "saved-filing"],
     ]);
   });
 
-  it("a clip dropped on the B-roll tab is filed so, and Undo files it as nothing again; a photo is never sent", async () => {
-    localStorage.setItem("library:view", "gallery"); // the tabs are the Gallery's
-    server.folders = folders;
+  it.each([true, false])("files and undoes a roll without making folders (saved roll folder: %s)", async (saved) => {
+    localStorage.setItem("library:view", "gallery");
+    localStorage.setItem("ct.library.rollTabs.lib_tiny", JSON.stringify(["b"]));
+    server.folders = saved ? folders : [];
     server.items = [clip("talk", { roll: "a" }), clip("pic", { kind: "image" })];
     const host = await mount();
     await act(async () => dropOn(tab(host, "b")!, "pic"));
     expect(server.changed).toEqual([]);
     await act(async () => dropOn(tab(host, "b")!, "talk"));
     await settle();
-    expect(server.changed).toEqual([["lib_tiny", "col_b", ["talk"], true]]);
+    expect(server.changed).toEqual([["lib_tiny", ["talk"], { roll: "b" }]]);
     await act(async () => void undoLatest());
     await settle();
-    expect(server.changed.at(-1)).toEqual(["lib_tiny", "col_b", ["talk"], false]);
+    expect(server.changed.at(-1)).toEqual(["undo", "lib_tiny", "saved-filing"]);
+    expect(server.folders).toHaveLength(saved ? folders.length : 0);
   });
 
   it("Folder settings saves only the rows that changed", async () => {

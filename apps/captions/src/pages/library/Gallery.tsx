@@ -67,7 +67,7 @@ export function GalleryGrid({ assets, size, tile, lead }: { assets: readonly Ass
           {!photos && assets.map((a, i) => <GalleryCell key={a.id} asset={a} index={i} tile={tile} />)}
         </div>
       )}
-      {photos && <PhotoMasonry gallery assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />}
+      {photos && <PhotoMasonry assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />}
     </>
   );
 }

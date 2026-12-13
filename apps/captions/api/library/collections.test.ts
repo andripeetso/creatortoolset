@@ -282,6 +282,12 @@ describe("folders and collections", () => {
     expect(await row()).toEqual([z.id, x.id, y.id]);
     expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/tabs", { ids: [y.id, z.id] })).status).toBe(200);
     expect(await row()).toEqual([y.id, z.id]); // X left the row
+    const tab = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "New tab", tab: true }));
+    expect(tab.tab).toBe(true);
+    expect(await row()).toEqual([y.id, z.id, tab.id]);
+    const child = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Nested", parentId: tab.id, tab: true }));
+    expect(child.tab).toBeUndefined();
+    expect(await row()).toEqual([y.id, z.id, tab.id]);
     await call("owner-a", "PUT", "/api/library/lib_a/collections/tabs", { ids: [] });
     // a page from before the tabs were chosen: its call finds no route, and makes no folder a tab
     expect((await call("owner-a", "PUT", "/api/library/lib_a/collections/order", { ids: [x.id, y.id, z.id] })).status).toBe(404);
@@ -303,6 +309,96 @@ describe("folders and collections", () => {
     expect(kinds(outer.id)).toEqual({ video: 1, audio: 1 }); // the video is in both folders: one
     expect(kinds(inner.id)).toEqual({ audio: 1, video: 1 });
     expect(kinds(empty.id)).toBeUndefined();
+  });
+});
+
+describe("Gallery filing", () => {
+  const url = "/api/library/lib_a/filing";
+  const file = (body: object) => data(call("owner-a", "POST", url, body));
+  const undo = (token: string, user = "owner-a") => call(user, "POST", `${url}/${token}/undo`);
+  const folder = (name: string) => data(call("owner-a", "POST", "/api/library/lib_a/collections", { name }));
+
+  it("changes a roll without creating a folder and restores manual and automatic choices exactly once", async () => {
+    const d = libraryDb();
+    const folders = () => d.prepare("SELECT COUNT(*) AS n FROM collections").get();
+    const count = folders();
+    const assetIds = ["manual-roll", "auto-roll", "still", "finished"];
+    for (const id of assetIds) seed(id, id, "owner-a");
+    d.prepare("UPDATE assets SET filed_roll = 'a', roll = 'a' WHERE id = 'manual-roll'").run();
+    d.prepare("UPDATE assets SET roll = 'a' WHERE id = 'auto-roll'").run();
+    d.prepare("UPDATE assets SET kind = 'image' WHERE id = 'still'").run();
+    d.prepare("UPDATE assets SET filed_roll = 'none' WHERE id = 'finished'").run();
+    const state = () => d.prepare("SELECT id, roll, filed_roll FROM assets WHERE id IN (?, ?, ?, ?) ORDER BY id").all(...assetIds);
+    const before = state();
+    const changed = await file({ assetIds, roll: "b" });
+    expect(changed.changed).toBe(2);
+    expect(state().filter((a) => a.filed_roll === "b")).toHaveLength(2);
+    expect((await undo(changed.undo, "stranger")).status).toBe(404);
+    expect((await undo(changed.undo)).status).toBe(200);
+    expect(state()).toEqual(before);
+    expect((await undo(changed.undo)).status).toBe(404);
+    expect(folders()).toEqual(count);
+  });
+
+  it("preserves automatic memberships and restores exclusions and source positions after a mixed move", async () => {
+    const d = libraryDb();
+    const src = await folder("Source shoot");
+    const dest = await folder("Destination shoot");
+    const assetIds = ["already-there", "fresh", "excluded"];
+    for (const id of assetIds) seed(id, id, "owner-a");
+    for (const folder of [src, dest]) d.prepare("UPDATE collections SET shoot = ? WHERE id = ?").run(JSON.stringify({ name: folder.name }), folder.id);
+    const add = d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by, by_ai) VALUES (?, ?, 42, 'sorter', 1)");
+    add.run(dest.id, "already-there");
+    add.run(src.id, "excluded");
+    d.prepare("INSERT INTO folder_out VALUES (?, ?)").run(dest.id, "excluded");
+    const state = () => ({
+      items: d.prepare("SELECT * FROM collection_items WHERE collection_id IN (?, ?) ORDER BY asset_id, collection_id").all(src.id, dest.id),
+      exclusions: d.prepare("SELECT * FROM folder_out WHERE collection_id IN (?, ?) ORDER BY asset_id, collection_id").all(src.id, dest.id),
+    });
+    const before = state();
+    expect(await file({ assetIds: ["already-there"], add: dest.id })).toEqual({ changed: 0 });
+    expect(state()).toEqual(before);
+    const changed = await file({ assetIds, add: dest.id, remove: src.id });
+    expect(changed.changed).toBe(2);
+    expect(state().exclusions).toEqual([{ collection_id: src.id, asset_id: "excluded" }]);
+    expect((await undo(changed.undo)).status).toBe(200);
+    expect(state()).toEqual(before);
+  });
+
+  it("undoes an inherited roll with the move and rejects an oversized request as a whole", async () => {
+    const d = libraryDb();
+    seed("nested-clip", "Nested", "owner-a");
+    d.prepare("UPDATE assets SET roll = 'b', filed_roll = 'b' WHERE id = 'nested-clip'").run();
+    const parent = d.prepare("SELECT id FROM collections WHERE library_id = 'lib_a' AND query = ?").get(JSON.stringify({ roll: "a" }));
+    const top = parent ?? await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "A-roll", kind: "smart", query: { roll: "a" } }));
+    const dest = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Nested", parentId: top.id }));
+    const state = () => d.prepare("SELECT roll, filed_roll FROM assets WHERE id = 'nested-clip'").get();
+    const assetIds = ["nested-clip", ...Array.from({ length: 4999 }, (_, i) => "missing-" + i)];
+    expect((await call("owner-a", "POST", url, { add: dest.id, assetIds: [...assetIds, "last"] })).status).toBe(400);
+    expect(state()).toMatchObject({ roll: "b", filed_roll: "b" });
+    const changed = await file({ assetIds, add: dest.id });
+    expect(changed.changed).toBe(1);
+    expect(state()).toMatchObject({ roll: "a", filed_roll: "a" });
+    expect((await undo(changed.undo)).status).toBe(200);
+    expect(state()).toMatchObject({ roll: "b", filed_roll: "b" });
+    expect(d.prepare("SELECT 1 FROM collection_items WHERE asset_id = 'nested-clip'").get()).toBeUndefined();
+  });
+
+  it("keeps a newer roll choice and rejects an invalid destination before removing anything", async () => {
+    const d = libraryDb();
+    const assetIds = ["newer"];
+    seed("newer", "Newer", "owner-a");
+    const src = await folder("Picks");
+    await file({ assetIds, add: src.id });
+    const first = await file({ assetIds, roll: "a" });
+    await file({ assetIds, roll: "b" });
+    await undo(first.undo);
+    expect(d.prepare("SELECT filed_roll FROM assets WHERE id = 'newer'").get()?.filed_roll).toBe("b");
+    for (const action of [{ roll: "none" }, { add: src.id, remove: src.id }, { roll: "a", add: src.id }]) {
+      expect((await call("owner-a", "POST", url, { assetIds, ...action })).status).toBe(400);
+    }
+    expect((await call("owner-a", "POST", url, { assetIds, add: "missing", remove: src.id })).status).toBe(404);
+    expect(d.prepare("SELECT 1 FROM collection_items WHERE collection_id = ? AND asset_id = 'newer'").get(src.id)).toBeDefined();
   });
 });
 

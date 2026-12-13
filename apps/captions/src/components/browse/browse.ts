@@ -43,7 +43,9 @@ export function folderOptions<F extends FolderNode>(folders: F[], except?: strin
   // a folder whose parent is gone is listed at the top
   for (const f of folders) {
     const p = f.parentId && ids.has(f.parentId) ? f.parentId : null;
-    byParent.set(p, [...(byParent.get(p) ?? []), f]);
+    const siblings = byParent.get(p);
+    if (siblings) siblings.push(f);
+    else byParent.set(p, [f]);
   }
   const out: (F & { depth: number })[] = [];
   const walk = (parent: string | null, depth: number) => {

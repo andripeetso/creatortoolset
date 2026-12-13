@@ -52,14 +52,15 @@ export function moveSteps(from: string | null, to: string | null): { add?: strin
 
 /** "Move to": the top (from inside a folder), then every folder clips go in, each under its parent; not the one they are in. */
 export function moveOptions(all: Collection[], from: string | null): { id: string | null; name: string; depth: number }[] {
+  const rolls = new Map(all.filter(rollOfFolder).map((c) => [c.id, c.name]));
   return [
     ...(from ? [{ id: null, name: "Top level", depth: 0 }] : []),
     ...folderOptions(all.filter(holdsClips))
       .filter((f) => f.id !== from)
       .map((f) => {
         // a folder inside the A-roll or B-roll folder (which takes no clips, so is not listed) says so
-        const roll = all.find((p) => p.id === f.parentId && rollOfFolder(p));
-        return { id: f.id, name: roll ? `${roll.name} / ${f.name}` : f.name, depth: f.depth };
+        const roll = f.parentId && rolls.get(f.parentId);
+        return { id: f.id, name: roll ? `${roll} / ${f.name}` : f.name, depth: f.depth };
       }),
   ];
 }

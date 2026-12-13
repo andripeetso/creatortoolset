@@ -198,7 +198,6 @@ export const across = (e: { clientX: number; currentTarget: Element }) => {
  * One clip. Its picture shows the moment there is one; before that a clip being prepared says so, quietly and moving
  * (never amber: amber is for what needs the person). A failed clip says why; a missing one (its drive unplugged) says so.
  * A mouse across a video's picture shows the clip there, from its strip of frames, with a thin line for how far.
- * `ownShape`: the picture in the file's own proportions (PhotoMasonry), not 16:9.
  */
 export type Drag = { draggable: boolean; onDragStart: (e: React.DragEvent) => void };
 
@@ -208,7 +207,7 @@ export function Heard({ at }: { at: number }) {
 }
 
 /** `onPlay`: a sound's click plays it in place; a double click opens it. */
-export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag; ownShape?: boolean }) {
+export function AssetTile({ asset: a, onOpen, onPlay, drag }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag }) {
   const heard = useQuickPlay(a.id);
   const Icon = heard !== null ? Square : KIND_ICON[a.kind];
   const drop = useDropPreview(a.versionId, !a.thumbUrl);
@@ -216,7 +215,6 @@ export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: 
   const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
   const notice = fileLine(a);
   const length = playbackTime(a);
-  const hasThumb = !!(a.thumbUrl || drop?.thumb);
   // the pointer's place across the picture while a mouse is over it (touch never scrubs)
   const [at, setAt] = useState<number | null>(null);
   const strip = a.kind === "video" ? a.spriteUrl : undefined;
@@ -228,7 +226,6 @@ export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: 
         onPointerLeave: () => setAt(null),
       }
     : {};
-  const shape = `${a.width || 4} / ${a.height || 3}`;
   return (
     <button
       type="button"
@@ -242,24 +239,20 @@ export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: 
       <div
         ref={picture}
         {...scrub}
-        // in its own proportions the picture sets the height once it is there (`auto`: the file's own, should it be turned)
-        style={ownShape && !hasThumb ? { aspectRatio: shape } : undefined}
-        className={cn("relative w-full overflow-hidden rounded-lg bg-zinc-900 ring-1 transition", !ownShape && "aspect-video", transferRingClass(a, transfer, true))}
+        className={cn("relative aspect-video w-full overflow-hidden rounded-lg bg-zinc-900 ring-1 transition", transferRingClass(a, transfer, true))}
       >
         {a.thumbUrl ? (
           <ThumbImg
             src={a.thumbUrl}
             dim={a.state === "missing"}
-            style={ownShape ? { aspectRatio: `auto ${shape}` } : undefined}
-            className={cn(ownShape ? "block h-auto w-full" : "h-full w-full object-cover", transferImgClass(transfer, true))}
+            className={cn("h-full w-full object-cover", transferImgClass(transfer, true))}
           />
         ) : drop?.thumb ? (
           <img
             src={drop.thumb}
             alt=""
             draggable={false}
-            style={ownShape ? { aspectRatio: `auto ${shape}` } : undefined}
-            className={cn(ownShape ? "block h-auto w-full" : "h-full w-full object-cover", "transition-[opacity,filter] duration-300", transferImgClass(transfer, false))}
+            className={cn("h-full w-full object-cover", "transition-[opacity,filter] duration-300", transferImgClass(transfer, false))}
           />
         ) : (
           <div className={cn("flex h-full w-full flex-col items-center justify-center gap-1.5 text-zinc-600", active && "motion-safe:animate-pulse")}>
@@ -270,7 +263,7 @@ export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: 
         {/* the picture stays until the strip is here */}
         {strip && cell && at !== null && (
           <>
-            <div aria-hidden data-scrub className="absolute inset-0" style={frameStyle(strip, frameAt(at), cell, ownShape ? (a.width || 4) / (a.height || 3) : 16 / 9)} />
+            <div aria-hidden data-scrub className="absolute inset-0" style={frameStyle(strip, frameAt(at), cell, 16 / 9)} />
             <div aria-hidden className="absolute bottom-0 left-0 h-0.5 bg-white/90" style={{ width: `${at * 100}%` }} />
           </>
         )}
@@ -406,7 +399,7 @@ export const masonryColumns = (width: number, size: number) => Math.max(2, Math.
 
 /** Photos in their own proportions, in columns: the cards view when only images are shown (LibraryPage.tsx).
  *  `size`: the card size slider's column width (views.tsx); none, the screen width's own count. */
-export function PhotoMasonry({ assets, tile, size, gallery }: { gallery?: boolean; assets: readonly AssetCard[]; tile: (a: AssetCard) => ReactNode; size?: number | null }) {
+export function PhotoMasonry({ assets, tile, size }: { assets: readonly AssetCard[]; tile: (a: AssetCard) => ReactNode; size?: number | null }) {
   const byScreen = useSyncExternalStore(onColumns, columnCount, () => 2);
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState<number | null>(null);
@@ -425,7 +418,7 @@ export function PhotoMasonry({ assets, tile, size, gallery }: { gallery?: boolea
   // The gallery has no caption below the photo. Count the actual gap when choosing the
   // shortest column, but keep the placeholder exactly the same shape as the picture.
   const ratio = (a: AssetCard) => (a.height || 3) / (a.width || 4);
-  const spacing = gallery ? (size && width ? 12 / Math.max(1, (width + 12) / cols - 12) : 0) : 0.2;
+  const spacing = size && width ? 12 / Math.max(1, (width + 12) / cols - 12) : 0;
   const tall = (a: AssetCard) => ratio(a) + spacing;
   const columns = sized && width === null ? [] : intoColumns(assets, cols, tall);
   return (
@@ -433,7 +426,7 @@ export function PhotoMasonry({ assets, tile, size, gallery }: { gallery?: boolea
       {columns.map((c, i) => (
         <div key={i} className="flex min-w-0 flex-1 flex-col gap-3">
           {c.map((a, row) => (
-            <Near key={a.id} index={row * cols + i} fixed={gallery} size={{ aspectRatio: gallery ? `${a.width || 4} / ${a.height || 3}` : String(1 / tall(a)) }}>
+            <Near key={a.id} index={row * cols + i} fixed size={{ aspectRatio: `${a.width || 4} / ${a.height || 3}` }}>
               {() => tile(a)}
             </Near>
           ))}

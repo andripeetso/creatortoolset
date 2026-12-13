@@ -236,11 +236,17 @@ const send = <T,>(url: string, method: string, body?: unknown, workspace?: strin
 export const listCollections = (libraryId: string) =>
   send<{ collections: Collection[] }>(`/api/library/${libraryId}/collections`, "GET").then((x) => x.collections);
 
-export const createCollection = (libraryId: string, input: { name: string; kind?: "manual" | "smart"; query?: SearchQuery; parentId?: string; rule?: string }) =>
+export const createCollection = (libraryId: string, input: { name: string; kind?: "manual" | "smart"; query?: SearchQuery; parentId?: string; rule?: string; tab?: boolean }) =>
   send<Collection>(`/api/library/${libraryId}/collections`, "POST", input);
 
+export const fileClips = (libraryId: string, assetIds: string[], action: { add?: string; remove?: string } | { roll: "a" | "b" }) =>
+  send<{ changed: number; undo?: string }>(`/api/library/${libraryId}/filing`, "POST", { assetIds, ...action });
+
+export const undoFiling = (libraryId: string, token: string) =>
+  send<{ ok: true }>(`/api/library/${libraryId}/filing/${token}/undo`, "POST");
+
 export const changeFolderItems = (libraryId: string, collectionId: string, assetIds: string[], add: boolean, workspace?: string) =>
-  send<{ added?: number; addedIds?: string[]; removed?: number }>(`/api/library/${libraryId}/collections/${collectionId}/items`, add ? "POST" : "DELETE", add ? { assetIds, returnAddedIds: true } : { assetIds }, workspace);
+  send<{ added?: number; removed?: number }>(`/api/library/${libraryId}/collections/${collectionId}/items`, add ? "POST" : "DELETE", { assetIds }, workspace);
 
 export const renameCollection = (libraryId: string, collectionId: string, name: string) =>
   send<Collection>(`/api/library/${libraryId}/collections/${collectionId}`, "PATCH", { name });

@@ -351,7 +351,7 @@ collectionApp.post("/:id/collections/suggest", async (c) => {
   }
 });
 
-// POST /api/library/:id/collections { name, parentId?, kind?: manual | smart, query?, rule? } → 201 Collection (any member)
+// POST /api/library/:id/collections { name, parentId?, kind?: manual | smart, query?, rule?, tab? } → 201 Collection (any member)
 collectionApp.post("/:id/collections", async (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
@@ -367,11 +367,17 @@ collectionApp.post("/:id/collections", async (c) => {
   const rule = kind === "manual" ? ruleOf(body?.rule) : null;
   if (rule && !canJudge(user)) return c.json({ error: NO_JUDGE, code: "needs_key" }, 409);
   const id = `col_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-  db()
-    .prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run(id, libraryId, parent, name, kind, query, Date.now(), user.username, rule);
+  // New tab is one write. Append it without replacing a row another computer just changed.
+  // A pure roll already has its own tab, independent of the pinned folders.
+  const pin = body?.tab === true && !parent && !rollOf(query);
+  const { position } = db()
+    .prepare(`INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by, rule, position)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN
+        (SELECT COALESCE(MAX(position), -1) + 1 FROM collections WHERE library_id = ?) END)
+      RETURNING position`)
+    .get(id, libraryId, parent, name, kind, query, Date.now(), user.username, rule, Number(pin), libraryId) as { position: number | null };
   if (rule) startSort(libraryId, id, user);
-  return c.json(toCollection({ id, library_id: libraryId, parent_id: parent, name, kind, query, created_by: user.username, rule }, kind === "manual" ? 0 : undefined), 201);
+  return c.json(toCollection({ id, library_id: libraryId, parent_id: parent, name, kind, query, created_by: user.username, rule, position }, kind === "manual" ? 0 : undefined), 201);
 });
 
 // PATCH /api/library/:id/collections/:cid { name?, parentId?, rule? } → rename, move, or a plain folder's rule (smart.ts:
@@ -575,83 +581,135 @@ collectionApp.delete("/:id/collections/:cid/items", (c) => changeItems(c, false)
 /** The most clips one request puts in a folder or takes out. */
 export const FOLDER_ITEMS_MAX = 5000;
 
-async function changeItems(c: Ctx, add: boolean) {
-  const user = c.get("user");
+// A Gallery move changes both memberships in one transaction. A roll is a clip property,
+// including when the library has no saved search for that roll.
+collectionApp.post("/:id/filing", (c) => changeItems(c));
+
+type Member = { position: number; added_by: string; by_ai: number };
+type RollState = { filed_roll: string | null; roll: string | null };
+type Filing = {
+  libraryId: string;
+  username: string;
+  items: { folder: string; id: string; before?: Member; changedExclusion: boolean }[];
+  rolls: { id: string; before: RollState; after: RollState }[];
+};
+
+// Like deleted folders, keep Undo on the server for the short life of the notice. The
+// page never supplies ownership, automatic filing flags or another clip's prior roll.
+const filings = new Map<string, Filing>();
+
+async function changeItems(c: Ctx, add?: boolean) {
+  const { username } = c.get("user");
   const libraryId = c.req.param("id") ?? "";
-  if (!libraryRole(user.username, libraryId)) return notFound(c);
-  const row = rowIn(libraryId, c.req.param("cid") ?? "");
-  if (!row) return notFound(c);
-  const roll = rollFolder(db(), libraryId, row.id);
-  if (row.kind !== "manual" && !roll) return c.json({ error: "Clips cannot be moved into a saved search", code: "conflict" }, 409);
-  const body = (await c.req.json().catch(() => null)) as { assetIds?: unknown; returnAddedIds?: boolean } | null;
+  if (!libraryRole(username, libraryId)) return notFound(c);
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   const asked = Array.isArray(body?.assetIds) ? body.assetIds.filter((x): x is string => typeof x === "string") : [];
   if (!asked.length) return c.json({ error: "No assets given", code: "invalid" }, 400);
-  // all of them or none: a longer list is refused out loud, never cut short
   if (asked.length > FOLDER_ITEMS_MAX) return c.json({ error: `At most ${FOLDER_ITEMS_MAX} clips at a time`, code: "invalid" }, 400);
-  // only the assets the policies let this account change; the rest are skipped, as trashed or foreign ones are
-  const ids = await writableAssets(user.username, libraryId, asked);
+  const gallery = add === undefined;
+  const to = gallery ? body?.add : add ? c.req.param("cid") : undefined;
+  const from = gallery ? body?.remove : add ? undefined : c.req.param("cid");
+  const direct = gallery ? body?.roll : undefined;
+  const validMove = to !== from && (to === undefined || typeof to === "string") && (from === undefined || typeof from === "string");
+  const validRoll = (direct === "a" || direct === "b") && to === undefined && from === undefined;
+  if (direct === undefined ? !validMove : !validRoll) {
+    return c.json({ error: "Choose a folder or roll", code: "invalid" }, 400);
+  }
+  const ids = await writableAssets(username, libraryId, [...new Set(asked)]);
+  const dest = typeof to === "string" ? rowIn(libraryId, to) : undefined;
+  const source = typeof from === "string" ? rowIn(libraryId, from) : undefined;
+  if ((to !== undefined && !dest) || (from !== undefined && !source)) return notFound(c);
   const d = db();
-  if (roll) {
-    // the A-roll folder lists the clips sorted or filed as A-roll: a clip put in it is filed so (roll.ts)
-    const video = d.prepare("SELECT 1 FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL AND left_hidden_at IS NULL AND kind = 'video'");
-    const filed = ids.filter((id) => video.get(id, libraryId));
-    if (!add) {
-      // taken back out (the page's Undo): filed as nothing, and the sort decides again from what the clip has
-      const current = d.prepare("SELECT current_version_id AS v FROM assets WHERE id = ? AND filed_roll = ?");
-      let removed = 0;
-      for (const id of filed) {
-        const was = current.get(id, roll) as { v: string } | undefined;
-        if (!was) continue;
-        d.prepare("UPDATE assets SET filed_roll = NULL, roll = NULL WHERE id = ?").run(id);
-        sortRoll(d, was.v);
-        removed++;
-      }
-      return c.json({ removed });
-    }
-    // finished work, Review's videos and what is not a video are skipped (fileRoll): only the ones filed are counted
-    const now = d.prepare("SELECT 1 FROM assets WHERE id = ? AND filed_roll = ?");
-    let added = 0;
-    for (const id of filed) {
-      fileRoll(d, id, roll);
-      if (now.get(id, roll)) added++;
-    }
-    return c.json({ added });
-  }
-  const parentRoll = ancestorRoll(d, libraryId, row.id);
-  if (!add) {
-    const del = d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND asset_id = ?");
-    // taken out of a smart folder or a shoot's folder by hand: never filed there again (smart.ts, shoots.ts)
-    const out = d.prepare("INSERT OR IGNORE INTO folder_out (collection_id, asset_id) VALUES (?, ?)");
-    const dropped: string[] = [];
-    let removed = 0;
-    for (const id of ids) {
-      const n = del.run(row.id, id).changes as number;
-      if (n && (row.rule || row.shoot)) out.run(row.id, id);
-      if (n && parentRoll) dropped.push(id);
-      removed += n;
-    }
-    if (parentRoll && dropped.length) unfileAssetsRoll(d, libraryId, dropped, parentRoll);
-    return c.json({ removed });
-  }
-  // put in by hand: the person's, whatever the rule says
-  const mine = d.prepare("UPDATE collection_items SET by_ai = 0 WHERE collection_id = ? AND asset_id = ?");
-  const back = d.prepare("DELETE FROM folder_out WHERE collection_id = ? AND asset_id = ?");
-  // added at the end, in the order given; trashed or foreign assets are skipped
-  const ok = d.prepare("SELECT 1 FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL AND left_hidden_at IS NULL");
-  const ins = d.prepare("INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by) VALUES (?, ?, ?, ?)");
-  let pos = (d.prepare("SELECT COALESCE(MAX(position), 0) AS p FROM collection_items WHERE collection_id = ?").get(row.id) as { p: number }).p;
+  const roll = direct === "a" || direct === "b" ? direct : !gallery ? rollOf((dest ?? source)?.query) : null;
+  if (!roll && [dest, source].some((f) => f && f.kind !== "manual")) return c.json({ error: "Clips cannot be moved into a saved search", code: "conflict" }, 409);
+  const undo: Filing = { libraryId, username, items: [], rolls: [] };
   const addedIds: string[] = [];
-  for (const id of ids) {
-    if (!ok.get(id, libraryId)) continue;
-    pos += 1;
-    if (ins.run(row.id, id, pos, user.username).changes) addedIds.push(id);
-    mine.run(row.id, id);
-    back.run(row.id, id);
-    if (parentRoll) fileRoll(d, id, parentRoll);
-  }
-  // Gallery can include clips already in the destination. Undo removes only new memberships.
-  return c.json({ added: addedIds.length, ...(body?.returnAddedIds ? { addedIds } : {}) });
+  const removed: string[] = [];
+  const intoRoll = dest && !roll ? ancestorRoll(d, libraryId, dest.id) : null;
+  const outOfRoll = source && !roll ? ancestorRoll(d, libraryId, source.id) : null;
+  const asset = d.prepare(`SELECT kind, current_version_id, filed_roll, roll FROM assets
+    WHERE id = ? AND library_id = ? AND trashed_at IS NULL AND left_hidden_at IS NULL`);
+  const prior = new Map<string, RollState>();
+  inTx(() => {
+    const ins = d.prepare("INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by) VALUES (?, ?, ?, ?)");
+    const del = d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND asset_id = ? RETURNING position, added_by, by_ai");
+    const exclude = d.prepare("INSERT OR IGNORE INTO folder_out (collection_id, asset_id) VALUES (?, ?)");
+    const include = d.prepare("DELETE FROM folder_out WHERE collection_id = ? AND asset_id = ?");
+    let pos = dest ? (d.prepare("SELECT COALESCE(MAX(position), 0) AS p FROM collection_items WHERE collection_id = ?").get(dest.id) as { p: number }).p : 0;
+    for (const id of ids) {
+      const a = asset.get(id, libraryId) as (RollState & { kind: string; current_version_id: string }) | undefined;
+      if (!a) continue;
+      if (gallery && (roll || intoRoll || outOfRoll)) prior.set(id, { filed_roll: a.filed_roll, roll: a.roll });
+      if (roll) {
+        if (a.kind !== "video") continue;
+        if (add === false) {
+          if (a.filed_roll !== roll) continue;
+          d.prepare("UPDATE assets SET filed_roll = NULL, roll = NULL WHERE id = ?").run(id);
+          sortRoll(d, a.current_version_id);
+          removed.push(id);
+        } else {
+          fileRoll(d, id, roll);
+          if (asset.get(id, libraryId)?.filed_roll === roll) addedIds.push(id);
+        }
+        continue;
+      }
+      // A duplicate drop must not take an existing membership away from the automatic sorter.
+      if (dest && ins.run(dest.id, id, ++pos, username).changes) {
+        addedIds.push(id);
+        const changedExclusion = !!include.run(dest.id, id).changes;
+        if (gallery) undo.items.push({ folder: dest.id, id, changedExclusion });
+        if (intoRoll) fileRoll(d, id, intoRoll);
+      }
+      if (source) {
+        const before = del.get(source.id, id) as Member | undefined;
+        if (!before) continue;
+        removed.push(id);
+        const changedExclusion = !!(source.rule || source.shoot) && !!exclude.run(source.id, id).changes;
+        if (gallery) undo.items.push({ folder: source.id, id, before, changedExclusion });
+      }
+    }
+    if (outOfRoll) unfileAssetsRoll(d, libraryId, removed, outOfRoll);
+    for (const [id, before] of prior) {
+      const { filed_roll, roll } = asset.get(id, libraryId) as RollState;
+      if (before.filed_roll !== filed_roll || before.roll !== roll) undo.rolls.push({ id, before, after: { filed_roll, roll } });
+    }
+  });
+  if (add === false) return c.json({ removed: removed.length });
+  if (!gallery) return c.json({ added: addedIds.length, ...(body?.returnAddedIds ? { addedIds } : {}) });
+  const changed = new Set([...undo.items, ...undo.rolls].map((x) => x.id)).size;
+  if (!changed) return c.json({ changed });
+  const token = randomUUID();
+  filings.set(token, undo);
+  setTimeout(() => filings.delete(token), RESTORE_MS).unref();
+  return c.json({ changed, undo: token });
 }
+
+collectionApp.post("/:id/filing/:token/undo", async (c) => {
+  const { id: libraryId, token } = c.req.param();
+  const { username } = c.get("user");
+  const undo = filings.get(token);
+  if (!undo || undo.libraryId !== libraryId || undo.username !== username || !libraryRole(username, libraryId)) return notFound(c);
+  const ids = [...new Set([...undo.items, ...undo.rolls].map((x) => x.id))];
+  const writable = await writableAssets(username, libraryId, ids);
+  if (filings.get(token) !== undo || writable.length !== ids.length) return notFound(c);
+  for (const folder of new Set(undo.items.map((i) => i.folder))) if (!rowIn(libraryId, folder)) return notFound(c);
+  const d = db();
+  const remove = d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND asset_id = ? AND by_ai = 0 AND added_by = ?");
+  const restore = d.prepare("INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by, by_ai) VALUES (?, ?, ?, ?, ?)");
+  const include = d.prepare("DELETE FROM folder_out WHERE collection_id = ? AND asset_id = ?");
+  const exclude = d.prepare("INSERT OR IGNORE INTO folder_out (collection_id, asset_id) VALUES (?, ?)");
+  const roll = d.prepare("UPDATE assets SET filed_roll = ?, roll = ? WHERE id = ? AND library_id = ? AND filed_roll IS ? AND roll IS ?");
+  inTx(() => {
+    for (const { folder, id, before, changedExclusion } of undo.items) {
+      if (before) {
+        if (restore.run(folder, id, before.position, before.added_by, before.by_ai).changes && changedExclusion) include.run(folder, id);
+      } else if (remove.run(folder, id, username).changes && changedExclusion) exclude.run(folder, id);
+    }
+    for (const { id, before, after } of undo.rolls) roll.run(before.filed_roll, before.roll, id, libraryId, after.filed_roll, after.roll);
+  });
+  filings.delete(token);
+  return c.json({ ok: true });
+});
 
 /*
  * Pieces (schema migration 6). A piece's items are versions of this library (a trashed one is left out of the read);

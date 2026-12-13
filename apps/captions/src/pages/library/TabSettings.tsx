@@ -9,7 +9,7 @@ type Choice = { id: string; label: string; count?: number };
 
 /** Viewing preferences belong to this computer. Pinning a folder changes the shared row. */
 export function TabSettingsDialog({
-  tabs, folders, hidden, first, onFirst, onShow, onNew, onClose,
+  tabs, folders, hidden, first, onFirst, onShow, onNew, saving, onClose,
 }: {
   tabs: Choice[];
   folders: Choice[];
@@ -18,6 +18,7 @@ export function TabSettingsDialog({
   onFirst: (id: string) => void;
   onShow: (id: string, on: boolean) => void;
   onNew?: () => void;
+  saving?: boolean;
   onClose: () => void;
 }) {
   const [search, setSearch] = useState("");
@@ -54,7 +55,7 @@ export function TabSettingsDialog({
             <div className="mt-2 border-t pt-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-medium">Folder tabs</h3>
-                {onNew && <Button variant="outline" size="sm" onClick={onNew}>New tab</Button>}
+                {onNew && <Button variant="outline" size="sm" disabled={saving} onClick={onNew}>New tab</Button>}
               </div>
               <p className="my-1 text-xs text-muted-foreground">{onNew ? "Pin a folder for everyone in this library. Unpinning keeps the folder and its clips." : "Show or hide shared tabs on this computer."}</p>
               {folders.length > 0 && <Input type="search" className="mt-2 h-8" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Find a folder" aria-label="Find a folder" />}
