@@ -1,5 +1,6 @@
 import Foundation
 import QuartzCore
+import WebKit
 import XCTest
 @testable import CreatorToolsetMac
 
@@ -229,6 +230,40 @@ final class NativeDesignerBridgeTests: XCTestCase {
             }
             return ["ok": true, "result": [:] as [String: Any]]
         }
+    }
+
+    @MainActor
+    func testDesignerFollowsThePageAtOpenAndWhenAppearanceChangesWithoutReopening() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = FakeSite()
+        fake.answer = { _ in (200, #"{"id":"\#(self.design)","name":"Cover","native":{"at":1000,"size":8,"frames":[]}}"#) }
+        fake.bytes = { $0.path.contains("/native?v=") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
+        let designer = Designer()
+        let switched = expectation(description: "The open Designer switched to dark")
+        let control = MockControlServer(token: "test") { call in
+            let reply = designer.answer(call)
+            if call.params["command"] as? String == "view.themeDark" { switched.fulfill() }
+            return reply
+        }
+        let web = AppWebView()
+        let loaded = keyValueObservingExpectation(for: web, keyPath: "themeColor")
+        web.loadHTMLString("<meta name='theme-color' content='#fafafa'>", baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 5)
+        let bridge = NativeDesignerBridge()
+        bridge.webView = web
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "test")
+        let opened = await bridge.handleAsk(#"native-designer:open:{"designId":"\#(design)","rect":\#(rect)}"#)
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        XCTAssertTrue(designer.commands.contains { $0.command == "view.themeLight" })
+
+        _ = try await web.evaluateJavaScript("document.querySelector('meta').content = '#0b0b10'")
+        await fulfillment(of: [switched], timeout: 5)
+        XCTAssertEqual(designer.commands.filter { $0.command == "file.open" }.count, 1)
+        XCTAssertFalse(bridge.isDirty)
+        await bridge.close()
     }
 
     @MainActor

@@ -127,7 +127,29 @@ final class NativeDesignerBridge {
     // wired by Shell
     var getSite: (() async -> Site)?
     var dispatchEvent: (([String: Any]) -> Void)?
-    weak var webView: AppWebView?
+    weak var webView: AppWebView? {
+        didSet {
+            themeWatch = webView?.observe(\.themeColor) { [weak self] page, _ in
+                Task { @MainActor [weak self, weak page] in
+                    guard let self, self.isRunning else { return }
+                    await self.acquire()
+                    defer { self.release() }
+                    // An open or a save may have finished in the meantime. Read the latest colour.
+                    guard let page, page === self.webView, self.activeDesignId != nil else { return }
+                    await self.applyTheme()
+                }
+            }
+        }
+    }
+    private var themeWatch: NSKeyValueObservation?
+
+    /// Settings → Appearance sets the page's theme-color for Light, Dark and changes to System.
+    /// Only the interface follows it. The colour of a saved page belongs to the design.
+    private func applyTheme() async {
+        let dark = webView?.themeColor?.usingColorSpace(.sRGB).map { $0.brightnessComponent < 0.5 }
+            ?? (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        _ = try? await run(dark ? "view.themeDark" : "view.themeLight", timeout: 5)
+    }
 
     private var view: EmbeddedEditorView?
     private var controlPort: UInt16?
@@ -392,6 +414,7 @@ final class NativeDesignerBridge {
         do {
             try ensureRunning()
             guard let site = await getSite?() else { throw SiteError.status(0) }
+            await applyTheme()
             // open here already: its changes stay as they are. Its tab is opened again if it was closed there, and
             // brought to the front if another was
             if activeDesignId == designId, activeBase == site.base, let doc = activeDoc {
@@ -461,8 +484,6 @@ final class NativeDesignerBridge {
             lastSend = .distantPast
             lastSendFailed = false
             isDirty = Self.unsent(copyModified: Self.modified(doc), sentModified: sentModified)
-            let dark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            _ = try? await run(dark ? "view.themeDark" : "view.themeLight")
             _ = try? await run("view.zoomFit")
             webView?.editorOpen = true
             if let view, !view.isHidden { view.window?.makeFirstResponder(view) }
