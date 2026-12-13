@@ -173,6 +173,7 @@ export function SetupDialog() {
     <Dialog open onOpenChange={(o) => !o && close()}>
       <DialogContent
         showCloseButton={false}
+        data-social-setup={step === "social" ? "" : undefined}
         // a press outside (the Mac window's title bar, the page behind) never closes setup
         onInteractOutside={(e) => e.preventDefault()}
         onOpenAutoFocus={(e) => e.preventDefault()}

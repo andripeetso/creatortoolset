@@ -22,8 +22,14 @@ app.use("*", async (c, next) => {
 });
 app.route("/api/connectors", connectorsApp as never);
 
-it("saves the account for whoever started the sign-in and shows a page in a browser without their session", async () => {
-  const state = new URL((await app.request("/api/connectors/login/meta")).headers.get("location")!).searchParams.get("state")!;
+it("a copied link finishes once in a browser without the initiating session and saves to the original account", async () => {
+  const link = await app.request("/api/connectors/login/meta?platform=facebook", { method: "POST" });
+  expect(link.status).toBe(200);
+  expect(link.headers.get("cache-control")).toBe("no-store");
+  const { url } = await link.json() as { url: string };
+  expect(new URL(url).origin).toBe("https://www.facebook.com");
+  expect(url).not.toContain("client_secret");
+  const state = new URL(url).searchParams.get("state")!;
   vi.stubGlobal("fetch", async (url: string | URL) => {
     const u = String(url);
     if (u.includes("/oauth/access_token")) return Response.json({ access_token: "long" });

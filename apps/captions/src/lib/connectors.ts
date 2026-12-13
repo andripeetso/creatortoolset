@@ -17,12 +17,14 @@ export const loginOffered = (kind: LoginKind) => fetch(`/api/connectors/apps/${k
 /** A full-page trip to the platform's login and back to `back`. */
 export const loginHref = (kind: LoginKind, opts: { projectId?: string; back?: string; platform?: SocialPlatform } = {}) =>
   `/api/connectors/login/${kind}?${new URLSearchParams({ ...(opts.projectId ? { projectId: opts.projectId } : {}), ...(opts.platform ? { platform: opts.platform } : {}), back: opts.back ?? "/settings/connectors" })}`;
-/** The one account to add from a sign-in that returned several (ConnectorsView.choose); dropChoice cancels it. */
-export const chooseAccount = (key: string) => fetch("/api/connectors/choose", send("POST", { key })).then((r) => json<ConnectedAccount>(r));
+/** Resolve the authenticated start here, before handing the provider's link to another browser. */
+export const loginLink = (href: string) => fetch(href, send("POST")).then((r) => json<{ url: string }>(r)).then((r) => r.url);
+/** Omit moveFrom for a new account. null explicitly assigns one with no workspace. */
+export const chooseAccount = (key: string, moveFrom?: string | null) => fetch("/api/connectors/choose", send("POST", { key, moveFrom })).then((r) => json<ConnectedAccount>(r));
 export const dropChoice = () => fetch("/api/connectors/choose", send("DELETE")).then((r) => json<{ ok: true }>(r));
 export const addHandle = (platform: SocialPlatform, handle: string, projectId?: string) =>
   fetch("/api/connectors/handles", send("POST", { platform, handle, projectId })).then((r) => json<ConnectedAccount>(r));
-export const linkAccount = (key: string, projectId: string | null) =>
-  fetch(`/api/connectors/accounts/${encodeURIComponent(key)}`, send("PATCH", { projectId })).then((r) => json<ConnectedAccount>(r));
+export const linkAccount = (key: string, projectId: string | null, moveFrom?: string | null) =>
+  fetch(`/api/connectors/accounts/${encodeURIComponent(key)}`, send("PATCH", { projectId, moveFrom })).then((r) => json<ConnectedAccount>(r));
 export const pullAccountNow = (key: string) => fetch(`/api/connectors/accounts/${encodeURIComponent(key)}/pull`, send("POST")).then((r) => json<ConnectedAccount>(r));
 export const disconnectAccount = (key: string) => fetch(`/api/connectors/accounts/${encodeURIComponent(key)}`, send("DELETE")).then((r) => json<{ ok: true }>(r));

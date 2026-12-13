@@ -3,7 +3,7 @@ import { Link, useSearchParams } from "react-router";
 import { RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { useMe } from "@/lib/auth";
+import { canChange, useMe } from "@/lib/auth";
 import { addAccount as addInstagram, patchAccount as patchInstagram } from "@/lib/instagram";
 import { useCachedLoad } from "@/lib/local-cache";
 import { patchProject } from "@/lib/workshop";
@@ -12,7 +12,6 @@ import {
   LOGINS,
   PLATFORMS,
   addHandle,
-  chooseAccount,
   disconnectAccount,
   dropChoice,
   getConnectors,
@@ -30,13 +29,11 @@ import { DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Card, ErrorRow, InfoTip, SettingsDialog, SettingsDialogContent, ListRow, LoadingRow, RowMenu, Section, Status, WorkspacePick, WorkspaceTag, moveItems, saveFailed, useSettingsWorkspace, InUse, type RowMenuItem } from "./ui";
 import { ApifyKeyRow } from "./ApiKeysSection";
 import { PlatformLogo } from "./PlatformLogos";
+import { AccountChoices, CopySignInLink, at, summaryOf } from "./SocialSignIn";
 import { inputCls, msg } from "./helpers";
 import { cn } from "@/lib/utils";
 import type { SearchRowId } from "./search";
 
-const n = (v?: number) => (v === undefined ? "" : v >= 10_000 ? `${Math.round(v / 1000).toLocaleString("en-US")}k` : v.toLocaleString("en-US"));
-/** "@name", whether the handle was stored with its @ or without. */
-const at = (handle: string) => `@${handle.replace(/^@+/, "")}`;
 const loginOf = (p: SocialPlatform): LoginKind | undefined => PLATFORMS.find((x) => x.id === p)?.login;
 
 /** The time of the newest platform sign-in in the list (the server's clock), 0 with none. */
@@ -77,7 +74,6 @@ export interface PlatformRow {
 }
 
 type Platform = (typeof PLATFORMS)[number];
-const summaryOf = (handle: string, followers?: number) => [at(handle), followers !== undefined ? `${n(followers)} followers` : ""].filter(Boolean).join(" · ");
 const accountRow = (p: Platform, account: ConnectedAccount): PlatformRow => ({ platform: p.id, label: p.label, summary: summaryOf(account.handle, account.stats?.followers), account });
 const ownRow = (p: Platform, own: OwnInstagram): PlatformRow => ({ platform: p.id, label: p.label, summary: summaryOf(own.handle, own.followers), own });
 /**
@@ -140,7 +136,9 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   title?: string;
 }) {
   const w = useSettingsWorkspace("list");
-  const me = useMe()?.username;
+  const user = useMe();
+  const me = user?.username;
+  const editable = canChange(user, "instagram") || canChange(user, "workshop");
   const all = !pinned && w.all;
   const current = pinned ?? w.id;
   const { data: view, error, refresh } = useCachedLoad<ConnectorsView>("/api/connectors", getConnectors, { own: true });
@@ -169,6 +167,11 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   const waiting = useRef<{ since: number; platform: SocialPlatform } | null>(null);
   useEffect(() => {
     if (!view || waiting.current === null) return;
+    // Existing Pages refresh together, before the person chooses one. None of those refreshes is an Add.
+    if (view.choose) {
+      waiting.current = null;
+      return;
+    }
     const fresh = signedInSince(view.accounts, waiting.current.since);
     if (!fresh.length) return;
     // accounts added before also get the new sign-in: only the platform asked for is named
@@ -233,23 +236,44 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
 
   const rows = rowsOf(view);
   if (!compact && pinned && !rows.length) return null;
-  // the platform's sign-in (the Mac app finishes it in the computer's browser)
-  const choose = async (platform: SocialPlatform) => {
+  // The same destination goes into both the browser navigation and the link copied for another browser.
+  const waitFor = (platform: SocialPlatform) => {
+    waiting.current = { since: newestSignIn(view.accounts), platform };
+  };
+  const choose = async (platform: SocialPlatform, destination = projectId()) => {
     const login = loginOf(platform);
     if (!login || !(await offered(login, view))) return;
-    waiting.current = { since: newestSignIn(view.accounts), platform };
-    window.location.assign(loginHref(login, { back, projectId: projectId(), platform }));
+    waitFor(platform);
+    window.location.assign(loginHref(login, { back, projectId: destination, platform }));
   };
+  const copyButton = (platform: SocialPlatform, compact = false, destination = projectId()) => {
+    const login = loginOf(platform);
+    if (!editable || !login || !view.logins[login] || off.includes(login)) return null;
+    const href = loginHref(login, { back, projectId: destination, platform });
+    return <CopySignInLink key={href} href={href} compact={compact} disabled={!!asking} onStart={() => waitFor(platform)} />;
+  };
+  const choice = view.choose;
+  const retry = choice?.platform;
+  const picker = editable && choice && (
+    <ChooseAccountDialog choose={choice} accounts={view.accounts} onDone={() => void reload()}>
+      {retry && (
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" disabled={!!asking} onClick={() => void choose(retry, choice.projectId)}>Sign in again</Button>
+          {copyButton(retry, false, choice.projectId)}
+        </div>
+      )}
+    </ChooseAccountDialog>
+  );
 
   if (compact) {
     const login = loginOf("instagram");
     const available = login && view.logins[login] && !off.includes(login);
     return <Card>
       {available ? <ListRow title="Instagram" subtitle="Sign in to read your posts and numbers."
-        actions={<Button size="sm" variant="outline" disabled={!!asking} onClick={() => void choose("instagram")}>Sign in to Instagram</Button>} /> :
+        actions={<><Button size="sm" variant="outline" disabled={!!asking} onClick={() => void choose("instagram")}>Sign in to Instagram</Button>{copyButton("instagram", true)}</>} /> :
         <p className="p-3 text-sm text-muted-foreground">Instagram sign-in is unavailable here. An Apify key lets you read public posts.</p>}
       <ApifyKeyRow onChanged={() => void reload()} />
-      <ChooseAccountDialog choose={view.choose} onDone={() => void reload()} />
+      {picker}
     </Card>;
   }
 
@@ -284,9 +308,12 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   const signIn = (platform: SocialPlatform) => {
     const login = loginOf(platform);
     return login && view.logins[login] ? (
-      <Button size="sm" variant="outline" aria-label={`Sign in to ${platform}`} disabled={asking === login} onClick={() => void choose(platform)}>
-        Sign in
-      </Button>
+      <>
+        <Button size="sm" variant="outline" aria-label={`Sign in to ${platform}`} disabled={asking === login} onClick={() => void choose(platform)}>
+          Sign in
+        </Button>
+        {copyButton(platform, true)}
+      </>
     ) : null;
   };
   // an account is the person's, not one workspace's: Disconnect takes it out of them all
@@ -304,6 +331,10 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     return `platform-${platform}` as SearchRowId;
   };
 
+  const destination = projectId();
+  const available = editable && destination && (adding === "facebook" || adding === "instagram")
+    ? view.accounts.filter((a) => a.platform === adding && a.via === "login" && a.projectId !== destination)
+    : [];
   const card = (
     <Card>
       {rows.map((r) =>
@@ -337,7 +368,13 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
             back={back}
             tag={all}
             signIn={signIn(r.platform)}
-            items={[{ label: "Read again", icon: <RefreshCw />, onSelect: () => void act(pullAccountNow(r.account!.key).then(watch)) }, ...moves(r.account), disconnect(r.account.handle, () => void act(disconnectAccount(r.account!.key)))]}
+            copy={copyButton(r.platform, true, r.account.projectId)}
+            items={[
+              ...(editable && r.platform === "facebook" ? [{ label: "Add another Page", onSelect: () => setAdding("facebook") }] : []),
+              { label: "Read again", icon: <RefreshCw />, onSelect: () => void act(pullAccountNow(r.account!.key).then(watch)) },
+              ...moves(r.account),
+              disconnect(r.account.handle, () => void act(disconnectAccount(r.account!.key))),
+            ]}
           />
         ) : (
           <ListRow
@@ -364,9 +401,18 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         busy={!!asking}
         onClose={() => setAdding(null)}
         onSignIn={(p) => void choose(p)}
+        copy={adding && copyButton(adding)}
+        existing={available.length > 0 && (
+          <AccountChoices
+            options={available.map((a) => ({ ...a, followers: a.stats?.followers }))}
+            accounts={available}
+            projectId={destination}
+            onDone={() => { setAdding(null); void reload(); }}
+          />
+        )}
         onAdd={addByHandle}
       />
-      <ChooseAccountDialog choose={view.choose} onDone={() => void reload()} />
+      {picker}
     </Card>
   );
   if (pinned) return title ? <Section title={title}>{card}</Section> : card;
@@ -389,7 +435,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
 }
 
 /** A row with an account: its numbers, its workspace (All workspaces), a sign-in that ran out, and its … menu. */
-function AccountRow({ id, row, a, back, tag, items, signIn }: { id?: SearchRowId; row: PlatformRow; a: ConnectedAccount; back: string; tag: boolean; items: RowMenuItem[]; signIn: ReactNode }) {
+function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: SearchRowId; row: PlatformRow; a: ConnectedAccount; back: string; tag: boolean; items: RowMenuItem[]; signIn: ReactNode; copy: ReactNode }) {
   const login = loginOf(a.platform);
   const needsSignIn = a.loginStatus === "needs_reconnect";
   const publicOnly = a.via !== "login";
@@ -419,9 +465,12 @@ function AccountRow({ id, row, a, back, tag, items, signIn }: { id?: SearchRowId
           {!status && <InUse>Signed in</InUse>}
           {publicOnly && !needsSignIn && signIn}
           {needsSignIn && login && (
-            <Button asChild size="sm" variant="outline">
-              <a href={loginHref(login, { back })}>Sign in again</a>
-            </Button>
+            <>
+              <Button asChild size="sm" variant="outline">
+                <a href={loginHref(login, { back, platform: a.platform, projectId: a.projectId })}>Sign in again</a>
+              </Button>
+              {copy}
+            </>
           )}
           <RowMenu label={`${at(a.handle)} actions`} items={items} />
         </>
@@ -430,53 +479,32 @@ function AccountRow({ id, row, a, back, tag, items, signIn }: { id?: SearchRowId
   );
 }
 
-/** After a sign-in that returned several new accounts: each one with its own Add; closing adds none. */
-function ChooseAccountDialog({ choose, onDone }: { choose: ConnectorsView["choose"]; onDone: () => void }) {
-  const [busy, setBusy] = useState<string | null>(null);
-  const pick = async (key: string) => {
-    setBusy(key);
-    try {
-      await chooseAccount(key);
-      onDone();
-    } catch (e) {
-      saveFailed(msg(e));
-    } finally {
-      setBusy(null);
-    }
-  };
+/** Closing leaves all accounts in their original workspaces. */
+function ChooseAccountDialog({ choose, accounts, onDone, children }: {
+  choose: NonNullable<ConnectorsView["choose"]>;
+  accounts: ConnectedAccount[];
+  onDone: () => void;
+  children: ReactNode;
+}) {
   return (
-    <SettingsDialog open={!!choose} onOpenChange={(o) => !o && void dropChoice().finally(onDone)}>
-      <SettingsDialogContent aria-describedby={undefined} className="sm:max-w-md">
+    <SettingsDialog open onOpenChange={(o) => !o && void dropChoice().then(onDone).catch((e) => saveFailed(msg(e)))}>
+      <SettingsDialogContent aria-describedby={undefined} className="max-h-[90vh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{choose?.platform === "facebook" ? "Choose a Page" : "Choose an account"}</DialogTitle>
+          <DialogTitle>{choose.platform === "facebook" ? "Choose a Page" : "Choose an account"}</DialogTitle>
         </DialogHeader>
-        <div className="divide-y rounded-md border">
-          {choose?.options.map((o) => {
-            const key = `${o.platform}:${o.platformId}`;
-            return (
-              <ListRow
-                key={key}
-                icon={o.avatar ? <img src={o.avatar} alt="" className="size-6 rounded-full" /> : <PlatformLogo platform={o.platform} className="size-4" />}
-                title={o.name || at(o.handle)}
-                subtitle={summaryOf(o.handle, o.followers)}
-                actions={
-                  <Button size="sm" variant="outline" aria-label={`Add ${o.name || o.handle}`} disabled={!!busy} onClick={() => void pick(key)}>
-                    {busy === key ? "Adding" : "Add"}
-                  </Button>
-                }
-              />
-            );
-          })}
-        </div>
+        <AccountChoices options={choose.options} accounts={accounts} projectId={choose.projectId} fromLogin onDone={onDone} />
+        {children}
       </SettingsDialogContent>
     </SettingsDialog>
   );
 }
 
 /** Add one platform's account: with its sign-in where this server has one, or by handle (public posts only). */
-function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn, onAdd, onKey }: {
+function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn, copy, existing, onAdd, onKey }: {
   platform: SocialPlatform | null;
   signIn: boolean;
+  copy: ReactNode;
+  existing: ReactNode;
   /** No Apify key that works (none, or one Apify refused: the server keeps it): its row sits under the handle, so setup can add it without leaving the dialog. */
   needsKey: boolean;
   onKey: () => void;
@@ -522,7 +550,7 @@ function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn,
     <SettingsDialog open={!!platform} onOpenChange={(o) => !o && onClose()}>
       <SettingsDialogContent
         aria-describedby={undefined}
-        className="gap-5 sm:max-w-md"
+        className="max-h-[90vh] gap-5 overflow-y-auto sm:max-w-md"
         onOpenAutoFocus={(e) => {
           e.preventDefault();
           first.current?.focus();
@@ -531,6 +559,7 @@ function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn,
         <DialogHeader>
           <DialogTitle>{`Add ${label}`}</DialogTitle>
         </DialogHeader>
+        {existing}
         {signIn && platform && (
           <>
             <div className="space-y-1.5">
@@ -538,10 +567,13 @@ function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn,
                 With sign-in
                 <InfoTip label="With sign-in" text={platform === "instagram" ? `${gives}. ${IG_NEEDS}.` : `${gives}.`} />
               </div>
-              <Button ref={(el) => void (first.current = el)} type="button" className="w-full" disabled={busy} onClick={() => onSignIn(platform)}>
-                {/* Instagram signs in through the Facebook login */}
-                {`Sign in with ${platform === "instagram" ? "Facebook" : label}`}
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button ref={(el) => void (first.current = el)} type="button" className="flex-1" disabled={busy} onClick={() => onSignIn(platform)}>
+                  {/* Instagram signs in through the Facebook login */}
+                  {`Sign in with ${platform === "instagram" ? "Facebook" : label}`}
+                </Button>
+                {copy}
+              </div>
             </div>
             <div className="flex items-center gap-3 text-xs text-muted-foreground">
               <span className="h-px flex-1 bg-border" />

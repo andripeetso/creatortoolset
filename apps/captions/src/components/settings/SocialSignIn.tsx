@@ -1,0 +1,133 @@
+import { useState } from "react";
+import { Copy } from "lucide-react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { chooseAccount, linkAccount, loginLink, type ConnectedAccount, type ConnectorsView } from "@/lib/connectors";
+import { undoable } from "@/lib/undo";
+import { inputCls, msg } from "./helpers";
+import { ListRow, SettingsDialog, SettingsDialogContent, saveFailed, useSettingsWorkspace } from "./ui";
+import { PlatformLogo } from "./PlatformLogos";
+
+/** Format handles and follower counts the same way in Settings and the two pickers. */
+export const at = (handle: string) => `@${handle.replace(/^@+/, "")}`;
+export function summaryOf(handle: string, followers?: number) {
+  if (followers === undefined) return at(handle);
+  const count = followers >= 10_000 ? `${Math.round(followers / 1000).toLocaleString("en-US")}k` : followers.toLocaleString("en-US");
+  return `${at(handle)} · ${count} followers`;
+}
+
+/** Start the clipboard write during the click. WebKit can refuse it after the request finishes. */
+async function copyLink(link: Promise<string>) {
+  if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+    const text = link.then((url) => new Blob([url], { type: "text/plain" }));
+    await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]);
+  } else {
+    await navigator.clipboard.writeText(await link);
+  }
+}
+
+export function CopySignInLink({ href, onStart, disabled, compact }: {
+  href: string;
+  onStart: () => void;
+  disabled?: boolean;
+  compact?: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [manual, setManual] = useState<string>();
+  const copy = async (button: HTMLButtonElement) => {
+    setBusy(true);
+    setManual(undefined);
+    const link = loginLink(href);
+    try {
+      const [url, copied] = await Promise.all([link, copyLink(link).then(() => true, () => false)]);
+      if (!button.isConnected) return;
+      onStart();
+      if (copied) toast("Sign-in link copied", { description: "Open it in another browser within 15 minutes." });
+      else setManual(url);
+    } catch (e) {
+      if (button.isConnected) saveFailed(msg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Button type="button" variant="outline" size={compact ? "icon-sm" : "default"} aria-label="Copy sign-in link" title="Copy sign-in link"
+        disabled={disabled || busy} onClick={(e) => void copy(e.currentTarget)}>
+        <Copy />
+        {!compact && (busy ? "Copying" : "Copy sign-in link")}
+      </Button>
+      {manual && (
+        <SettingsDialog open onOpenChange={(open) => !open && setManual(undefined)}>
+          <SettingsDialogContent aria-describedby={undefined} className="sm:max-w-md">
+            <DialogHeader><DialogTitle>Sign-in link</DialogTitle></DialogHeader>
+            <p className="text-sm">Copy this link and open it in another browser within 15 minutes.</p>
+            <input className={`${inputCls} w-full min-w-0 text-xs`} aria-label="Sign-in link" readOnly value={manual}
+              onFocus={(e) => e.currentTarget.select()} onClick={(e) => e.currentTarget.select()} />
+          </SettingsDialogContent>
+        </SettingsDialog>
+      )}
+    </>
+  );
+}
+
+type Options = NonNullable<ConnectorsView["choose"]>["options"];
+
+/** One list for the results of a sign-in and the accounts already available before signing in. */
+export function AccountChoices({ options, accounts, projectId, fromLogin, onDone }: {
+  options: Options;
+  accounts: ConnectedAccount[];
+  projectId?: string;
+  fromLogin?: boolean;
+  onDone: () => void;
+}) {
+  const w = useSettingsWorkspace("list");
+  const target = w.workspaces.find((p) => p.id === projectId);
+  const [busy, setBusy] = useState<string | null>(null);
+  const pick = async (key: string, current?: ConnectedAccount) => {
+    setBusy(key);
+    try {
+      if (current && target) {
+        const from = current.projectId ?? null;
+        if (fromLogin) await chooseAccount(key, from);
+        else await linkAccount(key, target.id, from);
+        undoable(`moved to ${target.name}`, () => linkAccount(key, from, target.id));
+      } else {
+        await chooseAccount(key);
+      }
+      onDone();
+    } catch (e) {
+      saveFailed(msg(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className="min-w-0 space-y-2">
+      {target && <p className="break-words text-sm font-medium">{fromLogin ? `For ${target.name}` : `Move to ${target.name}`}</p>}
+      <div className="max-h-[45vh] divide-y overflow-y-auto rounded-md border">
+        {options.map((o) => {
+          const key = `${o.platform}:${o.platformId}`;
+          const current = accounts.find((a) => a.key === key);
+          const move = current?.projectId && target && current.projectId !== target.id;
+          const label = o.name || o.handle;
+          return (
+            <ListRow
+              key={key}
+              icon={o.avatar ? <img src={o.avatar} alt="" className="size-6 rounded-full" /> : <PlatformLogo platform={o.platform} className="size-4" />}
+              title={o.name || at(o.handle)}
+              subtitle={summaryOf(o.handle, o.followers)}
+              status={current && (current.projectId ? `Connected to ${w.name(current.projectId)}` : "No workspace")}
+              actions={current && (!target || current.projectId === target.id) ? null : (
+                <Button size="sm" variant="outline" aria-label={move ? `Move ${label} to ${target.name}` : `Add ${label}`} disabled={!!busy} onClick={() => void pick(key, current)}>
+                  {busy === key ? (move ? "Moving" : "Adding") : (move ? "Move here" : "Add")}
+                </Button>
+              )}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+}

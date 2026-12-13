@@ -29,8 +29,8 @@ const KINDS: LoginKind[] = ["meta", "google", "tiktok"];
 const STATE_MS = 15 * 60_000;
 const states = new Map<string, { user: string; kind: LoginKind; issuer: Issuer; projectId?: string; verifier?: string; at: number; back: string; want?: SocialPlatform }>();
 type Fresh = Parameters<typeof saveAccounts>[1][number];
-/** A sign-in that came back with more than one new account: the person picks one in Settings (tokens stay here, 15 minutes). */
-const picks = new Map<string, { at: number; platform?: SocialPlatform; options: Fresh[] }>();
+/** Keep the choice tied to the workspace that started the sign-in, even if another window is open. */
+const picks = new Map<string, { at: number; platform?: SocialPlatform; projectId?: string; options: Fresh[] }>();
 const pickOf = (user: string) => {
   const p = picks.get(user);
   return p && Date.now() - p.at < STATE_MS ? p : undefined;
@@ -55,7 +55,7 @@ async function view(c: Context<{ Variables: AuthVars }>): Promise<ConnectorsView
     apify: { configured: apify.configured, valid: apify.valid },
     youtubeKey: hasKey(user, "YOUTUBE_API_KEY"),
     accounts: readConnectors(user.username).accounts.map(publicAccount),
-    ...(pick ? { choose: { platform: pick.platform, options: pick.options.map(({ platform, platformId, handle, name, avatar, stats }) => ({ platform, platformId, handle, name, avatar, followers: stats?.followers })) } } : {}),
+    ...(pick ? { choose: { platform: pick.platform, projectId: pick.projectId, options: pick.options.map(({ platform, platformId, handle, name, avatar, stats }) => ({ platform, platformId, handle, name, avatar, followers: stats?.followers })) } } : {}),
     extras: { sessions: sessionSources() },
   };
 }
@@ -88,8 +88,8 @@ export function tiktokVerifyFile(name: string): string | null {
   return file && content && file === name ? content : null;
 }
 
-/** Start a login: the page to open (the browser goes there and comes back to /callback). */
-connectorsApp.get("/login/:kind", async (c) => {
+/** GET opens sign-in. POST gives the app the same one-use URL to copy, so another browser needs no session here. */
+connectorsApp.on(["GET", "POST"], "/login/:kind", async (c) => {
   const user = c.get("user");
   const kind = c.req.param("kind") as LoginKind;
   if (nobody(user)) return c.json({ error: "Sign in to add a social account" }, 403);
@@ -108,7 +108,8 @@ connectorsApp.get("/login/:kind", async (c) => {
   // the row's Add that started it: only that platform's accounts are added (a Meta sign-in returns Pages and Instagram both)
   const want = PLATFORMS.find((p) => p.id === c.req.query("platform") && p.login === kind)?.id;
   states.set(state, { user: user.username, kind, issuer, projectId, verifier, at: Date.now(), back, want });
-  return c.redirect(url);
+  c.header("Cache-Control", "no-store");
+  return c.req.method === "POST" ? c.json({ url }) : c.redirect(url);
 });
 
 /**
@@ -153,17 +154,23 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
     // connectedAt is this sign-in's moment, also for an account that was connected before: the page that started it
     // (often in another window: the Mac app sends the sign-in to the computer's browser) knows by it that it finished
     const fresh = got.map((a) => ({ ...a, connectedAt: Date.now(), issuer: st.issuer, loginStatus: "connected" as const, pullError: undefined, ...(st.projectId ? { projectId: st.projectId } : {}) }));
-    // accounts already added get the new sign-in; of the rest, only the platform the row's Add asked for, and one at a time
-    const have = new Set(readConnectors(user).accounts.map((a) => a.key));
-    const known = fresh.filter((a) => have.has(`${a.platform}:${a.platformId}`));
-    const offered = fresh.filter((a) => !have.has(`${a.platform}:${a.platformId}`) && (!st.want || a.platform === st.want));
-    if (st.want && !known.some((a) => a.platform === st.want) && !offered.length) throw new Error(`${PLATFORMS.find((p) => p.id === st.want)!.label} account not found in this sign-in`);
-    // Ask the user to pick whenever any platform returns more than one new account (including setup's Sign in without a platform row).
+    // Refresh existing accounts in place. In particular, signing in must not assign every unassigned Page to this workspace.
+    const have = new Map(readConnectors(user).accounts.map((a) => [a.key, a]));
+    const existing = (a: Fresh) => have.get(`${a.platform}:${a.platformId}`);
+    const known = fresh.filter(existing).map((a) => ({ ...a, projectId: existing(a)!.projectId }));
+    const matching = fresh.filter((a) => !st.want || a.platform === st.want);
+    if (st.want && !matching.length) throw new Error(`${PLATFORMS.find((p) => p.id === st.want)!.label} account not found in this sign-in`);
+    const offered = matching.filter((a) => !existing(a));
+    // Add Facebook or Instagram must also offer accounts in other workspaces. Counting only new ones could
+    // silently add an unrelated Page when the intended one was already connected.
+    const options = kind === "meta" && st.want ? matching : offered;
     const perPlatform = new Map<SocialPlatform, number>();
-    for (const a of offered) perPlatform.set(a.platform, (perPlatform.get(a.platform) ?? 0) + 1);
-    const ask = [...perPlatform.values()].some((n) => n > 1);
+    for (const a of options) perPlatform.set(a.platform, (perPlatform.get(a.platform) ?? 0) + 1);
+    const ask = [...perPlatform.values()].some((n) => n > 1) ||
+      (st.projectId && options.some((a) => existing(a) && existing(a)!.projectId !== st.projectId));
     const saved = saveAccounts(user, ask ? known : [...known, ...offered]);
-    if (ask) picks.set(user, { at: Date.now(), platform: st.want, options: offered });
+    if (ask) picks.set(user, { at: Date.now(), platform: st.want, projectId: st.projectId, options });
+    else picks.delete(user);
     // told to the person's open windows now, since this way back is no write of theirs (no session, a GET)
     announce(user, "connectors");
     for (const a of saved) void pullOne(user, a.key);
@@ -177,7 +184,7 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
 /** The account (or accounts, via `{ keys }`) picked from a sign-in that returned several; DELETE drops the choice. */
 connectorsApp.post("/choose", async (c) => {
   const user = c.get("user").username;
-  const body = (await c.req.json().catch(() => null)) as { key?: unknown; keys?: unknown } | null;
+  const body = (await c.req.json().catch(() => null)) as { key?: unknown; keys?: unknown; moveFrom?: unknown } | null;
   const pending = pickOf(user);
   if (!pending) return c.json({ error: "Account not found" }, 404);
   if (Array.isArray(body?.keys)) {
@@ -193,6 +200,16 @@ connectorsApp.post("/choose", async (c) => {
   }
   const a = pending.options.find((o) => `${o.platform}:${o.platformId}` === body?.key);
   if (!a) return c.json({ error: "Account not found" }, 404);
+  if (body?.moveFrom !== undefined) {
+    // Only an explicit Move can change an existing assignment. A stale choice cannot undo a later move.
+    const key = `${a.platform}:${a.platformId}`;
+    const current = findAccount(user, key);
+    if (!pending.projectId || !current || (current.projectId ?? null) !== body.moveFrom) return c.json({ error: "Workspace changed. Try again." }, 409);
+    const moved = patchAccount(user, key, { projectId: pending.projectId });
+    picks.delete(user);
+    announce(user, "connectors");
+    return c.json(publicAccount(moved!), 201);
+  }
   picks.delete(user);
   const [saved] = saveAccounts(user, [a]);
   announce(user, "connectors");
@@ -217,9 +234,11 @@ connectorsApp.post("/handles", async (c) => {
 
 connectorsApp.patch("/accounts/:key", async (c) => {
   const user = c.get("user");
-  const body = (await c.req.json().catch(() => null)) as { projectId?: unknown } | null;
+  const body = (await c.req.json().catch(() => null)) as { projectId?: unknown; moveFrom?: unknown } | null;
   if (!body || !("projectId" in body)) return c.json({ error: "Nothing to change" }, 400);
   const projectId = typeof body.projectId === "string" && body.projectId ? body.projectId : undefined;
+  if (body.moveFrom !== undefined && (findAccount(user.username, c.req.param("key"))?.projectId ?? null) !== body.moveFrom)
+    return c.json({ error: "Workspace changed. Try again." }, 409);
   const a = patchAccount(user.username, c.req.param("key"), { projectId });
   return a ? c.json(publicAccount(a)) : c.json({ error: "Not found" }, 404);
 });

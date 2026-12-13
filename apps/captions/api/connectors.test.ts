@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,7 +57,7 @@ describe("connectors", () => {
     expect(JSON.stringify(view)).not.toContain("page-token");
   });
 
-  it("Add Facebook adds the one Page picked, a business portfolio's included; the Instagram it brings and the Pages already added are not offered", async () => {
+  it("Add Facebook offers existing and new Pages, including a business portfolio's, without offering Instagram", async () => {
     const to = new URL((await app.request("/api/connectors/login/meta?platform=facebook")).headers.get("location")!);
     vi.stubGlobal("fetch", async (url: string | URL) => {
       const u = String(url);
@@ -70,7 +70,7 @@ describe("connectors", () => {
     expect(done.headers.get("location")).toBe("/settings/connectors?pick=1");
     const view = (await (await app.request("/api/connectors")).json()) as { choose?: { platform: string; options: Array<{ platformId: string }> } };
     expect(view.choose?.platform).toBe("facebook");
-    expect(view.choose?.options.map((o) => o.platformId)).toEqual(["p2", "p3"]);
+    expect(view.choose?.options.map((o) => o.platformId)).toEqual(["p1", "p2", "p3"]);
     expect(JSON.stringify(view)).not.toContain("t3");
     const r = await app.request("/api/connectors/choose", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: "facebook:p3" }) });
     expect(r.status).toBe(201);
@@ -82,7 +82,47 @@ describe("connectors", () => {
     expect(((await (await app.request("/api/connectors")).json()) as { choose?: unknown }).choose).toBeUndefined();
   });
 
-  it("Add Facebook with one new Page adds it straight away, without its Instagram; Add Instagram with none says so", async () => {
+  it("offers a connected Page alongside one unrelated new Page and moves it only on an explicit choice", async () => {
+    const projects = path.join(process.env.DATA_DIR!, "workshop", "projects");
+    mkdirSync(projects, { recursive: true });
+    for (const id of ["original", "target"]) writeFileSync(path.join(projects, id + ".json"), JSON.stringify({ owner: "ana", id, name: id }));
+    const { saveAccounts } = await import("./lib/connectors/store");
+    saveAccounts("ana", [{ platform: "facebook", platformId: "existing", handle: "tinyacrobatics", via: "login", projectId: "original" }]);
+    let pages = [
+      { id: "existing", name: "Tiny Acrobatics", access_token: "existing-token" },
+      { id: "extra", name: "Other Page", access_token: "extra-token" },
+    ];
+    vi.stubGlobal("fetch", async (url: string | URL) => {
+      if (String(url).includes("/oauth/access_token")) return Response.json({ access_token: "long" });
+      return Response.json({ data: String(url).includes("/me/accounts") ? pages : [] });
+    });
+    const login = async () => {
+      const start = await app.request("/api/connectors/login/meta?platform=facebook&projectId=target", { method: "POST" });
+      const { url } = await start.json() as { url: string };
+      const state = new URL(url).searchParams.get("state");
+      return app.request(`/api/connectors/callback/meta?state=${state}&code=abc`);
+    };
+    const account = (id: string) => readConnectors("ana").accounts.find((a) => a.key === "facebook:" + id);
+    expect((await login()).headers.get("location")).toBe("/settings/connectors?pick=1");
+    const view = await (await app.request("/api/connectors")).json();
+    expect(view).toMatchObject({ choose: { projectId: "target", options: [{ platformId: "existing" }, { platformId: "extra" }] } });
+    expect(JSON.stringify(view)).not.toContain("existing-token");
+    expect(account("extra")).toBeUndefined();
+    await app.request("/api/connectors/choose", { method: "DELETE" });
+    expect(account("existing")?.projectId).toBe("original");
+
+    pages = pages.slice(0, 1);
+    expect((await login()).headers.get("location")).toBe("/settings/connectors?pick=1");
+    const move = (moveFrom: string) => app.request("/api/connectors/choose", { method: "POST", body: JSON.stringify({ key: "facebook:existing", moveFrom }) });
+    expect((await move("stale")).status).toBe(409);
+    expect(account("existing")?.projectId).toBe("original");
+    expect((await move("original")).status).toBe(201);
+    expect(account("existing")).toMatchObject({ projectId: "target", token: "existing-token" });
+    expect((await move("original")).status).toBe(404);
+    expect(account("extra")).toBeUndefined();
+  });
+
+  it("Add Facebook with only one Page adds it straight away, without its Instagram; Add Instagram with none says so", async () => {
     const start = async (platform: string) => new URL((await app.request(`/api/connectors/login/meta?platform=${platform}`)).headers.get("location")!).searchParams.get("state");
     const pages = (data: unknown[]) =>
       vi.stubGlobal("fetch", async (url: string | URL) => {
@@ -91,7 +131,7 @@ describe("connectors", () => {
         if (u.includes("/me/accounts")) return Response.json({ data });
         return Response.json({ data: [] });
       });
-    pages([{ id: "p1", name: "Tiny Acrobatics", access_token: "t1", instagram_business_account: { id: "ig1", username: "tinyacrobatics" } }, { id: "p5", name: "New page", access_token: "t5", instagram_business_account: { id: "ig5", username: "newpage" } }]);
+    pages([{ id: "p5", name: "New page", access_token: "t5", instagram_business_account: { id: "ig5", username: "newpage" } }]);
     const done = await app.request(`/api/connectors/callback/meta?state=${await start("facebook")}&code=abc`);
     expect(done.headers.get("location")).toBe("/settings/connectors?connected=1");
     const keys = readConnectors("ana").accounts.map((a) => a.key);
@@ -247,7 +287,8 @@ describe("the sign-in service", () => {
       expect(asked).toEqual([]);
       expect((await app.request("/api/connectors/login/meta")).headers.get("location")).toContain("facebook.com");
 
-      const start = new URL((await app.request("/api/connectors/login/google")).headers.get("location")!);
+      const copied = await app.request("/api/connectors/login/google?platform=youtube", { method: "POST" });
+      const start = new URL(((await copied.json()) as { url: string }).url);
       expect(start.origin + start.pathname).toBe("https://svc.test/api/platform-signin/start/google");
       expect(start.searchParams.get("return")).toBe("http://localhost/api/connectors/callback/google");
       challenge = start.searchParams.get("challenge")!;
