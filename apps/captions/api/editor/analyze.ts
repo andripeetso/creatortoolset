@@ -64,6 +64,7 @@ export function sentencesOf(words: TimedWord[], src: string, first: number): Sen
     out.push({
       n: first + out.length,
       src,
+      ...(w0 && words[w0]!.joined ? { joined: true as const } : {}),
       text: words.slice(w0, i + 1).map((x, j) => (j && !x.joined ? " " : "") + x.w).join(""),
       s: words[w0]!.s,
       e: w.e,
@@ -447,6 +448,7 @@ async function analyzeWork({ edit, signal }: StepContext, { planned, notes, read
     sentences,
     notes,
     sources: [...edit.sources],
+    ...(narration && ready.length === edit.sources.length && ready.every(r => r.words.length) ? { narration: true as const } : {}),
     ...(narration && repeated ? { repeatedNarration: true as const } : {}),
     pairsV: PAIRS_VERSION,
     ...(visual.length ? { visualSources: visual } : {}),

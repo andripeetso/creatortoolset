@@ -152,6 +152,9 @@ function load(): Store {
 }
 
 let writeChain: Promise<void> = Promise.resolve();
+/** Wait for queued saves before tearing down the workspace directory. */
+export const pendingWorkspaceWrites = () => writeChain;
+
 function persist(s: Store = store()): void {
   const json = JSON.stringify(s, null, 2);
   writeChain = writeChain.then(async () => {

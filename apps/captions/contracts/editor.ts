@@ -252,6 +252,8 @@ export interface Sentence {
   n: number;
   /** the library version it was said in */
   src: string;
+  /** No space preceded this sentence in the source transcript. */
+  joined?: true;
   text: string;
   /** seconds in the source */
   s: number;

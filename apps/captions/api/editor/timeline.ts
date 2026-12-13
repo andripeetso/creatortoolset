@@ -138,6 +138,8 @@ export interface BuildInput {
   eyeline: Record<string, number>;
   /** per camera take, its separate mic and second cameras (sync.ts rollsOf); their sources are in `sources` */
   rolls?: Record<string, Roll>;
+  /** A complete read of the supplied script, including its intentional repeats and pauses. */
+  wholeNarration?: boolean;
   cut?: CutSettings;
   /** the edit's working size (its style's); none = the first line's source's own size */
   size?: { w: number; h: number } | null;
@@ -234,7 +236,9 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
       continue;
     }
     const takeWords = i.words[a.src] ?? [];
-    const cut = cutTake(
+    const keepWhole = i.wholeNarration && !i.policy?.silenceCut.enabled && !src.w && src.dur > 0 &&
+      a.w0 === 0 && b.w1 === takeWords.length - 1;
+    const cut = keepWhole ? { segments: [[0, src.dur] as [number, number]], removed: [] } : cutTake(
       takeWords,
       a.w0,
       b.w1 + 1,
@@ -409,7 +413,10 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
   const hasPic = Object.values(sources).some((x) => x.w > 0);
   const shape = edit.moments && edit.shape && hasPic ? MOMENT_SHAPES[edit.shape] : null;
   const span = shape && reframeSpan(edit, version, analysis.sentences);
-  const effSize = (edit.moments && hasPic ? shape : edit.size) ?? Object.values(sources).find((x) => x.w > 0);
+  // A voice has no frame to inherit. Use a wide HD canvas for a scripted documentary unless its style chose one.
+  const size = edit.moments && hasPic ? shape : edit.size ??
+    (!hasPic && edit.policy?.format === "documentary" && edit.script?.trim() ? { w: 1920, h: 1080 } : null);
+  const effSize = size ?? Object.values(sources).find((x) => x.w > 0);
   const effW = effSize?.w ?? 1080;
   const effH = effSize?.h ?? 1920;
   const totalSourceDurationS = Object.values(sources).reduce((acc, s) => acc + (s.fps > 0 ? s.dur / s.fps : 0), 0);
@@ -440,7 +447,8 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
     cut: edit.style?.pace === "natural" ? NATURAL_CUT : !edit.policy && policy.format === "short_talking" ? CUT : undefined,
     // a moment of a long recording keeps the recording's own shape (fitted into another frame it would be a small picture
     // between bars), or is reframed to the shape asked for, the picture following who talks
-    size: edit.moments && hasPic ? shape : edit.size,
+    size,
+    wholeNarration: plan.wholeNarration,
     policy,
     framingMode: policy.framingMode,
   });

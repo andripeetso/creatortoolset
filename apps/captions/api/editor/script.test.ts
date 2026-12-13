@@ -22,7 +22,7 @@ const { enqueueJob } = await import("../library/jobs");
 const { whoFor } = await import("../library/describe");
 const { gazeFile } = await import("./lookaway");
 const { createEdit, readEdit, saveEdit, saveStep, viewOf } = await import("./store");
-const { allocate, deliveryCues, heardOf, lastVersions, parseScript, scriptPrompt, takeMap } = await import("./script");
+const { allocate, deliveryCues, heardOf, lastVersions, matchesNarration, parseScript, scriptPrompt, takeMap } = await import("./script");
 const { tick } = await import("./worker");
 
 /** Sentences 1-3 in file A, 4-6 in file B: two takes of the same two lines. */
@@ -62,6 +62,15 @@ beforeAll(async () => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("AI Editor script: takes", () => {
+  it("preserves a complete read only when the same words occur in order", () => {
+    const read = ["Now here.", "再见！", "再见！"].map((text, i) => ({ ...sentences[i]!, text }));
+    expect(matchesNarration("Now here.\n\n再见！再见！", read)).toBe(true);
+    expect(matchesNarration("Nowhere. 再见！再见！", read)).toBe(false);
+    expect(matchesNarration("Now here. 再见！", read)).toBe(false);
+    expect(matchesNarration("Now here. 再见！再见！ End.", read)).toBe(false);
+    expect(matchesNarration("再见！再见！ Now here.", read)).toBe(false);
+  });
+
 
   it("versions share no take while a line has a spare one; then one is reused, with a note", () => {
     const m = takeMap(parseScript(JSON.stringify(answer)), sentences, 3);

@@ -785,10 +785,26 @@ export async function planLongFormScript(
   return stitchChapterScripts(chapterResults, opts.versions);
 }
 
+/** A paragraph or recording boundary may have replaced a space, including between two sentences without spaces. */
+export function matchesNarration(script: string, sentences: Sentence[]): boolean {
+  const clean = (s: string) => s.normalize().trim().replace(/\s+/gu, " ");
+  const text = clean(script);
+  let offset = 0;
+  for (const sentence of sentences) {
+    const line = clean(sentence.text);
+    if (!line || !text.startsWith(line, offset)) return false;
+    offset += line.length;
+    if (text[offset] === " ") offset++;
+  }
+  return offset > 0 && offset === text.length;
+}
+
 export async function scriptStep({ edit, job, signal }: StepContext): Promise<void> {
   const analysis = readStep(edit.id, "analysis");
   if (!analysis) throw new Error("Analyze the footage first");
-  if (analysis.repeatedNarration && edit.versions === 1 && !edit.moments && !edit.feedback?.length && analysis.sentences.length) {
+  // When the supplied audio already says the whole script in order, there are no alternate takes to choose.
+  const wholeNarration = analysis.narration && !edit.targetS && matchesNarration(edit.script, analysis.sentences);
+  if ((wholeNarration || analysis.repeatedNarration) && edit.versions === 1 && !edit.moments && !edit.feedback?.length && analysis.sentences.length) {
     // The approved read is the first cut. Keep each occurrence, even if a refrain uses the same library audio.
     const lines: Line[] = [];
     for (const [i, s] of analysis.sentences.entries()) {
@@ -796,14 +812,14 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
       const last = lines.at(-1);
       if (last && prior?.src === s.src && s.w0 > prior.w1) {
         last.takes[0]!.last = s.n;
-        last.text += " " + s.text;
+        last.text += (s.joined ? "" : " ") + s.text;
       } else {
         lines.push({ id: `L${s.n}`, text: s.text, takes: [{ first: s.n, last: s.n, score: 1 }] });
       }
     }
     const plan = { name: "v1", title: "Version 1", lines: lines.map(l => ({ line: l.id, take: l.takes[0]! })) };
     await saveStep(edit.id, "first", { plans: [{ name: plan.name, lines: plan.lines }] });
-    await saveStep(edit.id, "plan", { lines, plans: [plan], notes: [], heard: heardOf(analysis.sentences) });
+    await saveStep(edit.id, "plan", { lines, plans: [plan], notes: [], heard: heardOf(analysis.sentences), ...(wholeNarration ? { wholeNarration: true } : {}) });
     return;
   }
   const route = aiFor(whoFor(job.actor!), "editor", "Editor script");

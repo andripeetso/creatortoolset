@@ -16,7 +16,7 @@ it("keeps the actual character clock and punctuation without inventing spaces", 
   const words = timed("今日は雨です。明日は晴れです。", 7);
   expect(words.length).toBeGreaterThan(2);
   expect(sentencesOf(words, "take", 1)).toMatchObject([
-    { text: "今日は雨です。", s: 0 }, { text: "明日は晴れです。", s: 2.7 },
+    { text: "今日は雨です。", s: 0 }, { text: "明日は晴れです。", s: 2.7, joined: true },
   ]);
   const chinese = timed("你好。再见！");
   expect(sentencesOf(chinese, "take", 1).map(s => s.text)).toEqual(["你好。", "再见！"]);

@@ -18,7 +18,7 @@ const { ensureLibrary } = await import("../library/access");
 const { registerLibrarySlot, resetLibrarySlots } = await import("../library/sources");
 const { saveMyKey } = await import("../my-keys");
 const { MAX_VOICE_CHARS } = await import("./voice");
-const { addMember, createWorkspace, setMemberWorkspaceRole, workspaceOf } = await import("../lib/workspaces");
+const { addMember, createWorkspace, pendingWorkspaceWrites, setMemberWorkspaceRole, workspaceOf } = await import("../lib/workspaces");
 const { findUser } = await import("../users");
 
 const cookies: Record<string, string> = {};
@@ -71,7 +71,8 @@ afterEach(() => {
   calls.length = 0;
   speech = () => new Response(new Uint8Array([0x49, 0x44, 0x33, Math.floor(Math.random() * 255), Math.floor(Math.random() * 255)]), { headers: { "content-type": "audio/mpeg" } });
 });
-afterAll(() => {
+afterAll(async () => {
+  await pendingWorkspaceWrites();
   vi.unstubAllGlobals();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -212,36 +213,47 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     }
   });
 
-  it("keeps a reused refrain twice, in script order, all the way into the first draft", async () => {
+  it.each([true, false])("keeps the entire documentary read through the first draft (reused recording: %s)", async (reuse) => {
     const { readEdit, readStep, readDraft } = await import("./store");
     const { analyzeStep, energyFile } = await import("./analyze");
     const { scriptStep } = await import("./script");
     const { draftStep } = await import("./timeline");
     const { saveAlignment } = await import("./voice-alignment");
-    const takes: string[] = [];
-    for (const [name, text] of [["Zulu", "First."], ["Alpha", "Again."], ["Bravo", "Next."]] as const) {
-      const { body } = await read<MadeVoice>(call("jordan", "POST", "/api/editor/voice", { text, name, voice: "Jordan", reuse: true }));
+    const sources: string[] = [];
+    const lines = ["We tried again. We tried again.", "Again.", "Next.", "Again."];
+    for (const [i, name] of ["Zulu", "Alpha", "Bravo", "Charlie"].entries()) {
+      if (reuse && i === 3) {
+        sources.push(sources[1]!);
+        continue;
+      }
+      const text = lines[i]!;
+      const { body } = await read<MadeVoice>(call("jordan", "POST", "/api/editor/voice", { text, name, voice: "Jordan" }));
       const id = body.versionId;
-      takes.push(id);
+      sources.push(id);
       libraryDb().prepare("UPDATE asset_versions SET probe = ?, state = 'ready' WHERE id = ?")
-        .run(JSON.stringify({ acodec: "mp3", duration: 1 }), id);
-      saveAlignment(id, [{ w: text, s: 0.1, e: 0.8 }]);
+        .run(JSON.stringify({ acodec: "mp3", duration: 3 }), id);
+      saveAlignment(id, text.split(" ").map((w, j) => ({ w, s: 0.5 + j * 0.3, e: 0.7 + j * 0.3 })));
       mkdirSync(path.dirname(energyFile(id)), { recursive: true });
-      writeFileSync(energyFile(id), new Float32Array(100).fill(0.2));
+      writeFileSync(energyFile(id), new Float32Array(300).fill(0.2));
     }
-    const sources = [...takes, takes[1]!];
     const result = await read<{ id: string }>(call("jordan", "POST", "/api/editor", {
-      sources, script: "First. Again. Next. Again.", versions: 1, targetS: 0, policy: { format: "documentary" },
+      sources, script: lines.join("\n\n"), versions: 1, targetS: 0, policy: { format: "documentary" },
     }));
     const edit = readEdit(result.body.id)!;
     expect(edit.sources).toEqual(sources);
     const ctx = { edit, job: { actor: "jordan" }, variant: "v1", signal: new AbortController().signal } as Parameters<typeof analyzeStep>[0];
     await analyzeStep(ctx);
-    expect(readStep(edit.id, "analysis")?.sentences.map(s => s.src)).toEqual(sources);
+    expect(readStep(edit.id, "analysis")?.sentences.map(s => s.src)).toEqual([sources[0], ...sources]);
     await scriptStep(ctx);
-    expect(readStep(edit.id, "plan")?.lines?.map(l => l.text)).toEqual(["First.", "Again.", "Next.", "Again."]);
+    expect(readStep(edit.id, "plan")?.lines.map(l => l.text)).toEqual(lines);
     await draftStep(ctx);
-    expect(readDraft(edit.id, "v1")?.timeline.tracks.V1.items.map(item => item.src)).toEqual(sources);
+    const timeline = readDraft(edit.id, "v1")!.timeline;
+    expect(timeline).toMatchObject({ width: 1920, height: 1080, fps: 30 });
+    const expected = sources.map((src, i) => ({ src, in: 0, rec: i * 90, len: 90 }));
+    expect(timeline.tracks.V1.items).toMatchObject(expected);
+    expect(timeline.tracks.A1.items).toMatchObject(expected);
+    await draftStep({ ...ctx, edit: { ...edit, size: { w: 1080, h: 1080 } } });
+    expect(readDraft(edit.id, "v1")?.timeline).toMatchObject({ width: 1080, height: 1080 });
   });
 
   it("uses supplied timings in automatic analysis even when a paid transcription key exists", async () => {
