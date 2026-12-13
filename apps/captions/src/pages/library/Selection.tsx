@@ -4,14 +4,11 @@ import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { isPickClick } from "@/components/browse/browse";
 import { Button } from "@/components/ui/button";
 import {
-  ContextMenu,
-  ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
   ContextMenuSub,
   ContextMenuSubContent,
   ContextMenuSubTrigger,
-  ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { promptDialog } from "@/lib/dialogs";
@@ -60,12 +57,14 @@ export function usePicks(at: string, order: string[]) {
 
 /**
  * A clip's card or row (ClipCards.tsx) made pickable: a modifier click picks it instead of opening it, a picked one is
- * ringed and ticked, right-click opens `menu`. Without `onPick` (a plug-in source's item) it is only the card.
+ * ringed and ticked. SpaceMenu uses the id for right-click and long press. Without `onPick` (a plug-in
+ * source's item) it is only the card.
  */
-export function ClipPick({ picked, onPick, menu, row, children }: { picked: boolean; onPick?: (range: boolean) => void; menu?: ReactNode; row?: boolean; children: ReactNode }) {
-  const body = (
+export function ClipPick({ id, picked, onPick, row, children }: { id?: string; picked: boolean; onPick?: (range: boolean) => void; row?: boolean; children: ReactNode }) {
+  return (
     <div
       data-keep-picked
+      data-clip-menu={onPick ? id : undefined}
       data-picked={picked || undefined}
       className="relative min-w-0"
       onMouseDown={(e) => onPick && isPickClick(e) && e.preventDefault()} // a pick never selects text
@@ -92,13 +91,6 @@ export function ClipPick({ picked, onPick, menu, row, children }: { picked: bool
         </>
       )}
     </div>
-  );
-  if (!menu) return body;
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{body}</ContextMenuTrigger>
-      <ContextMenuContent className="w-52">{menu}</ContextMenuContent>
-    </ContextMenu>
   );
 }
 

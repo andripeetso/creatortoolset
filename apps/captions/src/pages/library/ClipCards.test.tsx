@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SPRITE_FRAMES, type AssetCard } from "@contracts/library";
 import { renderToStaticMarkup } from "react-dom/server";
 import { clearDropPreviews, setDropPreview } from "@/lib/drop-thumbs";
 import { AssetRow, AssetTile, cardTransferState, fileLine, intoColumns, masonryColumns } from "./ClipCards";
-import { GalleryTile } from "./Gallery";
+import { GalleryGrid, GalleryTile } from "./Gallery";
 
 // A mouse across a video card's picture shows the clip there from its strip of frames; leaving shows the picture again.
 
@@ -130,6 +130,46 @@ describe("playback time in the gallery, grid and list", () => {
 
 describe("a photo with no picture", () => {
   const photo: AssetCard = { ...card, kind: "image", title: "Cartwheel.heic", durationS: undefined, thumbUrl: undefined, spriteUrl: undefined };
+  it("reserves the exact gallery shape after unmounting a distant photo and on its return", () => {
+    let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: typeof notify) { notify = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      const asset = { ...photo, width: 640, height: 960, thumbUrl: "/api/library/media/v1/thumb" };
+      act(() => root.render(<GalleryGrid assets={[asset]} tile={(a, ownShape) => <GalleryTile asset={a} ownShape={ownShape} onOpen={() => {}} />} />));
+      const tile = host.querySelector("button")!;
+      const slot = tile.parentElement!;
+      expect(slot.style.aspectRatio).toBe(tile.style.aspectRatio);
+      expect(slot.style.aspectRatio).toBeTruthy();
+      act(() => notify([{ target: slot, isIntersecting: false }]));
+      expect(slot.querySelector("img")).toBeNull();
+      expect(slot.style.aspectRatio).toBe(tile.style.aspectRatio);
+      expect(slot.style.height).toBe("");
+      act(() => notify([{ target: slot, isIntersecting: true }]));
+      expect(slot.querySelector("img")).not.toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows the fill again for a new version and keeps a failed picture out of view", () => {
+    show({ ...photo, thumbUrl: "/api/library/media/v1/thumb?v=1" });
+    const first = host.querySelector("img")!;
+    first.dispatchEvent(new Event("load"));
+    expect(first.hasAttribute("data-in")).toBe(true);
+    show({ ...photo, thumbUrl: "/api/library/media/v1/thumb?v=2" });
+    const second = host.querySelector("img")!;
+    expect(second.hasAttribute("data-in")).toBe(false);
+    expect(second.nextElementSibling?.getAttribute("aria-hidden")).toBe("true");
+    act(() => void second.dispatchEvent(new Event("error")));
+    expect(second.hasAttribute("data-in")).toBe(false);
+    expect(second.nextElementSibling?.querySelector("svg")).toBeTruthy();
+  });
+
   it("tries the server thumbnail once when a Mac cache read fails", () => {
     const url = "/api/library/media/v1/thumb";
     document.documentElement.dataset.macLocalThumbs = "1";

@@ -326,10 +326,10 @@ enum ProxyCache {
 
     /// An account's cache folder on a server; nil for a name that isn't a plain account name (api/users.ts USERNAME_RE,
     /// which its folder name, encodeURIComponent of it, leaves as it is).
-    static func folder(server: URL, account: String) -> URL? {
+    static func folder(server: URL, account: String, location: String? = DownloadLocation.path()) -> URL? {
         guard !account.isEmpty, account.count <= 100,
               account.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return nil }
-        return root(server: server).appendingPathComponent(account, isDirectory: true)
+        return root(server: server, location: location).appendingPathComponent(account, isDirectory: true)
     }
 
     /// The cache folder a page at `page` may play from: its server's, of the account last said signed in there.
@@ -337,6 +337,14 @@ enum ProxyCache {
         guard let page, page.scheme == "http" || page.scheme == "https" else { return nil }
         guard let account = lock.withLock({ accounts[key(page)] }) else { return nil }
         return folder(server: page, account: account)?.path
+    }
+
+    /// The same account key for Thumbs, even when the download disk is away. This is only hashed, never
+    /// opened. Checking mounted volumes for every picture would hold up a whole screen of cache hits.
+    static func thumbnailAccount(page: URL) -> String? {
+        guard page.scheme == "http" || page.scheme == "https",
+              let account = lock.withLock({ accounts[key(page)] }) else { return nil }
+        return folder(server: page, account: account, location: DownloadLocation.chosen())?.path
     }
 
     /// Whether `path` is in the proxy cache of `page`'s server (any account's folder): only such a refused file asks the
@@ -353,6 +361,11 @@ enum ProxyCache {
     /// window). One check at a time per server: the requests that come during it share its answer. Nil when signed out.
     static func allowed(page: URL?, site: @escaping () async -> Site) async -> String? {
         guard let page, page.scheme == "http" || page.scheme == "https" else { return nil }
+        await checkAccount(page: page, site: site)
+        return allowed(page: page)
+    }
+
+    static func checkAccount(page: URL, site: @escaping () async -> Site) async {
         let k = key(page)
         let check = lock.withLock {
             if let running = asking[k] { return running }
@@ -361,7 +374,6 @@ enum ProxyCache {
             return running
         }
         await check.value
-        return allowed(page: page)
     }
 
     /// The path of a version's proxy in `folder`, only when the media gate serves it from there (its real path inside the

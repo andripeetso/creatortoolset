@@ -616,6 +616,40 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     expect(bar()?.textContent).toContain("3 selected");
   });
 
+  it("reopens the gallery and later pages from this account's saved lists while the server refreshes", async () => {
+    const previous = useAuth.getState().me;
+    useAuth.setState({ me: { username: "tinygallery", role: "admin", off: [], cloud: false } });
+    vi.stubGlobal("IntersectionObserver", undefined); // advance the end marker by hand
+    localStorage.setItem("library:view", "gallery");
+    server.pageSize = 2;
+    const more = async (host: HTMLElement) => {
+      const button = [...host.querySelectorAll("button")].find((b) => b.textContent === "Load more")!;
+      await act(async () => button.click());
+      await settle();
+    };
+    try {
+      const first = await mount();
+      expect(server.asked[0]).toMatchObject({ limit: 200 });
+      await more(first);
+      expect(server.asked.at(-1)).toMatchObject({ limit: 200, cursor: "2" });
+      expect(cards(first)).toHaveLength(3);
+
+      let release!: () => void;
+      server.listing = new Promise((r) => (release = r));
+      server.items = [clip("one"), clip("two"), clip("updated")];
+      const reopened = await mount();
+      expect(cards(reopened)).toHaveLength(2);
+      await more(reopened);
+      expect(cards(reopened)[2]?.textContent).toContain("Tiny Acrobatics three");
+      await act(async () => release());
+      await settle();
+      expect(cards(reopened)).toHaveLength(3);
+      expect(cards(reopened)[2]?.textContent).toContain("Tiny Acrobatics updated");
+    } finally {
+      act(() => void useAuth.setState({ me: previous }));
+    }
+  });
+
   it("⌘A also picks the clips on pages not loaded yet, each once", async () => {
     server.items = ["one", "two", "three", "four", "five"].map((id) => clip(id));
     server.pageSize = 2;

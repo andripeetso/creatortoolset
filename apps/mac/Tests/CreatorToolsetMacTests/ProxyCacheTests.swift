@@ -103,6 +103,25 @@ final class ProxyCacheTests: XCTestCase {
         XCTAssertNil(ProxyCache.allowed(page: page))
     }
 
+    func testThumbnailKeysStayWithTheSignedInAccountWhileDownloadDiskIsAway() throws {
+        let page = URL(string: "https://studio.example.com/library")!
+        let disk = "/Volumes/\(UUID().uuidString)/downloads"
+        let old = DownloadLocation.chosen()
+        UserDefaults.standard.set(disk, forKey: DownloadLocation.key)
+        defer {
+            UserDefaults.standard.set(old, forKey: DownloadLocation.key)
+            ProxyCache.remember(nil, for: page)
+        }
+        ProxyCache.remember("tiny", for: page)
+        let key = try XCTUnwrap(ProxyCache.thumbnailAccount(page: page))
+        XCTAssertEqual(key, ProxyCache.workerDir(server: page).map { "\($0)/tiny" })
+        XCTAssertNotEqual(key, ProxyCache.allowed(page: page))
+        ProxyCache.remember("other", for: page)
+        XCTAssertNotEqual(key, ProxyCache.thumbnailAccount(page: page))
+        ProxyCache.remember(nil, for: page)
+        XCTAssertNil(ProxyCache.thumbnailAccount(page: page))
+    }
+
     /// A page that plays proxies before any places check (the editor on a fresh launch): its server is asked for the
     /// account on the first request, once for all the requests that come together, and signed out nothing is served.
     func testTheFirstProxyRequestAsksForTheAccountOnce() async throws {

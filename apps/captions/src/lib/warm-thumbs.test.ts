@@ -35,6 +35,15 @@ describe("warmThumbs", () => {
     expect(await warmThumbs("lib_c", { list: async () => pages.c2!, load })).toBe(1);
   });
 
+  it("keeps warming after a missing picture and retries the incomplete pass on the next visit", async () => {
+    const load = vi.fn(async () => {}).mockRejectedValueOnce(new Error("offline"));
+    expect(await warmThumbs("lib_retry", { list, load })).toBe(2);
+    expect(localStorage.getItem("ct-warm-thumbs:lib_retry")).toBeNull();
+    expect(await warmThumbs("lib_retry", { list, load })).toBe(2);
+    expect(await warmThumbs("lib_retry", { list, load })).toBe(0);
+    expect(load).toHaveBeenCalledTimes(4);
+  });
+
   it("within a day of a whole pass, warms only the newest page", async () => {
     localStorage.setItem("ct-warm-thumbs:lib_e", String(1_000_000));
     const seen: (string | undefined)[] = [];

@@ -3,7 +3,7 @@ import { Square } from "lucide-react";
 import { failedWords, LIBRARY_WORDS, type AssetCard } from "@contracts/library";
 import { useDropPreview } from "@/lib/drop-thumbs";
 import { cn } from "@/lib/utils";
-import { Near, ThumbImg } from "./Near";
+import { Near, ThumbImg, thumbFill } from "./Near";
 import { cardColumns } from "./views";
 import { stopQuickPlay, useQuickPlay } from "./quick-play";
 import { across, CardStateOverlay, Heard, cardTransferState, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
@@ -25,9 +25,24 @@ function GalleryCell({ asset: a, tile }: { asset: AssetCard; tile: (a: AssetCard
   const isWide = wide(a, drop?.aspect);
   return (
     // the tile's own shape (GalleryTile): a place not drawn yet is exactly as big as the tile it stands for
-    <Near className={cn("min-w-0", isWide && "col-span-2")} size={{ aspectRatio: isWide ? "3 / 2" : "3 / 4" }}>
+    <Near fixed className={cn("min-w-0", isWide && "col-span-2")} size={{ aspectRatio: isWide ? "3 / 2" : "3 / 4" }}>
       {() => tile(a, false)}
     </Near>
+  );
+}
+
+/** Fill the open gallery at the chosen density until the listing gives each tile its own shape. */
+export function GalleryFrame({ size }: { size?: number | null }) {
+  return (
+    <div
+      aria-hidden
+      className={cn("grid gap-3 overflow-hidden", size ? "" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4")}
+      style={{ ...(size ? cardColumns(Math.round(size * 0.45)) : {}), maxHeight: "100dvh" }}
+    >
+      {Array.from({ length: 96 }, (_, i) => (
+        <div key={i} className={cn("aspect-[3/4] rounded-md", thumbFill)} />
+      ))}
+    </div>
   );
 }
 
@@ -46,7 +61,7 @@ export function GalleryGrid({ assets, size, tile, lead }: { assets: readonly Ass
           {!photos && assets.map((a) => <GalleryCell key={a.id} asset={a} tile={tile} />)}
         </div>
       )}
-      {photos && <PhotoMasonry assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />}
+      {photos && <PhotoMasonry gallery assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />}
     </>
   );
 }
@@ -93,7 +108,7 @@ export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asse
         <ThumbImg
           src={a.thumbUrl}
           dim={a.state === "missing"}
-          className={cn("h-full w-full object-cover transition-[opacity,filter] duration-300", transferImgClass(transfer, true))}
+          className={cn("h-full w-full object-cover", transferImgClass(transfer, true))}
         />
       ) : drop?.thumb ? (
         <img

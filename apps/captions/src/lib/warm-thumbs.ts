@@ -33,12 +33,14 @@ function markFull(libraryId: string, at: number) {
   }
 }
 
-/** Loads one picture address and resolves when it has loaded or failed (the Mac app keeps it on the way). */
+/** Visible images take priority. A failed read must not mark the library complete for a day. */
 function loadPicture(src: string): Promise<void> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const img = new Image();
     img.decoding = "async";
-    img.onload = img.onerror = () => resolve();
+    img.fetchPriority = "low";
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error("Thumbnail unavailable"));
     img.src = src;
   });
 }
@@ -58,6 +60,7 @@ export async function warmThumbs(
   const now = o.now ?? Date.now();
   const whole = now - lastFull(libraryId) > FULL_EVERY_MS;
   let asked = 0;
+  let missed = false;
   try {
     let cursor: string | undefined;
     do {
@@ -66,12 +69,14 @@ export async function warmThumbs(
       const srcs = page.items.flatMap((a) => (a.thumbUrl ? [localThumb(a.thumbUrl)!] : [])).slice(0, MAX - asked);
       for (let i = 0; i < srcs.length; i += AT_ONCE) {
         const batch = srcs.slice(i, i + AT_ONCE);
-        await Promise.all(batch.map(load));
+        const results = await Promise.allSettled(batch.map(load));
+        if (results.some((result) => result.status === "rejected")) missed = true;
         asked += batch.length;
       }
       cursor = whole && asked < MAX ? page.next : undefined;
     } while (cursor);
-    if (whole) markFull(libraryId, now);
+    if (missed) warmed.delete(libraryId);
+    else if (whole) markFull(libraryId, now);
   } catch {
     warmed.delete(libraryId); // the next window or visit tries again
   }

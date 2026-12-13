@@ -47,8 +47,9 @@ import {
   retryClips,
   updateAsset,
 } from "@/lib/library";
-import { cachedUrls, putCached, readCached, useCachedLoad } from "@/lib/local-cache";
+import { cachedUrls, putCached, readCached, useCachedLoad, warmCached } from "@/lib/local-cache";
 import { warmPhoto } from "@/lib/photo-cache";
+import { currentWorkspace } from "@/lib/current-workspace";
 import { thisMacBridge } from "@/lib/thisMac";
 import { afterBlur, scanWatchNow, setAssetBlur } from "@/lib/library";
 import { canChange, useAuth, useMe } from "@/lib/auth";
@@ -83,7 +84,7 @@ import { anyFilter, withSaved } from "./library/Filters";
 import { canReveal } from "./library/clip";
 import type { LibraryFilters } from "@/lib/library";
 import { restoreFolder, setFolderRule, tabCounts, type TabCounts } from "./library/api";
-import { GalleryGrid, GalleryTile } from "./library/Gallery";
+import { GalleryFrame, GalleryGrid, GalleryTile } from "./library/Gallery";
 import { toggleQuickPlay } from "./library/quick-play";
 import { Near } from "./library/Near";
 import { DRAG, putBack, ROLL_LABEL, rollOfFolder, takeOut, takesRoll, type Roll } from "./library/moves";
@@ -177,12 +178,6 @@ export default function LibraryPage() {
 
   const library = libraries?.find((l) => l.id === libraryId) ?? libraries?.[0] ?? null;
   const libId = library?.id;
-  // every clip's thumbnail kept on this Mac ahead of time (the Mac app only), after the first screen has its own
-  useEffect(() => {
-    if (!libId) return;
-    const t = setTimeout(() => void warmThumbs(libId), 5000);
-    return () => clearTimeout(t);
-  }, [libId]);
   const [hiddenTabs, hideTab] = useHiddenTabs(libId);
   // this library's files on their way in (the queue is the whole app's)
   const hasUploads = useImportQueue((s) => s.items.some((u) => u.libraryId === libId));
@@ -278,12 +273,26 @@ export default function LibraryPage() {
     ...(locationUsesOffline && offline.versions.length ? { versions: offline.versions } : {}),
   };
   const pageKey = libId ? `/api/library/${libId}/assets?view=${encodeURIComponent(JSON.stringify(query))}` : null;
-  const first = useCachedLoad<AssetPage>(pageKey, () => listAssets(libId!, query), { own: true });
+  // A dense gallery can show more than the default 60 clips in one screen. Save a full page on
+  // this device and ask for the same size on scroll. Page size does not change the view's identity.
+  const listing = view === "gallery" ? { ...query, limit: 200 } : query;
+  const first = useCachedLoad<AssetPage>(pageKey, () => listAssets(libId!, listing), { own: true });
+  // Visible cards start their reads first. The background pass yields to idle time before each page.
+  const ready = !!first.data;
+  useEffect(() => {
+    if (libId && ready) void warmThumbs(libId);
+  }, [libId, ready]);
   const reload = () => void first.refresh().catch((e) => setError(message(e)));
-  const [more, setMore] = useState<{ key: string; items: AssetCard[]; next?: string } | null>(null);
-  const extra = more && more.key === pageKey ? more : null;
+  const workspace = currentWorkspace();
+  const viewKey = JSON.stringify([workspace, me?.username, pageKey]);
+  const [more, setMore] = useState<(AssetPage & { key: string; refreshing?: string }) | null>(null);
+  const extra = more && more.key === viewKey ? more : null;
   // another view: a page or Select all still loading for the last one is dropped
-  useEffect(() => void ++seq.current, [pageKey]);
+  useEffect(() => {
+    loading.current = null;
+    setMore(null);
+    return () => { ++seq.current; };
+  }, [viewKey]);
   const shownIds = new Set(first.data?.items.map((a) => a.id));
   // while a term is typed the grid is the search's own answer, best first: by words, by what is said, or by meaning. A
   // saved search with words runs that search, and a term typed in it narrows it
@@ -447,25 +456,44 @@ export default function LibraryPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipId, linkedLib, libId]);
 
-  // the next page as the end of the list nears (useEndOfList), one at a time
+  // When the end nears, draw the saved page immediately while refreshing it. Only advance the
+  // observer after that refresh, since new or removed clips can change the following cursor.
   const loadMore = () => {
-    if (!libId || !next || !pageKey || pickingAll === pageKey || loading.current === next) return;
+    if (!libId || !next || !pageKey || pickingAll === pageKey || extra?.refreshing || loading.current === next) return;
     const mine = ++seq.current;
     const cursor = next;
     loading.current = cursor;
-    listAssets(libId, { ...query, cursor })
+    const user = me?.username;
+    const key = `${pageKey}&cursor=${encodeURIComponent(cursor)}`;
+    const cached = readCached<AssetPage>(user, key);
+    const append = (page: AssetPage, refreshing?: string) => {
+      setMore((m) => {
+        const previous = m?.key === viewKey ? m : null;
+        // A local edit or Select all supersedes the provisional page.
+        if (cached && !refreshing && previous?.refreshing !== cursor) return m;
+        const before = previous?.refreshing === cursor ? previous.items.slice(0, extra?.items.length ?? 0) : previous?.items;
+        return { key: viewKey, items: [...(before ?? []), ...page.items], next: page.next, refreshing };
+      });
+    };
+    if (cached) append(cached, cursor);
+    const load = () => listAssets(libId, { ...listing, cursor });
+    const fresh = user ? warmCached(key, load).then(() => readCached<AssetPage>(user, key)) : load();
+    fresh
       .then((page) => {
-        if (mine !== seq.current) return;
-        setMore((m) => ({ key: pageKey, items: [...(m?.key === pageKey ? m.items : []), ...page.items], next: page.next }));
+        if (mine !== seq.current || workspace !== currentWorkspace()) return;
+        if (page) startTransition(() => append(page));
+        else if (cached) append(cached);
       })
       .catch((e) => {
-        if (mine === seq.current) setError(message(e));
+        if (mine !== seq.current) return;
+        if (cached) append(cached);
+        else setError(message(e));
       })
       .finally(() => {
-        if (loading.current === cursor) loading.current = null;
+        if (mine === seq.current) loading.current = null;
       });
   };
-  const endOfList = useEndOfList(loadMore, next);
+  const endOfList = useEndOfList(loadMore, extra?.refreshing ? undefined : next);
   const [pickingAll, setPickingAll] = useState<string | null>(null); // the view whose every clip is being read for Select all
 
 
@@ -623,7 +651,7 @@ export default function LibraryPage() {
   /** The cards the page holds, changed where they are: the first page and the pages loaded after it. */
   const changeCards = (fix: (all: AssetCard[]) => AssetCard[]) => {
     first.set((p) => p && { ...p, items: fix(p.items) });
-    setMore((m) => m && { ...m, items: fix(m.items) });
+    setMore((m) => m && { ...m, items: fix(m.items), refreshing: undefined });
   };
   // A restored blur can be an older version. Replace the file and thumbnail together,
   // including in search hits and saved views that can open before the detail arrives.
@@ -646,7 +674,7 @@ export default function LibraryPage() {
    *  page is by then) */
   const takeCards = (ids: string[]) => {
     const setFirst = first.set;
-    const key = pageKey;
+    const key = viewKey;
     const fromFirst = takeOut(first.data?.items ?? [], ids).taken;
     const fromMore = takeOut(extra?.items ?? [], ids).taken;
     changeCards((all) => all.filter((x) => !ids.includes(x.id)));
@@ -991,7 +1019,7 @@ export default function LibraryPage() {
 
   // several clips picked (./library/Selection.tsx): in this view only; a plug-in source's items are not picked
   const pickable = shown.filter((a) => !a.id.startsWith("ext_"));
-  const picks = usePicks(`${pageKey}|${words}`, pickable.map((a) => a.id));
+  const picks = usePicks(`${viewKey}|${words}`, pickable.map((a) => a.id));
   const pickedCards = pickable.filter((a) => picks.picked.has(a.id));
   /** what a clip's menu or drag acts on: every picked clip when it is one of them */
   const carried = (a: AssetCard) => (picks.picked.has(a.id) && pickedCards.length > 1 ? pickedCards : [a]);
@@ -1004,6 +1032,8 @@ export default function LibraryPage() {
     if (!libId || !pageKey || !next) return picks.set(pickable.map((a) => a.id));
     if (pickingAll === pageKey) return;
     const mine = ++seq.current; // a page loadMore has on its way is dropped: these pages include it
+    loading.current = null;
+    setMore((m) => m?.refreshing ? { ...m, refreshing: undefined } : m);
     const key = pageKey;
     const before = pickedNow.current;
     setPickingAll(key);
@@ -1011,7 +1041,7 @@ export default function LibraryPage() {
       const got = await listAllAssets(libId, { ...query, cursor: next });
       if (mine !== seq.current) return;
       // added to the list as it is by now, so a clip trashed or moved meanwhile stays off it
-      setMore((m) => ({ key, items: [...(m?.key === key ? m.items : []), ...got], next: undefined }));
+      setMore((m) => ({ key: viewKey, items: [...(m?.key === viewKey ? m.items : []), ...got], next: undefined }));
       // Escape, a click or a move meanwhile is the newer choice: the pages stay loaded, the picks as the person left them
       if (pickedNow.current === before) picks.set([...pickable, ...got].map((a) => a.id).filter((id) => !id.startsWith("ext_")));
     } catch (e) {
@@ -1115,8 +1145,9 @@ export default function LibraryPage() {
   // a sound plays in place on a click (quick-play.ts); a plug-in source's item has no file here to play (openClip)
   const playOf = (a: AssetCard) => (a.kind === "audio" && !a.review && !a.id.startsWith("ext_") ? () => void toggleQuickPlay(a, serverHas) : undefined);
   const destinations = moveOptions(collections, into);
-  const menuFor = (a: AssetCard) =>
-    a.id.startsWith("ext_") ? undefined : (
+  const menuFor = (id: string) => {
+    const a = pickable.find((a) => a.id === id);
+    return a && (
       <ClipMenu
         inTrash={trash}
         readOnly={readOnly}
@@ -1148,6 +1179,7 @@ export default function LibraryPage() {
         }
       />
     );
+  };
   const pickOf = (a: AssetCard) => (a.id.startsWith("ext_") ? undefined : (range: boolean) => picks.pick(a.id, range));
 
   // the Upload button's handler: the page's button, its right-click menu and the first screen's second way all call it
@@ -1242,10 +1274,12 @@ export default function LibraryPage() {
   // the folders above the clips, where the clips are not in the same grid (the Gallery, photos)
   const folderCards = shownFolders.length > 0 && <FolderGrid size="small" columns={columns}>{shownFolders.map((c) => <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />)}</FolderGrid>;
   const tile = (a: AssetCard) => (
-    <ClipPick key={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
+    <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
       <AssetTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={kind === "image"} />
     </ClipPick>
   );
+
+  const frame = view === "list" ? <RowFrame /> : view === "gallery" ? <GalleryFrame size={cardSize} /> : <TileFrame columns={columns} />;
 
   if (needsSetup)
     return (
@@ -1298,7 +1332,7 @@ export default function LibraryPage() {
               )}
             </div>
           )}
-          {libraries === null && !error && <TileFrame />}
+          {libraries === null && !error && frame}
 
           {libraries?.length === 0 && (
             <div className="flex flex-col items-center gap-3 py-16 text-center">
@@ -1452,6 +1486,7 @@ export default function LibraryPage() {
               {instagramAdd && <InstagramAdd open={instagramOpen} onOpenChange={setInstagramOpen} />}
               <SpaceMenu
                 className="flex flex-1 flex-col gap-4"
+                clipMenu={menuFor}
                 items={
                   mayAdd && (
                     <>
@@ -1538,7 +1573,7 @@ export default function LibraryPage() {
                 {said.length > 0 && <FoundInClips hits={said} words={words} onOpen={(h) => openClip(h.asset, h.seconds)} />}
 
                 {(searching ? !found : !first.data) || settling ? (
-                  view === "list" ? <RowFrame /> : <TileFrame columns={columns} />
+                  frame
                 ) : shown.length > 0 || shownFolders.length > 0 || pending ? (
                   view === "list" ? (
                     <div className="flex flex-col gap-1.5" style={LIST_CONTAINER}>
@@ -1552,7 +1587,7 @@ export default function LibraryPage() {
                       {shown.map((a) => (
                         <Near key={a.id} same="row">
                           {() => (
-                            <ClipPick row picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
+                            <ClipPick row id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
                               <AssetRow asset={a} onOpen={() => openClip(a)} drag={dragOf(a)} />
                             </ClipPick>
                           )}
@@ -1567,7 +1602,7 @@ export default function LibraryPage() {
                       lead={placeholders}
                       size={cardSize}
                       tile={(a, ownShape) => (
-                        <ClipPick key={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
+                        <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
                           <GalleryTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={ownShape} />
                         </ClipPick>
                       )}
@@ -1614,9 +1649,12 @@ export default function LibraryPage() {
 
                 {next &&
                   (watchesEnd() ? (
-                    <div ref={endOfList} aria-hidden className="h-px" />
+                    <>
+                      <div ref={endOfList} aria-hidden className="h-px" />
+                      {view === "gallery" && <GalleryFrame size={cardSize} />}
+                    </>
                   ) : (
-                    <Button variant="outline" className="self-center" onClick={loadMore}>
+                    <Button variant="outline" className="self-center" disabled={!!extra?.refreshing} onClick={loadMore}>
                       Load more
                     </Button>
                   ))}

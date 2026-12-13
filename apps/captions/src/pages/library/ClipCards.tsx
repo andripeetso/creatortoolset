@@ -244,7 +244,7 @@ export function AssetTile({ asset: a, onOpen, onPlay, drag, ownShape = false }: 
             src={a.thumbUrl}
             dim={a.state === "missing"}
             style={ownShape ? { aspectRatio: `auto ${shape}` } : undefined}
-            className={cn(ownShape ? "block h-auto w-full" : "h-full w-full object-cover", "transition-[opacity,filter] duration-300", transferImgClass(transfer, true))}
+            className={cn(ownShape ? "block h-auto w-full" : "h-full w-full object-cover", transferImgClass(transfer, true))}
           />
         ) : drop?.thumb ? (
           <img
@@ -399,10 +399,10 @@ export const masonryColumns = (width: number, size: number) => Math.max(2, Math.
 
 /** Photos in their own proportions, in columns: the cards view when only images are shown (LibraryPage.tsx).
  *  `size`: the card size slider's column width (views.tsx); none, the screen width's own count. */
-export function PhotoMasonry({ assets, tile, size }: { assets: readonly AssetCard[]; tile: (a: AssetCard) => ReactNode; size?: number | null }) {
+export function PhotoMasonry({ assets, tile, size, gallery }: { gallery?: boolean; assets: readonly AssetCard[]; tile: (a: AssetCard) => ReactNode; size?: number | null }) {
   const byScreen = useSyncExternalStore(onColumns, columnCount, () => 2);
   const box = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
+  const [width, setWidth] = useState<number | null>(null);
   const sized = !!size; // the slider moving changes the count, not the width: no new watcher per step
   // measured before the first paint, so the photos never draw in the window's count and then jump to the slider's
   useLayoutEffect(() => {
@@ -415,15 +415,18 @@ export function PhotoMasonry({ assets, tile, size }: { assets: readonly AssetCar
     return () => ro.disconnect();
   }, [sized]);
   const cols = size && width ? masonryColumns(width, size) : byScreen;
-  // the name under each picture counts as a fifth of a width
-  const tall = (a: AssetCard) => (a.width && a.height ? a.height / a.width : 0.75) + 0.2;
-  const columns = intoColumns(assets, cols, tall);
+  // The gallery has no caption below the photo. Count the actual gap when choosing the
+  // shortest column, but keep the placeholder exactly the same shape as the picture.
+  const ratio = (a: AssetCard) => (a.height || 3) / (a.width || 4);
+  const spacing = gallery ? (size && width ? 12 / Math.max(1, (width + 12) / cols - 12) : 0) : 0.2;
+  const tall = (a: AssetCard) => ratio(a) + spacing;
+  const columns = sized && width === null ? [] : intoColumns(assets, cols, tall);
   return (
     <div ref={box} className="flex items-start gap-3">
       {columns.map((c, i) => (
         <div key={i} className="flex min-w-0 flex-1 flex-col gap-3">
           {c.map((a) => (
-            <Near key={a.id} size={{ aspectRatio: String(1 / tall(a)) }}>
+            <Near key={a.id} fixed={gallery} size={{ aspectRatio: gallery ? `${a.width || 4} / ${a.height || 3}` : String(1 / tall(a)) }}>
               {() => tile(a)}
             </Near>
           ))}

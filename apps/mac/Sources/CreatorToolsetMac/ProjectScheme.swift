@@ -46,23 +46,28 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     private static let chunk: Int64 = 4 << 20
     /// Delay between 4 MB pieces after `burstBytes` (~200 MB/s sustained, yielding ioQueue + main runloop so `stop` cancels seeks fast).
     private var _paceDelay: TimeInterval = 0.02
+    private let paceLock = NSLock()
     var paceDelay: TimeInterval {
-        get { liveLock.withLock { _paceDelay } }
-        set { liveLock.withLock { _paceDelay = newValue } }
+        get { paceLock.withLock { _paceDelay } }
+        set { paceLock.withLock { _paceDelay = newValue } }
     }
 
     private let root: @MainActor () -> URL
     /// the folders the page may play from: its server's, for the clip's workspace (`?ws=` on the media URL; none: any)
     private let granted: @MainActor (_ page: URL?, _ workspace: String?) -> [String]
-    /// Tasks still being answered. Holding them keeps their ids unique until they end; `stop` removes one. Read and
-    /// written on the main thread only (not private: the tests stand in for WebKit).
-    var live: [ObjectIdentifier: WKURLSchemeTask] = [:] {
-        didSet { liveLock.withLock { liveIds = Set(live.keys) } }
+    /// Starting and finishing a screen of thumbnails must not rebuild the set of all outstanding tasks
+    /// for each image. Only the main thread changes the table or calls WebKit. Workers check membership.
+    final class LiveTasks {
+        private let lock = NSLock()
+        private var tasks: [ObjectIdentifier: WKURLSchemeTask] = [:]
+        subscript(id: ObjectIdentifier) -> WKURLSchemeTask? {
+            get { lock.withLock { tasks[id] } }
+            set { lock.withLock { tasks[id] = newValue } }
+        }
+        var isEmpty: Bool { lock.withLock { tasks.isEmpty } }
+        func contains(_ id: ObjectIdentifier) -> Bool { lock.withLock { tasks[id] != nil } }
     }
-    /// Lock-protected mirror of `live`'s keys so background readers stop before opening files, reading chunks, or
-    /// hopping to the main thread once WebKit cancels a task (never held across I/O or WebKit calls).
-    private let liveLock = NSLock()
-    private var liveIds: Set<ObjectIdentifier> = []
+    let live = LiveTasks()
     /// Bounded worker queue for local file reads so rapid seeks / speed changes cannot flood GCD's global pool.
     private let ioQueue: OperationQueue = {
         let q = OperationQueue()
@@ -73,8 +78,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     }()
 
     private func isLive(_ task: WKURLSchemeTask) -> Bool {
-        let key = ObjectIdentifier(task)
-        return liveLock.withLock { liveIds.contains(key) }
+        live.contains(ObjectIdentifier(task))
     }
 
     /// A file the gate let through, kept for up to `gateKept` seconds (safety TTL) by the page's server, the workspace
@@ -258,12 +262,16 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         let jar: @MainActor () async -> [HTTPCookie] = {
             cookies(for: origin, in: await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } })
         }
-        Task { @MainActor in
-            var account = ProxyCache.allowed(page: page)
-            if account == nil { account = await ProxyCache.allowed(page: page) { Site(base: origin, cookies: await jar()) } }
-            DispatchQueue.global(qos: .userInitiated).async {
+        let read = { (account: String?) in
+            self.ioQueue.addOperation {
+                guard self.isLive(task) else { return }
                 self.thumb(url, target: target, origin: origin, cookies: jar, account: account, task: task)
             }
+        }
+        if let account = ProxyCache.thumbnailAccount(page: page) { return read(account) }
+        Task { @MainActor in
+            await ProxyCache.checkAccount(page: page) { Site(base: origin, cookies: await jar()) }
+            read(ProxyCache.thumbnailAccount(page: page))
         }
     }
 
@@ -278,11 +286,11 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
             do {
                 let (status, data, cacheControl) = try await ThumbCache.fetch(origin: origin, target: target, cookies: await cookies())
                 DispatchQueue.global(qos: .userInitiated).async {
+                    self.answer(url, status, data, task)
                     if ThumbCache.keeps(target: target, status: status, cacheControl: cacheControl), let file {
                         try? ThumbCache.write(data, to: file)
                         ThumbCache.pruneIfDue(ThumbCache.dir)
                     }
-                    self.answer(url, status, data, task)
                 }
             } catch {
                 DispatchQueue.global(qos: .userInitiated).async { self.deliver(task, last: true) { $0.didFailWithError(error) } }

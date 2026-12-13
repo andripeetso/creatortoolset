@@ -1620,6 +1620,12 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         picks = PanelPicks()
         (webView as? AppWebView)?.wheelPageChanged()
+        // Start the first thumbnail's account check while the page loads. A picture arriving before
+        // the answer joins this same check and still needs the signed-in account to read from disk.
+        if let page = webView.url, isSite(page, base), ProxyCache.thumbnailAccount(page: page) == nil {
+            let server = base
+            Task { await ProxyCache.checkAccount(page: page) { await self.client(for: server) } }
+        }
         MicTest.stop(notify: false)
         dropExports()   // a new page (reload, another server): the old page's export went with it
     }
