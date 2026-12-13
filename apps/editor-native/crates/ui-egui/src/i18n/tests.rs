@@ -322,6 +322,9 @@ fn settings_rows(list: &[filmcraft_engine::settings::Row], out: &mut Vec<String>
 /// schemas from the engine and the other crates, and the UI's own enums.
 fn dynamic_names() -> Vec<String> {
     let mut out = Vec::new();
+    for name in ["Shots", "Details", "Sound", "Browse", "Layout", "Design", "Change layout", "Design on this frame", "Open Captions"] {
+        push(&mut out, name);
+    }
     for c in filmcraft_engine::settings::categories() {
         push(&mut out, c.title);
         settings_rows(c.rows, &mut out);

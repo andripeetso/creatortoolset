@@ -258,8 +258,10 @@ fn draw_tools(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens,
             return paint_pill_button(app, ui, t, rx, cy, &spec);
         }
         let compact = rect.width() < 780.0;
-        let galley = ui.painter().layout_no_wrap(label.to_owned(), Tokens::semibold(12.0), t.text);
-        let width = if compact { 30.0 } else { galley.size().x + 40.0 };
+        let label = crate::i18n::t(label);
+        let tip = crate::i18n::t(tip);
+        let galley = (!compact).then(|| ui.painter().layout_no_wrap(label.to_owned(), Tokens::semibold(12.0), t.text));
+        let width = galley.as_ref().map_or(30.0, |g| g.size().x + 40.0);
         let r = Rect::from_min_size(pos2(*rx - width, cy - 13.0), vec2(width, 26.0));
         *rx = r.left() - 6.0;
         let resp = ui.interact(r, egui::Id::unique(("creator-bar-btn", id)), Sense::click()).on_hover_text(tip);
@@ -277,13 +279,13 @@ fn draw_tools(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens,
         p.rect_stroke(r, 6.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
         let center = pos2(r.left() + if compact { 15.0 } else { 16.0 }, cy);
         icons::paint(p, Rect::from_center_size(center, vec2(16.0, 16.0)), icon, if resp.hovered() { t.hot_text } else { t.icon });
-        if !compact {
+        if let Some(galley) = galley {
             p.galley(pos2(r.left() + 29.0, cy - galley.size().y / 2.0), galley, t.text);
         }
         resp
     };
-    let ws_label = if app.creator.embedded { "Layout".to_owned() } else { format!("{} ▾", app.ui.workspace) };
-    let workspace = tool(app, "workspace", &ws_label, Icon::Workspaces, "Change layout");
+    let ws_label = if app.creator.embedded { "Layout" } else { &format!("{} ▾", app.ui.workspace) };
+    let workspace = tool(app, "workspace", ws_label, Icon::Workspaces, "Change layout");
     if tool(app, "design", "Design", Icon::Pen, "Design on this frame").clicked() {
         let fps = app.creator.base_edj.as_ref().map(|e| e.fps()).unwrap_or(30.0);
         let frame = creator::current_playhead_frame(&app.session, fps);

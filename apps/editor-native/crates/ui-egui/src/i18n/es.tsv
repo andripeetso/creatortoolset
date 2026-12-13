@@ -3763,3 +3763,14 @@
 	Creator Toolset	Creator Toolset
 	Media Library	Biblioteca de medios
 	Shot Picker	Selector de tomas
+
+# Embedded editor
+	Menu	Menú
+	Shots	Tomas
+	Details	Detalles
+	Sound	Sonido
+	Layout	Distribución
+	Design	Diseño
+	Change layout	Cambiar distribución
+	Design on this frame	Diseñar sobre este fotograma
+	Open Captions	Abrir subtítulos

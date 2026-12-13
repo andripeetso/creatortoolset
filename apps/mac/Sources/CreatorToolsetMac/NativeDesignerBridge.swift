@@ -258,6 +258,11 @@ final class NativeDesignerBridge {
             if scope == activeScope, webView?.editorView === view { webView?.editorViewport = viewport }
             return ["ok": true]
         }
+        // The page has already left. Release its slot before waiting for a save so a
+        // returning Editor can show its draft. The document still closes in queue order.
+        if case .close = ask, let scope, scope == activeScope, let view, webView?.editorView === view {
+            webView?.editorOpen = false
+        }
         await acquire()
         defer { release() }
         if case .open(let designId, let rect, let script, let fonts) = ask {

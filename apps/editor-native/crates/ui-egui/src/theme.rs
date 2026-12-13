@@ -549,7 +549,7 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.override_text_color = Some(t.text);
     v.selection.bg_fill = t.accent;
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    v.hyperlink_color = t.accent;
+    v.hyperlink_color = t.hot_text;
     v.window_stroke = Stroke::new(1.0, t.field_border);
     v.window_corner_radius = egui::CornerRadius::same(6);
     v.menu_corner_radius = egui::CornerRadius::same(6);
@@ -615,6 +615,7 @@ mod tests {
             for tint in [[0, 0, 0], [255, 255, 255], [255, 255, 0], [219, 39, 119], [124, 58, 237]] {
                 let t = base.embedded(Some(tint), false);
                 assert!(craft_theme::contrast_ratio(t.timecode.into(), t.tl_ruler_bg.into()) >= 4.5);
+                assert!(craft_theme::contrast_ratio(t.hot_text.into(), t.hover.into()) >= 4.5);
                 assert!(craft_theme::contrast_ratio(Color32::from_gray(235).into(), t.track_target.into()) >= 4.5);
                 assert_eq!((t.monitor_bg, t.meter_bg, t.render_red), (base.monitor_bg, base.meter_bg, base.render_red));
             }

@@ -38,7 +38,15 @@ fn embedded_editor_keeps_its_tools_in_both_appearances() {
     d.frames(3);
     let [x, _, w, _] = d.element("menu.compact").unwrap();
     assert!(x + w <= d.element("creator_bar.captions").unwrap()[0]);
+    let [left, top, width, height] = d.element("panel.CreatorLibrary").unwrap();
+    for id in ["creator_library.search", "creator_library.search_btn", "creator_library.view"] {
+        let [x, y, w, h] = d.element(id).unwrap();
+        assert!(x >= left && x + w <= left + width && y >= top && y + h <= top + height, "{id} is clipped");
+    }
     d.snapshot("embedded-compact", None);
+    let grid = d.harness.state().creator.library_grid;
+    d.click_settle("creator_library.view", 3);
+    assert_ne!(d.harness.state().creator.library_grid, grid);
     d.click_settle("creator_bar.workspace", 3);
     assert!(d.has("creator_bar.ws.Editing"));
 }

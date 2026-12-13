@@ -1,17 +1,20 @@
 use super::{FilmcraftApp, ThemeKind, Tokens, dock, i18n, state, theme};
 
 impl FilmcraftApp {
+    /// Both the live editor and the Preferences previews use the host's palette.
+    pub(crate) fn appearance_tokens(&self, k: ThemeKind, highlight: Option<[u8; 3]>, contrast: bool) -> Tokens {
+        let base = Tokens::for_kind(k);
+        if self.creator.embedded { base.embedded(highlight, contrast) } else { base.with_appearance(highlight, contrast) }
+    }
+
     /// Show theme `k` with the Settings ▸ Appearance highlight colour and contrast.
     pub fn set_theme(&mut self, ctx: &egui::Context, k: ThemeKind) {
         let a = &self.session.prefs.appearance;
         let highlight = filmcraft_engine::settings::parse_hex(&a.highlight_color);
-        self.tokens = if self.creator.embedded {
-            let tokens = Tokens::for_kind(k).embedded(highlight, a.accessible_contrast);
-            self.creator.dock_theme = tokens.dock_theme();
-            tokens
-        } else {
-            Tokens::for_kind(k).with_appearance(highlight, a.accessible_contrast)
-        };
+        self.tokens = self.appearance_tokens(k, highlight, a.accessible_contrast);
+        if self.creator.embedded {
+            self.creator.dock_theme = self.tokens.dock_theme();
+        }
         theme::apply_visuals(ctx, &self.tokens);
         self.apply_tooltips(ctx);
         self.ui.dark = k != ThemeKind::Light;

@@ -36,6 +36,9 @@ const LABEL_W: f32 = 250.0;
 pub struct SettingsDraft {
     pub page: String,
     pub values: Value,
+    /// Only commit changes made in this dialog. The host can change Appearance while it is open.
+    #[serde(skip)]
+    original: Option<Value>,
     /// Result of the last button (Delete… media cache) or an error from OK.
     #[serde(default)]
     pub message: String,
@@ -56,7 +59,8 @@ pub struct SettingsDraft {
 /// Open the dialog on a category page.
 pub fn open(app: &mut FilmcraftApp, page: &str) -> Result<Value, String> {
     let cat = settings::category(page).ok_or_else(|| format!("unknown settings category `{page}`"))?;
-    app.ui.settings = Some(SettingsDraft { page: cat.id.into(), values: app.session.prefs.to_value(), ..Default::default() });
+    let values = app.session.prefs.to_value();
+    app.ui.settings = Some(SettingsDraft { page: cat.id.into(), original: Some(values.clone()), values, ..Default::default() });
     app.dialog = Some(Dialog::Preferences);
     Ok(json!({"dialog": "settings", "page": cat.id}))
 }
@@ -247,7 +251,7 @@ fn theme_card(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, key: &
     let shown = opts.iter().find(|(v, _)| *v == current).or(opts.first()).map_or("darkest", |(v, _)| v);
     let highlight = settings::parse_hex(&choice_text(get(&d.values, "appearance.highlightColor")));
     let contrast = get(&d.values, "appearance.accessibleContrast").as_bool().unwrap_or(false);
-    let look = Tokens::for_kind(crate::theme::ThemeKind::from_pref(shown)).with_appearance(highlight, contrast);
+    let look = app.appearance_tokens(crate::theme::ThemeKind::from_pref(shown), highlight, contrast);
     let r = Frame::new()
         .fill(t.field_bg)
         .stroke(Stroke::new(1.0, if active { t.accent } else { t.field_border }))
@@ -259,7 +263,7 @@ fn theme_card(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, key: &
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(crate::i18n::t(title)).size(12.5).strong());
                     if active {
-                        ui.label(RichText::new(tl!("Active")).size(11.0).color(t.accent));
+                        ui.label(RichText::new(tl!("Active")).size(11.0).color(t.hot_text));
                     }
                 });
                 ui.add_space(4.0);
@@ -949,7 +953,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
     });
     if apply {
         let mut changes = Map::new();
-        diff("", &app.session.prefs.to_value(), &d.values, &mut changes);
+        let original = d.original.get_or_insert_with(|| app.session.prefs.to_value());
+        diff("", original, &d.values, &mut changes);
         match if changes.is_empty() { Ok(Value::Null) } else { app.session.execute("prefs.set", json!({ "values": changes })) } {
             Ok(_) => {
                 close = true;

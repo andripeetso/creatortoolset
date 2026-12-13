@@ -238,12 +238,11 @@ fn hot_number_display(ui: &mut Ui, id: egui::Id, value: f64, options: HotNumberO
     let text = format!("{value:.decimals$}{suffix}");
     let galley = ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(4.0, 4.0), Sense::click_and_drag());
-    let col = if resp.hovered() || resp.dragged() { t.accent_hover } else { t.hot_text };
-    ui.painter().galley_with_override_text_color(rect.min + vec2(2.0, 2.0), galley, col);
+    ui.painter().galley(rect.min + vec2(2.0, 2.0), galley, t.hot_text);
     if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         let y = rect.max.y - 1.0;
-        ui.painter().line_segment([pos2(rect.min.x + 2.0, y), pos2(rect.max.x - 2.0, y)], Stroke::new(1.0, col.gamma_multiply(0.6)));
+        ui.painter().line_segment([pos2(rect.min.x + 2.0, y), pos2(rect.max.x - 2.0, y)], Stroke::new(1.0, t.hot_text.gamma_multiply(0.6)));
     }
     let mut out = None;
     if resp.dragged() {
@@ -656,6 +655,34 @@ pub fn tabular_label(ui: &mut egui::Ui, text: &str, font: &egui::FontId, color: 
 mod tests {
     use super::*;
     use crate::theme::ThemeKind;
+
+    #[test]
+    fn hovered_number_keeps_readable_text_with_a_black_accent() {
+        let ctx = egui::Context::default();
+        let t = Tokens::for_kind(ThemeKind::Dark).embedded(Some([0, 0, 0]), false);
+        let mut center = egui::Pos2::ZERO;
+        for hover in [false, true] {
+            let mut input = egui::RawInput::default();
+            if hover {
+                input.events.push(egui::Event::PointerMoved(center));
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                let (r, _) = hot_number_display(ui, egui::Id::unique("gain"), 12.0, HotNumberOptions::new(1.0, (0.0, 20.0), 0, "", &t));
+                center = r.rect.center();
+                assert_eq!(r.hovered(), hover);
+            });
+            output.textures_delta.clear();
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) => Some(text),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(text.override_text_color.unwrap_or(text.galley.job.sections[0].format.color), t.hot_text);
+        }
+    }
 
     /// The vertical centres of the text shapes `search_field` draws, for a field 22 points tall
     /// drawn at the top of the Ui (its centre is at y = 11).

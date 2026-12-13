@@ -429,15 +429,17 @@ final class NativeEditorBridge {
 
     var currentPort: UInt16? { controlPort }
 
-    /// Test helper: attaches the bridge to a mock loopback RPC server without making the editor.
+    /// Attach a test control server and, for windowless integration tests, its view.
     func attachForTesting(
         port: UInt16,
         token: String,
         editId: String? = nil,
         draftName: String? = nil,
         libraryId: String? = nil,
-        serverBase: URL? = nil
+        serverBase: URL? = nil,
+        view: EmbeddedEditorView? = nil
     ) {
+        if let view { bindEditor(view) }
         self.controlPort = port
         self.controlToken = token
         self.activeEditId = editId
@@ -535,8 +537,9 @@ final class NativeEditorBridge {
         case .status:
             return statusReply()
         case .appearance(let look):
+            // On return from Designer the draft's appearance arrives before its first visible viewport.
             guard look.editId == activeEditId, look.draftName == activeDraftName,
-                  let webView, let editorView, webView.editorView === editorView else { return ["ok": false] }
+                  let webView, let editorView else { return ["ok": false] }
             editorView.followAppearance(of: webView, system: look.system, accent: look.accent)
             return ["ok": true]
         case .open(let editId, let draftName, _, let bundle, let rect):
@@ -545,7 +548,17 @@ final class NativeEditorBridge {
             webView?.editorViewport = rect   // in place before it is shown
             return await openSession(editId: editId, draftName: draftName, providedBundle: bundle)
         case .viewport(let viewport):
-            webView?.editorViewport = viewport
+            guard let webView, let editorView else { return ["ok": false] }
+            if webView.editorView !== editorView {
+                // Resuming the same draft bypasses openSession to keep unsaved edits. Only a
+                // visible slot can reclaim the view, and never over a still-visible Designer.
+                guard viewport.visible, activeEditId != nil, !webView.editorOpen || !webView.editorViewport.visible else {
+                    return ["ok": false]
+                }
+                webView.editorView = editorView
+                webView.editorOpen = true
+            }
+            webView.editorViewport = viewport
             return ["ok": true]
         case .focus:
             return focusEditor()
@@ -1174,16 +1187,20 @@ final class NativeEditorBridge {
             webView?.editorView = nil
             throw error
         }
+        bindEditor(view)
+        controlPort = port
+        controlToken = token
+        AppLog.write("[native-editor] started in the window, control server on 127.0.0.1:\(port)")
+        return (port, token)
+    }
+
+    private func bindEditor(_ view: EmbeddedEditorView) {
         editorView = view
         view.onThemeChoice = { [weak self] choice in
             guard let self, let id = self.activeEditId, let draft = self.activeDraftName,
                   self.webView?.editorView === self.editorView else { return }
             self.emitEvent(["type": "theme", "editId": id, "draftName": draft, "choice": choice])
         }
-        controlPort = port
-        controlToken = token
-        AppLog.write("[native-editor] started in the window, control server on 127.0.0.1:\(port)")
-        return (port, token)
     }
 
     private func clearSessionState() {

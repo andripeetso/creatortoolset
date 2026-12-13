@@ -317,7 +317,25 @@ final class NativeDesignerBridgeTests: XCTestCase {
         try await setAppearance(dark: true)
         await bridge.pollOnce()
         XCTAssertFalse(bridge.isDirty)
-        await bridge.close()
+
+        _ = try await ask("close", scope: "previous")
+        XCTAssertTrue(web.editorOpen)
+        // Hold the document queue while the page leaves. The view must be free immediately.
+        let busy = expectation(description: "Reload entered the document queue")
+        var resume: CheckedContinuation<Void, Never>?
+        bridge.getSite = {
+            await withCheckedContinuation { resume = $0; busy.fulfill() }
+            return Site(base: fake.url, cookies: [])
+        }
+        let reload = Task { try await ask("reload") }
+        await fulfillment(of: [busy], timeout: 5)
+        let close = Task { try await ask("close") }
+        let released = expectation(for: NSPredicate { _, _ in web.editorOpen == false }, evaluatedWith: nil)
+        await fulfillment(of: [released], timeout: 5)
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        resume?.resume()
+        _ = try await reload.value
+        _ = try await close.value
     }
 
     @MainActor

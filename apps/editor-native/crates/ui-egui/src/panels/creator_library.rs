@@ -71,8 +71,11 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
     let mut trigger = None;
     let now = app.now();
 
-    ui.horizontal(|ui| {
-        let edit_w = (ui.available_width() - 2.0 * (26.0 + ui.spacing().item_spacing.x)).max(48.0);
+    ui.horizontal_wrapped(|ui| {
+        let width = ui.available_width();
+        let remaining = width - 2.0 * (26.0 + ui.spacing().item_spacing.x);
+        // In a narrow dock, keep both buttons together on a second row.
+        let edit_w = if remaining < 48.0 { width } else { remaining };
         let resp = ui.add_sized(
             vec2(edit_w, 24.0),
             egui::TextEdit::singleline(&mut app.creator.library_query).id_salt("creator-library-search").hint_text("Search media library…").text_color(t.text),

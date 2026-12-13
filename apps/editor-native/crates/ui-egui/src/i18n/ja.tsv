@@ -3768,3 +3768,14 @@
 	Toggle Color Grading Section	カラーグレーディングのセクションを切り替え
 	Color Grading Section	カラーグレーディングのセクション
 	Read Video Scopes	ビデオスコープを読み取る
+
+# Embedded editor
+	Menu	メニュー
+	Shots	テイク
+	Details	詳細
+	Sound	音声
+	Layout	レイアウト
+	Design	デザイン
+	Change layout	レイアウトを変更
+	Design on this frame	このフレームにデザインを追加
+	Open Captions	キャプションを開く

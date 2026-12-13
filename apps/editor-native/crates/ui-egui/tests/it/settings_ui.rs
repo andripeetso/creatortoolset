@@ -123,6 +123,18 @@ fn cmd_comma_opens_general_and_the_list_switches_pages() {
 }
 
 #[test]
+fn ok_preserves_appearance_changes_from_the_host_while_settings_are_open() {
+    let mut d = Driver::demo();
+    d.menu("app.settings.trim");
+    d.click("settings.trim.selectionToolRollRipple");
+    d.exec("prefs.set", json!({"values": {"appearance.appearanceMode": "light", "appearance.highlightColor": "#db2777"}}));
+    d.click("settings.ok");
+    assert_eq!(d.pref("trim.selectionToolRollRipple"), true);
+    assert_eq!(d.pref("appearance.appearanceMode"), "light");
+    assert_eq!(d.pref("appearance.highlightColor"), "#db2777");
+}
+
+#[test]
 fn checkbox_edits_apply_on_ok_and_not_on_cancel() {
     let mut d = Driver::demo();
     d.menu("app.settings.trim");

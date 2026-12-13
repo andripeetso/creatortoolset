@@ -1425,6 +1425,26 @@ pub fn external_commands() -> Vec<filmcraft_engine::shortcuts::CommandInfo> {
     v
 }
 
+/// Measure translated titles once per language, font and display scale. Resizing only
+/// changes the space available, so a narrow editor can skip laying out all nine titles.
+fn menu_width(ui: &egui::Ui, language: crate::i18n::Language) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let padding = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+    let id = egui::Id::unique("creator-menu-width");
+    let key = egui::Id::unique((language.code(), &font, ui.ctx().pixels_per_point().to_bits(), padding.to_bits()));
+    if let Some((cached, width)) = ui.data(|d| d.get_temp::<(egui::Id, f32)>(id))
+        && cached == key
+    {
+        return width;
+    }
+    let width = MENUS
+        .iter()
+        .map(|top| ui.painter().layout_no_wrap(language.tr(top).to_owned(), font.clone(), ui.visuals().text_color()).size().x + padding)
+        .sum::<f32>();
+    ui.data_mut(|d| d.insert_temp(id, (key, width)));
+    width
+}
+
 /// Draw the in-window menu bar.
 pub fn menu_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("interface-language"), app.ui.language));
@@ -1436,23 +1456,12 @@ pub fn menu_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     // The bar's titles and their menus share one size and colour, as in a native menu bar.
     egui::MenuBar::new().style(crate::theme::menu_style).config(egui::containers::menu::MenuConfig::new().style(crate::theme::menu_style)).ui(ui, |ui| {
         // A docked assistant can leave too little room for all nine translated menu titles.
-        if app.creator.embedded {
-            let font = egui::TextStyle::Button.resolve(ui.style());
-            let padding = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
-            let width: f32 = MENUS
-                .iter()
-                .map(|top| {
-                    let label = app.ui.language.tr(top).to_owned();
-                    ui.painter().layout_no_wrap(label, font.clone(), ui.visuals().text_color()).size().x + padding
-                })
-                .sum();
-            if width > ui.available_width() {
-                let r = ui.menu_button(tl!("Menu"), |ui| {
-                    menu_level(ui, &items.iter().collect::<Vec<_>>(), 0, &mut clicked, &mut app.auto, &labels);
-                });
-                app.auto.add("menu.compact", r.response.rect, "Menu");
-                return;
-            }
+        if app.creator.embedded && menu_width(ui, app.ui.language) > ui.available_width() {
+            let r = ui.menu_button(tl!("Menu"), |ui| {
+                menu_level(ui, &items.iter().collect::<Vec<_>>(), 0, &mut clicked, &mut app.auto, &labels);
+            });
+            app.auto.add("menu.compact", r.response.rect, "Menu");
+            return;
         }
         let mut titles = Vec::with_capacity(MENUS.len());
         for top in MENUS {
@@ -1634,6 +1643,20 @@ pub fn checked_entry(ui: &mut egui::Ui, label: &str, enabled: bool, checked: Opt
 #[cfg(test)]
 mod parse_shortcut_tests {
     use super::{chord_held, label_menu_swatch, parse_shortcut};
+
+    #[test]
+    fn embedded_menu_remeasures_after_language_and_padding_changes() {
+        use crate::i18n::Language;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = super::menu_width(ui, Language::En);
+            assert_ne!(width, super::menu_width(ui, Language::Es));
+            assert_eq!(width, super::menu_width(ui, Language::En));
+            ui.spacing_mut().button_padding.x += 4.0;
+            assert!(super::menu_width(ui, Language::En) > width);
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn edit_label_menu_swatch_uses_current_custom_palette() {

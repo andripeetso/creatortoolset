@@ -3746,3 +3746,14 @@
 	Toggle Color Grading Section	Переключить раздел грейдинга
 	Color Grading Section	Раздел грейдинга
 	Read Video Scopes	Считать данные видеоскопов
+
+# Embedded editor
+	Menu	Меню
+	Shots	Дубли
+	Details	Детали
+	Sound	Звук
+	Layout	Макет
+	Design	Дизайн
+	Change layout	Изменить макет
+	Design on this frame	Создать дизайн на этом кадре
+	Open Captions	Открыть субтитры
