@@ -377,7 +377,8 @@ export type SavedTo =
 export type SaveAfter =
   | { finals: import("./finals").FinalsAdd; session?: string; export?: string }
   | { sfx: { type: string; source: string; license: string; author: string } }
-  | { edit: Record<string, unknown>; projectId?: string };
+  | { edit: Record<string, unknown>; projectId?: string }
+  | { alignment: import("./transcribe").TimedWord[]; edit?: Record<string, unknown>; projectId?: string };
 
 /**
  * Bytes the open uploads may still write, counted against the free-space reserve: only those sent to in the last hour

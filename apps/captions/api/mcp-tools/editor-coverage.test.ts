@@ -135,3 +135,15 @@ describe("planning pictures before a render", () => {
     expect(timelineReplays(tl)).toBeUndefined();
   });
 });
+
+it("calls out repeated styling, staged footage, missing action and inspection outside a retimed range", async () => {
+  const look = { palette: "ink", motion: "slides", opening: "date" };
+  const report = await editorAgentTools.handlers.editor_coverage!({
+    documentary: true, target_s: 3, look, previous_look: { ...look, palette: "Ink" },
+    shots: [{ ...video(10, 3), source_s: 1, must_show: ["turn", "landing"], seen: ["Turn"], inspected_s: 11, staged: true }],
+  }, {} as ToolContext);
+  expect(report).toMatchObject({ documentary: { review: [
+    { check: expect.stringContaining("previous film") }, { check: expect.stringContaining("Staged") },
+    { check: expect.stringContaining("Unconfirmed on screen: landing.") }, { check: expect.stringContaining("selected source range") },
+  ] } });
+});

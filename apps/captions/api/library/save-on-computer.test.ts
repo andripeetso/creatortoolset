@@ -154,6 +154,10 @@ async function elevenLabs(speech: string, run: () => Promise<void>) {
     const url = String(input);
     if (!url.startsWith("https://api.elevenlabs.io/")) return real(input, init);
     if (url.includes("/v2/voices")) return Response.json({ voices: [{ voice_id: "v_sam", name: "Sam", category: "premade" }] });
+    if (url.endsWith("/with-timestamps")) return Response.json({
+      audio_base64: Buffer.from(speech).toString("base64"),
+      alignment: { characters: ["Here", " ", "we", " ", "go."], character_start_times_seconds: [0, 0.2, 0.3, 0.4, 0.5], character_end_times_seconds: [0.2, 0.3, 0.4, 0.5, 0.7] },
+    });
     return new Response(speech, { headers: { "content-type": "audio/mpeg" } });
   });
   try {
@@ -381,8 +385,9 @@ describe("what a waiting save was for happens once it lands", () => {
     const reader = await account("reader", "none");
     saveMyKey("reader", "ELEVENLABS_API_KEY", "readers-own");
     let ref = "";
+    const record = () => makeVoice(findUser("reader") as never, { text: "Here we go.", voice: "Sam", reuse: true, timestamps: true });
     await elevenLabs("tiny acrobatics opening", async () => {
-      const take = await makeVoice(findUser("reader") as never, { text: "Here we go.", voice: "Sam" });
+      const take = await record();
       if ("save" in take) ref = take.save;
     });
     expect(ref).toBeTruthy();
@@ -391,7 +396,13 @@ describe("what a waiting save was for happens once it lands", () => {
     expect(await (await resume("reader")).json()).toMatchObject({ save: ref, waiting: expect.any(String) });
     reader.online();
     expect(await reader.takes()).toBe("done");
-    expect(await (await resume("reader")).json()).toMatchObject({ libraryId: reader.lib, versionId: expect.any(String) });
+    const saved = await (await resume("reader")).json() as { versionId: string };
+    expect(saved).toMatchObject({ libraryId: reader.lib, versionId: expect.any(String) });
+    const { wordsOf } = await import("./transcribe");
+    expect(wordsOf(libraryDb(), saved.versionId)?.at(-1)).toEqual({ w: "go.", s: 0.5, e: 0.7 });
+    await elevenLabs("unwanted second read", async () => {
+      expect(await record()).toMatchObject({ versionId: saved.versionId, reused: true });
+    });
   });
 
   it("a voice: its edit is made and started once the voice lands", async () => {

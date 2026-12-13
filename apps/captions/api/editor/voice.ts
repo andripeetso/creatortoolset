@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { alignedWords, saveAlignment } from "./voice-alignment";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -46,6 +48,9 @@ export class VoiceError extends Error {
   }
 }
 
+/** An explicit refusal can be retried. An interrupted response may already have cost credits. */
+class DeclinedRead extends VoiceError {}
+
 /** A call to ElevenLabs on `key`; an answer that is not ok becomes a sentence. */
 async function call(key: string, url: string, init: RequestInit = {}): Promise<Response> {
   let res: Response;
@@ -59,6 +64,7 @@ async function call(key: string, url: string, init: RequestInit = {}): Promise<R
     return res;
   }
   const f = elevenLabsFailure(res.status, (await res.text().catch(() => "")).slice(0, 600), key, "Voices in the Editor", "voice", " (a limited key needs Text to Speech and Voices)");
+  if (res.status >= 400 && res.status < 500 && res.status !== 408) throw new DeclinedRead(f.message, f.status);
   throw new VoiceError(f.message, f.status);
 }
 
@@ -120,6 +126,8 @@ function pickVoice(voices: Voice[], wanted: string, last: string | null): Voice 
   throw new VoiceError(`${w ? `No voice called “${wanted.trim()}”.` : "Which voice?"} Give voice: ${names.join(", ")}${voices.length > 20 ? ", and more in ElevenLabs" : ""}.`);
 }
 
+const recording = new Set<string>();
+
 /**
  * Speaks `text` in `voice` and saves the recording in the person's Media Library.
  * ponytail: spoken inside the request (seconds for a reel's script, the page waits on "Making the voice"); a job with a state of its own when texts get long.
@@ -127,7 +135,7 @@ function pickVoice(voices: Voice[], wanted: string, last: string | null): Voice 
 export async function makeVoice(
   user: AuthVars["user"],
   /** edit: the edit to make from the voice (POST /api/editor's body, no sources), when its save waits for a computer */
-  input: VoiceDirection & { text: string; voice?: string; name?: string; edit?: Record<string, unknown>; projectId?: string },
+  input: VoiceDirection & { reuse?: boolean; retake?: boolean; timestamps?: boolean; text: string; voice?: string; name?: string; edit?: Record<string, unknown>; projectId?: string },
 ): Promise<MadeVoice | VoiceWaits> {
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
   const main = await mainSourceFor(user.username, input.projectId);
@@ -146,37 +154,84 @@ export async function makeVoice(
   // the model is ElevenLabs' own default, and so is the format: an MP3 every plan may ask for
   const { speed, stability, previous_text, next_text } = input;
   const voice_settings = speed === undefined && stability === undefined ? undefined : { speed, stability };
-  const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, previous_text, next_text, voice_settings }) });
-  // ElevenLabs says what the voice cost in its character-cost header
-  void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: voice from a script", units: Number(res.headers.get("character-cost")) || text.length, unit: "characters" });
-  const dir = await mkdtemp(path.join(tmpdir(), "ct-voice-"));
+  const library = await ensureLibrary(user.username, input.projectId);
+  if (!library || !(await mayAdd(user, library))) throw new VoiceError("Needs a Media Library this account can add to");
+  const lib = library;
+  const { timestamps = false } = input;
+  if (!input.reuse && !input.retake) return generate();
+  const digest = createHash("sha256").update(JSON.stringify([
+    user.username, lib, input.projectId, voice.id, text, speed, stability, previous_text, next_text, timestamps,
+  ])).digest("hex");
+
+  const db = libraryDb();
+  const receipt = db.prepare("SELECT version_id, save_ref FROM voice_receipts WHERE digest = ?").get(digest) as
+    { version_id: string | null; save_ref: string | null } | undefined;
+  if (recording.has(digest)) throw new VoiceError("This take is already recording. Try again when it finishes.");
+  if (receipt && !input.retake) {
+    const { version_id, save_ref } = receipt;
+    const quick = save_ref?.split(":")[1];
+    const saved = db.prepare(`SELECT a.id, a.title, v.id AS versionId FROM assets a JOIN asset_versions v ON v.asset_id = a.id
+      WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND ${version_id ? "v.id" : "v.quick"} = ?`)
+      .get(lib, version_id ?? quick ?? null) as { id: string; title: string; versionId: string } | undefined;
+    if (saved && await mayWrite(user.username, lib, saved.id, saved.versionId))
+      return { assetId: saved.id, versionId: saved.versionId, libraryId: lib, name: saved.title, voice: { id: voice.id, name: voice.name }, reused: true };
+    const task = save_ref && taskFor("library-save", save_ref);
+    if (save_ref && task && task.actor === user.username && task.state !== "failed" && !saved)
+      return { waiting: "This take is still saving. Resume when it appears in the Media Library.", save: save_ref };
+    throw new VoiceError("Could not confirm a saved take. Check the Media Library before choosing Record again for this part.");
+  }
+  // Reserve before the paid call. After a lost connection a retry must not silently buy a second take.
+  if (!receipt) db.prepare("INSERT INTO voice_receipts (digest, library_id) VALUES (?, ?)").run(digest, lib);
+  recording.add(digest);
   try {
-    const title = (input.name?.trim() || `Voice: ${text.replace(/\s+/g, " ").split(" ").slice(0, 7).join(" ")}`).replace(/[/\\]/g, " ").slice(0, 100);
-    const file = path.join(dir, "voice.mp3");
-    const audio = Buffer.from(await res.arrayBuffer());
-    if (!audio.length || res.headers.get("content-type")?.includes("json")) throw new VoiceError("ElevenLabs returned no recording. Check the request before making another take.", 502);
-    await writeFile(file, audio);
-    const lib = await ensureLibrary(user.username, input.projectId);
-    if (!lib) throw new VoiceError("Needs a Media Library this account can add to");
-    const probed = await probe(file).catch(() => null);
-    const saved = await saveToLibrary(user.username, file, `${title}.mp3`, [], lib, true, undefined, {
-      ...(input.edit ? { after: { edit: input.edit, ...(input.projectId ? { projectId: input.projectId } : {}) } } : {}),
-      ...(probed ? { probe: probed } : {}),
-    });
-    if (!saved) throw new VoiceError("Needs a Media Library this account can add to");
-    if ("error" in saved) throw new VoiceError(saved.error, 502);
-    // Upload none and their computer offline: the voice is saved there once it is back, and the edit asked for (if any)
-    // is made from it then; `save` names the chat's card for it (library-save:<save>)
-    if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
-    const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
-    const a = libraryDb().prepare("SELECT library_id, current_version_id FROM assets WHERE id = ?").get(assetId) as { library_id: string; current_version_id: string };
-    // A save in place can land without the probe job that normally makes the waveform.
-    enqueueJob(libraryDb(), a.library_id, a.current_version_id, "wave", user.username);
-    wakeWorker();
-    change(user.username, (f) => void (f.voice = voice.id));
-    return { versionId: a.current_version_id, assetId, libraryId: a.library_id, name: title, voice: { id: voice.id, name: voice.name } };
+    const result = await generate();
+    db.prepare("UPDATE voice_receipts SET version_id = ?, save_ref = ? WHERE digest = ?")
+      .run("versionId" in result ? result.versionId : null, "save" in result ? result.save : null, digest);
+    return result;
+  } catch (error) {
+    if (!receipt && error instanceof DeclinedRead)
+      db.prepare("DELETE FROM voice_receipts WHERE digest = ?").run(digest);
+    throw error;
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    recording.delete(digest);
+  }
+
+  async function generate(): Promise<MadeVoice | VoiceWaits> {
+    const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}${timestamps ? "/with-timestamps" : ""}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, previous_text, next_text, voice_settings }) });
+    // ElevenLabs says what the voice cost in its character-cost header
+    void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: voice from a script", units: Number(res.headers.get("character-cost")) || text.length, unit: "characters" });
+    const dir = await mkdtemp(path.join(tmpdir(), "ct-voice-"));
+    try {
+      const title = (input.name?.trim() || `Voice: ${text.replace(/\s+/g, " ").split(" ").slice(0, 7).join(" ")}`).replace(/[/\\]/g, " ").slice(0, 100);
+      const file = path.join(dir, "voice.mp3");
+      const json = res.headers.get("content-type")?.includes("json");
+      const data = timestamps && json ? await res.json().catch(() => null) as Record<string, unknown> | null : null;
+      const words = alignedWords(data?.normalized_alignment) ?? alignedWords(data?.alignment);
+      const audio = json ? Buffer.from(typeof data?.audio_base64 === "string" ? data.audio_base64 : "", "base64") : Buffer.from(await res.arrayBuffer());
+      if (!audio.length) throw new VoiceError("ElevenLabs returned no recording. Check the request before making another take.", 502);
+      await writeFile(file, audio);
+      const probed = await probe(file).catch(() => null);
+      const saved = await saveToLibrary(user.username, file, `${title}.mp3`, [], lib, true, undefined, {
+        ...(words ? { after: { alignment: words, edit: input.edit, projectId: input.projectId } }
+          : input.edit ? { after: { edit: input.edit, projectId: input.projectId } } : {}),
+        ...(probed ? { probe: probed } : {}),
+      });
+      if (!saved) throw new VoiceError("Needs a Media Library this account can add to");
+      if ("error" in saved) throw new VoiceError(saved.error, 502);
+      // Upload none and their computer offline: the voice is saved there once it is back, and the edit asked for (if any)
+      // is made from it then; `save` names the chat's card for it (library-save:<save>)
+      if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
+      const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
+      const a = libraryDb().prepare("SELECT library_id, current_version_id FROM assets WHERE id = ?").get(assetId) as { library_id: string; current_version_id: string };
+      if (words && !("duplicateOf" in saved)) saveAlignment(a.current_version_id, words);
+      // A save in place can land without the probe job that normally makes the waveform.
+      enqueueJob(libraryDb(), a.library_id, a.current_version_id, "wave", user.username);
+      wakeWorker();
+      change(user.username, (f) => void (f.voice = voice.id));
+      return { versionId: a.current_version_id, assetId, libraryId: a.library_id, name: title, voice: { id: voice.id, name: voice.name } };
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -282,6 +337,7 @@ voiceApp.post("/", (c) => {
     const projectId = await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : typeof edit?.projectId === "string" ? edit.projectId : null);
     const { speed, stability, previous_text, next_text } = b as VoiceDirection;
     return makeVoice(c.get("user"), {
+      reuse: b.reuse === true, retake: b.retake === true, timestamps: b.timestamps === true,
       text: s(b.text), voice: s(b.voice), name: s(b.name), speed, stability, previous_text, next_text,
       ...(edit ? { edit } : {}), ...(projectId ? { projectId } : {}),
     });

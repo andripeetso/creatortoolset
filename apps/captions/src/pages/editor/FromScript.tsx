@@ -2,10 +2,10 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import type { VoicesView } from "@contracts/editor";
 import type { Collection } from "@contracts/library";
-import { voiceWarnings } from "@contracts/voice-direction";
+import { spokenCopy, voiceWarnings } from "@contracts/voice-direction";
 import { Button } from "@/components/ui/button";
 import { editorSource, useHere } from "@/lib/here";
-import type { useNarration } from "./useNarration";
+import { delivery, type useNarration } from "./useNarration";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { listVoices } from "@/lib/editor";
@@ -30,7 +30,7 @@ export function FromScript({
 }: {
   narration: ReturnType<typeof useNarration>;
   busy: boolean;
-  onRecord: () => void;
+  onRecord: (part?: number, retake?: boolean) => void;
   script: string;
   onScript: (text: string) => void;
   voice: string;
@@ -56,7 +56,8 @@ export function FromScript({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const { parts, first, direction, setDirection } = narration;
+  const { parts, first, direction, setDirection, documentary, needsReview, overrides, recorded } = narration;
+  const copy = documentary && !narration.limit ? spokenCopy(script) : null;
   const sample = first && "versionId" in first ? first : null;
   const [here] = useHere(sample?.libraryId ?? null, sample ? [sample.versionId] : []);
   const preview = view?.voices.find((v) => v.id === voice)?.preview;
@@ -69,7 +70,15 @@ export function FromScript({
         <Textarea id="edit-spoken" value={script} onChange={(e) => onScript(e.target.value)} rows={8} disabled={busy} placeholder="What the voice says" />
         {narration.limit && <p role="alert" className="text-sm text-amber-600">An edit holds up to 100,000 characters. Split this script into chapters before recording.</p>}
         {voiceWarnings(script).map(note => <p key={note} className="text-sm text-amber-600">{note}</p>)}
-        {parts.length > 1 && (
+        {copy && copy.removed.length > 0 && (
+          <details className="text-sm">
+            <summary className="cursor-pointer">Review {copy.removed.length} possible headings or notes</summary>
+            <p className="my-2">These lines would be left out of the recording.</p>
+            <p className="mb-2 whitespace-pre-wrap text-xs">{copy.removed.join("\n")}</p>
+            <Button type="button" size="sm" variant="outline" disabled={busy || !copy.text} onClick={() => onScript(copy.text)}>Use spoken text only</Button>
+          </details>
+        )}
+        {!documentary && parts.length > 1 && (
           <details className="text-sm">
             <summary className="cursor-pointer">{parts.length} parts · {script.trim().length.toLocaleString()} characters · {narration.ready} recorded</summary>
             <ol className="mt-2 list-inside list-decimal space-y-1 text-xs text-zinc-500">
@@ -150,14 +159,44 @@ export function FromScript({
             <input type="checkbox" checked={narration.documentary} onChange={e => narration.setDocumentary(e.target.checked)} />
             Documentary pacing
           </label>
-          {narration.documentary && <p className="text-xs text-zinc-500">Keep the story in order and leave pauses intact. Skip automatic punch-ins.</p>}
+          {documentary && <>
+            <p className="text-xs text-zinc-500">Keep the story in order and leave pauses intact. Skip automatic punch-ins. Matching takes in this workspace can be reused after reopening.</p>
+            <label className="flex items-center gap-2 text-sm">
+              <input id="script-reviewed" type="checkbox" disabled={!parts.length} checked={!needsReview} onChange={e => narration.setReviewed(e.target.checked ? script : undefined)} />
+              I’ve reviewed the words to record
+            </label>
+            {parts.length > 0 && <details className="text-sm">
+              <summary className="cursor-pointer">Direct each take · {parts.length} parts · {narration.ready} recorded</summary>
+              {parts.map(({ text }, i) => {
+                const take = recorded[i];
+                const ready = take && "versionId" in take;
+                return <div key={i} className="mt-3 space-y-2">
+                  <p>Part {i + 1} · {text.length.toLocaleString()} characters</p>
+                  <p className="max-h-28 overflow-auto whitespace-pre-wrap text-xs">{text}</p>
+                  <select className={SELECT} aria-label={`Delivery for part ${i + 1}`} value={overrides[i] ?? "inherit"}
+                    onChange={e => narration.setOverrides({ ...overrides, [i]: e.target.value as keyof typeof delivery })}>
+                    {Object.entries(delivery).map(([key, preset]) => <option key={key} value={key}>{preset.label}</option>)}
+                  </select>
+                  {ready && i > 0 && <TakePlayer versionId={take.versionId} libraryId={take.libraryId} part={i + 1} />}
+                  <div className="flex flex-wrap gap-2">
+                    {!ready && <Button type="button" size="sm" variant="outline" disabled={!voice || needsReview} onClick={() => onRecord(i)}>
+                      {take ? "Check recording" : `Record part ${i + 1}`}
+                    </Button>}
+                    {(ready || narration.failed === i) && <Button type="button" size="sm" variant="outline" disabled={!voice || needsReview} onClick={() => onRecord(i, true)}>
+                      Record again · part {i + 1} · uses credits
+                    </Button>}
+                  </div>
+                </div>;
+              })}
+            </details>}
+          </>}
           {narration.sample && (
             <>
-              <p className="text-xs text-zinc-500">Recording uses ElevenLabs credits. Start reuses the opening and records the rest. Keep this window open to reuse takes.</p>
+              <p className="text-xs text-zinc-500">Recording uses ElevenLabs credits. Start reuses the opening and records the rest. {!documentary && "Keep this window open to reuse takes."}</p>
               {sample ? (
                 <audio controls preload="none" key={sample.versionId} aria-label="Listen to the first take" src={editorSource(here?.[sample.versionId], false, `/api/library/media/${sample.versionId}/play`)} />
               ) : (
-                <Button className="w-fit" type="button" variant="outline" size="sm" disabled={!voice || busy || narration.queued} onClick={onRecord}>
+                <Button className="w-fit" type="button" variant="outline" size="sm" disabled={!voice || busy || narration.queued || needsReview} onClick={() => onRecord()}>
                   {narration.queued ? "Edit queued" : first ? "Check recording" : `Record ${narration.sample.text.length < script.trim().length ? "opening" : "and listen"} · ${narration.sample.text.length.toLocaleString()} characters`}
                 </Button>
               )}
@@ -178,4 +217,9 @@ export function FromScript({
       </div>
     </section>
   );
+}
+
+function TakePlayer({ versionId, libraryId, part }: { versionId: string; libraryId: string; part: number }) {
+  const [here] = useHere(libraryId, [versionId]);
+  return <audio controls preload="none" aria-label={`Listen to part ${part}`} src={editorSource(here?.[versionId], false, `/api/library/media/${versionId}/play`)} />;
 }

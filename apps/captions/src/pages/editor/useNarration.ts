@@ -5,9 +5,25 @@ import { defaultPolicyFor } from "@contracts/editor-policy";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { makeVoice, savedVoice, type VoiceReceipt } from "@/lib/editor";
 
-/** Keep the paid takes while the sheet is open. Changing the B-roll or retrying a later part costs no second read. */
+export const delivery = {
+  inherit: { label: "Use settings above", settings: {} },
+  measured: { label: "Measured · 0.95×, steadier", settings: { speed: 0.95, stability: 0.7 } },
+  lively: { label: "Lively · 1.05×, more expressive", settings: { speed: 1.05, stability: 0.35 } },
+  intimate: { label: "Quiet emphasis · 0.95×, more expressive", settings: { speed: 0.95, stability: 0.35 } },
+};
+
+/** Keep the paid takes while the sheet is open. Documentary takes can also resume from library receipts. */
 export function useNarration(open: boolean, script: string, voice: string, title: string) {
   const [documentary, setDocumentary] = useState(false);
+  const [reviewed, setReviewed] = useState<string>();
+  const [overrides, setOverrides] = useState<Record<number, keyof typeof delivery>>({});
+  const [failed, setFailed] = useState<number>();
+  const needsReview = documentary && reviewed !== script;
+  useEffect(() => {
+    setReviewed(undefined);
+    setOverrides({});
+    setFailed(undefined);
+  }, [script, open]);
   const [audition, setAudition] = useState(false);
   const [direction, setDirection] = useState<VoiceDirection>({});
   const [saved, setSaved] = useState<Map<string, VoiceReceipt>>(new Map());
@@ -25,18 +41,20 @@ export function useNarration(open: boolean, script: string, voice: string, title
   }, [open]);
 
   const limit = script.trim().length > MAX_SCRIPT_CHARS;
-  const parts = useMemo(() => limit ? [] : voicePlan(script, audition), [limit, script, audition]);
+  const parts = useMemo(() => limit ? [] : voicePlan(script, audition || documentary), [limit, script, audition, documentary]);
   const sampleParts = useMemo(() => limit ? [] : voicePlan(script, true), [limit, script]);
   const project = currentWorkspace();
   const requestsFor = (plan: typeof parts) => plan.map((part, i) => {
-    const request = { ...part, voice, ...direction };
+    const settings = documentary ? delivery[overrides[i] ?? "inherit"].settings : {};
+    const request = { ...part, voice, ...direction, ...settings, ...(documentary ? { reuse: true, timestamps: true } : {}) };
     return { request, key: JSON.stringify([project, i, request]) };
   });
   const requests = requestsFor(parts);
   const recorded = requests.map(({ key }) => saved.get(key));
   const ready = recorded.filter(r => r && "versionId" in r).length;
 
-  async function record(edit?: NewVoice["edit"]) {
+  async function record(edit?: NewVoice["edit"], index = 0, retake = false) {
+    if (needsReview) return;
     if (!edit && !audition) {
       // Keep the same opening when the person starts the edit, so the sample is paid for once.
       setAudition(true);
@@ -45,14 +63,18 @@ export function useNarration(open: boolean, script: string, voice: string, title
     const workspace = currentWorkspace();
     const current = () => id === run.current && workspace === currentWorkspace();
     const sources: string[] = [];
+    let i = edit ? 0 : index;
+    let delayed = false;
     try {
-      const batch = edit ? requests : requestsFor(sampleParts).slice(0, 1);
-      for (const [i, { request, key }] of batch.entries()) {
+      const batch = edit || documentary ? requests : requestsFor(sampleParts);
+      for (; i < (edit ? batch.length : index + 1); i++) {
+        const { request, key } = batch[i]!;
         if (!current()) return;
         setProgress(`Recording part ${i + 1} of ${requests.length}`);
-        const old = saved.get(key);
+        const old = retake ? undefined : saved.get(key);
         const receipt = old ? ("waiting" in old ? await savedVoice(old.save) : old) : await makeVoice({
           ...request,
+          ...(retake ? { retake: true } : {}),
           name: parts.length > 1 ? `${(title.trim() || "Narration").slice(0, 85)} · ${String(i + 1).padStart(2, "0")}` : title.trim() || undefined,
           // Only a single take can start an edit by itself when the save eventually lands.
           ...(parts.length === 1 && edit && !documentary ? { edit } : {}),
@@ -60,12 +82,17 @@ export function useNarration(open: boolean, script: string, voice: string, title
         if (!current()) return;
         setSaved(previous => new Map(previous).set(key, receipt));
         if ("waiting" in receipt) {
+          delayed = true;
           if (!old && edit && parts.length === 1 && !documentary) setQueued(key);
           throw new Error(receipt.waiting);
         }
+        if (failed === i) setFailed(undefined);
         sources.push(receipt.versionId);
       }
       return sources;
+    } catch (error) {
+      if (current()) setFailed(delayed ? undefined : i);
+      throw error;
     } finally {
       if (id === run.current) setProgress("");
     }
@@ -73,6 +100,7 @@ export function useNarration(open: boolean, script: string, voice: string, title
 
   return {
     queued: queued === requests[0]?.key, direction, setDirection, parts, sample: sampleParts[0], limit, progress, record, ready, first: recorded[0],
+    recorded, failed, needsReview, setReviewed, overrides, setOverrides,
     documentary, setDocumentary, policy: documentary ? defaultPolicyFor("documentary") : undefined,
   };
 }

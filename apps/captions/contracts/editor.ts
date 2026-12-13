@@ -741,6 +741,9 @@ export interface VoicesView {
 
 /** `voice`: a voice's id or name; left out, the one used last. `name`: the recording's title in the library. */
 export interface NewVoice extends VoiceDirection {
+  reuse?: boolean;
+  retake?: boolean;
+  timestamps?: boolean;
   text: string;
   voice?: string;
   name?: string;
@@ -751,6 +754,7 @@ export interface NewVoice extends VoiceDirection {
 
 /** The recording as saved in the Media Library: `versionId` is a source for a new edit. */
 export interface MadeVoice {
+  reused?: boolean;
   versionId: string;
   assetId: string;
   libraryId: string;

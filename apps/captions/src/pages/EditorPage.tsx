@@ -741,8 +741,8 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dropped]);
 
-  const create = async (audition = false) => {
-    if (busy || (!filmed && (!voice || !narration.parts.length || narration.queued))) return;
+  const create = async (audition = false, part = 0, retake = false) => {
+    if (busy || (!filmed && (!voice || !narration.parts.length || narration.queued || narration.needsReview))) return;
     if (!audition && !(await confirmHeavy("editor"))) return;
     setBusy(true);
     setError(null);
@@ -753,7 +753,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
       // one voice says the script once: one version, as long as the voice, whatever the style says. No folder chosen
       // says nothing, so the style's own B-roll folder stands (with none: all their B-roll)
       const spokenEdit = { ...common, ...(narration.policy ? { policy: narration.policy } : {}), versions: 1, targetS: 0, ...(broll ? { brollCollectionId: broll } : {}) };
-      const spoken = filmed ? null : await narration.record(audition ? undefined : spokenEdit);
+      const spoken = filmed ? null : await narration.record(audition ? undefined : spokenEdit, part, retake);
       if (audition || (!filmed && !spoken)) {
         setBusy(false);
         return;
@@ -831,7 +831,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           </div>
 
           {!filmed && (
-            <FromScript narration={narration} busy={busy} onRecord={() => void create(true)} script={script} onScript={setScript} voice={voice} onVoice={setVoice} folders={folders} broll={broll} onBroll={setBroll} styleFolder={styles?.styles.find((x) => x.id === styleId)?.brollCollectionId ?? null} />
+            <FromScript narration={narration} busy={busy} onRecord={(part, retake) => void create(true, part, retake)} script={script} onScript={setScript} voice={voice} onVoice={setVoice} folders={folders} broll={broll} onBroll={setBroll} styleFolder={styles?.styles.find((x) => x.id === styleId)?.brollCollectionId ?? null} />
           )}
           {filmed && (
           <section aria-label="Footage" className="flex flex-col gap-2">
@@ -1070,7 +1070,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
             <Button type="button" variant={first ? "default" : "outline"} disabled={busy || (first && !picked.size)} onClick={() => void empty()}>
               {filmed && picked.size ? "Open on timeline" : "Empty timeline"}
             </Button>
-            {!first && <Button type="submit" disabled={busy || (filmed ? picked.size === 0 : !narration.parts.length || narration.queued || !voice)}>
+            {!first && <Button type="submit" disabled={busy || (filmed ? picked.size === 0 : !narration.parts.length || narration.queued || narration.needsReview || !voice)}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
               {filmed || !busy ? "Start" : narration.progress || "Starting the edit"}
             </Button>}

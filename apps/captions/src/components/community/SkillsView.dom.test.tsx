@@ -32,3 +32,20 @@ it("skills are one list, each tagged with where it is used, and a skill file dro
   expect(document.querySelector<HTMLInputElement>('input[aria-label="When to use it"]')!.value).toBe("Use for a narrated video.");
   expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Skill"]')!.value).toContain("The narration is the clock.");
 });
+
+it("offers an update to a matching personal skill in its current tool without saving it", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  act(() => root.render(<SkillsView />));
+  const file = new File(["---\nname: Pacing\n---\n\nListen to each transition."], "Pacing.md", { type: "text/markdown" });
+  const e = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(e, "dataTransfer", { value: { types: ["Files"], files: [file], items: [] } });
+  await act(async () => {
+    host.querySelector("h2")!.dispatchEvent(e);
+    await new Promise(r => setTimeout(r, 0));
+  });
+  expect(document.body.textContent).toContain("Save updates the existing skill.");
+  expect([...document.querySelectorAll('[aria-label="Tool"]')].at(-1)?.textContent).toBe("Editor");
+  expect([...document.querySelectorAll<HTMLTextAreaElement>('textarea[aria-label="Skill"]')].at(-1)?.value).toContain("Listen to each transition.");
+  act(() => root.unmount());
+});

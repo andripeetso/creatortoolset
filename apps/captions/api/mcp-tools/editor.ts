@@ -184,7 +184,7 @@ export const editorTools: ToolModule = {
     {
       name: "voice_plan",
       description: "Free rehearsal for a spoken script. Check for production notes and plan ordered takes with neighbouring text. Nothing is spoken or saved. Supply part to retrieve one take for voice_make.",
-      inputSchema: { type: "object", properties: { text: str, part: { type: "integer", minimum: 1 } }, required: ["text"] },
+      inputSchema: { type: "object", properties: { text: str, audition: { type: "boolean", description: "Plan a short opening of up to 350 characters as take one. Keep this on for subsequent parts." }, part: { type: "integer", minimum: 1 } }, required: ["text"] },
     },
     {
       name: "voice_make",
@@ -193,6 +193,9 @@ export const editorTools: ToolModule = {
         type: "object",
         properties: {
           text: str, voice: str, name: str,
+          timestamps: { type: "boolean", description: "Request word timings with the recording. Confirm availability with media_get." },
+          retake: { type: "boolean", description: "Approve spending credits for a new read of this one passage, replacing its reuse link. Keeps the old media." },
+          reuse: { type: "boolean", description: "Resume an identical saved take in this workspace, including its direction and neighbouring words. Set on the first request and each retry." },
           previous_text: { type: "string", description: "Spoken words immediately before this take, for continuity." },
           next_text: { type: "string", description: "Spoken words immediately after this take, for continuity." },
           speed: { type: "number", minimum: VOICE_LIMITS.speed[0], maximum: VOICE_LIMITS.speed[1], description: "1 is natural speed." },
@@ -465,7 +468,7 @@ export const editorTools: ToolModule = {
     voice_prepare: async (a, ctx) => ctx.json("/api/editor/voice/prepare", "POST", pick(a, ["version_ids"])),
     voice_plan: async (a) => {
       if (typeof a.text !== "string" || !a.text.trim()) throw new ToolError("Give the spoken script as text.");
-      const takes = voicePlan(a.text);
+      const takes = voicePlan(a.text, a.audition === true);
       if (a.part !== undefined) {
         if (typeof a.part !== "number" || !Number.isInteger(a.part) || !takes[a.part - 1]) throw new ToolError(`Choose a part from 1 to ${takes.length}.`);
         return { part: a.part, take: takes[a.part - 1], warnings: voiceWarnings(a.text) };
@@ -473,17 +476,18 @@ export const editorTools: ToolModule = {
       return {
         warnings: voiceWarnings(a.text),
         parts: takes.map(({ text }, i) => ({ part: i + 1, characters: text.length, opening: text.slice(0, 65), ending: text.slice(-65) })),
-        next: "Review the words, pronunciation, pace and emphasis. With permission, test a short passage using voice_make. Pass part and the same text to voice_plan for the exact take and its context.",
+        next: "Review the words, pronunciation, pace and emphasis. With permission, test a short passage using voice_make. Pass part and the same audition setting and text to voice_plan for the exact take and its context.",
       };
     },
     voice_make: async (a, ctx) => {
       if (!a.text) throw new ToolError("Give text: what the voice says.");
-      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "voice", "name", "speed", "stability", "previous_text", "next_text"]));
+      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "voice", "name", "reuse", "retake", "timestamps", "speed", "stability", "previous_text", "next_text"]));
       // Upload none and their computer offline: it goes into the Media Library once that computer is back, as use_file's
       // save does; its card runs until then (library-save.ts ends it)
       if (v.waiting) return { said: v.waiting, save: v.save, note: "Not saved yet: say the line. There is no version_id to make a video from until it is in the library." };
       return {
         version_id: v.versionId,
+        ...(v.reused ? { reused: true } : {}),
         name: v.name,
         voice: (v.voice as Args).name,
         voice_id: (v.voice as Args).id,

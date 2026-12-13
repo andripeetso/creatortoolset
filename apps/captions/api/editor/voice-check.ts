@@ -1,6 +1,7 @@
 import type { Segment, TimedWord } from "../library/transcribe";
 
 type Gap = { start_s: number; end_s: number; duration_s: number };
+export type VoiceRange = { in_s: number; out_s: number };
 type Timing = {
   basis: "waveform" | "words" | "segments";
   resolution_s?: number;
@@ -17,14 +18,22 @@ export function hasWaveform(wave: unknown): wave is { perSecond: number; peaks: 
 }
 
 /** Use the library's measured peaks on dry narration. A transcript is a fallback, never proof of silence. */
-export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: Segment[], duration: number | undefined, minimum: number): Timing | null {
+export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: Segment[], duration: number | undefined, minimum: number, range?: VoiceRange): Timing | null {
   const measured = hasWaveform(wave);
   const perSecond = measured ? wave.perSecond : 0;
+  if (range && (range.in_s < 0 || range.out_s <= range.in_s ||
+      (duration != null && duration > 0 && range.out_s > duration + 0.001) ||
+      (measured && range.out_s > (wave.peaks.length + 1) / perSecond))) return null;
   const pauses: Gap[] = [];
   let first: number | undefined;
   let end = 0;
   function sound(a: number, b: number) {
     if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a) return;
+    if (range) {
+      a = Math.max(a, range.in_s);
+      b = Math.min(b, range.out_s);
+      if (b <= a) return;
+    }
     if (first !== undefined && seconds(a - end) >= minimum)
       pauses.push({ start_s: seconds(end), end_s: seconds(a), duration_s: seconds(a - end) });
     first ??= a;
@@ -41,22 +50,23 @@ export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: 
     for (const s of segments) sound(s.start, s.end);
   }
   if (first === undefined) return null;
+  if (range) duration = range.out_s;
   return {
     basis: measured ? "waveform" : words?.length ? "words" : "segments",
     ...(measured ? { resolution_s: seconds(1 / perSecond) } : {}),
-    leading_s: seconds(first),
+    leading_s: seconds(first - (range?.in_s ?? 0)),
     trailing_s: duration && duration >= end - (measured ? 1 / perSecond : 0) ? seconds(Math.max(0, duration - end)) : null,
     pauses,
   };
 }
 
-/** Whole, untrimmed takes. Never bridge a missing recording or assume its handles are zero. */
+/** Leading and trailing quiet within the selected ranges. Never bridge a missing recording or assume its handles are zero. */
 export function joinTimings(takes: (Timing | null)[], padding: number[], minimum: number) {
   return takes.slice(1).map((take, i) => {
     const tail = takes[i]?.trailing_s;
     const head = take?.leading_s;
     const extra = padding[i] ?? 0;
     const gap = tail == null || head == null ? null : seconds(tail + extra + head);
-    return { after_part: i + 1, padding_s: extra, total_s: gap, review: gap == null || gap >= minimum };
+    return { after_part: i + 1, padding_s: extra, total_s: gap, review: gap == null || gap < 0 || gap >= minimum };
   });
 }

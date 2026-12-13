@@ -171,8 +171,9 @@ async function followUp(actor: string, input: LibrarySaveInput, assetId: string,
     const d = libraryDb();
     d.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')").run(assetId, a.sfx.type);
     d.prepare("INSERT OR IGNORE INTO asset_sources (asset_id, url, license, author, at) VALUES (?, ?, ?, ?, ?)").run(assetId, a.sfx.source, a.sfx.license, a.sfx.author, Date.now());
-  } else if ("edit" in a) {
-    await (await import("../../editor/voice")).editFromVoice(actor, versionId, a.edit, a.projectId);
+  } else {
+    if ("alignment" in a) (await import("../../editor/voice-alignment")).saveAlignment(versionId, a.alignment);
+    if (a.edit) await (await import("../../editor/voice")).editFromVoice(actor, versionId, a.edit, a.projectId);
   }
 }
 

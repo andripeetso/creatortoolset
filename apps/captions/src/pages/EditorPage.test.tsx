@@ -253,17 +253,39 @@ describe("New edit: a script, nothing filmed", () => {
     act(() => document.querySelector<HTMLInputElement>('fieldset input[type="checkbox"]')!.click());
     expect(document.body.textContent).toContain("2 parts");
     const reads = () => calls.filter(c => c.url === "/api/editor/voice");
+    expect(button(`Record opening · ${a.length.toLocaleString()} characters`).disabled).toBe(true);
+    await submit();
     expect(reads()).toHaveLength(0);
+    act(() => field<HTMLInputElement>("script-reviewed")!.click());
     act(() => button(`Record opening · ${a.length.toLocaleString()} characters`).click());
     await flush();
     await flush();
     expect(document.querySelector('audio[aria-label="Listen to the first take"]')).toBeTruthy();
     expect(posted).toHaveLength(0);
-    expect(reads()[0]?.body).toMatchObject({ text: a, next_text: b.slice(0, 300), speed: 0.95, stability: 0.7 });
+    expect(reads()[0]?.body).toMatchObject({ text: a, next_text: b.slice(0, 300), speed: 0.95, stability: 0.7, timestamps: true, reuse: true });
     await submit();
     expect(reads()).toHaveLength(2);
     expect(reads()[1]?.body).toMatchObject({ text: b, previous_text: a.slice(-300) });
     expect(posted.at(-1)).toMatchObject({ script, sources: ["ver_voice", "ver_voice_2"], policy: { format: "documentary", silenceCut: { enabled: false } } });
+  });
+
+  it("keeps notes out on request and requires review of changed text before a pickup", async () => {
+    await scriptMode();
+    await type("edit-spoken", "Chapter 1: Arrival\n[hold]\nWatch the mat.");
+    act(() => document.querySelector<HTMLInputElement>('fieldset input[type="checkbox"]')!.click());
+    act(() => field<HTMLInputElement>("script-reviewed")!.click());
+    act(() => button("Use spoken text only").click());
+    expect(field<HTMLTextAreaElement>("edit-spoken")!.value).toBe("Watch the mat.");
+    expect(field<HTMLInputElement>("script-reviewed")!.checked).toBe(false);
+    act(() => field<HTMLInputElement>("script-reviewed")!.click());
+    act(() => button("Record part 1").click());
+    await flush();
+    await flush();
+    act(() => button("Record again · part 1 · uses credits").click());
+    await flush();
+    await flush();
+    expect(calls.filter(c => c.url === "/api/editor/voice").at(-1)?.body).toMatchObject({ text: "Watch the mat.", retake: true });
+    expect(posted).toHaveLength(0);
   });
 
   it("only asks for the missing take after an interrupted read", async () => {

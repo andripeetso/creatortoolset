@@ -592,6 +592,10 @@ describe("narration timing", () => {
       expect(check.takes[1]).toMatchObject({ unavailable: true });
       expect(check.joins.map((j: { total_s: number | null }) => j.total_s)).toEqual([null, null]);
       expect((await tool(key, "voice_check", { ...args, padding_s: [0.1] })).error).toBe(true);
+      const pair = { version_ids: ["clip-talk-v1", "clip-talk-v1"], ranges: [{ in_s: 0, out_s: 0.7 }, { in_s: 1.5, out_s: 2 }] };
+      const cut = (await tool(key, "voice_check", { ...pair, target_s: 0.25, padding_s: [-0.03] })).value;
+      expect(cut.joins).toMatchObject([{ total_s: 0.3, over_target_s: 0.05 }]);
+      expect((await tool(key, "voice_check", { ...pair, ranges: [] })).error).toBe(true);
     } finally {
       set.run(null);
     }

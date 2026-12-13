@@ -149,6 +149,48 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect((await read(call("jordan", "POST", "/api/editor/voice", { text: "Hello", voice: "Sam" }))).body.error).toContain("no recording");
   });
 
+  it("resumes a paid take with word times, separating delivery, users and intentional pickups", async () => {
+    speech = () => Response.json({ audio_base64: Buffer.from([73, 68, 51, calls.length]).toString("base64"),
+      alignment: { characters: ["G", "o", " ", "on"], character_start_times_seconds: [0, 0.1, 0.2, 0.6], character_end_times_seconds: [0.1, 0.2, 0.6, 0.9] } });
+    const make = (options = {}, user = "jordan") => read<MadeVoice>(call(user, "POST", "/api/editor/voice", {
+      text: "Go on", voice: "Jordan", timestamps: true, reuse: true, ...options,
+    }));
+    const first = (await make()).body;
+    expect(calls.at(-1)?.url).toMatch(/with-timestamps$/);
+    const { wordsOf } = await import("../library/transcribe");
+    expect(wordsOf(libraryDb(), first.versionId)).toEqual([{ w: "Go", s: 0, e: 0.2 }, { w: "on", s: 0.6, e: 0.9 }]);
+    expect((await make({ name: "Another name" })).body).toMatchObject({ versionId: first.versionId, reused: true });
+    expect((await make({ speed: 0.95 })).body.versionId).not.toBe(first.versionId);
+    expect((await make({}, "wren")).body.versionId).not.toBe(first.versionId);
+    const pickup = (await make({ retake: true })).body;
+    expect(pickup.versionId).not.toBe(first.versionId);
+    expect((await make()).body.versionId).toBe(pickup.versionId);
+    expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(4);
+  });
+
+  it("keeps the recording if provider timings are incomplete and retries a definite refusal", async () => {
+    const make = () => read<MadeVoice>(call("jordan", "POST", "/api/editor/voice", {
+      text: "Look again.", voice: "Jordan", reuse: true, timestamps: true,
+    }));
+    speech = () => new Response("busy", { status: 429 });
+    expect((await make()).status).toBeGreaterThanOrEqual(400);
+    speech = () => Response.json({ audio_base64: Buffer.from([73, 68, 51, 33, 25]).toString("base64"),
+      alignment: { characters: ["Look"], character_start_times_seconds: [], character_end_times_seconds: [0.3] } });
+    const { versionId } = (await make()).body;
+    expect(versionId).toBeTruthy();
+    expect(libraryDb().prepare("SELECT provider FROM transcripts WHERE version_id = ?").get(versionId)).toBeUndefined();
+    expect((await make()).body.versionId).toBe(versionId);
+    expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(2);
+  });
+
+  it("never silently buys another take after an ambiguous provider failure", async () => {
+    speech = () => { throw new Error("disconnected"); };
+    const make = () => read(call("jordan", "POST", "/api/editor/voice", { text: "The next turn.", voice: "Jordan", reuse: true }));
+    expect((await make()).body.error).toContain("Could not reach ElevenLabs");
+    expect((await make()).body.error).toContain("Record again");
+    expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(1);
+  });
+
   it("voice_make, the AI's tool: says what to give, names the voices to ask about, then hands over the take editor_create makes the video from", async () => {
     const rpc = async (method: string, params: unknown = {}) =>
       (await (await app.request("/api/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: keys.robin! }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })).json()) as {

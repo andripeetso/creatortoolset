@@ -929,4 +929,11 @@ export const MIGRATIONS: string[] = [
    ALTER TABLE folder_scans ADD COLUMN details TEXT;`,
   // A photo can have several corrections. Remember which copy to restore after Keep as shot.
   `ALTER TABLE assets ADD COLUMN kept_blur_id TEXT;`,
+  // A receipt contains no script, key or audio. The digest includes the author, workspace and delivery.
+  `CREATE TABLE voice_receipts (
+     digest TEXT PRIMARY KEY,
+     library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+     version_id TEXT REFERENCES asset_versions(id) ON DELETE CASCADE,
+     save_ref TEXT
+   );`,
 ];

@@ -42,7 +42,7 @@ const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
 /**
  * Community → Skills: one list of every skill, each tagged with where it is used. The person's own first (tag, switch,
  * projects, edit, publish, remove), then the ones their packs and the server's plug-ins bring (a source line and a
- * switch). An Editor skill has no switch: an editing style picks it. A file dropped on the list opens Add with its
+ * switch). An Editor skill has no switch: an editing style picks it. A file dropped on the list opens a draft with its
  * text in the fields: `className` gives that drop its room where the list is the whole page. A tool's page in Settings →
  * Tools lists only its own places (`places`).
  */
@@ -53,7 +53,7 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
   const [publishing, setPublishing] = useState<Skill | null>(null);
   const [over, setOver] = useState(false);
   const reload = () => data.refresh().catch(() => {});
-  /** A dropped file opens Add with the file's text in the fields; nothing is saved until Add skill. */
+  /** Match only one personal skill in view. Keep its tool and settings and always show a draft first. */
   const drop = (e: DragEvent) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
@@ -61,7 +61,12 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
     void droppedSkillFile(e.dataTransfer, pickSkillFile)
       .then(draftOf)
       .then(
-        (read) => ("error" in read ? void toast.error(read.error) : setEditing({ draft: read })),
+        (read) => {
+          if ("error" in read) return void toast.error(read.error);
+          const matches = own.filter(s => s.name.trim().toLowerCase() === read.name.trim().toLowerCase());
+          const skill = matches.length === 1 ? matches[0] : undefined;
+          setEditing({ skill, draft: { ...read, when: read.when || skill?.when || "" } });
+        },
         () => void toast.error("Could not read the file"),
       );
   };
@@ -243,6 +248,7 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
         onDrop={drop}
         className={cn("space-y-3 rounded-lg", over && "outline-dashed outline-2 outline-offset-4 outline-ring")}
       >
+        {draft && initial && <p className="text-sm">This file matches your skill “{initial.name}”. Review the text before saving. Save updates the existing skill.</p>}
         <Field label="Name">
           <Input value={d.name} onChange={(e) => set({ name: e.target.value })} maxLength={SKILL_LIMITS.name} aria-label="Name" className="h-8" />
         </Field>

@@ -19,3 +19,13 @@ it("never counts unknown tails or silent files as clean joins", () => {
   expect(take).toMatchObject({ basis: "segments", trailing_s: null });
   expect(joinTimings([take, take], [], 0.85)[0]).toMatchObject({ total_s: null, review: true });
 });
+
+it("uses trimmed handles at joins and keeps internal pause cues on the source clock", () => {
+  const wave = { perSecond: 10, peaks: [0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0] };
+  const a = voiceTiming(wave, null, [], 1.2, 0.3, { in_s: 0.1, out_s: 1.05 });
+  expect(a).toMatchObject({ leading_s: 0.1, trailing_s: 0.05, pauses: [{ start_s: 0.4, end_s: 0.8 }] });
+  const b = voiceTiming(wave, null, [], 1.2, 0.3, { in_s: 0.85, out_s: 0.92 });
+  expect(b).toMatchObject({ leading_s: 0, trailing_s: 0, pauses: [] });
+  expect(joinTimings([a, b], [-0.1], 1)[0]).toMatchObject({ review: true, total_s: -0.05 });
+  expect(voiceTiming(wave, null, [], 1.2, 0.3, { in_s: 0, out_s: 2 })).toBeNull();
+});

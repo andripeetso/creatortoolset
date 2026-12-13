@@ -1,5 +1,5 @@
 import { storedVoiceWave } from "../editor/voice";
-import { joinTimings, voiceTiming } from "../editor/voice-check";
+import { joinTimings, voiceTiming, type VoiceRange } from "../editor/voice-check";
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
 import { SFX_TYPES } from "../../contracts/sfx";
@@ -276,12 +276,14 @@ export const libraryTools: ToolModule = {
     },
     {
       name: "voice_check",
-      description: "Check dry, untrimmed narration in playback order. Find long pauses and total gaps at joins using existing waveforms or transcript estimates. No generation, edits or charges.",
+      description: "Check dry narration, including trimmed takes, in playback order. Find long pauses and total gaps at joins using existing waveforms or transcript estimates. No generation, edits or charges.",
       inputSchema: {
         type: "object",
         properties: {
           version_ids: { type: "array", items: str, minItems: 1, maxItems: INSPECT_MAX_IDS },
-          padding_s: { type: "array", items: { type: "number", minimum: 0 }, description: "Extra silence inserted between each pair of takes, in seconds. Default zero." },
+          ranges: { type: "array", items: { type: "object", properties: { in_s: { type: "number", minimum: 0 }, out_s: { type: "number", exclusiveMinimum: 0 } }, required: ["in_s", "out_s"] }, description: "One source range per take in order. Omit for whole recordings. Assumes normal playback speed." },
+          padding_s: { type: "array", items: { type: "number" }, description: "Extra seconds between takes. Negative for overlap. Default zero." },
+          target_s: { type: "number", minimum: 0, description: "Optional intended pause. Return how much longer or shorter each gap is. No audio is changed." },
           minimum_s: { type: "number", exclusiveMinimum: 0, description: "Flag gaps at least this long. Default 0.85 seconds." },
         },
         required: ["version_ids"],
@@ -443,21 +445,36 @@ export const libraryTools: ToolModule = {
       const minimum = a.minimum_s ?? 0.85;
       if (typeof minimum !== "number" || !Number.isFinite(minimum) || minimum <= 0) throw new ToolError("Give a positive minimum_s in seconds.");
       const padding = a.padding_s ?? Array(ids.length - 1).fill(0);
-      if (!Array.isArray(padding) || padding.length !== ids.length - 1 || padding.some(n => !Number.isFinite(n) || n < 0))
-        throw new ToolError("Give one non-negative padding_s value per join.");
+      if (!Array.isArray(padding) || padding.length !== ids.length - 1 || padding.some(n => !Number.isFinite(n)))
+        throw new ToolError("Give one finite padding_s value per join.");
+      const ranges = a.ranges as VoiceRange[] | undefined;
+      if (ranges !== undefined && (!Array.isArray(ranges) || ranges.length !== ids.length ||
+        ranges.some(r => !r || !Number.isFinite(r.in_s) || !Number.isFinite(r.out_s) || r.in_s < 0 || r.out_s <= r.in_s)))
+        throw new ToolError("Give one range per take, with 0 ≤ in_s < out_s.");
+      const target = a.target_s;
+      if (target !== undefined && (typeof target !== "number" || !Number.isFinite(target) || target < 0))
+        throw new ToolError("Give a non-negative target_s.");
+      const difference = (gap: number | null) => target === undefined || gap == null ? {} : { over_target_s: Math.round((gap - target) * 1000) / 1000 };
       const { visible, db } = await inspectableVersions(ctx, [...new Set<string>(ids)]);
-      const results = new Map<string, ReturnType<typeof voiceTiming>>();
+      const takes: ReturnType<typeof voiceTiming>[] = ids.map(() => null);
       for (const r of visible) {
         const id = r.version_id;
         const wave = await storedVoiceWave(id);
-        results.set(id, voiceTiming(wave, wordsOf(db, id), segmentsOf(db, id), parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes })?.durationS, minimum));
+        const words = wordsOf(db, id), segments = segmentsOf(db, id);
+        const duration = parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes })?.durationS;
+        for (const [i, requested] of ids.entries()) {
+          if (id === requested) takes[i] = voiceTiming(wave, words, segments, duration, minimum, ranges?.[i]);
+        }
       }
-      const takes = ids.map(id => results.get(id) ?? null);
       return {
         minimum_s: minimum,
-        takes: takes.map((timing, i) => ({ version_id: ids[i], ...(timing ?? { unavailable: true }) })),
-        joins: joinTimings(takes, padding, minimum),
-        note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Verify trimmed clips and intentional holds against the actual edit.",
+        ...(target === undefined ? {} : { target_s: target }),
+        takes: takes.map((timing, i) => ({
+          version_id: ids[i], ...(ranges ? { range: ranges[i] } : {}),
+          ...(timing ? { ...timing, pauses: timing.pauses.map(g => ({ ...g, ...difference(g.duration_s) })) } : { unavailable: true }),
+        })),
+        joins: joinTimings(takes, padding, minimum).map(j => ({ ...j, ...difference(j.total_s) })),
+        note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Pause times are in the source file. Handles reflect the selected range. A negative join means speech may overlap. Check intentional holds against the actual edit.",
       };
     },
     media_inspect: async (a, ctx) => {

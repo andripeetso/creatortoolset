@@ -35,7 +35,9 @@ function boundary(text: string, limit: number) {
   if (end) return end;
   const space = window.search(/\s\S*$/u);
   if (space > 0) return space;
-  return /[\ud800-\udbff]/.test(text[limit - 1]!) ? limit - 1 : limit;
+  const last = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text).containing(limit);
+  // Even an unusually long run of combining marks must make progress.
+  return last?.index || (/[\ud800-\udbff]/.test(text[limit - 1]!) ? limit - 1 : limit);
 }
 
 export type VoicePart = { text: string; previous_text?: string; next_text?: string };
@@ -55,10 +57,9 @@ export function voicePlan(script: string, audition = false): VoicePart[] {
         if (end >= 180) break;
       }
     }
-    if (end > 0) {
-      texts.push(rest.slice(0, end).trimEnd());
-      rest = rest.slice(end).trimStart();
-    }
+    if (end < 1) end = boundary(rest, 350);
+    texts.push(rest.slice(0, end).trimEnd());
+    rest = rest.slice(end).trimStart();
   }
   while (rest.length > MAX_VOICE_CHARS) {
     const end = boundary(rest, 4500);
@@ -81,4 +82,22 @@ export function voiceWarnings(script: string): string[] {
   if (/\[[^\]\n]+\]|<\/?(?:break|prosody|emphasis)\b/i.test(script))
     warnings.push("Check delivery notes and tags. They may be spoken aloud.");
   return warnings;
+}
+
+/** A preview only. Keep ambiguous lines and inline cues for the author to review. */
+export function spokenCopy(script: string) {
+  const removed: string[] = [];
+  let front = false;
+  const lines = script.split(/\r?\n/).filter((line, i) => {
+    const trimmed = line.trim();
+    const heading = /^(?:#{1,6}\s*)?(?:section|chapter)\s+\d+\s*:/i.test(trimmed);
+    if (i === 0 && /^(?:#{1,6}\s*)?front matter:?$/i.test(trimmed)) front = true;
+    else if (!(front && /^(?:script id|working title|target language|estimated spoken runtime|target promo|original reference video)\s*:/i.test(trimmed))) {
+      if (trimmed) front = false;
+      if (!heading && !/^\[[^\]\n]+\]$/.test(trimmed)) return true;
+    }
+    removed.push(line);
+    return false;
+  });
+  return { text: lines.join("\n").trim(), removed };
 }
