@@ -319,6 +319,7 @@ export const WRITE_GATES: [string, Tool][] = [
   ["/api/sfx", "media"],
   ["/api/editor", "editor"],
   ["/api/edit-steps", "editor"],
+  ["/api/skills/video", "editor"],
   ["/api/folders/editor", "editor"],
   ["/api/folders/captions", "captions"],
   ["/api/folders/stories", "stories"],

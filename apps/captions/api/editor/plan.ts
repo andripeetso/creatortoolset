@@ -11,7 +11,7 @@ import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { packInstructions } from "../lib/packs";
 import { cutGuidance } from "../../contracts/video-skills";
-import { skillText } from "../lib/skills";
+import { skillText, videoCut } from "../lib/skills";
 import { CONTEXT_MAX, footageProfile, workspaceContext, workspaceOf } from "../lib/workshop/context";
 import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
@@ -465,6 +465,7 @@ export interface PlanInput {
   /** the generated clips' styles, each with a line saying what it looks like */
   gen: Array<{ id: string; line: string }>;
   packText?: string;
+  videoCut?: string;
   /** a version after the first: what the person said, and the last version of each plan (by name, v1 first) */
   revise?: Revise;
   /** active editing policy: controls whether static/UI shots are excluded and framing defaults */
@@ -732,7 +733,7 @@ export function planPrompt(i: PlanInput): { system: string; user: string } {
     parts.push(
       `A shot can also be a clip made from nothing, moving to the sound under it: {"generate":{"style":"one of the styles","palette":["#rrggbb"],"seed":1},"dur":2} in place of src and in. Styles:\n${i.gen.map((g) => `- ${g.id}: ${g.line}`).join("\n")}`,
     );
-  const system = [SYSTEM, i.policy && cutGuidance(i.policy.format), i.packText].filter(Boolean).join("\n\n");
+  const system = [SYSTEM, i.videoCut ?? (i.policy && cutGuidance(i.policy.format)), i.packText].filter(Boolean).join("\n\n");
   return { system, user: parts.join("\n\n") };
 }
 
@@ -2073,7 +2074,7 @@ async function planContext(edit: EditMeta, actor: string, sentences: Sentence[],
     portrait: size.h > size.w,
     totalSourceDurationS,
   });
-  const input: PlanInput = { brief: edit.brief, versions: edit.versions, targetS: edit.targetS, setup, index, words: wordsBySource(sentences), ...(song ? { song } : {}), gen, packText, policy };
+  const input: PlanInput = { brief: edit.brief, versions: edit.versions, targetS: edit.targetS, setup, index, words: wordsBySource(sentences), ...(song ? { song } : {}), gen, packText, policy, videoCut: await videoCut(actor, policy.format) };
   const repair: RepairContext = { index, ...(song ? { song } : {}), targetS: edit.targetS, size, fixedSize: !!edit.size?.w, gen: gen.map((g) => g.id), brief: edit.brief, policy };
   return { route, left, song, input, repair };
 }

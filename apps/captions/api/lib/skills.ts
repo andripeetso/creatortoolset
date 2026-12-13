@@ -2,7 +2,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PACK_LIMITS, PACK_SLOTS, isPackSkillSlot, skillNameKey, type InstalledPack, type PackSkillSlot } from "../../contracts/packs";
-import { SKILL_LIMITS, checkSkill, everyProject, isSkillPlace, oneLine, pickedByStyle, placeLabel, placeOf, type SharedSkill, type Skill, type SkillPlace } from "../../contracts/skills";
+import { EDIT_FORMATS, type EditFormat } from "../../contracts/editor-policy";
+import { cutGuidance, videoFields, videoFieldText, type VideoOverrides, type VideoSettings } from "../../contracts/video-skills";
+import { SKILL_LIMITS, plainText, checkSkill, everyProject, isSkillPlace, oneLine, pickedByStyle, placeLabel, placeOf, type SharedSkill, type Skill, type SkillPlace } from "../../contracts/skills";
 import type { ProviderOpts } from "../ai-complete";
 import { env } from "./env";
 import { pluginSkills } from "./plugin";
@@ -14,9 +16,9 @@ import { ask, onComputer } from "../work/on-computer";
 /**
  * Skills (contracts/skills.ts), each for one place. A person's own are kept per account; the ones from installed
  * Community packs live on the pack's installed record (api/lib/packs.ts), and a plug-in's in the plug-in
- * (api/lib/plugin.ts pluginSkills). This file keeps the own ones and each account's switches for the others:
+ * (api/lib/plugin.ts pluginSkills). This file keeps the personal skills, shared switches and changes to the built-in video skills:
  *
- *   $DATA_DIR/skills/<username>.json   {skills: Skill[], switched?: {<shared id>: on}}   (0600)
+ *   $DATA_DIR/skills/<username>.json   {skills: Skill[], switched?: {<shared id>: on}, video?: VideoSettings}   (0600)
  *
  * Where each place's skills go:
  * - assistant: the person's own only, a line each in the prompt and skill_read for a body (dockSkills).
@@ -25,7 +27,7 @@ import { ask, onComputer } from "../work/on-computer";
  *   instructions (slotSkills, read by packInstructions).
  * - editor.script: only the one an edit's editing style names (skillText).
  * What reaches a job is fixed in size and cut here again, whatever the files hold: at most SKILL_LIMITS.perTurn skills,
- * an own body at SKILL_LIMITS.body and a shared one at PACK_LIMITS.skillChars. An account with no skills gets no line,
+ * an own body at SKILL_LIMITS.body and a shared one at PACK_LIMITS.skillChars. Video processes are separate and selected by format. An account with no personal skills gets no line,
  * no file and no tool: every function here answers empty for it, and none of them throws.
  *
  * A skill saved before places has none and is the assistant's (placeOf), as it was; it no longer goes to the Workshop.
@@ -57,14 +59,26 @@ const isSkill = (s: unknown): s is Skill => {
 interface State {
   skills: Skill[];
   switched: Record<string, boolean>;
+  video?: VideoSettings;
 }
 
 async function readState(username: string): Promise<State> {
   if (!USER.test(username)) return { skills: [], switched: {} };
   try {
-    const state = JSON.parse(await readFile(fileOf(username), "utf-8")) as { skills?: unknown; switched?: unknown };
+    const state = JSON.parse(await readFile(fileOf(username), "utf-8")) as { skills?: unknown; switched?: unknown; video?: VideoSettings };
     const switched = state.switched && typeof state.switched === "object" && !Array.isArray(state.switched) ? Object.fromEntries(Object.entries(state.switched).filter(([, v]) => typeof v === "boolean")) : {};
-    return { skills: Array.isArray(state.skills) ? state.skills.filter(isSkill) : [], switched };
+    const video: VideoSettings = {};
+    for (const format of EDIT_FORMATS) {
+      const saved = state.video?.[format];
+      if (!saved) continue;
+      const changes: VideoOverrides = saved.on === false ? { on: false } : {};
+      for (const field of videoFields) {
+        const value = saved[field];
+        if (typeof value === "string" && videoFieldText(format, field) !== undefined) changes[field] = value;
+      }
+      if (Object.keys(changes).length) video[format] = changes;
+    }
+    return { skills: Array.isArray(state.skills) ? state.skills.filter(isSkill) : [], switched, video };
   } catch {
     return { skills: [], switched: {} };
   }
@@ -107,7 +121,7 @@ function change<T>(username: string, fn: (state: State) => T): Promise<T> {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
     const switched = Object.entries(state.switched).slice(-SWITCHES_KEPT);
-    await writeFile(tmp, JSON.stringify({ skills: state.skills, ...(switched.length ? { switched: Object.fromEntries(switched) } : {}) }), { mode: 0o600 });
+    await writeFile(tmp, JSON.stringify({ skills: state.skills, ...(state.video && Object.keys(state.video).length ? { video: state.video } : {}), ...(switched.length ? { switched: Object.fromEntries(switched) } : {}) }), { mode: 0o600 });
     await rename(tmp, file);
     return out;
   };
@@ -116,6 +130,61 @@ function change<T>(username: string, fn: (state: State) => T): Promise<T> {
   locks.set(key, settled);
   void settled.then(() => locks.get(key) === settled && locks.delete(key));
   return next;
+}
+
+export async function videoSettings(username: string): Promise<VideoSettings> {
+  return (await readState(username)).video ?? {};
+}
+
+/** Change only the submitted fields. Turning a skill on and off preserves its custom instructions. */
+export function updateVideoSkill(username: string, format: EditFormat, patch: unknown) {
+  return change(username, (state) => {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch) || !Object.keys(patch).length)
+      throw new SkillError("Choose a setting to change.");
+    const video = state.video ??= {};
+    const changes = { ...video[format] };
+    for (const [key, value] of Object.entries(patch)) {
+      if (key === "on" && typeof value === "boolean") {
+        if (value) delete changes.on;
+        else changes.on = false;
+        continue;
+      }
+      const field = videoFields.find(f => f === key);
+      if (!field || typeof value !== "string" || videoFieldText(format, field) === undefined)
+        throw new SkillError("Choose a field in this video skill.");
+      const text = plainText(value);
+      if (!text) throw new SkillError("Enter instructions for each step.");
+      if (text === videoFieldText(format, field)) delete changes[field];
+      else changes[field] = text;
+    }
+    const size = videoFields.reduce((n, field) => n + (changes[field] ?? videoFieldText(format, field) ?? "").length, 0);
+    if (size > SKILL_LIMITS.body) throw new SkillError("A video skill takes up to 20,000 characters.");
+    if (Object.keys(changes).length) video[format] = changes;
+    else delete video[format];
+    return video;
+  });
+}
+
+export function resetVideoSkills(username: string, format?: EditFormat) {
+  return change(username, (state) => {
+    if (format) delete state.video?.[format];
+    else delete state.video;
+    return state.video ?? {};
+  });
+}
+
+/** The computer asks for just the current cut instructions. The server identifies the account from the job. */
+export async function videoCut(username: string, format: EditFormat): Promise<string> {
+  if (onComputer.on) {
+    try {
+      return await ask("videoCut", format);
+    } catch (e) {
+      // A computer can update before its server, which still has the original fixed skills.
+      if (e instanceof Error && e.message === "No such read: videoCut") return cutGuidance(format);
+      throw e;
+    }
+  }
+  return cutGuidance(format, await videoSettings(username));
 }
 
 function changeWorkspace<T>(workspaceId: string, fn: (skills: Skill[]) => T): Promise<T> {
@@ -176,7 +245,7 @@ const noProjects = (place: SkillPlace, projectIds: string[] | undefined) => {
  * ticked. With SKILL_LIMITS.perTurn already on there it is kept switched off, so what the person typed is not lost.
  */
 export function addSkill(username: string, raw: { name?: unknown; when?: unknown; body?: unknown; projectIds?: unknown; place?: unknown }): Promise<Skill> {
-  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Community → Skills lists."));
+  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Settings → Skills lists."));
   const place = placeOf(raw);
   let draft: ReturnType<typeof draftOf>;
   const projectIds = projectIdsOf(raw.projectIds);
@@ -204,7 +273,7 @@ export function addSkill(username: string, raw: { name?: unknown; when?: unknown
  * when to use it where one is read, and no projects where a job has none.
  */
 export function updateSkill(username: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown; projectIds?: unknown; place?: unknown }): Promise<Skill | null> {
-  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Community → Skills lists."));
+  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Settings → Skills lists."));
   return change(username, ({ skills }) => {
     const skill = skills.find((s) => s.id === id);
     if (!skill) return null;
@@ -246,7 +315,7 @@ export function removeSkill(username: string, id: string): Promise<boolean> {
 
 /** Add a custom skill scoped to a workspace, shared across all members of that workspace. */
 export function addWorkspaceSkill(workspaceId: string, raw: { name?: unknown; when?: unknown; body?: unknown; place?: unknown }): Promise<Skill> {
-  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Community → Skills lists."));
+  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Settings → Skills lists."));
   const place = placeOf(raw);
   let draft: ReturnType<typeof draftOf>;
   try {

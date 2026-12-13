@@ -1,11 +1,12 @@
+import { EDIT_FORMATS } from "../contracts/editor-policy";
 import { Hono } from "hono";
 import { unattended } from "./assistant";
 import { innerCall, jobTurn, type AuthVars } from "./auth";
 import { listInstalled } from "./lib/packs";
-import { SkillError, addSkill, dockSkills, listSkills, removeSkill, setSharedOn, sharedSkills, sharedSwitches, skillNamed, updateSkill } from "./lib/skills";
+import { SkillError, addSkill, dockSkills, listSkills, removeSkill, resetVideoSkills, updateVideoSkill, videoSettings, setSharedOn, sharedSkills, sharedSwitches, skillNamed, updateSkill } from "./lib/skills";
 
 /**
- * Community → Skills (contracts/skills.ts, api/lib/skills.ts): the person's own skills and the ones their installed packs
+ * Settings → Skills (contracts/skills.ts, api/lib/skills.ts): the person's own skills and the ones their installed packs
  * and the server's plug-ins bring. The list, add one for a place, change (text, place, on or off, the projects it is for) and
  * remove; a shared skill's switch; and the one read the assistant's skill_read makes, which serves only their own.
  *
@@ -21,7 +22,7 @@ export const skillsApp = new Hono<{ Variables: AuthVars }>();
 skillsApp.use("*", async (c, next) => {
   if (c.req.method === "GET" || c.req.method === "HEAD") return next();
   if (c.get("user").role === "visitor" || innerCall.getStore() || c.req.header("authorization"))
-    return c.json({ error: "Skills are added and changed by the person, in Community → Skills." }, 403);
+    return c.json({ error: "Skills are added and changed by the person, in Settings → Skills." }, 403);
   return next();
 });
 
@@ -34,7 +35,25 @@ const sharedOf = async (username: string) => sharedSkills(await listInstalled(us
 
 skillsApp.get("/", async (c) => {
   const username = c.get("user").username;
-  return c.json({ skills: await listSkills(username), shared: await sharedOf(username) });
+  const [skills, shared, video] = await Promise.all([listSkills(username), sharedOf(username), videoSettings(username)]);
+  return c.json({ skills, shared, video });
+});
+
+skillsApp.patch("/video/:format", async (c) => {
+  const format = EDIT_FORMATS.find(f => f === c.req.param("format"));
+  if (!format) return c.json({ error: "Video skill not found" }, 404);
+  try {
+    return c.json(await updateVideoSkill(c.get("user").username, format, await c.req.json().catch(() => null)));
+  } catch (e) {
+    return c.json({ error: refusal(e) }, 400);
+  }
+});
+
+skillsApp.delete("/video", async (c) => c.json(await resetVideoSkills(c.get("user").username)));
+skillsApp.delete("/video/:format", async (c) => {
+  const format = EDIT_FORMATS.find(f => f === c.req.param("format"));
+  if (!format) return c.json({ error: "Video skill not found" }, 404);
+  return c.json(await resetVideoSkills(c.get("user").username, format));
 });
 
 /** A shared skill's switch: `{on}`. */

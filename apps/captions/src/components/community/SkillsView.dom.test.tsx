@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { VIDEO_SKILLS } from "@contracts/video-skills";
+import { useAuth } from "@/lib/auth";
 import { SkillsView } from "./SkillsView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -34,13 +35,16 @@ it("skills are one list, each tagged with where it is used, and a skill file dro
   expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Skill"]')!.value).toContain("The narration is the clock.");
 });
 
-it("shows the Editor's process as read-only steps and keeps it off unrelated tool pages", () => {
+it("opens the shipped instructions for editing and keeps video skills off unrelated tools", () => {
+  useAuth.setState({ me: { username: "ada", role: "admin", cloud: false, off: [] } });
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   act(() => root.render(<SkillsView places={["editor.script"]} />));
-  const doc = [...host.querySelectorAll("details")].find(el => el.querySelector("summary")?.textContent?.includes("Online documentary"))!;
-  expect(doc.textContent).toContain(VIDEO_SKILLS.documentary.cut);
-  expect(doc.querySelector("button,input")).toBeNull();
+  const edit = host.querySelector<HTMLButtonElement>('button[aria-label="Edit Online documentary"]')!;
+  expect(host.querySelector('[aria-label="Turn Online documentary on or off"]')?.getAttribute("aria-checked")).toBe("true");
+  act(() => edit.click());
+  expect([...document.querySelectorAll<HTMLTextAreaElement>('textarea[aria-label="Editing"]')].at(-1)?.value).toBe(VIDEO_SKILLS.documentary.cut);
+  expect([...document.querySelectorAll<HTMLTextAreaElement>('textarea[aria-label="Narration"]')].at(-1)?.value).toContain("voice_plan");
   act(() => root.render(<SkillsView places={["workshop.review"]} />));
   expect(host.textContent).not.toContain("Online documentary");
   act(() => root.unmount());

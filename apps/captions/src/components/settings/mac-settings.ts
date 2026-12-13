@@ -11,7 +11,7 @@ export function macSettingsBlocks(list: SettingsEntry[]) {
     const ai: SettingsEntry[] = [];
     const connections: SettingsEntry[] = [];
     for (const entry of block.items) {
-      if (entry.id === "assistant" || entry.id === "providers") ai.push(entry);
+      if (entry.id === "assistant" || entry.id === "skills" || entry.id === "providers") ai.push(entry);
       else if (["devices", "servers", "own-ai"].includes(entry.id)) connections.push(entry);
       else app.push(entry);
     }

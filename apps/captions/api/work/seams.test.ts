@@ -222,7 +222,7 @@ describe("the seams: a step on a computer leaves what it leaves on the server", 
     expect(tree(r.c.cache)).toEqual(tree(r.s.cache));
     expect(readFileSync(path.join(r.c.edit, "shots.json"), "utf8")).toContain('"kind":"hard edit"');
     // the workspace's context, styles and packs came from the server, as the job's account
-    expect([...new Set(asked)].sort()).toEqual(["finishedProfile", "footageProfile", "packInstructions", "styleBlock", "workspaceSetup"]);
+    expect([...new Set(asked)].sort()).toEqual(["finishedProfile", "footageProfile", "packInstructions", "styleBlock", "videoCut", "workspaceSetup"]);
     expect(aiAsked).toBe(1);
 
     r = await both(e.id, "draft", "v1");

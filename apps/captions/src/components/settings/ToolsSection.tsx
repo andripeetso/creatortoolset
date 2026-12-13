@@ -72,7 +72,7 @@ function useHomeSwitches() {
   return { view, hidden, set };
 }
 
-/** The skill places that are part of a tool (the assistant's are no tool's: Community → Skills has them). */
+/** The skill places that are part of a tool (the assistant's are no tool's: Settings → Skills has them). */
 export const skillPlacesOf = (t: HomeTile): SkillPlace[] => SKILL_PLACES.filter((p): p is PackSkillSlot | "workshop.write" => p !== "assistant" && SLOT_TOOL[p] === t);
 
 /** Community has something to add to a tool: packs and skills have a place in it, or a plug-in adds a step to it. */

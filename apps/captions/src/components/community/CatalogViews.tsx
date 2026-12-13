@@ -41,6 +41,15 @@ export function ExploreView({ entries, installed, updates, q, reload }: CatalogP
   );
 }
 
+/** Community offers downloads. The account’s skill settings live in Settings. */
+export function SkillCatalog({ entries, q, reload }: Pick<CatalogProps, "entries" | "q" | "reload">) {
+  return (
+    <Section title="Available skills" action={<Link className="text-sm underline-offset-2 hover:underline" to="/settings/skills">Manage skills</Link>}>
+      <PackList entries={matching(entries, q)} installed={[]} updates={[]} reload={reload} empty={q ? "No skills found" : "No new skills"} />
+    </Section>
+  );
+}
+
 /** One section: the packs that work in that place. */
 export function KindView({ kind, entries, installed, updates, q, reload }: CatalogProps & { kind: KindId }) {
   const shown = matching(entries, q).filter((e) => packKinds(e.contains).some((k) => k.id === kind));

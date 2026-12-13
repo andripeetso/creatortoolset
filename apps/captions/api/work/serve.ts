@@ -7,7 +7,8 @@ import type { PackSlot } from "../../contracts/packs";
 import { aiErrorJson, aiFor, aiScope, completeWithFallback } from "../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../ai-vision";
 import { packInstructions } from "../lib/packs";
-import { skillText } from "../lib/skills";
+import { EDIT_FORMATS } from "../../contracts/editor-policy";
+import { skillText, videoCut } from "../lib/skills";
 import { CONTEXT_MAX, footageProfile } from "../lib/workshop/context";
 import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
@@ -97,6 +98,11 @@ const CALLS: Record<string, (h: { edit: EditMeta; actor: string }, args: unknown
   packInstructions: ({ edit, actor }, [slot, projectId, tools]) => {
     if (typeof slot !== "string" || !slot.startsWith("editor.")) throw new Refused("Not an Editor slot");
     return packInstructions(actor, slot as PackSlot, str(projectId) === edit.projectId ? edit.projectId : null, { ai: routeFor(actor, "Editor", edit.ai), ...(tools === true ? { tools: true } : {}) });
+  },
+  videoCut: ({ actor }, [value]) => {
+    const format = EDIT_FORMATS.find(f => f === value);
+    if (!format) throw new Refused("Unknown video format");
+    return videoCut(actor, format);
   },
   skillText: ({ edit, actor }, [ids, projectId, tools]) => {
     const names = Array.isArray(ids) ? ids.filter((x): x is string => typeof x === "string") : [];

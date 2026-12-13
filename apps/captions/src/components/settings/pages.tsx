@@ -18,6 +18,7 @@ import { MediaLibrarySection } from "./MediaLibrarySection";
 import { SoundEffectsSection } from "./SoundEffectsSection";
 import { ServersSection } from "./ServersSection";
 import { AssistantSection, GeneralSection } from "./GeneralSection";
+import { SkillsView } from "@/components/community/SkillsView";
 import { ToolsSection } from "./ToolsSection";
 import { VoiceSection } from "./VoiceSection";
 import { DictationSection } from "./DictationSettings";
@@ -32,6 +33,7 @@ type PageBody = ComponentType<{ sub?: string }>;
 export const PAGE_BODIES: Record<SettingsPageId, PageBody> = {
   general: GeneralSection,
   assistant: AssistantSection,
+  skills: () => <SkillsView />,
   appearance: AppearanceSection,
   tools: ToolsSection,
   folders: FoldersSection,

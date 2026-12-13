@@ -234,7 +234,7 @@ export interface InstalledPack extends PackManifest, PackEditorItems {
   /** Projects that switched the pack's instructions off. */
   off: string[];
   instructions: Partial<Record<PackSlot, string>>;
-  /** The pack's skills, switched on and off with it (and one by one in Community → Skills). */
+  /** The pack's skills, switched on and off with it (and one by one in Settings → Skills). */
   skills?: PackSkill[];
   /** The pack's Home layout, kept so Use on Home can apply it (never applied by install or update). */
   home?: PackHome;

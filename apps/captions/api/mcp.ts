@@ -22,7 +22,7 @@ import { EDIT_MODES, EDIT_STEPS } from "../contracts/editor";
 import { env, serverKind } from "./lib/env";
 import { routeFor } from "./lib/providers";
 import { deviceName } from "./lib/devices";
-import { dockSkills } from "./lib/skills";
+import { dockSkills, videoSettings } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { myKeys } from "./my-keys";
@@ -1362,7 +1362,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       return { status: "queued", from: a.kind, ...(a.draft ? { draft: a.draft } : {}), ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}), note };
     },
     editor_guide: async (a) => {
-      const guide = guideFor(a);
+      const guide = guideFor(a, await videoSettings(user.username));
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       if (turn) noteVideoStart(user.username, turn, guide.staged);
       return guide;

@@ -31,7 +31,13 @@ describe("Settings redirects", () => {
     expect(resolveSection("this-mac", local)).toEqual({ kind: "redirect", to: "/settings/devices" });
     expect(resolveSection("my-keys", local)).toEqual({ kind: "redirect", to: "/settings/keys" });
     expect(resolveSection("packs", local)).toEqual({ kind: "redirect", to: "/community/installed" });
-    expect(resolveSection("skills", local)).toEqual({ kind: "redirect", to: "/community/skills" });
+
+  });
+
+  it("opens skill management directly for every account", () => {
+    for (const ctx of [local, localMember, hostedAdmin, { ...hostedAdmin, mac: true }]) {
+      expect(resolveSection("skills", ctx)).toEqual({ kind: "page", id: "skills" });
+    }
   });
 
   it("sends a page this install does not show to General", () => {

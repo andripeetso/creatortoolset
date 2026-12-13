@@ -42,7 +42,8 @@ A tool is what you use; plug-ins, packs, and skills are what you add to it; Comm
 - Map pack slots to tools in `SLOT_TOOL` (`contracts/packs.ts`) and Community kinds in `KIND_TOOL` (`packs-helpers.ts`); add new slots or kinds there, never as a standalone page.
 - **Community** sorts the same way: one section per tool (`/community/tool/<tile>`: team plug-ins for it, then packs reaching it, each row labelled with its kind), Home layouts, and Other (plug-ins naming no tool).
   - **Installed** shows **Plug-ins** (built into this server, or on the Mac app's own server the folders in the user's plug-ins folder, each with its switch) and then **Packs**.
-  - **Skills** lists every skill by the place it acts, including the assistant's (no tool page lists assistant skills).
+  - **Skills** lists available packs containing skills, with a link to manage them in Settings.
+- **Settings → Skills** manages personal, built-in and installed skills across tools. Built-in video skills start on and can be edited or reset individually or together. Tool pages show the relevant subset.
 - A plug-in's pieces appear where built-in ones do: steps and skills on its tool's page, Settings section in the matching group (no group, or a server-wide `adminTab`: the Plug-ins block), tiles on Home, replacement pages in place of built-in ones. **Community → Installed** is the one place that names the whole plug-in.
 - Plug-in authors must give `name` and `about` (one line) in both `plugin.ts` and `web.tsx` (see `apps/captions/plugin-examples/hello`); `GET /api/plugins` and Community read these.
 

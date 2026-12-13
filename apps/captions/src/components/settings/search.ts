@@ -33,6 +33,7 @@ export type ApiKeyRowId = `api-key-${MyKeyEnv}`;
 export type ServerKeyRowId = `server-key-${ServiceKeyEnv}`;
 
 const STATIC_ROWS = [
+  { section: "skills", id: "video-skills", title: "Built-in video skills", keywords: ["documentary", "vlog", "interview", "slideshow", "podcast", "editor", "reset", "default", "video"] },
   // General: how the app behaves here, setup, this computer's saved data
   { section: "general", id: "confirm-deletes", title: "Confirm deletes", keywords: ["trash", "delete", "confirm", "comment"] },
   { section: "general", id: "status-colours", title: "Workshop status colours", keywords: ["status", "colour", "color", "sidebar", "workshop"] },

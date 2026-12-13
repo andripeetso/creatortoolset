@@ -11,7 +11,7 @@ import { HOME_TILE_NAMES } from "./tools";
  * PACK_SKILL_SLOTS names (contracts/packs.ts), never to the assistant.
  */
 
-/** Every place a skill can act, in the order Community → Skills shows them. */
+/** Every place a skill can act, in the order Settings → Skills shows them. */
 export const SKILL_PLACES = ["assistant", "workshop.write", ...PACK_SKILL_SLOTS] as const;
 export type SkillPlace = (typeof SKILL_PLACES)[number];
 export const isSkillPlace = (s: unknown): s is SkillPlace => (SKILL_PLACES as readonly unknown[]).includes(s);

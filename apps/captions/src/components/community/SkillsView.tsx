@@ -1,5 +1,5 @@
 import { useRef, useState, type DragEvent, type ReactNode } from "react";
-import { ChevronRight, FileText, Globe, Pencil, Plus, Trash2 } from "lucide-react";
+import { FileText, Globe, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   SKILL_LIMITS,
@@ -18,7 +18,9 @@ import {
   type SkillPlace,
 } from "@contracts/skills";
 import { isPackSkillSlot } from "@contracts/packs";
-import { videoSkills } from "@contracts/video-skills";
+import { Link } from "react-router";
+import { VideoSkillsSection } from "@/components/settings/VideoSkillsSection";
+import { PageAction } from "@/components/settings/page-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,7 +29,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useCachedLoad } from "@/lib/local-cache";
 import { addSkill, droppedSkillFile, listSkills, removeSkill, setSharedOn, updateSkill } from "@/lib/skills";
 import { cn } from "@/lib/utils";
-import { Card, EmptyRow, ErrorRow, FormDialog, ListRow, LoadingRow, RowMenu, Section, SettingsSelect, saveFailed } from "@/components/settings/ui";
+import { Card, EmptyRow, ErrorRow, FormDialog, ListRow, LoadingRow, RowMenu, Section, SettingsSelect, markSave, saveFailed } from "@/components/settings/ui";
 import { msg } from "@/components/settings/helpers";
 import { ProjectsPicker } from "./ProjectsPicker";
 import { PublishDialog } from "./PublishDialog";
@@ -41,7 +43,7 @@ async function draftOf(file: File | null): Promise<SkillDraft | { error: string 
 const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
 
 /**
- * Community → Skills: one list of every skill, each tagged with where it is used. The person's own first (tag, switch,
+ * Settings → Skills: one list of every skill, each tagged with where it is used. The person's own first (tag, switch,
  * projects, edit, publish, remove), then the ones their packs and the server's plug-ins bring (a source line and a
  * switch). An Editor skill has no switch: an editing style picks it. A file dropped on the list opens a draft with its
  * text in the fields: `className` gives that drop its room where the list is the whole page. A tool's page in Settings →
@@ -49,11 +51,11 @@ const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
  */
 export function SkillsView({ places = SKILL_PLACES, className }: { places?: readonly SkillPlace[]; className?: string } = {}) {
   // own: this window's saves read the list again too, and a pack installed here brings its skills
-  const data = useCachedLoad<{ skills: Skill[]; shared?: SharedSkill[] }>("/api/skills", listSkills, { topic: ["skills", "packs"], own: true });
+  const data = useCachedLoad("/api/skills", listSkills, { topic: ["skills", "packs"], own: true });
   const [editing, setEditing] = useState<{ skill?: Skill; draft?: SkillDraft } | null>(null);
   const [publishing, setPublishing] = useState<Skill | null>(null);
   const [over, setOver] = useState(false);
-  const reload = () => data.refresh().catch(() => {});
+  const reload = () => data.refreshAfterWrite().catch(() => {});
   /** Match only one personal skill in view. Keep its tool and settings and always show a draft first. */
   const drop = (e: DragEvent) => {
     if (!hasFiles(e)) return;
@@ -90,6 +92,9 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
         onDrop={drop}
         className={cn("rounded-lg", className, over && "outline-dashed outline-2 outline-offset-4 outline-ring")}
       >
+        {places.includes("assistant") && (
+          <PageAction><Button size="sm" variant="outline" asChild><Link to="/community/skills">Browse Community</Link></Button></PageAction>
+        )}
         <Section
           title="Skills"
           action={
@@ -108,7 +113,9 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
             ))}
           </Card>
         </Section>
-        {showVideo && <VideoSkills />}
+        {showVideo && (
+          <VideoSkillsSection settings={data.data.video ?? {}} onSaved={(video) => data.set(old => old ? { ...old, video } : old)} />
+        )}
       </div>
       {editing && (
         <SkillDialog
@@ -128,30 +135,6 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
   );
 }
 
-function VideoSkills() {
-  return (
-    <Section title="Built-in video skills" className="mt-6">
-      <p className="text-sm text-muted-foreground">The Editor uses the video format to choose a process, or you can select one with / in Assistant.</p>
-      <Card>
-        {videoSkills.map((skill) => (
-          <details key={skill.id} className="group">
-            <summary className="flex cursor-pointer list-none items-center gap-3 rounded-lg px-3 py-2.5 hover:bg-accent/50 sm:px-4 [&::-webkit-details-marker]:hidden">
-              <ChevronRight className="size-4 shrink-0 text-muted-foreground group-open:rotate-90" aria-hidden />
-              <span>
-                <span className="block text-sm font-medium">{skill.name}</span>
-                <span className="block text-xs text-muted-foreground">{skill.when}</span>
-              </span>
-            </summary>
-            <ol className="ms-10 list-decimal space-y-2 pb-4 pe-4 ps-4 text-sm leading-relaxed marker:text-muted-foreground sm:ms-11">
-              {[skill.start, ...(skill.prepare ?? []), skill.cut, skill.check].map((step) => <li key={step}>{step}</li>)}
-            </ol>
-          </details>
-        ))}
-      </Card>
-    </Section>
-  );
-}
-
 /** A skill's name with the tag that says where it is used. */
 const named = (name: string, tag?: string) => (
   <span className="flex min-w-0 items-center gap-2">
@@ -166,7 +149,7 @@ const named = (name: string, tag?: string) => (
 
 function OwnRow({ skill: s, tag, onEdit, onPublish, onChanged }: { skill: Skill; tag?: string; onEdit: () => void; onPublish: () => void; onChanged: () => Promise<void> }) {
   const place = placeOf(s);
-  const save = (patch: Parameters<typeof updateSkill>[1]) => updateSkill(s.id, patch).then(onChanged).catch((e) => saveFailed(msg(e)));
+  const save = (patch: Parameters<typeof updateSkill>[1]) => markSave(updateSkill(s.id, patch)).then(onChanged).catch((e) => saveFailed(msg(e)));
   return (
     <ListRow
       icon={<FileText />}
@@ -205,7 +188,7 @@ function SharedRow({ skill: s, tag, onChanged }: { skill: SharedSkill; tag?: str
       subtitle={`${s.source === "community" ? "Community" : "Plug-in"}: ${s.from}`}
       actions={
         pickedByStyle(s.place) ? undefined : (
-          <Switch checked={s.on} onCheckedChange={(on) => void setSharedOn(s.id, on).then(onChanged).catch((e) => saveFailed(msg(e)))} aria-label={`Turn ${s.name} on or off`} />
+          <Switch checked={s.on} onCheckedChange={(on) => void markSave(setSharedOn(s.id, on)).then(onChanged).catch((e) => saveFailed(msg(e)))} aria-label={`Turn ${s.name} on or off`} />
         )
       }
     />

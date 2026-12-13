@@ -1,4 +1,4 @@
-import { VIDEO_SKILLS } from "../../contracts/video-skills";
+import { configuredVideoSkill, type VideoSettings } from "../../contracts/video-skills";
 import type { EditFormat, EditPolicy } from "../../contracts/editor-policy";
 
 /**
@@ -7,7 +7,7 @@ import type { EditFormat, EditPolicy } from "../../contracts/editor-policy";
  */
 
 /** Keep only the routing decision in the two general prompts. */
-export const EDIT_START = `For a new video or an explicit video skill, call editor_guide first to open the matching built-in process, before media_search, ask_folder or editor_create. Pass the creator's own words. Infer the intended result, even if unnamed. A reel from a podcast is a reel. A real story told through narration and archive is a documentary, even on YouTube. For chapters, sourcing or a new series look, set passes=true. Recommend a plan and review one sample before scaling a large project unless the creator chose another workflow. Skip this for routine revisions, feedback, titles and captions unless a skill was requested. Leave finished work alone when feedback is for next time.`;
+export const EDIT_START = `For a new video or an explicit video skill, call editor_guide first to open the matching built-in process, before media_search, ask_folder or editor_create. Pass the creator's own words. Infer the intended result, even if unnamed. A reel from a podcast is a reel. A real story told through narration and archive is a documentary, even on YouTube. For chapters, sourcing or a new series look, set passes=true. Follow the returned workflow and the creator’s choices. If the skill is off, follow the brief directly. Skip this for routine revisions, feedback, titles and captions unless a skill was requested. Leave finished work alone when feedback is for next time.`;
 
 /** Returned on demand for substantial productions, across formats. */
 export const LARGE_EDIT_GUIDE = `Guide the creator in passes. Follow explicit instructions for an uninterrupted run or an already approved workflow. Pick up at the current pass.
@@ -97,8 +97,9 @@ export function houseRulesFor(policy?: EditPolicy | null): string {
 }
 
 /** Policy-aware checklist for the Director's pass. */
-export function directorChecklistFor(policy?: EditPolicy | null): string {
+export function directorChecklistFor(policy?: EditPolicy | null, settings: VideoSettings = {}): string {
   if (!policy) return FORMAT_CHECKLIST.custom;
   const format = policy.format;
-  return [FORMAT_CHECKLIST[format] ?? FORMAT_CHECKLIST.custom, VIDEO_SKILLS[format]?.check].filter(Boolean).join(" ");
+  const skill = configuredVideoSkill(format, settings);
+  return skill ? [FORMAT_CHECKLIST[format], skill.check].join(" ") : FORMAT_CHECKLIST.custom;
 }

@@ -17,7 +17,7 @@ import { findStyle, listedIn } from "./editor/styles";
 import { carouselStyles, findAnimation } from "./editor/animation-styles";
 import { editRole, readEdit, seesEdit } from "./editor/store";
 import { readMeta, workspaceOfVideo } from "./review";
-import { dockSkills } from "./lib/skills";
+import { dockSkills, videoSettings } from "./lib/skills";
 
 export { refKey };
 
@@ -76,6 +76,7 @@ export async function resolveRefs(
   let libraryIds: Set<string> | null = null;
   let knowledgeList: Awaited<ReturnType<typeof contextFiles>> | null = null;
   let skillsList: Awaited<ReturnType<typeof dockSkills>> | null = null;
+  let videoPrefs: Awaited<ReturnType<typeof videoSettings>> | undefined;
   let styleOwner: string | null = null;
   const inWs = listedIn(ws);
 
@@ -227,6 +228,8 @@ export async function resolveRefs(
         const video = videoSkillById(ref.id);
         if (video) {
           if (!mayUse(user, "editor")) return null;
+          videoPrefs ??= await videoSettings(user.username);
+          if (videoPrefs[video.format]?.on === false) return null;
           out.push({ kind: "skill", id: video.id, title: video.name, detail: "Built-in video skill" });
           break;
         }

@@ -6,16 +6,14 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/components/ui
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { hasThisMac } from "@/components/settings/ThisMacSection";
-import { PageTitleContext } from "@/components/settings/page-action";
 import { Card, ErrorRow, LoadingRow } from "@/components/settings/ui";
 import { PACK_KINDS, PACK_TOOLS, packKinds, reachesTool } from "@/components/community/packs-helpers";
-import { ExploreView, KindView, ToolView } from "@/components/community/CatalogViews";
+import { ExploreView, KindView, SkillCatalog, ToolView } from "@/components/community/CatalogViews";
 import { InstalledView } from "@/components/community/PacksInstalled";
 import { ToolPlugins, stepsFor, useSteps } from "@/components/community/PluginsCatalog";
 import { TOOL_ICONS } from "@/components/setup/ToolNeeds";
 import { HOME_TILES, HOME_TILE_NAMES, isHomeTile, type HomeTile } from "@contracts/tools";
 import { PackDetailView } from "@/components/community/PackDetailView";
-import { SkillsView } from "@/components/community/SkillsView";
 import { useCommunityData } from "@/components/community/useCommunityData";
 import { hasTeam, useAuth, useMe } from "@/lib/auth";
 import { mergePluginInfo } from "@/lib/plugin";
@@ -57,7 +55,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
   const team = useAuth((s) => hasTeam(s.kind));
   const [q, setQ] = useState("");
   const steps = useSteps();
-  const isCatalog = ["explore", "tool", "home", "other"].includes(section);
+  const isCatalog = ["explore", "tool", "home", "other", "skills"].includes(section);
   if (RETIRED[section]) return <Navigate to={RETIRED[section]} replace />;
   if (section === "tool" && !isHomeTile(sub)) return <Navigate to="/community/explore" replace />;
   if (section !== "pack" && !SECTIONS.includes(section)) return <Navigate to="/community/explore" replace />;
@@ -65,6 +63,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
   const tools = HOME_TILES.filter((t) => PACK_TOOLS.includes(t) || stepsFor(steps.view, t).length > 0);
   const others = stepsFor(steps.view, null).length;
   const installed = data.installed ?? [];
+  const availableSkills = data.catalog?.filter(e => e.contains.skills && !installed.some(p => p.id === e.id));
   const plugins = mergePluginInfo(webPlugins, data.serverPlugins, { me, team });
   const waiting = data.updates.length;
   const title =
@@ -92,9 +91,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
     ) : section === "other" ? (
       <ToolPlugins steps={steps} tool={null} q={q} />
     ) : section === "skills" ? (
-      <PageTitleContext.Provider value="Skills">
-        <SkillsView className="min-h-[60vh]" />
-      </PageTitleContext.Provider>
+      catalogWaiting ? waitingCard : <SkillCatalog entries={availableSkills ?? []} q={q} reload={data.reload} />
     ) : section === "installed" ? (
       <InstalledView plugins={plugins} folderPlugins={data.folderPlugins} installed={data.installed} updates={data.updates} reload={data.reload} error={data.error} />
     ) : section === "tool" && !PACK_TOOLS.includes(sub as HomeTile) ? (
@@ -170,6 +167,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
             <nav aria-label="Community sections" className={desktop ? "mac-settings-list flex flex-col gap-0.5" : "flex gap-1 overflow-x-auto md:flex-col md:overflow-visible"}>
               <span className="hidden px-2.5 pb-1 text-xs font-medium text-sidebar-foreground/60 md:block">Discover</span>
               {nav("explore", "Explore", Compass, data.catalog ? data.catalog.length + stepsFor(steps.view, "all").length : undefined)}
+              {nav("skills", "Skills", BookOpenText, availableSkills?.length)}
               {tools.map((t) =>
                 nav(`tool/${t}`, HOME_TILE_NAMES[t], TILE_ICONS[t], data.catalog ? data.catalog.filter((e) => reachesTool(e.contains, t)).length + stepsFor(steps.view, t).length : undefined),
               )}
@@ -178,7 +176,6 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
               {others > 0 && nav("other", "Other", Puzzle, others)}
               <span className="hidden px-2.5 pb-1 pt-4 text-xs font-medium text-sidebar-foreground/60 md:block">You</span>
               {nav("installed", "Installed", Package, data.installed ? installed.length + plugins.length : undefined, waiting > 0)}
-              {nav("skills", "Skills", BookOpenText)}
             </nav>
           </div>
           {/* a div, not <main>: chat mode lays out and hides every <main> as the page beside the chats (SettingsPage) */}

@@ -25,7 +25,7 @@ const { pairDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
 const { INSTRUCTIONS_MAX } = await import("./lib/workshop/prompt");
-const { listSkills, skillFiles, skillLines, skillText } = await import("./lib/skills");
+const { listSkills, skillFiles, skillLines, skillText, videoCut, videoSettings } = await import("./lib/skills");
 import { SKILL_LIMITS, type Skill } from "../contracts/skills";
 
 const ana = createUser("ana", "password1");
@@ -113,6 +113,60 @@ const skillPaths = (j: Job) => Object.keys(j.files ?? {}).filter((p) => p.starts
 const HOOKS = { name: "Hook rules", when: "When writing the first line of a reel", body: "Open on the result, not the setup.\nNever start with a question." };
 /** The same skill for the Workshop's writing: a skill with no place is the assistant's. */
 const WRITING = { ...HOOKS, place: "workshop.write" };
+
+describe("built-in video skills", () => {
+  const path = "/api/skills/video";
+  const doc = path + "/documentary";
+  const guide = async () => JSON.parse((await tool(fullKey, "editor_guide", { brief: "A documentary" })).text);
+
+  it("uses defaults without an install, scopes edits to the account and resets one or all without touching personal skills", async () => {
+    const { VIDEO_SKILLS } = await import("../contracts/video-skills");
+    const { directorPrompt } = await import("./editor/chat");
+    const { defaultPolicyFor } = await import("../contracts/editor-policy");
+    const original = await guide();
+    expect(original.skill.cut).toBe(VIDEO_SKILLS.documentary.cut);
+    const own = await add(HOOKS);
+    const patch = { start: "Read the diaries.", cut: "Keep the witness together.", check: "Check each location.", narration: "Pause here.\n\nCheck names." };
+    expect((await call(me, doc, "PATCH", patch)).status).toBe(200);
+    expect((await guide())).toMatchObject({ first_move: patch.start, narration: ["Pause here.", "Check names."], skill: { cut: patch.cut } });
+    expect(await videoCut("ana", "documentary")).toContain(patch.cut);
+    expect(await videoCut("nico", "documentary")).toContain(VIDEO_SKILLS.documentary.cut);
+    const director = async () => directorPrompt("Tiny", "v1", undefined, undefined, defaultPolicyFor("documentary"), await videoSettings("ana"));
+    expect(await director()).toContain(patch.check);
+    expect((await call(me, doc, "PATCH", { on: false })).status).toBe(200);
+    expect((await call(me, "/api/assistant/turn", "POST", { text: "Use it", refs: [{ kind: "skill", id: "video:documentary" }] })).status).toBe(400);
+    const off = await guide();
+    expect(off.staged).toBe(false);
+    expect(off.skill).toBeUndefined();
+    expect(off.narration).toBeUndefined();
+    expect(off.visual_direction).toBeUndefined();
+    expect(off.delivery).toBeUndefined();
+    expect(await videoCut("ana", "documentary")).toBe("");
+    expect(await director()).not.toContain(patch.check);
+    await call(me, doc, "PATCH", { on: true });
+    expect((await guide()).skill.cut).toBe(patch.cut);
+    await call(me, path + "/slideshow", "PATCH", { on: false });
+    await call(me, doc, "DELETE");
+    expect(await guide()).toEqual(original);
+    expect(await videoSettings("ana")).toEqual({ slideshow: { on: false } });
+    expect((await call(me, path, "DELETE")).body).toEqual({});
+    expect((await mine()).map(s => s.id)).toEqual([own.id]);
+    await clear();
+  });
+
+  it("accepts only supported fields from a signed-in person and preserves earlier choices on errors", async () => {
+    expect((await call(me, doc, "PATCH", { on: false })).status).toBe(200);
+    for (const patch of [{ on: "false" }, { cut: 4 }, { check: "  " }, { script: "new" }, { start: "x".repeat(SKILL_LIMITS.body + 1) }]) {
+      expect((await call(me, doc, "PATCH", patch)).status).toBe(400);
+    }
+    expect((await call(me, path + "/slideshow", "PATCH", { narration: "unexpected" })).status).toBe(400);
+    expect((await call(me, path + "/unknown", "DELETE")).status).toBe(404);
+    expect((await call({ authorization: fullKey }, doc, "PATCH", { on: true })).status).toBe(403);
+    expect((await call({ ...me, "user-agent": "Safari/605" }, path, "DELETE")).status).toBe(403);
+    expect((await call(me, "/api/skills")).body.video).toEqual({ documentary: { on: false } });
+    await call(me, path, "DELETE");
+  });
+});
 
 describe("an account with no skills", () => {
   it("the assistant's prompt and tool list are what they were: adding a skill adds one block and one tool, and switching it off takes both away again", async () => {
@@ -371,7 +425,7 @@ describe("who may write a skill", () => {
   it("the person at their own screen, and nobody else: not an AI key, not the assistant's token, not a tool's own call", async () => {
     await clear();
     const skill = await add(HOOKS);
-    const refused = { error: "Skills are added and changed by the person, in Community → Skills." };
+    const refused = { error: "Skills are added and changed by the person, in Settings → Skills." };
     const outside: Array<Record<string, string>> = [{ authorization: fullKey }, { authorization: fullKey, cookie }];
     for (const headers of outside) {
       expect(await call(headers, "/api/skills", "POST", { name: "By a key", when: "Always", body: "x" })).toEqual({ status: 403, body: refused });

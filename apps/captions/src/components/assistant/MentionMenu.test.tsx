@@ -56,6 +56,7 @@ describe("Composer @ and / MentionMenu", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.startsWith("/api/skills")) {
         return mockJson({
+          video: { slideshow: { on: false } },
           skills: [
             { id: "sk_1", name: "hook-doctor", place: "assistant", when: "Tighten opening hooks", body: "Improve hook.", on: true, createdAt: 1, updatedAt: 1 },
             { id: "sk_2", name: "caption-polish", place: "assistant", when: "Clean up spoken captions", body: "Polish.", on: true, createdAt: 1, updatedAt: 1 },
@@ -183,6 +184,8 @@ describe("Composer @ and / MentionMenu", () => {
     expect(listbox!.textContent).toContain("/hook-doctor");
     expect(listbox!.textContent).toContain("/caption-polish");
     expect(listbox!.textContent).not.toContain("/disabled-skill");
+    expect(listbox!.textContent).not.toContain("/Photo slideshow");
+    expect(listbox!.textContent).toContain("/Online documentary");
     expect(listbox!.textContent).not.toContain("/workshop-only");
 
     typeIn(textarea, "Make this punchier /cap");

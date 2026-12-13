@@ -11,7 +11,7 @@ describe("Mac settings navigation", () => {
     const list = navListFor(mac, []);
     const blocks = macSettingsBlocks(list);
     const ids = (heading: string) => blocks.find((b) => b.heading === heading)?.items.map((item) => item.id);
-    expect(ids("AI")).toEqual(["assistant", "providers"]);
+    expect(ids("AI")).toEqual(["assistant", "skills", "providers"]);
     expect(ids("Connections")).toEqual(["devices", "servers", "own-ai"]);
     expect(blocks.flatMap((b) => b.items.map((item) => item.id)).sort()).toEqual(list.map((item) => item.id).sort());
     expect(resolveSection("assistant", { ...mac, mac: false }, [])).toEqual({ kind: "redirect", to: "/settings/general" });

@@ -1,4 +1,4 @@
-import { MessageSquare, AudioLines, Bookmark, Bot, CalendarClock, Clapperboard, Cpu, FolderOpen, HardDrive, KeyRound, LayoutGrid, Mic, Monitor, Palette, Puzzle, Server, Settings2, Share2, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users } from "lucide-react";
+import { BookOpenText, MessageSquare, AudioLines, Bookmark, Bot, CalendarClock, Clapperboard, Cpu, FolderOpen, HardDrive, KeyRound, LayoutGrid, Mic, Monitor, Palette, Puzzle, Server, Settings2, Share2, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users } from "lucide-react";
 import { PLUGINS_GROUP, settingsWithPlugins, toolSectionsFor, visibleSettings, type PluginSettingsSection, type SettingsEntry } from "@/lib/plugin";
 import { webPlugins } from "@/plugins.gen";
 
@@ -11,7 +11,7 @@ type PluginList = ReadonlyArray<{ settings?: PluginSettingsSection[]; replaces?:
 
 /** Every page id a Settings route can open. Adding one: add it here, to BUILTIN, and to PAGE_BODIES (pages.tsx). */
 export const SETTINGS_PAGE_IDS = [
-  "general", "assistant", "appearance", "tools", "folders", "storage", "library", "providers", "voice", "dictation", "devices", "automations", "memory", "connectors", "keys", "own-ai",
+  "general", "assistant", "skills", "appearance", "tools", "folders", "storage", "library", "providers", "voice", "dictation", "devices", "automations", "memory", "connectors", "keys", "own-ai",
   "servers", "policies", "team", "admin", "account", "plugin", "workspace",
 ] as const;
 export type SettingsPageId = (typeof SETTINGS_PAGE_IDS)[number];
@@ -51,6 +51,7 @@ const BUILTIN: ReadonlyArray<BuiltinEntry> = [
   { id: "devices", title: "Computers", icon: Monitor, group: "You" },
   { id: "servers", title: "Servers", icon: Server, group: "You", macOnly: true },
   { id: "assistant", title: "Assistant", icon: MessageSquare, group: "You", macOnly: true },
+  { id: "skills", title: "Skills", icon: BookOpenText, group: "You" },
   { id: "providers", title: "Providers", icon: Cpu, group: "You" },
   { id: "own-ai", title: "Headless access", icon: Bot, group: "You" },
   { id: "workspace", title: "Details", icon: Tag, group: "Workspace" },
@@ -80,7 +81,6 @@ export const RETIRED_PATHS: Readonly<Record<string, string>> = {
   "my-keys": "/settings/keys",
   packs: "/community/installed",
   editor: "/settings/tools/editor",
-  skills: "/community/skills",
   "sound-effects": "/settings/library#sfx",
   // a page of its own, not Settings (pages/UsagePage.tsx); the Plan row is on Providers
   usage: "/usage",

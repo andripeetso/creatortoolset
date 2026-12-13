@@ -7,8 +7,7 @@ import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
 import { NeedsKey } from "../library/transcribe";
 import { packInstructions } from "../lib/packs";
-import { cutGuidance } from "../../contracts/video-skills";
-import { skillText } from "../lib/skills";
+import { skillText, videoCut } from "../lib/skills";
 import { finishedBlock } from "./finished";
 import { readGaze, stretches as gazeStretches } from "./lookaway";
 import { findMomentsChunked, momentMap, parseMoments, type RawMoment } from "./moments";
@@ -869,7 +868,7 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
   const policy = resolveEditPolicy(edit, { totalSourceDurationS: transcriptDurationS(analysis.sentences) });
   // an edit made with an editing style: the person's own notes, after the packs' text (styles.ts), then the one skill
   // the style names (api/lib/skills.ts, cut there); no style adds nothing
-  const packText = [cutGuidance(policy.format), workspace, await packInstructions(job.actor!, "editor.script", null, { ai: route }), await styleBlock(edit.style, edit), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n");
+  const packText = [await videoCut(job.actor!, policy.format), workspace, await packInstructions(job.actor!, "editor.script", null, { ai: route }), await styleBlock(edit.style, edit), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n");
   const examples = await finishedBlock(edit);
 
   let raw: RawScript;

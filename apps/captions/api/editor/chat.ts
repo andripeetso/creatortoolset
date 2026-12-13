@@ -12,6 +12,8 @@ import { libraryDb } from "../library/db";
 import { wordsOf } from "../library/transcribe";
 import { mayChange, mayUse, type SessionUser } from "../users";
 import { readCards } from "./cards/state";
+import type { VideoSettings } from "../../contracts/video-skills";
+import { videoSettings } from "../lib/skills";
 import { directorChecklistFor, houseRulesFor } from "./house";
 import { escapeUntrusted, reviseText, UNTRUSTED_BEGIN, UNTRUSTED_END, type ReviseComment } from "./revise";
 import { formatRhythmForPrompt, rhythmReport } from "./rhythm";
@@ -115,11 +117,11 @@ export function directorDue(edit: EditMeta): boolean {
   return !!edit.directorPending && edit.flags?.director !== false && !edit.directed;
 }
 
-export function directorPrompt(name: string, variant: string, rhythm?: string, cardsNote?: string, policy?: EditPolicy): string {
+export function directorPrompt(name: string, variant: string, rhythm?: string, cardsNote?: string, policy?: EditPolicy, settings: VideoSettings = {}): string {
   const formatLine = policy ? `Active edit format: ${policy.format}.` : "";
   return [
     `Director's pass on "${name}", ${variant}: its first cut is in Review.${formatLine ? ` ${formatLine}` : ""} Check it against the brief as a checklist, one line per thing the brief asks for:`,
-    directorChecklistFor(policy),
+    directorChecklistFor(policy, settings),
     "Read the cut with editor_view, then fix only what is actually missing or broken for this brief and format using the 3-tier workflow: (1) for bespoke motion/hybrid cuts or Closed-First symbolic drafts, use render_sandbox (stage_only: true to inspect frames and Audio QC, then file_to_review: true) or timeline_map_emit when updating a symbolic Review map; (2) for structured footage edits on materialized cuts, prefer timeline_reframe, timeline_audio_mix, and timeline_arrange for reframing, audio mix/ducking, or section reordering; (3) reserve editor_patch, media_search, sfx_add, and card_make for targeted surgical tweaks (pass render: false when chaining several edits, then finish with editor_render). Whenever editor_patch, timeline_reframe, timeline_audio_mix, timeline_arrange, card_make, sfx_add, or editor_render queues a render on the Mac, end your reply immediately — the chat resumes automatically once the new version is filed in Review, and you inspect with editor_look in that resumed turn rather than waiting or polling.",
     "Then report every line as Done or Not done, and why. Never say Done without seeing it.",
     houseRulesFor(policy),
@@ -183,6 +185,7 @@ export function cardsMissNote(edit: Pick<EditMeta, "id" | "animation" | "style">
 
 /** Starts (or queues behind a busy turn) the director's pass when it is due (directorDue): once per edit, serialized so concurrent variant filings never double-fire or lose updates. */
 export async function directorPass(edit: EditMeta, variant: string, start = true): Promise<void> {
+  const settings = start ? await videoSettings(edit.createdBy) : {};
   await serial(async () => {
     const now = readEdit(edit.id);
     if (!now || !directorDue(now)) return;
@@ -198,7 +201,7 @@ export async function directorPass(edit: EditMeta, variant: string, start = true
       ? startEditTurn(
           now.createdBy,
           now,
-          directorPrompt(now.name, variant, rhythmContext(now.id, variant, policy), cardsMissNote(now, variant), policy),
+          directorPrompt(now.name, variant, rhythmContext(now.id, variant, policy), cardsMissNote(now, variant), policy, settings),
           isAdminHere(now.createdBy),
           { queueIfBusy: true },
         )

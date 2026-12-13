@@ -143,7 +143,7 @@ export interface ServerPlugin {
   needs?: PluginNeed[];
   // Skills for the places a pack's skills may go (contracts/packs.ts PACK_SKILL_SLOTS, never the assistant): text the
   // job reads, checked like a pack's when the server starts (one that fails is left out and named in the log). Each
-  // account switches them on in Community → Skills (api/lib/skills.ts); an AI Editor script skill is picked on a style.
+  // account switches them on in Settings → Skills (api/lib/skills.ts); an AI Editor script skill is picked on a style.
   skills?: PackSkill[];
   // The Designer's looks (api/designs.ts): looks the plug-in keeps itself (a studio's own collections of pictures), listed
   // to an AI that designs after the account's own animation styles. Each is its name, a short brief in the person's own

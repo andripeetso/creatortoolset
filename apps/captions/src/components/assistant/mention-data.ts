@@ -22,6 +22,7 @@ import { refKey, type DraggedClip } from "@/lib/chat-clips";
 import { listEdits } from "@/lib/editor";
 import { listAssets, listCollections, listLibraries, searchLibrary } from "@/lib/library";
 import { assetTitle, type ReviewAsset } from "@/lib/review";
+import { useCachedLoad } from "@/lib/local-cache";
 import { listSkills } from "@/lib/skills";
 import { docKindLabel, docTabLabel, type SessionRow, type WorkshopDocument } from "@/lib/workshop";
 
@@ -219,14 +220,12 @@ function makeCache<T>(ttl = CACHE_TTL_MS, max = CACHE_MAX) {
 }
 
 const catCache = makeCache<CategorySlice>();
-const skillCache = makeCache<SkillChoice[]>();
 const drillCache = makeCache<MentionChoice[]>();
 const inFlight = new Map<string, Promise<CategorySlice>>();
 
 /** Clears cached mention lists (used in tests). */
 export function clearMentionCache(): void {
   catCache.clear();
-  skillCache.clear();
   drillCache.clear();
   inFlight.clear();
 }
@@ -437,27 +436,25 @@ function readCachedCatalog(cacheKey: string): { catalog: MentionCatalog; loaded:
   return { catalog: { items, libraryIds, subfolders }, loaded };
 }
 
-const builtInChoices: SkillChoice[] = videoSkills.map(({ id, name, when }) => ({
-  key: refKey({ kind: "skill", id }),
-  ref: { kind: "skill", id, title: name, detail: "Built-in video skill" },
-  name,
-  when: `Built-in · ${when}`,
-}));
-
-async function fetchSkillChoices(workspaceId: string | null | undefined): Promise<SkillChoice[]> {
-  try {
-    const { skills } = await listSkills();
-    return skills
-      .filter((s: Skill) => s.on && placeOf(s) === "assistant" && (!s.projectIds?.length || (!!workspaceId && s.projectIds.includes(workspaceId))))
-      .map((s) => ({
-        key: refKey({ kind: "skill", id: s.id }),
-        ref: { kind: "skill" as const, id: s.id, title: s.name, detail: "Skill" },
-        name: s.name,
-        when: s.when,
-      }));
-  } catch {
-    return [];
+function skillChoices(data: Awaited<ReturnType<typeof listSkills>>, workspaceId: string | null | undefined, editor: boolean): SkillChoice[] {
+  const own: SkillChoice[] = data.skills
+    .filter((s: Skill) => s.on && placeOf(s) === "assistant" && (!s.projectIds?.length || (!!workspaceId && s.projectIds.includes(workspaceId))))
+    .map((s) => ({
+      key: refKey({ kind: "skill", id: s.id }),
+      ref: { kind: "skill", id: s.id, title: s.name, detail: "Skill" },
+      name: s.name,
+      when: s.when,
+    }));
+  if (editor) for (const { format, id, name, when } of videoSkills) {
+    if (data.video?.[format]?.on === false) continue;
+    own.push({
+      key: refKey({ kind: "skill", id }),
+      ref: { kind: "skill", id, title: name, detail: "Built-in video skill" },
+      name,
+      when: `Built-in · ${when}`,
+    });
   }
+  return own;
 }
 
 export function useMentionCatalog(
@@ -480,7 +477,7 @@ export function useMentionCatalog(
   const allowedCategories = MENTION_CATEGORIES.filter((c) => categoryAllowed(c.id, perms));
 
   const [state, setState] = useState(() => readCachedCatalog(cacheKey));
-  const [skills, setSkills] = useState<SkillChoice[]>(() => skillCache.get(cacheKey) ?? []);
+  const skills = useCachedLoad(open && mode === "skill" ? "/api/skills" : null, listSkills, { topic: "skills", own: true });
   const [loading, setLoading] = useState(false);
 
   // Drill-in items for the currently open folder or project
@@ -550,27 +547,6 @@ export function useMentionCatalog(
     // permsKey captures all permission booleans
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, cacheKey, workspaceId, activeCategory, wantSearch]);
-
-  useEffect(() => {
-    if (!open || mode !== "skill") return;
-    const hit = skillCache.get(cacheKey);
-    if (hit) {
-      setSkills(hit);
-      setLoading(false);
-      return;
-    }
-    let alive = true;
-    setLoading(true);
-    void fetchSkillChoices(workspaceId).then((data) => {
-      skillCache.set(cacheKey, data);
-      if (!alive) return;
-      setSkills(data);
-      setLoading(false);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [open, mode, cacheKey, workspaceId]);
 
   // Debounced clip search when typing after `@`
   const libIdsRef = useRef(state.catalog.libraryIds);
@@ -660,8 +636,8 @@ export function useMentionCatalog(
     catalog: state.catalog,
     loadedCats: state.loaded,
     allowedCategories,
-    skills: perms.editor && mode === "skill" ? [...skills, ...builtInChoices] : skills,
-    loading,
+    skills: mode === "skill" && skills.data ? skillChoices(skills.data, workspaceId, perms.editor) : [],
+    loading: mode === "skill" ? !skills.data && !skills.error : loading,
     drillItems,
     drillLoading,
     loadDrill,

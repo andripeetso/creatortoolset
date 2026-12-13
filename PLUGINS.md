@@ -124,7 +124,7 @@ A plug-in has one or both of these files, and any other files beside them:
 | Its own pages that show a draft's timeline, where the chat's editor commands are listed (in place of `/editor/:id/:draft`) | `editor.timelinePages` | `plugin.ts` |
 | AI provider kinds and presets | `providers` | `plugin.ts` |
 | Another way to set up a tool: the tool's row on Home and in setup names it, and the tool counts as set up once the account has it | `needs` | `plugin.ts` |
-| A skill for one of a tool's AI steps (text, checked like a pack's; each person switches it on on its tool's page in Settings → Tools or in Community → Skills, never the assistant) | `skills` | `plugin.ts` |
+| A skill for one of a tool's AI steps (text, checked like a pack's; each person switches it on on its tool's page in Settings → Tools or in Settings → Skills, never the assistant) | `skills` | `plugin.ts` |
 | Rows and menu items in the Mac app's menu bar | `activity`, `menu` | `plugin.ts` |
 | What the plug-in keeps in a workspace, deleted with it: each kind counted in the delete confirm and deleted with the app's files for it (`WorkspaceStore`; `ownFiles` when the person's own files are behind it: they stay, and the confirm says so) | `workspaceStores` | `plugin.ts` |
 | Work the person's own Mac does for the plug-in: a job its Mac app claims by `kind`, with routes for the input, answers, a file and a failure (`DeviceJobSlot`). Only kinds the Mac app itself runs are ever claimed | `deviceJobs` | `plugin.ts` |
