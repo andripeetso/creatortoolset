@@ -135,7 +135,7 @@ ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;
 const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file (or media_import_folder on that Imports folder) takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
 
 /** What a reply is told of work it would leave running, on a Mac whose app ends the run with the reply. */
-const LONG_WORK = ` For long work, prefer the app's own jobs. Call work_checkpoint after each meaningful pass and before a long operation. Record what you verified, where the next run can check it, and the next unfinished step. Keep working after saving. Unfinished checkpoints continue automatically. Set handoff=true to start another pass now. Update with handoff=false before waiting for a person or finishing the whole request. Before a custom render or long command, save its computer, exact job file path and expected outputs in work_checkpoint evidence. Use the supplied job runner when available. Wait for the child itself or its recorded exit result. Never wait by matching process names or by sleeping in a loop. For a remote command, record its exit result on that computer. A lost connection can leave the job running. Before retrying, inspect the original job and verify files already produced. Reuse valid work and run only missing or failed steps. Describe the last verified change and anything still unknown. Report delivery only after verifying the destination and link.`;
+const LONG_WORK = ` For long work, prefer the app's own jobs. Call work_checkpoint after each meaningful pass and before a long operation. Record what you verified, where the next run can check it, and the next unfinished step. Keep working after saving. Set status=working to continue automatically across replies, or handoff=true to start another pass now. Set status=waiting before waiting for a person and status=complete on final delivery. Before a custom render or long command, save its computer, exact job file path and expected outputs in work_checkpoint evidence. Use the supplied job runner when available. Wait for the child itself or its recorded exit result. Never wait by matching process names or by sleeping in a loop. For a remote command, record its exit result on that computer. A lost connection can leave the job running. Before retrying, inspect the original job and verify files already produced. Reuse valid work and run only missing or failed steps. Describe the last verified change and anything still unknown. Report delivery only after verifying the destination and link.`;
 const ENDS_WITH_REPLY = ` Your run stops when your reply ends, and everything you started stops with it: never hand the work to a background shell, a background subagent or a command left running, and never end a reply saying you will send something later. Finish the work inside the reply and wait for long commands there. Only the app's own tools carry on after a reply, and their answers say so.`;
 /** The same, on a Mac whose app keeps the run for that work (keepsWork) and starts the chat again when it ends. */
 const KEEPS_WORK = ` Work you leave running in the background (a command run in the background, a helper agent) goes on after your reply ends, and you are started again by yourself when it ends, in this same run. So for long work (a render, a batch, a long script): start it in the background, say in one or two lines what is running, and end your reply; the chat shows it as running and carries on when it is done. Never write that something is running, or that you will send it later, unless you started that work in the background in this reply.`;
@@ -1101,7 +1101,11 @@ export function presentEditPlan(username: string, turn: string, args: Record<str
   if (m?.status !== "thinking" || !run || run.signal.aborted || unattended(username, turn)) return false;
   Object.assign(m, editProposal(args));
   const list = chatWithTurn(username, turn)?.messages;
-  if (list && !list.some(x => x.production !== undefined || (x !== m && x.editPlan))) m.production = true;
+  if (list) {
+    const before = list.slice(0, list.indexOf(m));
+    const first = productionIndex(before);
+    if (first < 0 || before[first]?.production === false || m.production === false) m.production = true;
+  }
   run.abort(PLAN_PRESENTED);
   return true;
 }
@@ -2759,14 +2763,34 @@ export function noteVideoStart(username: string, turn: string, staged: boolean) 
   const m = messageOf(username, turn);
   if (!chat || m?.status !== "thinking" || !runsOf(username).has(turn)) return;
   const prior = chat.messages[chat.messages.indexOf(m) - 1];
-  if (prior?.role !== "user" || prior.internal || prior.resumeOf || statusQuestion(prior)) return;
-  const previous = chat.messages[chat.messages.indexOf(m) - 2];
-  if (!previous?.editPlan) m.production = staged;
+  if (prior?.role !== "user" || prior.internal || prior.resumeOf || prior.woke || statusQuestion(prior)) return;
+  const before = chat.messages.slice(0, chat.messages.indexOf(m));
+  const first = productionIndex(before);
+  // Asking for the guide again while revising a film must not reset its script or approvals.
+  if (m.production !== undefined) m.production = staged;
+  else if (staged && (first < 0 || before[first]?.production === false)) m.production = true;
 }
 
 function productionIndex(list: AssistantMessage[]) {
   for (let i = list.length - 1; i >= 0; i--) if (list[i]!.production !== undefined) return i;
   return list.findIndex(m => m.editPlan);
+}
+
+/** Decide before the first request goes to the computer. The guide runs inside that request. */
+function productionChat(list: AssistantMessage[], asked: AssistantMessage, reply: AssistantMessage) {
+  const first = productionIndex(list);
+  if (first < 1) return list;
+  if (list[first]!.production !== false && reply.production === undefined && !asked.internal && !asked.woke && !asked.resumeOf && !statusQuestion(asked)) {
+    const fresh = /\b(?:new|another|next|separate|different|second|fresh)\s+(?:short\s+|youtube\s+)?(?:film|video|documentary|doc|movie|production|edit)\b/i.test(asked.text);
+    const revision = /\b(?:revis\w*|changes?|updat\w*|replac\w*|continu\w*|same|feedback|references?|notes|correction\w*|additional)\b/i.test(asked.text);
+    const finished = list.slice(first).reverse().find(m => m.checkpoint)?.checkpoint?.status === "complete";
+    if (fresh || (!revision && (asked.pasted?.length || finished))) {
+      reply.production = !!(fresh || asked.pasted?.length);
+      return list.slice(list.indexOf(asked));
+    }
+  }
+  // Reopening a provider session or rebuilding its prompt must use the same boundary.
+  return productionIndex(list.slice(0, first)) >= 0 ? list.slice(first - 1) : list;
 }
 
 function productionNote(username: string, list: AssistantMessage[], files: Record<string, string>): string {
@@ -3264,7 +3288,8 @@ function continueSavedWork(username: string, conv: Conv, chat: Chat): boolean {
   const interrupted = m?.interrupted && m.status === "error" &&
     (m.checkpoint || m.progress?.completed || m.steps?.includes("Running a command"));
   const handoff = m?.status === "done" && m.checkpoint?.handoff;
-  if (!m || (!interrupted && !handoff) || m.editPlan || m.folderAsk || m.choices?.length || m.send ||
+  if (!m || (!interrupted && !handoff) || m.checkpoint?.status === "waiting" || m.checkpoint?.status === "complete" ||
+      m.editPlan || m.folderAsk || m.choices?.length || m.send ||
       chat.pendingResume || chat.pendingWake || isSettled(conv, chat) || asking(conv, chat) ||
       m.approvals?.some(a => a.status === "expired") || unattended(username, m.id)) return false;
   const job = latestJob(chat.messages);
@@ -3603,6 +3628,7 @@ function startHeld(
   let pasted = h.pasted;
   let pasteSource = asked.id;
   const projectFiles: Record<string, string> = {};
+  const chat = productionChat(list.slice(0, i + 1), asked, reply);
   let production = "";
   try {
     if (pasted.length) keepPastes(username, asked.id, pasted);
@@ -3616,7 +3642,7 @@ function startHeld(
         }
       }
     }
-    production = productionNote(username, list.slice(0, i + 1), projectFiles);
+    production = productionNote(username, chat, projectFiles);
   } catch {
     markError(reply, "Could not save or read the pasted text. Check the storage folder and try again.");
     return false;
@@ -3626,16 +3652,16 @@ function startHeld(
   if (h.context) pages.set(reply.id, h.context);
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
   const knows = turnKnows(username, reply.id);
-  const chat = list.slice(0, i + 1);
   // All drivers receive active & recent referenced image attachments cleanly; only Claude gets the Read tool hint.
   const keeps = true;
   const ownerChat = chatForList(conv, list);
   const hasReadTool = route.instance.driver === "claude";
-  const full = promptFor(username, chat, input, keeps, { ledger: ownerChat?.ledger, hasReadTool, historyTool: hasTools(route) });
+  const separate = chat.length < i + 1;
+  const full = promptFor(username, chat, input, keeps, { ledger: separate ? undefined : ownerChat?.ledger, hasReadTool, historyTool: hasTools(route) });
   // the CLI keeps the chat in a session on the Mac: a turn that reopens it is sent only what came after its last reply
   const keeping = keepsSession(route);
   const again = keeping ? reopen(ownerChat?.session, route, chat, reply.id) : undefined;
-  const session = keeping ? { key: ownerChat?.id ?? reply.id, resume: again?.id, fork: again?.fork, full } : undefined;
+  const session = keeping ? { key: separate ? chat[0]!.id : ownerChat?.id ?? reply.id, resume: again?.id, fork: again?.fork, full } : undefined;
   const prompt = again ? promptFor(username, again.since, input, keeps, { hasReadTool, all: chat }) : full;
   void runTurn(username, reply.id, route, h.url, prompt, knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal, session).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)

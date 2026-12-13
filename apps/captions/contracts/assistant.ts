@@ -78,7 +78,7 @@ export interface AssistantMessage {
   /** Where to check the files if a turn loses its connection. */
   runner?: { computer: string; url: string; receipts?: AssistantReceipt[] };
   /** The latest verified milestone of this reply, saved before the next long operation. */
-  checkpoint?: { completed: string; evidence: string; next: string; handoff?: true; unfinished?: true };
+  checkpoint?: { completed: string; evidence: string; next: string; status?: "working" | "waiting" | "complete"; handoff?: true; unfinished?: true };
   /** The current step and the last change the app saw. Connection checks never advance these times. */
   progress?: { started: number; changed: number; count: number; result?: string; completed?: string };
   /** A Resume message names the interrupted reply. A later attempt has its own reply id. */

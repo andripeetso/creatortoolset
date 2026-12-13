@@ -147,6 +147,13 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     const held = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: loop, file_to_review: true });
     expect(held.parsed).toMatchObject({ ok: false, filed: false });
     expect(held.parsed?.review).toBeUndefined();
+    const staged = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: loop, file_to_review: false });
+    expect(staged.parsed).toMatchObject({ ok: true });
+    for (const masterPath of [undefined, "previews/v1.mp4"]) {
+      const retry = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath, file_to_review: true });
+      expect(retry.parsed).toMatchObject({ ok: false, filed: false, pictures: { matches: expect.any(Array) } });
+      expect(retry.parsed?.review).toBeUndefined();
+    }
 
     // 5. timeline_map_emit bootstraps draft v1 and files a valid local master straight to Review
     const filed = await mcpCall("timeline_map_emit", { edit: editId, version: "v1", masterPath: goodMaster, file_to_review: true });
@@ -214,5 +221,5 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     const view = await mcpCall("editor_view", { edit: String(wide.parsed?.id) });
     expect(view.text).toContain("1920×1080");
     expect(await mcpCall("editor_timeline", { shape: "round" })).toMatchObject({ isError: true, text: "shape is wide, tall or square" });
-  });
+  }, 30_000);
 });

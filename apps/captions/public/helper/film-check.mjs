@@ -38,6 +38,9 @@ export function comparePictures(bytes) {
   const views = Array.from({ length: count }, (_, i) => [0, 1, 2].map(m => view(bytes, i * stride, m)));
   const hits = [], seen = new Map();
   const seconds = i => +(i / fps).toFixed(3);
+  // Each gap and pair of crops compares the same two sequences at successive starts.
+  const retry = new Uint32Array(count * 9);
+  const prefix = new Float64Array(count + 1);
   let through = 0;
   for (let i = 0; i < count; i++) {
     for (let crop = 0; crop < views[i].length; crop++) {
@@ -53,17 +56,31 @@ export function comparePictures(bytes) {
         if (!pair || i < through || i + fps > count) continue;
         for (const old of pair) {
           const gap = i - old.i;
-          if (gap < fps || (crop && old.crop) || distance(frame, views[old.i][old.crop]) > 8) continue;
+          if (gap < fps || (crop && old.crop)) continue;
+          const alignment = gap * 9 + crop * 3 + old.crop;
+          if (retry[alignment] > i) continue;
+          retry[alignment] = i + 1;
+          if (distance(frame, views[old.i][old.crop]) > 8) continue;
           let n = 0, changes = 0, last = frame, error = 0;
           while (n < gap && i + n < count && (n < fps || changes >= 3)) {
             const next = views[i + n][crop];
             const diff = distance(next, views[old.i + n][old.crop]);
             if (diff > 9) break;
             error += diff;
+            prefix[n + 1] = error;
             if (distance(next, last) > 5) { changes++; last = next; }
             n++;
           }
-          if (n < fps || changes < 3 || error > n * 4.5) continue;
+          if (n < fps || changes < 3) continue;
+          if (error > n * 4.5) {
+            // Stop skipping as soon as a suffix could pass. At the gap limit the
+            // new window can extend, so allow every additional frame a perfect match.
+            const limit = n === gap ? count - i : n;
+            let skip = 1;
+            while (skip < n && error - prefix[skip] > 4.5 * Math.min(n, limit - skip)) skip++;
+            retry[alignment] = i + skip;
+            continue;
+          }
           hits.push({ from_s: seconds(old.i), at_s: seconds(i), duration_s: seconds(n) });
           through = i + n;
           break;

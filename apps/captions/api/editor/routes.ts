@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { deviceOf } from "../lib/devices";
 import { hasTeam, serverKind } from "../lib/env";
+import { serverWeight, serverWorks } from "../work/server-work";
 import { claimFirstCreation, recordFirstCreation } from "../lib/setup-store";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
@@ -2880,62 +2881,58 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
     const recipeRef =
       typeof b.recipeRef === "string" && b.recipeRef.trim() ? b.recipeRef.trim().slice(0, 260) : `drafts/${name}.json`;
 
+    const dest = previewFile(r.e.id, name);
+    const localMaster = serverKind() === "mac" && path.isAbsolute(rawMaster);
     let mp4Path: string | undefined;
-    let probedMaster: ProbeSummary | null = null;
     if (rawMaster) {
-      if (serverKind() === "mac" && path.isAbsolute(rawMaster)) {
-        const resolved = path.resolve(rawMaster);
-        const info = await stat(resolved).catch(() => null);
-        if (!info?.isFile()) return c.json({ error: "masterPath does not exist on disk", code: "invalid" }, 400);
-        probedMaster = await probeMedia(resolved).catch(() => null);
-        if (!probedMaster?.vcodec) return c.json({ error: "masterPath is not a readable video file", code: "invalid" }, 400);
-        const dest = previewFile(r.e.id, name);
-        await mkdir(path.dirname(dest), { recursive: true });
-        const tmpDest = `${dest}.tmp-${process.pid}-${Date.now()}.mp4`;
-        try {
-          await copyFile(resolved, tmpDest);
-          await keepUpright(tmpDest).catch(() => false);
-          const qc = await checkRender(tmpDest, {
+      try {
+        mp4Path = localMaster ? path.resolve(rawMaster) : safeEditFile(r.e.id, rawMaster);
+      } catch {
+        return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
+      }
+      if (!(await stat(mp4Path).catch(() => null))?.isFile())
+        return c.json({ error: "masterPath does not exist on disk", code: "invalid" }, 400);
+    } else if (existsSync(dest)) mp4Path = dest;
+
+    let probedMaster: ProbeSummary | null = null;
+    if (mp4Path) {
+      const checkReplays = wantFileToReview && !(typeof b.reviewedReplays === "string" && b.reviewedReplays.trim());
+      if (wantFileToReview && !(serverWorks(r.e.workspaceId, r.user) && serverWeight(r.user) > 0)) {
+        return c.json({ ok: false, filed: false, note: "Video work runs on your computer. Run render_check there and send the checked master to Review with use_file." });
+      }
+      probedMaster = await probeMedia(mp4Path).catch(() => null);
+      // Review reads the variant's preview. Check the actual file it will receive and keep any previous preview on failure.
+      const copy = mp4Path !== dest && (localMaster || wantFileToReview);
+      const candidate = copy ? `${dest}.tmp-${process.pid}-${Date.now()}.mp4` : mp4Path;
+      try {
+        if (copy) {
+          await mkdir(path.dirname(dest), { recursive: true });
+          await copyFile(mp4Path, candidate);
+          await keepUpright(candidate).catch(() => false);
+        }
+        if (localMaster || wantFileToReview) {
+          if (!probedMaster?.vcodec) return c.json({ error: "masterPath is not a readable video file", code: "invalid" }, 400);
+          const qc = await checkRender(candidate, {
             duration: Math.max(0.2, probedMaster.duration || 0.2),
             sound: Boolean(probedMaster.acodec),
             ...(probedMaster.width && probedMaster.height ? { width: probedMaster.width, height: probedMaster.height } : {}),
             rejectBlack: true,
           });
-          if (!qc.ok) {
-            await rm(tmpDest, { force: true });
-            return c.json({ error: `Render check failed: ${qc.why}`, code: "invalid" }, 400);
-          }
-          if (wantFileToReview && !(typeof b.reviewedReplays === "string" && b.reviewedReplays.trim())) {
-            const pictures = await checkPictures(tmpDest);
-            if (pictures.matches.length) {
-              await rm(tmpDest, { force: true });
-              return c.json({ ok: false, filed: false, pictures,
-                note: "Possible repeated footage. Compare the listed times with sound. Repair filler or give the reason for intentional repeats in reviewed_replays and file again." });
-            }
-          }
-          await rename(tmpDest, dest);
-        } catch (err) {
-          await rm(tmpDest, { force: true });
-          throw err;
+          if (!qc.ok) return c.json({ error: `Render check failed: ${qc.why}`, code: "invalid" }, 400);
         }
-        mp4Path = dest;
-      } else {
-        let safe: string | null = null;
-        try {
-          safe = safeEditFile(r.e.id, rawMaster);
-        } catch {
-          return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
+        if (checkReplays) {
+          const pictures = await checkPictures(candidate);
+          if (pictures.matches.length) {
+            return c.json({ ok: false, filed: false, pictures,
+              note: "Possible repeated footage. Compare the listed times with sound. Repair filler or give the reason for intentional repeats in reviewed_replays and file again." });
+          }
         }
-        if (!safe) return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
-        if (!existsSync(safe)) return c.json({ error: "masterPath does not exist in edit directory", code: "invalid" }, 400);
-        probedMaster = await probeMedia(safe).catch(() => null);
-        mp4Path = safe;
-      }
-    } else {
-      const prev = previewFile(r.e.id, name);
-      if (existsSync(prev)) {
-        mp4Path = prev;
-        probedMaster = await probeMedia(prev).catch(() => null);
+        if (copy) {
+          await rename(candidate, dest);
+          mp4Path = dest;
+        }
+      } finally {
+        if (copy) await rm(candidate, { force: true });
       }
     }
 

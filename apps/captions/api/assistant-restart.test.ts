@@ -245,7 +245,7 @@ describe("a restart of the server while the Mac writes a reply", () => {
     expect(await editor(await boot()).reply()).toMatchObject({ status: "done", text: "Verified." });
   });
 
-  it("restores the film script after a second chat, sample approval, restart and an implicit handoff", async () => {
+  it("restores the approved film across a restart, waits at review and separates a new film in the same chat", async () => {
     const s = await boot();
     const author = await person(s, "cinema", "codex");
     const a = author(s);
@@ -270,7 +270,7 @@ describe("a restart of the server while the Mac writes a reply", () => {
     const approved = await a.claim();
     expect(approved.files).toMatchObject(first.files!);
     expect(approved.user).toContain("Make only the proposed sample");
-    await call(approved, "work_checkpoint", { completed: "Found the lobby", evidence: "lobby.csv", next: "Cut the approved sample" });
+    await call(approved, "work_checkpoint", { completed: "Found the lobby", evidence: "lobby.csv", next: "Cut the approved sample", status: "working" });
     await a.relay(approved.id, "step", { label: "Running a command" });
     await a.relay(approved.id, "step", { label: "Command finished" });
     await s.devicesSaved();
@@ -281,11 +281,36 @@ describe("a restart of the server while the Mac writes a reply", () => {
     expect(continued.jobKey).toBe(first.jobKey);
     expect(continued.files).toMatchObject(first.files!);
     for (const text of ["Cut the approved sample", "Approve sample · Paper", "Opening night", "lobby.csv"]) expect(continued.user).toContain(text);
-    const saved = await call(continued, "work_checkpoint", { completed: "Made sample", evidence: "sample.mp4", next: "Awaiting approval" }, restarted);
-    expect(JSON.parse(saved)).toMatchObject({ handoff: false, note: expect.stringContaining("without scheduling") });
-    await after.relay(continued.id, "done", { text: "Here is the sample." });
+    for (const checkpoint of [
+      { next: "Wait until the creator approves" },
+      { next: "Pending feedback", status: "waiting", handoff: true },
+    ]) {
+      const saved = await call(continued, "work_checkpoint", { completed: "Made sample", evidence: "sample.mp4", ...checkpoint }, restarted);
+      expect(JSON.parse(saved)).toMatchObject({ handoff: false, note: expect.stringContaining("without scheduling") });
+    }
+    await after.relay(continued.id, "done", { text: "Here is the sample.", session_id: "original-film" });
     await tick();
     expect(await after.replyIn(film)).toMatchObject({ status: "done", text: "Here is the sample." });
+    await after.sendTo(film, "Revise the opening with these notes", paste("Opening notes"));
+    const revision = await after.claim();
+    expect(revision.files).toMatchObject(first.files!);
+    expect(revision.jobKey).toBe(first.jobKey);
+    await call(revision, "editor_guide", { brief: "Revise the documentary" }, restarted);
+    await after.relay(revision.id, "done", { text: "Changed.", session_id: "revised-film" });
+    await after.sendTo(film, "Start a new film about music", paste("Music script"));
+    const music = await after.claim();
+    expect(music.jobKey).not.toBe(first.jobKey);
+    expect(Object.values(music.files!)).toContain("Music script");
+    expect(Object.values(music.files!)).not.toContain("Original script");
+    for (const text of ["Opening notes", "Approve sample", "Opening night", "theatre", "lobby.csv"]) expect(music.user).not.toContain(text);
+    await call(music, "editor_guide", { brief: "Documentary about music" }, restarted);
+    await after.relay(music.id, "done", { text: "Read." });
+    await after.sendTo(film, "Continue with the music");
+    const next = await after.claim();
+    expect(next.jobKey).toBe(music.jobKey);
+    expect(next.files).toMatchObject(music.files!);
+    expect(next.user).not.toContain("Opening night");
+    await after.relay(next.id, "done", { text: "Done." });
   });
 
   it("continues a completed pass once without a background job and declines a duplicate handoff", async () => {

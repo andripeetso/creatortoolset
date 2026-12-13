@@ -421,8 +421,8 @@ const ASSISTANT_DEFS = [
   editProposalTool,
   {
     name: "work_checkpoint",
-    description: "Save a verified milestone, an output path or job ID to check, and the next unfinished step. Omit credentials. Keep working by default. An unfinished step continues automatically when this reply ends. For a new pass set handoff=true and end the reply. Before a decision, at a sample review, or when finished, update the checkpoint with handoff=false. Running jobs have their own completion signal.",
-    inputSchema: { type: "object", properties: { completed: str, evidence: str, next: str, handoff: { type: "boolean" } }, required: ["completed", "evidence", "next"] },
+    description: "Save a verified milestone, an output path or job ID, and what comes next. Omit credentials. Set status to working to continue automatically across replies, waiting before any decision or sample review, or complete on final delivery. To hand off immediately, set handoff=true and end the reply. Without a status or handoff, progress is saved only. Running jobs have their own completion signal.",
+    inputSchema: { type: "object", properties: { completed: str, evidence: str, next: str, status: { type: "string", enum: ["working", "waiting", "complete"] }, handoff: { type: "boolean" } }, required: ["completed", "evidence", "next"] },
   },
   { name: "setup_status", description: "What is set up: the AI, connected logins, which API keys the user has saved (never their values), the workspace count, the tools the user picked and their plan, and for each tool what it still needs (missing) and what would add to it (extra).", inputSchema: { type: "object", properties: {} } },
   {
@@ -1657,13 +1657,14 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     work_checkpoint: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       const field = (v: unknown) => typeof v === "string" ? v.trim() : "";
-      const next = field(a.next);
-      const waiting = /^(?:await(?:ing)?|wait(?:ing)? for|ask (?:the )?(?:user|creator))\b/i.test(next);
-      const finished = /^(?:none|done|complete|completed|finished|nothing(?: left)?|n\/a)[.! ]*$/i.test(next);
-      const checkpoint = {
-        completed: field(a.completed), evidence: field(a.evidence), next,
-        ...(a.handoff !== false && !waiting && !finished ? { handoff: true as const } : {}),
-        ...(a.handoff === undefined && !waiting && !finished ? { unfinished: true as const } : {}),
+      const status = a.status;
+      if (status !== undefined && status !== "working" && status !== "waiting" && status !== "complete")
+        throw new ToolError("Use working, waiting or complete for the checkpoint status.");
+      const resume = status === "working" ? a.handoff !== false : status === undefined && a.handoff === true;
+      const checkpoint: Parameters<typeof saveWorkCheckpoint>[2] = {
+        completed: field(a.completed), evidence: field(a.evidence), next: field(a.next), status,
+        ...(resume ? { handoff: true } : {}),
+        ...(resume && a.handoff !== true ? { unfinished: true } : {}),
       };
       if (!checkpoint.completed || !checkpoint.evidence || !checkpoint.next)
         throw new ToolError("Give the completed step, evidence to check and what remains.");
@@ -1672,9 +1673,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       return { saved: true, handoff: saved === "handoff", note: saved === "handoff"
         ? a.handoff === true
           ? "End this reply with a brief progress update. The next pass will start automatically."
-          : "Keep working. If this reply ends, the unfinished step will resume. Update with handoff=false on completion or before waiting for feedback."
-        : waiting || finished || a.handoff === false
-          ? "Saved without scheduling another pass. Respect the current approval or completion point."
+          : "Keep working. If this reply ends, the unfinished step will resume. Set status to waiting for feedback or complete on delivery."
+        : !resume
+          ? "Saved without scheduling another pass."
           : "No new pass scheduled. Check existing jobs and evidence before repeating an operation." };
     },
     present_edit_plan: async (a) => {
