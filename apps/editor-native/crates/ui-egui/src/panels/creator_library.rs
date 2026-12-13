@@ -72,7 +72,7 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
     let now = app.now();
 
     ui.horizontal(|ui| {
-        let edit_w = (ui.available_width() - 62.0).max(80.0);
+        let edit_w = (ui.available_width() - 2.0 * (26.0 + ui.spacing().item_spacing.x)).max(48.0);
         let resp = ui.add_sized(
             vec2(edit_w, 24.0),
             egui::TextEdit::singleline(&mut app.creator.library_query).id_salt("creator-library-search").hint_text("Search media library…").text_color(t.text),
@@ -90,7 +90,7 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
             trigger = Some(LibraryAction::Search(app.creator.library_query.clone()));
         }
 
-        let btn = ui.add_sized(vec2(26.0, 24.0), egui::Button::new("").fill(t.control_surface));
+        let btn = ui.add_sized(vec2(26.0, 24.0), egui::Button::new("").fill(t.control_surface)).on_hover_text("Search");
         icons::paint(ui.painter(), btn.rect.shrink(5.0), Icon::Search, if btn.hovered() { t.text } else { t.text_dim });
         app.auto.add("creator_library.search_btn", btn.rect, "Search");
         if btn.clicked() {

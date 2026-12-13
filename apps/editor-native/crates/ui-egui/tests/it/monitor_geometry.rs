@@ -105,6 +105,15 @@ fn monitor_readouts_and_dropdowns_do_not_overlap() {
 }
 
 #[test]
+fn very_narrow_preview_keeps_the_playhead_readable() {
+    let h = harness(170.0, ThemeKind::Light, Which::Program);
+    let timecodes =
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().matches(':').count() == 3)).count();
+    assert_eq!(timecodes, 1);
+    assert!(element(&h, "program.timecode").right() <= 170.0);
+}
+
+#[test]
 fn compact_transport_buttons_stay_inside_monitor() {
     for width in [720.0, 500.0, 300.0, 250.0] {
         let h = harness(width, ThemeKind::Dark, Which::Program);

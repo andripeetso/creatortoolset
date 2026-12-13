@@ -5,6 +5,9 @@ import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Draft, Edit, Timeline } from "@contracts/editor";
 import type { NleAsk } from "@/lib/editor";
+import { ShareThemeProvider } from "@/components/ShareTheme";
+import { persistOwnColour } from "@/lib/settings";
+import { storedThemeChoice } from "@/lib/share-theme";
 import { fromNle } from "@/lib/nle/draft";
 import type { NleTimeline } from "@/lib/nle/model";
 
@@ -545,7 +548,7 @@ describe("in a Mac app that draws the editor in its window", () => {
   const open = async () => {
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
-    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><ShareThemeProvider><NleDraftPage id="e1" name="v1" /></ShareThemeProvider></MemoryRouter>));
     await flush();
     await flush();
     await frame();
@@ -559,8 +562,11 @@ describe("in a Mac app that draws the editor in its window", () => {
     try {
       // the bars and the slot: no web editor, no card about another window
       expect(host.querySelector('[data-editor-slot="open"]')?.childElementCount).toBe(0);
-      // the bars over it are dark whatever the look is
-      expect(host.querySelector('[data-editor-slot="open"]')?.closest(".dark")).not.toBeNull();
+      expect(host.querySelector('[data-editor-slot="open"]')?.closest(".dark")).toBeNull();
+      const appearance = sent.find((m) => m.startsWith("native-editor:appearance:"))!;
+      expect(JSON.parse(appearance.slice("native-editor:appearance:".length))).toEqual({
+        editId: "e1", draftName: "v1", system: true, accent: [expect.any(Number), expect.any(Number), expect.any(Number)],
+      });
       expect(host.querySelector("[data-lane]")).toBeNull();
       expect(host.textContent).not.toMatch(/Native|Web Editor/);
       // one bar over the editor, with Save: the rest is in its More menu
@@ -624,6 +630,38 @@ describe("in a Mac app that draws the editor in its window", () => {
     // leaving hides it; the editor keeps its unsaved edits, so it is not closed
     expect(viewports(sent).at(-1)).toMatchObject({ visible: false });
     expect(sent).not.toContain("native-editor:close");
+  });
+
+  it("syncs Appearance with the active draft without reopening the timeline", async () => {
+    const sent = macEditor({ available: true, embedded: true });
+    const rects = layout();
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    const { root } = await open();
+    const choose = (choice: string, draftName = "v1") => act(() => {
+      window.dispatchEvent(new CustomEvent("mac-native-editor", { detail: { type: "theme", editId: "e1", draftName, choice } }));
+    });
+    const look = () => JSON.parse(sent.filter((m) => m.startsWith("native-editor:appearance:")).at(-1)!.slice("native-editor:appearance:".length));
+    try {
+      choose("dark", "v2");
+      expect(storedThemeChoice(false)).toBe("system");
+      choose("light");
+      expect(storedThemeChoice(false)).toBe("light");
+      expect(look().system).toBe(false);
+      choose("invalid");
+      expect(storedThemeChoice(false)).toBe("light");
+      act(() => persistOwnColour("emerald"));
+      expect(look().accent).toEqual([5, 150, 105]);
+      choose("system");
+      expect(look().system).toBe(true);
+      expect(sent.filter((m) => m.startsWith("native-editor:open:"))).toHaveLength(1);
+    } finally {
+      act(() => root.unmount());
+      rects.mockRestore();
+      vi.unstubAllGlobals();
+      document.documentElement.classList.remove("dark");
+      document.documentElement.style.removeProperty("color-scheme");
+    }
   });
 
   it("a Mac app that does not draw the editor in its window gets the web editor", async () => {

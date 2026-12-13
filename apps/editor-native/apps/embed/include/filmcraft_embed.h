@@ -29,6 +29,7 @@ void fc_embed_destroy(void *editor);
  *
  *   {"t":"resize","w":1200,"h":700,"scale":2}
  *   {"t":"visible","on":true}                  off: frames still run (the control server is answered), nothing is drawn
+ *   {"t":"theme","dark":true,"system":false,"accent":[124,58,237]}   effective appearance, follow System, optional RGB
  *   {"t":"focus","on":true}                    the view has the keyboard
  *   {"t":"move","x":10,"y":20}
  *   {"t":"button","x":10,"y":20,"b":0,"down":true,"mods":0}      b: 0 left, 1 right, 2 middle
@@ -49,6 +50,7 @@ void fc_embed_event(void *editor, const char *event_json);
  *   {"after": 16,            milliseconds until it wants the next frame: 0 at once, -1 not before it wakes the host
  *    "cursor": "default",    default, none, pointer, text, crosshair, grab, grabbing, not-allowed, ew-resize,
  *                            ns-resize, move, wait
+ *    "themeChoice": "dark",  only on a change from the editor: light, dark or system
  *    "ime": {"x":1,"y":2,"w":3,"h":18}}   where text is being typed, for the input system's window; null when nowhere
  */
 const char *fc_embed_frame(void *editor);

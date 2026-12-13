@@ -116,6 +116,7 @@ fn save_switch_reset_rename_delete_and_restart() {
             "Audio",
             "Captions and Graphics",
             "Color",
+            "Creator Toolset",
             "Cutting",
             "Editing",
             "Effects",

@@ -468,7 +468,8 @@ fn controls_row(
     let source_drag_h = if separate_source_drag { 26.0 } else { 0.0 };
     let controls_h = 28.0 + 24.0 + 15.0 + 36.0 + if stacked_controls { 26.0 } else { 0.0 } + source_drag_h;
     // ---- controls row: timecode | zoom | res | wrench | duration
-    let row1 = Rect::from_min_size(pos2(rect.min.x + 14.0, rect.max.y - controls_h + 2.0), vec2(rect.width() - 28.0, 26.0));
+    let inset = if rect.width() < 280.0 { 6.0 } else { 14.0 };
+    let row1 = Rect::from_min_size(pos2(rect.min.x + inset, rect.max.y - controls_h + 2.0), vec2(rect.width() - 2.0 * inset, 26.0));
     let tc = format_time(time, rate, drop_frame, time_display, 48000);
     let tc_rect = Rect::from_min_size(row1.min, vec2(110.0, row1.height()));
     let min = if which == Which::Program { Tick::ZERO } else { origin };
@@ -483,7 +484,13 @@ fn controls_row(
         None => {}
     }
     app.auto.add(&format!("{prefix}.timecode"), tc_rect, &tc);
-    ui.painter().text(pos2(row1.max.x, row1.center().y), Align2::RIGHT_CENTER, dur_tc, Tokens::timecode(), t.text_dim);
+    let duration = ui.painter().layout_no_wrap(dur_tc.to_owned(), Tokens::timecode(), t.text_dim);
+    let current = ui.painter().layout_no_wrap(tc, Tokens::timecode(), t.timecode);
+    if current.size().x + duration.size().x + 6.0 <= row1.width() {
+        ui.painter().galley(pos2(row1.right() - duration.size().x, row1.center().y - duration.size().y / 2.0), duration, t.text_dim);
+    } else {
+        ui.interact(tc_rect, egui::Id::unique((prefix, "duration")), egui::Sense::hover()).on_hover_text(format!("Duration: {dur_tc}"));
+    }
     // At compact widths, timecodes and view settings need separate rows.
     let settings_y = row1.min.y + if stacked_controls { 26.0 } else { 0.0 };
     let zoom_x = if stacked_controls && which == Which::Source && !separate_source_drag {

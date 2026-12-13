@@ -100,6 +100,7 @@ pub struct CreatorState {
     pub enabled: bool,
     /// True when the editor is drawn inside the Mac app's window, under its bars (apps/embed).
     pub embedded: bool,
+    pub(crate) dock_theme: Option<Arc<craft_theme::ThemeDef>>,
     /// True when the open draft is read-only.
     pub read_only: bool,
     /// Active draft display title (e.g. "Version A").

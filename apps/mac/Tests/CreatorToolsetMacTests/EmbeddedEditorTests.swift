@@ -89,10 +89,11 @@ final class EmbeddedEditorTests: XCTestCase {
         let before = Told.frames
         Told.events = []
         view.followAppearance(of: page)
-        view.followAppearance(of: page, system: true)
+        view.followAppearance(of: page, system: true, accent: [219, 39, 119])
         let events = try Told.events.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
         XCTAssertEqual(events.compactMap { $0["dark"] as? Bool }, [true, true])
         XCTAssertEqual(events.compactMap { $0["system"] as? Bool }, [false, true])
+        XCTAssertEqual(events.compactMap { $0["accent"] as? [Int] }, [[219, 39, 119]])
         XCTAssertEqual(Told.frames, before)
     }
 

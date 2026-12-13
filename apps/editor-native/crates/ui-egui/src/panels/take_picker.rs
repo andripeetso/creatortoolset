@@ -166,7 +166,7 @@ fn draw_no_session(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add_space(10.0);
         ui.label(RichText::new("Shot Picker").size(13.0).strong().color(t.text));
         ui.add_space(4.0);
-        ui.label(RichText::new("Shot Picker activates when editing a scripted Creator Toolset draft.").size(12.0).color(t.text_dim));
+        ui.label(RichText::new("Open a scripted draft to compare takes for each line.").size(12.0).color(t.text_dim));
     });
     app.auto.add("take_picker.empty", resp.response.rect, "Shot Picker empty");
 }
@@ -176,7 +176,7 @@ fn draw_no_lines_state(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add_space(10.0);
         ui.label(RichText::new("No script lines in this draft").size(12.5).strong().color(t.text));
         ui.add_space(4.0);
-        ui.label(RichText::new("Shot Picker activates when editing a scripted Creator Toolset draft with ranked takes.").size(11.5).color(t.text_dim));
+        ui.label(RichText::new("Open a scripted draft to compare takes for each line.").size(11.5).color(t.text_dim));
     });
     app.auto.add("take_picker.empty", resp.response.rect, "No script lines");
 }

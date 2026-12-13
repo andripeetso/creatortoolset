@@ -15,6 +15,12 @@ pub enum HostEvent {
     Visible {
         on: bool,
     },
+    Theme {
+        dark: bool,
+        #[serde(default)]
+        system: bool,
+        accent: Option<[u8; 3]>,
+    },
     Focus {
         on: bool,
     },
@@ -231,7 +237,7 @@ impl Translator {
                 self.composing = !s.is_empty();
                 vec![Event::Ime(egui::ImeEvent::Preedit { text: s.clone(), active_range_chars: None })]
             }
-            HostEvent::Resize { .. } | HostEvent::Visible { .. } | HostEvent::Focus { .. } | HostEvent::Files { .. } => return None,
+            HostEvent::Resize { .. } | HostEvent::Visible { .. } | HostEvent::Theme { .. } | HostEvent::Focus { .. } | HostEvent::Files { .. } => return None,
         })
     }
 

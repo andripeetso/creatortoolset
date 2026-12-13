@@ -98,6 +98,7 @@ const PANEL_COMMANDS: [&str; 9] = [
 /// floats in. While no sequence is open the Timeline's tab says so.
 #[derive(Clone, Debug, Default, PartialEq, craft_ui::contract::PlainData)]
 pub(crate) struct FilmSpecs {
+    embedded: bool,
     timeline_title: Option<String>,
 }
 
@@ -105,6 +106,17 @@ impl PanelSpecs<PanelKind> for FilmSpecs {
     fn spec(&self, panel: &PanelKind) -> PanelSpec {
         let title = match (panel, &self.timeline_title) {
             (PanelKind::Timeline, Some(title)) => title.clone(),
+            // Short tab names keep the five inspectors distinguishable next to the preview.
+            _ if self.embedded => crate::i18n::t(match panel {
+                PanelKind::TakePicker => "Shots",
+                PanelKind::Properties => "Details",
+                PanelKind::LumetriColor => "Color",
+                PanelKind::EssentialSound => "Sound",
+                PanelKind::MediaBrowser => "Browse",
+                PanelKind::AudioMeters => "dB",
+                _ => panel.title(),
+            })
+            .to_string(),
             _ => crate::i18n::t(panel.title()).to_string(),
         };
         // The video viewers float as document windows, say on a second display; the other panels
@@ -404,8 +416,9 @@ impl FilmcraftApp {
             active: self.session.state.active_sequence.map(|id| id.0),
         };
         let timeline_title = seqs.open.is_empty().then(|| seqs.label());
-        if self.dock_specs.timeline_title != timeline_title {
-            self.dock_specs.edit(|specs| specs.timeline_title = timeline_title);
+        let embedded = self.creator.embedded;
+        if self.dock_specs.timeline_title != timeline_title || self.dock_specs.embedded != embedded {
+            self.dock_specs.edit(|specs| *specs = FilmSpecs { timeline_title, embedded });
         }
         self.sync_live();
         // The app moved its panel focus itself since the last pass (Source after `source.open`, a
@@ -441,6 +454,7 @@ impl FilmcraftApp {
             .float_on_empty_drop(false)
             .title_bar_docks(false)
             .wheel_selects_tabs(true);
+        let config = if self.creator.embedded { config.tab_look(craft_ui::tabs::PanelTabLook::Pill) } else { config };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("filmcraft-dock-area"));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         // One request per bring-forward: a later pass does not take the stacking back.

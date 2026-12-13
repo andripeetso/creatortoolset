@@ -20,19 +20,21 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t.header_bg);
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::BLACK));
+    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.separator));
 
     // inside the Mac app's window its own bars hold the name, the versions, Save and Review: this one has the menus,
     // which have no other place there, and the editor's own tools
-    let left_end = if app.creator.embedded {
-        crate::header::menus(app, ui, rect, rect.min.x)
+    if app.creator.embedded {
+        let right_start = draw_right_cluster(app, ui, rect, &t);
+        let mut menus = rect;
+        menus.max.x = right_start;
+        crate::header::menus(app, ui, menus, rect.min.x);
     } else {
         handle_window_drag(ui, rect);
-        draw_left_cluster(app, ui, rect, &t)
-    };
-    let (right_start, ws_anchor) = draw_right_cluster(app, ui, rect, &t);
-    draw_center_status(app, ui, rect, &t, left_end, right_start);
-    draw_workspace_popup(app, ui, ws_anchor);
+        let left_end = draw_left_cluster(app, ui, rect, &t);
+        let right_start = draw_right_cluster(app, ui, rect, &t);
+        draw_center_status(app, ui, rect, &t, left_end, right_start);
+    }
 }
 
 fn handle_window_drag(ui: &mut egui::Ui, rect: Rect) {
@@ -163,12 +165,12 @@ struct PillSpec<'a> {
     bordered: bool,
 }
 
-fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens) -> (f32, egui::Pos2) {
+fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens) -> f32 {
     let cy = rect.center().y;
     let mut rx = rect.max.x - 12.0;
     if app.creator.embedded {
-        let ws_anchor = draw_tools(app, ui, rect, t, &mut rx, cy);
-        return (rx, ws_anchor);
+        draw_tools(app, ui, rect, t, &mut rx, cy);
+        return rx;
     }
 
     // Fullscreen icon button
@@ -184,7 +186,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
     }
     rx = fs_rect.min.x - 6.0;
-    let ws_anchor = draw_tools(app, ui, rect, t, &mut rx, cy);
+    draw_tools(app, ui, rect, t, &mut rx, cy);
 
     // Review / Workflow controls: Approve, Send back, In Review
     let dirty = app.session.is_dirty();
@@ -193,7 +195,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
 
     if filed.is_some() && !dirty && !trying && !app.creator.read_only {
         let approve_spec = PillSpec { id: "approve", label: "Approve", fill: Color32::from_rgb(0x16, 0xa3, 0x4a), fg: Color32::WHITE, bordered: false };
-        if paint_pill_button(app, ui, t, &mut rx, cy, &approve_spec).1 {
+        if paint_pill_button(app, ui, t, &mut rx, cy, &approve_spec).clicked() {
             app.creator.push_event(CreatorUiEvent::Approve);
             app.ui.status = "Approving cut…".to_string();
         }
@@ -202,7 +204,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
     if !app.creator.read_only {
         let sb_fg = if trying { t.text_faint } else { t.text };
         let send_back_spec = PillSpec { id: "send_back", label: "Send back", fill: t.control_surface, fg: sb_fg, bordered: true };
-        if paint_pill_button(app, ui, t, &mut rx, cy, &send_back_spec).1 {
+        if paint_pill_button(app, ui, t, &mut rx, cy, &send_back_spec).clicked() {
             if trying {
                 let msg = "Keep (Enter) or Drop (Esc) the take preview before sending back.".to_string();
                 app.creator.take_notice = Some(msg.clone());
@@ -215,7 +217,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
 
     if let Some(FiledReview { asset_id, version }) = filed {
         let review_spec = PillSpec { id: "open_review", label: "In Review", fill: t.pill_active_bg, fg: t.text, bordered: true };
-        if paint_pill_button(app, ui, t, &mut rx, cy, &review_spec).1 {
+        if paint_pill_button(app, ui, t, &mut rx, cy, &review_spec).clicked() {
             app.creator.push_event(CreatorUiEvent::OpenReview { asset_id: Some(asset_id), version: Some(version) });
         }
     }
@@ -225,7 +227,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
     if local_count > 0 && !app.creator.read_only {
         let label = format!("Ingest ({local_count})");
         let ingest_spec = PillSpec { id: "ingest", label: &label, fill: Color32::from_rgb(0xd9, 0x77, 0x06), fg: Color32::BLACK, bordered: false };
-        if paint_pill_button(app, ui, t, &mut rx, cy, &ingest_spec).1 {
+        if paint_pill_button(app, ui, t, &mut rx, cy, &ingest_spec).clicked() {
             app.creator.push_event(CreatorUiEvent::IngestLocal { reason: "manual".to_string() });
             app.ui.status = "Starting local clip ingest…".to_string();
         }
@@ -241,39 +243,71 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
     };
     let save_fg = if trying || app.creator.read_only { t.text_faint } else { Color32::WHITE };
     let save_spec = PillSpec { id: "save", label: "Save ⌘S", fill: save_fill, fg: save_fg, bordered: false };
-    if paint_pill_button(app, ui, t, &mut rx, cy, &save_spec).1 {
+    if paint_pill_button(app, ui, t, &mut rx, cy, &save_spec).clicked() {
         trigger_save(app);
     }
 
-    (rx, ws_anchor)
+    rx
 }
 
-/// The workspace selector, Design and Captions, from `rx` leftwards. Where the workspace menu opens.
-fn draw_tools(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens, rx: &mut f32, cy: f32) -> egui::Pos2 {
-    let ws_label = format!("{} ▾", app.ui.workspace);
-    let ws_spec = PillSpec { id: "workspace", label: &ws_label, fill: t.control_surface, fg: t.text, bordered: true };
-    let (ws_rect, ws_clicked) = paint_pill_button(app, ui, t, rx, cy, &ws_spec);
-    if ws_clicked {
-        let popup_id = workspace_popup_id();
-        let was_open = ui.ctx().data(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
-        ui.ctx().data_mut(|d| d.insert_temp(popup_id, !was_open));
-    }
-
-    let design_spec = PillSpec { id: "design", label: "Design", fill: t.control_surface, fg: t.text, bordered: true };
-    if paint_pill_button(app, ui, t, rx, cy, &design_spec).1 {
+/// The workspace selector, Design and Captions, from `rx` leftwards.
+fn draw_tools(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens, rx: &mut f32, cy: f32) {
+    let mut tool = |app: &mut FilmcraftApp, id: &str, label: &str, icon: Icon, tip: &str| {
+        if !app.creator.embedded {
+            let spec = PillSpec { id, label, fill: t.control_surface, fg: t.text, bordered: true };
+            return paint_pill_button(app, ui, t, rx, cy, &spec);
+        }
+        let compact = rect.width() < 780.0;
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), Tokens::semibold(12.0), t.text);
+        let width = if compact { 30.0 } else { galley.size().x + 40.0 };
+        let r = Rect::from_min_size(pos2(*rx - width, cy - 13.0), vec2(width, 26.0));
+        *rx = r.left() - 6.0;
+        let resp = ui.interact(r, egui::Id::unique(("creator-bar-btn", id)), Sense::click()).on_hover_text(tip);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
+        app.auto.add(&format!("creator_bar.{id}"), r, label);
+        let p = ui.painter();
+        let fill = if resp.is_pointer_button_down_on() {
+            t.row_selected
+        } else if resp.hovered() {
+            t.hover
+        } else {
+            t.control_surface
+        };
+        p.rect_filled(r, 6.0, fill);
+        p.rect_stroke(r, 6.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+        let center = pos2(r.left() + if compact { 15.0 } else { 16.0 }, cy);
+        icons::paint(p, Rect::from_center_size(center, vec2(16.0, 16.0)), icon, if resp.hovered() { t.hot_text } else { t.icon });
+        if !compact {
+            p.galley(pos2(r.left() + 29.0, cy - galley.size().y / 2.0), galley, t.text);
+        }
+        resp
+    };
+    let ws_label = if app.creator.embedded { "Layout".to_owned() } else { format!("{} ▾", app.ui.workspace) };
+    let workspace = tool(app, "workspace", &ws_label, Icon::Workspaces, "Change layout");
+    if tool(app, "design", "Design", Icon::Pen, "Design on this frame").clicked() {
         let fps = app.creator.base_edj.as_ref().map(|e| e.fps()).unwrap_or(30.0);
         let frame = creator::current_playhead_frame(&app.session, fps);
         app.creator.push_event(CreatorUiEvent::DesignOnFrame { frame });
     }
 
-    let captions_spec = PillSpec { id: "captions", label: "Captions", fill: t.control_surface, fg: t.text, bordered: true };
-    if paint_pill_button(app, ui, t, rx, cy, &captions_spec).1 {
+    if tool(app, "captions", "Captions", Icon::Captions, "Open Captions").clicked() {
         app.creator.push_event(CreatorUiEvent::OpenCaptions);
     }
-    pos2(ws_rect.min.x, rect.max.y + 4.0)
+    egui::Popup::menu(&workspace).gap(4.0).show(|ui| {
+        ui.set_min_width(160.0);
+        for ws in CREATOR_WORKSPACES {
+            let selected = app.ui.workspace == ws;
+            let resp = ui.selectable_label(selected, ws);
+            app.auto.add(&format!("creator_bar.ws.{ws}"), resp.rect, ws);
+            if resp.clicked() {
+                app.set_workspace(ws);
+                ui.close();
+            }
+        }
+    });
 }
 
-fn paint_pill_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, rx: &mut f32, cy: f32, spec: &PillSpec<'_>) -> (Rect, bool) {
+fn paint_pill_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, rx: &mut f32, cy: f32, spec: &PillSpec<'_>) -> egui::Response {
     let p = ui.painter().clone();
     let galley = p.layout_no_wrap(spec.label.to_string(), Tokens::ui(11.5), spec.fg);
     let w = galley.size().x + 16.0;
@@ -289,7 +323,7 @@ fn paint_pill_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, rx: 
         p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
     }
     p.galley_with_override_text_color(pos2(r.center().x - galley.size().x / 2.0, cy - galley.size().y / 2.0), galley, spec.fg);
-    (r, resp.clicked())
+    resp
 }
 
 fn brighten(c: Color32, delta: u8) -> Color32 {
@@ -325,9 +359,6 @@ fn draw_center_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
         return;
     }
 
-    if app.creator.embedded {
-        return;
-    }
     let dirty = app.session.is_dirty();
     let (dot_col, text) = if dirty { (Color32::from_rgb(0xf5, 0x9e, 0x0b), "Unsaved") } else { (Color32::from_rgb(0x22, 0xc5, 0x5e), "Saved") };
     let p = ui.painter().clone();
@@ -359,35 +390,4 @@ fn draw_try_status_pill(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip_rect: Re
     p.with_clip_rect(clip_rect).rect_stroke(pill, CornerRadius::same(5), Stroke::new(1.0, border), egui::StrokeKind::Inside);
     p.with_clip_rect(pill.shrink2(vec2(6.0, 0.0))).galley(pos2(pill.min.x + 9.0, cy - galley.size().y / 2.0), galley, fg);
     app.auto.add("creator_bar.try_banner", pill, &msg);
-}
-
-fn workspace_popup_id() -> egui::Id {
-    egui::Id::unique("creator-bar-workspaces-popup")
-}
-
-fn draw_workspace_popup(app: &mut FilmcraftApp, ui: &mut egui::Ui, anchor: egui::Pos2) {
-    let popup_id = workspace_popup_id();
-    let open = ui.ctx().data(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
-    if !open {
-        return;
-    }
-    let area = egui::Area::new(popup_id.with("area")).order(egui::Order::Foreground).fixed_pos(anchor).show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                ui.set_min_width(160.0);
-                for ws in CREATOR_WORKSPACES {
-                    let selected = app.ui.workspace == ws;
-                    let resp = ui.selectable_label(selected, ws);
-                    app.auto.add(&format!("creator_bar.ws.{ws}"), resp.rect, ws);
-                    if resp.clicked() {
-                        app.set_workspace(ws);
-                        ui.ctx().data_mut(|d| d.insert_temp(popup_id, false));
-                    }
-                }
-            });
-        });
-    });
-    if area.response.clicked_elsewhere() {
-        ui.ctx().data_mut(|d| d.insert_temp(popup_id, false));
-    }
 }

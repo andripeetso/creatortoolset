@@ -149,6 +149,11 @@ pub struct Tokens {
     pub tab_h: f32,
 }
 
+fn readable_tint(tint: Color32, background: Color32) -> Color32 {
+    let [r, g, b, _] = craft_theme::ensure_contrast(tint.into(), background.into(), 4.5).0;
+    Color32::from_rgb(r, g, b)
+}
+
 impl Tokens {
     pub fn for_kind(kind: ThemeKind) -> Self {
         // Measured from Premiere 26 "Darkest" (plan/premiere/02-ui-ux.md §1).
@@ -375,6 +380,80 @@ impl Tokens {
         self
     }
 
+    /// Match the surrounding page without tinting footage, clip labels, scopes or meters.
+    pub(crate) fn embedded(mut self, highlight: Option<[u8; 3]>, accessible_contrast: bool) -> Self {
+        let light = self.kind == ThemeKind::Light;
+        let rgb = Color32::from_rgb;
+        let (panel, surface, well, border, hover) = match self.kind {
+            ThemeKind::Light => (Color32::WHITE, rgb(250, 250, 250), rgb(244, 244, 245), rgb(228, 228, 231), rgb(238, 238, 240)),
+            ThemeKind::Dark => (rgb(20, 20, 25), rgb(25, 25, 31), rgb(11, 11, 16), rgb(46, 46, 55), rgb(39, 39, 48)),
+            ThemeKind::Medium => (rgb(45, 45, 51), rgb(52, 52, 59), rgb(35, 35, 41), rgb(70, 70, 80), rgb(64, 64, 73)),
+        };
+        self.app_bg = if light { border } else { well };
+        self.header_bg = surface;
+        self.panel_bg = panel;
+        self.tab_bg = panel;
+        self.field_bg = well;
+        self.field_border = border;
+        self.separator = border;
+        self.control_surface = panel;
+        self.control_border = border;
+        self.control_well = well;
+        self.row_alt = surface;
+        self.hover = hover;
+        self.pressed = border;
+        self.text = if light { rgb(24, 24, 27) } else { rgb(244, 244, 245) };
+        self.text_dim = if light { rgb(82, 82, 91) } else { rgb(195, 195, 203) };
+        self.text_faint = if light { rgb(108, 108, 118) } else { rgb(161, 161, 170) };
+        self.tab_text = self.text_dim;
+        self.tab_text_active = self.text;
+        self.icon = self.text_dim;
+        self.icon_active = self.text;
+        self.tl_bg = well;
+        self.tl_track_bg = panel;
+        self.tl_track_bg_alt = surface;
+        self.tl_header_bg = surface;
+        self.tl_ruler_bg = surface;
+        self.tl_ruler_text = self.text_dim;
+        self.radius_sm = 5.0;
+
+        // Custom colours can be pure white or black. Keep a dark fill behind white labels
+        // and a brighter shade for small text on dark panels.
+        let tint = highlight.map_or(self.accent, |[r, g, b]| rgb(r, g, b));
+        self.accent = readable_tint(tint, Color32::from_gray(235));
+        self.accent_hover = self.accent.lerp_to_gamma(Color32::BLACK, 0.1);
+        self.track_target = self.accent;
+        self.hot_text = if light { self.accent } else { readable_tint(tint, hover) };
+        self.timecode = self.hot_text;
+        self.playhead = self.hot_text;
+        self.focus = self.hot_text;
+        self.row_selected = panel.lerp_to_gamma(self.hot_text, if light { 0.12 } else { 0.2 });
+        self.pill_active_bg = self.row_selected;
+        self.with_appearance(None, accessible_contrast)
+    }
+
+    /// The dock paints the tab strips and the frames around our panels with its own theme.
+    pub(crate) fn dock_theme(&self) -> Option<Arc<craft_theme::ThemeDef>> {
+        use craft_theme::ColorToken as C;
+        let base = craft_theme::builtins().iter().find(|t| t.id.as_str() == craft_theme::SUITE_DEFAULT)?;
+        let mut theme = base.with_accent(self.accent.into());
+        let pins = if self.kind == ThemeKind::Light { &mut theme.pins.light } else { &mut theme.pins.dark };
+        for (token, color) in [
+            (C::SurfaceBackground, self.header_bg),
+            (C::SurfacePanel, self.panel_bg),
+            (C::SurfaceChrome, self.header_bg),
+            (C::SurfaceControl, self.row_selected),
+            (C::LineDivider, self.separator),
+            (C::LineBorder, self.field_border),
+            (C::TextNormal, self.text),
+            (C::TextMuted, self.text_dim),
+        ] {
+            pins.refs.remove(&token);
+            pins.colors.insert(token, color.into());
+        }
+        Some(Arc::new(theme))
+    }
+
     /// Mono font for timecode.
     pub fn mono(size: f32) -> FontId {
         FontId::new(size, FontFamily::Monospace)
@@ -527,6 +606,19 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();
         ctx
+    }
+
+    #[test]
+    fn embedded_tint_keeps_text_readable_and_media_neutral() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Medium] {
+            let base = Tokens::for_kind(kind);
+            for tint in [[0, 0, 0], [255, 255, 255], [255, 255, 0], [219, 39, 119], [124, 58, 237]] {
+                let t = base.embedded(Some(tint), false);
+                assert!(craft_theme::contrast_ratio(t.timecode.into(), t.tl_ruler_bg.into()) >= 4.5);
+                assert!(craft_theme::contrast_ratio(Color32::from_gray(235).into(), t.track_target.into()) >= 4.5);
+                assert_eq!((t.monitor_bg, t.meter_bg, t.render_red), (base.monitor_bg, base.meter_bg, base.render_red));
+            }
+        }
     }
 
     #[test]

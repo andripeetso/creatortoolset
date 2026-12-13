@@ -204,7 +204,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
 /// The menus in the header `rect`, from `x` on. Where they end.
 pub(crate) fn menus(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, x: f32) -> f32 {
-    let menu_rect = Rect::from_min_max(pos2(x + 6.0, rect.min.y + 7.0), pos2(x + 520.0, rect.max.y - 7.0));
+    let right = if app.creator.embedded { rect.right() } else { x + 520.0 };
+    let menu_rect = Rect::from_min_max(pos2(x + 6.0, rect.min.y + 7.0), pos2(right, rect.max.y - 7.0));
     let mut mu = ui.new_child(egui::UiBuilder::new().max_rect(menu_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     mu.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     mu.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;

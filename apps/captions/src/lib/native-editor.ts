@@ -1,6 +1,7 @@
 import type { Draft, Edit, Renders, VersionPlan } from "@contracts/editor";
 import { bodyOf } from "@/lib/body";
 import { thisMacBridge } from "@/lib/thisMac";
+import type { ThemeChoice } from "@/components/ShareTheme";
 
 /**
  * TypeScript bridge to the Mac native Metal editor (apps/mac + apps/editor-native) over WKWebView's
@@ -58,6 +59,7 @@ export interface NativeEditorBundle {
 }
 
 export type NativeEditorEvent =
+  | { type: "theme"; editId: string; draftName: string; choice: ThemeChoice }
   | { type: "saved"; editId?: string; draftName?: string; localCount?: number; filed?: Draft["filed"]; edit?: Edit }
   | { type: "save_error"; editId?: string; draftName?: string; error?: string; message?: string }
   | { type: "point_chat"; editId?: string; draftName?: string; prompt: string; frame?: number; timecode?: string; lineId?: string }
@@ -72,6 +74,7 @@ export type NativeEditorEvent =
   | { type: "dirty"; editId?: string; draftName?: string; dirty: boolean; changes?: number; summary?: string; localCount?: number };
 
 const EVENT_TYPES = new Set<NativeEditorEvent["type"]>([
+  "theme",
   "saved",
   "save_error",
   "point_chat",
@@ -159,6 +162,17 @@ export async function openNativeEditor(opts: {
     return r.ok === true ? { ok: true } : { ok: false, error: err ?? "Could not open the native editor" };
   } catch {
     return { ok: false, error: "Could not reach the Creator Toolset Mac app." };
+  }
+}
+
+/** The Mac app observes theme-color for light/dark changes, including changes while following System. */
+export async function setNativeEditorAppearance(editId: string, draftName: string, choice: ThemeChoice, rgb: string): Promise<void> {
+  if (!hasNativeEditor()) return;
+  const appearance = { editId, draftName, system: choice === "system", accent: rgb.split(" ").map(Number) };
+  try {
+    await postBridge(`native-editor:appearance:${JSON.stringify(appearance)}`);
+  } catch {
+    /* Older Mac apps draw their own theme. */
   }
 }
 
@@ -297,6 +311,10 @@ export function onNativeEditorEvent(handler: (ev: NativeEditorEvent) => void): (
     if (!detail || typeof detail !== "object") return;
     const type = (detail as { type?: unknown }).type;
     if (typeof type !== "string" || !EVENT_TYPES.has(type as NativeEditorEvent["type"])) return;
+    if (type === "theme") {
+      const { choice } = detail as { choice?: unknown };
+      if (choice !== "light" && choice !== "dark" && choice !== "system") return;
+    }
     handler(detail as NativeEditorEvent);
   };
   window.addEventListener("mac-native-editor", listener);

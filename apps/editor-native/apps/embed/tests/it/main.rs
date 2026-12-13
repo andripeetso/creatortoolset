@@ -12,6 +12,8 @@ fn every_event_of_the_header_parses() {
     for json in [
         r#"{"t":"resize","w":1200,"h":700,"scale":2}"#,
         r#"{"t":"visible","on":true}"#,
+        r#"{"t":"theme","dark":false,"system":true,"accent":[219,39,119]}"#,
+        r#"{"t":"theme","dark":true}"#,
         r#"{"t":"focus","on":true}"#,
         r#"{"t":"move","x":10,"y":20}"#,
         r#"{"t":"button","x":10,"y":20,"b":0,"down":true,"mods":0}"#,
@@ -136,4 +138,3 @@ fn scroll_applies_at_once_without_smoothing_and_clears_scrolling_next_frame() {
         assert!(!scrolling, "scroll phase ended so hover tooltips resume");
     }
 }
-

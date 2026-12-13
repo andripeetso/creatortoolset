@@ -32,11 +32,15 @@ import {
   pruneNativeUnusedSources,
   relinkNativeEditor,
   saveNativeEditor,
+  setNativeEditorAppearance,
   setNativeEditorViewport,
   type NativeEditorEvent,
   type NativeViewport,
 } from "@/lib/native-editor";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
+import { useShareTheme } from "@/components/ShareTheme";
+import { useAppearance } from "@/lib/settings";
+import { accentFor, accentTones, currentProject, projectColor, useWorkspace } from "@/lib/workspace";
 import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, nlePending, nleReply, reviewDraft, saveTimeline, type EditorDraft, type NleAsk } from "@/lib/editor";
 import { onImported } from "@/lib/import-queue";
 import { listAssets, useLibraryChanges } from "@/lib/library";
@@ -142,6 +146,13 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const showWebEditor = !inNativeMode;
   // the editor is drawn under the slot: only now does the page paint nothing there
   const showNative = nativePhase === "open" && !unmaterializedSymbolic;
+  const { choice, setChoice } = useShareTheme();
+  const { projectTint, ownColour } = useAppearance();
+  const project = useWorkspace(currentProject);
+  const { rgb } = accentTones(accentFor(projectTint, ownColour, project ? projectColor(project) : null));
+  useEffect(() => {
+    if (showNative) void setNativeEditorAppearance(id, name, choice, rgb);
+  }, [showNative, id, name, choice, rgb]);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const unsavedRef = useRef(unsaved);
@@ -610,6 +621,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     if (ev.editId && ev.editId !== id) return;
     if (ev.draftName && ev.type !== "switch_version" && ev.draftName !== name) return;
     switch (ev.type) {
+      case "theme":
+        if (showNative && ev.editId === id && ev.draftName === name) setChoice(ev.choice);
+        return;
       case "saved": {
         const scope = `${id}/${name}`;
         setNativeDirty(false);
@@ -804,9 +818,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
 
   return (
     // one window high with no page scrollbar (data-fills-window): beside the slot its track would show the window behind.
-    // The bars over the Mac app's editor are dark in the light look too, as the editor is (owner, 2026-11-30): the
-    // text colour is set here again, or what inherits it keeps the light look's dark text
-    <div className={inNativeMode ? "dark flex h-dvh flex-col text-foreground" : "flex h-dvh flex-col"} data-fills-window={inNativeMode || undefined}>
+    <div className="flex h-dvh flex-col" data-fills-window={inNativeMode || undefined}>
       {/* the edit's name is the way to its page (its versions, Review, downloads); Editor goes to the list */}
       <AppBar tool="Editor" trail={e ? (
         <>

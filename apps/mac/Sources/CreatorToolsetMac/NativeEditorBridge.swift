@@ -11,8 +11,16 @@ import Security
 
 // MARK: - Web ↔ Swift ask parsing
 
+struct NativeEditorAppearance: Decodable {
+    let editId: String
+    let draftName: String
+    let system: Bool
+    let accent: [UInt8]
+}
+
 enum NativeEditorAsk {
     case status
+    case appearance(NativeEditorAppearance)
     case open(editId: String, draftName: String, serverUrl: String?, bundle: [String: Any]?, rect: EditorViewport?)
     case viewport(EditorViewport)
     case focus
@@ -33,6 +41,7 @@ func isNativeEditorAsk(_ ask: String) -> Bool {
         return true
     default:
         return ask.hasPrefix("native-editor:open:")
+            || ask.hasPrefix("native-editor:appearance:")
             || ask.hasPrefix("native-editor:relink:")
             || ask.hasPrefix("native-editor:nle-state:")
             || ask.hasPrefix("native-editor:nle-look:")
@@ -57,6 +66,12 @@ func nativeEditorAsk(_ ask: String) -> NativeEditorAsk? {
     case "native-editor:save": return .save
     case "native-editor:prune-unused": return .pruneUnused
     default: break
+    }
+    if ask.hasPrefix("native-editor:appearance:") {
+        let payload = ask.dropFirst("native-editor:appearance:".count)
+        guard let look = try? JSONDecoder().decode(NativeEditorAppearance.self, from: Data(payload.utf8)),
+              isValidNativeEditorID(look.editId), isValidNativeEditorID(look.draftName), look.accent.count == 3 else { return nil }
+        return .appearance(look)
     }
     if ask.hasPrefix("native-editor:open:") {
         let payload = String(ask.dropFirst("native-editor:open:".count))
@@ -519,6 +534,11 @@ final class NativeEditorBridge {
         switch ask {
         case .status:
             return statusReply()
+        case .appearance(let look):
+            guard look.editId == activeEditId, look.draftName == activeDraftName,
+                  let webView, let editorView, webView.editorView === editorView else { return ["ok": false] }
+            editorView.followAppearance(of: webView, system: look.system, accent: look.accent)
+            return ["ok": true]
         case .open(let editId, let draftName, _, let bundle, let rect):
             // a page from before the editor was drawn in this window names no slot: the editor would open unseen
             guard let rect else { return ["ok": false, "error": "This server's pages are older than this app. Update the server to edit here."] }
@@ -664,6 +684,7 @@ final class NativeEditorBridge {
         } catch {
             return ["ok": false, "error": error.localizedDescription]
         }
+        if let webView { editorView?.followAppearance(of: webView) }
         webView?.editorOpen = true
 
         // 4. Send `ct.session.open` with startup retry; always bind serverUrl to the authenticated site.base
@@ -1154,6 +1175,11 @@ final class NativeEditorBridge {
             throw error
         }
         editorView = view
+        view.onThemeChoice = { [weak self] choice in
+            guard let self, let id = self.activeEditId, let draft = self.activeDraftName,
+                  self.webView?.editorView === self.editorView else { return }
+            self.emitEvent(["type": "theme", "editId": id, "draftName": draft, "choice": choice])
+        }
         controlPort = port
         controlToken = token
         AppLog.write("[native-editor] started in the window, control server on 127.0.0.1:\(port)")

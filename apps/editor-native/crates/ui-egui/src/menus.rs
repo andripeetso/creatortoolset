@@ -1435,6 +1435,25 @@ pub fn menu_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let mut clicked: Option<String> = None;
     // The bar's titles and their menus share one size and colour, as in a native menu bar.
     egui::MenuBar::new().style(crate::theme::menu_style).config(egui::containers::menu::MenuConfig::new().style(crate::theme::menu_style)).ui(ui, |ui| {
+        // A docked assistant can leave too little room for all nine translated menu titles.
+        if app.creator.embedded {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let padding = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+            let width: f32 = MENUS
+                .iter()
+                .map(|top| {
+                    let label = app.ui.language.tr(top).to_owned();
+                    ui.painter().layout_no_wrap(label, font.clone(), ui.visuals().text_color()).size().x + padding
+                })
+                .sum();
+            if width > ui.available_width() {
+                let r = ui.menu_button(tl!("Menu"), |ui| {
+                    menu_level(ui, &items.iter().collect::<Vec<_>>(), 0, &mut clicked, &mut app.auto, &labels);
+                });
+                app.auto.add("menu.compact", r.response.rect, "Menu");
+                return;
+            }
+        }
         let mut titles = Vec::with_capacity(MENUS.len());
         for top in MENUS {
             let mine: Vec<&MenuItem> = items.iter().filter(|i| i.path.first().map(String::as_str) == Some(top)).collect();

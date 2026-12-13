@@ -5,7 +5,13 @@ impl FilmcraftApp {
     pub fn set_theme(&mut self, ctx: &egui::Context, k: ThemeKind) {
         let a = &self.session.prefs.appearance;
         let highlight = filmcraft_engine::settings::parse_hex(&a.highlight_color);
-        self.tokens = Tokens::for_kind(k).with_appearance(highlight, a.accessible_contrast);
+        self.tokens = if self.creator.embedded {
+            let tokens = Tokens::for_kind(k).embedded(highlight, a.accessible_contrast);
+            self.creator.dock_theme = tokens.dock_theme();
+            tokens
+        } else {
+            Tokens::for_kind(k).with_appearance(highlight, a.accessible_contrast)
+        };
         theme::apply_visuals(ctx, &self.tokens);
         self.apply_tooltips(ctx);
         self.ui.dark = k != ThemeKind::Light;

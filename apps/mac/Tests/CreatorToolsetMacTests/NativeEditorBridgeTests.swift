@@ -130,6 +130,13 @@ final class NativeEditorBridgeTests: XCTestCase {
         XCTAssertTrue(isNativeEditorAsk("native-editor:save"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:prune-unused"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:open:{}"))
+        let prefix = #"native-editor:appearance:{"editId":"e1","draftName":"v1","system":true,"accent":"#
+        XCTAssertTrue(isNativeEditorAsk(prefix + "[1,2,3]}"))
+        guard case .appearance(let look) = nativeEditorAsk(prefix + "[1,2,3]}") else { return XCTFail("Expected appearance") }
+        XCTAssertEqual(look.accent, [1, 2, 3])
+        XCTAssertTrue(look.system)
+        XCTAssertNil(nativeEditorAsk(prefix + "[255,256,0]}"))
+        XCTAssertNil(nativeEditorAsk(prefix + "[1,2]}"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:relink:{}"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:nle-state:{}"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:nle-look:{}"))

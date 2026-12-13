@@ -161,6 +161,7 @@ pub struct Editor {
     scale: f32,
     /// The pixel size the surface is configured for; `None` when it must be configured again.
     configured: Option<(u32, u32)>,
+    host_theme: Option<egui::Theme>,
     visible: bool,
     focused: bool,
     translator: Translator,
@@ -259,6 +260,7 @@ impl Editor {
             size: vec2(config.width, config.height),
             scale: config.scale.max(0.5),
             configured: None,
+            host_theme: None,
             visible: true,
             focused: false,
             translator: Translator::default(),
@@ -304,6 +306,22 @@ impl Editor {
             return;
         }
         match event {
+            HostEvent::Theme { dark, system, accent } => {
+                self.host_theme = Some(if *dark { egui::Theme::Dark } else { egui::Theme::Light });
+                let a = &mut self.app.session.prefs.appearance;
+                a.appearance_mode = if *system {
+                    "auto"
+                } else if *dark {
+                    "dark"
+                } else {
+                    "light"
+                }
+                .into();
+                a.sync_color_theme();
+                if let Some([r, g, b]) = accent {
+                    a.highlight_color = format!("#{r:02x}{g:02x}{b:02x}");
+                }
+            }
             HostEvent::Resize { w, h, scale } => {
                 self.size = vec2(*w, *h);
                 self.scale = scale.max(0.5);
@@ -346,6 +364,16 @@ impl Editor {
         }
     }
 
+    fn theme_choice(&self) -> Option<&'static str> {
+        self.host_theme?;
+        match self.app.session.prefs.appearance.appearance_mode.as_str() {
+            "auto" => Some("system"),
+            "dark" => Some("dark"),
+            "light" => Some("light"),
+            _ => None,
+        }
+    }
+
     /// Runs one frame and draws it when the view shows. What the host does next, as the header's JSON.
     pub fn run_frame(&mut self) -> String {
         use eframe::App as _;
@@ -354,6 +382,7 @@ impl Editor {
         let (w, h) = self.pixels();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32, h as f32) / pixels_per_point);
         let mut raw = egui::RawInput {
+            system_theme: self.host_theme,
             screen_rect: Some(screen),
             max_texture_side: Some(self.render.device.limits().max_texture_dimension_2d as usize),
             time: Some(self.started.elapsed().as_secs_f64()),
@@ -370,6 +399,8 @@ impl Editor {
         info.focused = Some(self.focused);
         self.last_frame = Some(now);
 
+        // Only choices made in the editor go back to the page. A host change has already been applied.
+        let previous_mode = self.theme_choice();
         self.app.raw_input_hook(&self.ctx, &mut raw);
         let (app, frame) = (&mut self.app, &mut self.frame);
         self.in_frame.store(true, Ordering::Relaxed);
@@ -404,7 +435,12 @@ impl Editor {
             let r = ime.cursor_rect;
             json!({"x": r.min.x * zoom, "y": r.min.y * zoom, "w": r.width() * zoom, "h": r.height() * zoom})
         });
-        json!({"after": after, "cursor": cursor(output.platform_output.cursor_icon), "ime": ime}).to_string()
+        let mut reply = json!({"after": after, "cursor": cursor(output.platform_output.cursor_icon), "ime": ime});
+        let choice = self.theme_choice();
+        if choice != previous_mode {
+            reply["themeChoice"] = json!(choice);
+        }
+        reply.to_string()
     }
 
     /// What egui asks of the system: the clipboard and links.
@@ -611,4 +647,3 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("second wake"), 2);
     }
 }
-

@@ -147,20 +147,22 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
         return true
     }
 
-    // MARK: Designer appearance
+    // MARK: Editor and Designer appearance
 
     var onThemeChoice: ((String) -> Void)?
     private var themeWatch: NSKeyValueObservation?
 
     /// Settings → Appearance sets theme-color, including when System changes. Send it with the
     /// view's other state so a delayed frame still receives it without waiting on a document save.
-    func followAppearance(of web: AppWebView, system: Bool = false) {
+    func followAppearance(of web: AppWebView, system: Bool = false, accent: [UInt8]? = nil) {
         themeWatch = web.observe(\.themeColor, options: [.initial]) { [weak self] page, _ in
             MainActor.assumeIsolated {
                 guard let self, self.page === page else { return }
                 let dark = page.themeColor?.usingColorSpace(.sRGB).map { $0.brightnessComponent < 0.5 }
                     ?? (page.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
-                self.send(["t": "theme", "dark": dark, "system": system])
+                var event: [String: Any] = ["t": "theme", "dark": dark, "system": system]
+                if let accent { event["accent"] = accent }
+                self.send(event)
             }
         }
     }
