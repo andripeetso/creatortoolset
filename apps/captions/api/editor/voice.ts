@@ -7,7 +7,8 @@ import { directionError, MAX_VOICE_CHARS, type VoiceDirection } from "../../cont
 import type { AuthVars } from "../auth";
 import { creditBack, creditOut, isOutOfCredits } from "../credits";
 import { taskFor } from "../work/tasks";
-import { ensureLibrary, inAskedWorkspace, mainSourceFor, mayAdd, mayWrite } from "../library/access";
+import { wakeWorker } from "../library/wake";
+import { ensureLibrary, inAskedWorkspace, librariesHere, mainSourceFor, mayAdd, mayWrite } from "../library/access";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
 import { probe } from "../library/media/probe";
@@ -168,6 +169,9 @@ export async function makeVoice(
     if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
     const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
     const a = libraryDb().prepare("SELECT library_id, current_version_id FROM assets WHERE id = ?").get(assetId) as { library_id: string; current_version_id: string };
+    // A save in place can land without the probe job that normally makes the waveform.
+    enqueueJob(libraryDb(), a.library_id, a.current_version_id, "wave", user.username);
+    wakeWorker();
     change(user.username, (f) => void (f.voice = voice.id));
     return { versionId: a.current_version_id, assetId, libraryId: a.library_id, name: title, voice: { id: voice.id, name: voice.name } };
   } finally {
@@ -227,6 +231,37 @@ voiceApp.get("/saved/:save", async (c) => {
   if (!saved) return c.json({ waiting: "This take is still saving. Resume when it appears in the Media Library.", save: ref });
   if (!(await mayWrite(user.username, lib, saved.assetId, saved.versionId))) return c.json({ error: "Recording not found" }, 404);
   return c.json({ ...saved, libraryId: lib });
+});
+
+// Explicitly prepare older takes indexed in place. Queue only the existing waveform job on a computer
+// with access to the audio. The read-only pause check itself never schedules work.
+voiceApp.post("/prepare", async (c) => {
+  const user = c.get("user");
+  if (!mayChange(user, "media")) return c.json({ error: "Media Library is read-only for your account" }, 403);
+  const body = await c.req.json().catch(() => null);
+  const ids: unknown = body?.version_ids;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 100 || ids.some(v => typeof v !== "string" || !v.trim()))
+    return c.json({ error: "Give 1 to 100 narration version_ids." }, 400);
+  const libraries = new Set((await librariesHere(user.username)).map(l => l.id));
+  const db = libraryDb();
+  const find = db.prepare(`SELECT a.id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+    WHERE v.id = ? AND a.kind IN ('audio', 'video') AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`);
+  const existing = db.prepare("SELECT 1 FROM derivatives WHERE version_id = ? AND kind = 'wave' AND storage_key IS NOT NULL");
+  const ready: string[] = [], pending: string[] = [], unavailable: string[] = [];
+  for (const id of new Set<string>(ids)) {
+    const row = find.get(id) as { id: string; library_id: string } | undefined;
+    if (!row || !libraries.has(row.library_id) || !(await mayAdd(user, row.library_id)) ||
+        !(await mayWrite(user.username, row.library_id, row.id, id))) {
+      unavailable.push(id);
+    } else if (existing.get(id)) {
+      ready.push(id);
+    } else {
+      enqueueJob(db, row.library_id, id, "wave", user.username, true);
+      pending.push(id);
+    }
+  }
+  if (pending.length) wakeWorker();
+  return c.json({ ready, pending, unavailable });
 });
 
 voiceApp.post("/", (c) => {

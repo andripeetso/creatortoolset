@@ -537,6 +537,24 @@ describe("media_share", () => {
 });
 
 describe("narration timing", () => {
+  it("prepares a missing waveform only on request, in the current library, without queuing a transcript", async () => {
+    const id = "clip-broll-v1";
+    const jobs = () => libraryDb().prepare("SELECT kind, state FROM jobs WHERE version_id = ?").all(id);
+    const before = jobs();
+    const args = { version_ids: [id, id] };
+    try {
+      await tool(key, "voice_check", args);
+      expect(jobs()).toEqual(before);
+      expect((await tool(nicoKey, "voice_prepare", args)).value).toMatchObject({ pending: [], unavailable: [id] });
+      expect(jobs()).toEqual(before);
+      expect((await tool(key, "voice_prepare", args)).value).toMatchObject({ pending: [id], unavailable: [] });
+      await tool(key, "voice_prepare", args);
+      expect(jobs()).toEqual([...before, { kind: "wave", state: "queued" }]);
+    } finally {
+      libraryDb().prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'wave'").run(id);
+    }
+  });
+
   it("uses word precision when available, and never joins across a missing take", async () => {
     const words = [{ w: "Today", s: 0.21, e: 0.54 }, { w: "we", s: 1.67, e: 1.95 }];
     const set = libraryDb().prepare("UPDATE transcripts SET words = ? WHERE version_id = 'clip-talk-v1'");

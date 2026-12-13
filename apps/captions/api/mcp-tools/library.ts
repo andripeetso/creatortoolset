@@ -458,7 +458,7 @@ export const libraryTools: ToolModule = {
         minimum_s: minimum,
         takes: takes.map((timing, i) => ({ version_id: ids[i], ...(timing ?? { unavailable: true }) })),
         joins: joinTimings(takes, padding, minimum),
-        note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. Verify trimmed clips and intentional holds against the actual edit.",
+        note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Verify trimmed clips and intentional holds against the actual edit.",
       };
     },
     media_inspect: async (a, ctx) => {

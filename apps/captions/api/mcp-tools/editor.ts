@@ -177,6 +177,11 @@ export const editorTools: ToolModule = {
     ...editorStyleTools.defs,
     // a video with nothing filmed starts here: the script spoken, saved as a take (api/editor/voice.ts)
     {
+      name: "voice_prepare",
+      description: "Queue missing audio waveforms for specific Media Library takes so voice_check can measure pauses. Uses existing computers. No paid transcription or voice generation.",
+      inputSchema: { type: "object", properties: { version_ids: { type: "array", items: str, minItems: 1, maxItems: 100 } }, required: ["version_ids"] },
+    },
+    {
       name: "voice_plan",
       description: "Free rehearsal for a spoken script. Check for production notes and plan ordered takes with neighbouring text. Nothing is spoken or saved. Supply part to retrieve one take for voice_make.",
       inputSchema: { type: "object", properties: { text: str, part: { type: "integer", minimum: 1 } }, required: ["text"] },
@@ -457,6 +462,7 @@ export const editorTools: ToolModule = {
         link: `${ctx.origin}/editor/${id}/${draft}`,
       };
     },
+    voice_prepare: async (a, ctx) => ctx.json("/api/editor/voice/prepare", "POST", pick(a, ["version_ids"])),
     voice_plan: async (a) => {
       if (typeof a.text !== "string" || !a.text.trim()) throw new ToolError("Give the spoken script as text.");
       const takes = voicePlan(a.text);
@@ -496,6 +502,7 @@ export const editorTools: ToolModule = {
     editor_feedback: "Keeping the notes on the cut",
     editor_cut: "Working on the cut's timeline",
     editor_timeline: "Making a timeline",
+    voice_prepare: "Preparing audio waveforms",
     voice_plan: "Planning the narration",
     voice_make: "Making the voice",
     ...editorStyleTools.steps,
