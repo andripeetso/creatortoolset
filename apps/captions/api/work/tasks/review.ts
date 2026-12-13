@@ -27,6 +27,8 @@ export interface FrameInput {
   at?: number;
   width?: number;
   strokes?: Stroke[];
+  /** Report the actual presentation timestamp for source inspections. */
+  inspect?: { turn: number };
   /** still image: omit `-ss` seek so ffmpeg decodes the single frame */
   still?: boolean;
   /** server: the file it is cut from (empty for a Mac-local-only clip), and where the JPEG goes */
@@ -95,7 +97,7 @@ export function paintStrokes(rgba: Buffer, w: number, h: number, strokes: Stroke
 }
 
 /** ffmpeg with an optional stdin, its stdout as one buffer; bounded by ffmpegSlot, timeout, and AbortSignal. */
-function ffmpegPipe(args: string[], input?: Buffer, signal?: AbortSignal, timeoutMs = FRAME_TIMEOUT_MS): Promise<Buffer> {
+function ffmpegPipe(args: string[], input?: Buffer, signal?: AbortSignal, timeoutMs = FRAME_TIMEOUT_MS, stamp?: (seconds: number) => void): Promise<Buffer> {
   if (signal?.aborted) return Promise.reject(new Error("Aborted"));
   return ffmpegSlot(
     () =>
@@ -104,7 +106,7 @@ function ffmpegPipe(args: string[], input?: Buffer, signal?: AbortSignal, timeou
           reject(new Error("Aborted"));
           return;
         }
-        const p = spawn(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", ...args]);
+        const p = spawn(ffmpegCommand(), ["-hide_banner", "-loglevel", stamp ? "info" : "error", ...args]);
         const out: Buffer[] = [];
         let err = "";
         let settled = false;
@@ -133,7 +135,16 @@ function ffmpegPipe(args: string[], input?: Buffer, signal?: AbortSignal, timeou
         timer.unref?.();
         signal?.addEventListener("abort", onAbort, { once: true });
         p.stdout.on("data", (d: Buffer) => out.push(d));
-        p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+        p.stderr.on("data", (d) => {
+          err = (err + d.toString()).slice(-4000);
+          if (stamp) {
+            const at = /showinfo[^\n]*\bn:\s*0\s+pts:\s*(-?\d+)\s/.exec(err);
+            if (at) {
+              stamp(Number(at[1]) / 1_000_000);
+              stamp = undefined;
+            }
+          }
+        });
         p.on("error", (e) => finish(() => reject(e)));
         p.on("close", (code) => finish(() => (code === 0 ? resolve(Buffer.concat(out)) : reject(new Error(err || `ffmpeg ${code}`)))));
         p.stdin.on("error", () => {}); // ffmpeg may exit before reading it all
@@ -141,6 +152,41 @@ function ffmpegPipe(args: string[], input?: Buffer, signal?: AbortSignal, timeou
       }),
     true,
   );
+}
+
+// Keep stream timestamps through seeking. A requested time between frames returns the following frame's PTS.
+export async function inspectFrame(src: string, opts: { atS?: number; still?: boolean; turn?: number; signal?: AbortSignal; timeoutMs?: number }) {
+  const turn = opts.turn;
+  const rotation = turn === 90 ? "transpose=1," : turn === 180 ? "hflip,vflip," : turn === 270 ? "transpose=2," : "";
+  let at: number | undefined;
+  const jpeg = await ffmpegPipe(
+    [
+      "-copyts",
+      "-start_at_zero",
+      ...(opts.still ? [] : ["-ss", String(opts.atS ?? 0)]),
+      "-i",
+      src,
+      "-frames:v",
+      "1",
+      "-vf",
+      rotation + "scale=w='min(768,iw)':h='min(768,ih)':force_original_aspect_ratio=decrease,settb=AVTB,showinfo",
+      "-q:v",
+      "3",
+      "-f",
+      "image2pipe",
+      "-c:v",
+      "mjpeg",
+      "pipe:1",
+    ],
+    undefined,
+    opts.signal,
+    opts.timeoutMs ?? FRAME_TIMEOUT_MS,
+    (s) => {
+      at = s;
+    },
+  );
+  if (jpeg[0] !== 255 || jpeg[1] !== 216 || at === undefined) throw new Error("No source frame at this time");
+  return { jpeg, at };
 }
 
 /** The frame at t as a JPEG `width` wide, with a comment's drawing painted on it. */
@@ -184,7 +230,7 @@ async function refLook(file: string, kind: "image" | "video", signal?: AbortSign
   return ffmpegPipe(["-i", file, "-vf", vf, "-frames:v", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "pipe:1"], undefined, signal);
 }
 
-taskKind<FrameInput, null>(REVIEW_FRAME, {
+taskKind<FrameInput, null | { at: number }>(REVIEW_FRAME, {
   serve: (t, name) => {
     if (name !== "src") return undefined;
     const inp = t.input as FrameInput;
@@ -203,6 +249,11 @@ taskKind<FrameInput, null>(REVIEW_FRAME, {
   can: (d, t) => !!t.input.src || (t.input.device ? d.id === t.input.device : !!(t.input.paths?.src || t.input.versionId || t.input.clipId)),
   async run(input, ctx) {
     const src = await ctx.file("src");
+    if (input.inspect) {
+      const { jpeg, at } = await inspectFrame(src,{atS:input.at,turn:input.inspect.turn,still:input.still,signal:ctx.signal});
+      await writeFile(path.join(ctx.dir, "out.jpg"), jpeg);
+      return { result: { at }, files: ["out.jpg"] };
+    }
     const jpeg = input.look
       ? await refLook(src, input.look, ctx.signal)
       : await frameJpeg(src, input.at ?? 0, input.width ?? 540, input.strokes, { still: input.still, signal: ctx.signal });
@@ -213,6 +264,7 @@ taskKind<FrameInput, null>(REVIEW_FRAME, {
     // its version or reference went meanwhile: nothing to file it beside (Mac-local clips have no server src)
     if ((t.input.src && !existsSync(t.input.src)) || !files["out.jpg"]) return;
     await keep(files["out.jpg"], t.input.out);
+    if (t.input.inspect && _r && Number.isFinite(_r.at)) await writeFile(t.input.out + ".time", String(_r.at));
     if (t.input.look) return;
     const dir = path.dirname(t.input.out);
     const all = await readdir(dir);

@@ -448,6 +448,7 @@ describe("a folder brought in for the AI (POST /api/library/import-folder)", () 
   it("on a hosted server with a paired Mac, import-folder dispatches folder-import to the Mac and records send/indexed files", async () => {
     const { pairDevice, saveReport } = await import("../lib/devices");
     const mac = pairDevice("owner-mac", "Studio Mac");
+    const other = pairDevice("owner-mac", "Other Mac");
     saveReport(mac.device.id, {
       drivers: [],
       homes: [],
@@ -458,7 +459,9 @@ describe("a folder brought in for the AI (POST /api/library/import-folder)", () 
       path.join(process.env.DATA_DIR!, "storage", "owner-mac.json"),
       JSON.stringify({
         schemaVersion: 3,
-        folders: [{ id: "m1", role: "footage", name: "Media", origin: { host: mac.device.id, path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} }],
+        folders: [
+          { id: "m2", role: "footage", name: "Other", origin: { host: other.device.id, path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} },
+          { id: "m1", role: "footage", name: "Media", origin: { host: mac.device.id, path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} }],
       }),
     );
     libraryDb()
@@ -472,9 +475,10 @@ describe("a folder brought in for the AI (POST /api/library/import-folder)", () 
       }).job;
     expect(await claim()).toBeNull(); // registers that this Mac accepts folder-import
 
-    process.env.LIBRARY_WATCH_FOLDERS = "0";
+    process.env.LIBRARY_WATCH_FOLDERS = "1";
     try {
-      const asked = importFolder("owner-mac", { path: "/Volumes/SDCARD", libraryId: "lib_mac" });
+      expect((await importFolder("owner-mac", { path: "/Volumes/Work/Media", libraryId: "lib_mac" })).status).toBe(409);
+      const asked = importFolder("owner-mac", { path: "/Volumes/SDCARD", libraryId: "lib_mac", device: mac.device.id });
       let job: { id: string; kind: string; options: Record<string, string> } | null = null;
       for (let i = 0; i < 50 && !job; i++) {
         job = await claim();

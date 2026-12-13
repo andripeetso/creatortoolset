@@ -23,7 +23,7 @@ export function isFinal(versionId: string): boolean {
   return !!libraryDb()
     .prepare(
       `SELECT 1 FROM piece_items i JOIN pieces p ON p.id = i.piece_id JOIN collections c ON c.id = p.collection_id
-       JOIN asset_versions v ON v.id = i.version_id JOIN assets a ON a.id = v.asset_id
+       JOIN delivery_versions v ON v.id = i.version_id JOIN delivery_items a ON a.id = v.asset_id
        WHERE i.version_id = ? AND p.trashed_at IS NULL AND c.parent_id IS NULL AND c.kind = 'manual' AND c.name = 'Finals'
          AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL LIMIT 1`,
     )
@@ -126,11 +126,16 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
       if (!(await externalCanSee(viewer, ref, input.libraryId))) return { ok: false, code: "no_access", error: "Not allowed" };
     } else if ("versionId" in source) {
       const row = d
-        .prepare("SELECT a.id AS asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
+        .prepare(
+          "SELECT a.id AS asset_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL",
+        )
         .get(source.versionId, input.libraryId) as { asset_id: string } | undefined;
       if (!row) return { ok: false, code: "not_found", error: "That video is not in the Media Library" };
       // a member links what they may see; the owner what their policies let them change
-      const may = as === "owner" ? await mayWrite(input.owner, input.libraryId, row.asset_id, source.versionId) : await canSee(viewer, assetRef(input.libraryId, row.asset_id, source.versionId));
+      const may =
+        as === "owner"
+          ? await mayWrite(input.owner, input.libraryId, row.asset_id, source.versionId)
+          : await canSee(viewer, assetRef(input.libraryId, row.asset_id, source.versionId));
       if (!may) return { ok: false, code: "no_access", error: "Not allowed" };
       assetId = row.asset_id;
       versionId = source.versionId;
@@ -145,7 +150,7 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
       if ("waiting" in saved) return { ok: false, code: "waiting", error: saved.waiting };
       if ("duplicateOf" in saved) {
         // the library already holds these bytes: link its current version, never a second copy
-        const cur = d.prepare("SELECT current_version_id AS v FROM assets WHERE id = ?").get(saved.duplicateOf) as { v: string | null } | undefined;
+        const cur = d.prepare("SELECT current_version_id AS v FROM delivery_items WHERE id = ?").get(saved.duplicateOf) as { v: string | null } | undefined;
         assetId = saved.duplicateOf;
         versionId = cur?.v ?? null;
       } else {
@@ -156,13 +161,17 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
 
     const collectionId = finalsCollectionId(input.libraryId);
     // a member adds to a piece of their own only: one of the owner's with the same name is never theirs to fill or link
-    let piece = (input.pieceId
-      ? d
-          .prepare("SELECT id FROM pieces WHERE id = ? AND library_id = ? AND collection_id = ? AND trashed_at IS NULL AND (? OR created_by = ?)")
-          .get(input.pieceId, input.libraryId, collectionId, Number(as === "owner"), input.owner)
-      : d
-          .prepare("SELECT id FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND merged IS NULL AND trashed_at IS NULL AND (? OR created_by = ?) ORDER BY created_at, id LIMIT 1")
-          .get(input.libraryId, collectionId, input.label, Number(as === "owner"), input.owner)) as { id: string } | undefined;
+    let piece = (
+      input.pieceId
+        ? d
+            .prepare("SELECT id FROM pieces WHERE id = ? AND library_id = ? AND collection_id = ? AND trashed_at IS NULL AND (? OR created_by = ?)")
+            .get(input.pieceId, input.libraryId, collectionId, Number(as === "owner"), input.owner)
+        : d
+            .prepare(
+              "SELECT id FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND merged IS NULL AND trashed_at IS NULL AND (? OR created_by = ?) ORDER BY created_at, id LIMIT 1",
+            )
+            .get(input.libraryId, collectionId, input.label, Number(as === "owner"), input.owner)
+    ) as { id: string } | undefined;
     if (!piece) {
       const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
       d.prepare("INSERT INTO pieces (id, library_id, collection_id, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
@@ -188,8 +197,15 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
       );
       void pushFinalCopy(versionId).catch(() => {}); // its playback copy (lib/play-copies.ts), once this has landed
     }
-    // the library's item is marked Finals too, so the Media Library's Finals collection lists it
-    if (assetId) {
+    // A deliberate handoff of an original retains both roles. Legacy Finals without this evidence stay out of search.
+    if (versionId)
+      d.prepare(
+        `INSERT OR IGNORE INTO delivered_originals SELECT v.id FROM asset_versions v
+      JOIN assets a ON a.id=v.asset_id WHERE v.id=? AND a.has_review IS NOT 1 AND a.filed_roll IS NOT 'none'
+      AND NOT EXISTS (SELECT 1 FROM derived_from df WHERE df.version_id=v.id AND df.note='export')
+      AND NOT EXISTS (SELECT 1 FROM uncertain_outputs u WHERE u.id=a.id)`,
+      ).run(versionId);
+    if (assetId && !d.prepare("SELECT 1 FROM outputs WHERE id=?").get(assetId)) {
       d.prepare(
         `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by)
          SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM collection_items WHERE collection_id = ?`,
@@ -234,8 +250,8 @@ export function finalsLinkedTo(sessionId: string, docId: string, mainDocId: stri
     const items = d
       .prepare(
         `SELECT i.id, i.label, a.title, a.kind, v.n FROM piece_items i
-           LEFT JOIN asset_versions v ON v.id = i.version_id
-           LEFT JOIN assets a ON a.id = v.asset_id
+           LEFT JOIN delivery_versions v ON v.id = i.version_id
+           LEFT JOIN delivery_items a ON a.id = v.asset_id
          WHERE i.piece_id = ? AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL) ORDER BY i.position, i.id`,
       )
       .all(p.id) as { id: string; label: string | null; title: string | null; kind: string | null; n: number | null }[];
@@ -306,8 +322,8 @@ export async function finalsPieceForDescribe(pieceId: string, owner: string): Pr
     .prepare(
       `SELECT i.id, i.label, i.version_id, a.id AS asset_id, a.title, a.kind, v.n, i.post_description
          FROM piece_items i
-         LEFT JOIN asset_versions v ON v.id = i.version_id
-         LEFT JOIN assets a ON a.id = v.asset_id
+         LEFT JOIN delivery_versions v ON v.id = i.version_id
+         LEFT JOIN delivery_items a ON a.id = v.asset_id
        WHERE i.piece_id = ? AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL)
        ORDER BY i.position, i.id`,
     )

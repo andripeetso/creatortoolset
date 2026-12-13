@@ -101,7 +101,7 @@ describe.skipIf(!hasFfmpeg)("Approve sends to Finals", () => {
     expect(await named("Take A.mp4")).toContain('filename="Take A.mp4"');
     const check = () => app.request(`/api/library/${lib}/pieces/${pieceId}/zip?check=1`, { headers: { cookie: cookies.zipper! } });
     expect(await (await check()).json()).toEqual({ files: 1, leftOut: 0 });
-    const key = (libraryDb().prepare("SELECT source_key AS k FROM asset_versions WHERE asset_id = ?").get(id) as { k: string }).k;
+    const key = (libraryDb().prepare("SELECT source_key AS k FROM output_versions WHERE asset_id = ?").get(id) as { k: string }).k;
     rmSync(await blobs.localCopy(key)); // the library's own link to the file
     const gone = await check();
     expect(gone.status).toBe(409);

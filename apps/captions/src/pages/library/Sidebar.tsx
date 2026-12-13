@@ -9,6 +9,7 @@ import { thisMacDevice } from "@/lib/providers";
 import { macPlaces } from "@/lib/thisMac";
 import { cn } from "@/lib/utils";
 import { anyFilter, countryName, presets, WhenPicker } from "./Filters";
+import { ProjectMoments } from "./ProjectMoments";
 import { Missing } from "./Missing";
 
 /**
@@ -102,6 +103,7 @@ export function LibrarySidebar(p: SidebarProps) {
   return (
     <div className="flex flex-col gap-5">
 
+      {!plugin && <ProjectMoments library={p.libraryId} />}
       <Section title="When">
         <WhenPicker value={f} onChange={(w) => set(w)} />
       </Section>

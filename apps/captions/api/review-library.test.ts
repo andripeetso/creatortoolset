@@ -34,13 +34,13 @@ const until = async (ok: () => boolean | Promise<boolean>) => {
   for (let i = 0; i < 200 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 50));
 };
 const row = (id: string) =>
-  libraryDb().prepare("SELECT library_id, title, current_version_id, trashed_at FROM assets WHERE id = ?").get(id) as
+  libraryDb().prepare("SELECT library_id, title, current_version_id, trashed_at FROM outputs WHERE id = ?").get(id) as
     | { library_id: string; title: string; current_version_id: string; trashed_at: number | null }
     | undefined;
 /** (versionId → n) as the library has it, for one asset */
 const numbers = (id: string) =>
   Object.fromEntries(
-    (libraryDb().prepare("SELECT id, n FROM asset_versions WHERE asset_id = ?").all(id) as { id: string; n: number }[]).map((v) => [v.id, v.n]),
+    (libraryDb().prepare("SELECT id, n FROM output_versions WHERE asset_id = ?").all(id) as { id: string; n: number }[]).map((v) => [v.id, v.n]),
   );
 /** (versionId → n) as Review's meta has it */
 const metaNumbers = async (id: string) => Object.fromEntries((await readMeta(id))!.versions.map((v) => [v.versionId!, v.n]));
@@ -74,13 +74,15 @@ describe("Review in the Media Library", () => {
     expect(library.equals(review)).toBe(true);
     expect((await app.request(`/api/library/media/${versionId}/thumb`)).status).toBe(200);
     // finished work, not footage: off the library's grid, but still read by its version (the AI Editor, Finals); the
-    // local extras are queued (no transcribe: that spends someone's key)
+    // the catalog stores no footage, including hidden rows or processing jobs
     const lib = row(asset.id)!.library_id;
     const ids = (page: { items: { id: string }[] }) => page.items.map((a) => a.id);
     expect(ids(await read(app.request(`/api/library/${lib}/assets`)))).not.toContain(asset.id);
     expect(ids(await read(app.request(`/api/library/${lib}/assets?versions=${versionId}`)))).toContain(asset.id);
     const jobs = (libraryDb().prepare("SELECT kind FROM jobs WHERE version_id = ?").all(versionId) as { kind: string }[]).map((j) => j.kind);
-    expect(jobs.sort()).toEqual(["fingerprint", "wave"]);
+    expect(jobs).toEqual([]);
+    expect(libraryDb().prepare("SELECT 1 FROM assets WHERE id=?").get(asset.id)).toBeUndefined();
+    expect(libraryDb().prepare("SELECT 1 FROM asset_versions WHERE id=?").get(versionId)).toBeUndefined();
   });
 
   it("follows stack, order, unstack, rename and the trash", async () => {
@@ -106,10 +108,10 @@ describe("Review in the Media Library", () => {
 
     // the library leaves Review's videos to Review
     const lib = row(a.id)!.library_id;
-    expect((await app.request(`/api/library/${lib}/assets/${a.id}`, { method: "DELETE" })).status).toBe(409);
+    expect((await app.request(`/api/library/${lib}/assets/${a.id}`, { method: "DELETE" })).status).toBe(404);
 
     const hasReview = (id: string) =>
-      (libraryDb().prepare("SELECT has_review FROM assets WHERE id = ?").get(id) as { has_review: number } | undefined)?.has_review;
+      (libraryDb().prepare("SELECT has_review FROM outputs WHERE id = ?").get(id) as { has_review: number } | undefined)?.has_review;
 
     expect(hasReview(a.id)).toBe(1);
     await app.request(`/assets/${a.id}`, { method: "DELETE" });
@@ -121,7 +123,7 @@ describe("Review in the Media Library", () => {
     await app.request(`/assets/${a.id}`, { method: "DELETE" });
     await app.request(`/trash/${a.id}`, { method: "DELETE" });
     expect(row(a.id)).toBeUndefined();
-    expect(libraryDb().prepare("SELECT COUNT(*) AS n FROM asset_versions WHERE asset_id = ?").get(a.id)).toEqual({ n: 0 });
+    expect(libraryDb().prepare("SELECT COUNT(*) AS n FROM output_versions WHERE asset_id = ?").get(a.id)).toEqual({ n: 0 });
   });
 
   it("moves a video stored before the library: version ids given, its last change kept", async () => {

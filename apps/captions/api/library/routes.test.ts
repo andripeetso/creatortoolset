@@ -419,7 +419,7 @@ describe("a clip hidden while it waits on Folders left out (report.ts)", () => {
 });
 
 describe("saving a finished file into the library", () => {
-  it("adds a copy as a new asset, made from the versions it names that the caller may read", async () => {
+  it("saves an output with only the input versions the caller may read", async () => {
     const { saveToLibrary } = await import("./routes");
     const data = clip(800, 20);
     const init = await read(create("owner-a", data.length));
@@ -432,11 +432,12 @@ describe("saving a finished file into the library", () => {
       assetId: string;
       versionId: string;
     };
-    expect(libraryDb().prepare("SELECT title, created_by FROM assets WHERE id = ?").get(saved.assetId)).toEqual({
+    expect(libraryDb().prepare("SELECT 1 FROM assets WHERE id = ?").get(saved.assetId)).toBeUndefined();
+    expect(libraryDb().prepare("SELECT title, created_by FROM outputs WHERE id = ?").get(saved.assetId)).toEqual({
       title: "Tiny Acrobatics roll captioned",
       created_by: "owner-a",
     });
-    expect(libraryDb().prepare("SELECT source_version_id FROM derived_from WHERE version_id = ?").all(saved.versionId)).toEqual([
+    expect(libraryDb().prepare("SELECT source_version_id FROM output_inputs WHERE version_id = ?").all(saved.versionId)).toEqual([
       { source_version_id: source.versionId },
     ]);
     expect(readFileSync(render).length).toBe(900); // the file stays where it was
@@ -447,7 +448,7 @@ describe("saving a finished file into the library", () => {
 });
 
 describe("upload races and failures", () => {
-  const root = path.join(dir, "library", "blobs", "libraries", "lib_a", "v");
+  const root = path.join(dir, "library", "blobs", "libraries", "lib_a");
   const sources = () => (existsSync(root) ? readdirSync(root, { recursive: true }).filter((f) => String(f).endsWith("source")) : []);
 
   it("keeps one copy when two saves of the same bytes run at once", async () => {
@@ -463,7 +464,7 @@ describe("upload races and failures", () => {
     expect(kept).toHaveLength(1);
     const other = a.assetId ? b : a;
     expect(other.duplicateOf).toBe(kept[0].assetId);
-    const copies = libraryDb().prepare("SELECT COUNT(*) AS n FROM asset_versions v JOIN assets s ON s.id = v.asset_id WHERE s.library_id = 'lib_a' AND v.sha256 = ?").get(createHash("sha256").update(readFileSync(render)).digest("hex")) as { n: number };
+    const copies = libraryDb().prepare("SELECT COUNT(*) AS n FROM output_versions v JOIN outputs s ON s.id = v.asset_id WHERE s.library_id = 'lib_a' AND v.sha256 = ?").get(createHash("sha256").update(readFileSync(render)).digest("hex")) as { n: number };
     expect(copies.n).toBe(1);
     expect(sources()).toHaveLength(before + 1); // the losing save's blob is removed
   });

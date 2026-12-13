@@ -107,7 +107,7 @@ export function fileShoot(d: DatabaseSync, a: Asset): boolean {
      SELECT ?, ?, COALESCE(MAX(position), 0) + 1, 'ai', 1 FROM collection_items WHERE collection_id = ?`,
   ).run(folder, a.id, folder);
   const inherited = ancestorRoll(d, a.library_id, folder);
-  if (inherited) fileRoll(d, a.id, inherited);
+  if (inherited) fileRoll(d, a.id, inherited, folder);
   return true;
 }
 

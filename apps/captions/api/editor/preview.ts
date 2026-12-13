@@ -35,7 +35,7 @@ import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, me
 import { analyzeAudioQc } from "./audio-qc";
 import { atempo, renderChunkedSfxMix, renderPlanPreview, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
-import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, markDraft, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
+import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, markDraft, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readFiled, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
@@ -1961,8 +1961,10 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   // the timeline this version shows: kept as it is now (a later cut of the draft doesn't change what this version's keys name)
   await saveFiled(edit.id, added.meta.id, added.n, { variant, timeline });
   const db = libraryDb();
+  const { fileReport } = await import("./film-credits");
+  fileReport(db, ownerOf(edit), edit.projectId ?? "", edit.id, variant, added.meta.id, added.n, timeline);
   const words = Object.fromEntries(Object.keys(timeline.sources).flatMap((id) => {
-    const w = timeline.sources[id]!.file ? null : wordsOf(db, id);
+    const w = timeline.sources[id]!.file ? null : wordsOf(db, timeline.sources[id]!.versionId || id);
     return w ? [[id, w]] : [];
   }));
   const draft = readDraft(edit.id, variant);
@@ -2017,12 +2019,15 @@ export async function fileStep({ edit, job, variant }: StepContext): Promise<voi
   await toLibrary(p.assetId); // Review mirrors it right after it is ready; this makes sure it has
   const vid = (await readMeta(p.assetId))?.versions.find((x) => x.n === p.n)?.versionId;
   const db = libraryDb();
-  if (!vid || !db.prepare("SELECT 1 FROM asset_versions WHERE id = ?").get(vid)) return;
+  if (!vid || !db.prepare("SELECT 1 FROM output_versions WHERE id = ?").get(vid)) return;
+  const filed = readFiled(edit.id, p.assetId, p.n);
+  if (!filed) return;
+  const { shots } = await import("./film-credits");
   const lib = db.prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
-  for (const src of Object.keys(d.timeline.sources)) {
+  for (const src of new Set(shots(db, filed.timeline, edit.id).map(x => x.version))) {
     const row = lib.get(src) as { library_id: string } | undefined;
     if (row && libraryRole(job.actor!, row.library_id)) {
-      db.prepare("INSERT OR IGNORE INTO derived_from (version_id, source_version_id, note) VALUES (?, ?, 'editor')").run(vid, src);
+      db.prepare("INSERT OR IGNORE INTO output_inputs (version_id, source_version_id) VALUES (?, ?)").run(vid, src);
     }
   }
 }

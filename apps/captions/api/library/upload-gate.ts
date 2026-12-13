@@ -170,7 +170,7 @@ export async function mayServe(
   if (what === "original" ? hostsOriginals(upload) : hostsProxies(upload)) return { ok: true };
   if (what === "original" && opts.shareHash && linkOriginal(version.versionId, opts.shareHash)) return { ok: true };
   // a Review video's file is on the server for its reviewers whatever Upload says (review.ts toLibrary): it is given back, as Review's Download does
-  if (what === "original" && libraryDb().prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.has_review = 1").get(version.versionId)) {
+  if (what === "original" && libraryDb().prepare("SELECT 1 FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.has_review = 1").get(version.versionId)) {
     return { ok: true };
   }
   // held until a computer has it (PLAN-final decision 1): the server hands it to a computer of the owner, and only until then

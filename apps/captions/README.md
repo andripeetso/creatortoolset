@@ -36,6 +36,16 @@ The built-in processes in `contracts/video-skills.ts` are available without an i
 skill slots. The Assistant opens the matching process through `editor_guide`. The Editor uses the cut guidance
 when choosing takes and shots, and the review criteria when checking a first cut. Personal skills still apply.
 
+## Documentary projects
+
+In Assistant, describe the moment you need, including the era, action and duration. Choose the Media folder and computer in Settings → Folders. The Assistant can use a selected top-level Media Library folder for project membership. If it is the old A-roll group, verify the folder before binding it. Binding keeps the children and gives A-roll a separate home. Undo is available. Project membership and source category are independent.
+
+The `documentary_sources` tool starts with `destinations`. It lists the current library, folders, available skills and guidance opened during this turn. Choose the group with `bind` and the project with `project`. Save a numbered script and separate performance plan with `script`. Approval of the wording, starting production and spending voice credits each have their own step.
+
+Use `local` first. For gaps use `search`, `inspect` and `acquire` with original times in seconds. The selected computer needs FFmpeg and FFprobe. YouTube search and transfer use yt-dlp. Page capture uses Chromium. An acquisition goes into Imports under the selected Media folder. Keep the job ID to check `status`, `retry` or `cancel`. Reusing the same verified range adds a project membership. Existing originals stay where they are.
+
+Use `media_look` for exact frames and `moment` for the evidence and decision. The Media Library shows project shots and outstanding gaps. Use `credits` with an edit for the current draft, or include the Review ID and version number to read a filed shot list. The list includes speech-timed captions when narration has word times. Earlier Review versions retain their own lists.
+
 ## Run it locally
 
 Requirements: Node.js 22 or newer, pnpm 10 (from the repository root, `corepack enable`), and `ffmpeg` (6.1 or newer) and `zip`

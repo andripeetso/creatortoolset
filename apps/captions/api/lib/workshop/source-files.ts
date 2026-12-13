@@ -90,7 +90,7 @@ export function privateAddress(ip: string): boolean {
 const SOCIAL_HOST = /(^|\.)(instagram\.com|instagr\.am|facebook\.com|fb\.com|fb\.watch|threads\.net|threads\.com|tiktok\.com|x\.com|twitter\.com|youtube\.com|youtu\.be)$/i;
 
 /** The link and the addresses it was checked at; the fetch connects to one of those, never a second lookup. */
-async function publicUrl(raw: string): Promise<{ url: URL; addresses: string[] }> {
+export async function publicUrl(raw: string): Promise<{ url: URL; addresses: string[] }> {
   let url: URL;
   try {
     url = new URL(raw);

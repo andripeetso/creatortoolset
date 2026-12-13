@@ -19,6 +19,7 @@ import { moveFile } from "./storage/local";
 import { wakeWorker } from "./wake";
 import { copyFilesOn, keptOut, knownCopy, leftOutFor, librariesOf, mediaFoldersOf, mediaForLibrary, settleLeft, settleSilent, useOf } from "./report";
 import { sendLater, sendsFromComputer } from "./derived";
+import { outputMatch } from "./outputs";
 import { indexOnMac } from "./on-mac";
 import { pointSource } from "./locate";
 import { showHidden, UNUSABLE_TRASH_SQL } from "./trash";
@@ -623,8 +624,20 @@ watchApp.post("/import-folder", async (c) => {
   const user = c.get("user");
   if (user.role === "visitor") return c.json({ error: "Not for guests", code: "forbidden" }, 403);
   const body = ((await c.req.json().catch(() => null)) ?? {}) as { path?: unknown; since?: unknown; libraryId?: unknown; collectionId?: unknown; device?: unknown };
-  if (!watchAllowed(user.username)) {
-    const devices = listDevices((d) => d.owner === user.username);
+  // The owner of a hosted server can also import on a connected computer.
+  // Resolve ownership before deciding which filesystem to inspect.
+  const storage = await storageOf(user.username);
+  const host = hostHere(user.username);
+  const ownerDevices = listDevices((d) => d.owner === user.username);
+  const explicit = typeof body.device === "string" && body.device ? body.device : undefined;
+  const source = typeof body.path === "string" ? body.path.trim() : "";
+  const matches = new Set(storage.folders.filter((f) => underFolder(source, f.origin.path)).map((f) => f.origin.host));
+  if (!explicit && matches.size > 1) return c.json({ error: "Choose the computer holding this folder", code: "ambiguous" }, 409);
+  const selected = explicit ?? [...matches][0];
+  const remote = selected && selected !== host && selected !== THIS_COMPUTER;
+  if (remote && !ownerDevices.some((d) => d.id === selected)) return c.json({ error: "Computer not found", code: "not_found" }, 404);
+  if (remote || !watchAllowed(user.username)) {
+    const devices = ownerDevices;
     if (!devices.length) {
       return c.json({ error: "This server is not on your computer, so it cannot read your folders. Upload the files instead.", code: "forbidden" }, 403);
     }
@@ -638,12 +651,14 @@ watchApp.post("/import-folder", async (c) => {
     if (collectionId && !db().prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ?").get(collectionId, libraryId)) {
       return c.json({ error: "Collection not found in this library", code: "invalid" }, 400);
     }
-    const want = typeof body.device === "string" && devices.some((d) => d.id === body.device) ? body.device : undefined;
+    const want = remote ? selected : explicit;
+    if (want && !devices.some((d) => d.id === want)) return c.json({ error: "Computer not found", code: "not_found" }, 404);
+    if (!want && devices.length > 1) return c.json({ error: "Choose the computer holding this folder", code: "ambiguous" }, 409);
     const rank = (d: (typeof devices)[number]) => (isOnline(d.id) ? 4 : 0) + (d.kinds?.includes(FOLDER_IMPORT_KIND) ? 2 : 0);
     const dev = want
       ? devices.find((d) => d.id === want)!
       : [...devices].sort((a, b) => rank(b) - rank(a) || (b.lastSeen ?? 0) - (a.lastSeen ?? 0))[0]!;
-    const st = await storageOf(user.username);
+    const st = storage;
     const of = await ofUser(user.username);
     const ws = workspaceOf(libraryId) ?? of?.(undefined);
     const inWs = (f: StorageFolder) => !ws || folderIn(f, (w) => (of ? of(w) : w) === ws);
@@ -652,7 +667,10 @@ watchApp.post("/import-folder", async (c) => {
     const targetPath = destination && pathOn(destination);
     const mediaRootsOn = (f: StorageFolder) =>
       f.origin.host === dev.id ? [f.origin.path, ...(f.mountPath ? [f.mountPath] : [])] : f.reach[dev.id]?.path ? [f.reach[dev.id]!.path] : [];
-    const allMedia = [...new Set(st.folders.filter((f) => useOf(f) === "media").flatMap(mediaRootsOn))];
+    const allMedia = [...new Set(st.folders.filter((f) => useOf(f) === "media" && inWs(f)).flatMap(mediaRootsOn))];
+    if (!targetPath && !allMedia.some((root) => underFolder(rawPath, root))) {
+      return c.json({ error: "Connect the selected Media folder before importing", code: "waiting" }, 409);
+    }
     const leaveOutPaths = st.folders
       .filter((f) => useOf(f) === "media" && f.leaveOut?.length)
       .flatMap((f) => mediaRootsOn(f).flatMap((root) => f.leaveOut!.map((name) => `${root.replace(/(.)\/+$/, "$1")}/${name}`)));
@@ -694,14 +712,15 @@ watchApp.post("/import-folder", async (c) => {
           const trashed = db()
             .prepare(
               `SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-               WHERE a.library_id = ? AND a.trashed_at IS NOT NULL AND NOT ${UNUSABLE_TRASH_SQL} AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (? IN (v.mac_path, v.from_path) AND v.bytes = ?)) LIMIT 1`,
+               WHERE a.library_id = ? AND a.trashed_at IS NOT NULL AND NOT ${UNUSABLE_TRASH_SQL} AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (v.quick IS NULL AND v.bytes = ? AND ((v.mac_device = ? AND v.mac_path = ?) OR (v.from_device = ? AND v.from_path = ?)))) LIMIT 1`,
             )
-            .get(libraryId, `mac:${f.quick}`, f.quick, f.size, f.path, f.size);
+            .get(libraryId, `mac:${f.quick}`, f.quick, f.size, f.size, res.device, f.path, res.device, f.path);
           if (trashed) {
             imported.push({ file: f.path, error: "In the trash in the Media Library: restore it there to use it" });
             continue;
           }
           const r = sendLater(libraryId, user.username, {
+            returnMatch: true,
             filename: f.name,
             size: f.size,
             fromPath: f.path,
@@ -711,14 +730,14 @@ watchApp.post("/import-folder", async (c) => {
             collectionId,
             blur,
           });
-          const versionId = "versionId" in r ? r.versionId : currentOf(r.duplicateOf);
+          const versionId = "versionId" in r ? r.versionId : r.matchedVersion ?? currentOf(r.duplicateOf);
           if ("duplicateOf" in r) await fileDuplicate(libraryId, user.username, r.duplicateOf, versionId, collectionId);
           imported.push(versionId ? { file: f.path, versionId } : { file: f.path, error: "Already in the Media Library" });
         } else {
           const r = await indexOnMac(libraryId, user.username, { ...f, device: res.device, collectionId, blur }, { reportTrashed: true });
           if ("versionId" in r) imported.push({ file: f.path, versionId: r.versionId });
           else if ("duplicateOf" in r) {
-            const versionId = currentOf(r.duplicateOf);
+            const versionId = r.matchedVersion ?? currentOf(r.duplicateOf);
             imported.push(versionId ? { file: f.path, versionId } : { file: f.path, error: "Already in the Media Library" });
           } else if ("trashed" in r && r.trashed) {
             imported.push({ file: f.path, error: "In the trash in the Media Library: restore it there to use it" });
@@ -750,7 +769,6 @@ watchApp.post("/import-folder", async (c) => {
     .filter((p) => !path.relative(f.path, p).split(path.sep).some((s) => s.startsWith(".")));
   const editorDirs = editorDirsOf(seen.map((p) => path.relative(f.path, p)));
   // the owner's lists too, for a member's import (report.ts mediaForLibrary)
-  const host = hostHere(user.username);
   const sources = listsHere(await mediaForLibrary(user.username, libraryId), host);
   const files = seen.filter((p) => !notFootage(path.relative(f.path, p), editorDirs) && !leftOutBy(sources, p, host) && !keep.some((k) => inside(p, k)));
   const fresh: { file: string; size: number; mtime: number; changed: number }[] = [];
@@ -1086,6 +1104,7 @@ async function commitIngest(
   if (dup?.state === "missing" && dup.source_path && mode === "reference") await pointSource(dup.id, dup.source_key, file);
   // already in the library (a browser upload of it, the same file in another folder), or in its trash: it stays there
   if (dup) return dup.id;
+  if (outputMatch(db(), libraryId, sha256, quick ?? undefined, size)) throw new Error("Already filed as finished work");
 
   const prior = priorVersion
     ? (db()

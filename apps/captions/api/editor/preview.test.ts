@@ -303,8 +303,8 @@ describe("AI Editor preview", () => {
     // any other version keeps its tag, so two videos of one edit never share a name
     expect([reviewFileName({ name: "Hook", versions: 1 }, "v2"), reviewFileName({ name: "Hook", versions: 2 }, "v1"), reviewFileName({ name: "Hook", versions: 1 }, "m3", "Flip")]).toEqual(["Hook v2.mp4", "Hook v1.mp4", "Hook Flip.mp4"]);
     expect(m.versions.map((v) => [v.n, v.status])).toEqual([[1, "ready"]]);
-    expect(d.prepare("SELECT source_version_id, note FROM derived_from WHERE version_id = ?").all(m.versions[0]!.versionId!)).toEqual([
-      { source_version_id: "ver_a", note: "editor" },
+    expect(d.prepare("SELECT source_version_id FROM output_inputs WHERE version_id = ?").all(m.versions[0]!.versionId!)).toEqual([
+      { source_version_id: "ver_a" },
     ]);
 
     // approved (or sent back), the next cut filed waits for review again

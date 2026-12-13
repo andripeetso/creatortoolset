@@ -11,4 +11,5 @@ import "./tasks/frames";
 import "./tasks/library-save";
 import "./tasks/loudness";
 import "./tasks/review";
+import "./tasks/documentary";
 import "./tasks/social-prints";

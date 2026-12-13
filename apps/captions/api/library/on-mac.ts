@@ -13,6 +13,7 @@ import { readHere } from "./shoots";
 import { organizeOnProbe } from "./organize";
 import { tagSoundType } from "./sfx-type";
 import { settleSoundKind } from "./sound-kind";
+import { outputMatch } from "./outputs";
 import { fileDuplicate, kindOf, mimeOf, modifiedOf, recordVersion } from "./routes";
 import { deviceOf } from "../lib/devices";
 import { rootAt } from "../lib/storage";
@@ -49,6 +50,7 @@ export interface OnMacIndex {
   sha256?: string;
   device?: string;
   duration?: number;
+  fps?: number;
   width?: number;
   height?: number;
   /** base64 JPEGs */
@@ -183,7 +185,7 @@ export async function indexOnMac(
   by: string,
   x: OnMacIndex,
   opts?: { reportTrashed?: boolean },
-): Promise<{ assetId: string; versionId: string } | { duplicateOf: string; filed?: true } | { duplicate: true; trashed?: true }> {
+): Promise<{ assetId: string; versionId: string } | { duplicateOf: string; matchedVersion?: string; filed?: true } | { duplicate: true; trashed?: true }> {
   const d = libraryDb();
   // the computer the file is on, when it is the caller's: the file's root from its disks, and its place
   const device = x.device ? deviceOf(x.device) : undefined;
@@ -192,11 +194,11 @@ export async function indexOnMac(
     d
       .prepare(
         `SELECT a.id, v.id AS version, a.trashed_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-         WHERE a.library_id = ? AND (v.sha256 = ? OR v.sha256 = ? OR v.full_sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (v.mac_path = ? AND v.bytes = ?))
+         WHERE a.library_id = ? AND (v.sha256 = ? OR v.sha256 = ? OR v.full_sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (v.mac_path = ? AND v.bytes = ? AND v.mac_device IS ? AND v.quick IS NULL))
            ${opts?.reportTrashed ? `AND NOT ${UNUSABLE_TRASH_SQL}` : ""}
          ORDER BY a.trashed_at IS NOT NULL LIMIT 1`,
       )
-      .get(libraryId, `mac:${x.quick}`, x.sha256 ?? "-", x.sha256 ?? "-", x.quick, x.size, x.path, x.size) as { id: string; version: string; trashed_at: number | null } | undefined;
+      .get(libraryId, `mac:${x.quick}`, x.sha256 ?? "-", x.sha256 ?? "-", x.quick, x.size, x.path, x.size, x.device ?? null) as { id: string; version: string; trashed_at: number | null } | undefined;
   const finishDup = async (dup: { id: string; version: string; trashed_at: number | null }) => {
     // in the trash (and usable): it stays there (Restore brings it back), never a new clip, and its id is not shown
     if (dup.trashed_at) return opts?.reportTrashed ? { duplicate: true as const, trashed: true as const } : { duplicate: true as const };
@@ -206,10 +208,12 @@ export async function indexOnMac(
     if (mine) await confirmPlaces(libraryId, viewer, mine, [{ versionId: dup.version, path: x.path, quick: x.quick }]);
     // a file outside the folders left out (route and indexForDevice refuse those): one hidden while it waited is here after all
     showHidden(dup.id);
-    return fileDuplicate(libraryId, by, dup.id, dup.version, x.collectionId);
+    const result = await fileDuplicate(libraryId, by, dup.id, dup.version, x.collectionId);
+    return opts?.reportTrashed ? { ...result, matchedVersion: dup.version } : result;
   };
   const preDup = findDup();
   if (preDup) return finishDup(preDup);
+  if (outputMatch(d, libraryId, x.sha256, x.quick, x.size)) return { duplicate: true };
   const at = mine && rootAt(x.path, mine.report?.machine?.disks);
   const versionId = randomUUID();
   const fileKind = kindOf(x.name);
@@ -218,7 +222,7 @@ export async function indexOnMac(
   // when and where it was filmed, as the Mac read it (an older Mac sends none: read here below when the file is on this machine)
   const country = x.location ? await countryOf({ format: { tags: { location: x.location } } }) : "";
   const probe = {
-    duration: x.duration ?? 0, width: x.width ?? 0, height: x.height ?? 0, fps: 0, rotation: 0, format: "", vcodec: kind === "audio" ? "" : "mac", pixFmt: x.alpha ? "rgba" : "", acodec,
+    duration: x.duration ?? 0, width: x.width ?? 0, height: x.height ?? 0, fps: x.fps ?? 0, rotation: 0, format: "", vcodec: kind === "audio" ? "" : "mac", pixFmt: x.alpha ? "rgba" : "", acodec,
     ...(x.capturedAt ? { capturedAt: x.capturedAt, ...(x.tz !== undefined ? { tz: x.tz } : {}) } : {}),
     ...(country ? { country } : {}),
     ...(x.camera !== undefined ? { camera: x.camera } : {}),

@@ -143,11 +143,40 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     if (t.input.pull) return (await import("../../library/held")).storedLanded(t.input.pull, device, folder.id, x);
     const d = libraryDb();
     const collectionId = t.input.sound ? soundFolder(d, t.input.lib, t.input.sound, t.actor) : undefined;
-    const done = await indexOnMac(t.input.lib, t.actor, { ...x, device, folder: folder.id, ...(collectionId ? { collectionId } : {}), ...(t.input.blur ? { blur: t.input.blur } : {}), ...(t.input.blurredOf ? { blurredOf: t.input.blurredOf } : {}) });
-    if ("versionId" in done) fileSaved(d, done.assetId, done.versionId, t.actor, t.input);
+    const output = !t.input.footage && !t.input.sound && !t.input.blurredOf;
+    const { saveOutput, outputMatch } = await import("../../library/outputs");
+    const done = output
+      ? (outputMatch(d, t.input.lib, r.sha256, x.quick, x.size) ??
+        saveOutput(d, t.input.lib, t.actor, {
+          name: t.input.filename,
+          sha: r.sha256 ?? "mac:" + x.quick,
+          size: x.size,
+          quick: x.quick,
+          device,
+          path: x.path,
+          sources: t.input.sources,
+          probe: { width: x.width, height: x.height, duration: x.duration },
+        }))
+      : await indexOnMac(t.input.lib, t.actor, {
+          ...x,
+          device,
+          folder: folder.id,
+          ...(collectionId ? { collectionId } : {}),
+          ...(t.input.blur ? { blur: t.input.blur } : {}),
+          ...(t.input.blurredOf ? { blurredOf: t.input.blurredOf } : {}),
+        });
+    if (output && "versionId" in done) {
+      const now = Date.now();
+      d.prepare(
+        `INSERT OR REPLACE INTO version_places
+        (version_id,device,folder_id,path,state,bytes,quick,sha256,source,confirmed_at,checked_at,verified_at)
+        VALUES (?,?,?,?,'verified',?,?,?,'save',?,?,?)`,
+      ).run(done.versionId, device, folder.id, x.path, x.size, x.quick, r.sha256 ?? null, now, now, now);
+    }
+    if (!output && "versionId" in done) fileSaved(d, done.assetId, done.versionId, t.actor, t.input);
     await rm(t.input.staged, { force: true });
     const asset = "assetId" in done ? done.assetId : "duplicateOf" in done ? done.duplicateOf : null;
-    const version = asset && (d.prepare("SELECT current_version_id AS v FROM assets WHERE id = ?").get(asset) as { v: string } | undefined)?.v;
+    const version = asset && (d.prepare("SELECT current_version_id AS v FROM delivery_items WHERE id = ?").get(asset) as { v: string } | undefined)?.v;
     if (asset && version && t.input.after) await followUp(t.actor, t.input, asset, version);
     // a chat's card for it (use_file) ends: it is there now
     const { workEnded } = await import("../../assistant");

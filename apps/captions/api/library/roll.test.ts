@@ -130,23 +130,22 @@ describe("sorting the clips in a library", () => {
       expect(listed("a", v) || listed("b", v)).toBe(false);
     });
 
-    it("a raw clip that becomes a Finals version loses its roll then; the AI Editor's footage too", async () => {
+    it("delivering an original separately keeps the footage accessible", async () => {
       const v = talking();
       const filed = clip("video", probe(12, false), (await footageTargetFor("ana"))!.collectionId);
       expect([sortRoll(d(), v), sortRoll(d(), filed)]).toEqual(["a", "a"]);
-      d().prepare("INSERT INTO pieces (id, library_id, collection_id, label, created_by, created_at) VALUES ('pce_1', 'lib_r', NULL, 'Reel', 'ana', 0)").run();
-      d().prepare("INSERT INTO piece_items (id, piece_id, version_id, position) VALUES ('pi_1', 'pce_1', ?, 1), ('pi_2', 'pce_1', ?, 2)").run(v, filed);
+      const { addToFinals } = await import("./finals");
       for (const x of [v, filed]) {
-        expect(cardOf(x).roll).toBeUndefined(); // at once, before any sort
-        expect(cardOf(x).finished).toBe(true);
-        expect(listed("a", x)).toBe(false);
+        const result = await addToFinals(
+          { owner: "ana", libraryId: "lib_r", label: "Reel", kind: "export", item: null, width: 1080, height: 1920 },
+          { versionId: x },
+        );
+        expect(result.ok).toBe(true);
+        expect(cardOf(x).roll).toBe("a");
+        expect(listed("a", x)).toBe(true);
       }
-      const aroll = expandCollection("lib_r", { collectionId: (await footageTargetFor("ana"))!.collectionId })!;
-      const q = buildAssetQuery("lib_r", aroll);
-      expect((d().prepare(q.sql).all(...q.params) as { version_id: string }[]).map((r) => r.version_id)).not.toContain(filed);
-      await sortUnsorted(d()); // the next start: the stored roll goes too
-      expect([rollOf(v), rollOf(filed)]).toEqual([null, null]);
-      expect(sortRoll(d(), v)).toBe(null);
+      await sortUnsorted(d());
+      expect([rollOf(v), rollOf(filed)]).toEqual(["a", "a"]);
     });
 
     it("a finished file saved into the library (a Caption Studio export, a Finals file) is never sorted; footage the assistant adds is", async () => {
@@ -155,16 +154,14 @@ describe("sorting the clips in a library", () => {
       const saved = (await saveToLibrary("ana", file, "Reel captioned.mp4", [], "lib_r")) as { versionId: string };
       writeFileSync(file, "a raw take");
       const raw = (await saveToLibrary("ana", file, "Take.mp4", [], "lib_r", true)) as { versionId: string };
-      for (const x of [saved.versionId, raw.versionId]) {
+      for (const x of [raw.versionId]) {
         d().prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(probe(30), x);
         saveTranscript(d(), x, "device", "en", talk);
       }
       expect(sortRoll(d(), saved.versionId)).toBe(null);
-      expect(cardOf(saved.versionId).finished).toBe(true);
+      expect(d().prepare("SELECT id FROM asset_versions WHERE id=?").get(saved.versionId)).toBeUndefined();
+      expect(d().prepare("SELECT id FROM output_versions WHERE id=?").get(saved.versionId)).toBeTruthy();
       expect(sortRoll(d(), raw.versionId)).toBe("a");
-      // and putting the export in the A-roll folder does not make it A-roll
-      fileRoll(d(), assetOf(saved.versionId), "a");
-      expect(sortRoll(d(), saved.versionId)).toBe(null);
     });
   });
 

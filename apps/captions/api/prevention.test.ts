@@ -52,6 +52,7 @@ const DECODERS: Record<string, string> = {
   // processing with no gate yet: the phase that moves it to a computer
   "api/caption-frames.ts": "the frame browser, used only by the export and design-pages tasks (work/tasks.ts mayRunHere)",
   "api/review.ts": "serving (decision 5): the Review upload transcode, thumb and scrub strip (a computer's AI Editor preview brings both)",
+  "api/work/tasks/documentary.ts": "documentary sources on the selected computer through work/tasks.ts",
   "api/work/tasks/review.ts": "computer task (work/tasks.ts mayRunHere)",
   "api/enhance.ts": "runStep only: the spawn a plug-in engine runs its own pass's commands with (enhanceHost); the host's own steps (finish, the blend) are computer tasks",
   "api/lib/device-transcribe.ts": "the speech model: deviceTranscribes = This Mac only (work/place.ts mayRunHere rule 1)",
@@ -79,7 +80,7 @@ const DECODERS: Record<string, string> = {
   "api/boot.ts": "names the runtime; unverified",
 };
 /** The count at the start (local-first plan P0): it may only go down. */
-const DECODERS_AT_START = 58; // 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts); +1 audio-bus.ts helper extracted from preview.ts and plan-render.ts
+const DECODERS_AT_START = 59; // 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts); +1 audio-bus.ts helper extracted from preview.ts and plan-render.ts, +1 documentary computer task
 const DECODE = /spawn\(|spawnSync|spawnKillable|execFile\(|execFileSync|execSync|ffmpeg|ffprobe|chromium|playwright|onnx/;
 
 /** T8: every remaining deletion by age under api/, with why it stays. Library and export files have none (decision 8). */

@@ -1,12 +1,18 @@
 import { storedVoiceWave } from "../editor/voice";
 import { joinTimings, voiceTiming, type VoiceRange } from "../editor/voice-check";
+import { randomUUID } from "node:crypto";
+import { readFile, rm } from "node:fs/promises";
+import path from "node:path";
+import { env } from "../lib/env";
+import { libraryWorkspace } from "../work/server-work";
+import { startTask, awaitTask, dropTask } from "../work/tasks";
+import type { FrameInput } from "../work/tasks/review";
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
 import { SFX_TYPES } from "../../contracts/sfx";
 import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { blobs, libraryDb } from "../library/db";
-import { runMediaBuffer } from "../library/media/run";
 import { FINISHED, KNOWN, parseProbeMeta, probeMetaForVersions, type ProbeMeta } from "../library/query";
 import { readerOf } from "../library/reader";
 import { mediaFile, serveGate } from "../library/routes";
@@ -30,7 +36,6 @@ const INSPECT_TRANSCRIPT_DEFAULT = 1_500;
 const INSPECT_TRANSCRIPT_MAX = 12_000;
 const LOOK_MAX_TIMESTAMPS = 12;
 const LOOK_DEFAULT_FRAMES = 6;
-const LOOK_MAX_EDGE = 768;
 const LOOK_FRAME_TIMEOUT_MS = 12_000;
 const LOOK_BUDGET_MS = 35_000;
 
@@ -167,40 +172,6 @@ function resolveVersionToAsset(libraryId: string, versionId: string): string | n
   return row?.id ?? null;
 }
 
-/** Extracts a single JPEG frame bounded to LOOK_MAX_EDGE on its long edge, respecting timeout and library turn. */
-function extractJpegFrame(filePath: string, opts: { atS?: number; still?: boolean; turn?: number; timeoutMs: number }): Promise<Buffer> {
-  const filters: string[] = [];
-  if (opts.turn === 90) filters.push("transpose=1");
-  else if (opts.turn === 180) filters.push("transpose=1,transpose=1");
-  else if (opts.turn === 270) filters.push("transpose=2");
-  filters.push(`scale=w='min(${LOOK_MAX_EDGE},iw)':h='min(${LOOK_MAX_EDGE},ih)':force_original_aspect_ratio=decrease`);
-  const args = [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-nostdin",
-    ...(!opts.still && opts.atS !== undefined && opts.atS > 0 ? ["-ss", opts.atS.toFixed(3)] : []),
-    "-i",
-    filePath,
-    "-frames:v",
-    "1",
-    "-vf",
-    filters.join(","),
-    "-q:v",
-    "4",
-    "-f",
-    "image2",
-    "-c:v",
-    "mjpeg",
-    "pipe:1",
-  ];
-  return runMediaBuffer(args, { soon: true, timeoutMs: opts.timeoutMs }).then((buf) => {
-    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
-      throw new Error("Frame extraction failed (invalid JPEG output)");
-    }
-    return buf;
-  });
-}
 
 async function inspectableVersions(ctx: ToolContext, versionIds: string[]) {
   const allowedLibs = new Set(await workspaceLibraries(ctx));
@@ -642,6 +613,61 @@ export const libraryTools: ToolModule = {
       if (!mediaPath && serverKind() === "mac" && gate?.ok !== false && row.source_path && existsSync(row.source_path)) {
         mediaPath = row.source_path;
       }
+      const held = !mediaPath && gate?.ok !== false ? heldOn(row.version_id, ctx.user.username) : undefined;
+      if (held) {
+        const { REVIEW_FRAME } = await import("../work/tasks/review");
+        const ws = libraryWorkspace(row.library_id);
+        const still = row.kind === "image";
+        const duration = probe?.durationS ?? 0;
+        const count = Math.min(LOOK_DEFAULT_FRAMES, Math.max(1, Math.ceil(duration)));
+        const times = still ? [0] : requestedTimes?.length ? requestedTimes : Array.from({ length: count }, (_, i) => ((i + 0.5) * duration) / count);
+        const until = Date.now() + LOOK_BUDGET_MS;
+        const frames = [];
+        const images = [];
+        for (const at of times) {
+          if (Date.now() >= until) break;
+          const ref = randomUUID();
+          const dir = path.join(env.dataDir, "editor", "looks", ref);
+          const out = path.join(dir, "frame.jpg");
+          try {
+            const input: FrameInput = {
+              at,
+              src: "",
+              out,
+              still,
+              inspect: { turn },
+              device: held.device,
+              paths: { src: held.path },
+              versionId: row.version_id,
+              clipId: row.asset_id,
+              ...(row.bytes ? { sizes: { src: row.bytes } } : {}),
+            };
+            const job = await startTask(REVIEW_FRAME, ref, ctx.user.username, ws, input);
+            if (job.state === "queued" && (job.line || (await awaitTask(job.id, until - Date.now())) !== "done")) break;
+            const actual = Number(await readFile(out + ".time", "utf8"));
+            const bytes = await readFile(out);
+            if (!Number.isFinite(actual) || bytes[0] !== 255 || bytes[1] !== 216) continue;
+            const label = still ? row.title : row.title + " at " + actual + "s";
+            frames.push({ requested_s: at, atS: actual, label });
+            images.push({ text: label, jpeg: bytes.toString("base64"), mimeType: "image/jpeg" });
+          } catch {
+            // A missing sample is not evidence. Keep the times that did come back.
+          } finally {
+            dropTask(REVIEW_FRAME, ref);
+            await rm(dir, { recursive: true, force: true });
+          }
+        }
+        return {
+          versionId: row.version_id,
+          assetId: row.asset_id,
+          ...original,
+          requested_s: times,
+          frames,
+          _images: images,
+          complete: frames.length === times.length,
+          ...(frames.length === times.length ? {} : { note: "Missing original frames. Check that the computer and drive are connected." }),
+        };
+      }
       if (!mediaPath) {
         const thumb = mediaFile(row.version_id, "thumb");
         if (thumb?.key) {
@@ -655,7 +681,7 @@ export const libraryTools: ToolModule = {
       if (!mediaPath) {
         if (original.local_path) return {
           versionId: row.version_id, ...original, frames: [], requested_s: requestedTimes,
-          note: "No frames on this server. Inspect these times from the original on its computer with FFmpeg or the local film-check.mjs helper.",
+          complete:false, note:"No original frames came back. Check the computer and drive, then try these times again.",
         };
         if (gate && !gate.ok) {
           throw new ToolError(String((gate.body as { error?: string } | undefined)?.error ?? "This clip's media cannot be served here."));
@@ -671,7 +697,7 @@ export const libraryTools: ToolModule = {
       const times: number[] = isStill
         ? [0]
         : requestedTimes && requestedTimes.length > 0
-          ? requestedTimes.map((t) => (durationS > 0 ? Math.min(t, Math.max(0, durationS - 0.05)) : t))
+          ? requestedTimes
           : durationS > 0
             ? (() => {
                 const count = Math.min(LOOK_DEFAULT_FRAMES, Math.max(1, Math.ceil(durationS)));
@@ -681,7 +707,7 @@ export const libraryTools: ToolModule = {
 
       const deadline = Date.now() + LOOK_BUDGET_MS;
       const images: Array<{ text: string; jpeg: string; mimeType: string }> = [];
-      const frames: Array<{ atS?: number; label: string }> = [];
+      const frames: Array<{ requested_s?: number; atS?: number; label: string }> = [];
       const notes: string[] = [];
       if (thumbFallback) notes.push("Showing thumbnail preview because the full media file is not available on this server. No requested moments were checked. Inspect the original at requested_s with FFmpeg or node film-check.mjs --frames FILE NEW_FRAME_FOLDER SECONDS ... on the computer holding it.");
 
@@ -694,14 +720,15 @@ export const libraryTools: ToolModule = {
         }
         try {
           // Thumbnails are already stored upright; raw/proxy media may need library turn applied.
-          const buf = await extractJpegFrame(mediaPath, {
+          const { inspectFrame } = await import("../work/tasks/review");
+          const {jpeg:buf,at} = await inspectFrame(mediaPath, {
             atS: isStill ? undefined : t,
             still: isStill,
             turn: thumbFallback ? 0 : turn,
             timeoutMs: Math.min(LOOK_FRAME_TIMEOUT_MS, remainingMs),
           });
-          const label = isStill ? (thumbFallback ? `${row.title} (thumbnail)` : `${row.title} (still image)`) : `${row.title} at ${fmtMmSs(t)} (${t.toFixed(2)}s)`;
-          frames.push({ ...(isStill ? {} : { atS: t }), label });
+          const label = isStill ? (thumbFallback ? `${row.title} (thumbnail)` : `${row.title} (still image)`) : `${row.title} at ${fmtMmSs(at)} (${at.toFixed(3)}s)`;
+          frames.push({ ...(isStill ? {} : { requested_s:t, atS: at }), label });
           images.push({ text: label, jpeg: buf.toString("base64"), mimeType: "image/jpeg" });
         } catch {
           failed++;
@@ -720,6 +747,8 @@ export const libraryTools: ToolModule = {
         kind: row.kind,
         ...(probe ? { probe } : {}),
         frames,
+        complete: !thumbFallback && images.length === times.length,
+        requested_s: requestedTimes ?? times,
         ...(thumbFallback ? { thumbnail_only: true, ...original, requested_s: requestedTimes ?? [] } : {}),
         ...(notes.length ? { note: notes.join(" ") } : {}),
         _images: images,

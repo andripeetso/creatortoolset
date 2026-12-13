@@ -938,4 +938,70 @@ export const MIGRATIONS: string[] = [
    );`,
   // Name for a saved take when the provider is unavailable. Older receipts fall back to the voice ID.
   `ALTER TABLE voice_receipts ADD COLUMN voice_name TEXT;`,
+  // Delivery has its own catalog. Explicit playback and Finals reads span both catalogs.
+  // Use the same column order for the compatibility views and the reversible import.
+  `CREATE TABLE outputs AS SELECT * FROM assets WHERE 0;
+   CREATE UNIQUE INDEX output_id ON outputs(id);
+   CREATE INDEX outputs_library ON outputs(library_id);
+   CREATE TABLE output_versions AS SELECT * FROM asset_versions WHERE 0;
+   CREATE UNIQUE INDEX output_version_id ON output_versions(id);
+   CREATE UNIQUE INDEX output_number ON output_versions(asset_id,n);
+   CREATE INDEX output_hash ON output_versions(sha256);
+   CREATE INDEX output_quick ON output_versions(quick,bytes);
+   CREATE TABLE output_files AS SELECT * FROM derivatives WHERE 0;
+   CREATE UNIQUE INDEX output_file_id ON output_files(version_id,kind);
+   CREATE TABLE output_inputs(version_id TEXT REFERENCES output_versions(id) ON DELETE CASCADE,
+     source_version_id TEXT NOT NULL, PRIMARY KEY(version_id,source_version_id));
+   CREATE VIEW delivery_items AS SELECT * FROM outputs UNION ALL SELECT * FROM assets a WHERE NOT EXISTS (SELECT 1 FROM outputs o WHERE o.id=a.id);
+   CREATE VIEW delivery_versions AS SELECT * FROM output_versions UNION ALL SELECT * FROM asset_versions v WHERE NOT EXISTS (SELECT 1 FROM output_versions o WHERE o.id=v.id);
+   CREATE VIEW delivery_files AS SELECT * FROM output_files UNION ALL SELECT * FROM derivatives f WHERE NOT EXISTS (SELECT 1 FROM output_files o WHERE o.version_id=f.version_id AND o.kind=f.kind);
+
+   CREATE TABLE version_keys(id TEXT PRIMARY KEY);
+   INSERT INTO version_keys SELECT id FROM asset_versions;
+   CREATE TRIGGER new_source AFTER INSERT ON asset_versions BEGIN INSERT OR IGNORE INTO version_keys VALUES(new.id); END;
+   CREATE TRIGGER new_output AFTER INSERT ON output_versions BEGIN INSERT OR IGNORE INTO version_keys VALUES(new.id); END;
+   CREATE TRIGGER drop_source AFTER DELETE ON asset_versions WHEN NOT EXISTS(SELECT 1 FROM output_versions WHERE id=old.id)
+     BEGIN DELETE FROM version_keys WHERE id=old.id; END;
+   CREATE TRIGGER drop_output AFTER DELETE ON output_versions BEGIN
+     DELETE FROM output_files WHERE version_id=old.id;
+     DELETE FROM version_places WHERE version_id=old.id AND NOT EXISTS(SELECT 1 FROM asset_versions WHERE id=old.id);
+     DELETE FROM version_keys WHERE id=old.id AND NOT EXISTS(SELECT 1 FROM asset_versions WHERE id=old.id);
+   END;
+   CREATE TRIGGER drop_delivery AFTER DELETE ON outputs BEGIN DELETE FROM output_versions WHERE asset_id=old.id; END;
+   CREATE TRIGGER drop_library_outputs AFTER DELETE ON libraries BEGIN DELETE FROM outputs WHERE library_id=old.id; END;
+   CREATE TABLE new_piece_items (
+     id TEXT PRIMARY KEY, piece_id TEXT NOT NULL REFERENCES pieces(id) ON DELETE CASCADE,
+     version_id TEXT REFERENCES version_keys(id) ON DELETE CASCADE, external_ref TEXT, label TEXT, position REAL NOT NULL,
+     winner INTEGER NOT NULL DEFAULT 0 CHECK(winner IN (0,1)), post_description TEXT, describe_asked_at INTEGER,
+     CHECK ((version_id IS NULL) <> (external_ref IS NULL)));
+   INSERT INTO new_piece_items SELECT * FROM piece_items;
+   DROP TABLE piece_items;
+   ALTER TABLE new_piece_items RENAME TO piece_items;
+   CREATE UNIQUE INDEX piece_items_version ON piece_items(piece_id,version_id) WHERE version_id IS NOT NULL;
+   CREATE UNIQUE INDEX piece_items_winner ON piece_items(piece_id) WHERE winner=1;
+   CREATE TABLE output_rehearsal(id TEXT PRIMARY KEY, inventory TEXT NOT NULL);
+   CREATE TABLE delivered_originals(version TEXT PRIMARY KEY REFERENCES asset_versions(id) ON DELETE CASCADE);
+   CREATE TABLE uncertain_outputs(id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE);
+   CREATE TABLE project_groups(library_id TEXT PRIMARY KEY REFERENCES libraries(id) ON DELETE CASCADE,
+     folder TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE, previous TEXT NOT NULL);
+   ALTER TABLE assets ADD COLUMN inherited_roll TEXT;
+   ALTER TABLE outputs ADD COLUMN inherited_roll TEXT;
+   CREATE TABLE documentary_sources(library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+     origin TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_id,origin));
+   CREATE TABLE source_ranges(version TEXT PRIMARY KEY REFERENCES asset_versions(id) ON DELETE CASCADE,
+     library_id TEXT NOT NULL, origin TEXT NOT NULL, offset REAL NOT NULL, data TEXT NOT NULL,
+     FOREIGN KEY(library_id,origin) REFERENCES documentary_sources(library_id,origin));
+   CREATE TABLE film_moments(library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE, project TEXT NOT NULL,
+     beat TEXT NOT NULL, candidate TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL, previous TEXT,
+     PRIMARY KEY(library_id,project,beat,candidate));
+   CREATE TABLE filed_shots(owner TEXT NOT NULL, workspace TEXT NOT NULL, edit TEXT NOT NULL, variant TEXT NOT NULL,
+     review TEXT NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(review,n));
+   CREATE TABLE film_guidance(actor TEXT NOT NULL, turn TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT NOT NULL,
+     PRIMARY KEY(actor,turn,name,kind));
+   CREATE TABLE film_scripts(library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE, project TEXT NOT NULL,
+     revision INTEGER NOT NULL, digest TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_id,project,revision));
+   CREATE TABLE source_jobs(ref TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+     actor TEXT NOT NULL, request TEXT NOT NULL, result TEXT, filed TEXT, error TEXT);
+   CREATE TABLE source_blocks(library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+     origin TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(library_id,origin));`,
 ];

@@ -49,11 +49,10 @@ import { canMove, type Moves } from "./lib/transition";
 import { addToFinals, belowHd, finalsItemName, libraryOf as libraryFor } from "./library/finals";
 import { addRole, ensureLibrary, homeOf } from "./library/access";
 import { blobs, libraryDb, serverBucket, serverStore, setHasReview } from "./library/db";
-import { enqueueJob } from "./library/jobs";
+import { quickPrint } from "./work/files";
 import { ebmlDocType, probe as probeSummary } from "./library/media/probe";
 import { makeSprite } from "./library/media/sprite";
 import { jpegSize } from "./library/pictures";
-import { indexAsset } from "./library/query";
 import { deleteAssets } from "./library/trash";
 import { emitEvent } from "./lib/events";
 import { announceSoon } from "./lib/announce-soon";
@@ -1377,17 +1376,7 @@ async function resumePending(): Promise<void> {
     }
   }
 }
-// ---------- the Media Library (tasks/media-library-plan.md, section 10) ----------
-
-/**
- * Every Review video is also a Media Library asset with the same id, and each of its versions a library version
- * (`versionId` in the meta). Review stays the source of truth: toLibrary(id) makes the library's rows match the meta
- * and the files on disk, whatever just changed. The library's files are hard links to Review's, so Review's renames
- * (order, stack, unstack, trash) never break them. Comments, drawings, approvals and share links stay in Review,
- * keyed by version. No AI runs on the way in: transcribe and describe
- * wait until someone asks for them in the library (they spend that person's key).
- */
-
+// Review owns the files and stable version IDs. Only explicit delivery reads join these rows.
 /**
  * The video as Review has it, live or in the trash, read under one lock (a restore in between would read as gone).
  * A live version's id is given once and kept in the meta; a video in the trash gets its ids when restored.
@@ -1414,10 +1403,11 @@ async function linkInto(key: string, file: string): Promise<void> {
 async function unlinkFromLibrary(versionId: string): Promise<void> {
   const d = libraryDb();
   const keys = [
-    ...(d.prepare("SELECT source_key AS k FROM asset_versions WHERE id = ?").all(versionId) as { k: string }[]),
-    ...(d.prepare("SELECT storage_key AS k FROM derivatives WHERE version_id = ? AND kind = 'proxy' AND storage_key IS NOT NULL").all(versionId) as { k: string }[]),
+    ...(d.prepare("SELECT source_key AS k FROM delivery_versions WHERE id = ?").all(versionId) as { k: string }[]),
+    ...(d.prepare("SELECT storage_key AS k FROM delivery_files WHERE version_id = ? AND kind = 'proxy' AND storage_key IS NOT NULL").all(versionId) as { k: string }[]),
   ];
   for (const { k } of keys) await blobs.delete(k);
+  d.prepare("DELETE FROM output_files WHERE version_id = ? AND kind = 'proxy'").run(versionId);
   d.prepare("DELETE FROM derivatives WHERE version_id = ? AND kind = 'proxy'").run(versionId);
 }
 
@@ -1435,9 +1425,10 @@ export function toLibrary(id: string): Promise<void> {
 async function mirror(id: string): Promise<void> {
   const { m, live } = await withVersionIds(id);
   const d = libraryDb();
-  const row = d.prepare("SELECT library_id FROM assets WHERE id = ?").get(id) as { library_id: string } | undefined;
+  const row = d.prepare("SELECT library_id FROM outputs WHERE id = ?").get(id) as { library_id: string } | undefined;
   if (!m) {
-    if (row) await deleteAssets([id]);
+    if (row) d.prepare("DELETE FROM outputs WHERE id=?").run(id);
+    if (d.prepare("SELECT 1 FROM assets WHERE id=? AND filed_roll='none'").get(id)) await deleteAssets([id]);
     return;
   }
   if (m.versions.some((x) => !x.versionId)) return;
@@ -1452,23 +1443,23 @@ async function mirror(id: string): Promise<void> {
   if (!shown.length && !row) return; // nothing to show yet: it comes in when its first version is processed
 
   // the files first (async); then every row in one transaction
-  const added: { x: Version; key: string; sha256: string; probe: string | null }[] = [];
+  const added: { x: Version; key: string; quick: string | null; sha256: string; probe: string | null }[] = [];
   const derived: { versionId: string; kind: "thumb" | "proxy" | "wave"; key: string; bytes: number }[] = [];
   for (const x of shown) {
     const vid = x.versionId!;
-    const base = `libraries/${libraryId}/v/${vid}`;
+    const base = `libraries/${libraryId}/outputs/${vid}`;
     if (x.removed) await unlinkFromLibrary(vid);
-    if (!d.prepare("SELECT 1 FROM asset_versions WHERE id = ?").get(vid)) {
+    if (!d.prepare("SELECT 1 FROM output_versions WHERE id = ?").get(vid)) {
       const src = file(x.n, "source");
       const there = !x.removed && existsSync(src);
       if (there) await linkInto(`${base}/source`, src);
       const p = there ? await probeSummary(src).catch(() => null) : null;
-      added.push({ x, key: `${base}/source`, sha256: there ? await sha256File(src) : "", probe: p && JSON.stringify(p) });
+      added.push({ x, key: `${base}/source`, quick: there ? await quickPrint(src) : null, sha256: there ? await sha256File(src) : "", probe: p && JSON.stringify(p) });
     }
     // wave.json: a waveform given with the file (addVersion's place), so no wave job decodes it again
     for (const [kind, name] of [["thumb", "thumb.jpg"], ["proxy", "proxy.mp4"], ["wave", "wave.json"]] as const) {
       const f = file(x.n, name);
-      if (!existsSync(f) || d.prepare("SELECT 1 FROM derivatives WHERE version_id = ? AND kind = ?").get(vid, kind)) continue;
+      if (!existsSync(f) || d.prepare("SELECT 1 FROM output_files WHERE version_id = ? AND kind = ?").get(vid, kind)) continue;
       const key = `${base}/${name}`;
       await linkInto(key, f);
       derived.push({ versionId: vid, kind, key, bytes: (await stat(f)).size });
@@ -1483,29 +1474,23 @@ async function mirror(id: string): Promise<void> {
   try {
     d.prepare(
       // a Review video is finished work (query.ts FINISHED): not footage, so the library's own pages leave it out
-      `INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at, filed_roll, blur, has_review)
+      `INSERT INTO outputs (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at, filed_roll, blur, has_review)
        VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, 'none', ?, ?)
        ON CONFLICT (id) DO UPDATE SET title = excluded.title, trashed_at = excluded.trashed_at, filed_roll = 'none', roll = NULL, blur = excluded.blur, has_review = excluded.has_review`,
     ).run(id, libraryId, m.name, m.owner, m.createdAt, live ? null : (m.deletedAt ?? Date.now()), blur, live ? 1 : 0);
     // out of the way first: a version's number changes with order, stack and unstack, and (asset, n) is unique
-    d.prepare("UPDATE asset_versions SET n = -rowid WHERE asset_id = ?").run(id);
+    d.prepare("UPDATE output_versions SET n = -rowid WHERE asset_id = ?").run(id);
     for (const a of added) {
       d.prepare(
-        `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, probe, state, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(a.x.versionId!, id, a.x.n, a.key, a.x.bytes, a.sha256, a.x.mime, a.probe, state(a.x), m.owner, a.x.createdAt);
-      // the local, keyless extras: a waveform and the fingerprint the duplicate check reads
-      if (state(a.x) === "ready" && a.probe) {
-        if (!derived.some((r) => r.versionId === a.x.versionId && r.kind === "wave")) enqueueJob(d, libraryId, a.x.versionId!, "wave", m.owner);
-        if (a.x.width) enqueueJob(d, libraryId, a.x.versionId!, "fingerprint", m.owner);
-      }
+        `INSERT INTO output_versions (id, asset_id, n, source_key, bytes, sha256, quick, mime, probe, state, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(a.x.versionId!, id, a.x.n, a.key, a.x.bytes, a.sha256, a.quick, a.x.mime, a.probe, state(a.x), m.owner, a.x.createdAt);
     }
-    for (const x of shown) d.prepare("UPDATE asset_versions SET asset_id = ?, n = ?, state = ? WHERE id = ?").run(id, x.n, state(x), x.versionId!);
+    for (const x of shown) d.prepare("UPDATE output_versions SET asset_id = ?, n = ?, state = ? WHERE id = ?").run(id, x.n, state(x), x.versionId!);
     for (const r of derived) {
-      d.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(r.versionId, r.kind, r.key, r.bytes);
+      d.prepare("INSERT OR REPLACE INTO output_files (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(r.versionId, r.kind, r.key, r.bytes);
     }
-    d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(shown.at(-1)?.versionId ?? null, id);
-    indexAsset(d, id);
+    d.prepare("UPDATE outputs SET current_version_id = ? WHERE id = ?").run(shown.at(-1)?.versionId ?? null, id);
     d.exec("COMMIT");
   } catch (e) {
     d.exec("ROLLBACK");
@@ -2442,7 +2427,7 @@ uploadRelayApp.post("/:uid/complete", async (c) => {
 
 /** The library a Review video's copy is in (toLibrary: its workspace's), where its Finals piece goes; else the account's first. */
 const ownLibrary = (assetId: string, owner: string): string =>
-  (libraryDb().prepare("SELECT library_id FROM assets WHERE id = ?").get(assetId) as { library_id: string } | undefined)?.library_id ?? libraryFor(owner);
+  (libraryDb().prepare("SELECT library_id FROM delivery_items WHERE id = ?").get(assetId) as { library_id: string } | undefined)?.library_id ?? libraryFor(owner);
 
 /** Send a version to Finals: the library's version is linked, never copied. A ready version of 1080p or more. The piece is
  *  named after the video, never its folder (a folder of episodes is not one video's versions), its item after the version.
@@ -2457,7 +2442,7 @@ async function versionToFinals(meta: Meta, ver: Version): Promise<{ pieceId: str
   // Only a piece addToFinals takes by id (in Finals, this account's own): any other would make a new piece at every send
   const held = libraryDb()
     .prepare(
-      `SELECT p.id FROM pieces p JOIN piece_items i ON i.piece_id = p.id JOIN asset_versions v ON v.id = i.version_id
+      `SELECT p.id FROM pieces p JOIN piece_items i ON i.piece_id = p.id JOIN delivery_versions v ON v.id = i.version_id
        WHERE v.asset_id = ? AND p.library_id = ? AND p.created_by = ? AND p.merged IS NULL AND p.trashed_at IS NULL
          AND p.collection_id = (SELECT id FROM collections WHERE library_id = p.library_id AND parent_id IS NULL AND kind = 'manual' AND name = 'Finals' ORDER BY created_at, id LIMIT 1)
        ORDER BY p.created_at, p.id LIMIT 1`,

@@ -206,7 +206,7 @@ export function fileFolderRoll(db: DatabaseSync, libraryId: string, collectionId
     .all(collectionId, libraryId, libraryId) as { id: string }[];
   if (!rows.length) return;
   inRollTx(db, () => {
-    for (const r of rows) fileRoll(db, r.id, roll);
+    for (const r of rows) fileRoll(db, r.id, roll, collectionId);
   });
 }
 
@@ -269,9 +269,9 @@ export function rollOf(query: string | null | undefined): Roll | null {
  * Files an asset for good: a video as a roll (the AI Editor's footage, a clip put in the A-roll folder; never finished
  * work), or anything as "none" (a finished file saved into the library). No sort changes it.
  */
-export function fileRoll(db: DatabaseSync, assetId: string, filed: Filed): void {
+export function fileRoll(db: DatabaseSync, assetId: string, filed: Filed, inherited?: string): void {
   if (filed === "none") db.prepare("UPDATE assets SET filed_roll = 'none', roll = NULL WHERE id = ?").run(assetId);
-  else if (!inReview(assetId)) db.prepare(`UPDATE assets AS a SET filed_roll = ?, roll = ? WHERE a.id = ? AND a.kind = 'video' AND NOT ${FINISHED}`).run(filed, filed, assetId);
+  else if (!inReview(assetId)) db.prepare(`UPDATE assets AS a SET filed_roll = ?, roll = ?, inherited_roll = ? WHERE a.id = ? AND a.kind = 'video' AND NOT ${FINISHED}`).run(filed, filed, inherited ?? null, assetId);
 }
 
 type RollCard = Pick<AssetCard, "kind" | "roll" | "state" | "durationS" | "width" | "finished">;

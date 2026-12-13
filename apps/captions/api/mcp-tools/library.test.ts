@@ -728,7 +728,11 @@ describe("media_look", () => {
     // Explicit timestamps
     const explicitLook = await tool(key, "media_look", { version_id: "clip-look-vid-v1", times_s: [0.25, 1.5] });
     expect(explicitLook.error).toBe(false);
-    expect(explicitLook.value.frames.map((f: { atS: number }) => f.atS)).toEqual([0.25, 1.5]);
+    expect(explicitLook.value.frames.map((f: { requested_s: number }) => f.requested_s)).toEqual([0.25, 1.5]);
+    for (const f of explicitLook.value.frames) {
+      expect(f.atS).toBeGreaterThanOrEqual(f.requested_s - 0.000001);
+      expect(f.atS).toBeLessThan(f.requested_s + 0.1);
+    }
     expect(explicitLook.content.filter((c) => c.type === "image")).toHaveLength(2);
 
     // Still image returns a single JPEG frame directly

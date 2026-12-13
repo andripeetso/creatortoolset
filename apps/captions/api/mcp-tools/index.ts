@@ -9,6 +9,7 @@ import { editorTools } from "./editor";
 import { editorAgentTools } from "./editor-agent";
 import { finalsTools } from "./finals";
 import { foldersTools } from "./folders";
+import { documentaryTools } from "./documentary";
 import { libraryTools } from "./library";
 import { memoryTools } from "./memory";
 import { nleTools } from "./nle";
@@ -20,7 +21,7 @@ import type { ToolDef, ToolModule } from "./types";
 import { workshopTools } from "./workshop";
 
 /** The tools kept in their own files, in the order the AI lists them (after api/mcp.ts's own). */
-export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
+export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, documentaryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
 
 /**
  * Clean MCP tool domains:
@@ -116,6 +117,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   media_get: "core",
   media_inspect: "core",
   media_look: "core",
+  documentary_sources: "core",
   media_import_folder: "core",
   editor_list: "core",
   editor_get: "core",

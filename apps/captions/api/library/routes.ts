@@ -27,6 +27,7 @@ import { estimate, libraryStatus, progress } from "./estimate";
 import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { playCopy, pushPlayCopy } from "../lib/play-copies";
+import { saveOutput, outputMatch } from "./outputs";
 import { finalsCollectionId, isFinal } from "./finals";
 import { type Blur, LIBRARY_WORDS, type ActionNeeded, hostsNone, hostsOriginals, hostsProxies, kindOf, PICTURE_FILE, RAW_FILE, RAW_FROM_COMPUTER, LIBRARY_UPLOADS, LOOK_LEVELS, lookLevelOf, MADE_KINDS, PROXY_QUALITIES, proxyQualityOf, SOUNDS, WATCH_MODELS, watchModelOf, type AssetCard, type LibrarySettings, type LibrarySummary, type LibraryUpload, type Sound, type WhereAnswer } from "../../contracts/library";
 import type { LibraryViewer } from "../../contracts/library-source";
@@ -236,7 +237,7 @@ export function fileInCollection(d: DatabaseSync, libraryId: string, assetId: st
   const roll = ancestorRoll(d, libraryId, collectionId);
   if (roll) {
     const before = (d.prepare("SELECT roll FROM assets WHERE id = ?").get(assetId) as { roll: string | null } | undefined)?.roll;
-    fileRoll(d, assetId, roll);
+    fileRoll(d, assetId, roll, rollFolder(d, libraryId, collectionId) ? undefined : collectionId);
     const after = (d.prepare("SELECT roll FROM assets WHERE id = ?").get(assetId) as { roll: string | null } | undefined)?.roll;
     if (after === roll && before !== roll) changed = true;
   } else if (d.prepare("SELECT 1 FROM collections WHERE id = ? AND parent_id IS NULL AND kind = 'manual' AND name = 'Finals'").get(collectionId)) {
@@ -313,25 +314,36 @@ export async function saveToLibrary(
   if (serverKind() !== "mac" && hostsNone(upload)) {
     // a member's computer is not where the owner keeps this library's files: refused, as a member's upload is (startUpload)
     if (as === "member") return { error: REFUSED_COMPUTER_OFF, code: "failed" };
-    return saveOnComputer(username, lib, file, filename, from, footage, sound, opts.after, opts.importName, opts.blur, blurredOf, opts.probe);
+    return saveOnComputer(username, lib, file, filename, from, footage || (!opts.finals && kindOf(filename) === "audio"), sound, opts.after, opts.importName, opts.blur, blurredOf, opts.probe);
   }
   const staged = path.join(stagingDir(), `save-${randomUUID()}`);
   try {
     await copyFile(file, staged);
     const sha256 = await sha256File(staged);
-    const dup = copyIn(lib, sha256);
+    const output = !footage && !sound && !blurredOf && (opts.finals || kindOf(filename) !== "audio");
+    const prior = outputMatch(db(), lib, sha256);
+    if (prior) return { duplicateOf: prior.assetId };
+    const dup = output ? undefined : copyIn(lib, sha256);
     if (dup) {
       if (opts.probe) backfillDuplicateProbe(db(), dup, opts.probe);
       return { duplicateOf: dup };
     }
     const versionId = randomUUID();
-    const baseSourceKey = `libraries/${lib}/v/${versionId}/source`;
+    const baseSourceKey = `libraries/${lib}/${output ? "outputs" : "v"}/${versionId}/source`;
+    const quick = output ? await quickPrint(staged) : null;
     const sourceKey = libraryStore(lib).kind === "bunny" ? originalKeyWithExt(baseSourceKey, filename) : baseSourceKey;
     await blobs.put(sourceKey, staged);
     const d = db();
     // checked again in the write: a save of the same bytes that landed while this one was copied is the copy
     d.exec("BEGIN IMMEDIATE");
     try {
+      if (output) {
+        const found = outputMatch(d, lib, sha256);
+        const result = found ?? saveOutput(d, lib, username, { name: filename, size, sha: sha256, quick: quick ?? undefined, version: versionId, key: sourceKey, probe: opts.probe, sources: from });
+        d.exec("COMMIT");
+        if (found) await blobs.delete(sourceKey).catch(() => {});
+        return found ? { duplicateOf: found.assetId } : result;
+      }
       const again = copyIn(lib, sha256);
       if (again) {
         d.exec("ROLLBACK");
@@ -342,7 +354,7 @@ export async function saveToLibrary(
       const collectionId = sound ? soundFolder(d, lib, sound, username) : undefined;
       const assetId = recordVersion(d, { libraryId: lib, versionId, sourceKey, filename, size, sha256, by: username, collectionId, blur: opts.blur ?? null, blurredOf: blurredOf ?? null, ...(opts.probe ? { probe: opts.probe } : {}) });
       // before the probe runs (same commit): the tag is what keeps the worker's AI steps off it
-      fileSaved(d, assetId, versionId, username, { footage, sound, sources: from });
+      fileSaved(d, assetId, versionId, username, { footage: footage || kindOf(filename) === "audio", sound, sources: from });
       d.exec("COMMIT");
       return { assetId, versionId };
     } catch (e) {
@@ -397,7 +409,7 @@ async function pendingBytes(username: string): Promise<number> {
 /** What a saved file gets with its new version: its sound tag, no A-roll or B-roll for a finished file, what it was made from. */
 export function fileSaved(d: DatabaseSync, assetId: string, versionId: string, username: string, o: { footage: boolean; sound?: Sound; sources: string[] }): void {
   if (o.sound) d.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')").run(assetId, SOUNDS[o.sound].tag);
-  if (!o.footage) fileRoll(d, assetId, "none"); // a finished file (an export, a Finals file) is never A-roll or B-roll
+  if (!o.footage && !o.sound) fileRoll(d, assetId, "none"); // a finished file (an export, a Finals file) is never A-roll or B-roll
   for (const from of new Set(o.sources)) {
     const src = d.prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(from) as { library_id: string } | undefined;
     if (src && libraryRole(username, src.library_id)) {
@@ -453,7 +465,7 @@ async function saveOnComputer(username: string, lib: string, file: string, filen
     // it there (on-mac.ts: a place of that clip, shown again)
     .prepare("SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND ((v.quick = ? AND v.bytes = ?) OR v.sha256 = ?) LIMIT 1")
     .get(lib, quick, size, `mac:${quick}`) as { id: string } | undefined;
-  if (dup) {
+  if (dup && (footage || sound)) {
     if (probe) backfillDuplicateProbe(db(), dup.id, probe);
     return { duplicateOf: dup.id };
   }
@@ -467,8 +479,8 @@ async function saveOnComputer(username: string, lib: string, file: string, filen
   if (started.state === "queued" && started.line) return { waiting: `${name(first[0])} is offline. I'll save it to ${where(first[0])} when it's back.`, save: ref };
   if (started.state === "queued" && (await awaitTask(started.id, COMPUTER_SAVE.ms)) === "failed") return { error: taskOf(started.id)?.error ?? "Your computer could not save it", code: "failed" };
   const got = db()
-    .prepare("SELECT a.id AS assetId, v.id AS versionId FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.quick = ? AND v.bytes = ? LIMIT 1")
-    .get(lib, quick, size) as { assetId: string; versionId: string } | undefined;
+    .prepare("SELECT a.id AS assetId, v.id AS versionId FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.quick = ? AND v.bytes = ? AND (a.filed_roll IS 'none') = ? LIMIT 1")
+    .get(lib, quick, size, Number(!footage && !sound && !blurredOf)) as { assetId: string; versionId: string } | undefined;
   if (got) return got;
   // a computer has it but is not done yet: it lands there in a moment
   const held = started.state === "queued" ? taskOf(started.id)?.held_by : null;
@@ -518,6 +530,8 @@ function copyIn(lib: string, sha256: string): string | undefined {
 function duplicateOf(row: UploadRow, sha256: string): { id: string; current: string | null } | undefined {
   if (row.replaces_asset_id) return undefined;
   const made = madeOf(row);
+  const saved = outputMatch(db(),row.library_id,sha256,made?.quick,made?.proxy?.size ?? row.size);
+  if (saved) return {id:saved.assetId,current:saved.versionId};
   // one hidden while it waits on Folders left out is no copy to keep instead: the upload is kept, the file really added
   return db()
     .prepare(
@@ -529,7 +543,7 @@ function duplicateOf(row: UploadRow, sha256: string): { id: string; current: str
 
 /** When a duplicate is dropped into a folder, file it there only if the caller may edit folders and write this clip. */
 export async function fileDuplicate(libraryId: string, by: string, assetId: string, versionId: string | null | undefined, collectionId: string | null | undefined): Promise<{ duplicateOf: string; filed?: true }> {
-  if (collectionId) {
+  if (collectionId && !db().prepare("SELECT 1 FROM outputs WHERE id=?").get(assetId)) {
     const vid = versionId ?? (db().prepare("SELECT current_version_id AS v FROM assets WHERE id = ?").get(assetId) as { v: string | null } | undefined)?.v;
     if (vid && (await mayWrite(by, libraryId, assetId, vid)) && fileInCollection(db(), libraryId, assetId, collectionId, by)) {
       libraryChanged(libraryId);
@@ -1644,15 +1658,16 @@ libraryApp.get("/:id/where", async (c) => {
  */
 export function mediaFile(versionId: string, kind: string): { key?: string; type: string; onMac?: string; what?: "original" | "proxy" } | null {
   const v = db()
-    .prepare("SELECT v.source_key, v.mime, v.probe, v.mac_path, v.mac_device, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+    .prepare("SELECT v.source_key, v.mime, v.probe, v.mac_path, v.mac_device, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ?")
     .get(versionId) as { source_key: string; mime: string | null; probe: string | null; mac_path: string | null; mac_device: string | null; library_id: string } | undefined;
   if (!v) return null;
   const derived = (k: string) =>
-    (db().prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = ?").get(versionId, k) as
+    (db().prepare("SELECT storage_key FROM delivery_files WHERE version_id = ? AND kind = ?").get(versionId, k) as
       | { storage_key: string | null }
       | undefined)?.storage_key ?? undefined;
   const original = v.mime ?? "application/octet-stream";
-  const hostedProxy = () => serverProxy(versionId) ? derived("proxy") : undefined;
+  const output = db().prepare("SELECT 1 FROM output_versions WHERE id=?").get(versionId);
+  const hostedProxy = () => output || serverProxy(versionId) ? derived("proxy") : undefined;
   if (kind === "thumb") return { key: derived("thumb"), type: "image/jpeg" };
   if (kind === "proxy") return { key: hostedProxy(), type: "video/mp4", what: "proxy" };
   if (kind === "sprite") return { key: derived("sprite"), type: "image/jpeg" };
@@ -1661,6 +1676,10 @@ export function mediaFile(versionId: string, kind: string): { key?: string; type
   // when it has one, and a download says where the original is
   if (v.mac_path && kind === "source") return { type: original, onMac: macPlace(v.mac_path, v.mac_device) };
   if (v.mac_path && kind === "play") return { key: hostedProxy(), type: "video/mp4", what: "proxy" };
+  if (output && (kind === "play" || kind === "source")) {
+    const proxy = kind === "play" ? hostedProxy() : undefined;
+    return { key: proxy ?? v.source_key, type: proxy ? "video/mp4" : original, what: proxy ? "proxy" : "original" };
+  }
   if (kind === "play") {
     const p = JSON.parse(v.probe ?? "null") as ProbeSummary | null;
     const rawProxy = p && proxiesInCloud(v.library_id) && !needsProxy(p) && storedOriginal(versionId) ? undefined : hostedProxy();
@@ -1679,7 +1698,7 @@ export function mediaFile(versionId: string, kind: string): { key?: string; type
  * with the source). Pictures pass. Review, Finals and team proxies are mayServe's own exceptions.
  */
 export async function serveGate(versionId: string, kind: string, file: { key?: string; what?: "original" | "proxy" }, shareHash?: string): Promise<Received> {
-  const v = db().prepare("SELECT a.id AS asset_id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
+  const v = db().prepare("SELECT a.id AS asset_id, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
     | { asset_id: string; library_id: string }
     | undefined;
   if (!["play", "proxy", "source"].includes(kind) || !file.key) return { ok: true };
@@ -1689,7 +1708,7 @@ export async function serveGate(versionId: string, kind: string, file: { key?: s
 
 /** Whether the library made a playable copy of this version (its proxy). A card's video link is signed only for that copy, never for the original (api/mcp-cards.ts). */
 export const hasProxy = (versionId: string): boolean =>
-  !!(db().prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'proxy'").get(versionId) as { storage_key: string | null } | undefined)?.storage_key;
+  !!(db().prepare("SELECT storage_key FROM delivery_files WHERE version_id = ? AND kind = 'proxy'").get(versionId) as { storage_key: string | null } | undefined)?.storage_key;
 
 /**
  * A blob as a response: streamed with Range from local disk, or a 302 to a 15-minute signed URL on a bucket. A blob the
@@ -1721,7 +1740,7 @@ export async function serveBlob(c: Context, key: string, type: string, download?
 // GET /api/library/media/:versionId/:kind: thumb | sprite | play (the proxy when there is one, else the source) | source
 // a clip hidden while it waits on Folders left out (report.ts) plays for nobody
 libraryApp.get("/media/:versionId/:kind", (c) =>
-  libraryDb().prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.left_hidden_at IS NOT NULL").get(c.req.param("versionId"))
+  libraryDb().prepare("SELECT 1 FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.left_hidden_at IS NOT NULL").get(c.req.param("versionId"))
     ? c.json({ error: "Not found", code: "not_found" }, 404)
     : libraryMedia(c, c.get("user").username, c.req.param("versionId"), c.req.param("kind")),
 );
@@ -1760,7 +1779,7 @@ export async function libraryMedia(c: Context, username: string, versionId: stri
     return res ?? c.json({ error: "Not found", code: "not_found" }, 404);
   }
   const v = db()
-    .prepare("SELECT a.library_id, a.id AS asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+    .prepare("SELECT a.library_id, a.id AS asset_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ?")
     .get(versionId) as { library_id: string; asset_id: string } | undefined;
   const viewer = v ? await readerOf(username, v.library_id) : null;
   if (!v || !viewer || !(await canSee(viewer, assetRef(v.library_id, v.asset_id, versionId)))) {
@@ -1769,7 +1788,7 @@ export async function libraryMedia(c: Context, username: string, versionId: stri
   // the player's preview frames: the strip as a WebVTT thumbnails track (media/sprite.ts thumbsVtt)
   if (kind === "thumbs.vtt") {
     const strip = mediaFile(versionId, "sprite")?.key ? stripOf(db(), versionId) : null;
-    const duration = (JSON.parse((db().prepare("SELECT probe FROM asset_versions WHERE id = ?").get(versionId) as { probe: string | null }).probe ?? "null") as ProbeSummary | null)?.duration ?? 0;
+    const duration = (JSON.parse((db().prepare("SELECT probe FROM delivery_versions WHERE id = ?").get(versionId) as { probe: string | null }).probe ?? "null") as ProbeSummary | null)?.duration ?? 0;
     if (!strip || !(duration > 0)) return c.json({ error: "Not found", code: "not_found" }, 404);
     return c.body(thumbsVtt(versionId, duration, strip), 200, { "content-type": "text/vtt; charset=utf-8", "cache-control": "private, max-age=300" });
   }

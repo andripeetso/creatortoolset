@@ -49,7 +49,7 @@ writeFileSync(render, Buffer.from("tiny-acrobatics finished render"));
 const finals = (owner: string, libraryId: string, label: string) =>
   addToFinals({ owner, libraryId, label, item: null, kind: "export", width: 1080, height: 1920 }, { file: render, filename: `${label}.mp4` });
 const inTeam = <T>(fn: () => Promise<T>) => workspaceScope.run({ id: TEAM }, fn);
-const assetsIn = (lib: string) => (d().prepare("SELECT COUNT(*) AS n FROM assets WHERE library_id = ?").get(lib) as { n: number }).n;
+const assetsIn = (lib: string) => (d().prepare("SELECT COUNT(*) AS n FROM delivery_items WHERE library_id = ?").get(lib) as { n: number }).n;
 
 const teamLib = (await ensureLibrary("ana", TEAM))!;
 // sound effects are kept on this server (a library's Upload reads none until it is set up)
@@ -60,7 +60,7 @@ it("a member on Read & write sends to Finals in the owner's library; one on Read
   expect(sent).toMatchObject({ ok: true });
   if (!sent.ok) return;
   expect(d().prepare("SELECT library_id, created_by FROM pieces WHERE id = ?").get(sent.pieceId)).toEqual({ library_id: teamLib, created_by: "bo" });
-  expect(d().prepare("SELECT library_id FROM assets WHERE id = ?").get(sent.assetId)).toEqual({ library_id: teamLib });
+  expect(d().prepare("SELECT library_id FROM outputs WHERE id = ?").get(sent.assetId)).toEqual({ library_id: teamLib });
 
   const before = assetsIn(teamLib);
   expect(await finals("cy", teamLib, "Tiny read final")).toEqual({ ok: false, code: "no_access", error: READ_ONLY });
@@ -133,7 +133,7 @@ async function upload(user: string, name: string): Promise<string> {
   await toLibrary(asset.id);
   return asset.id;
 }
-const libraryOf = (id: string) => (d().prepare("SELECT library_id FROM assets WHERE id = ?").get(id) as { library_id: string } | undefined)?.library_id;
+const libraryOf = (id: string) => (d().prepare("SELECT library_id FROM outputs WHERE id = ?").get(id) as { library_id: string } | undefined)?.library_id;
 
 it("a Review video a member on Read & write uploads is copied into the owner's library; on Read only, it stays in Review", async () => {
   expect(libraryOf(await upload("bo", "Tiny member cut.mp4"))).toBe(teamLib);

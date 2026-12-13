@@ -13,6 +13,7 @@ import {
   type ToolDomain,
 } from "./mcp-tools";
 import { ToolError, normalizeToolArgs, type ToolContext, type ToolDef, type ToolHandler, type WorkCard } from "./mcp-tools/types";
+import { noteGuidance } from "./mcp-tools/documentary-script";
 import { reviewOf } from "./mcp-tools/review";
 import { Hono } from "hono";
 import { MY_KEYS } from "../contracts/service-keys";
@@ -181,6 +182,7 @@ official login), instagram_posts lists its posts since a date and the state of i
 posts the user saved by words, instagram_post reads one (what is said in it, the text on screen, the idea) and
 instagram_save saves a post by its link.
 
+For documentaries use documentary_sources destinations for the Director workflow. Read the active skills, review the exact script revision and separate performance plan, get production and recording permissions separately, search local originals then providers, inspect and file verified ranges. Use record for authorized takes and credits for filed revisions. Leave previous exports closed.
 Media Library: the user's footage, their raw material. media_import_folder brings a folder on this computer in (and
 reads the script files there), media_search finds files by what they show or say, media_folders lists the folders.
 media_search looks in the library and in every source a plug-in adds to it: a hit then names its source, and the answer
@@ -329,8 +331,8 @@ export const TOOLS = [
   {
     name: "media_import_folder",
     description:
-      "Bring a folder on the user's computer into the Media Library now (read in place when inside a Media folder, else copied once into Imports/): its videos, photos and sound changed on or after since (an ISO date-time with the user's offset, like 2026-11-10T00:00:00+02:00 for today; leave out for all). Returns each file's version_id (for editor_create), said (the line to tell the user: clips added, A-roll and B-roll) and the text of the script files at the top of that folder (.txt, .md, .docx, .rtf, .pages, .srt, .vtt). Never a whole disk or home folder: the folder the files are in (a mounted camera card or external drive works too). folder = a Media Library folder id to file them in.",
-    inputSchema: { type: "object", properties: { path: str, since: str, folder: str }, required: ["path"] },
+      "Bring a folder on the user's computer into the Media Library now (read in place when inside a Media folder, else copied once into Imports/): its videos, photos and sound changed on or after since (an ISO date-time with the user's offset, like 2026-11-10T00:00:00+02:00 for today; leave out for all). Returns each file's version_id (for editor_create), said (the line to tell the user: clips added, A-roll and B-roll) and the text of the script files at the top of that folder (.txt, .md, .docx, .rtf, .pages, .srt, .vtt). Never a whole disk or home folder: the folder the files are in (a mounted camera card or external drive works too). folder = a Media Library folder id to file them in. Supply computer (the owning computer id) and library_id from documentary_sources destinations to disambiguate matching paths.",
+    inputSchema: { type: "object", properties: { path: str, since: str, folder: str, computer: str, library_id: str }, required: ["path"] },
   },
   {
     name: "media_search",
@@ -1509,6 +1511,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       if (gate) return { [ACTION_NEEDED]: gate };
       const by = Date.now() + ANSWER_BY_S * 1000; // the route itself may take 40 s
       const body: Args = { path: a.path };
+      if (a.computer) body.device = a.computer;
+      if (a.library_id) body.libraryId = a.library_id;
       if (a.since) body.since = dateMs(a.since);
       if (a.folder) body.collectionId = a.folder;
       const r = await json<{ libraryId: string; imported: Args[]; scripts: Args[]; working?: number; copying?: string[] }>("/api/library/import-folder", "POST", body);
@@ -2119,6 +2123,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
       if (turn) noteAction(user.username, turn, action);
       return { content: [{ type: "text", text: JSON.stringify({ [ACTION_NEEDED]: action, stop: ACTION_STOP[action.kind] }) }] };
     }
+    if (turn && !plug && (name === "skill_read" || name === "editor_guide")) noteGuidance(user.username, turn, name, normArgs, result);
     if (turn && result && typeof result === "object" && !Array.isArray(result)) {
       const cards = plug ? plugged.work : MODULES.filter((m) => workName in m.handlers).map((m) => m.work).filter((w) => !!w);
       const work = cards.map((w) => w(workName, normArgs, result as Args)).find((c) => !!c) ?? workFor(workName, normArgs, result as Args);
@@ -2455,8 +2460,8 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  */
 const READS = new Set("voice_plan voice_check anim_inspect anim_preview editor_view editor_guide editor_coverage editor_pack render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
 const REPLACES = new Set("design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
-const ADDS = new Set("voice_prepare work_checkpoint present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
-const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
+const ADDS = new Set("documentary_sources voice_prepare work_checkpoint present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
+const OUTSIDE = new Set(["documentary_sources", "report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);
 export const annotationsOf = (name: string) => ({
   title: name.replace(/_/g, " ").replace(/^./, (ch) => ch.toUpperCase()),

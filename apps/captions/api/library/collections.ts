@@ -14,6 +14,8 @@ import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { sweepPlayCopies } from "../lib/play-copies";
 import { finalsCollectionId, isFinal } from "./finals";
 import { pushFinalCopy, serveBlob } from "./routes";
+import { mayChange } from "../users";
+import { saveMoment, type Moment } from "./documentary";
 import { libraryRole, mayWrite } from "./access";
 import { readerOf } from "./reader";
 import { mayServe, type Received } from "./upload-gate";
@@ -40,6 +42,81 @@ import { canJudge, isSorting, LABEL as SMART_LABEL, ruleOf, sortFolder, suggestW
 export const collectionApp = new Hono<{ Variables: AuthVars }>();
 collectionApp.use("*", notifyLibraryChanges);
 type Ctx = Context<{ Variables: AuthVars }>;
+
+collectionApp.get("/:id/moments", async (c) => {
+  const lib = c.req.param("id");
+  const user = c.get("user");
+  if (!libraryRole(user.username, lib)) return notFound(c);
+  const rows = db()
+    .prepare(
+      "SELECT f.*,c.name FROM film_moments f JOIN collections c ON c.id=f.project AND c.library_id=f.library_id WHERE f.library_id=? ORDER BY c.name,f.beat",
+    )
+    .all(lib);
+  const result = [];
+  const { editRole, readEdit, readDraft, newestDraft } = await import("../editor/store");
+  const { shots } = await import("../editor/film-credits");
+  const uses = new Map<string, ReturnType<typeof shots>>();
+  for (const row of rows) {
+    const m = JSON.parse(String(row.data)) as Moment;
+    const clip =
+      m.version &&
+      db()
+        .prepare("SELECT a.id,a.title FROM assets a JOIN asset_versions v ON v.asset_id=a.id WHERE v.id=? AND a.library_id=? AND a.trashed_at IS NULL")
+        .get(m.version, lib);
+    if (clip && !(await mayWrite(user.username, lib, String(clip.id), m.version!))) continue;
+    if (m.edit && m.version && !uses.has(m.edit)) {
+      const meta = readEdit(m.edit);
+      const draft = meta && (await editRole(user.username, meta)) && readDraft(m.edit, newestDraft(m.edit) ?? "v1");
+      uses.set(m.edit, draft ? shots(db(), draft.timeline, m.edit) : []);
+    }
+    const placements =
+      m.edit && m.version
+        ? uses
+            .get(m.edit)
+            ?.filter((u) => u.version === m.version && (!u.beat || u.beat === row.beat))
+            .map((u) => u.at)
+        : undefined;
+    result.push({
+      placements,
+      project: row.project,
+      name: row.name,
+      beat: row.beat,
+      candidate: row.candidate,
+      revision: row.revision,
+      title: clip ? clip.title : null,
+      asset: clip ? clip.id : null,
+      action: m.action,
+      decision: m.version && !clip ? "missing" : m.decision,
+      staged: m.staged,
+      reason: m.reason,
+    });
+  }
+  return c.json(result);
+});
+
+collectionApp.post("/:id/moments", async (c) => {
+  const lib = c.req.param("id"),
+    user = c.get("user");
+  if (!libraryRole(user.username, lib) || !mayChange(user, "media")) return notFound(c);
+  const { project, beat, candidate, revision, decision, undo } = await c.req.json().catch(() => ({}));
+  if (![project, beat, candidate].every((x) => typeof x === "string") || !Number.isInteger(revision) || (!undo && !["rejected", "pending"].includes(decision)))
+    return c.json({ error: "Invalid decision" }, 400);
+  const row = db()
+    .prepare("SELECT data FROM film_moments WHERE library_id=? AND project=? AND beat=? AND candidate=? AND revision=?")
+    .get(lib, project, beat, candidate, revision);
+  if (!row) return c.json({ error: "The decision changed" }, 409);
+  const m = JSON.parse(String(row.data)) as Moment;
+  if (m.version) {
+    const v = db().prepare("SELECT asset_id FROM asset_versions WHERE id=?").get(m.version);
+    if (!v || !(await mayWrite(user.username, lib, String(v.asset_id), m.version))) return notFound(c);
+  }
+  try {
+    const next = saveMoment(db(), lib, project, beat, candidate, { ...m, decision }, revision, undo === true);
+    return c.json({ revision: next });
+  } catch {
+    return c.json({ error: "Check the current source and decision" }, 409);
+  }
+});
 
 interface Row {
   id: string;
@@ -658,13 +735,13 @@ async function changeItems(c: Ctx, add?: boolean) {
         addedIds.push(id);
         const changedExclusion = !!include.run(dest.id, id).changes;
         if (gallery) undo.items.push({ folder: dest.id, id, changedExclusion });
-        if (intoRoll) fileRoll(d, id, intoRoll);
+        if (intoRoll) fileRoll(d, id, intoRoll, dest.id);
       }
       if (source) {
         const before = del.get(source.id, id) as Member | undefined;
         if (!before) continue;
         removed.push(id);
-        const changedExclusion = !!(source.rule || source.shoot) && !!exclude.run(source.id, id).changes;
+        const changedExclusion = !!exclude.run(source.id, id).changes;
         if (gallery) undo.items.push({ folder: source.id, id, before, changedExclusion });
       }
     }
@@ -769,7 +846,7 @@ async function writablePiece(username: string, libraryId: string, pid: string): 
   const items = db()
     .prepare(
       `SELECT i.version_id AS version_id, v.asset_id AS asset_id FROM piece_items i
-       LEFT JOIN asset_versions v ON v.id = i.version_id WHERE i.piece_id = ?`,
+       LEFT JOIN delivery_versions v ON v.id = i.version_id WHERE i.piece_id = ?`,
     )
     .all(piece.id) as { version_id: string | null; asset_id: string | null }[];
   for (const i of items) {
@@ -780,7 +857,7 @@ async function writablePiece(username: string, libraryId: string, pid: string): 
 
 /** The ids of the library's assets the account may change: the policies see each one's current version. */
 async function writableAssets(username: string, libraryId: string, ids: string[]): Promise<string[]> {
-  const current = db().prepare("SELECT current_version_id AS version_id FROM assets WHERE id = ? AND library_id = ?");
+  const current = db().prepare("SELECT current_version_id AS version_id FROM delivery_items WHERE id = ? AND library_id = ?");
   const out: string[] = [];
   for (const id of ids) {
     const cur = current.get(id, libraryId) as { version_id: string | null } | undefined;
@@ -833,8 +910,8 @@ function piecesOf(rows: PieceRow[]): { pieces: Piece[]; assetByVersion: Map<stri
     const items = db()
       .prepare(
         `SELECT i.*, v.asset_id AS asset_id FROM piece_items i
-           LEFT JOIN asset_versions v ON v.id = i.version_id
-           LEFT JOIN assets a ON a.id = v.asset_id
+           LEFT JOIN delivery_versions v ON v.id = i.version_id
+           LEFT JOIN delivery_items a ON a.id = v.asset_id
          WHERE i.piece_id IN (${batch.map(() => "?").join(",")}) AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL)
          ORDER BY i.position, i.id`,
       )
@@ -932,7 +1009,7 @@ async function visibleItems(
     }
     const assetId = i.versionId
       ? assetByVersion?.get(i.versionId) ??
-        (db().prepare("SELECT a.id AS id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(i.versionId) as { id: string } | undefined)?.id
+        (db().prepare("SELECT a.id AS id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ?").get(i.versionId) as { id: string } | undefined)?.id
       : undefined;
     if (assetId && i.versionId && (await canSee(viewer, assetRef(libraryId, assetId, i.versionId)))) items.push(i);
   }
@@ -1114,7 +1191,7 @@ collectionApp.delete("/:id/pieces/:pid", async (c) => {
 async function liveVersion(username: string, libraryId: string, versionId: string): Promise<string | null> {
   const live = versionId
     ? (db()
-        .prepare("SELECT a.id AS asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
+        .prepare("SELECT a.id AS asset_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
         .get(versionId, libraryId) as { asset_id: string } | undefined)
     : undefined;
   return live && (await mayWrite(username, libraryId, live.asset_id, versionId)) ? live.asset_id : null;
@@ -1330,7 +1407,7 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
     for (const [n, item] of seen.items.entries()) {
       if (!item.versionId) continue; // an external ref has no file in this library
       const v = db()
-        .prepare("SELECT v.source_key, v.source_path, v.mime, a.title, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+        .prepare("SELECT v.source_key, v.source_path, v.mime, a.title, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ?")
         .get(item.versionId) as { source_key: string; source_path: string | null; mime: string | null; title: string; library_id: string } | undefined;
       if (!v) continue;
       // under Upload none the server gives no original (decision 6): the zip carries the others and names the refusal
@@ -1393,9 +1470,9 @@ collectionApp.post("/:id/pieces/:pid/cover", async (c) => {
   const v = db()
     .prepare(
       `SELECT v.source_key, v.mac_path, v.mac_device, a.kind, d.storage_key AS proxy FROM piece_items i
-         JOIN asset_versions v ON v.id = i.version_id
-         JOIN assets a ON a.id = v.asset_id
-         LEFT JOIN derivatives d ON d.version_id = v.id AND d.kind = 'proxy'
+         JOIN delivery_versions v ON v.id = i.version_id
+         JOIN delivery_items a ON a.id = v.asset_id
+         LEFT JOIN delivery_files d ON d.version_id = v.id AND d.kind = 'proxy'
        WHERE i.piece_id = ? AND i.version_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
     )
     .get(piece.id, versionId) as { source_key: string; mac_path: string | null; mac_device: string | null; kind: AssetKind; proxy: string | null } | undefined;
@@ -1454,7 +1531,7 @@ collectionApp.get("/:id/pieces/:pid/cover", async (c) => {
   const row = viewer ? pieceIn(libraryId, c.req.param("pid")) : undefined;
   if (!viewer || !row?.cover_key || !row.cover_version_id) return notFound(c);
   const v = db()
-    .prepare("SELECT a.id AS asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
+    .prepare("SELECT a.id AS asset_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
     .get(row.cover_version_id) as { asset_id: string } | undefined;
   if (!v || !(await canSee(viewer, assetRef(libraryId, v.asset_id, row.cover_version_id)))) return notFound(c);
   return serveBlob(c, row.cover_key, "image/jpeg");

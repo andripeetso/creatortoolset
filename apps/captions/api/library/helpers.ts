@@ -66,7 +66,7 @@ export const NOT_HERE = "These files aren't on this server";
 /** The name an original downloads as: the file's own name when it is read where it is, else its title with its type's
  *  extension. `as`: a name given to it (a Finals version's own), which keeps the file's extension, once. */
 export function downloadName(versionId: string, as?: string): string {
-  const v = db().prepare("SELECT a.title, v.source_path, v.mime FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
+  const v = db().prepare("SELECT a.title, v.source_path, v.mime FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
     | { title: string; source_path: string | null; mime: string | null }
     | undefined;
   if (!v) return "download";

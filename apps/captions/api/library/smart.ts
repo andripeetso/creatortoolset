@@ -266,7 +266,7 @@ function apply(d: DatabaseSync, libraryId: string, answers: Map<string, Verdict>
         if (!kept.get(r.id, asset)) {
           const n = add.run(r.id, asset, r.id).changes as number;
           filed += n;
-          if (n && roll) fileRoll(d, asset, roll);
+          if (n && roll) fileRoll(d, asset, roll, r.id);
         }
       } else if (!v.unsure.includes(r.id)) {
         const n = drop.run(r.id, asset).changes as number;

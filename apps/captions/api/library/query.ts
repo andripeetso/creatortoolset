@@ -68,7 +68,9 @@ function SHOWN(version: string): string {
  * review.ts toLibrary) or an asset with a version in a Finals piece. The library's own pages are footage: the listing,
  * search, tag and place counts and folder counts leave it out; Review and Finals show it, and reads by id still find it.
  */
-export const FINISHED = `(a.filed_roll IS 'none' OR EXISTS (SELECT 1 FROM piece_items fp JOIN asset_versions fv ON fv.id = fp.version_id WHERE fv.asset_id = a.id))`;
+export const FINISHED = `(a.filed_roll IS 'none' OR a.id IN (SELECT id FROM uncertain_outputs)
+  OR EXISTS (SELECT 1 FROM piece_items fp JOIN asset_versions fv ON fv.id=fp.version_id WHERE fv.asset_id=a.id
+    AND NOT EXISTS (SELECT 1 FROM delivered_originals orig WHERE orig.version=fv.id)))`;
 /** SQL: job `table`'s asset is footage, not finished Review/Finals work (hidden from the Media Library). */
 export const notFinished = (table = "j"): string =>
   `NOT EXISTS (SELECT 1 FROM asset_versions fv JOIN assets a ON a.id = fv.asset_id WHERE fv.id = ${table}.version_id AND ${FINISHED})`;
@@ -335,7 +337,8 @@ export function buildAssetQuery(
   const limit = Math.min(opts?.maxLimit ?? MAX_LIMIT, Math.max(1, Math.floor(query.limit ?? DEFAULT_LIMIT)));
   params.push(limit + 1);
   const dir = order.desc ? "DESC" : "ASC";
-  const sql = `SELECT ${opts?.select ?? CARD}, ${order.key} AS sort_key FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+  const named = query.versions?.length && !usesOffline;
+  const sql = `SELECT ${opts?.select ?? CARD}, ${order.key} AS sort_key FROM ${named ? "delivery_items" : "assets"} a JOIN ${named ? "delivery_versions" : "asset_versions"} v ON ${named ? "v.asset_id = a.id" : "v.id = a.current_version_id"}
     WHERE ${where.join(" AND ")} ORDER BY ${order.key} ${dir}, a.id ${dir} LIMIT ?`;
   return { sql, params, limit };
 }

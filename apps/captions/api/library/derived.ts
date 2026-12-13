@@ -1,3 +1,4 @@
+import { outputMatch } from "./outputs";
 import { randomUUID } from "node:crypto";
 import { storeDerivedFiles } from "./derived-files";
 import { libraryChanged } from "./access";
@@ -93,17 +94,19 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
 export function sendLater(
   libraryId: string,
   by: string,
-  x: { filename: string; size: number; fromPath: string; device: string; quick: string; sha256?: string; collectionId?: string | null; blur?: Blur | null; proxy?: ProxyAnswer | null },
-): { assetId: string; versionId: string } | { duplicateOf: string } {
+  x: { filename: string; size: number; fromPath: string; device: string; quick: string; sha256?: string; collectionId?: string | null; blur?: Blur | null; proxy?: ProxyAnswer | null; returnMatch?: boolean },
+): { assetId: string; versionId: string } | { duplicateOf: string; matchedVersion?: string } {
   const d = libraryDb();
   const dup = d
     .prepare(
-      `SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (? IN (v.mac_path, v.from_path) AND v.bytes = ?)) LIMIT 1`,
+      `SELECT a.id, v.id AS matched FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND (v.sha256 = ? OR ? IN (v.sha256,v.full_sha256) OR (v.quick = ? AND v.bytes = ?) OR
+       (v.quick IS NULL AND v.bytes = ? AND ((v.mac_device = ? AND v.mac_path = ?) OR (v.from_device = ? AND v.from_path = ?)))) LIMIT 1`,
     )
     // a clip hidden while it waits on Folders left out (report.ts) is no duplicate: the file is really added
-    .get(libraryId, `mac:${x.quick}`, x.quick, x.size, x.fromPath, x.size) as { id: string } | undefined;
-  if (dup) return { duplicateOf: dup.id };
+    .get(libraryId, `mac:${x.quick}`, x.sha256??null, x.quick, x.size, x.size, x.device, x.fromPath, x.device, x.fromPath) as { id: string; matched: string } | undefined;
+  if (dup) return { duplicateOf: dup.id, ...(x.returnMatch ? { matchedVersion: dup.matched } : {}) };
+  if (outputMatch(d, libraryId, x.sha256, x.quick, x.size)) throw new Error("Already filed as finished work");
   const versionId = randomUUID();
   let assetId = "";
   d.exec("BEGIN IMMEDIATE");

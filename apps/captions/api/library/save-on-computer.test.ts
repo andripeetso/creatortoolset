@@ -142,7 +142,7 @@ function drop(user: string, id: string, name: string, text: string): string {
 
 /** The version as the library has it: in place on the Mac, verified there, with no stored file. */
 function inPlace(versionId: string) {
-  const v = d.prepare("SELECT source_key, mac_path, mac_device FROM asset_versions WHERE id = ?").get(versionId) as { source_key: string; mac_path: string; mac_device: string };
+  const v = d.prepare("SELECT source_key, mac_path, mac_device FROM delivery_versions WHERE id = ?").get(versionId) as { source_key: string; mac_path: string; mac_device: string };
   const place = d.prepare("SELECT device, folder_id, path, state FROM version_places WHERE version_id = ?").get(versionId) as { device: string; folder_id: string; path: string; state: string };
   return { ...v, place };
 }
@@ -362,7 +362,7 @@ describe("what a waiting save was for happens once it lands", () => {
     expect(await fin.takes()).toBe("done");
     const at = path.join(fin.finished, "Tiny finals.mp4");
     const row = d
-      .prepare("SELECT v.mac_path, p.label FROM piece_items i JOIN pieces p ON p.id = i.piece_id JOIN asset_versions v ON v.id = i.version_id WHERE p.library_id = ?")
+      .prepare("SELECT v.mac_path, p.label FROM piece_items i JOIN pieces p ON p.id = i.piece_id JOIN output_versions v ON v.id = i.version_id WHERE p.library_id = ?")
       .get(fin.lib);
     expect(row).toEqual({ mac_path: at, label: "Tiny finals" });
   });
