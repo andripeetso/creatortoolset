@@ -147,3 +147,13 @@ it("calls out repeated styling, staged footage, missing action and inspection ou
     { check: expect.stringContaining("Unconfirmed on screen: landing.") }, { check: expect.stringContaining("selected source range") },
   ] } });
 });
+
+it("checks a supplied inspection against the selected range even without evidence labels", async () => {
+  const review = (inspected_s: number) => editorAgentTools.handlers.editor_coverage!({
+    documentary: true, target_s: 3, shots: [{ ...video(10, 3), inspected_s }],
+  }, {} as ToolContext);
+  expect(await review(10)).toMatchObject({ documentary: { review: [] } });
+  for (const time of [9.9, 13, 20]) expect(await review(time)).toMatchObject({
+    documentary: { review: [{ check: expect.stringContaining("selected source range") }] },
+  });
+});

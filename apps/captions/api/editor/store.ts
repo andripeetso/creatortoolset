@@ -269,7 +269,7 @@ export interface StepFiles {
   /** `eyeline`: per source version, the eye line found on this computer (eyeline.ts) */
   /** `rolls`: per camera take, its separate mic and second cameras, found by their sound (sync.ts rollsOf) */
   /** `pairs`: each pair compared by sound, "a~b" → where a's 0 s is in b, or null for no match; `pairsV`: sync schema version; `sources`: source ids analyzed */
-  analysis: { sentences: Sentence[]; notes: string[]; eyeline?: Record<string, number>; rolls?: Record<string, Roll>; pairs?: Record<string, PairMatch | null>; pairsV?: number; sources?: string[] };
+  analysis: { sentences: Sentence[]; notes: string[]; repeatedNarration?: true; eyeline?: Record<string, number>; rolls?: Record<string, Roll>; pairs?: Record<string, PairMatch | null>; pairsV?: number; sources?: string[] };
   /** `at`: when it was made; `coverage`: what footage a planned edit's cut was made from (plan.ts); `heard`: the
    *  sentences its takes are numbered by (script.ts heardOf), so a revise keeps no take of sentences analyzed again since */
   plan: { lines: Line[]; plans: VersionPlan[]; notes: string[]; at?: number; coverage?: Coverage; heard?: string };
@@ -1454,6 +1454,16 @@ async function stepsOffIn(username: string, owner: string, projectId?: string): 
   return ws ? ((await pluginsOffIn([{ id: ws, owner }]))[ws] ?? []) : [];
 }
 
+/** Scripted recordings form a sequence. A repeated recording is another occurrence in that sequence. */
+export function initialSources(body: Record<string, unknown>): string[] {
+  const sources = Array.isArray(body.sources) ? body.sources.filter((s): s is string => typeof s === "string") : [];
+  const distinct = [...new Set(sources)];
+  if (distinct.length === sources.length || typeof body.script !== "string" || !body.script.trim()) return distinct;
+  const audio = libraryDb().prepare(`SELECT COUNT(*) AS n FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+    WHERE v.id IN (SELECT value FROM json_each(?)) AND a.kind = 'audio'`).get(JSON.stringify(distinct)) as { n: number };
+  return audio.n === distinct.length ? sources : distinct;
+}
+
 /**
  * A new edit of `sources` for `username`, or null when a source is not theirs to read. `tool`: an AI's tool made it, so
  * its name and brief are not the person's own words. Footage of a workspace the team's owner gave them makes an edit
@@ -1462,7 +1472,7 @@ async function stepsOffIn(username: string, owner: string, projectId?: string): 
 export async function createEdit(username: string, body: Record<string, unknown>, tool = false, projectId?: string, emptyIn?: string): Promise<EditMeta | null> {
   const ids = (v: unknown) => (Array.isArray(v) ? [...new Set(v.filter((s): s is string => typeof s === "string"))] : []);
   // `emptyIn`: an edit with no footage yet in that workspace (POST /api/editor/empty): clips are put on its timeline by hand
-  const sources = emptyIn ? [] : ids(body.sources);
+  const sources = emptyIn ? [] : initialSources(body);
   const uploads = sources.length || emptyIn ? [] : ids(body.uploads);
   const count = sources.length || uploads.length;
   if ((!count && !emptyIn) || count > MAX_SOURCES) return null;

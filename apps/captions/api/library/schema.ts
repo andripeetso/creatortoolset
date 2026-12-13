@@ -936,4 +936,6 @@ export const MIGRATIONS: string[] = [
      version_id TEXT REFERENCES asset_versions(id) ON DELETE CASCADE,
      save_ref TEXT
    );`,
+  // Name for a saved take when the provider is unavailable. Older receipts fall back to the voice ID.
+  `ALTER TABLE voice_receipts ADD COLUMN voice_name TEXT;`,
 ];

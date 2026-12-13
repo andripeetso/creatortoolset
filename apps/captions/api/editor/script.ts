@@ -788,6 +788,24 @@ export async function planLongFormScript(
 export async function scriptStep({ edit, job, signal }: StepContext): Promise<void> {
   const analysis = readStep(edit.id, "analysis");
   if (!analysis) throw new Error("Analyze the footage first");
+  if (analysis.repeatedNarration && edit.versions === 1 && !edit.moments && !edit.feedback?.length && analysis.sentences.length) {
+    // The approved read is the first cut. Keep each occurrence, even if a refrain uses the same library audio.
+    const lines: Line[] = [];
+    for (const [i, s] of analysis.sentences.entries()) {
+      const prior = analysis.sentences[i - 1];
+      const last = lines.at(-1);
+      if (last && prior?.src === s.src && s.w0 > prior.w1) {
+        last.takes[0]!.last = s.n;
+        last.text += " " + s.text;
+      } else {
+        lines.push({ id: `L${s.n}`, text: s.text, takes: [{ first: s.n, last: s.n, score: 1 }] });
+      }
+    }
+    const plan = { name: "v1", title: "Version 1", lines: lines.map(l => ({ line: l.id, take: l.takes[0]! })) };
+    await saveStep(edit.id, "first", { plans: [{ name: plan.name, lines: plan.lines }] });
+    await saveStep(edit.id, "plan", { lines, plans: [plan], notes: [], heard: heardOf(analysis.sentences) });
+    return;
+  }
   const route = aiFor(whoFor(job.actor!), "editor", "Editor script");
   if (route.off) throw new NeedsKey(route.off);
   // not cut around speech: asked for, or nobody speaks in the footage. The AI plans shots from the brief (plan.ts)

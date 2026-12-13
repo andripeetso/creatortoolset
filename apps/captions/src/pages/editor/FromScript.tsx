@@ -89,6 +89,7 @@ export function FromScript({
       </div>
       <div className="flex flex-col gap-1.5">
         <Label htmlFor="edit-voice">Voice</Label>
+        {view?.notice && <p className="text-sm text-amber-600">{view.notice} Documentary pacing can still reuse matching takes from your last voice.</p>}
         {error ? (
           <p className="text-sm text-zinc-500">
             {error}
@@ -174,7 +175,7 @@ export function FromScript({
                   <p>Part {i + 1} · {text.length.toLocaleString()} characters</p>
                   <p className="max-h-28 overflow-auto whitespace-pre-wrap text-xs">{text}</p>
                   <select className={SELECT} aria-label={`Delivery for part ${i + 1}`} value={overrides[i] ?? "inherit"}
-                    onChange={e => narration.setOverrides({ ...overrides, [i]: e.target.value as keyof typeof delivery })}>
+                    onChange={e => narration.setDelivery(i, e.target.value as keyof typeof delivery)}>
                     {Object.entries(delivery).map(([key, preset]) => <option key={key} value={key}>{preset.label}</option>)}
                   </select>
                   {ready && i > 0 && <TakePlayer versionId={take.versionId} libraryId={take.libraryId} part={i + 1} />}

@@ -16,7 +16,7 @@ import { hasWaveform } from "./voice-check";
 import { enqueueJob } from "../library/jobs";
 import { probe } from "../library/media/probe";
 import { resolveProjectId } from "../lib/workshop/workspace";
-import { saveToLibrary } from "../library/routes";
+import { saveToLibrary, voiceDestinationError } from "../library/routes";
 import { recordService } from "../lib/service-usage";
 import { keyFor } from "../my-keys";
 import { workspacePermissionsOf } from "../lib/workspaces";
@@ -42,7 +42,7 @@ const OWN = new Set(["cloned", "generated", "professional"]);
 export class VoiceError extends Error {
   constructor(
     message: string,
-    readonly status: 400 | 402 | 502 = 400,
+    readonly status: 400 | 402 | 404 | 409 | 502 = 400,
   ) {
     super(message);
   }
@@ -127,6 +127,28 @@ function pickVoice(voices: Voice[], wanted: string, last: string | null): Voice 
 }
 
 const recording = new Set<string>();
+type Receipt = { version_id: string | null; save_ref: string | null; voice_name: string | null };
+
+/** The caller has checked workspace membership and write access. Only a live task can still be saving. */
+async function resolveTake(user: AuthVars["user"], lib: string, version: string | null, ref: string | null):
+  Promise<{ assetId: string; title: string; libraryId: string; versionId: string } | VoiceWaits> {
+  const task = ref ? taskFor("library-save", ref) : null;
+  const quick = ref?.split(":")[1];
+  if (ref && (!quick || !ref.startsWith(lib + ":") || !task || task.actor !== user.username))
+    throw new VoiceError("Recording not found", 404);
+  if (task?.state === "failed") throw new VoiceError(task.error || "The computer could not save this take.", 409);
+  const saved = libraryDb().prepare(`SELECT a.id AS assetId, a.title, v.id AS versionId FROM assets a JOIN asset_versions v ON v.asset_id = a.id
+    WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND ${version ? "v.id" : "v.quick"} = ?`)
+    .get(lib, version ?? quick ?? null) as { assetId: string; title: string; versionId: string } | undefined;
+  if (saved) {
+    if (!(await mayWrite(user.username, lib, saved.assetId, saved.versionId))) throw new VoiceError("Recording not found", 404);
+    return { ...saved, libraryId: lib };
+  }
+  if (ref && (task?.state === "queued" || task?.state === "running"))
+    return { waiting: "This take is still saving. Resume when it appears in the Media Library.", save: ref };
+  if (ref || version) throw new VoiceError("This take is no longer available. Restore it from Trash or choose Record again for this part.", 409);
+  throw new VoiceError("Could not confirm a saved take. Check the Media Library before choosing Record again for this part.");
+}
 
 /**
  * Speaks `text` in `voice` and saves the recording in the person's Media Library.
@@ -149,44 +171,54 @@ export async function makeVoice(
   if (text.length > MAX_VOICE_CHARS) throw new VoiceError(`The text is ${text.length.toLocaleString("en-US")} characters, and one voice recording takes up to ${MAX_VOICE_CHARS.toLocaleString("en-US")}: shorten it, or make it in parts.`);
   const invalid = directionError(input);
   if (invalid) throw new VoiceError(invalid);
-  const key = keyOf(user);
-  const voice = pickVoice(await voicesOf(key), input.voice ?? "", lastVoice(user.username));
-  // the model is ElevenLabs' own default, and so is the format: an MP3 every plan may ask for
-  const { speed, stability, previous_text, next_text } = input;
+  const { speed, stability, previous_text, next_text, timestamps = false } = input;
   const voice_settings = speed === undefined && stability === undefined ? undefined : { speed, stability };
   const library = await ensureLibrary(user.username, input.projectId);
   if (!library || !(await mayAdd(user, library))) throw new VoiceError("Needs a Media Library this account can add to");
   const lib = library;
-  const { timestamps = false } = input;
-  if (!input.reuse && !input.retake) return generate();
-  const digest = createHash("sha256").update(JSON.stringify([
-    user.username, lib, input.projectId, voice.id, text, speed, stability, previous_text, next_text, timestamps,
-  ])).digest("hex");
-
   const db = libraryDb();
-  const receipt = db.prepare("SELECT version_id, save_ref FROM voice_receipts WHERE digest = ?").get(digest) as
-    { version_id: string | null; save_ref: string | null } | undefined;
-  if (recording.has(digest)) throw new VoiceError("This take is already recording. Try again when it finishes.");
-  if (receipt && !input.retake) {
-    const { version_id, save_ref } = receipt;
-    const quick = save_ref?.split(":")[1];
-    const saved = db.prepare(`SELECT a.id, a.title, v.id AS versionId FROM assets a JOIN asset_versions v ON v.asset_id = a.id
-      WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND ${version_id ? "v.id" : "v.quick"} = ?`)
-      .get(lib, version_id ?? quick ?? null) as { id: string; title: string; versionId: string } | undefined;
-    if (saved && await mayWrite(user.username, lib, saved.id, saved.versionId))
-      return { assetId: saved.id, versionId: saved.versionId, libraryId: lib, name: saved.title, voice: { id: voice.id, name: voice.name }, reused: true };
-    const task = save_ref && taskFor("library-save", save_ref);
-    if (save_ref && task && task.actor === user.username && task.state !== "failed" && !saved)
-      return { waiting: "This take is still saving. Resume when it appears in the Media Library.", save: save_ref };
-    throw new VoiceError("Could not confirm a saved take. Check the Media Library before choosing Record again for this part.");
+  const digestFor = (id: string) => createHash("sha256").update(JSON.stringify([
+    user.username, lib, input.projectId, id, text, speed, stability, previous_text, next_text, timestamps,
+  ])).digest("hex");
+  const find = (digest: string) => db.prepare("SELECT version_id, save_ref, voice_name FROM voice_receipts WHERE digest = ?")
+    .get(digest) as Receipt | undefined;
+  const resume = async (receipt: Receipt, id: string): Promise<MadeVoice | VoiceWaits> => {
+    const saved = await resolveTake(user, lib, receipt.version_id, receipt.save_ref);
+    if ("waiting" in saved) return saved;
+    const { title, ...take } = saved;
+    return { ...take, name: title, voice: { id, name: receipt.voice_name ?? id }, reused: true };
+  };
+  const last = lastVoice(user.username);
+  const wanted = input.voice?.trim() || last;
+  // An exact ID (including the last used voice) needs no live service or key to recover local media.
+  if (input.reuse && !input.retake && wanted) {
+    const digest = digestFor(wanted);
+    if (recording.has(digest)) throw new VoiceError("This take is already recording. Try again when it finishes.");
+    const prior = find(digest);
+    if (prior) return resume(prior, wanted);
   }
+  const key = keyOf(user);
+  const voice = pickVoice(await voicesOf(key), input.voice ?? "", last);
+  const digest = digestFor(voice.id);
+  // Resolve a voice named rather than identified by ID before checking for an existing recording.
+  if (input.reuse && !input.retake && wanted !== voice.id) {
+    const prior = find(digest);
+    if (prior && !recording.has(digest)) return resume(prior, voice.id);
+  }
+  const problem = await voiceDestinationError(user.username, lib);
+  if (problem) throw new VoiceError(problem);
+  if (!input.reuse && !input.retake) return generate();
+  // Another request may have finished during the destination check.
+  if (recording.has(digest)) throw new VoiceError("This take is already recording. Try again when it finishes.");
+  const receipt = find(digest);
+  if (receipt && !input.retake) return resume(receipt, voice.id);
   // Reserve before the paid call. After a lost connection a retry must not silently buy a second take.
   if (!receipt) db.prepare("INSERT INTO voice_receipts (digest, library_id) VALUES (?, ?)").run(digest, lib);
   recording.add(digest);
   try {
     const result = await generate();
-    db.prepare("UPDATE voice_receipts SET version_id = ?, save_ref = ? WHERE digest = ?")
-      .run("versionId" in result ? result.versionId : null, "save" in result ? result.save : null, digest);
+    db.prepare("UPDATE voice_receipts SET version_id = ?, save_ref = ?, voice_name = ? WHERE digest = ?")
+      .run("versionId" in result ? result.versionId : null, "save" in result ? result.save : null, voice.name, digest);
     return result;
   } catch (error) {
     if (!receipt && error instanceof DeclinedRead)
@@ -220,7 +252,10 @@ export async function makeVoice(
       if ("error" in saved) throw new VoiceError(saved.error, 502);
       // Upload none and their computer offline: the voice is saved there once it is back, and the edit asked for (if any)
       // is made from it then; `save` names the chat's card for it (library-save:<save>)
-      if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
+      if ("waiting" in saved) {
+        change(user.username, f => void (f.voice = voice.id));
+        return { waiting: saved.waiting, save: saved.save };
+      }
       const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
       const a = libraryDb().prepare("SELECT library_id, current_version_id FROM assets WHERE id = ?").get(assetId) as { library_id: string; current_version_id: string };
       if (words && !("duplicateOf" in saved)) saveAlignment(a.current_version_id, words);
@@ -266,28 +301,30 @@ const answer = async (c: C, run: () => Promise<object>) => {
 voiceApp.get("/", (c) =>
   answer(c, async () => {
     const user = c.get("user");
-    const voices = await voicesOf(keyOf(user));
     const last = lastVoice(user.username);
-    return { voices, last: voices.some((v) => v.id === last) ? last : null } satisfies VoicesView;
+    try {
+      const voices = await voicesOf(keyOf(user));
+      return { voices, last: voices.some((v) => v.id === last) ? last : null } satisfies VoicesView;
+    } catch (error) {
+      if (!(error instanceof VoiceError) || !last) throw error;
+      // A previously used voice can still recover saved takes while the provider is unavailable.
+      return { voices: [{ id: last, name: "Last used voice", own: false }], last, notice: error.message } satisfies VoicesView;
+    }
   }),
 );
 
 // Resume a multipart read after a computer finished saving a take. Never send its text to the provider again.
-voiceApp.get("/saved/:save", async (c) => {
-  const user = c.get("user");
-  const ref = c.req.param("save");
-  const [lib, quick] = ref.split(":");
-  const task = taskFor("library-save", ref);
-  if (!lib || !quick || !task || task.actor !== user.username || !(await inAskedWorkspace(user, lib)) || !(await mayAdd(user, lib)))
-    return c.json({ error: "Recording not found" }, 404);
-  if (task.state === "failed") return c.json({ error: task.error || "The computer could not save this take." }, 409);
-  const saved = libraryDb().prepare(
-    "SELECT a.id AS assetId, v.id AS versionId FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.quick = ? LIMIT 1",
-  ).get(lib, quick) as { assetId: string; versionId: string } | undefined;
-  if (!saved) return c.json({ waiting: "This take is still saving. Resume when it appears in the Media Library.", save: ref });
-  if (!(await mayWrite(user.username, lib, saved.assetId, saved.versionId))) return c.json({ error: "Recording not found" }, 404);
-  return c.json({ ...saved, libraryId: lib });
-});
+voiceApp.get("/saved/:save", (c) =>
+  answer(c, async () => {
+    const user = c.get("user");
+    const ref = c.req.param("save");
+    const [lib] = ref.split(":");
+    if (!lib || !(await inAskedWorkspace(user, lib)) || !(await mayAdd(user, lib))) throw new VoiceError("Recording not found", 404);
+    const saved = await resolveTake(user, lib, null, ref);
+    if ("waiting" in saved) return saved;
+    return { assetId: saved.assetId, versionId: saved.versionId, libraryId: saved.libraryId };
+  }),
+);
 
 /** Only after checking the caller can see this version. Old workers could save an empty peaks list
  * for an audio file indexed in place without a codec. Its database row alone is not proof of a usable wave. */

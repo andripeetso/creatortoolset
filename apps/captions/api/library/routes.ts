@@ -409,6 +409,28 @@ export function fileSaved(d: DatabaseSync, assetId: string, versionId: string, u
 /** Upload none and no computer paired at all: what to do, in one sentence. */
 export const NO_COMPUTER = "Add a computer, or turn on Originals in Settings → Media Library.";
 
+async function computerDestination(username: string, lib: string, use: "media" | "exports", importName?: string) {
+  const label = FOLDER_LABELS[use === "media" ? "footage" : "library"];
+  // no computer at all: nothing to wait for
+  if (!listDevices((d) => d.owner === username).length) return { error: NO_COMPUTER, code: "no_computer" as const };
+  const folders = await foldersFor(username, lib, use, importName);
+  const first = Object.entries(folders)[0];
+  if (!first) return { error: `Upload is off for this workspace, so files stay on your computer, and none of yours has a ${label} folder for it: add one in Settings → Folders.`, code: "no_folder" as const };
+  return { folders, first, label };
+}
+
+/** Check the destination before buying audio. The save checks again with the actual file size. */
+export async function voiceDestinationError(username: string, lib: string): Promise<string | undefined> {
+  if (serverKind() !== "mac" && hostsNone(uploadFor({ id: lib }))) {
+    if (await addRole(username, lib) !== "owner") return REFUSED_COMPUTER_OFF;
+    const target = await computerDestination(username, lib, "media");
+    if ("error" in target) return target.error;
+  }
+  await mkdir(stagingDir(), { recursive: true });
+  if (shortOfReserve(await freeBytes(stagingDir()), 0, await pendingBytes(username)))
+    return "Not enough free disk space for this file";
+}
+
 /** How long a save under Upload none waits for an online computer to have it indexed before answering (a test shortens it). */
 export const COMPUTER_SAVE = { ms: 30_000 };
 
@@ -420,12 +442,9 @@ export const COMPUTER_SAVE = { ms: 30_000 };
 async function saveOnComputer(username: string, lib: string, file: string, filename: string, sources: string[], footage: boolean, sound?: Sound, after?: SaveAfter, importName?: string, blur?: Blur, blurredOf?: string, probe?: ProbeSummary): Promise<SavedTo> {
   const { awaitTask, startTask, taskOf } = await import("../work/tasks");
   const use = footage || sound ? "media" : "exports";
-  const label = FOLDER_LABELS[use === "media" ? "footage" : "library"];
-  // no computer at all: nothing to wait for
-  if (!listDevices((d) => d.owner === username).length) return { error: NO_COMPUTER, code: "no_computer" };
-  const folders = await foldersFor(username, lib, use, importName);
-  const first = Object.entries(folders)[0];
-  if (!first) return { error: `Upload is off for this workspace, so files stay on your computer, and none of yours has a ${label} folder for it: add one in Settings → Folders.`, code: "no_folder" };
+  const destination = await computerDestination(username, lib, use, importName);
+  if (destination.error !== undefined) return destination;
+  const { folders, first, label } = destination;
   const size = (await stat(file)).size;
   const quick = await quickPrint(file);
   if (!quick) return { error: "The file could not be read", code: "failed" };

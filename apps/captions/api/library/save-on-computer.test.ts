@@ -381,11 +381,27 @@ describe("what a waiting save was for happens once it lands", () => {
     expect(d.prepare("SELECT license, author FROM asset_sources WHERE asset_id = ?").get(a.id)).toEqual({ license: "CC0", author: "Kenney" });
   });
 
+  it("does not request speech when a computer exists but has no media folder", async () => {
+    await account("folderless", "none");
+    await changeStorage("folderless", st => void (st.folders = st.folders.filter(f => f.role !== "footage")));
+    saveMyKey("folderless", "ELEVENLABS_API_KEY", "test-only");
+    const request = vi.fn(async () => Response.json({ voices: [{ voice_id: "v_sam", name: "Sam" }] }));
+    vi.stubGlobal("fetch", request);
+    try {
+      await expect(makeVoice(findUser("folderless") as never, { text: "Ready.", voice: "Sam", reuse: true }))
+        .rejects.toThrow("Settings → Folders");
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(request).toHaveBeenCalledWith(expect.stringContaining("/voices?"), expect.anything());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("recovers a paid take after a delayed save without asking the voice provider again", async () => {
     const reader = await account("reader", "none");
     saveMyKey("reader", "ELEVENLABS_API_KEY", "readers-own");
     let ref = "";
-    const record = () => makeVoice(findUser("reader") as never, { text: "Here we go.", voice: "Sam", reuse: true, timestamps: true });
+    const record = () => makeVoice(findUser("reader") as never, { text: "Here we go.", voice: "v_sam", reuse: true, timestamps: true });
     await elevenLabs("tiny acrobatics opening", async () => {
       const take = await record();
       if ("save" in take) ref = take.save;
@@ -403,6 +419,12 @@ describe("what a waiting save was for happens once it lands", () => {
     await elevenLabs("unwanted second read", async () => {
       expect(await record()).toMatchObject({ versionId: saved.versionId, reused: true });
     });
+    const trash = d.prepare("UPDATE assets SET trashed_at = ? WHERE current_version_id = ?");
+    trash.run(Date.now(), saved.versionId);
+    expect((await resume("reader")).status).toBe(409);
+    await expect(record()).rejects.toThrow("Restore it from Trash");
+    trash.run(null, saved.versionId);
+    expect(await record()).toMatchObject({ versionId: saved.versionId, reused: true });
   });
 
   it("a voice: its edit is made and started once the voice lands", async () => {

@@ -60,11 +60,11 @@ export function sentencesOf(words: TimedWord[], src: string, first: number): Sen
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
     const next = words[i + 1];
-    if (next && next.s - w.e < SENTENCE_GAP_S && !/[.?!]["')\]]*$/.test(w.w)) continue;
+    if (next && next.s - w.e < SENTENCE_GAP_S && !/[.?!。！？]["')\]」』]*$/.test(w.w)) continue;
     out.push({
       n: first + out.length,
       src,
-      text: words.slice(w0, i + 1).map((x) => x.w).join(" "),
+      text: words.slice(w0, i + 1).map((x, j) => (j && !x.joined ? " " : "") + x.w).join(""),
       s: words[w0]!.s,
       e: w.e,
       w0,
@@ -248,7 +248,7 @@ const askedAgain = new Set<string>();
  * heard again by (once: heardForEditor), or null. The row on "Same as default" hears again only a transcript no key
  * wrote, and only when the person has a key.
  */
-function editorWantsAgain(db: ReturnType<typeof libraryDb>, versionId: string, by: string, languages?: string[]): string | null {
+function editorWantsAgain(db: ReturnType<typeof libraryDb>, versionId: string, by: string, hasWords: boolean, languages?: string[]): string | null {
   const want = editorRoute(by, languages);
   if (!want) return null;
   const t = db.prepare("SELECT provider, model FROM transcripts WHERE version_id = ?").get(versionId) as { provider: string; model: string | null } | undefined;
@@ -256,7 +256,8 @@ function editorWantsAgain(db: ReturnType<typeof libraryDb>, versionId: string, b
   // the row with no choice of its own asks only for a key's transcript ("um" and restarts kept): one a key already
   // wrote is that, whichever key, and is not paid for again
   const own = readVoicePrefs(by).stt.per.editor;
-  if ((!own || own.engine === "auto") && (t?.provider === "deepgram" || t?.provider === "openai")) return null;
+  if ((!own || own.engine === "auto") && (t?.provider === "deepgram" || t?.provider === "openai" ||
+      (t?.provider === "elevenlabs" && hasWords))) return null;
   return editorKey(versionId, want);
 }
 
@@ -383,7 +384,7 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
     }
     // one made on another engine than the AI Editor row's own choice is heard once more by that engine; it becomes
     // the clip's library transcript too (transcribeVersion)
-    const redo = words ? editorWantsAgain(db, row.id, asker, languages) : null;
+    const redo = words ? editorWantsAgain(db, row.id, asker, words.length > 0, languages) : null;
     if (redo) {
       if (!heardForEditor.has(redo)) {
         heardForEditor.add(redo);
@@ -410,11 +411,15 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
 
 /** The analyze step's work after its gate: sentences, loudness and eye line of the ready sources, saved as the analysis. */
 async function analyzeWork({ edit, signal }: StepContext, { planned, notes, ready, visual = [] }: AnalyzeGate): Promise<void> {
-  ready.sort((a, b) => (a.probe.capturedAt ?? Infinity) - (b.probe.capturedAt ?? Infinity) || a.row.title.localeCompare(b.row.title));
+  // The script's playback order wins over filenames, capture dates and matching sound across repeated takes.
+  const repeated = new Set(edit.sources).size < edit.sources.length;
+  const narration = !planned && !!edit.script?.trim() && ready.length > 0 && ready.every(r => r.row.kind === "audio") &&
+    (edit.policy?.format === "documentary" || repeated);
+  if (!narration) ready.sort((a, b) => (a.probe.capturedAt ?? Infinity) - (b.probe.capturedAt ?? Infinity) || a.row.title.localeCompare(b.row.title));
   // a separate mic and a second camera of one take: found by their sound (sync.ts), their own words no takes of their own
   const prev = readStep(edit.id, "analysis");
   const keptPairs = prev?.pairsV === PAIRS_VERSION ? (prev.pairs ?? {}) : {};
-  const pairs = planned ? {} : await pairUp(ready, keptPairs, signal);
+  const pairs = planned || narration ? {} : await pairUp(ready, keptPairs, signal);
   const { rolls, under } = rollsOf(ready.map((r) => pairSource(r.row.id, r.probe)), pairs);
   if (signal.aborted) return;
   const title = (id: string) => ready.find((r) => r.row.id === id)?.row.title ?? id;
@@ -442,6 +447,7 @@ async function analyzeWork({ edit, signal }: StepContext, { planned, notes, read
     sentences,
     notes,
     sources: [...edit.sources],
+    ...(narration && repeated ? { repeatedNarration: true as const } : {}),
     pairsV: PAIRS_VERSION,
     ...(visual.length ? { visualSources: visual } : {}),
     ...(Object.keys(eyeline).length ? { eyeline } : {}),

@@ -88,7 +88,7 @@ export function voiceWarnings(script: string): string[] {
 export function spokenCopy(script: string) {
   const removed: string[] = [];
   let front = false;
-  const lines = script.split(/\r?\n/).filter((line, i) => {
+  const lines = script.trimStart().split(/\r?\n/).filter((line, i) => {
     const trimmed = line.trim();
     const heading = /^(?:#{1,6}\s*)?(?:section|chapter)\s+\d+\s*:/i.test(trimmed);
     if (i === 0 && /^(?:#{1,6}\s*)?front matter:?$/i.test(trimmed)) front = true;

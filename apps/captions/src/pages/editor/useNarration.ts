@@ -16,12 +16,12 @@ export const delivery = {
 export function useNarration(open: boolean, script: string, voice: string, title: string) {
   const [documentary, setDocumentary] = useState(false);
   const [reviewed, setReviewed] = useState<string>();
-  const [overrides, setOverrides] = useState<Record<number, keyof typeof delivery>>({});
+  const [choices, setChoices] = useState<Record<string, keyof typeof delivery>>({});
   const [failed, setFailed] = useState<number>();
   const needsReview = documentary && reviewed !== script;
   useEffect(() => {
     setReviewed(undefined);
-    setOverrides({});
+    if (!open) setChoices({});
     setFailed(undefined);
   }, [script, open]);
   const [audition, setAudition] = useState(false);
@@ -41,8 +41,21 @@ export function useNarration(open: boolean, script: string, voice: string, title
   }, [open]);
 
   const limit = script.trim().length > MAX_SCRIPT_CHARS;
-  const parts = useMemo(() => limit ? [] : voicePlan(script, audition || documentary), [limit, script, audition, documentary]);
   const sampleParts = useMemo(() => limit ? [] : voicePlan(script, true), [limit, script]);
+  const parts = useMemo(() => audition || documentary || !sampleParts.length ? sampleParts : voicePlan(script),
+    [script, sampleParts, audition, documentary]);
+  // A spelling fix in a later chapter must not reset another take’s delivery. Refrains can have different readings.
+  const passages = useMemo(() => {
+    const seen = new Map<string, number>();
+    return parts.map(({ text }) => {
+      const occurrence = (seen.get(text) ?? 0) + 1;
+      seen.set(text, occurrence);
+      return JSON.stringify([text, occurrence]);
+    });
+  }, [parts]);
+  const overrides = passages.map(key => choices[key] ?? "inherit");
+  const setDelivery = (i: number, value: keyof typeof delivery) =>
+    setChoices(previous => ({ ...previous, [passages[i]!]: value }));
   const project = currentWorkspace();
   const requestsFor = (plan: typeof parts) => plan.map((part, i) => {
     const settings = documentary ? delivery[overrides[i] ?? "inherit"].settings : {};
@@ -100,7 +113,7 @@ export function useNarration(open: boolean, script: string, voice: string, title
 
   return {
     queued: queued === requests[0]?.key, direction, setDirection, parts, sample: sampleParts[0], limit, progress, record, ready, first: recorded[0],
-    recorded, failed, needsReview, setReviewed, overrides, setOverrides,
+    recorded, failed, needsReview, setReviewed, overrides, setDelivery,
     documentary, setDocumentary, policy: documentary ? defaultPolicyFor("documentary") : undefined,
   };
 }

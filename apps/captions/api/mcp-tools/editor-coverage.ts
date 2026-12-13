@@ -103,10 +103,11 @@ function documentaryReview(look: unknown, previous: unknown) {
         const observed = new Set(Array.isArray(seen) ? seen.map(label) : []);
         const missing = must_show.filter(item => label(item) && !observed.has(label(item)));
         if (missing.length) note(`Unconfirmed on screen: ${missing.join(", ")}. Check the frames or replace this shot.`);
-        if ((kind === "video" || kind === "site") && (typeof inspected_s !== "number" || !Number.isFinite(inspected_s) ||
-            typeof in_s !== "number" || inspected_s < in_s || inspected_s >= in_s + (typeof source_s === "number" ? source_s : duration)))
-          note("Inspect a frame inside the selected source range.");
       }
+      if ((kind === "video" || kind === "site") && (inspected_s !== undefined || (Array.isArray(must_show) && must_show.length)) &&
+          (typeof inspected_s !== "number" || !Number.isFinite(inspected_s) || typeof in_s !== "number" ||
+           inspected_s < in_s || inspected_s >= in_s + (typeof source_s === "number" ? source_s : duration)))
+        note("Inspect a frame inside the selected source range.");
       if (kind === "still" && duration > 4) note("Still held over four seconds. Check whether there is enough to read.");
       else if (at < 30 && duration > (kind === "site" ? 3 : 4)) note("Long opening shot. Check the first visible change.");
       else if (duration > 10) note("Check for movement or a change of focus within this hold.");

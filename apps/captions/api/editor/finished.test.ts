@@ -622,13 +622,14 @@ describe.skipIf(rootReplaced)("An editing style's skill", () => {
     await call("maker", "DELETE", "/api/packs/tiny-scripts");
   });
 
-  it("the skill's text is never more than the skills' own cap", async () => {
-    const big = await addSkill("maker", { name: "Long", when: "Always.", body: "w".repeat(20_000), place: "editor.script" });
+  it("delivers a full-length Editor skill without counting its label against the body limit", async () => {
+    const big = await addSkill("maker", { name: "Long", when: "Always.", body: "w".repeat(INSTRUCTIONS_MAX - 4) + " END", place: "editor.script" });
     const s = await style("maker", { name: "Long skill", skill: big.id });
     const plain = await sent("maker", { brief: "Any." });
     const got = await sent("maker", { brief: "Any.", style: s.id });
     const text = await skillText("maker", [big.id]);
-    expect(text).toHaveLength(INSTRUCTIONS_MAX);
+    expect(text.endsWith(big.body)).toBe(true);
+    expect(text).not.toContain("[shortened]");
     expect(got.system).toBe(`${plain.system}\n\n${text}`);
     await removeSkill("maker", big.id);
   });

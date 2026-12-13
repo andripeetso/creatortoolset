@@ -288,6 +288,31 @@ describe("New edit: a script, nothing filmed", () => {
     expect(posted).toHaveLength(0);
   });
 
+  it("keeps the paid opening and its delivery after changing just the ending", async () => {
+    await scriptMode();
+    const script = "Ready?\n" + "Context words. ".repeat(250) + "\n" + "Other words. ".repeat(180);
+    await type("edit-spoken", script);
+    act(() => document.querySelector<HTMLInputElement>('fieldset input[type="checkbox"]')!.click());
+    const preset = () => document.querySelector<HTMLSelectElement>('select[aria-label="Delivery for part 1"]')!;
+    act(() => {
+      preset().value = "measured";
+      preset().dispatchEvent(new Event("change", { bubbles: true }));
+      field<HTMLInputElement>("script-reviewed")!.click();
+    });
+    act(() => button("Record part 1").click());
+    await flush();
+    await flush();
+    await type("edit-spoken", script + "New ending.");
+    expect(field<HTMLInputElement>("script-reviewed")!.checked).toBe(false);
+    expect(preset().value).toBe("measured");
+    act(() => field<HTMLInputElement>("script-reviewed")!.click());
+    await submit();
+    const reads = calls.filter(c => c.url === "/api/editor/voice" && c.body.text === "Ready?");
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.body.speed).toBe(0.95);
+    expect(posted.at(-1)?.sources).toEqual(["ver_voice", "ver_voice_2", "ver_voice_3"]);
+  });
+
   it("only asks for the missing take after an interrupted read", async () => {
     await scriptMode();
     const a = "Roll the mat out. ".repeat(200).trim();

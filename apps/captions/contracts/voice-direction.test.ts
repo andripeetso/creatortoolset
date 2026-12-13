@@ -37,3 +37,9 @@ it("previews only clear script notes and keeps ambiguous spoken text", () => {
   expect(text).toBe("Hello [again]\n\nWorking Title: a story.");
   expect(removed).toHaveLength(5);
 });
+
+it("finds front matter after pasted whitespace without stripping a later spoken title", () => {
+  const clean = spokenCopy("\n  \r\n# Front Matter\nScript ID: 10\nWorking Title: Test\nSection 1: Start\nLook.\nWorking Title: a story.");
+  expect(clean.text).toBe("Look.\nWorking Title: a story.");
+  expect(clean.removed).toHaveLength(4);
+});

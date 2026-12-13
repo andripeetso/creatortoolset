@@ -42,6 +42,8 @@ export interface Segment {
 /** One spoken word, fillers and false starts kept: text, start and end in seconds, confidence 0-1 when the provider gives it. */
 export interface TimedWord {
   w: string;
+  /** The preceding word ended without a space in the supplied text. */
+  joined?: boolean;
   s: number;
   e: number;
   c?: number;
@@ -71,13 +73,13 @@ export function transcribeRoute(actor: string | null, use: SpeechUse = "transcri
 }
 
 /** Words into segments: one per utterance when Deepgram marks them, else a new one after a pause or 30 words. */
-export function wordsToSegments(words: { text: string; start: number; end: number; utterance?: number }[]): Segment[] {
+export function wordsToSegments(words: { text: string; start: number; end: number; utterance?: number; joined?: boolean }[]): Segment[] {
   const out: (Segment & { n: number; u?: number })[] = [];
   for (const w of words) {
     const last = out[out.length - 1];
     const split = !last || (w.utterance !== undefined ? w.utterance !== last.u : w.start - last.end > 1 || last.n >= 30);
     if (split) out.push({ start: w.start, end: w.end, text: w.text, n: 1, u: w.utterance });
-    else Object.assign(last, { end: w.end, text: `${last.text} ${w.text}`, n: last.n + 1 });
+    else Object.assign(last, { end: w.end, text: last.text + (w.joined ? "" : " ") + w.text, n: last.n + 1 });
   }
   return out.map(({ start, end, text }) => ({ start, end, text }));
 }

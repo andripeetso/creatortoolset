@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -181,6 +181,83 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(libraryDb().prepare("SELECT provider FROM transcripts WHERE version_id = ?").get(versionId)).toBeUndefined();
     expect((await make()).body.versionId).toBe(versionId);
     expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(2);
+  });
+
+  it("recovers an exact voice ID before looking up a voice or starting a new paid read", async () => {
+    const make = () => read<MadeVoice>(call("jordan", "POST", "/api/editor/voice", {
+      text: "Same delivery.", voice: "v_mine", timestamps: true, reuse: true,
+    }));
+    const first = (await make()).body;
+    calls.length = 0;
+    expect((await make()).body).toMatchObject({ versionId: first.versionId, reused: true, voice: { name: "Jordan" } });
+    expect(calls).toHaveLength(0);
+    elevenLabs.mockRejectedValueOnce(new Error("offline"));
+    const list = await read<VoicesView>(call("jordan", "GET", "/api/editor/voice"));
+    expect(list.body).toMatchObject({ last: "v_mine", notice: expect.stringContaining("Could not reach") });
+    expect((await make()).body.versionId).toBe(first.versionId);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("checks storage before paying when no computer can save the recording", async () => {
+    const db = libraryDb();
+    const lib = await ensureLibrary("wren");
+    const upload = db.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', ?) WHERE id = ?");
+    upload.run("none", lib);
+    try {
+      const result = await read(call("wren", "POST", "/api/editor/voice", { text: "Check storage.", voice: "Jordan", reuse: true }));
+      expect(result.body.error).toContain("Add a computer");
+      expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(0);
+    } finally {
+      upload.run("all", lib);
+    }
+  });
+
+  it("keeps a reused refrain twice, in script order, all the way into the first draft", async () => {
+    const { readEdit, readStep, readDraft } = await import("./store");
+    const { analyzeStep, energyFile } = await import("./analyze");
+    const { scriptStep } = await import("./script");
+    const { draftStep } = await import("./timeline");
+    const { saveAlignment } = await import("./voice-alignment");
+    const takes: string[] = [];
+    for (const [name, text] of [["Zulu", "First."], ["Alpha", "Again."], ["Bravo", "Next."]] as const) {
+      const { body } = await read<MadeVoice>(call("jordan", "POST", "/api/editor/voice", { text, name, voice: "Jordan", reuse: true }));
+      const id = body.versionId;
+      takes.push(id);
+      libraryDb().prepare("UPDATE asset_versions SET probe = ?, state = 'ready' WHERE id = ?")
+        .run(JSON.stringify({ acodec: "mp3", duration: 1 }), id);
+      saveAlignment(id, [{ w: text, s: 0.1, e: 0.8 }]);
+      mkdirSync(path.dirname(energyFile(id)), { recursive: true });
+      writeFileSync(energyFile(id), new Float32Array(100).fill(0.2));
+    }
+    const sources = [...takes, takes[1]!];
+    const result = await read<{ id: string }>(call("jordan", "POST", "/api/editor", {
+      sources, script: "First. Again. Next. Again.", versions: 1, targetS: 0, policy: { format: "documentary" },
+    }));
+    const edit = readEdit(result.body.id)!;
+    expect(edit.sources).toEqual(sources);
+    const ctx = { edit, job: { actor: "jordan" }, variant: "v1", signal: new AbortController().signal } as Parameters<typeof analyzeStep>[0];
+    await analyzeStep(ctx);
+    expect(readStep(edit.id, "analysis")?.sentences.map(s => s.src)).toEqual(sources);
+    await scriptStep(ctx);
+    expect(readStep(edit.id, "plan")?.lines?.map(l => l.text)).toEqual(["First.", "Again.", "Next.", "Again."]);
+    await draftStep(ctx);
+    expect(readDraft(edit.id, "v1")?.timeline.tracks.V1.items.map(item => item.src)).toEqual(sources);
+  });
+
+  it("uses supplied timings in automatic analysis even when a paid transcription key exists", async () => {
+    const { createEdit } = await import("./store");
+    const { analyzeGate } = await import("./analyze");
+    const { saveAlignment } = await import("./voice-alignment");
+    const { body } = await read<MadeVoice>(call("wren", "POST", "/api/editor/voice", { text: "Hello.", voice: "Jordan" }));
+    const db = libraryDb();
+    db.prepare("UPDATE asset_versions SET probe = ?, state = 'ready' WHERE id = ?")
+      .run(JSON.stringify({ acodec: "mp3", duration: 1 }), body.versionId);
+    saveAlignment(body.versionId, [{ w: "Hello.", s: 0.2, e: 0.9 }]);
+    const edit = await createEdit("wren", { sources: [body.versionId], script: "Hello." });
+    saveMyKey("wren", "DEEPGRAM_API_KEY", "stub-only");
+    const gate = await analyzeGate({ edit: edit!, job: { actor: "wren" } as never });
+    expect(gate.ready[0]?.words).toEqual([{ w: "Hello.", s: 0.2, e: 0.9 }]);
+    expect(db.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'transcribe'").get(body.versionId)).toBeUndefined();
   });
 
   it("never silently buys another take after an ambiguous provider failure", async () => {

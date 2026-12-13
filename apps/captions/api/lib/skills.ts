@@ -391,8 +391,8 @@ export async function slotSkills(username: string, slot: PackSkillSlot, projectI
 
 /**
  * For a job with no folder (the AI Editor's script step): the text of the skills an editing style picked, by id (the
- * person's own or workspace skills on for the project, or a shared one the account has), under one label, cut at what
- * project instructions may hold (INSTRUCTIONS_MAX) in total. A shared one only when `run` names an AI with no tools
+ * person's own or workspace skills on for the project, or a shared one the account has). A single personal skill
+ * gets its full body allowance. Multiple skills share a budget. A shared one only when `run` names an AI with no tools
  * (packInstructions' rule); with no `run`, the person's own + workspace skills alone. Empty when none of the ids is such a skill.
  */
 export async function skillText(username: string, ids: string[], projectId?: string | null, run?: { ai: ProviderOpts; tools?: boolean }): Promise<string> {
@@ -413,5 +413,6 @@ export async function skillText(username: string, ids: string[], projectId?: str
     ...picked.map((s) => `[Skill "${nameOf(s)}"]\n${bodyOf(s)}`),
     ...shared.slice(0, SKILL_LIMITS.perTurn - picked.length).map(sharedEntry),
   ].join("\n\n");
-  return cutAt(text, INSTRUCTIONS_MAX);
+  // bodyOf already enforces the upload limit. Our label must not truncate the last lines of a valid skill.
+  return picked.length === 1 && !shared.length ? text : cutAt(text, INSTRUCTIONS_MAX);
 }
