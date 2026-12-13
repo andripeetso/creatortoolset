@@ -210,6 +210,10 @@ final class LimitsTests: XCTestCase {
 
         try? fm.removeItem(at: log)
         try fm.createDirectory(at: home.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+        // Force a real version probe in the opted-out run. The first report cached both versions by file modification date.
+        for name in ["claude", "codex"] {
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: bin.appendingPathComponent(name).path)
+        }
         let off = driverReport(home: home, signIn: false)
         let offCalls = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
         XCTAssertTrue(offCalls.contains("--version"), "the fake CLIs did not run, so the check below would prove nothing")

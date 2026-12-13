@@ -113,7 +113,8 @@ final class DownloadLocationTests: XCTestCase {
 
         let d = suite()
         func settle(volumes: [CacheFolder.Volume] = [ssd], used: [String] = used, free: @escaping (URL) -> Int64?) -> Bool {
-            DownloadLocation.settle(defaults: d, volumes: { volumes }, used: used, mounted: [], relays: relays, free: free)
+            // The simulated disk is connected even when the test itself runs under /Volumes.
+            DownloadLocation.settle(defaults: d, volumes: { volumes }, used: used, mounted: [disk.path], relays: relays, free: free)
         }
         XCTAssertFalse(settle(volumes: [], free: { _ in 1 << 40 }))
         XCTAssertFalse(settle(used: [], free: { _ in 1 << 40 }))   // a disk this app doesn't read yet: never picked
