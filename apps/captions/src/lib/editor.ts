@@ -35,7 +35,9 @@ export const footageTarget = (workspace?: string) => send<FootageTarget>("/api/e
 export const createEdit = (e: NewEdit) => send<{ id: string }>("/api/editor", "POST", e);
 /** The voices of the person's ElevenLabs account, and a voice made from text: saved in the Media Library as a take. */
 export const listVoices = () => send<VoicesView>("/api/editor/voice");
-export const makeVoice = (v: NewVoice) => send<MadeVoice | { waiting: string }>("/api/editor/voice", "POST", v);
+export type VoiceReceipt = Pick<MadeVoice, "versionId" | "libraryId"> | { waiting: string; save: string };
+export const makeVoice = (v: NewVoice) => send<MadeVoice | { waiting: string; save: string }>("/api/editor/voice", "POST", v);
+export const savedVoice = (ref: string) => send<VoiceReceipt>(`/api/editor/voice/saved/${encodeURIComponent(ref)}`);
 export const getEdit = (id: string) => send<Edit>(base(id));
 /** One line's takes for the take picker, each cut as a draft cuts it. */
 export const getLineTakes = (id: string, line: string) => send<LineTakes>(`${base(id)}/takes/${encodeURIComponent(line)}`);

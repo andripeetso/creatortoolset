@@ -140,6 +140,15 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(libraryDb().prepare("SELECT COUNT(*) AS n FROM assets WHERE title = 'Voice: Hello'").get()).toEqual({ n: 0 });
   });
 
+  it("rejects invalid directions before a provider call and empty audio before import", async () => {
+    for (const bad of [{ speed: 1.3 }, { stability: -0.1 }, { stability: "high" }, { next_text: 7 }, { previous_text: "a".repeat(5001) }]) {
+      expect((await read(call("jordan", "POST", "/api/editor/voice", { text: "Hello", voice: "Sam", ...bad }))).status).toBe(400);
+    }
+    expect(calls).toHaveLength(0);
+    speech = () => new Response(null);
+    expect((await read(call("jordan", "POST", "/api/editor/voice", { text: "Hello", voice: "Sam" }))).body.error).toContain("no recording");
+  });
+
   it("voice_make, the AI's tool: says what to give, names the voices to ask about, then hands over the take editor_create makes the video from", async () => {
     const rpc = async (method: string, params: unknown = {}) =>
       (await (await app.request("/api/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: keys.robin! }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })).json()) as {
@@ -155,7 +164,15 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(await tool("voice_make", { text: "Roll the mat out." })).toMatchObject({ error: true, text: "Which voice? Give voice: Jordan (your own), Sam." });
     expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
 
-    const made = await tool("voice_make", { text: "Roll the mat out.", voice: "Sam", name: "Tiny Acrobatics mat" });
+    const planned = await tool("voice_plan", { text: "Chapter 1: Warm up\nRoll the mat out.", part: 1 });
+    expect(planned.value).toMatchObject({ take: { text: "Chapter 1: Warm up\nRoll the mat out." }, warnings: [expect.stringContaining("headings")] });
+    expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
+    const context = { previous_text: "Ready?", next_text: "Then step forward." };
+    const made = await tool("voice_make", { text: "Roll the mat out.", voice: "Sam", name: "Tiny Acrobatics mat", speed: 0.95, stability: 0, ...context });
+    expect(calls.find(c => c.url.includes("text-to-speech"))?.body).toEqual({
+      text: "Roll the mat out.", voice_settings: { speed: 0.95, stability: 0 }, ...context,
+    });
+    expect(made.value?.voice_id).toBe("v_stock");
     expect(made.error).toBe(false);
     expect(made.value).toMatchObject({ name: "Tiny Acrobatics mat", voice: "Sam", next: expect.stringContaining("editor_create") });
     expect(made.value!.link).toMatch(/\/library\?library=[^&]+&asset=[^&]+$/);

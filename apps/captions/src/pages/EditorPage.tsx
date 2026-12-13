@@ -22,7 +22,7 @@ import { droppedFiles, isMediaFile } from "@/components/assistant/draft";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { showAssistantNotice, useAssistant } from "@/lib/assistant";
-import { createEdit, createEmpty, deleteEdit, footageTarget, listAnimationStyles, listEdits, listStyles, makeVoice, openOf, patchEdit, restoreEdit, runEdit, timelineOf } from "@/lib/editor";
+import { createEdit, createEmpty, deleteEdit, footageTarget, listAnimationStyles, listEdits, listStyles, openOf, patchEdit, restoreEdit, runEdit, timelineOf } from "@/lib/editor";
 import { changeFolderItems, getAsset, listAssets, listCollections, listLibraries, macIndexOnly, uploadFile } from "@/lib/library";
 import { ImportCancelledError, importPlace } from "@/pages/library/Import";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -43,6 +43,7 @@ import { AnimationStyles, type OpenAnimation } from "./editor/AnimationStyles";
 import { CleanupDialog, EditorTrashView } from "./editor/CleanupDialog";
 import { EditingStyles, StyleSheet, SuggestButton, type OpenStyle } from "./editor/EditingStyles";
 import { FirstWay } from "./editor/FirstWay";
+import { useNarration } from "./editor/useNarration";
 import { FromScript } from "./editor/FromScript";
 import { ProjectPage } from "./editor/ProjectView";
 
@@ -603,6 +604,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
   const [moments, setMoments] = useState(10);
   const [shape, setShape] = useState<MomentShape | "">("9:16");
   const [voice, setVoice] = useState("");
+  const narration = useNarration(open, script, voice, name);
   const [broll, setBroll] = useState(""); // a folder's id; "": all the B-roll
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -739,8 +741,9 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dropped]);
 
-  const create = async () => {
-    if (!(await confirmHeavy("editor"))) return;
+  const create = async (audition = false) => {
+    if (busy || (!filmed && (!voice || !narration.parts.length || narration.queued))) return;
+    if (!audition && !(await confirmHeavy("editor"))) return;
     setBusy(true);
     setError(null);
     try {
@@ -749,18 +752,15 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
       const common = { name: name.trim() || undefined, brief, script: from === "long" ? "" : script, ...style };
       // one voice says the script once: one version, as long as the voice, whatever the style says. No folder chosen
       // says nothing, so the style's own B-roll folder stands (with none: all their B-roll)
-      const spokenEdit = { ...common, versions: 1, targetS: 0, ...(broll ? { brollCollectionId: broll } : {}) };
-      // nothing filmed: the script is spoken first, and that recording is the edit's one take. When its save waits for a
-      // computer that is offline (Upload none), the server makes the edit once it lands, and the line says so
-      const spoken = filmed ? null : await makeVoice({ text: script, voice, name: name.trim() || undefined, edit: spokenEdit });
-      if (spoken && "waiting" in spoken) {
-        setError(spoken.waiting);
+      const spokenEdit = { ...common, ...(narration.policy ? { policy: narration.policy } : {}), versions: 1, targetS: 0, ...(broll ? { brollCollectionId: broll } : {}) };
+      const spoken = filmed ? null : await narration.record(audition ? undefined : spokenEdit);
+      if (audition || (!filmed && !spoken)) {
         setBusy(false);
         return;
       }
       const { id } = await createEdit(
         spoken
-          ? { sources: [spoken.versionId], ...spokenEdit }
+          ? { sources: spoken, ...spokenEdit }
           : {
               sources: [...picked.keys()],
               ...common,
@@ -768,6 +768,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
             },
       );
       await runEdit(id);
+      setBusy(false);
       navigate(`/editor/${id}`);
     } catch (e) {
       setError(message(e));
@@ -830,7 +831,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           </div>
 
           {!filmed && (
-            <FromScript script={script} onScript={setScript} voice={voice} onVoice={setVoice} folders={folders} broll={broll} onBroll={setBroll} styleFolder={styles?.styles.find((x) => x.id === styleId)?.brollCollectionId ?? null} />
+            <FromScript narration={narration} busy={busy} onRecord={() => void create(true)} script={script} onScript={setScript} voice={voice} onVoice={setVoice} folders={folders} broll={broll} onBroll={setBroll} styleFolder={styles?.styles.find((x) => x.id === styleId)?.brollCollectionId ?? null} />
           )}
           {filmed && (
           <section aria-label="Footage" className="flex flex-col gap-2">
@@ -1069,9 +1070,9 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
             <Button type="button" variant={first ? "default" : "outline"} disabled={busy || (first && !picked.size)} onClick={() => void empty()}>
               {filmed && picked.size ? "Open on timeline" : "Empty timeline"}
             </Button>
-            {!first && <Button type="submit" disabled={busy || (filmed ? picked.size === 0 : !script.trim() || !voice)}>
+            {!first && <Button type="submit" disabled={busy || (filmed ? picked.size === 0 : !narration.parts.length || narration.queued || !voice)}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-              {filmed || !busy ? "Start" : "Making the voice"}
+              {filmed || !busy ? "Start" : narration.progress || "Starting the edit"}
             </Button>}
           </div>
         </form>

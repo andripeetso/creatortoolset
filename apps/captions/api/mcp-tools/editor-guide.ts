@@ -56,6 +56,15 @@ export function guideFor({ brief, format, target_s, passes }: Args) {
     basis: selected ? "selected" : choice ? "suggested" : "unclear",
     first_move: choice ? firstMove[choice] : "Inspect the script, references and a few representative clips. Recommend a direction. If the goal is still unclear, ask what the viewer should get from the video.",
     guidance: "Advice only. No files inspected, plan saved or work started. Inspect any supplied script, references and footage before asking. Check the suggestion against the intended result. Explain what you found in plain language and recommend a concrete next step. For missing material, describe the exact shot and an alternative cut. Ask one question only when the answer changes the cut. Respect a precise brief or an approved look. If using editor_create, pass the settled format. If you can work locally, mode=agent can prepare media while you direct a custom cut.",
+    ...(choice === "documentary" ? {
+      narration: [
+        "Respect requested script review before production. Mark each beat’s intent, stressed word, pace, pronunciation and reason for a pause separately from the spoken copy. Keep headings and stage directions out of speech.",
+        "Enable editor_admin with tools_enable if needed. Run voice_plan on the spoken text. Once approved, audition a short passage with a handoff, a name and a reveal. Listen for rushed words, odd breaths and unwanted stops. Keep voice_id consistent and use previous_text and next_text for continuity. Adjust speed or stability only as needed.",
+        "Use media_get with timing=words for [start seconds, end seconds, text]. Check the timing basis and follow next_timing_offset. Align the actual action and sound to the words. Never estimate cuts from character counts.",
+        "Use voice_check in order with the actual padding_s. Listen to each flagged pause and every join. Account for silence already in both takes before adding time. Preserve motivated breaths and recut or remake only the weak passage.",
+      ],
+      visual_direction: "Compare with the last cut. Keep agreed series elements and choose a distinct visual idea, palette and shot rhythm for this story. Show the setup, action and visible result in sequence. Run editor_coverage with documentary=true and label page recordings as site. Review repeated actions, close returns to one recording and long holds. Label staged reconstructions and keep them separate from evidence.",
+    } : {}),
     workflow: staged ? LARGE_EDIT_GUIDE : "Make the simplest useful cut that fits the request. Check it with sound. No planning ceremony needed.",
     review: directorChecklistFor(choice ? defaultPolicyFor(choice) : null),
   };

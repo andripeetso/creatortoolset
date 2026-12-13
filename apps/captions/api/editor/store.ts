@@ -1,3 +1,4 @@
+import { MAX_SCRIPT_CHARS } from "../../contracts/voice-direction";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { copyFile, link, mkdir, rm } from "node:fs/promises";
@@ -1278,7 +1279,7 @@ export async function cleanBrief(body: Record<string, unknown>, username: string
   if (name) out.name = name;
   const brief = text(body.brief, 20_000);
   if (brief !== undefined) out.brief = brief;
-  const script = text(body.script, 100_000);
+  const script = text(body.script, MAX_SCRIPT_CHARS);
   if (script !== undefined) out.script = script;
   const versions = num(body.versions, 1, MAX_VERSIONS);
   if (versions !== undefined) out.versions = Math.round(versions);

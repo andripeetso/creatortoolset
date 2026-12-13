@@ -1,0 +1,56 @@
+import type { Segment, TimedWord } from "../library/transcribe";
+
+type Gap = { start_s: number; end_s: number; duration_s: number };
+type Timing = {
+  basis: "waveform" | "words" | "segments";
+  resolution_s?: number;
+  leading_s: number;
+  trailing_s: number | null;
+  pauses: Gap[];
+};
+const seconds = (n: number) => Math.round(n * 1000) / 1000;
+
+/** Use the library's measured peaks on dry narration. A transcript is a fallback, never proof of silence. */
+export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: Segment[], duration: number | undefined, minimum: number): Timing | null {
+  const { perSecond, peaks } = (wave ?? {}) as { perSecond?: number; peaks?: number[] };
+  const measured = typeof perSecond === "number" && Number.isFinite(perSecond) && perSecond > 0 &&
+    Array.isArray(peaks) && peaks.length > 0 && peaks.every(p => Number.isFinite(p) && p >= 0 && p <= 1);
+  const pauses: Gap[] = [];
+  let first: number | undefined;
+  let end = 0;
+  function sound(a: number, b: number) {
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a) return;
+    if (first !== undefined && seconds(a - end) >= minimum)
+      pauses.push({ start_s: seconds(end), end_s: seconds(a), duration_s: seconds(a - end) });
+    first ??= a;
+    end = Math.max(end, b);
+  }
+  if (measured) {
+    // Approximately -41 dBFS. A peak can occupy any part of its bin, so this undercounts quiet at both edges.
+    peaks.forEach((p, i) => { if (p > 0.009) sound(i / perSecond, (i + 1) / perSecond); });
+    duration = duration && Math.abs(duration - peaks.length / perSecond) <= 1 / perSecond ? duration : peaks.length / perSecond;
+  } else if (words?.length) {
+    for (const w of words) sound(w.s, w.e);
+  } else {
+    for (const s of segments) sound(s.start, s.end);
+  }
+  if (first === undefined) return null;
+  return {
+    basis: measured ? "waveform" : words?.length ? "words" : "segments",
+    ...(measured ? { resolution_s: seconds(1 / perSecond) } : {}),
+    leading_s: seconds(first),
+    trailing_s: duration && duration >= end - (measured ? 1 / perSecond : 0) ? seconds(Math.max(0, duration - end)) : null,
+    pauses,
+  };
+}
+
+/** Whole, untrimmed takes. Never bridge a missing recording or assume its handles are zero. */
+export function joinTimings(takes: (Timing | null)[], padding: number[], minimum: number) {
+  return takes.slice(1).map((take, i) => {
+    const tail = takes[i]?.trailing_s;
+    const head = take?.leading_s;
+    const extra = padding[i] ?? 0;
+    const gap = tail == null || head == null ? null : seconds(tail + extra + head);
+    return { after_part: i + 1, padding_s: extra, total_s: gap, review: gap == null || gap >= minimum };
+  });
+}

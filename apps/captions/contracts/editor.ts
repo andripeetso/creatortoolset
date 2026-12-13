@@ -1,3 +1,4 @@
+import type { VoiceDirection } from "./voice-direction";
 /**
  * AI Editor: raw takes from the Media Library → draft timelines the user finishes in their own editor.
  *
@@ -739,7 +740,7 @@ export interface VoicesView {
 }
 
 /** `voice`: a voice's id or name; left out, the one used last. `name`: the recording's title in the library. */
-export interface NewVoice {
+export interface NewVoice extends VoiceDirection {
   text: string;
   voice?: string;
   name?: string;

@@ -31,6 +31,7 @@ let installed: { folders: object[]; steps: object[] };
 let listed: string[];
 /** The person's ElevenLabs voices as GET /api/editor/voice answers; null: no key yet. */
 let voices: VoicesView | null;
+let failRead = 0;
 let root: Root | undefined;
 let host: HTMLDivElement | undefined;
 const flush = () => act(async () => new Promise<void>((done) => setTimeout(done, 0)));
@@ -44,6 +45,7 @@ beforeEach(() => {
   calls = [];
   installed = { folders: [], steps: [] };
   listed = [];
+  failRead = 0;
   voices = { voices: [{ id: "v_mine", name: "Jordan", own: true }, { id: "v_stock", name: "Sam", own: false, preview: "https://example.com/sam.mp3" }], last: null };
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
@@ -55,7 +57,9 @@ beforeEach(() => {
       if (voices === null) return new Response(JSON.stringify({ error: "Add your ElevenLabs key in Settings → API keys" }), { status: 400 });
       if (init?.method !== "POST") return reply(voices);
       calls.push({ url, body: JSON.parse(init.body as string) });
-      return reply({ versionId: "ver_voice", assetId: "ast_voice", libraryId: "lib_1", name: "Voice", voice: { id: "v_mine", name: "Jordan" } });
+      const part = calls.filter(c => c.url === "/api/editor/voice").length;
+      if (part === failRead) return new Response(JSON.stringify({ error: "Recording interrupted" }), { status: 502 });
+      return reply({ versionId: part === 1 ? "ver_voice" : `ver_voice_${part}`, assetId: "ast_voice", libraryId: "lib_1", name: "Voice", voice: { id: "v_mine", name: "Jordan" } });
     }
     if (init?.method === "POST") {
       calls.push({ url, body: JSON.parse((init.body as string) ?? "{}") });
@@ -237,6 +241,44 @@ describe("New edit: a script, nothing filmed", () => {
     await flush();
     await flush();
   };
+
+  it("checks a long script, lets the person listen to part one and reuses it when starting the edit", async () => {
+    await scriptMode();
+    const a = "Roll the mat out. ".repeat(9).trim();
+    const b = "Then take a step. ".repeat(275).trim();
+    const script = a + "\n\n" + b;
+    await type("edit-spoken", script);
+    await choose("voice-speed", "0.95");
+    await choose("voice-stability", "0.7");
+    act(() => document.querySelector<HTMLInputElement>('fieldset input[type="checkbox"]')!.click());
+    expect(document.body.textContent).toContain("2 parts");
+    const reads = () => calls.filter(c => c.url === "/api/editor/voice");
+    expect(reads()).toHaveLength(0);
+    act(() => button(`Record opening · ${a.length.toLocaleString()} characters`).click());
+    await flush();
+    await flush();
+    expect(document.querySelector('audio[aria-label="Listen to the first take"]')).toBeTruthy();
+    expect(posted).toHaveLength(0);
+    expect(reads()[0]?.body).toMatchObject({ text: a, next_text: b.slice(0, 300), speed: 0.95, stability: 0.7 });
+    await submit();
+    expect(reads()).toHaveLength(2);
+    expect(reads()[1]?.body).toMatchObject({ text: b, previous_text: a.slice(-300) });
+    expect(posted.at(-1)).toMatchObject({ script, sources: ["ver_voice", "ver_voice_2"], policy: { format: "documentary", silenceCut: { enabled: false } } });
+  });
+
+  it("only asks for the missing take after an interrupted read", async () => {
+    await scriptMode();
+    const a = "Roll the mat out. ".repeat(200).trim();
+    const b = "Stand back. ".repeat(180).trim();
+    await type("edit-spoken", a + "\n" + b);
+    failRead = 2;
+    await submit();
+    expect(posted).toHaveLength(0);
+    expect(document.body.textContent).toContain("Recording interrupted");
+    await submit();
+    expect(calls.filter(c => c.url === "/api/editor/voice").map(c => (c.body as { text: string }).text)).toEqual([a, b, b]);
+    expect(posted.at(-1)).toMatchObject({ sources: ["ver_voice", "ver_voice_3"] });
+  });
 
   it("opens on the voice used last; a voice with a sample can be listened to; a folder chosen is the edit's B-roll folder", async () => {
     voices = { ...voices!, last: "v_stock" };

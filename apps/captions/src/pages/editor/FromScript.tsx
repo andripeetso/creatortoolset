@@ -2,6 +2,10 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import type { VoicesView } from "@contracts/editor";
 import type { Collection } from "@contracts/library";
+import { voiceWarnings } from "@contracts/voice-direction";
+import { Button } from "@/components/ui/button";
+import { editorSource, useHere } from "@/lib/here";
+import type { useNarration } from "./useNarration";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { listVoices } from "@/lib/editor";
@@ -14,6 +18,7 @@ const SELECT = "h-9 w-fit max-w-full rounded-md border border-zinc-500/30 bg-tra
  * picked style's B-roll folder, or all their B-roll).
  */
 export function FromScript({
+  narration, busy, onRecord,
   script,
   onScript,
   voice,
@@ -23,6 +28,9 @@ export function FromScript({
   onBroll,
   styleFolder,
 }: {
+  narration: ReturnType<typeof useNarration>;
+  busy: boolean;
+  onRecord: () => void;
   script: string;
   onScript: (text: string) => void;
   voice: string;
@@ -48,6 +56,9 @@ export function FromScript({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const { parts, first, direction, setDirection } = narration;
+  const sample = first && "versionId" in first ? first : null;
+  const [here] = useHere(sample?.libraryId ?? null, sample ? [sample.versionId] : []);
   const preview = view?.voices.find((v) => v.id === voice)?.preview;
   const own = view?.voices.filter((v) => v.own) ?? [];
   const others = view?.voices.filter((v) => !v.own) ?? [];
@@ -55,7 +66,17 @@ export function FromScript({
     <section aria-label="Script and voice" className="flex flex-col gap-4">
       <div className="flex flex-col gap-1.5">
         <Label htmlFor="edit-spoken">Script</Label>
-        <Textarea id="edit-spoken" value={script} onChange={(e) => onScript(e.target.value)} rows={8} maxLength={5000} placeholder="What the voice says" />
+        <Textarea id="edit-spoken" value={script} onChange={(e) => onScript(e.target.value)} rows={8} disabled={busy} placeholder="What the voice says" />
+        {narration.limit && <p role="alert" className="text-sm text-amber-600">An edit holds up to 100,000 characters. Split this script into chapters before recording.</p>}
+        {voiceWarnings(script).map(note => <p key={note} className="text-sm text-amber-600">{note}</p>)}
+        {parts.length > 1 && (
+          <details className="text-sm">
+            <summary className="cursor-pointer">{parts.length} parts · {script.trim().length.toLocaleString()} characters · {narration.ready} recorded</summary>
+            <ol className="mt-2 list-inside list-decimal space-y-1 text-xs text-zinc-500">
+              {parts.map(({ text }, i) => <li key={i}>{text.slice(0, 56)}… ({text.length.toLocaleString()})</li>)}
+            </ol>
+          </details>
+        )}
       </div>
       <div className="flex flex-col gap-1.5">
         <Label htmlFor="edit-voice">Voice</Label>
@@ -73,7 +94,7 @@ export function FromScript({
           </p>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
-            <select id="edit-voice" value={voice} disabled={!view} onChange={(e) => onVoice(e.target.value)} className={SELECT}>
+            <select id="edit-voice" value={voice} disabled={!view || busy} onChange={(e) => onVoice(e.target.value)} className={SELECT}>
               {!voice && <option value="">{view ? "Choose a voice" : "Loading…"}</option>}
               {own.length > 0 && others.length > 0 ? (
                 <>
@@ -104,6 +125,46 @@ export function FromScript({
           </div>
         )}
       </div>
+      {view && (
+        <fieldset disabled={busy} className="flex min-w-0 flex-col gap-2">
+          <legend className="mb-2 text-sm font-medium">Delivery</legend>
+          <div className="flex flex-wrap gap-3">
+            <label className="flex items-center gap-2 text-sm">
+              Pace
+              <select id="voice-speed" className={SELECT} value={direction.speed ?? ""} onChange={e => setDirection({ ...direction, speed: e.target.value ? Number(e.target.value) : undefined })}>
+                <option value="">Voice default</option>
+                {[0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15].map(n => <option key={n} value={n}>{n}×</option>)}
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              Stability
+              <select id="voice-stability" className={SELECT} value={direction.stability ?? ""} onChange={e => setDirection({ ...direction, stability: e.target.value ? Number(e.target.value) : undefined })}>
+                <option value="">Voice default</option>
+                <option value="0.35">More expressive</option>
+                <option value="0.5">Balanced</option>
+                <option value="0.7">Steadier</option>
+              </select>
+            </label>
+          </div>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={narration.documentary} onChange={e => narration.setDocumentary(e.target.checked)} />
+            Documentary pacing
+          </label>
+          {narration.documentary && <p className="text-xs text-zinc-500">Keep the story in order and leave pauses intact. Skip automatic punch-ins.</p>}
+          {narration.sample && (
+            <>
+              <p className="text-xs text-zinc-500">Recording uses ElevenLabs credits. Start reuses the opening and records the rest. Keep this window open to reuse takes.</p>
+              {sample ? (
+                <audio controls preload="none" key={sample.versionId} aria-label="Listen to the first take" src={editorSource(here?.[sample.versionId], false, `/api/library/media/${sample.versionId}/play`)} />
+              ) : (
+                <Button className="w-fit" type="button" variant="outline" size="sm" disabled={!voice || busy || narration.queued} onClick={onRecord}>
+                  {narration.queued ? "Edit queued" : first ? "Check recording" : `Record ${narration.sample.text.length < script.trim().length ? "opening" : "and listen"} · ${narration.sample.text.length.toLocaleString()} characters`}
+                </Button>
+              )}
+            </>
+          )}
+        </fieldset>
+      )}
       <div className="flex flex-col gap-1.5">
         <Label htmlFor="edit-broll">B-roll folder</Label>
         <select id="edit-broll" value={broll} onChange={(e) => onBroll(e.target.value)} className={SELECT}>

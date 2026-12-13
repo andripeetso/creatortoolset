@@ -536,6 +536,28 @@ describe("media_share", () => {
   });
 });
 
+describe("narration timing", () => {
+  it("uses word precision when available, and never joins across a missing take", async () => {
+    const words = [{ w: "Today", s: 0.21, e: 0.54 }, { w: "we", s: 1.67, e: 1.95 }];
+    const set = libraryDb().prepare("UPDATE transcripts SET words = ? WHERE version_id = 'clip-talk-v1'");
+    set.run(JSON.stringify(words));
+    try {
+      const timed = (await tool(key, "media_get", { version_id: "clip-talk-v1", timing: "words" })).value;
+      expect(timed).toMatchObject({ timing: "words", timestamps: [[0.21, 0.54, "Today"], [1.67, 1.95, "we"]] });
+      const args = { version_ids: ["clip-talk-v1", "missing", "clip-talk-v1"] };
+      const check = (await tool(key, "voice_check", args)).value;
+      expect(check.takes[0]).toMatchObject({ basis: "words", leading_s: 0.21, pauses: [{ duration_s: 1.13 }] });
+      expect(check.takes[1]).toMatchObject({ unavailable: true });
+      expect(check.joins.map((j: { total_s: number | null }) => j.total_s)).toEqual([null, null]);
+      expect((await tool(key, "voice_check", { ...args, padding_s: [0.1] })).error).toBe(true);
+    } finally {
+      set.run(null);
+    }
+    const fallback = (await tool(key, "media_get", { id: "clip-talk", timing: "words", timing_offset: 1 })).value;
+    expect(fallback).toMatchObject({ timing: "segments", timestamps: [[4, 8, "Tuck the chin before the mat."]] });
+  });
+});
+
 describe("media_inspect", () => {
   it("batch-inspects mixed orientations, speechShare, shots, transcripts, and shootSummary while enforcing workspace access", async () => {
     const db = libraryDb();

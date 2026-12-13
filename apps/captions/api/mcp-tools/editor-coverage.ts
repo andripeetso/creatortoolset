@@ -1,7 +1,7 @@
 import { pictureUse, type Picture } from "../editor/picture-use";
 import { ToolError, type Args, type ToolDef } from "./types";
 
-const kinds = ["video", "still", "graphic", "gap"];
+const kinds = ["video", "site", "still", "graphic", "gap"];
 const seconds = { type: "number", exclusiveMinimum: 0 };
 export const coverageTool: ToolDef = {
   name: "editor_coverage",
@@ -9,6 +9,7 @@ export const coverageTool: ToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      documentary: { type: "boolean", description: "Check source variety, opening pace and long runs of pages and stills. Advisory only. Mark page recordings as site." },
       target_s: { ...seconds, description: "Length to cover, including pauses." },
       pauses: {
         type: "array",
@@ -36,7 +37,7 @@ export const coverageTool: ToolDef = {
             source: { type: "string", description: "Same original ID across crops and exports. For gaps, describe the missing shot." },
             original: { type: "string", description: "Original recording ID when source is a renamed take or export. Use its original in_s and source_s." },
             action: { type: "string", description: "What viewers see, e.g. walking through town. Reuse the same short label across files, angles and takes of the same action. Only matching labels are grouped." },
-            in_s: { type: "number", minimum: 0, description: "Required for video, in the original file." },
+            in_s: { type: "number", minimum: 0, description: "Required for video and site, in the original file." },
             source_s: { ...seconds, description: "Source time consumed if retimed." },
             generated: { type: "boolean", description: "Flag known AI imagery." },
           },
@@ -72,7 +73,32 @@ function pauseNotes(pauses: unknown, target: number) {
   return notes;
 }
 
-export function coverageOfPlan({ target_s, shots, pauses }: Args) {
+/** Suggestions for a footage-led documentary. Intentional holds and callbacks stay the editor's decision. */
+function documentaryReview() {
+  const uses = new Map<string, { at: number; count: number }>();
+  const notes: { at: number; check: string }[] = [];
+  let pages = 0;
+  return {
+    shot(kind: string, at: number, duration: number, source: string) {
+      const note = (check: string) => notes.push({ at: round(at), check });
+      pages = kind === "site" || kind === "still" ? pages + 1 : 0;
+      if (pages === 4) note("Four consecutive pages or stills. Look for action that demonstrates the claim.");
+      if (kind === "gap") return;
+      if (kind === "still" && duration > 4) note("Still held over four seconds. Check whether there is enough to read.");
+      else if (at < 30 && duration > (kind === "site" ? 3 : 4)) note("Long opening shot. Check the first visible change.");
+      else if (duration > 10) note("Check for movement or a change of focus within this hold.");
+      if (kind !== "video" && kind !== "site") return;
+      const previous = uses.get(source);
+      if (previous && at - previous.at < 60) note("The same recording returns within a minute. Compare the two shots.");
+      if (previous?.count === 3) note("Fourth shot from one recording. Look for another source or verify the callback.");
+      uses.set(source, { at, count: (previous?.count ?? 0) + 1 });
+    },
+    report: () => ({ distinct_recordings: uses.size, review: notes }),
+  };
+}
+
+export function coverageOfPlan({ target_s, shots, pauses, documentary }: Args) {
+  const variety = documentary === true ? documentaryReview() : null;
   if (!positive(target_s) || !Array.isArray(shots)) throw new ToolError("Give a positive target_s and the shots in playback order.");
   const pictures: Picture[] = [];
   const gaps: { at: number; need: string; duration_s: number }[] = [];
@@ -87,6 +113,7 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
     if (typeof kind !== "string" || !kinds.includes(kind) || !positive(duration_s) || typeof source !== "string" || !source.trim())
       throw new ToolError(`Shot ${i + 1} needs a kind, positive duration_s and source or missing picture description.`);
     const src = kind !== "gap" && typeof shot.original === "string" && shot.original.trim() ? shot.original.trim() : source.trim();
+    variety?.shot(kind, at, duration_s, src);
     // A new label or a fresh source range can still leave the framing almost unchanged.
     // These are comparison points, not defects or instructions to zoom.
     if (kind !== "gap" && previousSource === src) cutChecks.push({ at: round(at), source: src });
@@ -119,6 +146,8 @@ export function coverageOfPlan({ target_s, shots, pauses }: Args) {
   }
   if (target_s - at > 1e-6) gaps.push({ at: round(at), need: "Unplanned ending", duration_s: round(target_s - at) });
   return {
+    ...(variety ? { documentary: variety.report() } : {}),
+    ...(at - target_s > 1e-6 ? { overrun_s: round(at - target_s) } : {}),
     planned_s: round(at), gaps, graphic_s: round(graphicS), generated_s: round(generatedS), generated_at: generated,
     ...(unknown.length ? { origin_unknown_at: unknown, origin_note: "Generated duration counts only labelled material. Verify unknown origins against originals." } : {}),
     unlabeled_at: unlabeled,

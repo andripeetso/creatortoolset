@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { joinTimings, voiceTiming } from "../editor/voice-check";
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
 import { SFX_TYPES } from "../../contracts/sfx";
@@ -12,7 +14,7 @@ import { heldOn } from "../library/places";
 import { FILE_DATE } from "../library/shoots";
 import { assetRef, canSee } from "../library/sources";
 import { stretchesOf } from "../library/stretches";
-import { segmentsOf } from "../library/transcribe";
+import { segmentsOf, wordsOf } from "../library/transcribe";
 import { inReview } from "../library/trash";
 import { asTurn } from "../library/turn";
 import { pick, str, ToolError, when, type Args, type ToolContext, type ToolModule } from "./types";
@@ -200,6 +202,59 @@ function extractJpegFrame(filePath: string, opts: { atS?: number; still?: boolea
   });
 }
 
+async function inspectableVersions(ctx: ToolContext, versionIds: string[]) {
+  const allowedLibs = new Set(await workspaceLibraries(ctx));
+  const db = libraryDb();
+  const rows = db
+    .prepare(
+      `SELECT v.id AS version_id, a.id AS asset_id, a.library_id, a.title, a.kind,
+              CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll,
+              v.state, v.probe, v.bytes, v.source_path, ${FILE_DATE} AS filmed_at,
+              ${KNOWN("v.id")} AS description,
+              (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id) AS tags
+       FROM asset_versions v
+       JOIN assets a ON a.id = v.asset_id
+       WHERE v.id IN (SELECT value FROM json_each(?))
+         AND a.trashed_at IS NULL
+         AND a.left_hidden_at IS NULL`,
+    )
+    .all(JSON.stringify(versionIds)) as Array<{
+    version_id: string;
+    asset_id: string;
+    library_id: string;
+    title: string;
+    kind: AssetKind;
+    roll: "a" | "b" | null;
+    state: string;
+    probe: string | null;
+    bytes: number | null;
+    source_path: string | null;
+    filmed_at: number | null;
+    description: string | null;
+    tags: string | null;
+  }>;
+
+  const byVersion = new Map(rows.map((r) => [r.version_id, r]));
+  const viewers = new Map<string, Awaited<ReturnType<typeof readerOf>>>();
+  const visible: typeof rows = [];
+  const missing: string[] = [];
+  for (const vid of versionIds) {
+    const r = byVersion.get(vid);
+    if (!r || !allowedLibs.has(r.library_id)) {
+      missing.push(vid);
+      continue;
+    }
+    if (!viewers.has(r.library_id)) viewers.set(r.library_id, await readerOf(ctx.user.username, r.library_id));
+    const viewer = viewers.get(r.library_id);
+    if (!viewer || !(await canSee(viewer, assetRef(r.library_id, r.asset_id, r.version_id)))) {
+      missing.push(vid);
+      continue;
+    }
+    visible.push(r);
+  }
+  return { visible, missing, db };
+}
+
 export const libraryTools: ToolModule = {
   defs: [
     {
@@ -212,9 +267,24 @@ export const libraryTools: ToolModule = {
           id: str,
           asset_id: str,
           version_id: str,
+          timing: { type: "string", enum: ["words", "segments"], description: "Also return precise timestamps in seconds. Falls back to segments when words are unavailable." },
+          timing_offset: { type: "integer", minimum: 0, description: "Resume the timing list at next_timing_offset." },
           transcript_offset_s: { type: "number", description: "Start reading transcript segments at or after this second (default 0)." },
           transcript_limit_chars: { type: "integer", description: "Max transcript characters to return (default 12000, max 40000)." },
         },
+      },
+    },
+    {
+      name: "voice_check",
+      description: "Check dry, untrimmed narration in playback order. Find long pauses and total gaps at joins using existing waveforms or transcript estimates. No generation, edits or charges.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          version_ids: { type: "array", items: str, minItems: 1, maxItems: INSPECT_MAX_IDS },
+          padding_s: { type: "array", items: { type: "number", minimum: 0 }, description: "Extra silence inserted between each pair of takes, in seconds. Default zero." },
+          minimum_s: { type: "number", exclusiveMinimum: 0, description: "Flag gaps at least this long. Default 0.85 seconds." },
+        },
+        required: ["version_ids"],
       },
     },
     {
@@ -334,6 +404,12 @@ export const libraryTools: ToolModule = {
           ? fileOf(d.versionId, ctx.user.username, (libraryDb().prepare("SELECT source_path FROM asset_versions WHERE id = ?").get(d.versionId) as { source_path: string | null } | undefined)?.source_path)
           : {};
       const page = formatTimestampedTranscript(d.transcript?.segments ?? [], offsetS, limitChars);
+      if (a.timing !== undefined && a.timing !== "words" && a.timing !== "segments") throw new ToolError("Choose words or segments for timing.");
+      const offset = a.timing_offset ?? 0;
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) throw new ToolError("Give a non-negative integer for timing_offset.");
+      const words = a.timing === "words" && d.versionId && !fromSource(resolvedAssetId) ? wordsOf(libraryDb(), d.versionId) : null;
+      const times = words?.length ? words : d.transcript?.segments ?? [];
+      const next = offset + 250;
       const hearing = (d.jobs ?? []).find((j) => j.kind === "transcribe" && j.state !== "done");
       // a source's clip opens where its plug-in says (link in its answer), not on the library's page
       const link = fromSource(resolvedAssetId) ? (typeof d.link === "string" ? d.link : undefined) : appLink(lib, resolvedAssetId);
@@ -341,6 +417,11 @@ export const libraryTools: ToolModule = {
         ...pick(d, ["id", "versionId", "title", "kind", "state", "durationS", "roll", "finished", "tags"]),
         ...file,
         ...(probe ? { probe } : {}),
+        ...(a.timing ? {
+          timing: words?.length ? "words" : "segments",
+          timestamps: times.slice(offset, next).map(t => "w" in t ? [t.s, t.e, t.w] : [t.start, t.end, t.text]),
+          ...(times.length > next ? { next_timing_offset: next } : {}),
+        } : {}),
         ...(d.capturedAt ? { captured: when(d.capturedAt) } : {}),
         ...shown(d),
         ...(page
@@ -355,6 +436,31 @@ export const libraryTools: ToolModule = {
         ...(link ? { link } : {}),
       };
     },
+    voice_check: async (a, ctx) => {
+      const ids = a.version_ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > INSPECT_MAX_IDS || ids.some(id => typeof id !== "string" || !id.trim()))
+        throw new ToolError("Give 1 to 100 narration version_ids in playback order.");
+      const minimum = a.minimum_s ?? 0.85;
+      if (typeof minimum !== "number" || !Number.isFinite(minimum) || minimum <= 0) throw new ToolError("Give a positive minimum_s in seconds.");
+      const padding = a.padding_s ?? Array(ids.length - 1).fill(0);
+      if (!Array.isArray(padding) || padding.length !== ids.length - 1 || padding.some(n => !Number.isFinite(n) || n < 0))
+        throw new ToolError("Give one non-negative padding_s value per join.");
+      const { visible, db } = await inspectableVersions(ctx, [...new Set<string>(ids)]);
+      const results = new Map<string, ReturnType<typeof voiceTiming>>();
+      for (const r of visible) {
+        const id = r.version_id;
+        const key = mediaFile(id, "wave")?.key;
+        const wave: unknown = key ? await blobs.localCopy(key).then(f => readFile(f, "utf8")).then(s => JSON.parse(s)).catch(() => null) : null;
+        results.set(id, voiceTiming(wave, wordsOf(db, id), segmentsOf(db, id), parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes })?.durationS, minimum));
+      }
+      const takes = ids.map(id => results.get(id) ?? null);
+      return {
+        minimum_s: minimum,
+        takes: takes.map((timing, i) => ({ version_id: ids[i], ...(timing ?? { unavailable: true }) })),
+        joins: joinTimings(takes, padding, minimum),
+        note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. Verify trimmed clips and intentional holds against the actual edit.",
+      };
+    },
     media_inspect: async (a, ctx) => {
       if (!Array.isArray(a.version_ids)) throw new ToolError("Give version_ids: 1 to 100 clip version ids (from media_search or media_import_folder).");
       const versionIds = [...new Set(a.version_ids.map((x) => (typeof x === "string" ? x.trim() : "")).filter(Boolean))];
@@ -366,56 +472,7 @@ export const libraryTools: ToolModule = {
       const transcriptChars = Math.min(INSPECT_TRANSCRIPT_MAX, Math.floor(rawChars));
       const includeShots = a.include_shots === true;
 
-      const allowedLibs = new Set(await workspaceLibraries(ctx));
-      const db = libraryDb();
-      const rows = db
-        .prepare(
-          `SELECT v.id AS version_id, a.id AS asset_id, a.library_id, a.title, a.kind,
-                  CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll,
-                  v.state, v.probe, v.bytes, v.source_path, ${FILE_DATE} AS filmed_at,
-                  ${KNOWN("v.id")} AS description,
-                  (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id) AS tags
-           FROM asset_versions v
-           JOIN assets a ON a.id = v.asset_id
-           WHERE v.id IN (SELECT value FROM json_each(?))
-             AND a.trashed_at IS NULL
-             AND a.left_hidden_at IS NULL`,
-        )
-        .all(JSON.stringify(versionIds)) as Array<{
-        version_id: string;
-        asset_id: string;
-        library_id: string;
-        title: string;
-        kind: AssetKind;
-        roll: "a" | "b" | null;
-        state: string;
-        probe: string | null;
-        bytes: number | null;
-        source_path: string | null;
-        filmed_at: number | null;
-        description: string | null;
-        tags: string | null;
-      }>;
-
-      const byVersion = new Map(rows.map((r) => [r.version_id, r]));
-      const viewers = new Map<string, Awaited<ReturnType<typeof readerOf>>>();
-      const visible: typeof rows = [];
-      const missing: string[] = [];
-      for (const vid of versionIds) {
-        const r = byVersion.get(vid);
-        if (!r || !allowedLibs.has(r.library_id)) {
-          missing.push(vid);
-          continue;
-        }
-        if (!viewers.has(r.library_id)) viewers.set(r.library_id, await readerOf(ctx.user.username, r.library_id));
-        const viewer = viewers.get(r.library_id);
-        if (!viewer || !(await canSee(viewer, assetRef(r.library_id, r.asset_id, r.version_id)))) {
-          missing.push(vid);
-          continue;
-        }
-        visible.push(r);
-      }
-
+      const { visible, missing, db } = await inspectableVersions(ctx, versionIds);
       const clips: Array<Args & { kind: AssetKind; probe?: ProbeMeta; speechShare: number }> = [];
       for (const r of visible) {
         const probe = parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes });
@@ -789,6 +846,7 @@ export const libraryTools: ToolModule = {
   },
   steps: {
     media_get: "Reading the clip",
+    voice_check: "Checking pauses in the narration",
     media_inspect: "Inspecting the footage",
     media_look: "Looking at the footage",
     media_update: "Updating the clip",

@@ -9,6 +9,23 @@ const check = (target_s: number, shots: unknown[], pauses?: unknown) =>
 const video = (in_s: number, duration_s: number) => ({ kind: "video", source: "river", in_s, duration_s });
 
 describe("planning pictures before a render", () => {
+  it("checks pages, still runs and the same original across crops only when requested", async () => {
+    const page = { kind: "site", source: "page", in_s: 0, duration_s: 4 };
+    const still = { kind: "still", source: "photo", duration_s: 2 };
+    const shots = [page, still, still, { ...page, source: "crop", original: "page", in_s: 5 }];
+    const report = await editorAgentTools.handlers.editor_coverage!({ target_s: 11, shots, documentary: true }, {} as ToolContext);
+    expect(report).toMatchObject({
+      overrun_s: 1, replay_s: 0,
+      documentary: { distinct_recordings: 1, review: [
+        { at: 0, check: expect.stringContaining("opening") },
+        { at: 8, check: expect.stringContaining("Four consecutive") },
+        { at: 8, check: expect.stringContaining("opening") },
+        { at: 8, check: expect.stringContaining("within a minute") },
+      ] },
+    });
+    expect(await check(12, shots)).not.toHaveProperty("documentary");
+  });
+
   it("lists the joins to compare on a page even as labels change, without bridging gaps or cutaways", async () => {
     const page = { kind: "still", source: "history", duration_s: 3 };
     expect(await check(17, [

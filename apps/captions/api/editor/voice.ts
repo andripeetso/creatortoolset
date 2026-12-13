@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import type { MadeVoice, Voice, VoicesView } from "../../contracts/editor";
+import { directionError, MAX_VOICE_CHARS, type VoiceDirection } from "../../contracts/voice-direction";
 import type { AuthVars } from "../auth";
 import { creditBack, creditOut, isOutOfCredits } from "../credits";
-import { ensureLibrary, mainSourceFor } from "../library/access";
+import { taskFor } from "../work/tasks";
+import { ensureLibrary, inAskedWorkspace, mainSourceFor, mayAdd, mayWrite } from "../library/access";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
 import { probe } from "../library/media/probe";
@@ -28,7 +30,7 @@ import { change, read } from "./styles";
 
 const API = "https://api.elevenlabs.io";
 /** The longest text spoken in one go: about six minutes of speech, under what every ElevenLabs model takes in one request. */
-export const MAX_VOICE_CHARS = 5000;
+export { MAX_VOICE_CHARS };
 /** A voice the account made (or cloned), not one ElevenLabs gives everyone. */
 const OWN = new Set(["cloned", "generated", "professional"]);
 
@@ -123,7 +125,7 @@ function pickVoice(voices: Voice[], wanted: string, last: string | null): Voice 
 export async function makeVoice(
   user: AuthVars["user"],
   /** edit: the edit to make from the voice (POST /api/editor's body, no sources), when its save waits for a computer */
-  input: { text: string; voice?: string; name?: string; edit?: Record<string, unknown>; projectId?: string },
+  input: VoiceDirection & { text: string; voice?: string; name?: string; edit?: Record<string, unknown>; projectId?: string },
 ): Promise<MadeVoice | VoiceWaits> {
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
   const main = await mainSourceFor(user.username, input.projectId);
@@ -135,17 +137,23 @@ export async function makeVoice(
   const text = input.text.trim();
   if (!text) throw new VoiceError("Give the text the voice says.");
   if (text.length > MAX_VOICE_CHARS) throw new VoiceError(`The text is ${text.length.toLocaleString("en-US")} characters, and one voice recording takes up to ${MAX_VOICE_CHARS.toLocaleString("en-US")}: shorten it, or make it in parts.`);
+  const invalid = directionError(input);
+  if (invalid) throw new VoiceError(invalid);
   const key = keyOf(user);
   const voice = pickVoice(await voicesOf(key), input.voice ?? "", lastVoice(user.username));
   // the model is ElevenLabs' own default, and so is the format: an MP3 every plan may ask for
-  const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+  const { speed, stability, previous_text, next_text } = input;
+  const voice_settings = speed === undefined && stability === undefined ? undefined : { speed, stability };
+  const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, previous_text, next_text, voice_settings }) });
   // ElevenLabs says what the voice cost in its character-cost header
   void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: voice from a script", units: Number(res.headers.get("character-cost")) || text.length, unit: "characters" });
   const dir = await mkdtemp(path.join(tmpdir(), "ct-voice-"));
   try {
     const title = (input.name?.trim() || `Voice: ${text.replace(/\s+/g, " ").split(" ").slice(0, 7).join(" ")}`).replace(/[/\\]/g, " ").slice(0, 100);
     const file = path.join(dir, "voice.mp3");
-    await writeFile(file, Buffer.from(await res.arrayBuffer()));
+    const audio = Buffer.from(await res.arrayBuffer());
+    if (!audio.length || res.headers.get("content-type")?.includes("json")) throw new VoiceError("ElevenLabs returned no recording. Check the request before making another take.", 502);
+    await writeFile(file, audio);
     const lib = await ensureLibrary(user.username, input.projectId);
     if (!lib) throw new VoiceError("Needs a Media Library this account can add to");
     const probed = await probe(file).catch(() => null);
@@ -204,6 +212,23 @@ voiceApp.get("/", (c) =>
   }),
 );
 
+// Resume a multipart read after a computer finished saving a take. Never send its text to the provider again.
+voiceApp.get("/saved/:save", async (c) => {
+  const user = c.get("user");
+  const ref = c.req.param("save");
+  const [lib, quick] = ref.split(":");
+  const task = taskFor("library-save", ref);
+  if (!lib || !quick || !task || task.actor !== user.username || !(await inAskedWorkspace(user, lib)) || !(await mayAdd(user, lib)))
+    return c.json({ error: "Recording not found" }, 404);
+  if (task.state === "failed") return c.json({ error: task.error || "The computer could not save this take." }, 409);
+  const saved = libraryDb().prepare(
+    "SELECT a.id AS assetId, v.id AS versionId FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.quick = ? LIMIT 1",
+  ).get(lib, quick) as { assetId: string; versionId: string } | undefined;
+  if (!saved) return c.json({ waiting: "This take is still saving. Resume when it appears in the Media Library.", save: ref });
+  if (!(await mayWrite(user.username, lib, saved.assetId, saved.versionId))) return c.json({ error: "Recording not found" }, 404);
+  return c.json({ ...saved, libraryId: lib });
+});
+
 voiceApp.post("/", (c) => {
   // the voice is saved in the Media Library: a read-only account does not make one
   if (!mayChange(c.get("user"), "media")) return c.json({ error: "Media Library is read-only for your account", code: "READ_ONLY" }, 403);
@@ -211,10 +236,11 @@ voiceApp.post("/", (c) => {
     const b = ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
     const s = (v: unknown) => (typeof v === "string" ? v : "");
     const edit = b.edit && typeof b.edit === "object" && !Array.isArray(b.edit) ? (b.edit as Record<string, unknown>) : undefined;
-    const projectId =
-      edit || typeof b.projectId === "string"
-        ? await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : typeof edit?.projectId === "string" ? edit.projectId : null)
-        : undefined;
-    return makeVoice(c.get("user"), { text: s(b.text), voice: s(b.voice), name: s(b.name), ...(edit ? { edit } : {}), ...(projectId ? { projectId } : {}) });
+    const projectId = await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : typeof edit?.projectId === "string" ? edit.projectId : null);
+    const { speed, stability, previous_text, next_text } = b as VoiceDirection;
+    return makeVoice(c.get("user"), {
+      text: s(b.text), voice: s(b.voice), name: s(b.name), speed, stability, previous_text, next_text,
+      ...(edit ? { edit } : {}), ...(projectId ? { projectId } : {}),
+    });
   });
 });

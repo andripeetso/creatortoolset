@@ -21,6 +21,13 @@ describe("new video guidance", () => {
     expect(new Set(moves).size).toBe(EDIT_FORMATS.length);
   });
 
+  it("directs the narration, clock and choice of a fresh visual approach for a documentary", () => {
+    const guide = guideFor({ brief: "A documentary" });
+    expect(guide.narration?.join(" ")).toMatch(/script review.*voice_plan.*timing=words.*voice_check/);
+    expect(guide.visual_direction).toContain("last cut");
+    expect(guideFor({ brief: "A reel", format: "short_talking" }).narration).toBeUndefined();
+  });
+
   it("recognizes an informal documentary commission without treating a document or a trailer as a film", () => {
     for (const brief of ["Make a YouTube doc about why the town changed", "Tell the true story of a town in a 12-minute YouTube video with interviews and archive footage", "A 24-minute YouTube video with narration, old gameplay and a photo"]) {
       expect(guideFor({ brief })).toMatchObject({ format: "documentary", staged: true });

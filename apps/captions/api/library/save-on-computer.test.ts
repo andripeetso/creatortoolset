@@ -377,6 +377,23 @@ describe("what a waiting save was for happens once it lands", () => {
     expect(d.prepare("SELECT license, author FROM asset_sources WHERE asset_id = ?").get(a.id)).toEqual({ license: "CC0", author: "Kenney" });
   });
 
+  it("recovers a paid take after a delayed save without asking the voice provider again", async () => {
+    const reader = await account("reader", "none");
+    saveMyKey("reader", "ELEVENLABS_API_KEY", "readers-own");
+    let ref = "";
+    await elevenLabs("tiny acrobatics opening", async () => {
+      const take = await makeVoice(findUser("reader") as never, { text: "Here we go.", voice: "Sam" });
+      if ("save" in take) ref = take.save;
+    });
+    expect(ref).toBeTruthy();
+    const resume = (who: string) => app.request(`/api/editor/voice/saved/${encodeURIComponent(ref)}`, { headers: { cookie: cookies[who]! } });
+    expect((await resume("tina")).status).toBe(404);
+    expect(await (await resume("reader")).json()).toMatchObject({ save: ref, waiting: expect.any(String) });
+    reader.online();
+    expect(await reader.takes()).toBe("done");
+    expect(await (await resume("reader")).json()).toMatchObject({ libraryId: reader.lib, versionId: expect.any(String) });
+  });
+
   it("a voice: its edit is made and started once the voice lands", async () => {
     const vo = await account("vo", "none");
     saveMyKey("vo", "ELEVENLABS_API_KEY", "vos-own");
