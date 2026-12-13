@@ -19,6 +19,7 @@ const app = (await import("./boot")).default;
 const { pluginToolsOf } = await import("./mcp");
 const { serverPlugins } = await import("./plugins.gen");
 const { SYSTEM, MAC_NOTE, routeOf, runInChat } = await import("./assistant");
+const { localDelivery } = await import("./editor/local-review");
 const { MEMORY_BLOCK_MAX, foundIn } = await import("./lib/memory");
 const { memoryTools } = await import("./mcp-tools/memory");
 const { pairDevice } = await import("./lib/devices");
@@ -68,12 +69,13 @@ const removeAll = async () => {
   for (const f of await kept()) expect((await app.request(`/api/memory/${f.id}`, { method: "DELETE", headers: { cookie } })).status).toBe(200);
 };
 const NOT_SAID = "Not kept: those are not the user's own words in this chat. Quote what they wrote themselves, or keep nothing.";
-/** The system prompt origin/main sends for a dock turn on Claude Code: the guide, what this install's plug-ins add, the Mac's note. */
+/** The full prompt before any saved facts, including this server's file delivery instructions. */
 const guide = pluginToolsOf(serverPlugins).guide;
-const UNCHANGED = SYSTEM + (guide ? `\n\n${guide}` : "") + MAC_NOTE;
+const BASE_GUIDE = SYSTEM + "\n" + localDelivery() + (guide ? `\n\n${guide}` : "");
+const UNCHANGED = BASE_GUIDE + MAC_NOTE;
 
 describe("with nothing kept, nothing is different", () => {
-  it("no facts: the assistant's prompt equals origin/main's, character for character", async () => {
+  it("no facts: the assistant's prompt matches the full guide character for character", async () => {
     await newChat();
     const t = await turn("Hello");
     expect(t.job.system).toBe(UNCHANGED);
@@ -136,7 +138,7 @@ describe("with nothing kept, nothing is different", () => {
     await a.end();
     const run = runInChat("ana", { task: { id: "t1", name: "Weekly" }, prompt: "I always post at noon. Do the weekly thing", preface: "", fresh: true, route: routeOf("ana", false)!, url: "http://localhost/api/mcp" });
     const job = await claim();
-    expect(job.system).toBe(SYSTEM + (guide ? `\n\n${guide}` : ""));
+    expect(job.system).toBe(BASE_GUIDE);
     expect(await tool(`Bearer ${job.mcp.token}`, "remember", { quote: "I always post at noon" })).toEqual({ error: true, text: "Only the assistant keeps things, from what the person says to it in a chat." });
     await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Done." }, { authorization: `Bearer ${mac.token}` }) });
     await run;
