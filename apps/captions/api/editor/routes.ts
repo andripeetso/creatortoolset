@@ -3163,6 +3163,9 @@ editorApp.post("/:id/branch", async (c) => {
     const other = readEdit(targetEditRaw);
     const otherRole = await editRole(r.user, other);
     if (!other || !otherRole || !(await seesEdit(r.user, other))) return notFound(c);
+    if (other.workspaceId !== r.e.workspaceId || (other.projectId ?? "") !== (r.e.projectId ?? "")) {
+      return bad("Target edit must be in the same workspace");
+    }
     const { perms } = await editWorkspacePerms(r.user, other);
     const userObj = safeUser(c.get("user"));
     if (!mayUse(userObj, "editor", perms)) return c.json(TOOL_OFF, 403);
@@ -3171,29 +3174,28 @@ editorApp.post("/:id/branch", async (c) => {
   }
 
   const targetVersionRaw = typeof b.target_version === "string" ? b.target_version.trim() : "";
-  let targetVersion = targetVersionRaw;
-  if (targetVersion) {
-    if (!DRAFT.test(targetVersion)) return bad(`Invalid target_version: ${targetVersion}`);
-  } else if (createdNewEdit) {
-    targetVersion = "v1";
-  } else {
-    const existing = new Set(draftNames(targetEdit.id));
-    let nextS = "";
-    for (let n = 1; n <= 99; n++) {
-      const candidate = `s${n}`;
-      if (!existing.has(candidate)) {
-        nextS = candidate;
-        break;
-      }
-    }
-    if (!nextS) return bad("All s1..s99 branch slots are used; specify target_version explicitly.");
-    targetVersion = nextS;
-  }
+  if (targetVersionRaw && !DRAFT.test(targetVersionRaw)) return bad(`Invalid target_version: ${targetVersionRaw}`);
 
   const render = b.render === true;
   const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : undefined;
 
   return serialFor(targetEdit.id, async () => {
+    let targetVersion = targetVersionRaw;
+    if (!targetVersion) {
+      if (createdNewEdit) {
+        targetVersion = "v1";
+      } else {
+        const existing = new Set(draftNames(targetEdit.id));
+        for (let n = 1; n <= 99; n++) {
+          const candidate = `s${n}`;
+          if (!existing.has(candidate)) {
+            targetVersion = candidate;
+            break;
+          }
+        }
+        if (!targetVersion) return bad("All s1..s99 branch slots are used; specify target_version explicitly.");
+      }
+    }
     const prev = readDraft(targetEdit.id, targetVersion);
     const by = viaTool(c) ? AI_NOTE : HAND_NOTE;
     const note = `${by} branched from ${r.e.id === targetEdit.id ? fromVersion : `${r.e.id}:${fromVersion}`} (${branched.summary})`;
@@ -3375,6 +3377,10 @@ editorApp.post("/render-check", async (c) => {
         ...(speechSpans.length ? { speechSpans } : {}),
         ...(expectedScript ? { expectedScript, actualWords: words } : {}),
       });
+      if (serverKind() !== "mac") {
+        const { path: _path, ...safe } = result;
+        return c.json(safe);
+      }
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);

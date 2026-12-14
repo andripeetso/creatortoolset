@@ -1017,26 +1017,25 @@ describe("plug-in data and edit references", () => {
       now,
     );
 
+    const { saveFiled } = await import("./editor/store");
+    const filedTimeline = {
+      name: "Seeded Cut",
+      fps: 25,
+      width: 160,
+      height: 90,
+      sources: { ver_seed_1: { versionId: "ver_seed_1", name: "Intro Take", file: "seed.mp4", fps: 25, dur: 50, w: 160, h: 90, tc: 0 } },
+      tracks: {
+        V1: { name: "V1", items: [{ src: "ver_seed_1", in: 0, len: 50, rec: 0 }] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "A1", items: [{ src: "ver_seed_1", in: 0, len: 50, rec: 0 }] },
+        A2: { name: "A2", items: [] },
+        A3: { name: "A3", items: [] },
+      },
+      markers: [],
+    };
     const edit = await createEdit("owner", { name: "Seeded Cut", sources: ["ver_seed_1"], workspaceId: "owner" });
     expect(edit).not.toBeNull();
-    await saveDraft(edit!.id, "v1", {
-      notes: [],
-      timeline: {
-        name: "Seeded Cut",
-        fps: 25,
-        width: 160,
-        height: 90,
-        sources: { ver_seed_1: { versionId: "ver_seed_1", name: "Intro Take", file: "seed.mp4", fps: 25, dur: 50, w: 160, h: 90, tc: 0 } },
-        tracks: {
-          V1: { name: "V1", items: [{ src: "ver_seed_1", in: 0, len: 50, rec: 0 }] },
-          V2: { name: "V2", items: [] },
-          A1: { name: "A1", items: [{ src: "ver_seed_1", in: 0, len: 50, rec: 0 }] },
-          A2: { name: "A2", items: [] },
-          A3: { name: "A3", items: [] },
-        },
-        markers: [],
-      },
-    });
+    await saveDraft(edit!.id, "v1", { notes: [], timeline: filedTimeline });
 
     const mp4 = path.join(dataDir, "seeded-render.mp4");
     expect(h264(mp4).status).toBe(0);
@@ -1054,6 +1053,19 @@ describe("plug-in data and edit references", () => {
       },
     );
     expect(added).not.toBeNull();
+    await saveFiled(edit!.id, added!.meta.id, added!.n, { variant: "v1", timeline: filedTimeline });
+
+    // Edit the live draft AFTER filing: opening Review v1 must STILL seed from the immutable filed snapshot
+    await saveDraft(edit!.id, "v1", {
+      notes: ["trimmed later"],
+      timeline: {
+        ...filedTimeline,
+        tracks: {
+          ...filedTimeline.tracks,
+          A1: { name: "A1", items: [{ src: "ver_seed_1", in: 25, len: 25, rec: 0 }] },
+        },
+      },
+    });
 
     const res = await app.request(`/assets/${added!.meta.id}/v/${added!.n}/captions`, { method: "POST" });
     expect(res.status).toBe(200);
@@ -1072,6 +1084,25 @@ describe("plug-in data and edit references", () => {
     const proj = (await projRes.json()) as { clips: Array<{ words?: Array<{ text: string }>; cues?: Array<{ words: Array<{ text: string }> }> }> };
     expect(proj.clips[0]?.words?.map((w) => w.text)).toEqual(["Hello", "world", "from", "editor"]);
     expect(proj.clips[0]?.cues?.length).toBeGreaterThan(0);
+
+    // If a Review version points at a draft with no matching filed snapshot, it must NOT seed stale live-draft words
+    const unfiled = await addVersion(
+      undefined,
+      {
+        owner: "owner",
+        name: "Unfiled Cut.mp4",
+        mime: "video/mp4",
+        bytes: statSync(mp4).size,
+        draft: { edit: edit!.id, name: "v1" },
+      },
+      async (dest) => {
+        writeFileSync(dest, readFileSync(mp4));
+      },
+    );
+    const unfiledRes = await app.request(`/assets/${unfiled!.meta.id}/v/${unfiled!.n}/captions`, { method: "POST" });
+    expect(unfiledRes.status).toBe(200);
+    const unfiledBody = (await unfiledRes.json()) as { projectId: string; seeded?: boolean };
+    expect(unfiledBody.seeded).toBeUndefined();
   });
 });
 

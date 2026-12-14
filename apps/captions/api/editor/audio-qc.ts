@@ -179,16 +179,12 @@ function computeSpeechVsBed(
   let speechCount = 0;
   let bedSum = 0;
   let bedCount = 0;
+  let spanIdx = 0;
   for (const s of samples) {
     const tS = windows?.length ? mapSampledTimestamp(s.t, windows) : s.t;
-    let inSpeech = false;
-    for (const [a, b] of spans) {
-      if (tS < a) break;
-      if (tS <= b) {
-        inSpeech = true;
-        break;
-      }
-    }
+    while (spanIdx < spans.length && spans[spanIdx]![1] < tS) spanIdx++;
+    const cur = spans[spanIdx];
+    const inSpeech = cur !== undefined && tS >= cur[0] && tS <= cur[1];
     if (inSpeech) {
       if (s.m > -65) {
         speechSum += 10 ** (s.m / 10);

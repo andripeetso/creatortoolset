@@ -123,15 +123,19 @@ export function compareUses(current: Usage[], previous: Usage[][]) {
   }
   return { history: previous.length ? "available" : "unverified", within: pictureUse(now), repeats };
 }
-export function filmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline) {
+function projectedWords(d: DatabaseSync, tl: Timeline) {
+  const a1Items = tl.tracks.A1?.items ?? [];
+  return timelineWords(
+    tl,
+    Object.fromEntries([...new Set(a1Items.map((i) => i.src))].map((key) => [key, wordsOf(d, tl.sources[key]?.versionId || key) ?? []])),
+  );
+}
+
+function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, words: ReturnType<typeof projectedWords>) {
   const usage = shots(d, tl, edit);
   const history = d
     .prepare("SELECT review,n,data FROM filed_shots WHERE owner=? AND workspace=? AND edit<>? ORDER BY review,n")
     .all(owner, workspace, edit);
-  const words = timelineWords(
-    tl,
-    Object.fromEntries([...new Set(tl.tracks.A1.items.map((i) => i.src))].map((key) => [key, wordsOf(d, tl.sources[key]?.versionId || key) ?? []])),
-  );
   const captions = speechPhrases(words, words.at(-1)?.end ?? 0)
     .map((p) => ({ start: p.from, end: p.to, text: p.text.replace(/\p{P}/gu, "") }))
     .filter((x) => x.text.trim());
@@ -150,6 +154,10 @@ export function filmReport(d: DatabaseSync, owner: string, workspace: string, ed
       history.map((x) => JSON.parse(String(x.data)).usage),
     ),
   };
+}
+
+export function filmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline) {
+  return buildFilmReport(d, owner, workspace, edit, tl, projectedWords(d, tl));
 }
 export function fileReport(
   d: DatabaseSync,
@@ -288,12 +296,8 @@ export function formatCreditsCsv(usage: readonly Usage[]): string {
 
 /** Builds a complete delivery bundle (`srt`, `chaptersTxt`, `creditsCsv`, and structured `report`) from a timeline. */
 export function deliveryBundle(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline) {
-  const report = filmReport(d, owner, workspace, edit, tl);
-  const a1Items = tl.tracks.A1?.items ?? [];
-  const words = timelineWords(
-    tl,
-    Object.fromEntries([...new Set(a1Items.map((i) => i.src))].map((key) => [key, wordsOf(d, tl.sources[key]?.versionId || key) ?? []])),
-  );
+  const words = projectedWords(d, tl);
+  const report = buildFilmReport(d, owner, workspace, edit, tl, words);
   const srt = srtFromTimelineWords(words);
   const chaptersTxt = formatChaptersTxt(report.chapters);
   const creditsCsv = formatCreditsCsv(report.usage);

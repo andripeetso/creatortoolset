@@ -542,6 +542,42 @@ describe("a Caption Studio project exported from the chat, with the captions bur
     expect(String(bundle.deliverables.srt?.content)).toContain("Hello world");
     expect(String(bundle.deliverables.vtt?.content)).toContain("WEBVTT");
     expect(exportPosts).toHaveLength(1);
+
+    // Pre-validation: text-only clip (0 cues) requesting ["h264", "srt"] must fail BEFORE starting any /api/exports job
+    const textOnlyProj = {
+      id: "proj-text-only",
+      name: "Title Card",
+      fps: 30,
+      clips: [
+        {
+          id: "clip-text",
+          name: "title.mp4",
+          hasOriginal: true,
+          duration: 5,
+          srcWidth: 1920,
+          srcHeight: 1080,
+          cues: [],
+          texts: [{ id: "t1", text: "Chapter 1", start: 0, end: 3, x: 0.5, y: 0.5 }],
+        },
+      ],
+    };
+    const postsBeforeFail = exportPosts.length;
+    await expect(
+      captionsTools.handlers.captions_export!(
+        { project: "proj-text-only", formats: ["h264", "srt"] },
+        {
+          ...ctx,
+          json: async <T>(url: string, method = "GET", body?: unknown): Promise<T> => {
+            if (url === "/api/exports" && method === "POST") {
+              exportPosts.push(body as Record<string, unknown>);
+              return { id: "should-not-start", kind: "burn", filename: "x.mp4", status: "queued", progress: 0 } as unknown as T;
+            }
+            return textOnlyProj as unknown as T;
+          },
+        },
+      ),
+    ).rejects.toThrow(/no caption cues to export as SRT/i);
+    expect(exportPosts).toHaveLength(postsBeforeFail);
   });
 });
 

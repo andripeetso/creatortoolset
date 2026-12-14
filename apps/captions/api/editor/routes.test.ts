@@ -1815,5 +1815,58 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(mergedBody.history).toHaveLength(3);
     expect(mergedBody.hasMore).toBe(true);
     expect(typeof mergedBody.nextCursor).toBe("string");
+
+    // 5. POST /:id/branch blocks cross-workspace target_edit and allocates distinct s1/s2 slots under parallel calls
+    const sourceTl = sampleTl(150);
+    await saveDraft(editorEdit, "v1", { timeline: sourceTl, notes: ["branch source"] });
+
+    const crossWorkspaceTarget = await json<{ id: string }>(
+      call("maker", "POST", "/api/editor/empty", { name: "Other Workspace Target", projectId: SHARED_PROJECT_ID }),
+    );
+    const crossBranch = await call("maker", "POST", `/api/editor/${editorEdit}/branch`, {
+      from_version: "v1",
+      ranges: [{ start_s: 0, end_s: 2 }],
+      target_edit: crossWorkspaceTarget.id,
+    });
+    expect(crossBranch.status).toBe(400);
+    expect((await json<{ error: string }>(crossBranch)).error).toMatch(/same workspace/i);
+
+    const [b1Res, b2Res] = await Promise.all([
+      call("maker", "POST", `/api/editor/${editorEdit}/branch`, { from_version: "v1", ranges: [{ start_s: 0, end_s: 2 }], title: "Short A" }),
+      call("maker", "POST", `/api/editor/${editorEdit}/branch`, { from_version: "v1", ranges: [{ start_s: 2, end_s: 4 }], title: "Short B" }),
+    ]);
+    expect(b1Res.status).toBe(200);
+    expect(b2Res.status).toBe(200);
+    const b1 = await json<{ draft: string }>(b1Res);
+    const b2 = await json<{ draft: string }>(b2Res);
+    expect([b1.draft, b2.draft].sort()).toEqual(["s1", "s2"]);
+    expect(readDraft(editorEdit, "s1")).not.toBeNull();
+    expect(readDraft(editorEdit, "s2")).not.toBeNull();
+
+    // 6. On Team Server (CT_SERVER=server), POST /api/editor/render-check omits raw server disk path
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { previewFile } = await import("./preview");
+    const prevServer = process.env.CT_SERVER;
+    try {
+      const mp4 = previewFile(editorEdit, "s1");
+      mkdirSync(path.dirname(mp4), { recursive: true });
+      execFileSync(ffmpegCommand(), [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=1.5",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+        mp4,
+      ]);
+      process.env.CT_SERVER = "server";
+      const qcRes = await call("maker", "POST", "/api/editor/render-check", { edit: editorEdit, version: "s1" });
+      expect(qcRes.status).toBe(200);
+      const qcBody = await json<Record<string, unknown>>(qcRes);
+      expect(qcBody.version).toBe("s1");
+      expect(qcBody.path).toBeUndefined();
+    } finally {
+      if (prevServer === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = prevServer;
+    }
   });
 });

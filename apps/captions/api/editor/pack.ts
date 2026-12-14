@@ -18,7 +18,7 @@ import { stretchesOf } from "../library/stretches";
 import { energyFile } from "./analyze";
 import { speechPhrases, timelineWords, type SpeechPhrase, type TimelineWord } from "./rhythm";
 import type { SourceSound } from "./sound";
-import { draftNames, editDir, newestDraft, readDraft, readEdit, readStep, type EditMeta } from "./store";
+import { draftNames, editDir, newestDraft, ownerOf, readDraft, readEdit, readStep, redactLocalPaths, type EditMeta } from "./store";
 
 /**
  * Edit Workspace Pack ("load by path") + local deterministic render QC (`render_check`).
@@ -87,15 +87,24 @@ const INLINE_TIMELINE_WORDS_LIMIT = 2500;
  */
 export function packContent(pack: EditPackResult, owner: string, transcript?: string): Record<string, unknown> | null {
   const json = <T>(file: string) => JSON.parse(readFileSync(file, "utf-8")) as T;
+  const editMeta = readEdit(pack.editId);
+  const isOwner = editMeta ? ownerOf(editMeta) === owner : false;
+  const readTimelineJson = (file: string): Record<string, unknown> => {
+    const raw = json<Record<string, unknown>>(file);
+    if (raw.timeline && typeof raw.timeline === "object") {
+      return { ...raw, timeline: redactLocalPaths(raw.timeline as Timeline, isOwner) };
+    }
+    return raw;
+  };
   const { clips } = json<{ clips: PackFootageEntry[] }>(pack.files.footage);
   if (transcript) {
-    if (transcript === "timeline") return pack.files.timeline ? json<Record<string, unknown>>(pack.files.timeline) : null;
+    if (transcript === "timeline") return pack.files.timeline ? readTimelineJson(pack.files.timeline) : null;
     if (transcript === "timeline-words") return pack.files.timelineWords ? json<Record<string, unknown>>(pack.files.timelineWords) : null;
     const file = clips.find((clip) => clip.versionId === transcript)?.transcriptFile;
     return file ? json<Record<string, unknown>>(file) : null;
   }
   const { packDir: _dir, files, ...counts } = pack;
-  const timelineData = files.timeline ? json<Record<string, unknown>>(files.timeline) : undefined;
+  const timelineData = files.timeline ? readTimelineJson(files.timeline) : undefined;
   const twData = files.timelineWords ? json<PackTimelineWords>(files.timelineWords) : undefined;
   const timelineWordsPayload = twData
     ? twData.wordCount <= INLINE_TIMELINE_WORDS_LIMIT
@@ -342,15 +351,8 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
   let timelineWordsFile: string | undefined;
   let timelineWordCount: number | undefined;
   if (tl && activeVariant) {
-    const fps = tl.fps > 0 ? tl.fps : 30;
-    let maxFrame = 0;
-    for (const tr of Object.values(tl.tracks)) {
-      for (const item of tr?.items ?? []) {
-        const end = item.rec + item.len;
-        if (end > maxFrame) maxFrame = end;
-      }
-    }
-    const durationS = Math.round((maxFrame / fps) * 100) / 100;
+    const speech = timelineSpeechInfo(tl, db);
+    const durationS = Math.round(speech.durationS * 100) / 100;
     timelineFile = path.join(dir, "timeline.json");
     writeJsonSync(timelineFile, {
       editId: edit.id,
@@ -360,21 +362,15 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
       notes: activeDraft?.notes ?? [],
     });
 
-    const a1Keys = [...new Set((tl.tracks.A1?.items ?? []).map((item) => item.src))];
-    const spoken = Object.fromEntries(
-      a1Keys.map((key) => [key, wordsOf(db, tl.sources[key]?.versionId || key) ?? []]),
-    );
-    const projected = timelineWords(tl, spoken);
-    const phrases = speechPhrases(projected, durationS);
-    timelineWordCount = projected.length;
+    timelineWordCount = speech.words.length;
     timelineWordsFile = path.join(dir, "timeline-words.json");
     writeJsonSync(timelineWordsFile, {
       editId: edit.id,
       version: activeVariant,
       durationS,
-      wordCount: projected.length,
-      words: projected,
-      phrases,
+      wordCount: speech.words.length,
+      words: speech.words,
+      phrases: speech.phrases,
     } satisfies PackTimelineWords);
   }
 
@@ -509,8 +505,11 @@ export function compareScriptWords(
   };
 }
 
-/** Extracts projected timeline words and speech spans `[startS, endS]` for a timeline (for QC sensors & ducking). */
-export function timelineSpeechInfo(tl: Timeline): { words: TimelineWord[]; speechSpans: Array<[number, number]> } {
+/** Extracts projected timeline words, speech phrases, speech spans `[startS, endS]`, and duration for a timeline. */
+export function timelineSpeechInfo(
+  tl: Timeline,
+  db = libraryDb(),
+): { words: TimelineWord[]; phrases: SpeechPhrase[]; speechSpans: Array<[number, number]>; durationS: number } {
   const fps = tl.fps > 0 ? tl.fps : 30;
   let maxFrame = 0;
   for (const tr of Object.values(tl.tracks)) {
@@ -520,10 +519,9 @@ export function timelineSpeechInfo(tl: Timeline): { words: TimelineWord[]; speec
     }
   }
   const durationS = maxFrame / fps;
-  if (tl.tracks.A1?.mute) return { words: [], speechSpans: [] };
+  if (tl.tracks.A1?.mute) return { words: [], phrases: [], speechSpans: [], durationS };
   const a1Items = (tl.tracks.A1?.items ?? []).filter((item) => item.enabled !== false && item.len > 0);
-  if (!a1Items.length) return { words: [], speechSpans: [] };
-  const db = libraryDb();
+  if (!a1Items.length) return { words: [], phrases: [], speechSpans: [], durationS };
   const a1Keys = [...new Set(a1Items.map((item) => item.src))];
   const spoken = Object.fromEntries(
     a1Keys.map((key) => [key, wordsOf(db, tl.sources[key]?.versionId || key) ?? []]),
@@ -534,11 +532,11 @@ export function timelineSpeechInfo(tl: Timeline): { words: TimelineWord[]; speec
     const speechSpans: Array<[number, number]> = phrases.length
       ? phrases.map((p) => [p.from, p.to])
       : words.map((w) => [w.at, w.end]);
-    return { words, speechSpans };
+    return { words, phrases, speechSpans, durationS };
   }
   // Fallback when A1 clips have no transcript yet: use unmuted A1 clip intervals so speechVsBed still works.
   const speechSpans: Array<[number, number]> = a1Items.map((item) => [item.rec / fps, (item.rec + item.len) / fps]);
-  return { words: [], speechSpans };
+  return { words: [], phrases: [], speechSpans, durationS };
 }
 
 export interface LocalRenderCheckResult {
@@ -599,20 +597,24 @@ export async function runRenderCheck(
 
   const issues: string[] = [];
   if (!video.ok) issues.push(video.why);
-  if (anomalies && !anomalies.unchecked) {
-    if (anomalies.blackFrames.length) {
-      const sample = anomalies.blackFrames
-        .slice(0, 4)
-        .map((s) => `${s.startS}s–${s.endS}s (${s.durationS}s)`)
-        .join(", ");
-      issues.push(`Black segment(s) detected: ${sample}. Inspect these timestamps before filing.`);
-    }
-    if (anomalies.frozenFrames.length) {
-      const sample = anomalies.frozenFrames
-        .slice(0, 4)
-        .map((s) => `${s.startS}s–${s.endS}s (${s.durationS}s)`)
-        .join(", ");
-      issues.push(`Frozen frame segment(s) detected: ${sample}. Inspect if unintended.`);
+  if (p.vcodec) {
+    if (!anomalies || anomalies.unchecked) {
+      issues.push("Black/freeze check could not finish. Inspect the render before delivery.");
+    } else {
+      if (anomalies.blackFrames.length) {
+        const sample = anomalies.blackFrames
+          .slice(0, 4)
+          .map((s) => `${s.startS}s–${s.endS}s (${s.durationS}s)`)
+          .join(", ");
+        issues.push(`Black segment(s) detected: ${sample}. Inspect these timestamps before filing.`);
+      }
+      if (anomalies.frozenFrames.length) {
+        const sample = anomalies.frozenFrames
+          .slice(0, 4)
+          .map((s) => `${s.startS}s–${s.endS}s (${s.durationS}s)`)
+          .join(", ");
+        issues.push(`Frozen frame segment(s) detected: ${sample}. Inspect if unintended.`);
+      }
     }
   }
   if (audio && !audio.unchecked && audio.issues.length) {

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { alignedWords } from "./voice-alignment";
+import { alignedWords, remapDisplayWords } from "./voice-alignment";
 import { sentencesOf } from "./analyze";
 
 function timed(text: string, gapBefore = Infinity) {
@@ -27,4 +27,29 @@ it("honours a real pause without a written space and keeps surrogate pairs toget
   const words = timed("A🎬B", 2);
   expect(words.map(w => w.w)).toEqual(["A🎬", "B"]);
   expect(words[1]?.s).toBe(2.2);
+});
+
+it("remapDisplayWords aligns anchors even when total token counts tie and never crosses the next anchor", () => {
+  // Equal length (4 vs 4), but word 1 split into 2 ("en vidia") and words 3+4 merged ("in1994")
+  const spoken = [
+    { w: "en", s: 0.0, e: 0.2 },
+    { w: "vidia", s: 0.2, e: 0.5 },
+    { w: "launched", s: 0.5, e: 0.9 },
+    { w: "in1994", s: 0.9, e: 1.5 },
+  ];
+  const remapped = remapDisplayWords(spoken, "NVIDIA launched in 1994");
+  expect(remapped.map((w) => w.w)).toEqual(["NVIDIA", "launched", "in", "1994"]);
+  // "launched" keeps its exact anchor timestamp [0.5, 0.9] rather than shifting onto "vidia"
+  expect(remapped[1]).toEqual({ w: "launched", s: 0.5, e: 0.9 });
+  expect(remapped[0]).toEqual({ w: "NVIDIA", s: 0.0, e: 0.5 });
+
+  // Inserted display token between two touching spoken words stays monotonic and never passes the next anchor
+  const touching = [
+    { w: "hello", s: 0.0, e: 0.5 },
+    { w: "world", s: 0.5, e: 1.0 },
+  ];
+  const inserted = remapDisplayWords(touching, "hello — world");
+  expect(inserted.map((w) => w.w)).toEqual(["hello", "—", "world"]);
+  expect(inserted[1]!.s).toBeGreaterThanOrEqual(inserted[0]!.e);
+  expect(inserted[1]!.e).toBeLessThanOrEqual(inserted[2]!.s);
 });

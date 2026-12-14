@@ -92,7 +92,19 @@ describe("Edit Workspace Pack (load by path)", () => {
         fps: 30,
         width: 1080,
         height: 1920,
-        sources: { v1_src: { name: "clip1.mp4", versionId: "v1_src", fps: 30, tc: 0, dur: 375, w: 1080, h: 1920 } },
+        sources: {
+          v1_src: {
+            name: "clip1.mp4",
+            versionId: "v1_src",
+            localPath: "/Users/alex/private/clip1.mp4",
+            file_path: "/tmp/cache/clip1.mp4",
+            fps: 30,
+            tc: 0,
+            dur: 375,
+            w: 1080,
+            h: 1920,
+          } as unknown as import("../../contracts/editor").TimelineSource,
+        },
         tracks: {
           V1: { name: "Speaker", items: [{ src: "v1_src", rec: 0, len: 60, in: 0 }] },
           V2: { name: "B-roll", items: [] },
@@ -120,9 +132,27 @@ describe("Edit Workspace Pack (load by path)", () => {
     expect(twJson.wordCount).toBe(2);
     expect(twJson.words.map((w) => w.w)).toEqual(["Hello", "world"]);
 
-    const remote = packContent(withDraft!, "alex") as { timeline?: { version: string }; timelineWords?: { wordCount: number } };
-    expect(remote.timeline?.version).toBe("v1");
-    expect(remote.timelineWords?.wordCount).toBe(2);
+    const remoteOwner = packContent(withDraft!, "alex") as {
+      timeline?: { version: string; timeline: { sources: Record<string, Record<string, unknown>> } };
+      timelineWords?: { wordCount: number };
+    };
+    expect(remoteOwner.timeline?.version).toBe("v1");
+    expect(remoteOwner.timeline?.timeline.sources.v1_src?.localPath).toBe("/Users/alex/private/clip1.mp4");
+    expect(remoteOwner.timeline?.timeline.sources.v1_src?.file_path).toBeUndefined();
+    expect(remoteOwner.timelineWords?.wordCount).toBe(2);
+
+    // Non-owner teammates must never receive the owner's localPath or cache paths in inline or on-demand timeline payloads
+    const remoteTeammate = packContent(withDraft!, "teammate") as {
+      timeline?: { timeline: { sources: Record<string, Record<string, unknown>> } };
+    };
+    expect(remoteTeammate.timeline?.timeline.sources.v1_src?.localPath).toBeUndefined();
+    expect(remoteTeammate.timeline?.timeline.sources.v1_src?.file_path).toBeUndefined();
+    const onDemandTl = packContent(withDraft!, "teammate", "timeline") as {
+      timeline: { sources: Record<string, Record<string, unknown>> };
+    } | null;
+    expect(onDemandTl?.timeline.sources.v1_src?.localPath).toBeUndefined();
+    expect(onDemandTl?.timeline.sources.v1_src?.file_path).toBeUndefined();
+
     const onDemandWords = packContent(withDraft!, "alex", "timeline-words") as { wordCount: number } | null;
     expect(onDemandWords?.wordCount).toBe(2);
   });

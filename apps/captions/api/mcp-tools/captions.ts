@@ -449,10 +449,16 @@ export const captionsTools: ToolModule = {
         throw new ToolError(`“${clip.name}” has no captions yet, so there is nothing to export. They are made on the project's page (Transcribe).`);
       }
       const gone = new ToolError(`The video “${clip.name}” is no longer on the server, so it cannot be exported. On the project's page the video can be added again.`);
+      const subtitleFmt = requested.find((f) => f === "srt" || f === "vtt");
+      if (subtitleFmt && !d.cues.length) {
+        throw new ToolError(`“${clip.name}” has no caption cues to export as ${subtitleFmt.toUpperCase()}.`);
+      }
+      if (clip.hasOriginal === false && requested.some((f) => f !== "srt" && f !== "vtt" && f !== "prores_alpha")) {
+        throw gone;
+      }
 
       const produceOne = async (fmt: ExportFormat): Promise<Args> => {
         if (fmt === "srt" || fmt === "vtt") {
-          if (!d.cues.length) throw new ToolError(`“${clip.name}” has no caption cues to export as ${fmt.toUpperCase()}.`);
           const content = fmt === "srt" ? buildSrt(d.cues, d.style) : buildVtt(d.cues, d.style);
           return {
             format: fmt,
@@ -462,7 +468,6 @@ export const captionsTools: ToolModule = {
           };
         }
         if (fmt === "clean") {
-          if (clip.hasOriginal === false) throw gone;
           return {
             format: "clean",
             file: clip.name,
@@ -470,7 +475,6 @@ export const captionsTools: ToolModule = {
           };
         }
         const isAlpha = fmt === "prores_alpha";
-        if (!isAlpha && clip.hasOriginal === false) throw gone;
         // the request the page's Export dialog sends (src/components/ExportDialog.tsx exportOne), with the frames drawn
         // by the server: the page's default engine measures each line in the browser, which a tool cannot
         const job = await ctx.json<Export>("/api/exports", "POST", {

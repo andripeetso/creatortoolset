@@ -2791,14 +2791,21 @@ reviewApp.post("/assets/:id/v/:n/captions", async (c) => {
       let initialData: { words: unknown[]; originalWords: unknown[]; cues: unknown[] } | undefined;
       if (version.draft) {
         try {
-          const [{ readDraft }, { timelineSpeechInfo }, { cuesFromTimelineWords }] = await Promise.all([
+          const [{ filedAs, readDraft, readFiled }, { timelineSpeechInfo }, { cuesFromTimelineWords }] = await Promise.all([
             import("./editor/store"),
             import("./editor/pack"),
             import("./editor/captions"),
           ]);
-          const draft = readDraft(version.draft.edit, version.draft.name);
-          if (draft?.timeline) {
-            const { words } = timelineSpeechInfo(draft.timeline);
+          let tl = readFiled(version.draft.edit, id, n)?.timeline;
+          if (!tl) {
+            const draft = readDraft(version.draft.edit, version.draft.name);
+            const match = draft?.timeline ? filedAs(version.draft.edit, version.draft.name, draft.timeline) : null;
+            if (draft?.timeline && match && match.assetId === id && match.n === n) {
+              tl = draft.timeline;
+            }
+          }
+          if (tl) {
+            const { words } = timelineSpeechInfo(tl);
             if (words.length) {
               const built = cuesFromTimelineWords(words);
               if (built.cues.length) {

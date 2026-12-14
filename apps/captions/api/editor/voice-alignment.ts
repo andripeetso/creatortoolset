@@ -55,9 +55,6 @@ const normToken = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 export function remapDisplayWords(aligned: TimedWord[], displayText: string): TimedWord[] {
   const displayTokens = displayText.trim().split(/\s+/).filter(Boolean);
   if (!aligned.length || !displayTokens.length) return aligned;
-  if (displayTokens.length === aligned.length) {
-    return aligned.map((w, i) => ({ ...w, w: displayTokens[i]! }));
-  }
 
   const dNorm = displayTokens.map(normToken);
   const aNorm = aligned.map((w) => normToken(w.w));
@@ -95,10 +92,12 @@ export function remapDisplayWords(aligned: TimedWord[], displayText: string): Ti
   }
 
   const out: TimedWord[] = [];
-  const distribute = (dStart: number, dEnd: number, spanStart: number, spanEnd: number) => {
+  const distribute = (dStart: number, dEnd: number, spanStart: number, spanEnd: number, maxEnd?: number) => {
     const count = dEnd - dStart;
     if (count <= 0) return;
-    const safeEnd = Math.max(spanEnd, spanStart + 0.02 * count);
+    const start = maxEnd !== undefined ? Math.min(spanStart, maxEnd) : spanStart;
+    const desiredEnd = Math.max(spanEnd, start + 0.02 * count);
+    const safeEnd = maxEnd !== undefined ? Math.min(maxEnd, desiredEnd) : desiredEnd;
     const weights: number[] = [];
     let total = 0;
     for (let k = dStart; k < dEnd; k++) {
@@ -106,10 +105,10 @@ export function remapDisplayWords(aligned: TimedWord[], displayText: string): Ti
       weights.push(wt);
       total += wt;
     }
-    let at = spanStart;
+    let at = start;
     for (let idx = 0; idx < count; idx++) {
       const s = at;
-      const e = idx === count - 1 ? safeEnd : Math.min(safeEnd, s + ((safeEnd - spanStart) * weights[idx]!) / total);
+      const e = idx === count - 1 ? safeEnd : Math.min(safeEnd, s + ((safeEnd - start) * weights[idx]!) / total);
       at = e;
       out.push({ w: displayTokens[dStart + idx]!, s, e });
     }
@@ -121,7 +120,7 @@ export function remapDisplayWords(aligned: TimedWord[], displayText: string): Ti
     if (di > prevD) {
       const spanStart = prevA < ai ? aligned[prevA]!.s : (out.at(-1)?.e ?? aligned[ai]!.s);
       const spanEnd = prevA < ai ? aligned[ai - 1]!.e : aligned[ai]!.s;
-      distribute(prevD, di, spanStart, spanEnd);
+      distribute(prevD, di, spanStart, spanEnd, aligned[ai]!.s);
     }
     out.push({ ...aligned[ai]!, w: displayTokens[di]! });
     prevD = di + 1;
