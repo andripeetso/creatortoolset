@@ -27,6 +27,7 @@ func titleBarScript(fullScreen: Bool) -> String {
 final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     private var lastMouseDown: NSEvent?
     private var observers: [NSObjectProtocol] = []
+    private var themeWatch: NSKeyValueObservation?
     /// This window's own key to the loopback media server (LocalMediaServer.swift) and its base URL there.
     private let localToken = LocalMediaServer.randomToken()
     private var localHttp: String?
@@ -416,15 +417,15 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         super.viewDidMoveToWindow()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
+        themeWatch?.invalidate()
+        themeWatch = nil
         guard let window else { return }
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.styleMask.insert(.fullSizeContentView)
-        // the page's own colours (index.html theme-color), so the first paint doesn't shift from the system grey
-        window.backgroundColor = NSColor(name: nil) { look in
-            look.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(srgbRed: 0x0b / 255, green: 0x0b / 255, blue: 0x10 / 255, alpha: 1)
-                : NSColor(srgbRed: 0xfa / 255, green: 0xfa / 255, blue: 0xfa / 255, alpha: 1)
+        syncBackdrop()
+        themeWatch = observe(\.themeColor) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.syncBackdrop() }
         }
         placeButtons()
         // AppKit puts the buttons back where it likes after a layout, a resize or full screen.
@@ -443,6 +444,22 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
             observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { if let self { act(self) } }
             })
+        }
+    }
+
+    /// Matches the window backdrop to the page's active theme-color (index.html / share-theme.ts) so unpainted
+    /// WebKit scroll tiles never flash dark behind a Light Mode page (or light behind Dark Mode).
+    private func syncBackdrop() {
+        guard let window else { return }
+        window.backgroundColor = Self.backdropColor(themeColor: themeColor)
+    }
+
+    static func backdropColor(themeColor: NSColor?) -> NSColor {
+        if let page = themeColor?.usingColorSpace(.sRGB), page.alphaComponent > 0.5 { return page }
+        return NSColor(name: nil) { look in
+            look.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(srgbRed: 0x0b / 255, green: 0x0b / 255, blue: 0x10 / 255, alpha: 1)
+                : NSColor(srgbRed: 0xfa / 255, green: 0xfa / 255, blue: 0xfa / 255, alpha: 1)
         }
     }
 

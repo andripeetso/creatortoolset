@@ -714,3 +714,30 @@ html:not(.dark) [data-nle] ::-webkit-scrollbar-thumb { background: #3f3f46; }
 @container gallery-tile (max-width: 130px) {
   .gallery-tags { display: none; }
 }
+
+/* Placeholder tiles and loading thumbnails (ThumbImg.tsx, Gallery.tsx, ClipCards.tsx, Near.tsx):
+   a subtle GPU-composited sheen (transform only) staggered across the mosaic with --i. */
+:where(.thumb-fill) {
+  position: relative;
+  overflow: hidden;
+  background-color: rgb(var(--zinc-800) / 0.72);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .thumb-fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(105deg, transparent 22%, rgb(255 255 255 / 0.06) 50%, transparent 78%);
+    transform: translate3d(-100%, 0, 0);
+    animation: thumb-shimmer 1.9s ease-in-out infinite;
+    animation-delay: calc(var(--i, 0) * -55ms);
+  }
+  html:not(.dark) .thumb-fill::after {
+    background: linear-gradient(105deg, transparent 22%, rgb(255 255 255 / 0.55) 50%, transparent 78%);
+  }
+}
+@keyframes thumb-shimmer {
+  0% { transform: translate3d(-100%, 0, 0); }
+  100% { transform: translate3d(100%, 0, 0); }
+}

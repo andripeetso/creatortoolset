@@ -98,10 +98,14 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     static var currentGateGeneration: UInt64 { gateGenLock.withLock { gateGeneration } }
 
     /// Invalidates every `ProjectScheme`'s cached gate decisions immediately (called whenever allowed folders change or
-    /// the signed-in account switches).
+    /// the signed-in account switches) and drops WebKit's in-memory thumbnail cache so a switched account cannot read
+    /// a prior account's `ctlocal://thumb/` entry.
     static func invalidateGateCache() {
         gateGenLock.withLock { gateGeneration &+= 1 }
         LocalMediaServer.shared.invalidateCache()
+        DispatchQueue.main.async {
+            WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeMemoryCache], modifiedSince: .distantPast) {}
+        }
     }
 
     struct RefreshedGate {
@@ -279,29 +283,38 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// account known (signed out, or the server did not say), the server answers and nothing is kept.
     func thumb(_ url: URL, target: String, origin: URL, cookies: @escaping @MainActor () async -> [HTTPCookie], account: String?, task: WKURLSchemeTask) {
         nonisolated(unsafe) let task = task
+        let immutable = ThumbCache.isWebCacheImmutable(target: target, account: account)
         let file = account.map { ThumbCache.file(in: ThumbCache.dir, origin: origin, account: $0, target: target) }
-        if let file, let data = ThumbCache.read(file) { return answer(url, 200, data, task) }
-        // this Task runs on the main actor: the file is written and the answer made from a queue
+        if let file, let data = ThumbCache.read(file) { return answer(url, 200, data, immutable: immutable, task) }
         Task {
             do {
                 let (status, data, cacheControl) = try await ThumbCache.fetch(origin: origin, target: target, cookies: await cookies())
-                DispatchQueue.global(qos: .userInitiated).async {
-                    self.answer(url, status, data, task)
-                    if ThumbCache.keeps(target: target, status: status, cacheControl: cacheControl), let file {
+                let keep = ThumbCache.keeps(target: target, status: status, cacheControl: cacheControl)
+                self.answer(url, status, data, immutable: keep && immutable, task)
+                if keep, let file {
+                    DispatchQueue.global(qos: .userInitiated).async {
                         try? ThumbCache.write(data, to: file)
                         ThumbCache.pruneIfDue(ThumbCache.dir)
                     }
                 }
             } catch {
-                DispatchQueue.global(qos: .userInitiated).async { self.deliver(task, last: true) { $0.didFailWithError(error) } }
+                self.deliverAsync(task) { $0.didFailWithError(error) }
             }
         }
     }
 
-    private func answer(_ url: URL, _ status: Int, _ data: Data, _ task: WKURLSchemeTask) {
-        guard status == 200 else { return reply(task, url, status) }
-        deliver(task, last: true) { t in
-            t.didReceive(Self.response(url, 200, ["Content-Type": "image/jpeg", "Content-Length": "\(data.count)"]))
+    private func answer(_ url: URL, _ status: Int, _ data: Data, immutable: Bool, _ task: WKURLSchemeTask) {
+        guard status == 200 else {
+            deliverAsync(task) { t in
+                t.didReceive(Self.response(url, status, [:]))
+                t.didFinish()
+            }
+            return
+        }
+        var headers = ["Content-Type": "image/jpeg", "Content-Length": "\(data.count)"]
+        if immutable { headers["Cache-Control"] = "private, max-age=31536000, immutable" }
+        deliverAsync(task) { t in
+            t.didReceive(Self.response(url, 200, headers))
             t.didReceive(data)
             t.didFinish()
         }
@@ -527,6 +540,18 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
             return true
         }
         return Thread.isMainThread ? run() : DispatchQueue.main.sync(execute: run)
+    }
+
+    /// Async variant of `deliver` for single-shot responses (thumbnails): frees the worker thread immediately
+    /// instead of blocking the `ioQueue` pool on the main thread during fast scrolling.
+    private func deliverAsync(_ task: WKURLSchemeTask, _ body: @escaping @Sendable (WKURLSchemeTask) -> Void) {
+        nonisolated(unsafe) let task = task
+        DispatchQueue.main.async {
+            let key = ObjectIdentifier(task)
+            guard self.live[key] != nil else { return }
+            body(task)
+            self.live[key] = nil
+        }
     }
 
     private static func response(_ url: URL, _ status: Int, _ headers: [String: String]) -> HTTPURLResponse {

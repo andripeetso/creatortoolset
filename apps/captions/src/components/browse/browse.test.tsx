@@ -50,7 +50,7 @@ describe("FolderCard", () => {
       const el = render(<FolderCard name="Trip" to="/f" covers={[{ src }]} />);
       const img = el.querySelector("img")!;
       expect(img.src).toMatch(/^ctlocal:\/\/thumb\//);
-      expect(img.nextElementSibling?.querySelector("svg")).toBeTruthy();
+      expect(img.nextElementSibling?.className).toContain("thumb-fill");
       act(() => void img.dispatchEvent(new Event("error")));
       expect(img.getAttribute("src")).toBe(src);
       expect(img.hasAttribute("data-in")).toBe(false);

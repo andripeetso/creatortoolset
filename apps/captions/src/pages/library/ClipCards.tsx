@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { AudioLines, Clock, FileText, Image as ImageIcon, Laptop, Loader2, Square, Video } from "lucide-react";
 import { SPRITE_FRAMES, type AssetCard, type AssetKind } from "@contracts/library";
 import { ClipStage } from "@/components/LibraryProcessing";
@@ -117,7 +117,7 @@ export function RowFrame() {
   return (
     <div aria-hidden="true" className="flex flex-col gap-1.5">
       {Array.from({ length: 6 }, (_, i) => (
-        <div key={i} className="h-[58px] rounded-lg border border-zinc-800 bg-zinc-900/50" />
+        <div key={i} className={cn("h-[58px] rounded-lg border border-zinc-800/60", thumbFill)} style={{ "--i": i } as CSSProperties} />
       ))}
     </div>
   );
@@ -129,7 +129,7 @@ export function TileFrame({ columns }: { columns?: CSSProperties }) {
     <ul aria-hidden="true" className={columns ? "grid gap-3" : "grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"} style={columns}>
       {Array.from({ length: 8 }, (_, i) => (
         <li key={i} className="flex flex-col gap-1.5">
-          <div className={cn("aspect-video w-full rounded-lg ring-1 ring-zinc-500/20", thumbFill)} />
+          <div className={cn("aspect-video w-full rounded-lg ring-1 ring-zinc-500/20", thumbFill)} style={{ "--i": i } as CSSProperties} />
           <div className="h-5 w-2/3 rounded bg-zinc-800/50" />
         </li>
       ))}
@@ -158,10 +158,11 @@ const cells = new Map<string, number>();
  * but should never load a whole strip. Without an element the picture loads at once.
  */
 export function useStrip(url: string | undefined, near?: RefObject<Element | null>): number | null {
-  const [cell, setCell] = useState<number | null>(null);
+  const [cell, setCell] = useState<number | null>(() => (url ? (cells.get(url) ?? null) : null));
   useEffect(() => {
-    setCell(url ? (cells.get(url) ?? null) : null);
-    if (!url || cells.has(url)) return;
+    const known = url ? (cells.get(url) ?? null) : null;
+    setCell((prev) => (prev === known ? prev : known));
+    if (!url || known !== null) return;
     let img: HTMLImageElement | null = null;
     const load = () => {
       img = new Image();
@@ -208,7 +209,7 @@ export function Heard({ at }: { at: number }) {
 
 /** `onPlay`: a sound's click plays it in place; a double click opens it. */
 export function AssetTile({ asset: a, onOpen, onPlay, drag }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag }) {
-  const heard = useQuickPlay(a.id);
+  const heard = useQuickPlay(a.id, !!onPlay);
   const Icon = heard !== null ? Square : KIND_ICON[a.kind];
   const drop = useDropPreview(a.versionId, !a.thumbUrl);
   const transfer = cardTransferState(a);
@@ -383,9 +384,13 @@ const onColumns = (change: () => void) => {
  * Items into `cols` columns, each to the shortest so far (`tall`: an item's height for a column's width). A page that
  * comes in after places only its own items: what is shown never moves to another column.
  */
-export function intoColumns<T>(items: readonly T[], cols: number, tall: (t: T) => number): T[][] {
+export function intoColumns<T>(items: readonly T[], cols: number, tall: (t: T) => number, heights?: number[]): T[][] {
   const out = Array.from({ length: cols }, () => [] as T[]);
-  const height = Array.from({ length: cols }, () => 0);
+  const height = heights ?? Array.from({ length: cols }, () => 0);
+  if (heights) {
+    height.length = cols;
+    height.fill(0);
+  }
   for (const it of items) {
     const i = height.indexOf(Math.min(...height));
     out[i]!.push(it);
@@ -397,9 +402,52 @@ export function intoColumns<T>(items: readonly T[], cols: number, tall: (t: T) =
 /** Columns of at least `size` px across `width` (gap 12), never fewer than two: as `cardColumns` lays out the grid. */
 export const masonryColumns = (width: number, size: number) => Math.max(2, Math.floor((width + 12) / (size + 12)));
 
+const FALLBACK_PHOTO_SHAPES: readonly [number, number][] = [[3, 4], [4, 3], [4, 5], [1, 1], [3, 4], [3, 2]];
+
+/** Continues shortest-column masonry placement from `heights` with placeholder aspect ratios sampled from the tail of `assets`. */
+export function masonryTail(assets: readonly AssetCard[], heights: readonly number[], spacing: number): string[][] {
+  const cols = heights.length;
+  const height = [...heights];
+  const sample = assets.slice(-Math.max(cols, 12)).filter((a) => a.width && a.height);
+  const out = Array.from({ length: cols }, () => [] as string[]);
+  const count = Math.min(48, Math.max(cols * 2, 12));
+  for (let k = 0; k < count; k++) {
+    const ref = sample.length ? sample[k % sample.length]! : null;
+    const [w, h] = ref ? [ref.width!, ref.height!] : FALLBACK_PHOTO_SHAPES[k % FALLBACK_PHOTO_SHAPES.length]!;
+    const i = height.indexOf(Math.min(...height));
+    out[i]!.push(`${w} / ${h}`);
+    height[i]! += h / w + spacing;
+  }
+  return out;
+}
+
+const PhotoCell = memo(function PhotoCell({
+  asset: a,
+  index,
+  picked,
+  tile,
+}: {
+  asset: AssetCard;
+  index: number;
+  picked: boolean;
+  tile: (a: AssetCard, picked?: boolean) => ReactNode;
+}) {
+  return (
+    <Near index={index} fixed size={{ aspectRatio: `${a.width || 4} / ${a.height || 3}` }}>
+      {() => tile(a, picked)}
+    </Near>
+  );
+});
+
 /** Photos in their own proportions, in columns: the cards view when only images are shown (LibraryPage.tsx).
  *  `size`: the card size slider's column width (views.tsx); none, the screen width's own count. */
-export function PhotoMasonry({ assets, tile, size }: { assets: readonly AssetCard[]; tile: (a: AssetCard) => ReactNode; size?: number | null }) {
+export function PhotoMasonry({ assets, tile, size, more, picked }: {
+  assets: readonly AssetCard[];
+  tile: (a: AssetCard, picked?: boolean) => ReactNode;
+  size?: number | null;
+  more?: boolean;
+  picked?: ReadonlySet<string>;
+}) {
   const byScreen = useSyncExternalStore(onColumns, columnCount, () => 2);
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState<number | null>(null);
@@ -420,15 +468,25 @@ export function PhotoMasonry({ assets, tile, size }: { assets: readonly AssetCar
   const ratio = (a: AssetCard) => (a.height || 3) / (a.width || 4);
   const spacing = size && width ? 12 / Math.max(1, (width + 12) / cols - 12) : 0;
   const tall = (a: AssetCard) => ratio(a) + spacing;
-  const columns = sized && width === null ? [] : intoColumns(assets, cols, tall);
+  const ready = !(sized && width === null);
+  const heights: number[] = [];
+  const columns = ready ? intoColumns(assets, cols, tall, heights) : [];
+  const tail = ready && more ? masonryTail(assets, heights, spacing) : null;
   return (
     <div ref={box} className="flex items-start gap-3">
       {columns.map((c, i) => (
         <div key={i} className="flex min-w-0 flex-1 flex-col gap-3">
           {c.map((a, row) => (
-            <Near key={a.id} index={row * cols + i} fixed size={{ aspectRatio: `${a.width || 4} / ${a.height || 3}` }}>
-              {() => tile(a)}
-            </Near>
+            <PhotoCell key={a.id} asset={a} index={row * cols + i} picked={picked?.has(a.id) ?? false} tile={tile} />
+          ))}
+          {tail?.[i]?.map((aspectRatio, k) => (
+            <div
+              key={`more-${k}`}
+              aria-hidden
+              data-gallery-placeholder
+              className={cn("w-full rounded-md", thumbFill)}
+              style={{ aspectRatio, "--i": (i + k * 2) % 16 } as CSSProperties}
+            />
           ))}
         </div>
       ))}

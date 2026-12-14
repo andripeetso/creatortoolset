@@ -1,5 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { thumbFill } from "@/components/ThumbImg";
+import { startTransition, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { openingCount } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 
@@ -8,7 +7,7 @@ const onChange = new Map<Element, (entry: IntersectionObserverEntry) => void>();
 let watcher: IntersectionObserver | null = null;
 function watch(el: Element, change: (entry: IntersectionObserverEntry) => void): () => void {
   watcher ??= new IntersectionObserver((seen) => seen.forEach((s) => onChange.get(s.target)?.(s)), {
-    rootMargin: `${Math.round(window.innerHeight * 1.5)}px 0px`,
+    rootMargin: `${Math.round(window.innerHeight * 2)}px 0px`,
   });
   onChange.set(el, change);
   watcher.observe(el);
@@ -23,10 +22,10 @@ function watch(el: Element, change: (entry: IntersectionObserverEntry) => void):
   };
 }
 
-// Keep a screen of recently passed tiles mounted for a quick reversal. A long scroll releases the
-// oldest ones as it goes, even if the pointer never stops moving.
+// Keep several screens of recently passed tiles mounted so scrolling up and down never flashes
+// unloaded placeholders. A long scroll still releases the oldest ones to bound memory.
 const recent = new Map<Element, () => void>();
-const KEEP = openingCount(true);
+export const NEAR_KEEP = 600;
 
 /** Start the leading cards on the first render. The shared observer handles the rest, including a
  * restored scroll position. Fixed gallery slots always keep their shape. */
@@ -52,28 +51,30 @@ export function Near({ children, className, size, same, fixed, index }: {
         setNear(true);
       } else if (seen) {
         own.current = entry.boundingClientRect.height;
-        recent.set(el, () => setNear(false));
-        if (recent.size > KEEP) {
+        recent.set(el, () => startTransition(() => setNear(false)));
+        if (recent.size > NEAR_KEEP) {
           const [oldest, release] = recent.entries().next().value!;
           recent.delete(oldest);
           release();
         }
       } else {
-        setNear(false);
+        startTransition(() => setNear(false));
       }
     });
   }, []);
   const height = own.current || (same === "row" ? 58 : undefined);
   const tile = !near && same === "tile" && !height;
+  const baseStyle = fixed ? size : near ? undefined : height ? { height } : size;
+  const style: CSSProperties | undefined = fixed ? { ...baseStyle, contain: "layout style" } : baseStyle;
   return (
     <div
       ref={ref}
-      className={cn(className, !near && !tile && ["rounded-md", thumbFill])}
-      style={fixed ? size : near ? undefined : height ? { height } : size}
+      className={cn(className, !near && !tile && "rounded-md bg-zinc-800/70")}
+      style={style}
     >
       {near ? children() : tile ? (
         <div aria-hidden className="flex flex-col gap-1.5">
-          <div className={cn("aspect-video rounded-lg", thumbFill)} />
+          <div className="aspect-video rounded-lg bg-zinc-800/70" />
           <div className="h-5 w-2/3 rounded bg-zinc-800/50" />
         </div>
       ) : null}

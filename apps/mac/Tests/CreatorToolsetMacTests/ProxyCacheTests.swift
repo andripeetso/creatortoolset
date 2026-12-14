@@ -461,11 +461,16 @@ final class ProxyCacheTests: XCTestCase {
 final class FakeTask: NSObject, WKURLSchemeTask {
     let request: URLRequest
     var status: Int?
+    var headers: [AnyHashable: Any] = [:]
     var bytes = 0
     var finished = false
     var ended: () -> Void = {}
     init(_ url: URL) { request = URLRequest(url: url) }
-    func didReceive(_ response: URLResponse) { status = (response as? HTTPURLResponse)?.statusCode }
+    func didReceive(_ response: URLResponse) {
+        let http = response as? HTTPURLResponse
+        status = http?.statusCode
+        headers = http?.allHeaderFields ?? [:]
+    }
     func didReceive(_ data: Data) { bytes += data.count }
     func didFinish() { finished = true; ended() }
     func didFailWithError(_ error: Error) { ended() }

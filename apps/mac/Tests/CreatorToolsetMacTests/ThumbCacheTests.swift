@@ -90,5 +90,35 @@ final class ThumbCacheTests: XCTestCase {
         XCTAssertEqual(task.status, 200)
         XCTAssertEqual(task.bytes, 4)
         XCTAssertTrue(task.finished)
+        // Signed-out / unknown-account responses are never marked immutable in WebKit's memory cache.
+        XCTAssertNil(task.headers["Cache-Control"])
+    }
+
+    func testImmutableHeaderOnlyAppliesToVersionedLibraryThumbsWithKnownAccount() {
+        XCTAssertTrue(ThumbCache.isWebCacheImmutable(target: thumb, account: "tinyacrobatics"))
+        XCTAssertTrue(ThumbCache.isWebCacheImmutable(target: "/api/library/media/v1/thumb?v=9", account: "tinyacrobatics"))
+        XCTAssertFalse(ThumbCache.isWebCacheImmutable(target: thumb, account: nil))
+        XCTAssertFalse(ThumbCache.isWebCacheImmutable(target: "/api/library/media/v1/thumb", account: "tinyacrobatics"))
+        XCTAssertFalse(ThumbCache.isWebCacheImmutable(target: "/api/review/assets/a1/v/1/thumb?v=1", account: "tinyacrobatics"))
+    }
+
+    /// A freshly read cache file does not rewrite its mtime on every scroll hit, while a stale (>1h) file renews it.
+    func testReadThrottlesModificationDateWrites() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-mtime-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("a.jpg")
+        try ThumbCache.write(Data([1, 2, 3]), to: file)
+
+        let fresh = Date().addingTimeInterval(-120)
+        try FileManager.default.setAttributes([.modificationDate: fresh], ofItemAtPath: file.path)
+        XCTAssertEqual(ThumbCache.read(file), Data([1, 2, 3]))
+        let afterFresh = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        XCTAssertEqual(afterFresh.timeIntervalSince1970, fresh.timeIntervalSince1970, accuracy: 2.0)
+
+        let stale = Date().addingTimeInterval(-7200)
+        try FileManager.default.setAttributes([.modificationDate: stale], ofItemAtPath: file.path)
+        XCTAssertEqual(ThumbCache.read(file), Data([1, 2, 3]))
+        let afterStale = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        XCTAssertGreaterThan(afterStale.timeIntervalSince(stale), 3600)
     }
 }

@@ -1,19 +1,20 @@
 import { useState, type CSSProperties } from "react";
-import { Image as ImageIcon, ImageOff } from "lucide-react";
+import { ImageOff } from "lucide-react";
 import { localThumb } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 
-export const thumbFill = "bg-gradient-to-br from-zinc-800 via-zinc-900 to-zinc-800";
+export const thumbFill = "thumb-fill";
 
 function showComplete(img: HTMLImageElement | null) {
   if (img?.complete && img.naturalWidth) img.dataset.in = "";
 }
 
-/** A cached thumbnail paints immediately. Keep a quiet fill until the image is ready, including during
+/** A cached thumbnail paints immediately. Keep a quiet shimmer until the image is ready, including during
  * the fallback from a failed local read. A replacement version always starts with a fresh image. */
 export function ThumbImg({ src, className, style, dim, lazy }: { src: string; className?: string; style?: CSSProperties; dim?: boolean; lazy?: boolean }) {
   const [failed, setFailed] = useState<string>();
   const url = localThumb(src);
+  const broken = failed === src;
   return (
     <>
       <img
@@ -33,8 +34,14 @@ export function ThumbImg({ src, className, style, dim, lazy }: { src: string; cl
         style={style}
         className={cn("peer opacity-0", dim ? "data-[in]:opacity-40" : "data-[in]:opacity-100", className)}
       />
-      <span aria-hidden className={cn("pointer-events-none absolute inset-0 grid place-items-center peer-data-[in]:hidden", thumbFill)}>
-        {failed === src ? <ImageOff className="h-5 w-5 text-zinc-500" /> : <ImageIcon className="h-5 w-5 text-zinc-600" />}
+      <span
+        aria-hidden
+        className={cn(
+          "pointer-events-none absolute inset-0 grid place-items-center peer-data-[in]:hidden",
+          broken ? "bg-zinc-900" : thumbFill,
+        )}
+      >
+        {broken && <ImageOff className="h-5 w-5 text-zinc-500" />}
       </span>
     </>
   );

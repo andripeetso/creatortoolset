@@ -41,12 +41,20 @@ export async function toggleQuickPlay(a: Pick<AssetCard, "id" | "libraryId" | "v
   audio.play().catch(() => n === turn && stopQuickPlay());
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+const NOOP_SNAPSHOT = () => null;
+const subscribeQuickPlay = (l: () => void) => (listeners.add(l), () => { listeners.delete(l); });
+
 /** How far `id` has played (0 to 1) while it plays, else null; stops it when its tile goes. */
-export function useQuickPlay(id: string): number | null {
+export function useQuickPlay(id: string, enabled = true): number | null {
   const at = useSyncExternalStore(
-    (l) => (listeners.add(l), () => listeners.delete(l)),
-    () => (playing === id ? share : null),
+    enabled ? subscribeQuickPlay : NOOP_SUBSCRIBE,
+    enabled ? () => (playing === id ? share : null) : NOOP_SNAPSHOT,
+    NOOP_SNAPSHOT,
   );
-  useEffect(() => () => void (playing === id && stopQuickPlay()), [id]);
+  useEffect(() => {
+    if (!enabled) return;
+    return () => void (playing === id && stopQuickPlay());
+  }, [id, enabled]);
   return at;
 }

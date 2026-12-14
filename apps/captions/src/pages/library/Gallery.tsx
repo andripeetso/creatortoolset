@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Square } from "lucide-react";
 import { failedWords, LIBRARY_WORDS, type AssetCard } from "@contracts/library";
 import { useDropPreview } from "@/lib/drop-thumbs";
@@ -21,16 +21,21 @@ export const wideShape = (aspect: number) => aspect > 1.1;
 const wide = (a: AssetCard, aspect?: number) =>
   a.width && a.height ? wideShape(a.width / a.height) : aspect !== undefined ? wideShape(aspect) : false;
 
-function GalleryCell({ asset: a, index, tile }: { asset: AssetCard; index: number; tile: (a: AssetCard, ownShape: boolean) => ReactNode }) {
+const GalleryCell = memo(function GalleryCell({ asset: a, index, picked, tile }: {
+  asset: AssetCard;
+  index: number;
+  picked: boolean;
+  tile: (a: AssetCard, ownShape: boolean, picked?: boolean) => ReactNode;
+}) {
   const drop = useDropPreview(a.versionId, !(a.width && a.height));
   const isWide = wide(a, drop?.aspect);
   return (
     // the tile's own shape (GalleryTile): a place not drawn yet is exactly as big as the tile it stands for
     <Near fixed index={index} className={cn("min-w-0", isWide && "col-span-2")} size={{ aspectRatio: isWide ? "3 / 2" : "3 / 4" }}>
-      {() => tile(a, false)}
+      {() => tile(a, false, picked)}
     </Near>
   );
-}
+});
 
 const galleryColumns = (size?: number | null) => ({
   className: cn("grid grid-flow-row-dense gap-2", !size && "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]"),
@@ -42,39 +47,79 @@ export function GalleryFrame({ size }: { size?: number | null }) {
   const columns = galleryColumns(size);
   return (
     <div aria-hidden className={cn(columns.className, "max-h-dvh overflow-hidden")} style={columns.style}>
-      {Array.from({ length: 96 }, (_, i) => (
-        <div key={i} className={cn("aspect-[3/4] rounded-md", thumbFill)} />
-      ))}
+      {Array.from({ length: 64 }, (_, i) => {
+        const isWide = i % 7 === 2 || i % 7 === 5;
+        return (
+          <div
+            key={i}
+            data-gallery-placeholder
+            className={cn("rounded-md", isWide ? "col-span-2 aspect-[3/2]" : "aspect-[3/4]", thumbFill)}
+            style={{ "--i": i % 16 } as CSSProperties}
+          />
+        );
+      })}
     </div>
+  );
+}
+
+/** Tail placeholders rendered directly inside the gallery grid so they fill the last partial row and match the mosaic's proportions. */
+function GalleryTail({ assets, allWide }: { assets: readonly AssetCard[]; allWide: boolean }) {
+  const sample = assets.slice(-24);
+  const count = allWide ? 16 : 32;
+  return (
+    <>
+      {Array.from({ length: count }, (_, i) => {
+        const isWide = allWide || (sample.length > 0 && wide(sample[i % sample.length]!));
+        return (
+          <div
+            key={`more-${i}`}
+            aria-hidden
+            data-gallery-placeholder
+            className={cn("min-w-0 rounded-md", isWide ? "col-span-2 aspect-[3/2]" : "aspect-[3/4]", thumbFill)}
+            style={{ "--i": i % 16 } as CSSProperties}
+          />
+        );
+      })}
+    </>
   );
 }
 
 /** `size`: the folders view's card size (views.tsx); a tall clip here is about half a card. */
 /** `lead`: files going in, sized like the clips (./ImportProgress.tsx). */
-export function GalleryGrid({ assets, size, tile, lead }: { assets: readonly AssetCard[]; size?: number | null; tile: (a: AssetCard, ownShape: boolean) => ReactNode; lead?: ReactNode }) {
+export function GalleryGrid({ assets, size, tile, lead, more, picked }: {
+  assets: readonly AssetCard[];
+  size?: number | null;
+  tile: (a: AssetCard, ownShape: boolean, picked?: boolean) => ReactNode;
+  lead?: ReactNode;
+  more?: boolean;
+  picked?: ReadonlySet<string>;
+}) {
   const photos = assets.length > 0 && assets.every((a) => a.kind === "image");
+  const allWide = !lead && !photos && assets.length > 0 && assets.every((a) => wide(a));
   // Landscape clips span two tracks. Fit whole pairs so a narrow gallery never leaves an empty strip on the right.
   const columns = galleryColumns(size);
-  if (!lead && !photos && assets.length > 0 && assets.every((a) => wide(a))) {
+  if (allWide) {
     const track = `minmax(min(${size ? Math.round(size * 0.45) : 170}px, calc(50% - 4px)), 1fr)`;
     columns.style = { gridTemplateColumns: `repeat(auto-fill, ${track} ${track})` };
   }
+  const photoTile = useCallback((a: AssetCard, isPicked?: boolean) => tile(a, true, isPicked), [tile]);
   return (
     <>
       {(!photos || lead) && (
         <div {...columns}>
           {lead}
-          {!photos && assets.map((a, i) => <GalleryCell key={a.id} asset={a} index={i} tile={tile} />)}
+          {!photos && assets.map((a, i) => <GalleryCell key={a.id} asset={a} index={i} picked={picked?.has(a.id) ?? false} tile={tile} />)}
+          {!photos && more && <GalleryTail assets={assets} allWide={allWide} />}
         </div>
       )}
-      {photos && <PhotoMasonry assets={assets} size={size ? Math.round(size * 0.45) : null} tile={(a) => tile(a, true)} />}
+      {photos && <PhotoMasonry assets={assets} size={size ? Math.round(size * 0.45) : null} more={more} picked={picked} tile={photoTile} />}
     </>
   );
 }
 
 /** `onPlay`: a sound's click plays it in place, a double click opens it (AssetTile), and its name always shows (nothing else tells sounds apart). */
 export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag; ownShape: boolean }) {
-  const heard = useQuickPlay(a.id);
+  const heard = useQuickPlay(a.id, !!onPlay);
   const Icon = heard !== null ? Square : KIND_ICON[a.kind];
   const drop = useDropPreview(a.versionId, !a.thumbUrl || !(a.width && a.height));
   const isWide = wide(a, drop?.aspect);

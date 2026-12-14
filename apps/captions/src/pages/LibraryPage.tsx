@@ -1,4 +1,4 @@
-import { startTransition, useEffect, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, Folder, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
@@ -991,9 +991,12 @@ export default function LibraryPage() {
     landing.current = true;
     target.onOpen();
   });
-  // a library clip can be dragged onto a folder (not from the Trash, not a plug-in source's item)
+  // a library clip can be picked, dragged onto a folder, or quick-played (not plug-in source items)
+  const canPick = (a: AssetCard) => !a.id.startsWith("ext_");
+  const canDrag = (a: AssetCard) => !trash && !readOnly && canPick(a);
+  const canPlay = (a: AssetCard) => a.kind === "audio" && !a.review && canPick(a);
   const dragOf = (a: AssetCard) =>
-    trash || readOnly || a.id.startsWith("ext_")
+    !canDrag(a)
       ? undefined
       : {
           draggable: true,
@@ -1007,7 +1010,7 @@ export default function LibraryPage() {
         };
 
   // several clips picked (./library/Selection.tsx): in this view only; a plug-in source's items are not picked
-  const pickable = shown.filter((a) => !a.id.startsWith("ext_"));
+  const pickable = shown.filter(canPick);
   const picks = usePicks(`${viewKey}|${words}`, pickable.map((a) => a.id));
   const pickedCards = pickable.filter((a) => picks.picked.has(a.id));
   /** what a clip's menu or drag acts on: every picked clip when it is one of them */
@@ -1132,7 +1135,7 @@ export default function LibraryPage() {
   // whether the server plays this library's files (Upload none: only a computer's copy plays), for the clip window and a sound's tile
   const serverHas = serverKind === "mac" || !library || !hostsNone(library.settings.upload);
   // a sound plays in place on a click (quick-play.ts); a plug-in source's item has no file here to play (openClip)
-  const playOf = (a: AssetCard) => (a.kind === "audio" && !a.review && !a.id.startsWith("ext_") ? () => void toggleQuickPlay(a, serverHas) : undefined);
+  const playOf = (a: AssetCard) => (canPlay(a) ? () => void toggleQuickPlay(a, serverHas) : undefined);
   const destinations = moveOptions(browsable, into);
   const menuFor = (id: string) => {
     const a = pickable.find((a) => a.id === id);
@@ -1169,7 +1172,7 @@ export default function LibraryPage() {
       />
     );
   };
-  const pickOf = (a: AssetCard) => (a.id.startsWith("ext_") ? undefined : (range: boolean) => picks.pick(a.id, range));
+  const pickOf = (a: AssetCard) => (canPick(a) ? (range: boolean) => picks.pick(a.id, range) : undefined);
 
   // the Upload button's handler: the page's button, its right-click menu and the first screen's second way all call it
   const chooseFiles = () => picker.current?.click();
@@ -1274,6 +1277,25 @@ export default function LibraryPage() {
     <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
       <AssetTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} />
     </ClipPick>
+  );
+  const galleryHandlers = useRef({ openClip, playOf, dragOf, pickOf, canPick, canDrag, canPlay });
+  galleryHandlers.current = { openClip, playOf, dragOf, pickOf, canPick, canDrag, canPlay };
+  const galleryTile = useCallback(
+    (a: AssetCard, ownShape: boolean, isPicked = false) => {
+      const h = galleryHandlers.current;
+      return (
+        <ClipPick key={a.id} id={a.id} picked={isPicked} onPick={h.canPick(a) ? (range) => galleryHandlers.current.pickOf(a)?.(range) : undefined}>
+          <GalleryTile
+            asset={a}
+            onOpen={() => galleryHandlers.current.openClip(a)}
+            onPlay={h.canPlay(a) ? () => galleryHandlers.current.playOf(a)?.() : undefined}
+            drag={h.canDrag(a) ? { draggable: true, onDragStart: (e) => galleryHandlers.current.dragOf(a)?.onDragStart(e) } : undefined}
+            ownShape={ownShape}
+          />
+        </ClipPick>
+      );
+    },
+    [trash, readOnly],
   );
 
   const frame = view === "list" ? <RowFrame /> : view === "gallery" ? <GalleryFrame size={cardSize} /> : <TileFrame columns={columns} />;
@@ -1604,11 +1626,9 @@ export default function LibraryPage() {
                         assets={shown}
                         lead={placeholders}
                         size={cardSize}
-                        tile={(a, ownShape) => (
-                          <ClipPick key={a.id} id={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)}>
-                            <GalleryTile asset={a} onOpen={() => openClip(a)} onPlay={playOf(a)} drag={dragOf(a)} ownShape={ownShape} />
-                          </ClipPick>
-                        )}
+                        more={!!next && watchesEnd()}
+                        picked={picks.picked}
+                        tile={galleryTile}
                       />
                     </div>
                   ) : (
@@ -1648,10 +1668,7 @@ export default function LibraryPage() {
 
                 {next &&
                   (watchesEnd() ? (
-                    <>
-                      <div ref={endOfList} aria-hidden className="h-px" />
-                      {view === "gallery" && <GalleryFrame size={cardSize} />}
-                    </>
+                    <div ref={endOfList} aria-hidden className="h-px" />
                   ) : (
                     <Button variant="outline" className="self-center" disabled={!!extra?.refreshing} onClick={loadMore}>
                       Load more

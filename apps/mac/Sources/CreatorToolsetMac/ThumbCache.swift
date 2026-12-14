@@ -64,10 +64,13 @@ enum ThumbCache {
         return dir.appendingPathComponent(SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined() + ".jpg")
     }
 
-    /// The kept bytes of a file, its use time renewed (the least recently used goes first in `prune`); nil when not kept.
+    /// The kept bytes of a file, its use time renewed at most once an hour (the least recently used goes first in `prune`); nil when not kept.
     static func read(_ file: URL) -> Data? {
         guard let data = try? Data(contentsOf: file) else { return nil }
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        if mtime == nil || Date().timeIntervalSince(mtime!) > 3600 {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+        }
         return data
     }
 
@@ -142,5 +145,11 @@ enum ThumbCache {
     /// teammate's may be hidden later by Blur faces, api/review.ts).
     static func keeps(target: String, status: Int, cacheControl: String?) -> Bool {
         status == 200 && (!target.hasPrefix("/api/review/") || cacheControl?.contains("immutable") == true)
+    }
+
+    /// Whether WebKit may hold this `ctlocal://thumb/` response in its immutable memory cache: only for a known account,
+    /// never for Review (whose path does not encode account/role), and only when versioned with `v=` (matching api/library/routes.ts).
+    static func isWebCacheImmutable(target: String, account: String?) -> Bool {
+        account != nil && !target.hasPrefix("/api/review/") && (target.contains("?v=") || target.contains("&v="))
     }
 }

@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { clearDropPreviews, setDropPreview } from "@/lib/drop-thumbs";
 import { AssetRow, AssetTile, cardTransferState, fileLine, intoColumns, masonryColumns } from "./ClipCards";
 import { GalleryGrid, GalleryTile } from "./Gallery";
+import { NEAR_KEEP } from "./Near";
 
 // A mouse across a video card's picture shows the clip there from its strip of frames; leaving shows the picture again.
 
@@ -156,7 +157,8 @@ describe("a photo with no picture", () => {
     });
     const measure = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
     try {
-      const assets = Array.from({ length: 100 }, (_, i) => ({ ...card, id: String(i), versionId: `v${i}`, thumbUrl: `/api/library/media/v${i}/thumb` }));
+      const total = NEAR_KEEP + 20;
+      const assets = Array.from({ length: total }, (_, i) => ({ ...card, id: String(i), versionId: `v${i}`, thumbUrl: `/api/library/media/v${i}/thumb` }));
       act(() => root.render(<GalleryGrid assets={assets} tile={(a) => <GalleryTile asset={a} ownShape={false} onOpen={() => {}} />} />));
       expect(measure).not.toHaveBeenCalled();
       expect(slots[0]!.querySelector("img")).toBeTruthy();
@@ -167,7 +169,11 @@ describe("a photo with no picture", () => {
       const last = slots.at(-1)!;
       const img = last.querySelector("img")!;
       img.dispatchEvent(new Event("load"));
-      pass(slots, false);
+      // A short scroll past 100 tiles keeps them mounted so scrolling back up never reloads.
+      pass(slots.slice(0, 100), false);
+      expect(slots[0]!.querySelector("img")).not.toBeNull();
+      // Scrolling past NEAR_KEEP tiles still releases the oldest ones to bound memory.
+      pass(slots.slice(100), false);
       expect(slots[0]!.querySelector("img")).toBeNull();
       pass([last], true);
       expect(last.querySelector("img")).toBe(img);
@@ -176,6 +182,31 @@ describe("a photo with no picture", () => {
       measure.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("renders animated tail placeholders directly inside the mosaic grid and photo masonry columns when more pages exist", () => {
+    const mixed: AssetCard[] = [
+      { ...card, id: "tall-1", versionId: "v1", width: 1080, height: 1920 },
+      { ...card, id: "wide-1", versionId: "v2", width: 1920, height: 1080 },
+    ];
+    act(() => root.render(<GalleryGrid assets={mixed} more tile={(a, ownShape) => <GalleryTile asset={a} ownShape={ownShape} onOpen={() => {}} />} />));
+    const grid = host.firstElementChild!;
+    const tail = [...grid.querySelectorAll("[data-gallery-placeholder]")];
+    expect(tail.length).toBeGreaterThan(0);
+    // Tail placeholders live inside the same grid as the loaded tiles and mirror both tall and wide spans.
+    expect(tail.every((el) => el.parentElement === grid && el.className.includes("thumb-fill"))).toBe(true);
+    expect(tail.some((el) => el.className.includes("col-span-2"))).toBe(true);
+    expect(tail.some((el) => el.className.includes("aspect-[3/4]"))).toBe(true);
+
+    // Photos-only view appends placeholders inside each PhotoMasonry column using real photo aspect ratios.
+    const photos: AssetCard[] = [
+      { ...photo, id: "p1", versionId: "vp1", width: 1200, height: 800, thumbUrl: "/t/p1" },
+      { ...photo, id: "p2", versionId: "vp2", width: 800, height: 1200, thumbUrl: "/t/p2" },
+    ];
+    act(() => root.render(<GalleryGrid assets={photos} more tile={(a, ownShape) => <GalleryTile asset={a} ownShape={ownShape} onOpen={() => {}} />} />));
+    const photoTail = [...host.querySelectorAll("[data-gallery-placeholder]")] as HTMLElement[];
+    expect(photoTail.length).toBeGreaterThan(0);
+    expect(photoTail.every((el) => el.className.includes("thumb-fill") && !!el.style.aspectRatio)).toBe(true);
   });
 
   it("reserves the exact gallery shape after unmounting a distant photo and on its return", () => {
