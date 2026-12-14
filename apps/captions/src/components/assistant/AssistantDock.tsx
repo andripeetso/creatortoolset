@@ -398,7 +398,9 @@ export function AssistantDock() {
     if (useChatMode.getState().bare) washTo({ bare: false });
   });
   // a new chat without a picked page has no page beside it (`bare`), until it picks one, makes something, or a link is followed
-  const wantsBare = activeDraft ? !activeDraft.pagePath : !!view && (leaving || (!view.messages.length && !view.pending));
+  // the chat a new chat's first message is on its way to is no new chat: it keeps the page it was written beside
+  const sentTo = useRef<string | undefined>(undefined);
+  const wantsBare = activeDraft ? !activeDraft.pagePath : !!view && (leaving || (view.id !== sentTo.current && !view.messages.length && !view.pending));
   const chatWas = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!currentKey) return;
@@ -1020,6 +1022,7 @@ export function AssistantDock() {
             return;
           }
           targetId = fresh.data.id;
+          sentTo.current = targetId;
           useChatDrafts.getState().removeDraft(snap.id);
           if (focused) {
             openId.current = targetId;
@@ -1028,6 +1031,7 @@ export function AssistantDock() {
             setView(fresh.data);
           }
         } else {
+          sentTo.current = targetId;
           useChatDrafts.getState().removeDraft(snap.id);
           openId.current = targetId;
           chatWas.current = targetId;
@@ -1038,6 +1042,7 @@ export function AssistantDock() {
         }
         const ok = await send({ ...it, chat: targetId });
         if (!ok) {
+          sentTo.current = undefined;
           const stillHere = !useChatDrafts.getState().activeDraftId && openId.current === targetId;
           if (stillHere) keyWas.current = `draft:${snap.id}`;
           useChatDrafts.getState().restoreDraft(snap, stillHere);

@@ -334,6 +334,9 @@ describe("chat drafts in AssistantDock", () => {
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
     await flush();
     expect(keptChatPages().get("chat-new-1")).toEqual({ path: "/workshop/sessions/reel-1", ws: "ws-b" });
+    // the page it was written beside stays beside the chat it became
+    expect(useChatMode.getState().bare).toBe(false);
+    expect(route.current).toBe("/workshop/sessions/reel-1");
   });
 
   it("auto-promotes an empty server chat to a local draft when typing in chat mode", async () => {
