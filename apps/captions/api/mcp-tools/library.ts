@@ -23,6 +23,7 @@ import { stretchesOf } from "../library/stretches";
 import { segmentsOf, wordsOf } from "../library/transcribe";
 import { inReview } from "../library/trash";
 import { asTurn } from "../library/turn";
+import { annotateLookJpeg, type CropPreviewSpec, type NormalizedCropBox } from "../library/look-overlay";
 import { pick, str, ToolError, when, type Args, type ToolContext, type ToolModule } from "./types";
 
 // The Media Library's tools for reading, inspecting, looking at, updating, filing and sharing clips. Search, the folder
@@ -278,12 +279,24 @@ export const libraryTools: ToolModule = {
     {
       name: "media_look",
       description:
-        "Visually inspect a raw Media Library video or image by version_id: returns JPEG frames directly (bounded to 768px long edge) so you can see framing, lighting, and subjects before editing. For videos, pass up to 12 timestamps in times_s (seconds) or omit to evenly sample up to 6 frames across the clip. For images, returns the still image directly.",
+        "Visually inspect a raw Media Library video or image by version_id: returns JPEG frames directly (bounded to 768px long edge) so you can see framing, lighting, and subjects before editing. For videos, pass up to 12 timestamps in times_s (seconds) or omit to evenly sample up to 6 frames across the clip. For images, returns the still image directly. Pass grid: true to overlay a subtle 0.0..1.0 coordinate ruler grid, and/or crop_preview: { aspect?, x?, y?, zoom?, mode? } to preview an exact crop window (mode 'overlay' dims outside and outlines the window; mode 'crop' returns the exact cropped pixels) along with normalized crop coordinates.",
       inputSchema: {
         type: "object",
         properties: {
           version_id: str,
           times_s: { type: "array", items: { type: "number" }, maxItems: LOOK_MAX_TIMESTAMPS, description: "Optional up to 12 timestamps in seconds (videos only)." },
+          grid: { type: "boolean", description: "Overlay a subtle normalized 0.0..1.0 coordinate grid with edge ruler ticks." },
+          crop_preview: {
+            type: "object",
+            description: "Preview an exact crop window on the returned frames.",
+            properties: {
+              aspect: { description: "Target aspect ratio e.g. '9:16', '1:1', '4:5', '16:9', or numeric ratio (default '9:16')." },
+              x: { type: "number", description: "Horizontal crop center in 0..1 (default 0.5)." },
+              y: { type: "number", description: "Vertical crop center in 0..1 (default 0.5)." },
+              zoom: { type: "number", description: "Zoom factor >= 1 inside the aspect window (default 1)." },
+              mode: { type: "string", enum: ["overlay", "crop"], description: "'overlay' (default) dims exterior + draws crop box; 'crop' outputs cropped pixels." },
+            },
+          },
         },
         required: ["version_id"],
       },
@@ -545,6 +558,24 @@ export const libraryTools: ToolModule = {
     },
     media_look: async (a, ctx) => {
       const requestedId = idOf(a.version_id, "version_id");
+      const wantGrid = a.grid === true;
+      let cropPreview: CropPreviewSpec | undefined;
+      if (a.crop_preview !== undefined && a.crop_preview !== null) {
+        if (typeof a.crop_preview !== "object" || Array.isArray(a.crop_preview)) {
+          throw new ToolError("crop_preview must be an object { aspect?, x?, y?, zoom?, mode? }.");
+        }
+        const cp = a.crop_preview as Record<string, unknown>;
+        if (cp.mode !== undefined && cp.mode !== "overlay" && cp.mode !== "crop") {
+          throw new ToolError("crop_preview.mode must be 'overlay' or 'crop'.");
+        }
+        cropPreview = {
+          ...(typeof cp.aspect === "string" || typeof cp.aspect === "number" ? { aspect: cp.aspect } : {}),
+          ...(typeof cp.x === "number" && Number.isFinite(cp.x) ? { x: cp.x } : {}),
+          ...(typeof cp.y === "number" && Number.isFinite(cp.y) ? { y: cp.y } : {}),
+          ...(typeof cp.zoom === "number" && Number.isFinite(cp.zoom) ? { zoom: cp.zoom } : {}),
+          ...(cp.mode === "overlay" || cp.mode === "crop" ? { mode: cp.mode } : {}),
+        };
+      }
       let requestedTimes: number[] | undefined;
       if (a.times_s !== undefined && a.times_s !== null) {
         if (!Array.isArray(a.times_s)) throw new ToolError("times_s must be a list of non-negative timestamps in seconds (at most 12).");
@@ -624,6 +655,7 @@ export const libraryTools: ToolModule = {
         const until = Date.now() + LOOK_BUDGET_MS;
         const frames = [];
         const images = [];
+        let cropBox: NormalizedCropBox | undefined;
         for (const at of times) {
           if (Date.now() >= until) break;
           const ref = randomUUID();
@@ -645,11 +677,13 @@ export const libraryTools: ToolModule = {
             const job = await startTask(REVIEW_FRAME, ref, ctx.user.username, ws, input);
             if (job.state === "queued" && (job.line || (await awaitTask(job.id, until - Date.now())) !== "done")) break;
             const actual = Number(await readFile(out + ".time", "utf8"));
-            const bytes = await readFile(out);
-            if (!Number.isFinite(actual) || bytes[0] !== 255 || bytes[1] !== 216) continue;
+            const rawBytes = await readFile(out);
+            if (!Number.isFinite(actual) || rawBytes[0] !== 255 || rawBytes[1] !== 216) continue;
+            const annotated = await annotateLookJpeg(rawBytes, { grid: wantGrid, cropPreview });
+            if (annotated.cropBox) cropBox ??= annotated.cropBox;
             const label = still ? row.title : row.title + " at " + actual + "s";
             frames.push({ requested_s: at, atS: actual, label });
-            images.push({ text: label, jpeg: bytes.toString("base64"), mimeType: "image/jpeg" });
+            images.push({ text: label, jpeg: annotated.jpeg.toString("base64"), mimeType: "image/jpeg" });
           } catch {
             // A missing sample is not evidence. Keep the times that did come back.
           } finally {
@@ -663,6 +697,8 @@ export const libraryTools: ToolModule = {
           ...original,
           requested_s: times,
           frames,
+          ...(wantGrid ? { grid: true } : {}),
+          ...(cropBox ? { crop_box: cropBox } : {}),
           _images: images,
           complete: frames.length === times.length,
           ...(frames.length === times.length ? {} : { note: "Missing original frames. Check that the computer and drive are connected." }),
@@ -712,6 +748,7 @@ export const libraryTools: ToolModule = {
       if (thumbFallback) notes.push("Showing thumbnail preview because the full media file is not available on this server. No requested moments were checked. Inspect the original at requested_s with FFmpeg or node film-check.mjs --frames FILE NEW_FRAME_FOLDER SECONDS ... on the computer holding it.");
 
       let failed = 0;
+      let cropBox: NormalizedCropBox | undefined;
       for (const t of times) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 500) {
@@ -721,15 +758,17 @@ export const libraryTools: ToolModule = {
         try {
           // Thumbnails are already stored upright; raw/proxy media may need library turn applied.
           const { inspectFrame } = await import("../work/tasks/review");
-          const {jpeg:buf,at} = await inspectFrame(mediaPath, {
+          const {jpeg:rawBuf,at} = await inspectFrame(mediaPath, {
             atS: isStill ? undefined : t,
             still: isStill,
             turn: thumbFallback ? 0 : turn,
             timeoutMs: Math.min(LOOK_FRAME_TIMEOUT_MS, remainingMs),
           });
+          const annotated = await annotateLookJpeg(rawBuf, { grid: wantGrid, cropPreview });
+          if (annotated.cropBox) cropBox ??= annotated.cropBox;
           const label = isStill ? (thumbFallback ? `${row.title} (thumbnail)` : `${row.title} (still image)`) : `${row.title} at ${fmtMmSs(at)} (${at.toFixed(3)}s)`;
           frames.push({ ...(isStill ? {} : { requested_s:t, atS: at }), label });
-          images.push({ text: label, jpeg: buf.toString("base64"), mimeType: "image/jpeg" });
+          images.push({ text: label, jpeg: annotated.jpeg.toString("base64"), mimeType: "image/jpeg" });
         } catch {
           failed++;
         }
@@ -747,6 +786,8 @@ export const libraryTools: ToolModule = {
         kind: row.kind,
         ...(probe ? { probe } : {}),
         frames,
+        ...(wantGrid ? { grid: true } : {}),
+        ...(cropBox ? { crop_box: cropBox } : {}),
         complete: !thumbFallback && images.length === times.length,
         requested_s: requestedTimes ?? times,
         ...(thumbFallback ? { thumbnail_only: true, ...original, requested_s: requestedTimes ?? [] } : {}),

@@ -786,3 +786,151 @@ export async function checkRender(file: string, want: RenderWant): Promise<Rende
   );
   return read ? { ok: true } : { ok: false, why: `Frame at ${clock(mid)} could not be read` };
 }
+
+export interface VideoAnomalySegment {
+  startS: number;
+  endS: number;
+  durationS: number;
+}
+
+export interface VideoAnomalyReport {
+  blackFrames: VideoAnomalySegment[];
+  frozenFrames: VideoAnomalySegment[];
+  unchecked?: boolean;
+  error?: string;
+}
+
+const round2Probe = (n: number) => Math.round(n * 100) / 100;
+
+/** Pure parser for FFmpeg `blackdetect` and `freezedetect` stderr output. */
+export function parseVideoAnomalies(
+  stderr: string,
+  opts?: { durationS?: number; freezeMinS?: number },
+): VideoAnomalyReport {
+  const blackFrames: VideoAnomalySegment[] = [];
+  const frozenFrames: VideoAnomalySegment[] = [];
+  let pendingFreezeStart: number | null = null;
+  let pendingFreezeDur: number | null = null;
+
+  for (const line of stderr.split(/\r?\n/)) {
+    const bm = /black_start:\s*([+-]?\d+(?:\.\d+)?)\s+black_end:\s*([+-]?\d+(?:\.\d+)?)\s+black_duration:\s*([+-]?\d+(?:\.\d+)?)/.exec(line);
+    if (bm) {
+      const startS = Number(bm[1]);
+      const endS = Number(bm[2]);
+      const durationS = Number(bm[3]);
+      if (Number.isFinite(startS) && Number.isFinite(endS) && Number.isFinite(durationS) && durationS > 0) {
+        blackFrames.push({ startS: round2Probe(startS), endS: round2Probe(endS), durationS: round2Probe(durationS) });
+      }
+      continue;
+    }
+
+    const fs = /freezedetect\.freeze_start:\s*([+-]?\d+(?:\.\d+)?)/.exec(line);
+    if (fs) {
+      const v = Number(fs[1]);
+      if (Number.isFinite(v)) {
+        pendingFreezeStart = v;
+        pendingFreezeDur = null;
+      }
+      continue;
+    }
+    const fd = /freezedetect\.freeze_duration:\s*([+-]?\d+(?:\.\d+)?)/.exec(line);
+    if (fd) {
+      const v = Number(fd[1]);
+      if (Number.isFinite(v)) pendingFreezeDur = v;
+      continue;
+    }
+    const fe = /freezedetect\.freeze_end:\s*([+-]?\d+(?:\.\d+)?)/.exec(line);
+    if (fe) {
+      const endS = Number(fe[1]);
+      if (Number.isFinite(endS) && pendingFreezeStart !== null) {
+        const durationS = pendingFreezeDur !== null && pendingFreezeDur > 0 ? pendingFreezeDur : Math.max(0, endS - pendingFreezeStart);
+        if (durationS > 0) {
+          frozenFrames.push({ startS: round2Probe(pendingFreezeStart), endS: round2Probe(endS), durationS: round2Probe(durationS) });
+        }
+      }
+      pendingFreezeStart = null;
+      pendingFreezeDur = null;
+    }
+  }
+
+  // Handle a freeze that ran until EOF without emitting freeze_end.
+  if (pendingFreezeStart !== null && typeof opts?.durationS === "number" && Number.isFinite(opts.durationS)) {
+    const dur = opts.durationS - pendingFreezeStart;
+    const minFreeze = opts.freezeMinS ?? 1.5;
+    if (dur >= minFreeze) {
+      frozenFrames.push({
+        startS: round2Probe(pendingFreezeStart),
+        endS: round2Probe(opts.durationS),
+        durationS: round2Probe(dur),
+      });
+    }
+  }
+
+  return { blackFrames, frozenFrames };
+}
+
+/**
+ * Runs a single fast downscaled FFmpeg `blackdetect` + `freezedetect` pass across the entire video.
+ * Never disguises errors or timeouts as a clean pass — returns `unchecked: true` with `error`.
+ */
+export async function detectVideoAnomalies(
+  file: string,
+  opts?: { durationS?: number; blackMinS?: number; freezeMinS?: number; timeoutMs?: number; signal?: AbortSignal },
+): Promise<VideoAnomalyReport> {
+  if (opts?.signal?.aborted) return { blackFrames: [], frozenFrames: [], unchecked: true, error: "Anomaly scan aborted" };
+  const blackMinS =
+    typeof opts?.blackMinS === "number" && Number.isFinite(opts.blackMinS) && opts.blackMinS > 0
+      ? Math.max(0.05, Math.min(30, opts.blackMinS))
+      : 0.25;
+  const freezeMinS =
+    typeof opts?.freezeMinS === "number" && Number.isFinite(opts.freezeMinS) && opts.freezeMinS > 0
+      ? Math.max(0.2, Math.min(60, opts.freezeMinS))
+      : 1.5;
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : 30_000;
+
+  const vf = `scale='min(320,iw)':-2,blackdetect=d=${blackMinS}:pix_th=0.08,freezedetect=n=-60dB:d=${freezeMinS}`;
+  try {
+    const lines: string[] = [];
+    let pending = "";
+    const res = await runMediaTool(
+      ["-nostdin", "-nostats", "-an", "-i", file, "-vf", vf, "-f", "null", "-"],
+      {
+        soon: true,
+        timeoutMs,
+        signal: opts?.signal,
+        maxStderrBytes: 16_000,
+        onStderrChunk: (chunk) => {
+          const combined = pending + chunk;
+          const parts = combined.split(/\r?\n/);
+          pending = parts.pop() ?? "";
+          for (const line of parts) {
+            if (line.includes("black_start:") || line.includes("freezedetect.")) lines.push(line);
+          }
+        },
+      },
+    );
+    if (pending && (pending.includes("black_start:") || pending.includes("freezedetect."))) lines.push(pending);
+    if (res.aborted) return { blackFrames: [], frozenFrames: [], unchecked: true, error: "Anomaly scan aborted" };
+    if (res.timedOut) return { blackFrames: [], frozenFrames: [], unchecked: true, error: `Anomaly scan timed out after ${timeoutMs} ms` };
+    if (res.code !== 0) {
+      const tail = res.stderr.trim().split(/\r?\n/).at(-1)?.trim();
+      return {
+        blackFrames: [],
+        frozenFrames: [],
+        unchecked: true,
+        error: tail ? `Anomaly scan failed (exit ${res.code}): ${tail}` : `Anomaly scan failed (exit ${res.code})`,
+      };
+    }
+    return parseVideoAnomalies(lines.join("\n"), { durationS: opts?.durationS, freezeMinS });
+  } catch (err) {
+    return {
+      blackFrames: [],
+      frozenFrames: [],
+      unchecked: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
-import { checkRender, isMacPlaceholderProbe, mayHaveAudio, pictureSeconds } from "./probe";
+import { checkRender, detectVideoAnomalies, isMacPlaceholderProbe, mayHaveAudio, parseVideoAnomalies, pictureSeconds } from "./probe";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "render-check-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -111,3 +111,37 @@ describe("Mac placeholder probes", () => {
     expect(mayHaveAudio(silentNoFmt)).toBe(false);
   });
 });
+
+describe("video anomaly detection (blackdetect + freezedetect)", () => {
+  it("parses blackdetect and freezedetect stderr lines including EOF freezes", () => {
+    const sample = [
+      "[blackdetect @ 0x1] black_start:1.2 black_end:1.85 black_duration:0.65",
+      "[freezedetect @ 0x2] lavfi.freezedetect.freeze_start: 3.1",
+      "[freezedetect @ 0x2] lavfi.freezedetect.freeze_duration: 2.4",
+      "[freezedetect @ 0x2] lavfi.freezedetect.freeze_end: 5.5",
+      "[freezedetect @ 0x2] lavfi.freezedetect.freeze_start: 8.0",
+    ].join("\n");
+    const rep = parseVideoAnomalies(sample, { durationS: 10, freezeMinS: 1.5 });
+    expect(rep.blackFrames).toEqual([{ startS: 1.2, endS: 1.85, durationS: 0.65 }]);
+    expect(rep.frozenFrames).toEqual([
+      { startS: 3.1, endS: 5.5, durationS: 2.4 },
+      { startS: 8, endS: 10, durationS: 2 },
+    ]);
+  });
+
+  it("detects a mid-clip black segment on a rendered video", async () => {
+    const out = path.join(dir, "anomaly-black.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=size=128x72:rate=10:duration=3",
+      "-vf", "drawbox=x=0:y=0:w=128:h=72:color=black@1:t=fill:enable='between(t,1.0,1.7)'",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", out,
+    ]);
+    const rep = await detectVideoAnomalies(out, { durationS: 3, blackMinS: 0.25, freezeMinS: 2.5 });
+    expect(rep.unchecked).toBeUndefined();
+    expect(rep.blackFrames.length).toBeGreaterThanOrEqual(1);
+    expect(rep.blackFrames[0]!.startS).toBeGreaterThanOrEqual(0.8);
+    expect(rep.blackFrames[0]!.endS).toBeLessThanOrEqual(1.9);
+  });
+});
+

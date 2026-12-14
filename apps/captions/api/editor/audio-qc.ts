@@ -16,6 +16,17 @@ export interface AudioQcIssue {
   atS?: number;
 }
 
+export interface SpeechVsBedMetrics {
+  /** Mean momentary loudness (LUFS) during active speech spans. */
+  speechLufs: number;
+  /** Mean momentary loudness (LUFS) during audible non-speech bed spans (> -65 LUFS). */
+  bedLufs: number;
+  /** `speechLufs - bedLufs` in dB (higher = clearer dialogue separation over bed). */
+  separationDb: number;
+  speechSamples: number;
+  bedSamples: number;
+}
+
 export interface AudioQcReport {
   integratedLufs: number | null;
   truePeakDbtp: number | null;
@@ -24,6 +35,8 @@ export interface AudioQcReport {
   lraLu: number | null;
   sampled: boolean;
   issues: AudioQcIssue[];
+  /** Speech vs non-speech bed loudness separation when timeline speech spans are supplied. */
+  speechVsBed?: SpeechVsBedMetrics;
   /** True when Audio QC could not run (missing file, aborted, timed out, or media-tool error). */
   unchecked?: boolean;
   /** Human-readable reason when `unchecked` is true. */
@@ -133,11 +146,73 @@ type SummarySection = "none" | "integrated" | "lra" | "true_peak" | "sample_peak
 
 interface Ebur128Accumulator {
   feedLine(line: string): void;
-  finalize(opts?: { hasAudioClips?: boolean; sampled?: boolean; windows?: AudioQcWindow[] }): AudioQcReport;
+  finalize(opts?: {
+    hasAudioClips?: boolean;
+    sampled?: boolean;
+    windows?: AudioQcWindow[];
+    speechSpans?: Array<[number, number]>;
+  }): AudioQcReport;
+}
+
+function mergeSpans(raw: Array<[number, number]>): Array<[number, number]> {
+  const valid = raw
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+    .map(([a, b]) => [Math.max(0, a), Math.max(0, b)] as [number, number])
+    .sort((x, y) => x[0] - y[0]);
+  const out: Array<[number, number]> = [];
+  for (const [a, b] of valid) {
+    const prev = out.at(-1);
+    if (prev && a <= prev[1]) prev[1] = Math.max(prev[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+function computeSpeechVsBed(
+  samples: Array<{ t: number; m: number }>,
+  rawSpans: Array<[number, number]>,
+  windows?: AudioQcWindow[],
+): SpeechVsBedMetrics | undefined {
+  const spans = mergeSpans(rawSpans);
+  if (!spans.length || !samples.length) return undefined;
+  let speechSum = 0;
+  let speechCount = 0;
+  let bedSum = 0;
+  let bedCount = 0;
+  for (const s of samples) {
+    const tS = windows?.length ? mapSampledTimestamp(s.t, windows) : s.t;
+    let inSpeech = false;
+    for (const [a, b] of spans) {
+      if (tS < a) break;
+      if (tS <= b) {
+        inSpeech = true;
+        break;
+      }
+    }
+    if (inSpeech) {
+      if (s.m > -65) {
+        speechSum += 10 ** (s.m / 10);
+        speechCount++;
+      }
+    } else if (s.m > -65) {
+      bedSum += 10 ** (s.m / 10);
+      bedCount++;
+    }
+  }
+  if (speechCount < 3 || bedCount < 3) return undefined;
+  const speechLufs = round2(10 * Math.log10(speechSum / speechCount));
+  const bedLufs = round2(10 * Math.log10(bedSum / bedCount));
+  return {
+    speechLufs,
+    bedLufs,
+    separationDb: round2(speechLufs - bedLufs),
+    speechSamples: speechCount,
+    bedSamples: bedCount,
+  };
 }
 
 /** Streaming line-by-line EBU R128 parser shared by `parseEbur128Output` and `analyzeAudioQc`. */
-function createEbur128Accumulator(): Ebur128Accumulator {
+function createEbur128Accumulator(trackMomentary = false): Ebur128Accumulator {
   let inSummary = false;
   let section: SummarySection = "none";
 
@@ -157,6 +232,7 @@ function createEbur128Accumulator(): Ebur128Accumulator {
 
   let maxFramePeak: number | null = null;
   let maxFramePeakAtS: number | undefined;
+  const momentarySamples: Array<{ t: number; m: number }> = [];
 
   // the longest stretch with no sound at all: a voice clip muted under a running picture went to Review twice unnoticed
   let quietFrom: number | null = null;
@@ -244,6 +320,7 @@ function createEbur128Accumulator(): Ebur128Accumulator {
       }
       // Ignore FFmpeg's unfilled 400 ms window / digital-silence floor (-120.7 / -172.3)
       if (Number.isFinite(mVal) && mVal > -100) {
+        if (trackMomentary && t >= 0.5) momentarySamples.push({ t, m: mVal });
         if (maxMomentaryLufs === null || mVal > maxMomentaryLufs) {
           maxMomentaryLufs = mVal;
           maxMomentaryAtS = t;
@@ -291,7 +368,12 @@ function createEbur128Accumulator(): Ebur128Accumulator {
     }
   };
 
-  const finalize = (opts?: { hasAudioClips?: boolean; sampled?: boolean; windows?: AudioQcWindow[] }): AudioQcReport => {
+  const finalize = (opts?: {
+    hasAudioClips?: boolean;
+    sampled?: boolean;
+    windows?: AudioQcWindow[];
+    speechSpans?: Array<[number, number]>;
+  }): AudioQcReport => {
     const integratedLufs = summaryI ?? lastFrameI;
     const truePeakDbtp = summaryPeak ?? lastFrameTpk;
     const lraLu = summaryLra ?? lastFrameLra;
@@ -393,6 +475,10 @@ function createEbur128Accumulator(): Ebur128Accumulator {
       });
     }
 
+    const speechVsBed = opts?.speechSpans?.length
+      ? computeSpeechVsBed(momentarySamples, opts.speechSpans, opts.windows)
+      : undefined;
+
     return {
       integratedLufs,
       truePeakDbtp,
@@ -401,6 +487,7 @@ function createEbur128Accumulator(): Ebur128Accumulator {
       lraLu,
       sampled,
       issues,
+      ...(speechVsBed ? { speechVsBed } : {}),
     };
   };
 
@@ -410,9 +497,14 @@ function createEbur128Accumulator(): Ebur128Accumulator {
 /** Pure parser for FFmpeg `ebur128=peak=true` stderr output. */
 export function parseEbur128Output(
   stderr: string,
-  opts?: { hasAudioClips?: boolean; sampled?: boolean; windows?: AudioQcWindow[] },
+  opts?: {
+    hasAudioClips?: boolean;
+    sampled?: boolean;
+    windows?: AudioQcWindow[];
+    speechSpans?: Array<[number, number]>;
+  },
 ): AudioQcReport {
-  const acc = createEbur128Accumulator();
+  const acc = createEbur128Accumulator(Boolean(opts?.speechSpans?.length));
   for (const line of stderr.split(/\r?\n/)) {
     acc.feedLine(line);
   }
@@ -426,7 +518,13 @@ export function parseEbur128Output(
  */
 export async function analyzeAudioQc(
   mp4Path: string,
-  opts?: { durationS?: number; hasAudioClips?: boolean; signal?: AbortSignal; timeoutMs?: number },
+  opts?: {
+    durationS?: number;
+    hasAudioClips?: boolean;
+    speechSpans?: Array<[number, number]>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
 ): Promise<AudioQcReport> {
   if (opts?.signal?.aborted) {
     return uncheckedReport("Audio QC aborted");
@@ -454,7 +552,7 @@ export async function analyzeAudioQc(
   }
 
   try {
-    const acc = createEbur128Accumulator();
+    const acc = createEbur128Accumulator(Boolean(opts?.speechSpans?.length));
     let pending = "";
     const res = await runMediaTool(args, {
       soon: true,
@@ -485,7 +583,12 @@ export async function analyzeAudioQc(
       const tail = res.stderr.trim().split(/\r?\n/).at(-1)?.trim();
       return uncheckedReport(tail ? `Audio QC failed (exit ${res.code}): ${tail}` : `Audio QC failed (exit ${res.code})`);
     }
-    return acc.finalize({ hasAudioClips: opts?.hasAudioClips, sampled, windows: sampled ? windows : undefined });
+    return acc.finalize({
+      hasAudioClips: opts?.hasAudioClips,
+      sampled,
+      windows: sampled ? windows : undefined,
+      speechSpans: opts?.speechSpans,
+    });
   } catch (err) {
     return uncheckedReport(err instanceof Error ? err.message : String(err));
   }

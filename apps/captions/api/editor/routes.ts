@@ -61,7 +61,7 @@ import {
 import { branchTimeline, type BranchRange, type BranchReframeMode } from "./branch";
 import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, openHandEdits, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, reviseReqPath, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput, type SymbolicReviseRequest } from "./revise";
 import { writeJsonAtomic } from "../lib/write-json";
-import { lookAt, LOOK_MAX } from "./look";
+import { lookAt, LOOK_MAX, verifiedCompositedMp4 } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
 import { soundSql } from "./sfx";
 import { BROLL_POOL_MAX, brollRows, buildBrollRanker, filterVisible, loadBrollCandidates, loadBrollQuality, rowsWorkspace } from "./broll";
@@ -75,7 +75,7 @@ import { critiqueVideoFile } from "./critique";
 import { BACKGROUND_KINDS } from "./ended";
 import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
 import { facesOf, fileInReview, keepUpright, previewFile, previewSize, rendersOf } from "./preview";
-import { buildEditPack, checkPictures, packContent, runRenderCheck } from "./pack";
+import { buildEditPack, checkPictures, packContent, runRenderCheck, timelineSpeechInfo } from "./pack";
 import { evaluateRender } from "./evaluator";
 import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
@@ -93,7 +93,7 @@ import { dismiss, finishedText, keep, propose, stillFile, videoStills } from "./
 import { buildClosedManifest, draftManifestPath, fileSymbolicReviewMap, readClosedManifest, writeClosedManifest } from "./symbolic";
 import { cancelPendingMaterialize, markRead as markFeedbackRead, stopEdit, wakeEditorWorkers } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
-import { answerComments, readComments, readMeta, setApproval } from "../review";
+import { answerComments, readComments, readMeta, setApproval, sourcePath } from "../review";
 import { inProjectOf, loadSharedWorkspaceAccess, projectOf } from "../lib/project-of";
 import { MEDIA_EXT } from "../work/tasks";
 import { sharedHere } from "../lib/workshop/workspace";
@@ -2152,9 +2152,24 @@ editorApp.get("/:id/drafts/:name/look", async (c) => {
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
   const times = (c.req.query("times") ?? "").split(",").filter((s) => s.trim()).map(Number).filter(Number.isFinite);
-  const look = await lookAt(r.e.id, name, { actor: r.user, ...(times.length ? { times } : {}) });
-  // each tile's contact sheet, in order (look.ts lays LOOK_MAX tiles to a sheet)
-  return c.json({ ...look, tiles: look.tiles.map((t, i) => ({ ...t, sheet: Math.floor(i / LOOK_MAX) + 1 })) });
+  const gridQ = (c.req.query("grid") ?? "").trim().toLowerCase();
+  const renderedQ = (c.req.query("rendered") ?? "").trim().toLowerCase();
+  const grid = gridQ === "1" || gridQ === "true";
+  const rendered = renderedQ === "1" || renderedQ === "true";
+  const fw = Number(c.req.query("frameWidth"));
+  const frameWidth = Number.isFinite(fw) && fw >= 256 ? fw : undefined;
+  const look = await lookAt(r.e.id, name, {
+    actor: r.user,
+    ...(times.length ? { times } : {}),
+    ...(grid ? { grid: true } : {}),
+    ...(rendered ? { rendered: true } : {}),
+    ...(frameWidth !== undefined ? { frameWidth } : {}),
+  });
+  // each tile's contact sheet (or 1-based frame index when `individual: true`), in order
+  return c.json({
+    ...look,
+    tiles: look.tiles.map((t, i) => ({ ...t, sheet: look.individual ? i + 1 : Math.floor(i / LOOK_MAX) + 1 })),
+  });
 });
 
 /** B-roll for a phrase, best first (broll.ts): each hit's seconds, frame size and clean stretches (seconds). */
@@ -3260,21 +3275,87 @@ editorApp.post("/:id/evaluate", async (c) => {
   }
 });
 
-/** Deterministic local video + audio QC check for harness-rendered masters (This Mac only). */
+/**
+ * Deterministic video + audio QC check:
+ * - For server-owned edit renders (`edit` + optional `version`), works on any server (Mac or team server) after
+ *   authorizing access to the edit, automatically supplying timeline speech spans & words for speech-vs-bed and script coverage.
+ * - For raw local file paths (`path`), restricted strictly to This Mac (`serverKind() === "mac"`).
+ */
 editorApp.post("/render-check", async (c) => {
   const user = c.get("user");
   if (!user || user.role === "visitor" || user.viewOnly) return c.json({ error: "Forbidden", code: "forbidden" }, 403);
-  if (serverKind() !== "mac") return c.json({ error: "render_check on local paths is only available on This Mac", code: "forbidden" }, 403);
-  const b = (await c.req.json().catch(() => null)) as { path?: unknown; expectAudio?: unknown; timestamps?: unknown; frameWidth?: unknown } | null;
+  const b = (await c.req.json().catch(() => null)) as {
+    path?: unknown;
+    edit?: unknown;
+    version?: unknown;
+    expectAudio?: unknown;
+    timestamps?: unknown;
+    frameWidth?: unknown;
+    expectedScript?: unknown;
+    blackMinS?: unknown;
+    freezeMinS?: unknown;
+  } | null;
   const rawPath = typeof b?.path === "string" ? b.path.trim() : "";
-  if (!rawPath || !path.isAbsolute(rawPath)) return c.json({ error: "Give an absolute local file path", code: "invalid" }, 400);
+  const rawEdit = typeof b?.edit === "string" ? b.edit.trim() : "";
   const timestamps = Array.isArray(b?.timestamps) ? b.timestamps.map(Number).filter((n) => Number.isFinite(n) && n >= 0) : undefined;
   const frameWidth = typeof b?.frameWidth === "number" && Number.isFinite(b.frameWidth) ? b.frameWidth : undefined;
+  const blackMinS = typeof b?.blackMinS === "number" && Number.isFinite(b.blackMinS) ? b.blackMinS : undefined;
+  const freezeMinS = typeof b?.freezeMinS === "number" && Number.isFinite(b.freezeMinS) ? b.freezeMinS : undefined;
+  const expectedScript = typeof b?.expectedScript === "string" && b.expectedScript.trim() ? b.expectedScript.trim() : undefined;
+
+  if (rawEdit && !rawPath) {
+    const userObj = safeUser(user);
+    const e = readEdit(rawEdit);
+    const role = await editRole(userObj.username, e);
+    if (!e || !role || !(await seesEdit(userObj.username, e))) return notFound(c);
+    const { perms } = await editWorkspacePerms(userObj.username, e);
+    if (!mayUse(userObj, "editor", perms)) return c.json(TOOL_OFF, 403);
+    const reqVersion = typeof b?.version === "string" ? b.version.trim() : "";
+    const variant = reqVersion && DRAFT.test(reqVersion) ? reqVersion : newestDraft(e.id);
+    const draft = variant ? readDraft(e.id, variant) : null;
+    if (!variant || !draft) return c.json({ error: "Draft not found for this edit", code: "not_found" }, 404);
+    let resolved = verifiedCompositedMp4(e.id, variant, draft.timeline);
+    if (!resolved) {
+      const localPrev = previewFile(e.id, variant);
+      if (existsSync(localPrev)) resolved = localPrev;
+    }
+    if (!resolved) {
+      const filed = filedAs(e.id, variant, draft.timeline);
+      if (filed) {
+        const filedVideo = sourcePath(filed.assetId, filed.n);
+        if (existsSync(filedVideo)) resolved = filedVideo;
+      }
+    }
+    if (!resolved) {
+      return c.json({ error: `No rendered preview exists for ${variant} yet. Run editor_render first.`, code: "invalid" }, 400);
+    }
+    const { words, speechSpans } = timelineSpeechInfo(draft.timeline);
+    try {
+      const result = await runRenderCheck(resolved, {
+        version: variant,
+        ...(typeof b?.expectAudio === "boolean" ? { expectAudio: b.expectAudio } : {}),
+        ...(timestamps?.length ? { timestamps } : {}),
+        ...(frameWidth !== undefined ? { frameWidth } : {}),
+        ...(blackMinS !== undefined ? { blackMinS } : {}),
+        ...(freezeMinS !== undefined ? { freezeMinS } : {}),
+        ...(speechSpans.length ? { speechSpans } : {}),
+        ...(expectedScript ? { expectedScript, actualWords: words } : {}),
+      });
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
+    }
+  }
+
+  if (serverKind() !== "mac") return c.json({ error: "render_check on local paths is only available on This Mac", code: "forbidden" }, 403);
+  if (!rawPath || !path.isAbsolute(rawPath)) return c.json({ error: "Give an absolute local file path (or edit + version)", code: "invalid" }, 400);
   try {
     const result = await runRenderCheck(rawPath, {
       ...(typeof b?.expectAudio === "boolean" ? { expectAudio: b.expectAudio } : {}),
       ...(timestamps?.length ? { timestamps } : {}),
       ...(frameWidth !== undefined ? { frameWidth } : {}),
+      ...(blackMinS !== undefined ? { blackMinS } : {}),
+      ...(freezeMinS !== undefined ? { freezeMinS } : {}),
     });
     return c.json(result);
   } catch (err) {

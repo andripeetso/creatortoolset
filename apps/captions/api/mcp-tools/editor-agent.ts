@@ -814,8 +814,19 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_look",
       description:
-        "Look at a version's cut as contact sheets (pictures of what plays at each time, from the sources: no render). times (seconds) picks the moments; left out, it spreads over the cut. Look before you say a note is done.",
-      inputSchema: { type: "object", properties: { edit, version, times: { type: "array", items: { type: "number" } } }, required: ["edit", "version"] },
+        "Look at a version's cut as contact sheets (or individual high-res rendered frames when rendered=true and a fresh preview exists). times (seconds, e.g. [0, 3.5]) picks exact moments; left out, it spreads over the cut. Pass grid=true to overlay a normalized 0..1 coordinate grid for precise crop/pan/tilt/overlay placement.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          times: { type: "array", items: { type: "number" }, description: "Timestamps in seconds (e.g. [0] for opening frame)." },
+          grid: { type: "boolean", description: "Overlay a subtle 0.0–1.0 coordinate grid on each frame for exact framing/overlay alignment." },
+          rendered: { type: "boolean", description: "Return individual high-res composited frames (default 720 px, max 12) instead of 256 px contact tiles when a fresh preview exists." },
+          frame_width: { type: "integer", description: "Max pixel dimension (256–1280, default 720) when rendered=true." },
+        },
+        required: ["edit", "version"],
+      },
     },
     {
       name: "editor_critique",
@@ -1005,16 +1016,20 @@ export const editorAgentTools: ToolModule = {
     {
       name: "render_check",
       description:
-        "Check decoded pictures for replays, video, audio and frames. This Mac checks the file directly. Other servers return a helper to run where the file is, never a verdict on an inaccessible path.",
+        "Run deterministic video + audio QC: full-timeline black/freeze frame detection, picture replay check, EBU R128 loudness/peaks/dead-air, optional speech-vs-bed separation, optional expected_script word-coverage diff, and high-res frame extraction. Pass edit (+ optional version) on any server to check a rendered draft preview, or pass path on This Mac to check a local rendered file. On non-Mac servers, raw local path returns a helper script to run where the file is.",
       inputSchema: {
         type: "object",
         properties: {
-          path: { type: "string", description: "Absolute local path to the rendered video file." },
+          path: { type: "string", description: "Absolute local path to a rendered video file (This Mac only; use edit+version on team servers)." },
+          edit: { type: "string", description: "Optional edit id (or /api/editor/<id>) to check a server-rendered draft preview on any server." },
+          version: { type: "string", description: "Optional draft version name (e.g. v1) when edit is provided (defaults to newest draft)." },
           expect_audio: { type: "boolean", description: "Require an audible audio stream (defaults to whether the file has audio)." },
           timestamps: { type: "array", items: { type: "number" }, description: "Optional timestamps in seconds (up to 12) to extract as inspection frames." },
           frame_width: { type: "integer", description: "Max pixel width for extracted frames (320–1080, default 720)." },
+          expected_script: { type: "string", description: "Optional expected narration script text to diff against the timeline's spoken words (used with edit)." },
+          black_min_s: { type: "number", description: "Minimum black-segment duration in seconds to report (default 0.25)." },
+          freeze_min_s: { type: "number", description: "Minimum frozen-frame duration in seconds to report (default 1.5)." },
         },
-        required: ["path"],
       },
     },
     {
@@ -1652,14 +1667,35 @@ export const editorAgentTools: ToolModule = {
       const path = pathOf(a.edit);
       const draft = versionOf(a.version);
       const times = Array.isArray(a.times) ? a.times.filter((t): t is number => typeof t === "number" && Number.isFinite(t)) : [];
-      const look = await ctx.json<{ images: string[]; tiles: { t: number; key: string; label: string; sheet: number }[]; note?: string; notes?: string[] }>(
-        `${draftOf(path, draft)}/look${times.length ? `?times=${times.join(",")}` : ""}`,
-      );
+      const q = new URLSearchParams();
+      if (times.length) q.set("times", times.join(","));
+      if (a.grid === true) q.set("grid", "1");
+      if (a.rendered === true) q.set("rendered", "1");
+      if (typeof a.frame_width === "number" && Number.isFinite(a.frame_width)) q.set("frameWidth", String(Math.round(a.frame_width)));
+      const look = await ctx.json<{
+        images: string[];
+        tiles: { t: number; key: string; label: string; sheet: number }[];
+        source?: "composited" | "staged_framed";
+        individual?: boolean;
+        note?: string;
+        notes?: string[];
+      }>(`${draftOf(path, draft)}/look${q.size ? `?${q}` : ""}`);
       return {
-        tiles: look.tiles.map((t) => `${t.t.toFixed(2)} s ${t.key} ${t.label} (sheet ${t.sheet})`),
+        tiles: look.tiles.map((t) =>
+          look.individual
+            ? `${t.t.toFixed(2)} s ${t.key} ${t.label} (frame ${t.sheet})`
+            : `${t.t.toFixed(2)} s ${t.key} ${t.label} (sheet ${t.sheet})`,
+        ),
+        ...(look.source ? { source: look.source } : {}),
+        ...(look.individual ? { individual: true } : {}),
         ...(look.note ? { note: look.note } : {}),
         ...(look.notes?.length ? { notes: look.notes } : {}),
-        _images: look.images.map((jpeg, i) => ({ text: `Contact sheet ${i + 1}: the tiles marked sheet ${i + 1} above, in order.`, jpeg })),
+        _images: look.images.map((jpeg, i) => ({
+          text: look.individual
+            ? `Frame ${i + 1}: ${look.tiles[i]?.label ?? ""}`
+            : `Contact sheet ${i + 1}: the tiles marked sheet ${i + 1} above, in order.`,
+          jpeg,
+        })),
       };
     },
 
@@ -1920,8 +1956,9 @@ export const editorAgentTools: ToolModule = {
 
     render_check: async (a, ctx) => {
       const p = typeof a.path === "string" ? a.path.trim() : "";
-      if (!p) throw new ToolError("Give path: the absolute local path to the rendered video file.");
-      if (serverKind() !== "mac") {
+      const editArg = typeof a.edit === "string" && a.edit.trim() ? pathOf(a.edit).replace(/^\/api\/editor\//, "") : "";
+      if (!p && !editArg) throw new ToolError("Give path (local file on This Mac) or edit (+ optional version).");
+      if (p && serverKind() !== "mac") {
         const source = reviewSource();
         return {
           checked: false, path: p,
@@ -1935,10 +1972,14 @@ export const editorAgentTools: ToolModule = {
         "/api/editor/render-check",
         "POST",
         {
-          path: p,
+          ...(p ? { path: p } : { edit: editArg }),
+          ...(typeof a.version === "string" && a.version.trim() ? { version: a.version.trim() } : {}),
           ...(typeof a.expect_audio === "boolean" ? { expectAudio: a.expect_audio } : {}),
           ...(Array.isArray(a.timestamps) ? { timestamps: a.timestamps } : {}),
           ...(typeof a.frame_width === "number" ? { frameWidth: a.frame_width } : {}),
+          ...(typeof a.expected_script === "string" && a.expected_script.trim() ? { expectedScript: a.expected_script.trim() } : {}),
+          ...(typeof a.black_min_s === "number" && Number.isFinite(a.black_min_s) ? { blackMinS: a.black_min_s } : {}),
+          ...(typeof a.freeze_min_s === "number" && Number.isFinite(a.freeze_min_s) ? { freezeMinS: a.freeze_min_s } : {}),
         },
       );
       const { frames, ...rest } = res;

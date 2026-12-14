@@ -1078,5 +1078,103 @@ describe("timelineSignature + composited / staged_framed lookAt", () => {
     },
     30_000,
   );
+
+  it.skipIf(!hasFfmpeg)(
+    "supports times: [0], grid: true, and rendered: true individual composited frames",
+    async () => {
+      const editId = randomUUID();
+      const projectId = "ws-rendered-grid-look";
+      writeServerWork({ on: true, projectIds: [projectId] });
+
+      const cardDir = path.join(editDir(editId), "cards");
+      mkdirSync(cardDir, { recursive: true });
+      const stillPng = path.join(cardDir, "still.png");
+      const c = createCanvas(640, 360);
+      const g = c.getContext("2d");
+      g.fillStyle = "#1155aa";
+      g.fillRect(0, 0, 640, 360);
+      writeFileSync(stillPng, await c.encode("png"));
+
+      await saveEdit({
+        id: editId,
+        workspaceId: "tester",
+        projectId,
+        createdBy: "tester",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        name: "Rendered look grid test",
+        brief: "",
+        script: "",
+        versions: 1,
+        targetS: 0,
+        brollCollectionId: null,
+        framing: { punch: 1 },
+        flags: {},
+        sources: [],
+        bundle: BUILT_IN_BUNDLE,
+      });
+
+      const tl: Timeline = {
+        name: "render-grid",
+        fps: 25,
+        width: 640,
+        height: 360,
+        sources: {
+          still: { name: "Still", fps: 25, versionId: "still", tc: 0, dur: 0, w: 640, h: 360, mediaKind: "image", file: "cards/still.png" },
+        },
+        tracks: {
+          V1: { name: "V1", items: [item("still", 0, 50, 0)] },
+          V2: { name: "V2", items: [] },
+          A1: { name: "A1", items: [] },
+          A2: { name: "A2", items: [] },
+          A3: { name: "A3", items: [] },
+        },
+        markers: [],
+      };
+      await saveDraft(editId, "v1", { timeline: tl, notes: [] });
+
+      // Without a preview, rendered: true falls back honestly to staged_framed with a disclosure note
+      const fallback = await lookAt(editId, "v1", { actor: "tester", times: [0], rendered: true, grid: true });
+      expect(fallback.source).toBe("staged_framed");
+      expect(fallback.individual).toBeUndefined();
+      expect(fallback.tiles[0]?.t).toBe(0);
+      expect(fallback.notes?.join(" ") ?? "").toContain("No fresh composited preview");
+
+      // With a verified composited preview, rendered: true returns individual high-res frames
+      const prevOut = previewFile(editId, "v1");
+      mkdirSync(path.dirname(prevOut), { recursive: true });
+      await renderPreview(tl, { still: stillPng }, prevOut);
+      const hiRes = await lookAt(editId, "v1", { actor: "tester", times: [0, 1], rendered: true, grid: true, frameWidth: 640 });
+      expect(hiRes.source).toBe("composited");
+      expect(hiRes.individual).toBe(true);
+      expect(hiRes.images).toHaveLength(2);
+      const firstFrame = await loadImage(Buffer.from(hiRes.images[0]!, "base64"));
+      expect(firstFrame.width).toBe(640);
+      expect(firstFrame.height).toBe(360);
+    },
+    30_000,
+  );
+
+  it("compareScriptWords computes accurate ordered word coverage and missing/extra tokens", async () => {
+    const { compareScriptWords } = await import("./pack");
+    const full = compareScriptWords(
+      "Welcome to Tiny Acrobatics — today we test balance!",
+      [{ w: "Welcome" }, { w: "to" }, { w: "Tiny" }, { w: "Acrobatics" }, { w: "today" }, { w: "we" }, { w: "test" }, { w: "balance" }],
+    );
+    expect(full.coveragePct).toBe(100);
+    expect(full.missingWords).toEqual([]);
+    expect(full.extraWords).toEqual([]);
+
+    const partial = compareScriptWords(
+      "Welcome to Tiny Acrobatics today we test balance",
+      [{ w: "Welcome" }, { w: "to" }, { w: "Acrobatics" }, { w: "now" }, { w: "we" }, { w: "test" }, { w: "balance" }],
+    );
+    expect(partial.matchedCount).toBe(6);
+    expect(partial.expectedCount).toBe(8);
+    expect(partial.coveragePct).toBe(75);
+    expect(partial.missingWords).toEqual(["tiny", "today"]);
+    expect(partial.extraWords).toEqual(["now"]);
+  });
 });
+
 

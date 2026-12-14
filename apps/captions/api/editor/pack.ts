@@ -5,7 +5,7 @@ import { resolveEditPolicy } from "../../contracts/editor-policy";
 import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { libraryDb } from "../library/db";
-import { checkRender, probe, type ProbeSummary, type RenderCheck } from "../library/media/probe";
+import { checkRender, detectVideoAnomalies, probe, type ProbeSummary, type RenderCheck, type VideoAnomalyReport } from "../library/media/probe";
 import { comparePictures, sampleArgs } from "../../public/helper/film-check.mjs";
 import { runMediaBuffer } from "../library/media/run";
 import { heldOn } from "../library/places";
@@ -408,13 +408,149 @@ export async function checkPictures(file: string) {
   return comparePictures(frames);
 }
 
+export interface ScriptCoverageReport {
+  expectedCount: number;
+  actualCount: number;
+  matchedCount: number;
+  coveragePct: number;
+  missingWords: string[];
+  extraWords: string[];
+}
+
+function tokenizeScript(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/['’]/g, "'")
+    .replace(/[^a-z0-9'-]+/g, " ")
+    .split(/\s+/)
+    .map((tok) => tok.replace(/^['-]+|['-]+$/g, ""))
+    .filter(Boolean);
+}
+
+/**
+ * Pure token-level ordered diff between an expected narration script and actual spoken/timeline words.
+ * Uses exact LCS when small (`m * n <= 1_500_000`) and a bounded lookahead greedy matcher for very long scripts.
+ */
+export function compareScriptWords(
+  expectedScript: string,
+  actualWords: Array<{ w?: string; text?: string } | string>,
+): ScriptCoverageReport {
+  const expected = tokenizeScript(expectedScript);
+  const actual = actualWords.flatMap((entry) =>
+    tokenizeScript(typeof entry === "string" ? entry : entry.w ?? entry.text ?? ""),
+  );
+  if (!expected.length) {
+    return { expectedCount: 0, actualCount: actual.length, matchedCount: 0, coveragePct: 100, missingWords: [], extraWords: actual.slice(0, 40) };
+  }
+  const m = expected.length;
+  const n = actual.length;
+  const matchedExp = new Uint8Array(m);
+  const matchedAct = new Uint8Array(n);
+
+  if (m * n <= 1_500_000) {
+    const stride = n + 1;
+    const dp = new Uint32Array((m + 1) * stride);
+    for (let i = m - 1; i >= 0; i--) {
+      const row = i * stride;
+      const next = (i + 1) * stride;
+      const tok = expected[i]!;
+      for (let j = n - 1; j >= 0; j--) {
+        if (tok === actual[j]) dp[row + j] = dp[next + j + 1]! + 1;
+        else dp[row + j] = dp[next + j]! >= dp[row + j + 1]! ? dp[next + j]! : dp[row + j + 1]!;
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (expected[i] === actual[j]) {
+        matchedExp[i] = 1;
+        matchedAct[j] = 1;
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + j + 1]!) {
+        i++;
+      } else {
+        j++;
+      }
+    }
+  } else {
+    let j = 0;
+    for (let i = 0; i < m && j < n; i++) {
+      const limit = Math.min(n, j + 40);
+      for (let k = j; k < limit; k++) {
+        if (expected[i] === actual[k]) {
+          matchedExp[i] = 1;
+          matchedAct[k] = 1;
+          j = k + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  let matchedCount = 0;
+  const missingWords: string[] = [];
+  const extraWords: string[] = [];
+  for (let i = 0; i < m; i++) {
+    if (matchedExp[i]) matchedCount++;
+    else if (missingWords.length < 40) missingWords.push(expected[i]!);
+  }
+  for (let j = 0; j < n; j++) {
+    if (!matchedAct[j] && extraWords.length < 40) extraWords.push(actual[j]!);
+  }
+  const coveragePct = Math.round((matchedCount / m) * 1000) / 10;
+  return {
+    expectedCount: m,
+    actualCount: n,
+    matchedCount,
+    coveragePct,
+    missingWords,
+    extraWords,
+  };
+}
+
+/** Extracts projected timeline words and speech spans `[startS, endS]` for a timeline (for QC sensors & ducking). */
+export function timelineSpeechInfo(tl: Timeline): { words: TimelineWord[]; speechSpans: Array<[number, number]> } {
+  const fps = tl.fps > 0 ? tl.fps : 30;
+  let maxFrame = 0;
+  for (const tr of Object.values(tl.tracks)) {
+    for (const item of tr?.items ?? []) {
+      const end = item.rec + item.len;
+      if (end > maxFrame) maxFrame = end;
+    }
+  }
+  const durationS = maxFrame / fps;
+  if (tl.tracks.A1?.mute) return { words: [], speechSpans: [] };
+  const a1Items = (tl.tracks.A1?.items ?? []).filter((item) => item.enabled !== false && item.len > 0);
+  if (!a1Items.length) return { words: [], speechSpans: [] };
+  const db = libraryDb();
+  const a1Keys = [...new Set(a1Items.map((item) => item.src))];
+  const spoken = Object.fromEntries(
+    a1Keys.map((key) => [key, wordsOf(db, tl.sources[key]?.versionId || key) ?? []]),
+  );
+  const words = timelineWords(tl, spoken);
+  if (words.length > 0) {
+    const phrases = speechPhrases(words, durationS);
+    const speechSpans: Array<[number, number]> = phrases.length
+      ? phrases.map((p) => [p.from, p.to])
+      : words.map((w) => [w.at, w.end]);
+    return { words, speechSpans };
+  }
+  // Fallback when A1 clips have no transcript yet: use unmuted A1 clip intervals so speechVsBed still works.
+  const speechSpans: Array<[number, number]> = a1Items.map((item) => [item.rec / fps, (item.rec + item.len) / fps]);
+  return { words: [], speechSpans };
+}
+
 export interface LocalRenderCheckResult {
   pictures?: ReturnType<typeof comparePictures>;
   ok: boolean;
   path: string;
+  version?: string;
   probe: ProbeSummary;
   video: RenderCheck;
+  anomalies?: VideoAnomalyReport;
   audio: AudioQcReport | null;
+  scriptCoverage?: ScriptCoverageReport;
   issues: string[];
   frames?: Array<{ label: string; timeS: number; mimeType: "image/jpeg"; data: string }>;
 }
@@ -422,7 +558,17 @@ export interface LocalRenderCheckResult {
 /** Deterministic L1 video + audio QC check on any rendered video file, with optional high-res frame extraction. */
 export async function runRenderCheck(
   filePath: string,
-  opts: { expectAudio?: boolean; timestamps?: number[]; frameWidth?: number } = {},
+  opts: {
+    expectAudio?: boolean;
+    timestamps?: number[];
+    frameWidth?: number;
+    blackMinS?: number;
+    freezeMinS?: number;
+    speechSpans?: Array<[number, number]>;
+    expectedScript?: string;
+    actualWords?: Array<{ w?: string; text?: string } | string>;
+    version?: string;
+  } = {},
 ): Promise<LocalRenderCheckResult> {
   if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
   const p = await probe(filePath);
@@ -433,21 +579,67 @@ export async function runRenderCheck(
     sound: expectAudio,
     rejectBlack: true,
   });
-  const audio = p.acodec
-    ? await analyzeAudioQc(filePath, { durationS: p.duration || 1, hasAudioClips: expectAudio }).catch(() => null)
-    : null;
+  const [audio, anomalies, pictures] = await Promise.all([
+    p.acodec
+      ? analyzeAudioQc(filePath, {
+          durationS: p.duration || 1,
+          hasAudioClips: expectAudio,
+          ...(opts.speechSpans?.length ? { speechSpans: opts.speechSpans } : {}),
+        }).catch(() => null)
+      : Promise.resolve(null),
+    p.vcodec
+      ? detectVideoAnomalies(filePath, {
+          durationS: p.duration || undefined,
+          blackMinS: opts.blackMinS,
+          freezeMinS: opts.freezeMinS,
+        }).catch(() => undefined)
+      : Promise.resolve(undefined),
+    checkPictures(filePath).catch(() => undefined),
+  ]);
 
   const issues: string[] = [];
   if (!video.ok) issues.push(video.why);
+  if (anomalies && !anomalies.unchecked) {
+    if (anomalies.blackFrames.length) {
+      const sample = anomalies.blackFrames
+        .slice(0, 4)
+        .map((s) => `${s.startS}s–${s.endS}s (${s.durationS}s)`)
+        .join(", ");
+      issues.push(`Black segment(s) detected: ${sample}. Inspect these timestamps before filing.`);
+    }
+    if (anomalies.frozenFrames.length) {
+      const sample = anomalies.frozenFrames
+        .slice(0, 4)
+        .map((s) => `${s.startS}s–${s.endS}s (${s.durationS}s)`)
+        .join(", ");
+      issues.push(`Frozen frame segment(s) detected: ${sample}. Inspect if unintended.`);
+    }
+  }
   if (audio && !audio.unchecked && audio.issues.length) {
     for (const iss of audio.issues) {
       issues.push(`${iss.code}: ${iss.detail}`);
     }
   }
+  if (audio?.speechVsBed && audio.speechVsBed.separationDb < 8) {
+    issues.push(
+      `LOW_SPEECH_SEPARATION: Speech (${audio.speechVsBed.speechLufs.toFixed(1)} LUFS) is only ${audio.speechVsBed.separationDb.toFixed(1)} dB above bed (${audio.speechVsBed.bedLufs.toFixed(1)} LUFS) — duck music bed further under speech.`,
+    );
+  }
 
-  const pictures = await checkPictures(filePath).catch(() => undefined);
   if (!pictures) issues.push("Picture repetition could not be checked. Inspect the master before delivery.");
   else if (pictures.matches.length) issues.push(`Possible replay at ${pictures.matches[0]!.at_s}s. Compare with ${pictures.matches[0]!.from_s}s and check all matches before filing.`);
+
+  let scriptCoverage: ScriptCoverageReport | undefined;
+  if (opts.expectedScript?.trim() && opts.actualWords?.length) {
+    scriptCoverage = compareScriptWords(opts.expectedScript, opts.actualWords);
+    if (scriptCoverage.coveragePct < 90) {
+      const preview = scriptCoverage.missingWords.slice(0, 12).join(", ");
+      issues.push(
+        `SCRIPT_COVERAGE: Only ${scriptCoverage.coveragePct}% of expected script matched (${scriptCoverage.matchedCount}/${scriptCoverage.expectedCount} words${preview ? `; missing: ${preview}` : ""}).`,
+      );
+    }
+  }
+
   let frames: LocalRenderCheckResult["frames"];
   const maxWidth = Math.max(320, Math.min(1080, Math.round(opts.frameWidth ?? 720)));
   if (opts.timestamps?.length && p.vcodec) {
@@ -484,9 +676,12 @@ export async function runRenderCheck(
     ok: issues.length === 0,
     pictures,
     path: filePath,
+    ...(opts.version ? { version: opts.version } : {}),
     probe: p,
     video,
+    ...(anomalies ? { anomalies } : {}),
     audio,
+    ...(scriptCoverage ? { scriptCoverage } : {}),
     issues,
     ...(frames?.length ? { frames } : {}),
   };

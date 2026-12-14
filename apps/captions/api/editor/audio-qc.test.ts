@@ -288,4 +288,32 @@ describe("analyzeAudioQc integration and graceful degradation", () => {
     expect(aborted.unchecked).toBe(true);
     expect(aborted.error).toMatch(/aborted/i);
   });
+
+  it("computes speechVsBed separation in dB from momentary loudness samples without extra passes", () => {
+    const lines = [
+      // Bed-only stretch 0.6..2.0 s at -32 LUFS
+      "t: 0.6 TARGET:-23 LUFS M: -32.0 S: -32.0 I: -32.0 LUFS LRA: 1.0 LU FTPK: -26.0 dBFS TPK: -26.0 dBFS",
+      "t: 1.0 TARGET:-23 LUFS M: -32.0 S: -32.0 I: -32.0 LUFS LRA: 1.0 LU FTPK: -26.0 dBFS TPK: -26.0 dBFS",
+      "t: 1.4 TARGET:-23 LUFS M: -32.0 S: -32.0 I: -32.0 LUFS LRA: 1.0 LU FTPK: -26.0 dBFS TPK: -26.0 dBFS",
+      "t: 1.8 TARGET:-23 LUFS M: -32.0 S: -32.0 I: -32.0 LUFS LRA: 1.0 LU FTPK: -26.0 dBFS TPK: -26.0 dBFS",
+      // Speech stretch 2.5..4.5 s at -16 LUFS
+      "t: 2.6 TARGET:-23 LUFS M: -16.0 S: -18.0 I: -18.0 LUFS LRA: 6.0 LU FTPK: -3.0 dBFS TPK: -3.0 dBFS",
+      "t: 3.0 TARGET:-23 LUFS M: -16.0 S: -17.0 I: -17.0 LUFS LRA: 6.0 LU FTPK: -3.0 dBFS TPK: -3.0 dBFS",
+      "t: 3.4 TARGET:-23 LUFS M: -16.0 S: -16.5 I: -16.5 LUFS LRA: 6.0 LU FTPK: -3.0 dBFS TPK: -3.0 dBFS",
+      "t: 3.8 TARGET:-23 LUFS M: -16.0 S: -16.0 I: -16.0 LUFS LRA: 6.0 LU FTPK: -3.0 dBFS TPK: -3.0 dBFS",
+      "Summary:",
+      "  Integrated loudness:",
+      "    I:         -16.5 LUFS",
+      "  True peak:",
+      "    Peak:       -3.0 dBFS",
+    ].join("\n");
+    const rep = parseEbur128Output(lines, { hasAudioClips: true, speechSpans: [[2.5, 4.5]] });
+    expect(rep.speechVsBed).toBeDefined();
+    expect(rep.speechVsBed!.speechLufs).toBeCloseTo(-16, 1);
+    expect(rep.speechVsBed!.bedLufs).toBeCloseTo(-32, 1);
+    expect(rep.speechVsBed!.separationDb).toBeCloseTo(16, 1);
+    expect(rep.speechVsBed!.speechSamples).toBe(4);
+    expect(rep.speechVsBed!.bedSamples).toBe(4);
+  });
 });
+

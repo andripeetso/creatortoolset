@@ -11,6 +11,7 @@ import { env } from "../lib/env";
 import { homeOf } from "../library/access";
 import { libraryDb, playOf } from "../library/db";
 import { clock } from "../library/look";
+import { annotateLookJpeg, drawNormalizedGrid } from "../library/look-overlay";
 import { runMediaTool } from "../library/media/run";
 import { sourcePath } from "../review";
 import { sampleShotFrames } from "./critique";
@@ -56,11 +57,13 @@ export interface LookTile {
 }
 
 export interface LookResult {
-  /** contact sheets, JPEG as base64 */
+  /** contact sheets (or individual high-res frames when `individual: true`), JPEG as base64 */
   images: string[];
   tiles: LookTile[];
   /** whether frames came from a signature-verified composited MP4 or staged source clips with framing applied */
   source?: "composited" | "staged_framed";
+  /** true when `images` contains one high-res rendered frame per tile instead of packed contact sheets */
+  individual?: boolean;
   note?: string;
   /** honest disclosures when active transforms, grades, or overlays are not composited in raw source stills */
   notes?: string[];
@@ -222,6 +225,7 @@ export function tileLabel(tl: Timeline, t: number, v: ReturnType<typeof visibleA
 export async function sheetsOf(
   cells: { label: string; jpg?: Buffer; overlays?: Buffer[]; gap?: boolean }[],
   frame?: { width: number; height: number },
+  opts?: { grid?: boolean },
 ): Promise<string[]> {
   // loaded here: a native package the server bundle leaves outside (package.json "build"); a missing one fails only this tool
   const { createCanvas, loadImage } = await import("@napi-rs/canvas");
@@ -257,6 +261,9 @@ export async function sheetsOf(
         for (const ovBuf of c.overlays) {
           drawFitted(await loadImage(ovBuf), fx, fy, fw, fh);
         }
+      }
+      if (opts?.grid && !c.gap && hasPictureBuf) {
+        drawNormalizedGrid(g, fx, fy, fw, fh);
       }
       g.save();
       g.beginPath();
@@ -630,10 +637,29 @@ async function extractLocalFrame(
   throw new Error(res.stderr || `Media frame extract failed (${res.code})`);
 }
 
+const RENDERED_MAX = 12;
+const RENDERED_DEFAULT_MAX = 6;
+const RENDERED_WIDTH = 720;
+
+async function blankFrameJpeg(label: string, gap: boolean, frame?: { width: number; height: number }): Promise<Buffer> {
+  const { createCanvas } = await import("@napi-rs/canvas");
+  const w = frame && frame.width > 0 && frame.height > 0 && frame.height > frame.width ? 270 : 480;
+  const h = frame && frame.width > 0 && frame.height > 0 ? Math.max(120, Math.round((w * frame.height) / frame.width)) : 270;
+  const canvas = createCanvas(w, h);
+  const g = canvas.getContext("2d");
+  g.fillStyle = gap ? "#000000" : "#444444";
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = "#ffffff";
+  g.font = "14px sans-serif";
+  g.fillText(label, 10, 22);
+  return canvas.encode("jpeg", 80);
+}
+
 /**
  * The look at a draft's current timeline:
  * 1. If a signature-verified composited MP4 exists (`preview.mp4` + matching `.sig`, or a filed Review MP4 matching
- *    `filedAs`), extracts frames directly from that composited MP4 (`source: "composited"`).
+ *    `filedAs`), extracts frames directly from that composited MP4 (`source: "composited"`). When `rendered: true`,
+ *    returns individual high-resolution frames (`frameWidth`, default 720 px, max 12) instead of 256 px contact tiles.
  * 2. Otherwise falls back to source-clip extraction (`source: "staged_framed"`), applying `framing.ts` FFmpeg
  *    filtergraphs (`zoom`, `pan`, `tilt`, `crop`, `fit`, `focus`, `path`, `rot`, `flip`) on local clips and
  *    compositing active RGBA overlays onto the tiles.
@@ -641,22 +667,28 @@ async function extractLocalFrame(
 export async function lookAt(
   editId: string,
   variant: string,
-  opts: { times?: number[]; actor: string; max?: number; signal?: AbortSignal },
+  opts: {
+    times?: number[];
+    actor: string;
+    max?: number;
+    grid?: boolean;
+    rendered?: boolean;
+    frameWidth?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<LookResult> {
   const d = readDraft(editId, variant);
   if (!d) throw new Error(`Draft ${variant || "the versions"} first`);
   const edit = readEdit(editId);
   const workspace = edit?.projectId ?? null;
   const tl = d.timeline;
-  const max = Math.max(1, Math.floor(opts.max ?? LOOK_MAX));
-  const times = spreadTimes(
-    (opts.times ?? lookTimes(tl, max)).filter((t) => Number.isFinite(t) && t >= 0),
-    max,
-  );
+  const wantRendered = opts.rendered === true;
+  const defaultMax = wantRendered && !opts.times ? RENDERED_DEFAULT_MAX : LOOK_MAX;
+  const max = Math.max(1, Math.floor(opts.max ?? defaultMax));
+  const rawTimes = (opts.times ?? lookTimes(tl, max)).filter((t) => Number.isFinite(t) && t >= 0);
+  const times = spreadTimes(rawTimes, max);
   if (!times.length) return { images: [], tiles: [], note: "Nothing plays on the cut to look at" };
   const deadline = Date.now() + LOOK_BUDGET_MS;
-  const seen = times.map((t) => visibleItemAt(tl, t));
-  const tiles = times.map((t, k) => ({ t, key: seen[k]?.key ?? "gap", label: tileLabel(tl, t, seen[k]) }));
   const frame = tl.width > 0 && tl.height > 0 ? { width: tl.width, height: tl.height } : undefined;
 
   // 1. Signature-verified composited MP4 fast path (local preview with matching .sig, or filed Review MP4 matching filedAs)
@@ -669,13 +701,19 @@ export async function lookAt(
   };
   const compositedPath = verifiedCompositedMp4(editId, variant, tl, sigOpts);
   if (compositedPath) {
+    const activeTimes = wantRendered ? spreadTimes(times, Math.min(max, RENDERED_MAX)) : times;
+    const activeSeen = activeTimes.map((t) => visibleItemAt(tl, t));
+    const activeTiles = activeTimes.map((t, k) => ({ t, key: activeSeen[k]?.key ?? "gap", label: tileLabel(tl, t, activeSeen[k]) }));
     const why: string[] = [];
-    const vf = `scale=${TILE}:${TILE}:force_original_aspect_ratio=decrease`;
+    const targetDim = wantRendered
+      ? Math.max(256, Math.min(1280, Math.floor(opts.frameWidth ?? RENDERED_WIDTH)))
+      : TILE;
+    const vf = `scale=${targetDim}:${targetDim}:force_original_aspect_ratio=decrease`;
     const made = await mapLimit(
-      times,
+      activeTimes,
       LOOK_CONCURRENCY,
       async (t, k): Promise<{ jpg?: Buffer; gap?: boolean }> => {
-        if (!seen[k] && !tl.plan) return { gap: true };
+        if (!activeSeen[k] && !tl.plan) return { gap: true };
         if (opts.signal?.aborted) return {};
         try {
           const jpg = await extractLocalFrame(compositedPath, t, vf, {
@@ -691,18 +729,42 @@ export async function lookAt(
       },
     );
     const missed = made.filter((m) => !m.jpg && !m.gap).length;
-    if (missed) why.push(`${missed} of ${times.length} frames not made in time from composited preview`);
+    if (missed) why.push(`${missed} of ${activeTimes.length} frames not made in time from composited preview`);
+    if (wantRendered) {
+      const images = await Promise.all(
+        activeTiles.map(async (tile, k) => {
+          const cell = made[k]!;
+          if (cell.jpg) {
+            const out = opts.grid ? (await annotateLookJpeg(cell.jpg, { grid: true })).jpeg : cell.jpg;
+            return out.toString("base64");
+          }
+          const blank = await blankFrameJpeg(tile.label, Boolean(cell.gap), frame);
+          return blank.toString("base64");
+        }),
+      );
+      return {
+        images,
+        tiles: activeTiles,
+        source: "composited",
+        individual: true,
+        ...(why.length ? { note: why.join(". ") } : {}),
+      };
+    }
     const images = await sheetsOf(
-      tiles.map((tile, k) => ({ label: tile.label, jpg: made[k]!.jpg, gap: made[k]!.gap })),
+      activeTiles.map((tile, k) => ({ label: tile.label, jpg: made[k]!.jpg, gap: made[k]!.gap })),
       frame,
+      { grid: opts.grid },
     );
     return {
       images,
-      tiles,
+      tiles: activeTiles,
       source: "composited",
       ...(why.length ? { note: why.join(". ") } : {}),
     };
   }
+
+  const seen = times.map((t) => visibleItemAt(tl, t));
+  const tiles = times.map((t, k) => ({ t, key: seen[k]?.key ?? "gap", label: tileLabel(tl, t, seen[k]) }));
 
   // 2. Staged source-clip fallback (never reads a stale preview.mp4); applies clip framing via FFmpeg filtergraph
   const { authorizedLocalPath, canTakeTask, startTask, awaitTask, dropTask } = await import("../work/tasks");
@@ -854,6 +916,7 @@ export async function lookAt(
   const images = await sheetsOf(
     tiles.map((tile, k) => ({ label: tile.label, jpg: made[k]!.jpg, overlays: made[k]!.overlays, gap: made[k]!.gap })),
     frame,
+    { grid: opts.grid },
   );
   const notes = lookNotes(
     tl,
@@ -861,6 +924,9 @@ export async function lookAt(
     edit,
     { uncompositedOverlays, uncompositedFraming },
   );
+  if (wantRendered) {
+    notes.push("No fresh composited preview matches the current timeline — showing staged framed contact sheets instead. Run editor_render first for individual rendered frames.");
+  }
   return {
     images,
     tiles,
