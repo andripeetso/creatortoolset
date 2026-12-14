@@ -339,6 +339,21 @@ describe("chat drafts in AssistantDock", () => {
     expect(route.current).toBe("/workshop/sessions/reel-1");
   });
 
+  it("keeps the page beside a new chat sent into the empty chat the server already has", async () => {
+    const { calls } = await mountChatMode({ startEmpty: true });
+    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Tighten this hook"));
+    await flush();
+    await act(async () => {
+      useChatDrafts.getState().updateDraft(useChatDrafts.getState().activeDraftId!, { pagePath: "/workshop/sessions/reel-1" });
+      useChatMode.setState({ bare: false, page: true });
+    });
+
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
+    await flush();
+    expect(calls.some((c) => c.url === "/api/assistant/chats/chat-empty/turn")).toBe(true);
+    expect(useChatMode.getState().bare).toBe(false);
+  });
+
   it("auto-promotes an empty server chat to a local draft when typing in chat mode", async () => {
     await mountChatMode({ startEmpty: true });
     expect(useChatDrafts.getState().drafts).toHaveLength(0);

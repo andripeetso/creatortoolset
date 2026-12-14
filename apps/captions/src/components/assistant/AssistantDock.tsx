@@ -1022,7 +1022,6 @@ export function AssistantDock() {
             return;
           }
           targetId = fresh.data.id;
-          sentTo.current = targetId;
           useChatDrafts.getState().removeDraft(snap.id);
           if (focused) {
             openId.current = targetId;
@@ -1031,7 +1030,6 @@ export function AssistantDock() {
             setView(fresh.data);
           }
         } else {
-          sentTo.current = targetId;
           useChatDrafts.getState().removeDraft(snap.id);
           openId.current = targetId;
           chatWas.current = targetId;
@@ -1040,6 +1038,7 @@ export function AssistantDock() {
         if (snap.pagePath) {
           rememberChatPage(targetId, { path: snap.pagePath, ws: snap.workspaceId ?? useWorkspace.getState().currentProjectId });
         }
+        sentTo.current = targetId;
         const ok = await send({ ...it, chat: targetId });
         if (!ok) {
           sentTo.current = undefined;
