@@ -154,7 +154,7 @@ private final class AcpSpeech {
 /// on a 3-minute video, 62 s with nothing; longer on 10 minutes).
 func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @escaping (String) -> Bool,
                step: @escaping (String) -> Void = { _ in }, ask: AskSite? = nil, aliveEvery: TimeInterval = aliveEverySeconds,
-               watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
+               watchdog: RunWatchdog = RunWatchdog(), helpers: String? = ownHelpersDir()) throws -> ClaudeAnswer {
     guard let launch = opts.acp else { throw RelayError(message: "\(driverLabel(opts.driver)) has no command to start") }
     guard let program = which(launch.command) else {
         throw RelayError(message: "\(launch.command) is not installed on this Mac")
@@ -169,8 +169,12 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     // single-shot and non-asking turns stay isolated in a fresh temp folder (or chat session folder).
     let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: !req.asks && !chatSession(req))
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
-    let environment = driverEnv(base: ProcessInfo.processInfo.environment).merging(opts.env) { _, value in value }
-        .merging(acpRules(driver: opts.driver, web: req.web, mode: opts.mode, asks: req.asks)) { _, rule in rule }
+    let environment = withBinaryOnPath(
+        driverEnv(base: ProcessInfo.processInfo.environment).merging(opts.env) { _, value in value }
+            .merging(acpRules(driver: opts.driver, web: req.web, mode: opts.mode, asks: req.asks)) { _, rule in rule },
+        binary: program,
+        helpers: helpers
+    )
     let mcp = req.mcp.map { AcpMcpServer(name: "creator-toolset", url: $0.url, token: $0.token) }
     let speech = AcpSpeech()
     let run: AcpRun

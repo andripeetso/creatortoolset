@@ -152,7 +152,7 @@ final class AcpRunTests: XCTestCase {
     /// config change, emits tool_call updates, asks permission for both creator-toolset MCP and a file write, and
     /// returns PromptResponse usage.
     static let fullAgent = """
-    import json, sys
+    import json, os, sys
     def send(o):
         sys.stdout.write(json.dumps(o) + "\\n")
         sys.stdout.flush()
@@ -207,7 +207,7 @@ final class AcpRunTests: XCTestCase {
         elif method is None and msg.get("id") in (901, 902):
             outcomes[msg["id"]] = msg["result"]["outcome"].get("optionId")
             if len(outcomes) == 2:
-                summary = json.dumps({"model": model, "level": level, "mcp": seen_mcp, "mcpPerm": outcomes[901], "writePerm": outcomes[902]}, sort_keys=True)
+                summary = json.dumps({"model": model, "level": level, "mcp": seen_mcp, "mcpPerm": outcomes[901], "writePerm": outcomes[902], "path": os.environ.get("PATH", "")}, sort_keys=True)
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
                       "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}}}})
                 send({"jsonrpc": "2.0", "id": prompt_id, "result": {
@@ -228,10 +228,13 @@ final class AcpRunTests: XCTestCase {
         let req = RelayRequest(json: Data(raw.utf8))!
         let opts = RelayOptions(model: "gemini-3.1-pro", effort: "xhigh", home: "", resume: "", driver: "antigravity",
                                 acp: AcpLaunch(command: "/usr/bin/python3", args: [script.path]))
+        let helpersDir = "/Applications/Creator Toolset.app/Contents/Helpers"
         var steps: [String] = []
-        let answer = try acpAnswer(req, opts, work: dir, send: { _ in true }, step: { steps.append($0) })
+        let answer = try acpAnswer(req, opts, work: dir, send: { _ in true }, step: { steps.append($0) }, helpers: helpersDir)
 
         let summary = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(answer.text.utf8)) as? [String: Any])
+        let pathEntries = (summary["path"] as? String ?? "").split(separator: ":").map(String.init)
+        XCTAssertTrue(pathEntries.contains(helpersDir), "ACP PATH missing Contents/Helpers (ct-designer): \(pathEntries)")
         XCTAssertEqual(summary["model"] as? String, "gemini-3.1-pro")
         // xhigh maps down to high (the highest level advertised by gemini-3.1-pro)
         XCTAssertEqual(summary["level"] as? String, "high")

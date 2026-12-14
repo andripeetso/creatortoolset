@@ -84,12 +84,12 @@ const says = (detail: object) => act(async () => void window.dispatchEvent(new C
 
 let root: Root | undefined;
 let host: HTMLDivElement | undefined;
-const show = async (design: Design, copy?: { open: (d: Design) => void; approvedAt?: number }) => {
+const show = async (design: Design, onDone?: () => void) => {
   served = design;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  await act(async () => root!.render(<DesignGate id={design.id} copy={copy} page={() => <p>the page's own designer</p>} />));
+  await act(async () => root!.render(<DesignGate id={design.id} onDone={onDone} page={() => <p>the page's own designer</p>} />));
   // the design, then the Mac app's answer
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
@@ -178,14 +178,13 @@ describe("where a design opens", () => {
     expect(asks).toEqual(["native-designer:status"]);
   });
 
-  it("in a Mac app with the Designer: opened there, rebuilt from its frames the first time, saved a moment after each change and when left", async () => {
+  it("in a Mac app with the Designer: opened there at once without asking, rebuilt from its frames the first time, saved a moment after each change and when left", async () => {
     macApp(true);
     await show(plain);
     expect(host!.textContent).not.toContain("the page's own designer");
-    // converting is for good: nothing is opened there before the person says so
-    expect(host!.textContent).toContain("Open this design in the new Designer?");
-    expect(asks.some((a) => a.startsWith("native-designer:open:"))).toBe(false);
-    await press("Convert and open");
+    expect(host!.textContent).not.toContain("Open this design in the new Designer?");
+    expect(host!.textContent).not.toContain("Open as before");
+    expect(host!.textContent).not.toContain("Convert a copy");
     const opened = asks.find((a) => a.startsWith("native-designer:open:"))!;
     const sent = JSON.parse(opened.slice("native-designer:open:".length)) as { designId: string; rect: object; script?: { steps: Array<{ command: string }>; pictures: string[] } };
     expect(sent.designId).toBe(plain.id);
@@ -229,7 +228,6 @@ describe("where a design opens", () => {
     const firstSave = new Promise<object>((resolve) => { confirm = resolve; });
     macApp(true, true, (m) => m === "native-designer:save-quick" ? firstSave : undefined);
     await show(plain);
-    await press("Convert and open");
     await says({ type: "dirty", designId: plain.id, dirty: true });
     if (action === "autosave") await act(async () => void (await vi.advanceTimersByTimeAsync(4000)));
     const put = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ ...kept, name: "Cover" }));
@@ -257,7 +255,6 @@ describe("where a design opens", () => {
   it("only replaces changed original pages after Keep mine and checks the version shown", async () => {
     macApp(true, true, (m) => m === "native-designer:save-original" ? { ok: true, at: 1800 } : undefined);
     await show(plain);
-    await press("Convert and open");
     served = { ...plain, updatedAt: 1500, name: "Renamed" };
     await says({ type: "save_error", designId: plain.id, changed: true });
     expect(host!.textContent).toContain("original design changed");
@@ -353,51 +350,15 @@ describe("where a design opens", () => {
     expect(host!.textContent).not.toContain("Not saved");
   });
 
-  it("converts an independent copy and asks again if it changed on the way to opening it", async () => {
-    macApp(true);
-    const open = vi.fn();
-    await show(plain, { open });
-    const copy = { ...plain, id: "abcde000-d9cb-469f-a165-70867728950e", updatedAt: 21 };
-    const post = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(copy));
-    try {
-      await press("Convert a copy");
-      expect(post).toHaveBeenCalledWith(`/api/designs/${plain.id}/conversion-copy`, expect.objectContaining({ method: "POST", body: JSON.stringify({ since: 1 }) }));
-      expect(open).toHaveBeenCalledWith(copy);
-      expect(scoped.some((m) => m.action.startsWith("open:"))).toBe(false);
-      await act(async () => root!.unmount());
-      await show(copy, { open, approvedAt: 21 });
-      expect(scoped.find((m) => m.action.startsWith("open:"))?.action).toContain(copy.id);
-      await act(async () => root!.unmount());
-      await show({ ...copy, updatedAt: 22 }, { open, approvedAt: 21 });
-      expect(host!.textContent).toContain("Convert a copy");
-    } finally { post.mockRestore(); }
-  });
-
-  it("reviews the latest original after a copy conflict and retries with its revision", async () => {
-    macApp(true);
-    const open = vi.fn();
-    await show(plain, { open });
-    const latest = { ...plain, name: "Revised cover", updatedAt: 42, pages: [{ ...plain.pages[0]!, layers: [] }] };
-    const copy = { ...latest, id: "abcde000-d9cb-469f-a165-70867728950e", updatedAt: 43 };
-    const post = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(Response.json({ design: latest }, { status: 409 }))
-      .mockResolvedValueOnce(Response.json(copy));
-    try {
-      await press("Convert a copy");
-      expect(host!.textContent).toContain("Review the latest version");
-      expect(open).not.toHaveBeenCalled();
-      expect(scoped.some((m) => m.action.startsWith("open:"))).toBe(false);
-      await press("Convert a copy");
-      expect(post.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ since: 1 }, { since: 42 }]);
-      expect(open).toHaveBeenCalledWith(copy);
-    } finally { post.mockRestore(); }
-  });
-
-  it("warns about lost styling on an otherwise empty frame", async () => {
-    macApp(true);
-    await show({ ...plain, pages: [{ ...plain.pages[0]!, layers: [], vignette: 80, safe: ["reel"] }] });
-    expect(host!.textContent).toContain("Convert and open");
-    expect(asks.some((m) => m.startsWith("native-designer:open:"))).toBe(false);
+  it("opens an embedded DesignEditor design in the Designer and saves its frames before handing back on Done", async () => {
+    macApp(true, true, (m) => (m === "native-designer:save" ? { ok: true, at: 1900 } : undefined));
+    const onDone = vi.fn();
+    await show(plain, onDone);
+    expect(host!.textContent).not.toContain("the page's own designer");
+    expect(asks.some((a) => a.startsWith("native-designer:open:"))).toBe(true);
+    await press("Done");
+    expect(asks).toContain("native-designer:save");
+    expect(onDone).toHaveBeenCalledOnce();
   });
 
   it("never fetches old artwork after a failed export", async () => {
@@ -414,23 +375,23 @@ describe("where a design opens", () => {
     } finally { get.mockRestore(); }
   });
 
-  it("an old design is opened as before when the person says so, or when converting it fails", async () => {
-    macApp(true);
+  it("reloads the latest design on Try again when a design changed while opening", async () => {
+    let attempts = 0;
+    macApp(true, true, (m) => {
+      if (!m.startsWith("native-designer:open:")) return;
+      attempts += 1;
+      if (attempts === 1) return { ok: false, error: "This design changed while it was opening." };
+      return { ok: true, at: 2100 };
+    });
     await show(plain);
-    await press("Open as before");
-    expect(host!.textContent).toContain("the page's own designer");
-    expect(asks.some((a) => a.startsWith("native-designer:open:"))).toBe(false);
-    await act(async () => root!.unmount());
-
-    // the engine refused the conversion: the design is still its old self, and opens as it always did
-    const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
-    const real = handler.postMessage;
-    handler.postMessage = async (m: string) => (unpack(m).startsWith("native-designer:open:") ? { ok: false, error: "A drawing could not be read." } : real(m));
-    await show(plain);
-    await press("Convert and open");
-    expect(host!.textContent).toContain("A drawing could not be read.");
-    await press("Open as before");
-    expect(host!.textContent).toContain("the page's own designer");
+    expect(host!.textContent).toContain("This design changed while it was opening.");
+    expect(host!.textContent).not.toContain("Open as before");
+    served = { ...plain, updatedAt: 99, pages: [{ ...plain.pages[0]!, layers: [{ id: "l1", type: "text", text: "Updated headline", font: "Inter", size: 96, color: "#ffffff", align: "left", x: 90, y: 480, w: 900, h: 120 }] }] };
+    await press("Try again");
+    const lastOpen = asks.filter((a) => a.startsWith("native-designer:open:")).at(-1)!;
+    expect(lastOpen).toContain("Updated headline");
+    expect(scoped.filter((m) => m.action.startsWith("open:")).at(-1)?.expected).toBe(99);
+    expect(host!.textContent).not.toContain("Try again");
   });
 
   it("a design the Designer keeps opens there as it is, with no script, and one that could not open says why and can be tried again", async () => {
@@ -443,7 +404,6 @@ describe("where a design opens", () => {
     const first = asks.find((a) => a.startsWith("native-designer:open:"))!;
     expect(first).not.toContain('"script"');
     expect(host!.textContent).toContain("The server did not answer with the design.");
-    // its own document did not open: there is no older self to fall back to
     expect(host!.textContent).not.toContain("Open as before");
     refuse = false;
     await press("Try again");

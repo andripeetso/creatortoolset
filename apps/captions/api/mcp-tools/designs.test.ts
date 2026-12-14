@@ -76,13 +76,6 @@ describe("the Designer's tools", () => {
     expect(made.out).not.toHaveProperty("existed");
     expect(made.out.saved_at).toBeGreaterThan(0);
     expect(made.out).toMatchObject({ slides: slides.map((words) => ({ words })) });
-    const copy = await app.request("/api/designs/" + made.out.id + "/conversion-copy", {
-      method: "POST", headers: { authorization: anaKey, "content-type": "application/json" }, body: JSON.stringify({ since: made.out.saved_at }),
-    });
-    expect(copy.status).toBe(200);
-    const independent = await copy.json() as { from?: unknown; pages: { block?: string }[] };
-    expect(independent.from).toBeUndefined();
-    expect(independent.pages.every((p) => !p.block)).toBe(true);
 
     const read = (await tool<Read>(anaKey, "design_get", { id: made.out.id })).out;
     expect(read.frames.map((f) => [f.id, f.n, f.w, f.h, f.words])).toEqual([["p1", 1, 1080, 1350, slides[0]], ["p2", 2, 1080, 1350, slides[1]]]);

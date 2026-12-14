@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { copyFile, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import { completeFrame, designerSlides } from "./lib/designer-document";
@@ -1415,36 +1415,6 @@ const KEPT_BY_DESIGNER = "This design is edited in the Designer of the Creator T
 // one write to a design at a time (a window's save, an AI's): each reads what the one before it wrote, so a check
 // against `since` and the write after it are never split by another write
 const designTurn = (c: Context) => <T>(run: () => Promise<T>) => inTurn(`design:${c.req.param("id")}`, run);
-
-// A conversion can flatten components and break the link to a Workshop piece. Give the
-// new canvas its own pictures and pages so the original stays editable and linked.
-designsApp.post("/:id/conversion-copy", (c) =>
-  answer(c, async () => {
-    const { since } = await body(c);
-    return designTurn(c)(async () => {
-      const original = await mine(c);
-      if (original.native || original.updatedAt !== since) throw new Changed(original);
-      const { owner, from, kind, format, width, height, styles, pictures, look } = original;
-      const id = randomUUID();
-      const folder = picturesOf(owner, id);
-      const now = Date.now();
-      const name = designName(original.name, " (copy)");
-      const project = from && "session" in from ? (await listed(c.get("user"), [original]))[0]?.project : original.project;
-      const pages = original.pages.map(({ block: _block, ...page }) => page);
-      try {
-        if (original.pictures.length) await mkdir(folder, { recursive: true });
-        for (const picture of original.pictures) {
-          if (!PICTURE.test(picture)) throw new DesignError("A picture could not be copied.");
-          await copyFile(path.join(picturesOf(owner, original.id), picture), path.join(folder, picture));
-        }
-        return await saveNew({ owner, id, name, kind, format, width, height, styles, pictures, look, pages, project, createdAt: now, updatedAt: now });
-      } catch (error) {
-        await rm(folder, { recursive: true, force: true }).catch(() => {});
-        throw error;
-      }
-    });
-  }),
-);
 
 designsApp.put("/:id", (c) =>
   answer(c, async () => {

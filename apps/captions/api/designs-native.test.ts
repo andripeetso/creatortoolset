@@ -42,48 +42,23 @@ describe("native document revisions", () => {
     return { d, p, original, initial, saved, rev: saved.native!.revision!, at: saved.native!.at };
   }
 
-  it("converts a snapshot with its own pictures, leaving the editable original intact", async () => {
-    const original = await (await send("POST", "/api/designs", { format: "square", blank: true, name: "Poster" })).json<Design>();
-    const url = "/api/designs/" + original.id;
-    const image = png(20, 15);
-    const picture = await (await send("POST", url + "/pictures", { type: "image/png", data: image.toString("base64") })).json<{ id: string; updatedAt: number }>();
-    const copyUrl = url + "/conversion-copy";
-    expect((await send("POST", copyUrl, { since: original.updatedAt })).status).toBe(409);
-    expect((await send("POST", copyUrl, { since: picture.updatedAt }, "robin")).status).toBe(404);
-    const copy = await (await send("POST", copyUrl, { since: picture.updatedAt })).json<Design>();
-    expect(copy.id).not.toBe(original.id);
-    expect(copy).toMatchObject({ name: "Poster (copy)", pages: original.pages, pictures: [picture.id] });
-    const at = "/api/designs/" + copy.id;
-    expect((await send("PUT", at + "/native?source=" + copy.updatedAt, await doc("new"))).status).toBe(200);
-    expect((await send("POST", at + "/conversion-copy", { since: copy.updatedAt })).status).toBe(409);
-    expect((await send("PUT", url, { pages: original.pages, since: picture.updatedAt })).status).toBe(200);
-    expect((await send("DELETE", url)).status).toBe(200);
-    expect(await (await send("GET", at + "/pictures/" + picture.id)).bytes()).toEqual(image);
-  });
-
-  it("keeps emoji whole at the title and copy suffix boundaries", async () => {
+  it("keeps emoji whole at the title boundary", async () => {
     for (const n of [111, 112, 113, 119]) {
       const prefix = "a".repeat(n);
       const original = await (await send("POST", "/api/designs", { format: "square", blank: true, name: prefix + "💡" })).json<Design>();
       expect(original.name).toBe(n === 119 ? prefix : prefix + "💡");
-      const copy = await (await send("POST", "/api/designs/" + original.id + "/conversion-copy", { since: original.updatedAt })).json<Design>();
-      expect(copy.name).toBe(prefix.slice(0, 113) + (n === 111 ? "💡" : "") + " (copy)");
-      expect((await (await send("GET", "/api/designs/" + copy.id)).json<Design>()).name).toBe(copy.name);
     }
   });
 
-  it("allows just one creation in the last slot across copies, blank designs and native uploads", async () => {
+  it("allows just one creation in the last slot across blank designs and native uploads", async () => {
     const create = () => send("POST", "/api/designs", { format: "square", blank: true }, "robin");
-    const first = await (await create()).json<Design>();
-    const second = await (await create()).json<Design>();
-    for (let i = 2; i < DESIGN_LIMITS.designs - 1; i++) expect((await create()).status).toBe(200);
-    const copy = (d: Design) => send("POST", "/api/designs/" + d.id + "/conversion-copy", { since: d.updatedAt }, "robin");
+    for (let i = 0; i < DESIGN_LIMITS.designs - 1; i++) expect((await create()).status).toBe(200);
     const bytes = await doc("New");
     const nativeId = randomUUID();
     const createNative = () => send("PUT", "/api/designs/" + nativeId + "/native?create=1", bytes, "robin");
-    const results = await Promise.all([copy(first), copy(second), create(), createNative()]);
-    expect(results.map((r) => r.status).sort()).toEqual([200, 400, 400, 400]);
-    expect(existsSync(path.join(dataDir, "designs", "robin", nativeId))).toBe(results[3]!.status === 200);
+    const results = await Promise.all([create(), create(), createNative()]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400, 400]);
+    expect(existsSync(path.join(dataDir, "designs", "robin", nativeId))).toBe(results[2]!.status === 200);
     expect(await (await send("GET", "/api/designs", undefined, "robin")).json<DesignListed[]>()).toHaveLength(DESIGN_LIMITS.designs);
   });
 
