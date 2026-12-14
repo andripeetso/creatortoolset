@@ -98,7 +98,10 @@ describe("boot", () => {
   it("CT_EXIT_WITH_PARENT: exits once stdin closes", () => {
     const stdin = new PassThrough();
     const exit = vi.fn();
-    exitWithParent(stdin, exit);
+    const log = new PassThrough();
+    exitWithParent(stdin, exit, [log]);
+    // a write to the app's closed log pipe is not a crash: stdin closing ends the server, after its cleanup
+    expect(() => log.emit("error", new Error("write EPIPE"))).not.toThrow();
     expect(exit).not.toHaveBeenCalled();
     stdin.end();
     return new Promise<void>((resolve) => setImmediate(() => {

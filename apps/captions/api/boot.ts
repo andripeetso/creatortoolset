@@ -811,7 +811,9 @@ export const startupProblem = (): string | null =>
   env.isProduction && !env.appSecret ? "APP_SECRET is required in production: without it every request is the admin" : null;
 
 /** CT_EXIT_WITH_PARENT=1: the Mac app holds our stdin, so it closing means the app is gone (macOS has no parent-death signal). */
-export function exitWithParent(stdin: NodeJS.ReadableStream, exit: () => void): void {
+export function exitWithParent(stdin: NodeJS.ReadableStream, exit: () => void, logs: NodeJS.EventEmitter[] = [process.stdout, process.stderr]): void {
+  // the app's end of our log pipe goes with it: a console line written there (EPIPE) ended us before `exit` had cleaned up
+  for (const log of logs) log.on("error", () => {});
   stdin.on("end", exit);
   stdin.on("close", exit);
   stdin.resume();

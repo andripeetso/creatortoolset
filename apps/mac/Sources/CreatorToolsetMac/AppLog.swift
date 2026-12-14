@@ -18,8 +18,9 @@ enum AppLog {
     /// Adds bytes to the end of a log file, making it the first time (the server log too).
     static func append(_ data: Data, to path: String) {
         if let handle = FileHandle(forWritingAtPath: path) {
-            handle.seekToEndOfFile()
-            handle.write(data)
+            // the throwing calls: seekToEndOfFile() and write(_:) raise an exception on a full disk, which ended the app
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
             try? handle.close()
         } else {
             FileManager.default.createFile(atPath: path, contents: data)
