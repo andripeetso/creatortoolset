@@ -4,13 +4,14 @@ import { localThumb } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 
 export const thumbFill = "thumb-fill";
+export const thumbShimmer = "thumb-fill thumb-shimmer";
 
 function showComplete(img: HTMLImageElement | null) {
   if (img?.complete && img.naturalWidth) img.dataset.in = "";
 }
 
-/** A cached thumbnail paints immediately. Keep a quiet shimmer until the image is ready, including during
- * the fallback from a failed local read. A replacement version always starts with a fresh image. */
+/** A cached thumbnail paints immediately. Keep a static placeholder fill (zero animated GPU layers) until the image
+ * is ready, including during the fallback from a failed local read. A replacement version starts with a fresh image. */
 export function ThumbImg({ src, className, style, dim, lazy }: { src: string; className?: string; style?: CSSProperties; dim?: boolean; lazy?: boolean }) {
   const [failed, setFailed] = useState<string>();
   const url = localThumb(src);

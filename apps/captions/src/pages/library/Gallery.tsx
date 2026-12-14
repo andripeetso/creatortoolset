@@ -3,7 +3,7 @@ import { Square } from "lucide-react";
 import { failedWords, LIBRARY_WORDS, type AssetCard } from "@contracts/library";
 import { useDropPreview } from "@/lib/drop-thumbs";
 import { cn } from "@/lib/utils";
-import { ThumbImg, thumbFill } from "@/components/ThumbImg";
+import { ThumbImg, thumbShimmer } from "@/components/ThumbImg";
 import { Near } from "./Near";
 import { cardColumns } from "./views";
 import { stopQuickPlay, useQuickPlay } from "./quick-play";
@@ -37,10 +37,18 @@ const GalleryCell = memo(function GalleryCell({ asset: a, index, picked, tile }:
   );
 });
 
-const galleryColumns = (size?: number | null) => ({
-  className: cn("grid grid-flow-row-dense gap-2", !size && "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]"),
-  style: size ? cardColumns(Math.round(size * 0.45)) : undefined,
-});
+const galleryColumns = (size?: number | null) => {
+  const trackPx = size ? Math.round(size * 0.45) : null;
+  return {
+    className: cn(
+      "grid grid-flow-row-dense gap-2",
+      !size && "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]",
+      trackPx !== null && trackPx <= 130 && "gallery-compact",
+      trackPx !== null && trackPx * 2 <= 130 && "gallery-compact-wide",
+    ),
+    style: trackPx ? cardColumns(trackPx) : undefined,
+  };
+};
 
 /** Fill the open gallery at the chosen density until the listing gives each tile its own shape. */
 export function GalleryFrame({ size }: { size?: number | null }) {
@@ -53,7 +61,7 @@ export function GalleryFrame({ size }: { size?: number | null }) {
           <div
             key={i}
             data-gallery-placeholder
-            className={cn("rounded-md", isWide ? "col-span-2 aspect-[3/2]" : "aspect-[3/4]", thumbFill)}
+            className={cn("rounded-md", isWide ? "col-span-2 aspect-[3/2]" : "aspect-[3/4]", thumbShimmer)}
             style={{ "--i": i % 16 } as CSSProperties}
           />
         );
@@ -75,7 +83,7 @@ function GalleryTail({ assets, allWide }: { assets: readonly AssetCard[]; allWid
             key={`more-${i}`}
             aria-hidden
             data-gallery-placeholder
-            className={cn("min-w-0 rounded-md", isWide ? "col-span-2 aspect-[3/2]" : "aspect-[3/4]", thumbFill)}
+            className={cn("min-w-0 rounded-md", isWide ? "col-span-2 aspect-[3/2]" : "aspect-[3/4]", thumbShimmer)}
             style={{ "--i": i % 16 } as CSSProperties}
           />
         );
@@ -86,7 +94,7 @@ function GalleryTail({ assets, allWide }: { assets: readonly AssetCard[]; allWid
 
 /** `size`: the folders view's card size (views.tsx); a tall clip here is about half a card. */
 /** `lead`: files going in, sized like the clips (./ImportProgress.tsx). */
-export function GalleryGrid({ assets, size, tile, lead, more, picked }: {
+export const GalleryGrid = memo(function GalleryGrid({ assets, size, tile, lead, more, picked }: {
   assets: readonly AssetCard[];
   size?: number | null;
   tile: (a: AssetCard, ownShape: boolean, picked?: boolean) => ReactNode;
@@ -115,7 +123,7 @@ export function GalleryGrid({ assets, size, tile, lead, more, picked }: {
       {photos && <PhotoMasonry assets={assets} size={size ? Math.round(size * 0.45) : null} more={more} picked={picked} tile={photoTile} />}
     </>
   );
-}
+});
 
 /** `onPlay`: a sound's click plays it in place, a double click opens it (AssetTile), and its name always shows (nothing else tells sounds apart). */
 export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asset: AssetCard; onOpen: () => void; onPlay?: () => void; drag?: Drag; ownShape: boolean }) {
@@ -151,7 +159,7 @@ export function GalleryTile({ asset: a, onOpen, onPlay, drag, ownShape }: { asse
       style={ownShape ? { aspectRatio: `${a.width || 4} / ${a.height || 3}` } : undefined}
       className={cn(
         "gallery-tile group relative block w-full overflow-clip rounded-md bg-zinc-900 text-left focus-visible:outline-2 focus-visible:outline-violet-400",
-        !ownShape && (isWide ? "aspect-[3/2]" : "aspect-[3/4]"),
+        !ownShape && (isWide ? "gallery-wide aspect-[3/2]" : "aspect-[3/4]"),
         transferRingClass(a, transfer),
       )}
     >

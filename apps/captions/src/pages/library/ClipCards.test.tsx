@@ -184,6 +184,50 @@ describe("a photo with no picture", () => {
     }
   });
 
+  it("defers mounting tiles flown past during a fast scroll and mounts only the tiles that remain in view on settle", () => {
+    vi.useFakeTimers();
+    let now = 1000;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
+    const slots: Element[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: typeof notify) { notify = callback; }
+      observe(el: Element) { slots.push(el); }
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      const assets = Array.from({ length: 80 }, (_, i) => ({ ...card, id: String(i), versionId: `v${i}`, thumbUrl: `/api/library/media/v${i}/thumb` }));
+      act(() => root.render(<GalleryGrid assets={assets} tile={(a) => <GalleryTile asset={a} ownShape={false} onOpen={() => {}} />} />));
+      // Simulate a fast flick (> 3.5 px/ms): 0 -> 1000px in 50ms.
+      Object.defineProperty(window, "scrollY", { value: 0, configurable: true });
+      window.dispatchEvent(new Event("scroll"));
+      now += 50;
+      Object.defineProperty(window, "scrollY", { value: 1000, configurable: true });
+      window.dispatchEvent(new Event("scroll"));
+
+      const mid = slots[60]!;
+      const rest = slots[75]!;
+      const pass = (targets: Element[], isIntersecting: boolean) =>
+        act(() => notify(targets.map((target) => ({ target, isIntersecting, boundingClientRect: new DOMRect(0, 0, 150, 200) }))));
+
+      // Both enter during fast scroll: neither mounts immediately.
+      pass([mid, rest], true);
+      expect(mid.querySelector("img")).toBeNull();
+      expect(rest.querySelector("img")).toBeNull();
+      // User keeps scrolling past `mid` before settling: `mid` exits.
+      pass([mid], false);
+      // Scroll settles after 80ms: only `rest` mounts; flown-past `mid` never mounted or fetched.
+      act(() => { vi.advanceTimersByTime(100); });
+      expect(mid.querySelector("img")).toBeNull();
+      expect(rest.querySelector("img")).not.toBeNull();
+    } finally {
+      perfSpy.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders animated tail placeholders directly inside the mosaic grid and photo masonry columns when more pages exist", () => {
     const mixed: AssetCard[] = [
       { ...card, id: "tall-1", versionId: "v1", width: 1080, height: 1920 },

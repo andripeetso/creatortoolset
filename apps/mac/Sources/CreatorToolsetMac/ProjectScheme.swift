@@ -60,9 +60,25 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     final class LiveTasks {
         private let lock = NSLock()
         private var tasks: [ObjectIdentifier: WKURLSchemeTask] = [:]
+        private var work: [ObjectIdentifier: Task<Void, Never>] = [:]
         subscript(id: ObjectIdentifier) -> WKURLSchemeTask? {
             get { lock.withLock { tasks[id] } }
-            set { lock.withLock { tasks[id] = newValue } }
+            set {
+                let cancelled: Task<Void, Never>? = lock.withLock {
+                    tasks[id] = newValue
+                    if newValue == nil { return work.removeValue(forKey: id) }
+                    return nil
+                }
+                cancelled?.cancel()
+            }
+        }
+        func attach(_ job: Task<Void, Never>, to id: ObjectIdentifier) {
+            let live = lock.withLock { () -> Bool in
+                guard tasks[id] != nil else { return false }
+                work[id] = job
+                return true
+            }
+            if !live { job.cancel() }
         }
         var isEmpty: Bool { lock.withLock { tasks.isEmpty } }
         func contains(_ id: ObjectIdentifier) -> Bool { lock.withLock { tasks[id] != nil } }
@@ -72,6 +88,14 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     private let ioQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.creatortoolset.ctlocal.io"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 8
+        return q
+    }()
+    /// Dedicated queue for thumbnail disk cache lookups so video streaming never stalls gallery tiles.
+    private let thumbQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.creatortoolset.ctlocal.thumb"
         q.qualityOfService = .userInitiated
         q.maxConcurrentOperationCount = 8
         return q
@@ -90,6 +114,10 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     private struct Passed { let real: String, type: String, dev: dev_t, ino: ino_t, at: CFAbsoluteTime, gen: UInt64 }
     private var passed: [String: Passed] = [:]
     private let passedLock = NSLock()
+    private struct CachedCookies { let cookies: [HTTPCookie]; let at: CFAbsoluteTime; let gen: UInt64 }
+    private static let cookieLock = NSLock()
+    private static var cookieCache: [String: CachedCookies] = [:]
+    private static let cookieTTL: CFTimeInterval = 5
     private static let gateGenLock = NSLock()
     private static var gateGeneration: UInt64 = 0
     /// (not private: the tests set their own)
@@ -102,6 +130,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// a prior account's `ctlocal://thumb/` entry.
     static func invalidateGateCache() {
         gateGenLock.withLock { gateGeneration &+= 1 }
+        cookieLock.withLock { cookieCache.removeAll() }
         LocalMediaServer.shared.invalidateCache()
         DispatchQueue.main.async {
             WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeMemoryCache], modifiedSince: .distantPast) {}
@@ -255,52 +284,82 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     }
 
     /// A Media Library thumb (ThumbCache.swift). Runs on the main thread, so every answer is made from a background queue:
-    /// `deliver` waits for the main thread. Only the page's own server; the account is asked once per server, as ProxyCache does.
+    /// `deliverAsync` hops to the main thread without blocking workers. Only the page's own server; the account is asked
+    /// once per server, as ProxyCache does, and origin cookies are cached briefly so bursts don't hammer MainActor IPC.
     private func serveThumb(_ url: URL, page: URL?, store: WKHTTPCookieStore, task: WKURLSchemeTask) {
         nonisolated(unsafe) let task = task   // only answered through reply, deliver or answer, off the main thread
         guard let target = ThumbCache.target(from: url), let page, page.scheme == "http" || page.scheme == "https",
               let origin = ThumbCache.origin(page) else {
             return DispatchQueue.global(qos: .userInitiated).async { self.reply(task, url, 404) }
         }
-        // the window's cookies only when the server is asked: a kept thumb is read with no trip to WebKit for them
-        let jar: @MainActor () async -> [HTTPCookie] = {
-            cookies(for: origin, in: await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } })
+        let originKey = origin.absoluteString
+        let jar: @Sendable () async -> [HTTPCookie] = {
+            let gen = Self.currentGateGeneration
+            let now = CFAbsoluteTimeGetCurrent()
+            if let hit = Self.cookieLock.withLock({ Self.cookieCache[originKey] }),
+               hit.gen == gen, now - hit.at < Self.cookieTTL {
+                return hit.cookies
+            }
+            let fetched = await Task { @MainActor in
+                let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
+                return cookies(for: origin, in: all)
+            }.value
+            Self.cookieLock.withLock {
+                if Self.currentGateGeneration == gen {
+                    Self.cookieCache[originKey] = CachedCookies(cookies: fetched, at: CFAbsoluteTimeGetCurrent(), gen: gen)
+                }
+            }
+            return fetched
         }
-        let read = { (account: String?) in
-            self.ioQueue.addOperation {
+        let read: @Sendable (String?) -> Void = { account in
+            self.thumbQueue.addOperation {
                 guard self.isLive(task) else { return }
                 self.thumb(url, target: target, origin: origin, cookies: jar, account: account, task: task)
             }
         }
         if let account = ProxyCache.thumbnailAccount(page: page) { return read(account) }
-        Task { @MainActor in
+        let taskId = ObjectIdentifier(task)
+        let job = Task { @MainActor in
+            guard !Task.isCancelled, self.live.contains(taskId) else { return }
             await ProxyCache.checkAccount(page: page) { Site(base: origin, cookies: await jar()) }
+            guard !Task.isCancelled, self.live.contains(taskId) else { return }
             read(ProxyCache.thumbnailAccount(page: page))
         }
+        live.attach(job, to: taskId)
     }
 
     /// The kept file when the window's account has it, else the server's answer, kept when ThumbCache.keeps says so. With no
     /// account known (signed out, or the server did not say), the server answers and nothing is kept.
-    func thumb(_ url: URL, target: String, origin: URL, cookies: @escaping @MainActor () async -> [HTTPCookie], account: String?, task: WKURLSchemeTask) {
+    func thumb(_ url: URL, target: String, origin: URL, cookies: @escaping @Sendable () async -> [HTTPCookie], account: String?, task: WKURLSchemeTask) {
         nonisolated(unsafe) let task = task
+        let taskId = ObjectIdentifier(task)
+        guard live.contains(taskId) else { return }
         let immutable = ThumbCache.isWebCacheImmutable(target: target, account: account)
         let file = account.map { ThumbCache.file(in: ThumbCache.dir, origin: origin, account: $0, target: target) }
-        if let file, let data = ThumbCache.read(file) { return answer(url, 200, data, immutable: immutable, task) }
-        Task {
+        if let file, let data = ThumbCache.readFast(file) { return answer(url, 200, data, immutable: immutable, task) }
+        let job = Task {
+            guard !Task.isCancelled, self.live.contains(taskId) else { return }
             do {
-                let (status, data, cacheControl) = try await ThumbCache.fetch(origin: origin, target: target, cookies: await cookies())
+                let (status, data, cacheControl) = try await ThumbCache.fetch(origin: origin, target: target, cookies: cookies)
+                guard !Task.isCancelled, self.live.contains(taskId) else { return }
                 let keep = ThumbCache.keeps(target: target, status: status, cacheControl: cacheControl)
                 self.answer(url, status, data, immutable: keep && immutable, task)
                 if keep, let file {
-                    DispatchQueue.global(qos: .userInitiated).async {
+                    ThumbCache.ioQueue.async {
                         try? ThumbCache.write(data, to: file)
                         ThumbCache.pruneIfDue(ThumbCache.dir)
                     }
                 }
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
             } catch {
+                guard !Task.isCancelled, self.live.contains(taskId) else { return }
                 self.deliverAsync(task) { $0.didFailWithError(error) }
             }
         }
+        live.attach(job, to: taskId)
     }
 
     private func answer(_ url: URL, _ status: Int, _ data: Data, immutable: Bool, _ task: WKURLSchemeTask) {

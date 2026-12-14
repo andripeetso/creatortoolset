@@ -48,6 +48,8 @@ function loadPicture(src: string): Promise<void> {
 const idle = () =>
   new Promise<void>((resolve) => (typeof requestIdleCallback === "function" ? requestIdleCallback(() => resolve(), { timeout: 2000 }) : setTimeout(resolve, 200)));
 
+const SCROLL_QUIET_MS = 600;
+
 /** Warms this Mac's copy of a library's thumbnails, newest first. Returns how many pictures it asked for. */
 export async function warmThumbs(
   libraryId: string,
@@ -61,13 +63,25 @@ export async function warmThumbs(
   const whole = now - lastFull(libraryId) > FULL_EVERY_MS;
   let asked = 0;
   let missed = false;
+  let lastScrollAt = 0;
+  const onScroll = () => { lastScrollAt = Date.now(); };
+  if (typeof window !== "undefined") window.addEventListener("scroll", onScroll, { passive: true });
+  const waitQuiet = async () => {
+    for (;;) {
+      const elapsed = Date.now() - lastScrollAt;
+      if (!lastScrollAt || elapsed >= SCROLL_QUIET_MS) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, SCROLL_QUIET_MS - elapsed));
+    }
+    await idle();
+  };
   try {
     let cursor: string | undefined;
     do {
-      await idle();
+      await waitQuiet();
       const page = await list(cursor);
       const srcs = page.items.flatMap((a) => (a.thumbUrl ? [localThumb(a.thumbUrl)!] : [])).slice(0, MAX - asked);
       for (let i = 0; i < srcs.length; i += AT_ONCE) {
+        if (i > 0) await waitQuiet();
         const batch = srcs.slice(i, i + AT_ONCE);
         const results = await Promise.allSettled(batch.map(load));
         if (results.some((result) => result.status === "rejected")) missed = true;
@@ -79,6 +93,8 @@ export async function warmThumbs(
     else if (whole) markFull(libraryId, now);
   } catch {
     warmed.delete(libraryId); // the next window or visit tries again
+  } finally {
+    if (typeof window !== "undefined") window.removeEventListener("scroll", onScroll);
   }
   return asked;
 }

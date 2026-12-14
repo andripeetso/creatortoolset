@@ -30,4 +30,12 @@ final class TitleBarTests: XCTestCase {
             XCTAssertEqual(lightRed, 0xfa / 255, accuracy: 0.005)
         }
     }
+
+    @MainActor
+    func testShouldDrawBackgroundOnlyDisablesWhenEditorSlotIsVisible() {
+        XCTAssertTrue(AppWebView.shouldDrawBackground(editorOpen: false, editorVisible: false))
+        XCTAssertTrue(AppWebView.shouldDrawBackground(editorOpen: false, editorVisible: true))
+        XCTAssertTrue(AppWebView.shouldDrawBackground(editorOpen: true, editorVisible: false))
+        XCTAssertFalse(AppWebView.shouldDrawBackground(editorOpen: true, editorVisible: true))
+    }
 }

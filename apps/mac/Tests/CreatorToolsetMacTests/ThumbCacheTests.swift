@@ -121,4 +121,66 @@ final class ThumbCacheTests: XCTestCase {
         let afterStale = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
         XCTAssertGreaterThan(afterStale.timeIntervalSince(stale), 3600)
     }
+
+    /// FetchGate serves queued waiters newest-first (LIFO) and drops cancelled waiters cleanly without leaking slots.
+    func testFetchGatePrioritizesNewestAndDropsCancelledWaiters() async {
+        let gate = ThumbCache.FetchGate(limit: 1)
+        let first = await gate.acquire()
+        XCTAssertTrue(first)
+
+        let order = OrderLog()
+        let t1 = Task {
+            let ok = await gate.acquire()
+            if ok { order.append(1); await gate.release() }
+        }
+        let t2 = Task {
+            let ok = await gate.acquire()
+            if ok { order.append(2); await gate.release() }
+        }
+        let t3 = Task {
+            let ok = await gate.acquire()
+            if ok { order.append(3); await gate.release() }
+        }
+        // Let all three waiters queue behind the held slot.
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        // Cancel the middle waiter before releasing: it must exit without ever acquiring.
+        t2.cancel()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        await gate.release()
+        await t1.value
+        await t2.value
+        await t3.value
+        XCTAssertEqual(order.values, [3, 1])
+
+        // Slot must be free again after all tasks finish.
+        let again = await gate.acquire()
+        XCTAssertTrue(again)
+        await gate.release()
+    }
+
+    /// Stopping a scheme task cancels its attached fetch Task immediately so scrolled-past thumbnails stop fetching.
+    func testStoppingLiveTaskCancelsAttachedWork() async {
+        let scheme = ProjectScheme(root: { FileManager.default.temporaryDirectory })
+        let task = FakeTask(ThumbCache.url(target: thumb))
+        let id = ObjectIdentifier(task)
+        scheme.live[id] = task
+        let cancelled = expectation(description: "work cancelled")
+        let job = Task {
+            do {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+            } catch is CancellationError {
+                cancelled.fulfill()
+            } catch {}
+        }
+        scheme.live.attach(job, to: id)
+        scheme.live[id] = nil
+        await fulfillment(of: [cancelled], timeout: 2)
+    }
+}
+
+private final class OrderLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Int] = []
+    func append(_ n: Int) { lock.withLock { items.append(n) } }
+    var values: [Int] { lock.withLock { items } }
 }

@@ -64,14 +64,28 @@ enum ThumbCache {
         return dir.appendingPathComponent(SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined() + ".jpg")
     }
 
+    /// Background queue for thumbnail disk writes, pruning, and deferred LRU mtime updates.
+    static let ioQueue = DispatchQueue(label: "com.creatortoolset.thumb-io", qos: .utility)
+
     /// The kept bytes of a file, its use time renewed at most once an hour (the least recently used goes first in `prune`); nil when not kept.
     static func read(_ file: URL) -> Data? {
         guard let data = try? Data(contentsOf: file) else { return nil }
+        touchIfStale(file)
+        return data
+    }
+
+    /// Reads cached bytes without blocking on `stat`/`utimes` metadata writes; renews stale (>1h) mtime off the hot path.
+    static func readFast(_ file: URL) -> Data? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        ioQueue.async { touchIfStale(file) }
+        return data
+    }
+
+    private static func touchIfStale(_ file: URL) {
         let mtime = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
         if mtime == nil || Date().timeIntervalSince(mtime!) > 3600 {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
         }
-        return data
     }
 
     static func write(_ data: Data, to file: URL) throws {
@@ -106,11 +120,60 @@ enum ThumbCache {
         }
     }
 
+    /// Bounds concurrent server thumbnail fetches and serves waiters newest-first (LIFO) so fast scrolling never
+    /// floods the server or starves visible tiles behind scrolled-past rows. Cancelled tasks exit without waiting.
+    actor FetchGate {
+        private let limit: Int
+        private var active = 0
+        private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+        init(limit: Int) { self.limit = max(1, limit) }
+
+        func acquire() async -> Bool {
+            if Task.isCancelled { return false }
+            if active < limit {
+                active += 1
+                return true
+            }
+            let id = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                    if Task.isCancelled {
+                        c.resume(returning: false)
+                    } else {
+                        waiters.append((id, c))
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id) }
+            }
+        }
+
+        private func cancelWaiter(_ id: UUID) {
+            if let idx = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: idx)
+                waiter.continuation.resume(returning: false)
+            }
+        }
+
+        func release() {
+            if let next = waiters.popLast() {
+                next.continuation.resume(returning: true)
+                return
+            }
+            active = max(0, active - 1)
+        }
+    }
+
+    static let fetchGate = FetchGate(limit: 12)
+
     /// No URL cache under it: the kept file is the only copy on this Mac.
     static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 12
+        config.timeoutIntervalForRequest = 20
         return URLSession(configuration: config, delegate: Redirects(), delegateQueue: nil)
     }()
 
@@ -133,12 +196,28 @@ enum ThumbCache {
 
     /// The server's answer to a target: its status, bytes and Cache-Control, asked of `origin` with the window's cookies.
     static func fetch(origin: URL, target: String, cookies: [HTTPCookie]) async throws -> (status: Int, data: Data, cacheControl: String?) {
-        var request = URLRequest(url: URL(string: target, relativeTo: origin) ?? origin)
-        request.httpShouldHandleCookies = false
-        request.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: cookies)
-        let (data, response) = try await session.data(for: request)
-        let http = response as? HTTPURLResponse
-        return (http?.statusCode ?? 0, data, http?.value(forHTTPHeaderField: "Cache-Control"))
+        try await fetch(origin: origin, target: target, cookies: { cookies })
+    }
+
+    /// Gated newest-first fetch: resolves cookies only once a concurrency slot is acquired so cancelled scrolled-past
+    /// thumbnails never touch WebKit's cookie store or the network.
+    static func fetch(origin: URL, target: String, cookies: @escaping @Sendable () async -> [HTTPCookie]) async throws -> (status: Int, data: Data, cacheControl: String?) {
+        guard await fetchGate.acquire() else { throw CancellationError() }
+        do {
+            try Task.checkCancellation()
+            let jar = await cookies()
+            try Task.checkCancellation()
+            var request = URLRequest(url: URL(string: target, relativeTo: origin) ?? origin)
+            request.httpShouldHandleCookies = false
+            request.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: jar)
+            let (data, response) = try await session.data(for: request)
+            let http = response as? HTTPURLResponse
+            await fetchGate.release()
+            return (http?.statusCode ?? 0, data, http?.value(forHTTPHeaderField: "Cache-Control"))
+        } catch {
+            await fetchGate.release()
+            throw error
+        }
     }
 
     /// Whether an answer is kept: a 200, and for a Review thumb only one the server says never changes (its managers'; a

@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, Folder, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
@@ -316,14 +316,17 @@ export default function LibraryPage() {
     setMore(null);
     return () => { ++seq.current; };
   }, [viewKey]);
-  const shownIds = new Set(first.data?.items.map((a) => a.id));
   // while a term is typed the grid is the search's own answer, best first: by words, by what is said, or by meaning. A
   // saved search with words runs that search, and a term typed in it narrows it
   const words = [smart?.query?.q, term].filter(Boolean).join(" ");
   const searching = !!words && !trash && !source;
-  const items = searching
-    ? [...new Map((found?.hits ?? []).map((h) => [h.asset.id, h.asset])).values()]
-    : [...(first.data?.items ?? []), ...(extra?.items.filter((a) => !shownIds.has(a.id)) ?? [])];
+  const items = useMemo(() => {
+    if (searching) return [...new Map((found?.hits ?? []).map((h) => [h.asset.id, h.asset])).values()];
+    const head = first.data?.items ?? [];
+    if (!extra?.items.length) return head;
+    const headIds = new Set(head.map((a) => a.id));
+    return [...head, ...extra.items.filter((a) => !headIds.has(a.id))];
+  }, [searching, found?.hits, first.data?.items, extra?.items]);
   const said = found?.hits.filter((h) => h.seconds !== undefined) ?? [];
   const next = searching ? undefined : extra ? extra.next : first.data?.next;
   // the tabs' counts (A-roll, B-roll, photos), read again after every change to the library
@@ -1333,7 +1336,7 @@ export default function LibraryPage() {
           // stays put while the grid scrolls, with its own scroll; its scrollbar never moves what is in it
           <aside
             aria-label="Sort and filter"
-            className="sticky top-[var(--bar-h)] hidden h-[calc(100dvh-var(--bar-h))] w-60 shrink-0 overflow-y-auto border-r border-zinc-500/15 px-4 py-4 [scrollbar-gutter:stable] lg:block"
+            className="sticky top-[var(--bar-h)] hidden h-[calc(100dvh-var(--bar-h))] w-60 shrink-0 overflow-y-auto border-r border-zinc-500/15 bg-background px-4 py-4 [scrollbar-gutter:stable] lg:block"
           >
             {sidebar}
           </aside>

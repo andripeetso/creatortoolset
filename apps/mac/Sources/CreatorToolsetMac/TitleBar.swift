@@ -60,9 +60,10 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         let secure = NSSelectorFromString("_registerURLSchemeAsSecure:")
         if config.processPool.responds(to: secure) { config.processPool.perform(secure, with: ProjectScheme.scheme) }
         super.init(frame: .zero, configuration: config)
-        // no white square before the first page paints: the window's own (dark or light) background shows instead
-        // private key: checked first, so a macOS without it brings the white square back instead of a launch crash
-        if responds(to: NSSelectorFromString("_setDrawsBackground:")) { setValue(false, forKey: "drawsBackground") }
+        // Paint unpainted tiles and pre-first-paint frames with the app's backdrop instead of making the root scroll
+        // layer non-opaque; transparency is enabled only while the native editor slot underneath is open and visible.
+        underPageBackgroundColor = Self.backdropColor(themeColor: nil)
+        syncDrawsBackground()
         // Retains self: the window's one web view lives as long as the app.
         configuration.userContentController.add(self, name: "window")
         configuration.userContentController.add(self, name: "appLog")
@@ -222,6 +223,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
 
     /// Puts the editor under this view, at the page's slot.
     private func placeEditor() {
+        syncDrawsBackground()
         guard let editorView, let superview else { return }
         if editorView.superview !== superview { superview.addSubview(editorView, positioned: .below, relativeTo: self) }
         let slot = editorViewport.rect, zoom = pageZoom, shown = editorOpen && editorViewport.visible
@@ -229,6 +231,18 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         // timeline behind it
         if !shown || !editorViewport.interactive, window?.firstResponder === editorView { window?.makeFirstResponder(self) }
         editorView.place(convert(CGRect(x: slot.minX * zoom, y: slot.minY * zoom, width: slot.width * zoom, height: slot.height * zoom), to: superview), shown: shown)
+    }
+
+    static func shouldDrawBackground(editorOpen: Bool, editorVisible: Bool) -> Bool {
+        !(editorOpen && editorVisible)
+    }
+
+    private func syncDrawsBackground() {
+        let opaque = Self.shouldDrawBackground(editorOpen: editorOpen, editorVisible: editorViewport.visible)
+        guard responds(to: NSSelectorFromString("_setDrawsBackground:")) else { return }
+        if (value(forKey: "drawsBackground") as? Bool) != opaque {
+            setValue(opaque, forKey: "drawsBackground")
+        }
     }
 
     override func viewDidMoveToSuperview() {
@@ -424,7 +438,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         window.titleVisibility = .hidden
         window.styleMask.insert(.fullSizeContentView)
         syncBackdrop()
-        themeWatch = observe(\.themeColor) { [weak self] _, _ in
+        themeWatch = observe(\.themeColor, options: [.initial, .new]) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.syncBackdrop() }
         }
         placeButtons()
@@ -447,11 +461,12 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         }
     }
 
-    /// Matches the window backdrop to the page's active theme-color (index.html / share-theme.ts) so unpainted
-    /// WebKit scroll tiles never flash dark behind a Light Mode page (or light behind Dark Mode).
+    /// Matches both WebKit's under-page color and the window backdrop to the page's active theme-color
+    /// (index.html / share-theme.ts) so unpainted scroll tiles never flash dark behind a Light Mode page (or vice versa).
     private func syncBackdrop() {
-        guard let window else { return }
-        window.backgroundColor = Self.backdropColor(themeColor: themeColor)
+        let bg = Self.backdropColor(themeColor: themeColor)
+        underPageBackgroundColor = bg
+        window?.backgroundColor = bg
     }
 
     static func backdropColor(themeColor: NSColor?) -> NSColor {

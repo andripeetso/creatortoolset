@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { AudioLines, Clock, FileText, Image as ImageIcon, Laptop, Loader2, Square, Video } from "lucide-react";
 import { SPRITE_FRAMES, type AssetCard, type AssetKind } from "@contracts/library";
 import { ClipStage } from "@/components/LibraryProcessing";
@@ -7,7 +7,7 @@ import { libraryBadges } from "@/lib/library-slots";
 import { localThumb } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
-import { ThumbImg, thumbFill } from "@/components/ThumbImg";
+import { ThumbImg, thumbShimmer } from "@/components/ThumbImg";
 import { Near } from "./Near";
 import { playbackTime } from "./clip";
 import { stopQuickPlay, useQuickPlay } from "./quick-play";
@@ -117,7 +117,7 @@ export function RowFrame() {
   return (
     <div aria-hidden="true" className="flex flex-col gap-1.5">
       {Array.from({ length: 6 }, (_, i) => (
-        <div key={i} className={cn("h-[58px] rounded-lg border border-zinc-800/60", thumbFill)} style={{ "--i": i } as CSSProperties} />
+        <div key={i} className={cn("h-[58px] rounded-lg border border-zinc-800/60", thumbShimmer)} style={{ "--i": i } as CSSProperties} />
       ))}
     </div>
   );
@@ -129,7 +129,7 @@ export function TileFrame({ columns }: { columns?: CSSProperties }) {
     <ul aria-hidden="true" className={columns ? "grid gap-3" : "grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"} style={columns}>
       {Array.from({ length: 8 }, (_, i) => (
         <li key={i} className="flex flex-col gap-1.5">
-          <div className={cn("aspect-video w-full rounded-lg ring-1 ring-zinc-500/20", thumbFill)} style={{ "--i": i } as CSSProperties} />
+          <div className={cn("aspect-video w-full rounded-lg ring-1 ring-zinc-500/20", thumbShimmer)} style={{ "--i": i } as CSSProperties} />
           <div className="h-5 w-2/3 rounded bg-zinc-800/50" />
         </li>
       ))}
@@ -441,7 +441,7 @@ const PhotoCell = memo(function PhotoCell({
 
 /** Photos in their own proportions, in columns: the cards view when only images are shown (LibraryPage.tsx).
  *  `size`: the card size slider's column width (views.tsx); none, the screen width's own count. */
-export function PhotoMasonry({ assets, tile, size, more, picked }: {
+export const PhotoMasonry = memo(function PhotoMasonry({ assets, tile, size, more, picked }: {
   assets: readonly AssetCard[];
   tile: (a: AssetCard, picked?: boolean) => ReactNode;
   size?: number | null;
@@ -465,15 +465,19 @@ export function PhotoMasonry({ assets, tile, size, more, picked }: {
   const cols = size && width ? masonryColumns(width, size) : byScreen;
   // The gallery has no caption below the photo. Count the actual gap when choosing the
   // shortest column, but keep the placeholder exactly the same shape as the picture.
-  const ratio = (a: AssetCard) => (a.height || 3) / (a.width || 4);
-  const spacing = size && width ? 12 / Math.max(1, (width + 12) / cols - 12) : 0;
-  const tall = (a: AssetCard) => ratio(a) + spacing;
+  const colWidth = size && width ? (width + 12) / cols - 12 : null;
+  const spacing = colWidth !== null ? 12 / Math.max(1, colWidth) : 0;
+  const compact = (colWidth !== null && colWidth <= 130) || (!!size && size <= 130);
   const ready = !(sized && width === null);
-  const heights: number[] = [];
-  const columns = ready ? intoColumns(assets, cols, tall, heights) : [];
-  const tail = ready && more ? masonryTail(assets, heights, spacing) : null;
+  const { columns, tail } = useMemo(() => {
+    if (!ready) return { columns: [] as AssetCard[][], tail: null as string[][] | null };
+    const tall = (a: AssetCard) => (a.height || 3) / (a.width || 4) + spacing;
+    const heights: number[] = [];
+    const colsOut = intoColumns(assets, cols, tall, heights);
+    return { columns: colsOut, tail: more ? masonryTail(assets, heights, spacing) : null };
+  }, [ready, assets, cols, spacing, more]);
   return (
-    <div ref={box} className="flex items-start gap-3">
+    <div ref={box} className={cn("flex items-start gap-3", compact && "gallery-compact")}>
       {columns.map((c, i) => (
         <div key={i} className="flex min-w-0 flex-1 flex-col gap-3">
           {c.map((a, row) => (
@@ -484,7 +488,7 @@ export function PhotoMasonry({ assets, tile, size, more, picked }: {
               key={`more-${k}`}
               aria-hidden
               data-gallery-placeholder
-              className={cn("w-full rounded-md", thumbFill)}
+              className={cn("w-full rounded-md", thumbShimmer)}
               style={{ aspectRatio, "--i": (i + k * 2) % 16 } as CSSProperties}
             />
           ))}
@@ -492,4 +496,4 @@ export function PhotoMasonry({ assets, tile, size, more, picked }: {
       ))}
     </div>
   );
-}
+});
