@@ -50,4 +50,36 @@ describe("warmThumbs", () => {
     await warmThumbs("lib_e", { list: async (c) => (seen.push(c), list(c)), load: async () => {}, now: 1_000_000 + 3600_000 });
     expect(seen).toEqual([undefined]);
   });
+
+  it("pauses between batches while the window is scrolling and removes its listener on completion", async () => {
+    vi.useFakeTimers();
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+    try {
+      const six: AssetPage = { items: Array.from({ length: 6 }, (_, i) => card(`s${i}`)) };
+      let loaded = 0;
+      const load = vi.fn(async () => {
+        loaded += 1;
+        // Simulate active scrolling right as the first batch of 3 finishes.
+        if (loaded === 3) window.dispatchEvent(new Event("scroll"));
+      });
+      const done = warmThumbs("lib_scroll", { list: async () => six, load });
+      // Flush initial waitQuiet + first batch of 3.
+      await vi.advanceTimersByTimeAsync(10);
+      expect(load).toHaveBeenCalledTimes(3);
+      // 300ms after scroll (< 600ms): next batch must still be paused.
+      await vi.advanceTimersByTimeAsync(300);
+      expect(load).toHaveBeenCalledTimes(3);
+      // Another scroll resets the 600ms quiet window.
+      window.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(load).toHaveBeenCalledTimes(3);
+      // Once 600ms pass quietly, the remaining batch finishes and cleans up the scroll listener.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await done).toBe(6);
+      expect(removeSpy).toHaveBeenCalledWith("scroll", expect.any(Function));
+    } finally {
+      removeSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

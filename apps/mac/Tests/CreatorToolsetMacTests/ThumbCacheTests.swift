@@ -112,12 +112,14 @@ final class ThumbCacheTests: XCTestCase {
         let fresh = Date().addingTimeInterval(-120)
         try FileManager.default.setAttributes([.modificationDate: fresh], ofItemAtPath: file.path)
         XCTAssertEqual(ThumbCache.read(file), Data([1, 2, 3]))
+        ThumbCache.ioQueue.sync {}
         let afterFresh = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
         XCTAssertEqual(afterFresh.timeIntervalSince1970, fresh.timeIntervalSince1970, accuracy: 2.0)
 
         let stale = Date().addingTimeInterval(-7200)
         try FileManager.default.setAttributes([.modificationDate: stale], ofItemAtPath: file.path)
         XCTAssertEqual(ThumbCache.read(file), Data([1, 2, 3]))
+        ThumbCache.ioQueue.sync {}
         let afterStale = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
         XCTAssertGreaterThan(afterStale.timeIntervalSince(stale), 3600)
     }
@@ -128,24 +130,32 @@ final class ThumbCacheTests: XCTestCase {
         let first = await gate.acquire()
         XCTAssertTrue(first)
 
+        func waitForWaiters(_ expected: Int) async {
+            for _ in 0..<200 {
+                if await gate.waiterCount == expected { return }
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+        }
+
         let order = OrderLog()
         let t1 = Task {
             let ok = await gate.acquire()
             if ok { order.append(1); await gate.release() }
         }
+        await waitForWaiters(1)
         let t2 = Task {
             let ok = await gate.acquire()
             if ok { order.append(2); await gate.release() }
         }
+        await waitForWaiters(2)
         let t3 = Task {
             let ok = await gate.acquire()
             if ok { order.append(3); await gate.release() }
         }
-        // Let all three waiters queue behind the held slot.
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await waitForWaiters(3)
         // Cancel the middle waiter before releasing: it must exit without ever acquiring.
         t2.cancel()
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        await waitForWaiters(2)
         await gate.release()
         await t1.value
         await t2.value
@@ -156,6 +166,53 @@ final class ThumbCacheTests: XCTestCase {
         let again = await gate.acquire()
         XCTAssertTrue(again)
         await gate.release()
+    }
+
+    /// Cookie cache coalesces concurrent lookups, skips caching empty jars, and invalidates immediately on clear/evict.
+    func testCookieCacheCoalescesSkipsEmptyAndClearsImmediately() async {
+        let origin = "https://cookie-test-\(UUID().uuidString).example"
+        defer { ProjectScheme.evictCookieCache(origin: origin) }
+
+        let emptyCount = Counter()
+        let empty1 = await ProjectScheme.cachedCookies(for: origin) { emptyCount.inc(); return [] }
+        let empty2 = await ProjectScheme.cachedCookies(for: origin) { emptyCount.inc(); return [] }
+        XCTAssertTrue(empty1.isEmpty && empty2.isEmpty)
+        XCTAssertEqual(emptyCount.value, 2, "Empty cookie jars must never be cached across sign-in transitions")
+
+        let cookie = HTTPCookie(properties: [
+            .domain: "cookie-test.example",
+            .path: "/",
+            .name: "sid",
+            .value: "abc",
+        ])!
+        let fetchCount = Counter()
+        let results = await withTaskGroup(of: [HTTPCookie].self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    await ProjectScheme.cachedCookies(for: origin) {
+                        fetchCount.inc()
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                        return [cookie]
+                    }
+                }
+            }
+            var all: [[HTTPCookie]] = []
+            for await r in group { all.append(r) }
+            return all
+        }
+        XCTAssertEqual(fetchCount.value, 1, "Concurrent misses must coalesce into a single WebKit cookie lookup")
+        XCTAssertTrue(results.allSatisfy { $0.first?.value == "abc" })
+
+        // Cache hit without refetching.
+        let cached = await ProjectScheme.cachedCookies(for: origin) { fetchCount.inc(); return [] }
+        XCTAssertEqual(cached.first?.value, "abc")
+        XCTAssertEqual(fetchCount.value, 1)
+
+        // Immediate invalidation drops stale session cookies (e.g. on sign-out or cookie store mutation).
+        ProjectScheme.clearCookieCache()
+        let afterClear = await ProjectScheme.cachedCookies(for: origin) { fetchCount.inc(); return [] }
+        XCTAssertTrue(afterClear.isEmpty)
+        XCTAssertEqual(fetchCount.value, 2)
     }
 
     /// Stopping a scheme task cancels its attached fetch Task immediately so scrolled-past thumbnails stop fetching.
@@ -183,4 +240,11 @@ private final class OrderLog: @unchecked Sendable {
     private var items: [Int] = []
     func append(_ n: Int) { lock.withLock { items.append(n) } }
     var values: [Int] { lock.withLock { items } }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func inc() { lock.withLock { n += 1 } }
+    var value: Int { lock.withLock { n } }
 }

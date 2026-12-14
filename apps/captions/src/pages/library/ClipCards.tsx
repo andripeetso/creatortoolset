@@ -467,7 +467,7 @@ export const PhotoMasonry = memo(function PhotoMasonry({ assets, tile, size, mor
   // shortest column, but keep the placeholder exactly the same shape as the picture.
   const colWidth = size && width ? (width + 12) / cols - 12 : null;
   const spacing = colWidth !== null ? 12 / Math.max(1, colWidth) : 0;
-  const compact = (colWidth !== null && colWidth <= 130) || (!!size && size <= 130);
+  const compact = colWidth !== null ? colWidth <= 130 : (!!size && size <= 130);
   const ready = !(sized && width === null);
   const { columns, tail } = useMemo(() => {
     if (!ready) return { columns: [] as AssetCard[][], tail: null as string[][] | null };

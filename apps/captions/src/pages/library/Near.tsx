@@ -115,10 +115,7 @@ export function Near({ children, className, size, same, fixed, index }: {
     let seen = false;
     const mount = () => {
       seen = true;
-      if (!mountedRef.current) {
-        mountedRef.current = true;
-        setNear(true);
-      }
+      setNear(true);
     };
     return watch(el, (entry) => {
       if (entry.isIntersecting) {
@@ -135,10 +132,7 @@ export function Near({ children, className, size, same, fixed, index }: {
           own.current = entry.boundingClientRect.height;
           recent.set(el, () => {
             seen = false;
-            if (mountedRef.current) {
-              mountedRef.current = false;
-              startTransition(() => setNear(false));
-            }
+            startTransition(() => setNear(false));
           });
           if (recent.size > NEAR_KEEP) {
             const [oldest, release] = recent.entries().next().value!;
@@ -146,7 +140,6 @@ export function Near({ children, className, size, same, fixed, index }: {
             release();
           }
         } else if (mountedRef.current) {
-          mountedRef.current = false;
           startTransition(() => setNear(false));
         }
       }

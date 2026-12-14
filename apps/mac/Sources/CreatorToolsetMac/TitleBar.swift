@@ -437,7 +437,6 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.styleMask.insert(.fullSizeContentView)
-        syncBackdrop()
         themeWatch = observe(\.themeColor, options: [.initial, .new]) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.syncBackdrop() }
         }

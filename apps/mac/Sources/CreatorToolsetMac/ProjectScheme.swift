@@ -114,10 +114,68 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     private struct Passed { let real: String, type: String, dev: dev_t, ino: ino_t, at: CFAbsoluteTime, gen: UInt64 }
     private var passed: [String: Passed] = [:]
     private let passedLock = NSLock()
+    private final class CookieObserver: NSObject, WKHTTPCookieStoreObserver {
+        func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            ProjectScheme.clearCookieCache()
+        }
+    }
     private struct CachedCookies { let cookies: [HTTPCookie]; let at: CFAbsoluteTime; let gen: UInt64 }
     private static let cookieLock = NSLock()
     private static var cookieCache: [String: CachedCookies] = [:]
+    private static var cookieInFlight: [String: Task<[HTTPCookie], Never>] = [:]
+    private static var cookieGeneration: UInt64 = 0
     private static let cookieTTL: CFTimeInterval = 5
+    private static let cookieObserver = CookieObserver()
+    @MainActor private static var observedCookieStores: Set<ObjectIdentifier> = []
+
+    /// Drops cached WebKit cookies immediately (called on cookie store mutations, account changes, and auth failures).
+    static func clearCookieCache() {
+        cookieLock.withLock {
+            cookieGeneration &+= 1
+            cookieCache.removeAll()
+            cookieInFlight.removeAll()
+        }
+    }
+
+    static func evictCookieCache(origin originKey: String) {
+        cookieLock.withLock {
+            cookieGeneration &+= 1
+            cookieCache.removeValue(forKey: originKey)
+            cookieInFlight.removeValue(forKey: originKey)
+        }
+    }
+
+    /// Reads cookies for `originKey`, coalescing concurrent misses and caching non-empty results until `cookieTTL`,
+    /// a cookie store change, or an auth/gate invalidation.
+    static func cachedCookies(for originKey: String, fetch: @escaping @Sendable () async -> [HTTPCookie]) async -> [HTTPCookie] {
+        let now = CFAbsoluteTimeGetCurrent()
+        let existing: (hit: [HTTPCookie]?, inflight: Task<[HTTPCookie], Never>?) = cookieLock.withLock {
+            if let hit = cookieCache[originKey], hit.gen == cookieGeneration, now - hit.at < cookieTTL {
+                return (hit.cookies, nil)
+            }
+            if let running = cookieInFlight[originKey] {
+                return (nil, running)
+            }
+            let gen = cookieGeneration
+            let task = Task {
+                let fetched = await fetch()
+                cookieLock.withLock {
+                    if cookieGeneration == gen {
+                        if !fetched.isEmpty {
+                            cookieCache[originKey] = CachedCookies(cookies: fetched, at: CFAbsoluteTimeGetCurrent(), gen: gen)
+                        }
+                        cookieInFlight.removeValue(forKey: originKey)
+                    }
+                }
+                return fetched
+            }
+            cookieInFlight[originKey] = task
+            return (nil, task)
+        }
+        if let hit = existing.hit { return hit }
+        return await existing.inflight!.value
+    }
+
     private static let gateGenLock = NSLock()
     private static var gateGeneration: UInt64 = 0
     /// (not private: the tests set their own)
@@ -130,7 +188,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// a prior account's `ctlocal://thumb/` entry.
     static func invalidateGateCache() {
         gateGenLock.withLock { gateGeneration &+= 1 }
-        cookieLock.withLock { cookieCache.removeAll() }
+        clearCookieCache()
         LocalMediaServer.shared.invalidateCache()
         DispatchQueue.main.async {
             WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeMemoryCache], modifiedSince: .distantPast) {}
@@ -294,22 +352,16 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         }
         let originKey = origin.absoluteString
         let jar: @Sendable () async -> [HTTPCookie] = {
-            let gen = Self.currentGateGeneration
-            let now = CFAbsoluteTimeGetCurrent()
-            if let hit = Self.cookieLock.withLock({ Self.cookieCache[originKey] }),
-               hit.gen == gen, now - hit.at < Self.cookieTTL {
-                return hit.cookies
+            await Self.cachedCookies(for: originKey) {
+                await Task { @MainActor in
+                    let storeId = ObjectIdentifier(store)
+                    if Self.observedCookieStores.insert(storeId).inserted {
+                        store.add(Self.cookieObserver)
+                    }
+                    let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
+                    return cookies(for: origin, in: all)
+                }.value
             }
-            let fetched = await Task { @MainActor in
-                let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
-                return cookies(for: origin, in: all)
-            }.value
-            Self.cookieLock.withLock {
-                if Self.currentGateGeneration == gen {
-                    Self.cookieCache[originKey] = CachedCookies(cookies: fetched, at: CFAbsoluteTimeGetCurrent(), gen: gen)
-                }
-            }
-            return fetched
         }
         let read: @Sendable (String?) -> Void = { account in
             self.thumbQueue.addOperation {
@@ -336,11 +388,12 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         guard live.contains(taskId) else { return }
         let immutable = ThumbCache.isWebCacheImmutable(target: target, account: account)
         let file = account.map { ThumbCache.file(in: ThumbCache.dir, origin: origin, account: $0, target: target) }
-        if let file, let data = ThumbCache.readFast(file) { return answer(url, 200, data, immutable: immutable, task) }
+        if let file, let data = ThumbCache.read(file) { return answer(url, 200, data, immutable: immutable, task) }
         let job = Task {
             guard !Task.isCancelled, self.live.contains(taskId) else { return }
             do {
                 let (status, data, cacheControl) = try await ThumbCache.fetch(origin: origin, target: target, cookies: cookies)
+                if status == 401 || status == 403 { Self.evictCookieCache(origin: origin.absoluteString) }
                 guard !Task.isCancelled, self.live.contains(taskId) else { return }
                 let keep = ThumbCache.keeps(target: target, status: status, cacheControl: cacheControl)
                 self.answer(url, status, data, immutable: keep && immutable, task)

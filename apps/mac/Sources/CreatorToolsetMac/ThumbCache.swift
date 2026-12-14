@@ -67,15 +67,8 @@ enum ThumbCache {
     /// Background queue for thumbnail disk writes, pruning, and deferred LRU mtime updates.
     static let ioQueue = DispatchQueue(label: "com.creatortoolset.thumb-io", qos: .utility)
 
-    /// The kept bytes of a file, its use time renewed at most once an hour (the least recently used goes first in `prune`); nil when not kept.
+    /// The kept bytes of a file, its use time renewed off the hot path at most once an hour (the least recently used goes first in `prune`); nil when not kept.
     static func read(_ file: URL) -> Data? {
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        touchIfStale(file)
-        return data
-    }
-
-    /// Reads cached bytes without blocking on `stat`/`utimes` metadata writes; renews stale (>1h) mtime off the hot path.
-    static func readFast(_ file: URL) -> Data? {
         guard let data = try? Data(contentsOf: file) else { return nil }
         ioQueue.async { touchIfStale(file) }
         return data
@@ -128,6 +121,8 @@ enum ThumbCache {
         private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
         init(limit: Int) { self.limit = max(1, limit) }
+
+        var waiterCount: Int { waiters.count }
 
         func acquire() async -> Bool {
             if Task.isCancelled { return false }

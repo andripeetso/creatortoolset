@@ -326,6 +326,23 @@ describe("masonryColumns", () => {
     expect(masonryColumns(1200, 400)).toBe(2);
     expect(masonryColumns(300, 400)).toBe(2);
   });
+
+  it("uses measured column width for gallery-compact so narrow 2-column grids wider than 130px keep tags", () => {
+    const clientWidthDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 300 });
+    try {
+      const photos: AssetCard[] = [
+        { ...card, kind: "image", id: "m1", versionId: "vm1", width: 800, height: 1000, thumbUrl: "/t/m1" },
+        { ...card, kind: "image", id: "m2", versionId: "vm2", width: 800, height: 1000, thumbUrl: "/t/m2" },
+      ];
+      // size=220 -> GalleryGrid passes size=99 (<= 130) to PhotoMasonry; at 300px wide, 2 columns are 144px (> 130px).
+      act(() => root.render(<GalleryGrid assets={photos} size={220} tile={(a, ownShape) => <GalleryTile asset={a} ownShape={ownShape} onOpen={() => {}} />} />));
+      expect(host.querySelector(".gallery-compact")).toBeNull();
+    } finally {
+      if (clientWidthDesc) Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidthDesc);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
+  });
 });
 
 describe("drop thumbnail handoff and queued/uploading visual states", () => {
