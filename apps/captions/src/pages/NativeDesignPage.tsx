@@ -7,6 +7,7 @@ import { useShareTheme } from "@/components/ShareTheme";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
 import { nativeScript, type NativeScript } from "@/lib/design/native-script";
+import { everyLayer } from "@/lib/design/tree";
 import { getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
@@ -79,6 +80,7 @@ export function DesignGate({ id, page, onDone }: { id: string; page: () => React
       </div>
     );
   }
+  if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page();
   if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} onDone={onDone} onReload={setDesign} />;
   return design.native ? <NativeFrames design={design} onDone={onDone} older={where === "older"} /> : page();
 }

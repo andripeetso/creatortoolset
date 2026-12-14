@@ -18,7 +18,7 @@ const propsOf = (s: NativeStep) => s.params.props as Record<string, unknown>;
 
 describe("a design as a script for the Mac app's design engine", () => {
   it("makes a frame for each frame, in their order and place, and lays loose layers on the page", () => {
-    const { steps, notes } = nativeScript(
+    const { steps } = nativeScript(
       design([
         frame([], { id: "p1", name: "Cover", x: 0, background: "#fff4e6" }),
         frame([rect("l1", 40, 50)], { id: "p2", x: 1200, y: 30, clip: false, fills: [] }),
@@ -34,7 +34,6 @@ describe("a design as a script for the Mac app's design engine", () => {
     expect(inFrame!.params).toMatchObject({ parent: { $ref: frames[1]!.as }, x: 40, y: 50, width: 100, height: 60 });
     expect(loose!.params).toMatchObject({ x: 3010, y: 60 });
     expect(loose!.params.parent).toBeUndefined();
-    expect(notes).toEqual([]);
   });
 
   it("sets a text's words in a box of its own size, in its font's family and weight", () => {
@@ -49,14 +48,13 @@ describe("a design as a script for the Mac app's design engine", () => {
   });
 
   it("places a picture by a path the Mac app fills in, and lists it", () => {
-    const { steps, pictures, notes } = nativeScript(design([frame([picture("l1", { x: 80, y: 560, w: 920, h: 560, radius: 48 }), picture("l2", { fit: "contain" }), picture("l3", { picture: "gone" })])]));
+    const { steps, pictures } = nativeScript(design([frame([picture("l1", { x: 80, y: 560, w: 920, h: 560, radius: 48 }), picture("l2", { fit: "contain" }), picture("l3", { picture: "gone" })])]));
     const placed = of(steps, "image.place");
     expect(placed.map((s) => s.params)).toMatchObject([{ path: "ct-picture:pic1", mode: "fill", x: 80, y: 560, width: 920, height: 560 }, { path: "ct-picture:pic1", mode: "fit" }]);
     expect(of(steps, "node.set")[0]!.params).toEqual({ ids: [{ $ref: placed[0]!.as }], props: { cornerRadius: 48 } });
     expect(pictures).toEqual(["pic1"]);
     // one the design does not hold is never asked of the Mac app: the script would fail on it
     expect(JSON.stringify(steps)).not.toContain("ct-picture:gone");
-    expect(notes).toEqual(["1 picture is missing from the design: a grey box stands in"]);
   });
 
   it("makes a box's layers in it, and gathers a group's from what earlier steps made", () => {
@@ -90,16 +88,15 @@ describe("a design as a script for the Mac app's design engine", () => {
     expect(of(steps, "object.group").map((s) => s.params)).toEqual([{ ids: [{ $ref: m1!.as }, { $ref: l1!.as }] }]);
   });
 
-  it("says what it leaves out or only comes near, each kind once with its count", () => {
-    const { notes } = nativeScript(
-      design([frame([text("l1", "Marked", { marks: [{ color: "#ffcc00" }, { color: "#ffcc00", words: "Marked" }] }), picture("l2", { duotone: { dark: "#000000", light: "#ffffff" }, focus: { x: 0, y: 0.5 } }), { id: "l3", type: "group", x: 0, y: 0, w: 0, h: 0, layers: [] } as unknown as Layer], { vignette: 40 })]),
+  it("leaves out empty groups and zero-length paths that the engine would refuse", () => {
+    const { steps } = nativeScript(
+      design([frame([
+        { id: "g", type: "group", x: 0, y: 0, w: 0, h: 0, layers: [] } as unknown as Layer,
+        { id: "p", type: "path", points: [{ x: 0, y: 0 }], x: 0, y: 0, w: 0, h: 0 } as unknown as Layer,
+      ])]),
     );
-    expect(notes).toEqual([
-      "2 duotones or vignettes were left out: the engine has neither",
-      "2 highlighter strokes behind words were left out: the engine has none",
-      "1 picture moved off its middle was centred in the box: where a picture is cut takes its size, which the design does not hold",
-      "1 layer that draws nothing (a line of no length, a group of no layers) was left out: the engine keeps none",
-    ]);
+    expect(of(steps, "object.group")).toEqual([]);
+    expect(made(steps, "vector")).toEqual([]);
   });
 
   // CT_DESIGNER_CLI=<the engine's command line tool>: runs the script for real

@@ -350,7 +350,7 @@ describe("where a design opens", () => {
     expect(host!.textContent).not.toContain("Not saved");
   });
 
-  it("opens an embedded DesignEditor design in the Designer and saves its frames before handing back on Done", async () => {
+  it("opens an embedded DesignEditor design in the Designer unless it has a non-exporting reference frame", async () => {
     macApp(true, true, (m) => (m === "native-designer:save" ? { ok: true, at: 1900 } : undefined));
     const onDone = vi.fn();
     await show(plain, onDone);
@@ -359,6 +359,12 @@ describe("where a design opens", () => {
     await press("Done");
     expect(asks).toContain("native-designer:save");
     expect(onDone).toHaveBeenCalledOnce();
+    await act(async () => root!.unmount());
+    asks.length = 0;
+    const frameOverlay: Design = { ...plain, pages: [{ ...plain.pages[0]!, layers: [{ id: "ref", type: "image", picture: "frame-1", x: 0, y: 0, w: 1080, h: 1350, fit: "cover", reference: true }] }] };
+    await show(frameOverlay, vi.fn());
+    expect(host!.textContent).toContain("the page's own designer");
+    expect(asks.some((a) => a.startsWith("native-designer:open:"))).toBe(false);
   });
 
   it("never fetches old artwork after a failed export", async () => {

@@ -643,8 +643,8 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
       if ("src" in was) {
         const s = latest.current.hist.now.sources[was.src];
         if (s) redrawn(was.src, await drawFrame(d, String(s.frame), renderScale(latest.current.hist.now, was.src, Number(s.w), Number(s.h))));
-      } else if (d.native ? d.native.frames.length > 0 : d.pages[0]?.layers.some((l) => !l.reference && !l.hidden)) {
-        const made = await drawFrame(d, d.pages[0]?.id ?? "p1", 1);
+      } else if (d.pages[0]?.layers.some((l) => !l.reference && !l.hidden)) {
+        const made = await drawFrame(d, d.pages[0].id, 1);
         setHist((h) => histChange(h, (t) => placeText(t, made, was.at).tl, "Design on This Frame"));
       }
     } catch (e) {

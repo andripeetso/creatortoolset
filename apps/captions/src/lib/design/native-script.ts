@@ -11,9 +11,8 @@ import { caseOf } from "./runs";
 /**
  * A design (contracts/design.ts) as a script of commands for the Mac app's design engine, which rebuilds it there the
  * first time it is opened: a frame for each frame, a layer for each layer, in their order. Every command and value here
- * was run through the engine and looked at; what it has no word for is counted in `notes`, never left out unsaid. The
- * engine's pixels are ours, and a script is one batch: a step it refuses undoes all of them, so nothing is asked that
- * it may refuse. No DOM here.
+ * was run through the engine and looked at. The engine's pixels are ours, and a script is one batch: a step it refuses
+ * undoes all of them, so nothing is asked that it may refuse. No DOM here.
  */
 
 export type NativeStep = { command: string; params: Record<string, unknown>; as?: string };
@@ -21,38 +20,10 @@ export interface NativeScript {
   steps: NativeStep[];
   /** ids of the design's pictures the script places: each appears in a step as the path "ct-picture:<id>", which the Mac app replaces with the file it downloaded */
   pictures: string[];
-  /** what of the design the script leaves out or only approximates, one plain line per kind with a count ("3 drawings were left out: …") */
-  notes: string[];
 }
 
 type Ref = { $ref: string };
 type Props = Record<string, unknown>;
-
-/** What is not carried over as it is, by kind: what one of them and several are called, and what became of them. */
-const NOTES = {
-  missing: ["picture is", "pictures are", "missing from the design: a grey box stands in"],
-  focus: ["picture moved off its middle was", "pictures moved off their middle were", "centred in the box: where a picture is cut takes its size, which the design does not hold"],
-  zoom: ["picture's zoom was", "pictures' zooms were", "left out or held to 5 times: the engine zooms only a picture that fills its box, up to 5 times"],
-  close: ["colour change, blur or grain is", "colour changes, blurs or grains are", "the engine's own: close to ours, not the same"],
-  look: ["duotone or vignette was", "duotones or vignettes were", "left out: the engine has neither"],
-  paint: ["cropped or tiled picture fill is", "cropped or tiled picture fills are", "close to ours, not the same: a crop is stretched to the box, a tile is the picture's own size"],
-  lines: ["layer with lines of several widths has", "layers with lines of several widths have", "them all at the widest: the engine keeps one width a layer"],
-  bar: ["line end drawn as a bar was", "line ends drawn as a bar were", "left plain: the engine has no such end"],
-  marks: ["highlighter stroke behind words was", "highlighter strokes behind words were", "left out: the engine has none"],
-  fit: ["text that shrinks to fit was", "texts that shrink to fit were", "set once at the size that fits: the engine does not shrink it again as its words change"],
-  slant: ["slanted text or part of one in a font with no slanted face stands", "slanted texts or parts of one in a font with no slanted face stand", "upright: the engine leans no face"],
-  both: ["text both underlined and struck through is", "texts both underlined and struck through are", "underlined only: the engine draws one of the two"],
-  drawing: ["drawing was", "drawings were", "brought in as vector layers: a filter that is not a shadow or a blur is left out"],
-  component: ["component or instance was", "components and instances were", "rebuilt as plain layers: a copy no longer follows its component"],
-  style: ["style was", "styles were", "not brought in: the layers keep its colours, text looks and effects as plain values"],
-  reference: ["reference layer was", "reference layers were", "brought in hidden: the engine would draw it in the saved picture"],
-  tag: ["layer moved with others by a shared tag is", "layers moved with others by a shared tag are", "on its own: group them to move them as one"],
-  safe: ["social app overlay was", "social app overlays were", "left out: the engine has none"],
-  block: ["frame no longer takes", "frames no longer take", "its words from the carousel's slide"],
-  uncut: ["cut-out picture no longer keeps", "cut-out pictures no longer keep", "the picture it was cut from"],
-  empty: ["layer that draws nothing (a line of no length, a group of no layers) was", "layers that draw nothing (a line of no length, a group of no layers) were", "left out: the engine keeps none"],
-} as const;
-type Kind = keyof typeof NOTES;
 
 const ALIGN = { start: "min", center: "center", end: "max" } as const;
 const PIN_X = { left: "left", right: "right", both: "leftRight", center: "center", scale: "scale" } as const;
@@ -109,8 +80,6 @@ function paintOf(p: Exclude<Paint, { type: "image" }>, w: number, h: number): Pr
 export function nativeScript(design: Design): NativeScript {
   const steps: NativeStep[] = [];
   const pictures = new Set<string>();
-  const counts = new Map<Kind, number>();
-  const note = (kind: Kind, n = 1) => void (n > 0 && counts.set(kind, (counts.get(kind) ?? 0) + n));
   const run = (command: string, params: Props) => void steps.push({ command, params });
   /** A step whose result a later step names. */
   const make = (command: string, params: Props): Ref => {
@@ -129,7 +98,6 @@ export function nativeScript(design: Design): NativeScript {
    */
   function fontOf(font: string, weight?: number, italic?: boolean): { fontFamily: string; fontWeight: number; fontStyle?: string } {
     const face = faceOf(font, weight, italic);
-    if (face.slant) note("slant");
     const named = ownFace(face.family);
     const family = face.family.slice(0, named.group.length);
     return { fontFamily: family, fontWeight: family === face.family ? face.weight : named.weight, ...(named.italic ? { fontStyle: "Italic" } : {}) };
@@ -146,9 +114,8 @@ export function nativeScript(design: Design): NativeScript {
     list.forEach((p, k) => {
       if (first < 0 || k < first) return;
       if (p.type !== "image") return run("fill.add", { ids: [ref], paint: paintOf(p, w, h) });
-      if (!has(p.picture)) return note("missing"), run("fill.add", { ids: [ref], paint: GREY });
+      if (!has(p.picture)) return run("fill.add", { ids: [ref], paint: GREY });
       const placed = make("image.place", { path: `ct-picture:${p.picture}`, target: ref, mode: p.mode });
-      if (p.mode === "tile" || (p.mode === "crop" && p.crop)) note("paint");
       const crop = p.mode === "crop" && p.crop ? { paint: { type: "image", image: { ...placed, field: "image" }, scale_mode: "crop", crop: [p.crop.w, 0, 0, p.crop.h, p.crop.x, p.crop.y] } } : {};
       const more = { ...crop, ...lookOf(p) };
       if (Object.keys(more).length) run("fill.set", { ids: [ref], index: k, ...more });
@@ -166,8 +133,6 @@ export function nativeScript(design: Design): NativeScript {
     // (a hidden line is kept, and says nothing about the width the others are drawn at)
     const shown = drawn.filter((s) => !s.hidden);
     const top = (shown.length ? shown : drawn).reduce((a, b) => (b.width > a.width ? b : a));
-    if (shown.some((s) => s.width !== top.width)) note("lines");
-    if (how.open && (top.start === "bar" || top.end === "bar")) note("bar", Number(top.start === "bar") + Number(top.end === "bar"));
     const cap = top.cap ?? (top.round ? "round" : "butt");
     return {
       strokes: drawn.map((s) => solid(s.color, s)),
@@ -192,7 +157,6 @@ export function nativeScript(design: Design): NativeScript {
   /** A layer's effects as the engine's (a shadow falls the same way on the page there as ours, however its layer is turned). A picture's own blur and grain are effects there. */
   function effectsFor(l: Layer): Props[] {
     const own = l.type === "image" ? [...(l.blur ? [{ type: "layerBlur", radius: Math.min(200, l.blur) }] : []), ...(l.grain ? [grainOf(l.grain / 490, 2)] : [])] : [];
-    note("close", own.length);
     const made = effectsOf(l).map((e): Props => {
       const off = e.hidden ? { visible: false } : {};
       if (e.type === "shadow" || e.type === "inner-shadow") {
@@ -200,7 +164,7 @@ export function nativeScript(design: Design): NativeScript {
         // (shown behind: ours is seen through a see-through layer, where the engine's is cut away under it)
         return { type: e.type === "shadow" ? "dropShadow" : "innerShadow", color: hexOf(r, g, b, e.opacity), offset: [e.x, e.y], radius: e.blur, spread: e.spread ?? 0, ...(e.type === "shadow" ? { showBehind: true } : {}), ...off };
       }
-      if (e.type === "noise") return note("close"), grainOf(e.amount / 280, e.size ?? 1, off);
+      if (e.type === "noise") return grainOf(e.amount / 280, e.size ?? 1, off);
       if (e.type !== "progressive-blur") return { type: e.type === "blur" ? "layerBlur" : "backgroundBlur", radius: Math.min(200, e.blur), ...off };
       // sharp up to `from` and all of the blur from `to`, along its angle through the middle of the box
       const d = (e.angle * Math.PI) / 180;
@@ -241,8 +205,6 @@ export function nativeScript(design: Design): NativeScript {
     const [up, a] = [l.size * (LIFT[font.fontFamily] ?? 0.06), ((l.rotate ?? 0) * Math.PI) / 180];
     // (the engine draws one line of the two)
     const lineOf = (under?: boolean, strike?: boolean) => (under ? "underline" : strike ? "strikethrough" : "none");
-    if (l.underline && l.strike) note("both");
-    note("marks", l.marks?.length ?? 0);
     const how = caseOf(l);
     const ref = make("node.create", {
       type: "text",
@@ -284,30 +246,24 @@ export function nativeScript(design: Design): NativeScript {
       });
     }
     if ((l.fit === "shrink" || l.lines) && l.sizing?.w !== "hug") {
-      note("fit");
       run("text.fit", { ids: [ref], minSize: Math.min(8, l.size), ...(l.lines ? { maxLines: l.lines } : {}) });
     }
     return ref;
   }
 
   function pictureOf(l: ImageLayer, at: Props): Ref {
-    note("look", Number(!!l.duotone) + Number(!!l.vignette));
-    note("uncut", Number(!!l.uncut));
-    if (!has(l.picture)) return note("missing"), make("node.create", { type: "rectangle", ...at, props: { fills: [GREY] } });
+    if (!has(l.picture)) return make("node.create", { type: "rectangle", ...at, props: { fills: [GREY] } });
     const ref = make("image.place", { path: `ct-picture:${l.picture}`, ...at, mode: l.crop ? "crop" : l.fit === "cover" ? "fill" : "fit" });
     // the part shown, stretched to the box: the engine's crop is that very mapping, the box onto the picture
     if (l.crop) run("fill.set", { ids: [ref], index: 0, paint: { type: "image", image: { ...ref, field: "image" }, scale_mode: "crop", crop: [l.crop.w, 0, 0, l.crop.h, l.crop.x, l.crop.y] } });
     else {
       const zoom = l.zoom ?? 1;
       if (zoom > 1 && l.fit === "cover") run("image.cropZoom", { ids: [ref], zoom: Math.min(5, zoom) });
-      if (zoom > (l.fit === "cover" ? 5 : 1)) note("zoom");
-      if (l.focus && (l.focus.x !== 0.5 || l.focus.y !== 0.5)) note("focus");
     }
     const a = l.adjust ?? {};
     const filters = { exposure: a.exposure, contrast: a.contrast, saturation: a.saturation, temperature: a.warmth, tint: a.tint, highlights: a.highlights, shadows: a.shadows };
     const changed = Object.entries(filters).filter(([, v]) => v);
     if (changed.length) {
-      note("close");
       run("image.adjust", { ids: [ref], filters: Object.fromEntries(changed.map(([k, v]) => [k, Math.max(-1, Math.min(1, v! / 100))])) });
     }
     return ref;
@@ -315,7 +271,6 @@ export function nativeScript(design: Design): NativeScript {
 
   /** A drawing: its SVG read by the engine into a frame of vector layers, at the layer's size as our own drawing stretches it. */
   function drawingOf(l: DrawingLayer, x: number, y: number, parent: Ref | undefined): Ref {
-    note("drawing");
     const sized = l.svg.replace(/<svg\b([^>]*)>/i, (_, attrs: string) => `<svg${attrs.replace(/\s(width|height|preserveAspectRatio)\s*=\s*("[^"]*"|'[^']*')/gi, "")} width="${l.w}" height="${l.h}" preserveAspectRatio="none">`);
     const ref = make("file.import", { data: base64(sized), name: "drawing.svg", x, y });
     if (parent) run("node.reparent", { ids: [ref], parent });
@@ -328,8 +283,6 @@ export function nativeScript(design: Design): NativeScript {
    * step names it by.
    */
   function layerOf(l: Layer, parent: Ref | undefined, ox: number, oy: number, flow: boolean): Ref | null {
-    if (l.reference) note("reference");
-    if (l.group) note("tag");
     const [x, y] = [l.x + ox, l.y + oy];
     const at = { x, y, width: l.w, height: l.h, ...(parent ? { parent } : {}) };
     // mirrored one way: turned the other way first and then mirrored on the page, which is the same as ours (mirrored
@@ -359,7 +312,7 @@ export function nativeScript(design: Design): NativeScript {
       const fills = fillsOf(l);
       const look = { fills: firstFills(fills, l.w, l.h), ...common, ...turned };
       // (the engine refuses a line that draws nothing, and with it the whole script)
-      if ((l.type === "path" || l.shape === "triangle" || l.shape === "arrow") && (!(l.w > 0 || l.h > 0) || (l.type === "path" && l.points.length < 2))) return note("empty"), null;
+      if ((l.type === "path" || l.shape === "triangle" || l.shape === "arrow") && (!(l.w > 0 || l.h > 0) || (l.type === "path" && l.points.length < 2))) return null;
       if (l.type === "path") {
         // a path's points are parts of its box: in pixels from the box's corner, which the engine places at x, y
         ref = make("node.create", { type: "vector", x, y, ...(parent ? { parent } : {}), path: svgPath(l.points, !!l.closed, (px, py) => [px * l.w, py * l.h]), props: { ...look, ...linesOf(strokesOf(l), "round", { open: !l.closed }) } });
@@ -369,7 +322,6 @@ export function nativeScript(design: Design): NativeScript {
       else ref = make("node.create", { type: "vector", x, y, ...(parent ? { parent } : {}), points: shapePoints(l.shape, l.w, l.h), closed: true, props: { ...look, ...linesOf(strokesOf(l), "round") } });
       moreFills(ref, fills, l.w, l.h);
     } else if (l.box) {
-      if (l.component !== undefined || l.instance) note("component");
       const a = l.layout;
       const laid: Props = a
         ? // (the engine would count the box's own line as padding: ours never does)
@@ -394,9 +346,8 @@ export function nativeScript(design: Design): NativeScript {
 
   /** A plain group or a boolean one: its layers made where they lie in the frame, then gathered. In an auto layout box they are made on the page and the group moved in whole, or each would take a place of its own in the flow first. */
   function groupOf(l: GroupLayer, parent: Ref | undefined, x: number, y: number, flow: boolean): Ref | null {
-    if (l.component !== undefined || l.instance) note("component");
     const inner = layersOf(l.layers, flow ? undefined : parent, x, y, false);
-    if (!inner.length) return note("empty"), null;
+    if (!inner.length) return null;
     const ref = make(l.boolean ? `bool.${l.boolean}` : "object.group", { ids: inner });
     if (flow && parent) run("node.reparent", { ids: [ref], parent });
     return ref;
@@ -427,10 +378,6 @@ export function nativeScript(design: Design): NativeScript {
     if (p.loose) return void layersOf(p.layers, undefined, p.x ?? 0, p.y ?? 0, false);
     const [w, h] = [p.w ?? design.width, p.h ?? design.height];
     const fills = fillsOf(p);
-    note("block", Number(!!p.block));
-    note("safe", p.safe?.length ?? 0);
-    note("look", Number(!!p.vignette));
-    note("close", Number(!!p.grain));
     const grids = (p.grids ?? []).map((g) => ({ kind: g.kind, color: g.color, ...(g.hidden ? { visible: false } : {}), ...(g.kind === "grid" ? { size: Math.max(1, g.size ?? 10) } : { count: Math.max(1, g.count ?? 1), gutter: g.gutter ?? 0, offset: g.margin ?? 0 }) }));
     const frame = make("node.create", {
       type: "frame",
@@ -446,10 +393,8 @@ export function nativeScript(design: Design): NativeScript {
     layersOf(p.layers, frame, 0, 0, false);
     for (const g of p.guides ?? []) run("guide.add", { vertical: g.axis === "x", offset: g.at, frame });
   });
-  const styles = design.styles ?? {};
-  note("style", Object.keys(styles.colors ?? {}).length + Object.keys(styles.text ?? {}).length + Object.keys(styles.effects ?? {}).length);
   // (each new layer was picked as it was made)
   run("select.none", {});
 
-  return { steps, pictures: [...pictures], notes: [...counts].map(([kind, n]) => `${n} ${NOTES[kind][n === 1 ? 0 : 1]} ${NOTES[kind][2]}`) };
+  return { steps, pictures: [...pictures] };
 }
