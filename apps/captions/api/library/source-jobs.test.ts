@@ -11,7 +11,8 @@ const dir = mkdtempSync(path.join(tmpdir(), "source-job-"));
 process.env.DATA_DIR = dir;
 const { libraryDb } = await import("./db");
 const { pairDevice } = await import("../lib/devices");
-const { bindProjects, projectFolder } = await import("./documentary");
+const { bindProjects, hash, projectFolder } = await import("./documentary");
+const { voicePlan } = await import("../../contracts/voice-direction");
 const { sourceKey, target, fileAcquisition } = await import("./source-jobs");
 const { sourceWork } = await import("../work/tasks/documentary");
 const { ffmpegCommand } = await import("../ffmpeg-runtime");
@@ -121,6 +122,25 @@ it("records only opened guidance, asks separately for the script and the take, a
   expect(requests).toEqual(["/api/editor/voice", "/api/editor/voice/saved/bank%3Arecording"]);
   await run("script", { text: "When did it work?", performance: "Pause." });
   await expect(run("production", args)).rejects.toThrow(/current script/);
+  // Pre-v4 completed and pending takes (keyed without model) must neither masquerade as v4 nor stay stuck.
+  const nextScript = (await run("read_script")) as { revision: number; digest: string };
+  const nextArgs = { revision: nextScript.revision, digest: nextScript.digest, part: 1, voice: "Guide" };
+  await run("approve_script", nextArgs);
+  const legacyKey = hash({ ...voicePlan("When did it work?", true)[0], projectId: "creator", voice: "Guide", timestamps: true, reuse: true });
+  const setTake = (take: Record<string, unknown>) => {
+    const row = d.prepare("SELECT data FROM film_scripts WHERE library_id=? AND project=? AND revision=?").get("bank", project, nextScript.revision) as { data: string };
+    const saved = JSON.parse(row.data);
+    saved.takes[1] = take;
+    d.prepare("UPDATE film_scripts SET data=? WHERE library_id=? AND project=? AND revision=?").run(JSON.stringify(saved), "bank", project, nextScript.revision);
+  };
+  setTake({ key: legacyKey, version: "old-v2" });
+  requests.length = 0;
+  await run("record", nextArgs);
+  expect(requests).toEqual(["/api/editor/voice"]);
+  setTake({ key: legacyKey, pending: true, save: "bank:legacy" });
+  requests.length = 0;
+  await run("record", nextArgs);
+  expect(requests).toEqual(["/api/editor/voice/saved/bank%3Alegacy", "/api/editor/voice"]);
 });
 
 it("uses the watcher on This Mac without registering a second computer", async () => {

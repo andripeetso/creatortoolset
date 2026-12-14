@@ -116,9 +116,13 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     // the voice used last: listed as such, and used when none is named
     expect((await read<VoicesView>(call("jordan", "GET", "/api/editor/voice"))).body.last).toBe("v_mine");
     calls.length = 0;
-    const again = await read<MadeVoice>(call("jordan", "POST", "/api/editor/voice", { text: "Try it today.", name: "Outro" }));
+    const again = await read<MadeVoice>(call("jordan", "POST", "/api/editor/voice", { text: "Try it today.", name: "Outro", model_id: "eleven_multilingual_v2", speed: 1.1 }));
     expect(again.body).toMatchObject({ name: "Outro", voice: { id: "v_mine" } });
-    expect(calls.find((c) => c.url.includes("text-to-speech"))!.url).toMatch(/\/v_mine$/);
+    expect(calls.find((c) => c.url.includes("text-to-speech"))).toEqual({
+      url: "https://api.elevenlabs.io/v1/text-to-speech/v_mine",
+      key: "jordans-own",
+      body: { model_id: "eleven_v4", text: "Try it today." },
+    });
   });
 
   it("refuses no text and a text over the limit before anything is spent", async () => {

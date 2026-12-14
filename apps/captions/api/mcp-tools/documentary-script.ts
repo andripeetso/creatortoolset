@@ -2,6 +2,7 @@ import { libraryDb } from "../library/db";
 import { libraryWorkspace } from "../work/server-work";
 import { voicePlan } from "../../contracts/voice-direction";
 import type { DatabaseSync } from "node:sqlite";
+import { VOICE_MODEL } from "../editor/voice";
 import { hash, requireProject } from "../library/documentary";
 import { ToolError, type Args, type ToolContext } from "./types";
 
@@ -106,19 +107,20 @@ export async function scriptTool(d: DatabaseSync, lib: string, project: string, 
     timestamps: true,
     reuse: true,
   };
-  const key = hash(request),
+  const key = hash({ ...request, model: VOICE_MODEL }),
     old = prior.takes[n];
-  if (old?.pending && old.save && old.key === key) {
+  if (old?.pending && old.save) {
     const result = await ctx.json("/api/editor/voice/saved/" + encodeURIComponent(old.save));
     if (result.waiting) return result;
     const fresh = read();
-    if (!result.versionId || fresh?.revision !== prior.revision || fresh.takes[n]?.key !== key) throw new ToolError("Check the saved recording");
+    if (!result.versionId || fresh?.revision !== prior.revision || fresh.takes[n]?.key !== old.key) throw new ToolError("Check the saved recording");
     prior.takes = fresh.takes;
-    prior.takes[n] = { key, version: String(result.versionId) };
+    prior.takes[n] = { key: old.key, version: String(result.versionId) };
     persist();
-    return { ...result, reused: true };
+    if (old.key === key) return { ...result, reused: true };
+  } else if (old?.pending) {
+    throw new ToolError("Verify the previous voice job before ordering a pickup");
   }
-  if (old?.pending) throw new ToolError("Verify the previous voice job before ordering a pickup");
   if (old?.key === key && old.version && !a.retake) return old;
   await ctx.sure("Spend voice credits for passage " + n + " (" + part.text.length + " characters) of " + label + " with " + a.voice + "?");
   if (JSON.stringify(read()) !== JSON.stringify(prior)) throw new ToolError("Read the latest recording status");
