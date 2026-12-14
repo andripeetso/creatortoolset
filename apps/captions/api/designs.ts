@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
-import { completeFrame, completeMp4, designerSlides } from "./lib/designer-document";
+import { completeFrame, designerSlides, mp4Length } from "./lib/designer-document";
 import { sendFile } from "./lib/send-file";
 import { designName, framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
 import { CUTOUT_KIND, SPLIT_KIND } from "../contracts/devices";
@@ -2077,14 +2077,16 @@ designsApp.put("/:id/native/frames/:n", (c) =>
   }),
 );
 
-// A frame that moves, as the MP4 the Mac app's Designer drew of it at an export: kept beside its picture, for the same save.
+// A frame that moves, as the MP4 the Designer drew of it (the Mac app at an export, or the account's AI with the
+// document it hands in): kept beside its picture, for the same save.
 designsApp.put("/:id/native/frames/:n/video", (c) =>
   answer(c, async () => {
     const n = Number(c.req.param("n"));
-    const ms = Number(c.req.query("ms"));
     const bytes = Buffer.from(await c.req.arrayBuffer());
     if (bytes.length > DESIGN_LIMITS.nativeBytes) throw new DesignError(`A frame's video can be up to ${DESIGN_LIMITS.nativeBytes / 1_000_000} MB`);
-    if (!completeMp4(bytes) || !Number.isSafeInteger(ms) || ms <= 0) throw new DesignError("Send the complete frame as an MP4, with how long it plays");
+    // how long it plays is read from the file, never taken on the sender's word
+    const ms = mp4Length(bytes);
+    if (!ms) throw new DesignError("Send the complete frame as an MP4");
     return designTurn(c)(async () => {
       const d = await mine(c);
       if (!d.native?.revision || c.req.query("revision") !== d.native.revision) throw new Changed(d);

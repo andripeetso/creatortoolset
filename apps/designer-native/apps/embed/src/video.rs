@@ -7,9 +7,13 @@
 //! to draw one, asked again until it is done so the host can show how far it is.
 //!
 //! A movie on its way in is copied first as the Designer plays it ([`playable`]).
+//!
+//! An AI that builds a design from its shell has the same through `ct-designer` ([`cli`]): a movie's copy, a frame as
+//! a video, and a frame at one moment of it to look at.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -84,23 +88,35 @@ pub fn length(doc: &Document, frame: NodeId) -> Option<Length> {
     plan(doc, frame).map(|(length, _)| length)
 }
 
+/// `frame` as it shows `secs` into its video: the page's timeline at that moment when keyframes move its layers
+/// (`animated`), and the videos that fill its layers played that far. Its own area, as its PNG has it.
+fn picture(doc: &Document, frame: NodeId, animated: bool, secs: f64) -> Result<figcraft_render::Pixmap, String> {
+    let page = doc.page_of(frame).ok_or("this frame is not in the document")?;
+    let setting = ExportSetting::default();
+    let area = export_area(doc, &[frame], &setting).ok_or("this frame has nothing to draw")?;
+    let moved = animated.then(|| motion::evaluate_measured(doc, page, secs * 1000.0, &LaidOutText));
+    let at = moved.as_ref().unwrap_or(doc);
+    let live = Live { time: secs, pointer: None };
+    let mut picture = figcraft_render::render_area_at(at, &drawn_layers(at, &[frame], &setting), area, 1.0, live)
+        .ok_or_else(|| format!("the frame could not be drawn {secs} seconds in"))?;
+    figcraft_render::to_srgb(&mut picture, at.color_profile);
+    Ok(picture)
+}
+
+/// `frame` as a PNG of the moment `secs` into its video: what one picture of [`mp4`] shows, to look at.
+pub fn still(doc: &Document, frame: NodeId, secs: f64) -> Result<Vec<u8>, String> {
+    let animated = plan(doc, frame).is_some_and(|(_, animated)| animated);
+    figcraft_render::encode_png(&picture(doc, frame, animated, secs.max(0.0))?)
+}
+
 /// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height}`. `progress` hears
 /// (pictures drawn, pictures in all) after each one, and stops the work by answering `false`.
 pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Value), String> {
-    let page = doc.page_of(frame).ok_or("this frame is not in the document")?;
     let (Length { ms, fps }, animated) = plan(doc, frame).ok_or("nothing in this frame moves")?;
-    let setting = ExportSetting::default();
-    let area = export_area(doc, &[frame], &setting).ok_or("this frame has nothing to draw")?;
     let count = ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).max(1);
     let mut video: Option<Mp4Encoder> = None;
     for i in 0..count {
-        let secs = f64::from(i) / f64::from(fps);
-        let moved = animated.then(|| motion::evaluate_measured(doc, page, secs * 1000.0, &LaidOutText));
-        let at = moved.as_ref().unwrap_or(doc);
-        let live = Live { time: secs, pointer: None };
-        let mut picture = figcraft_render::render_area_at(at, &drawn_layers(at, &[frame], &setting), area, 1.0, live)
-            .ok_or_else(|| format!("picture {} of the video could not be drawn", i + 1))?;
-        figcraft_render::to_srgb(&mut picture, at.color_profile);
+        let picture = picture(doc, frame, animated, f64::from(i) / f64::from(fps))?;
         let encoder = match &mut video {
             Some(encoder) => encoder,
             None => video.insert(Mp4Encoder::new(picture.width(), picture.height(), fps)?),
@@ -230,6 +246,24 @@ pub fn is_movie(path: &Path) -> bool {
     path.extension().and_then(OsStr::to_str).is_some_and(|ext| ["mp4", "mov", "m4v"].iter().any(|movie| ext.eq_ignore_ascii_case(movie)))
 }
 
+/// The system's own converter's copy of the movie at `source`, written to `copy`: H.264, upright, at most 1080p, its
+/// sound kept; `part` picks seconds of it (`--start`, `--duration`). False where there is no converter (anything but
+/// a Mac) and for a file it can't read.
+fn convert(source: &Path, copy: &Path, part: &[String]) -> bool {
+    Command::new("/usr/bin/avconvert")
+        .arg("--source")
+        .arg(source)
+        .arg("--output")
+        .arg(copy)
+        .args(["--preset", "Preset1920x1080", "--replace"])
+        .args(part)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// A movie as the Designer takes it. A phone films HEVC, lying on its side and often in 4K; the Designer plays H.264
 /// and keeps a video whole in the document and in memory. So the system's own converter makes a copy (H.264,
 /// upright, at most 1080p, its sound kept), under the movie's own name since a layer is named after its file, and
@@ -243,18 +277,7 @@ pub fn playable(path: &Path) -> PathBuf {
     sweep(COPY_KEPT);
     let folder = copies().join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let copy = folder.join(format!("{}.mp4", path.file_stem().unwrap_or_default().to_string_lossy()));
-    let converted = std::fs::create_dir_all(&folder).is_ok()
-        && Command::new("/usr/bin/avconvert")
-            .arg("--source")
-            .arg(path)
-            .arg("--output")
-            .arg(&copy)
-            .args(["--preset", "Preset1920x1080", "--replace"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+    let converted = std::fs::create_dir_all(&folder).is_ok() && convert(path, &copy, &[]);
     if converted {
         return copy;
     }
@@ -294,6 +317,111 @@ pub async fn playable_all(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     on_thread(move || paths.iter().map(|path| playable(path)).collect()).await
 }
 
+/// What follows `--name` on a command line, by name.
+type Flags = HashMap<String, Vec<OsString>>;
+
+/// A command line's one file and its `--name value` pairs; `known` are the names it takes.
+fn parsed(args: &[OsString], known: &[&str]) -> Result<(PathBuf, Flags), String> {
+    let (mut file, mut flags, mut rest) = (None, Flags::new(), args.iter());
+    while let Some(arg) = rest.next() {
+        match arg.to_str().and_then(|arg| arg.strip_prefix("--")) {
+            Some(name) if known.contains(&name) => {
+                let value = rest.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                flags.entry(name.to_string()).or_default().push(value.clone());
+            }
+            Some(name) => return Err(format!("--{name} is not one of --{}", known.join(", --"))),
+            None if file.is_none() => file = Some(PathBuf::from(arg)),
+            None => return Err(format!("{} is one file too many", Path::new(arg).display())),
+        }
+    }
+    Ok((file.ok_or("name the file to read")?, flags))
+}
+
+/// `--name`'s value as seconds, when it is given.
+fn seconds(flags: &Flags, name: &str) -> Result<Option<f64>, String> {
+    let Some(given) = flags.get(name).and_then(|values| values.last()) else { return Ok(None) };
+    let secs = given.to_str().and_then(|secs| secs.parse::<f64>().ok()).filter(|secs| secs.is_finite() && *secs >= 0.0);
+    secs.map(Some).ok_or_else(|| format!("--{name}: seconds, such as 2.5"))
+}
+
+fn movie_command(args: &[OsString]) -> Result<Value, String> {
+    let (file, flags) = parsed(args, &["out", "start", "duration"])?;
+    let out = flags.get("out").and_then(|values| values.last()).map(PathBuf::from).ok_or("--out: where the copy goes, such as clip.mp4")?;
+    let mut part = Vec::new();
+    for name in ["start", "duration"] {
+        if let Some(secs) = seconds(&flags, name)? {
+            part.extend([format!("--{name}"), secs.to_string()]);
+        }
+    }
+    if !file.is_file() {
+        return Err(format!("{} is not a file", file.display()));
+    }
+    if !convert(&file, &out, &part) {
+        return Err(format!("{} could not be converted: the converter is the Mac's own, and reads MP4, MOV and M4V files", file.display()));
+    }
+    Ok(json!({"path": out}))
+}
+
+fn video_command(args: &[OsString]) -> Result<Value, String> {
+    let (file, flags) = parsed(args, &["frame", "out", "at", "font"])?;
+    for font in flags.get("font").into_iter().flatten() {
+        let bytes = std::fs::read(font).map_err(|e| format!("{}: {e}", Path::new(font).display()))?;
+        if figcraft_text::load_font_bytes(bytes).is_empty() {
+            return Err(format!("{} is not a font file", Path::new(font).display()));
+        }
+    }
+    // words are laid out in this computer's fonts too, as the Designer's window lays them out
+    figcraft_text::scan_system_fonts_on_demand();
+    let (doc, _) = load(&file.to_string_lossy()).map_err(|e| e.to_string())?;
+    let Some(frame) = flags.get("frame").and_then(|values| values.last()) else {
+        let layers = doc.pages.iter().filter_map(|page| doc.node(*page)).flat_map(|page| &page.children);
+        let moving = layers.filter_map(|id| {
+            let Length { ms, fps } = length(&doc, *id)?;
+            Some(json!({"id": id.0, "name": doc.node(*id)?.name, "ms": ms, "fps": fps}))
+        });
+        return Ok(json!({"frames": moving.collect::<Vec<_>>()}));
+    };
+    let frame = frame.to_str().and_then(|id| id.parse().ok()).map(NodeId).ok_or("--frame: a frame's id, as `ct-designer info` lists them")?;
+    let out = flags.get("out").and_then(|values| values.last()).map(PathBuf::from);
+    let out = out.ok_or("--out: the file to write, .mp4 for the video, or .png with --at for one moment of it")?;
+    let (bytes, mut info) = match seconds(&flags, "at")? {
+        Some(at) => (still(&doc, frame, at)?, json!({"at": at})),
+        None => mp4(&doc, frame, &|_, _| true)?,
+    };
+    std::fs::write(&out, bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    info["path"] = json!(out);
+    Ok(info)
+}
+
+/// What `ct-designer` does beside FigCraft's own command line, for an AI that builds a design with video in it from
+/// its shell: `args` as the program got them after its own name; `None` for any other subcommand. Each answers one
+/// line of JSON, or says why not and returns 1.
+///
+/// - `movie <file> --out <copy.mp4> [--start <seconds>] [--duration <seconds>]`: a movie, or a part of it, copied as
+///   the Designer plays it ([`playable`]).
+/// - `video <document>`: the frames that move, and how long each plays.
+/// - `video <document> --frame <id> --out <file.mp4>`: that frame as a video.
+/// - `video <document> --frame <id> --at <seconds> --out <file.png>`: that frame at one moment of it.
+///
+/// `video` takes `--font <file>` any number of times: a font the document's words are set in, loaded first.
+pub fn cli(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Option<i32> {
+    let run = match args.first().and_then(|subcommand| subcommand.to_str()) {
+        Some("movie") => movie_command,
+        Some("video") => video_command,
+        _ => return None,
+    };
+    Some(match run(&args[1..]) {
+        Ok(said) => {
+            let _ = writeln!(out, "{said}");
+            0
+        }
+        Err(why) => {
+            let _ = writeln!(err, "error: {why}");
+            1
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -304,7 +432,11 @@ mod tests {
     use figcraft_format::video::{Clip, Player, test_clip};
     use serde_json::json;
 
-    use super::{Length, control, is_movie, length, mp4, playable, playable_all};
+    use super::{Length, cli, control, is_movie, length, mp4, playable, playable_all};
+
+    fn words(args: &[&str]) -> Vec<std::ffi::OsString> {
+        args.iter().map(std::ffi::OsString::from).collect()
+    }
 
     /// A layer filled with a video of three grey pictures (dark, light, middle) at 10 a second, and a plain one.
     fn design() -> (Session, figcraft_doc::NodeId, figcraft_doc::NodeId) {
@@ -404,7 +536,49 @@ mod tests {
             let layers = &doc.node(doc.pages[0]).expect("the page").children;
             assert!(layers.iter().any(|layer| length(doc, *layer).is_some()), "the Designer plays it");
             let _ = std::fs::remove_dir_all(copies[1].parent().expect("its folder"));
+            // from a shell: a part of it, where the AI says
+            let (part, mut out, mut err) = (folder.join("part.mp4"), Vec::new(), Vec::new());
+            let asked = words(&["movie", &movie.to_string_lossy(), "--out", &part.to_string_lossy(), "--duration", "0.2"]);
+            assert_eq!(cli(&asked, &mut out, &mut err), Some(0), "{}", String::from_utf8_lossy(&err));
+            assert!(Clip::open(Arc::new(std::fs::read(&part).expect("the part"))).is_some());
         }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_command_line_draws_a_frame_as_a_video_and_at_one_moment_of_it() {
+        let (mut session, video, _) = design();
+        let folder = std::env::temp_dir().join(format!("designer-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let (document, clip, moment) = (folder.join("design.figcraft"), folder.join("frame.mp4"), folder.join("moment.png"));
+        session.execute("file.save", &json!({"path": document})).expect("saved");
+        let (id, document) = (video.0.to_string(), document.to_string_lossy().to_string());
+        let ask = |rest: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = cli(&words(&[&["video", &document], rest].concat()), &mut out, &mut err);
+            (code, String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&err).to_string())
+        };
+        // which frames move, and for how long
+        let (code, said, _) = ask(&[]);
+        assert_eq!(code, Some(0));
+        let said: serde_json::Value = serde_json::from_str(&said).expect("JSON");
+        assert_eq!(said["frames"].as_array().map(Vec::len), Some(1), "the still is not among them");
+        assert_eq!((said["frames"][0]["id"].clone(), said["frames"][0]["ms"].clone()), (json!(video.0), json!(300)));
+        // the frame as a video
+        let (code, _, why) = ask(&["--frame", &id, "--out", &clip.to_string_lossy()]);
+        assert_eq!(code, Some(0), "{why}");
+        assert_eq!(greys(std::fs::read(&clip).expect("the video"), 0.1, 3).len(), 3);
+        // one moment of it: the clip's second picture, not the first every PNG export shows
+        let (code, _, why) = ask(&["--frame", &id, "--at", "0.15", "--out", &moment.to_string_lossy()]);
+        assert_eq!(code, Some(0), "{why}");
+        let seen = figcraft_render::images::decode(&std::fs::read(&moment).expect("the PNG")).expect("a picture");
+        let grey = seen.pixel(16, 16).expect("its middle").red();
+        assert!(grey.abs_diff(220) < 24, "{grey} for the clip's 220");
+        // what is asked wrong says why, and any other subcommand is FigCraft's own
+        let (code, _, why) = ask(&["--frame", &id, "--speed", "2"]);
+        assert_eq!(code, Some(1));
+        assert!(why.contains("--speed"), "{why}");
+        assert_eq!(cli(&words(&["export", &document]), &mut Vec::new(), &mut Vec::new()), None);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

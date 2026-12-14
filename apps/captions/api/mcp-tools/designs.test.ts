@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
+import type { Design } from "../../contracts/design";
 
 const dataDir = mkdtempSync(path.join(tmpdir(), "design-tools-"));
 process.env.DATA_DIR = dataDir;
@@ -345,13 +346,25 @@ describe("the Designer's tools", () => {
 
       // it changes the document and hands it back, with its frame drawn
       writeFileSync(got, await doc("as the AI changed it"));
-      const filed = await call<{ id: string; run: string; then: string }>("design_file", { id: made.out.id, path: got, frames: [frame], based_on: read.out.designer.saved_at });
+      // its one frame moves: the MP4 it drew goes with the PNG (a whole MP4, whose header says 4000 of 1000 a second)
+      const box = (kind: string, body: Buffer) => Buffer.concat([Buffer.from([0, 0, 0, body.length + 8]), Buffer.from(kind, "latin1"), body]);
+      const length = Buffer.alloc(20);
+      length.writeUInt32BE(1000, 12);
+      length.writeUInt32BE(4000, 16);
+      const clip = path.join(work, "frame.mp4");
+      writeFileSync(clip, Buffer.concat([box("ftyp", Buffer.alloc(8)), box("moov", box("mvhd", length))]));
+      expect((await call("design_file", { id: made.out.id, path: got, frames: [frame], videos: [clip, ""], based_on: read.out.designer.saved_at })).error).toBe(true);
+      expect((await call<{ designer_video: string }>("design_get", {})).out.designer_video).toContain("ct-designer video");
+      const filed = await call<{ id: string; run: string; then: string }>("design_file", { id: made.out.id, path: got, frames: [frame], videos: [clip], based_on: read.out.designer.saved_at });
       expect(filed.out.id).toBe(made.out.id);
       expect(filed.out.then).toContain("call design_file with this id");
       const handed = await shell(filed.out.run, work);
       expect(handed).toMatchObject({ code: 0 });
       expect(handed.said).toContain("the design's document");
       expect(handed.said).toContain("the picture of frame 1");
+      expect(handed.said).toContain("the video of frame 1");
+      const moving = (await (await fetch(`${at}/api/designs/${made.out.id}`, { headers: { authorization: anaKey } })).json()) as Design;
+      expect(moving.native!.frames[0]).toMatchObject({ video: true, ms: 4000 });
       expect((await shell(read.out.designer.document.run, work)).code).not.toBe(0);
       expect(readFileSync(got)).toEqual(await doc("as the AI changed it"));
       expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("as the AI changed it"));

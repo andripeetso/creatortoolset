@@ -51,6 +51,9 @@ async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], sinc
   };
 }
 
+/** How an AI puts video in a design with the Designer's engine (apps/designer-native video.rs): with DESIGNER_HOW, and for one built from nothing. */
+const DESIGNER_VIDEO = `Video: a video fills a layer as a picture does, so a frame can be a video with words over it, or hold one in a small box. image.place takes the file with x, y, width, height and parent (the frame); with target it goes on a layer that is already there, and that layer's shape and corner radius crop it (a rounded rectangle, an ellipse). Layers above it in the frame lie over it: words, shapes, a darker rectangle for contrast. It plays from its start and repeats, and the motion. commands add keyframes on the page's timeline (a title fading in). The user's own footage: media_search and media_get give a clip's local_path when the file is on this computer. The Designer plays H.264: \`ct-designer movie <file> --out <copy>.mp4\` makes any phone or camera movie playable (upright, at most 1080p), and --start <seconds> --duration <seconds> take a part of it. \`ct-designer video <file>\` lists the frames that move and how long each plays (the page's timeline when one was set, else the frame's longest video). A PNG export shows a video's first picture only, so look at moments of the real thing: \`ct-designer video <file> --frame <id> --at <seconds> --out <name>.png\`. \`ct-designer video <file> --frame <id> --out <name>.mp4\` draws the frame as its video (silent; drawing takes about three times its length). Both take --font <file> for each font file the words are set in. Hand a frame's video in with its PNG (design_file's videos), and the user has it at once; without it the Mac app draws it when they press Export.`;
+
 /**
  * How an AI works on a design the Mac app's Designer keeps: on its own computer, with the Designer's engine from its
  * shell (apps/designer-native: ct-designer is the whole engine, every menu item a command), on the design's document.
@@ -63,7 +66,7 @@ const DESIGNER_HOW = `This design is a document of the Designer, the design tool
 4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. For system fonts export normally. In either case, look at every frame at full size, and fix what is off (words cut off or too small to read, things lying over each other, a picture not filling its box, a slide unlike the others) until it would stand beside the best of its kind. Never hand over a frame you have not looked at.
 5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below). Include workshop_version when given, then run the command it answers with.
 A carousel is frames of one size side by side on one page (1080 × 1350 for Instagram), in their reading order from the left.
-A video fills a layer as a picture does: image.place takes its file (MP4, MOV or M4V with H.264 video, or WebM; a phone's HEVC is converted first). A PNG shows its first picture. A frame with a video in it, or with keyframes (the motion. commands), is a video as well as a picture: the Export button in the Mac app's Designer gives it as an MP4 with the video playing, as long as the video, or as the page's timeline when it has keyframes.`;
+${DESIGNER_VIDEO}`;
 
 /**
  * The fonts a design may be set in, for an AI that builds its document with ct-designer: this app's own font files
@@ -103,7 +106,7 @@ export const designTools: ToolModule = {
     {
       name: "design_get",
       description:
-        "The Designer: the user's designs, each a canvas of frames (still pictures: carousel slides, covers, thumbnails; nothing here moves) made of layers they edit by hand. With no id it lists them. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture; outline: true gives ids, kinds, names and words only, no pictures (a big design).",
+        "The Designer: the user's designs, each a canvas of frames (carousel slides, covers, thumbnails: pictures, and a frame can hold video too, a video behind its words or in a box, and be exported as one) made of layers they edit by hand. With no id it lists them. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture; outline: true gives ids, kinds, names and words only, no pictures (a big design).",
       inputSchema: { type: "object", properties: { id: str, look: str, picture_request: str, frames: { type: "array", items: str }, outline: { type: "boolean" } } },
     },
     {
@@ -119,8 +122,8 @@ export const designTools: ToolModule = {
     {
       name: "design_file",
       description:
-        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. It answers with one command to run in your shell.",
-      inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, based_on: { type: "number" }, workshop_version: str }, required: ["path", "frames"] },
+        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. videos, when frames move: one entry for each frame in the same order, the full path of that frame's MP4 (ct-designer video) or \"\" for a still. It answers with one command to run in your shell.",
+      inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, videos: { type: "array", items: str }, based_on: { type: "number" }, workshop_version: str }, required: ["path", "frames"] },
     },
     {
       name: "carousel_style_save",
@@ -138,7 +141,7 @@ export const designTools: ToolModule = {
           !d.from ? "" : `${"session" in d.from ? "a Workshop piece" : d.from.t === undefined ? "a library photo" : "a video"}${d.madeFrom ? `: ${d.madeFrom}` : ""}`;
         // for a design built with ct-designer from nothing: the fonts it may be set in
         const fonts = await designerFonts(ctx);
-        return { designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })), ...(fonts ? { designer_fonts: fonts } : {}) };
+        return { designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })), ...(fonts ? { designer_fonts: fonts } : {}), designer_video: DESIGNER_VIDEO };
       }
       if (typeof a.picture_request === "string") {
         const result = await ctx.json<{ id?: string; wait?: string }>(`/api/designs/${enc(a.id)}/pictures/requests/${enc(a.picture_request)}`);
@@ -200,6 +203,10 @@ export const designTools: ToolModule = {
       if (!full(a.path)) throw new ToolError("Give the document's full path on the computer you run on, such as /Users/you/designs/carousel.figcraft.");
       if (!Array.isArray(a.frames) || !a.frames.every(full)) throw new ToolError("Give frames as the PNG paths of every slide from left to right. Use [] for an empty canvas.");
       const frames = a.frames as string[];
+      const videos = a.videos === undefined ? [] : a.videos;
+      if (!Array.isArray(videos) || (videos.length > 0 && videos.length !== frames.length) || !videos.every((v) => v === "" || full(v))) {
+        throw new ToolError('Give videos in the frames\' order, one entry for each frame: the full path of the MP4 of a frame that moves, "" for a still.');
+      }
       const name = typeof a.name === "string" ? designName(a.name) : "";
       // Reserve an id locally. A failed command must not leave a blank design or rename an existing one.
       const current = a.id ? await ctx.json<Design>(`/api/designs/${enc(a.id)}`) : null;
@@ -217,6 +224,7 @@ export const designTools: ToolModule = {
           workshopVersion: linked ? String(a.workshop_version) : undefined,
           since: current?.native ? Number(a.based_on) : 0, source: current && !current.native ? Number(a.based_on) : undefined })),
         ...frames.map((f, n) => put(f, pictureLink({ ...to, name: "", native: n }))),
+        ...(videos as string[]).flatMap((v, n) => (v ? [put(v, pictureLink({ ...to, name: "", native: n, video: true }))] : [])),
       ].join(" && ");
       return {
         ...about(ctx.origin, d, frames.length),

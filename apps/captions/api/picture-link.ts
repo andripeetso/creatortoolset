@@ -33,6 +33,8 @@ export type PictureTo = {
    * save it was made from), or the drawn picture of its frame at this place among `count` (PUT).
    */
   native?: "doc" | number;
+  /** with a frame's place in `native`: not its drawn picture but its video, an MP4 (PUT) */
+  video?: true;
   count?: number;
   revision?: string;
   source?: number;
@@ -115,7 +117,7 @@ export function pictureLinkApp(call: Call) {
         query.set("workshopVersion", to.workshopVersion ?? "");
       }
     }
-    const where = at + (to.native === "doc" ? "" : `/frames/${to.native}`) + "?" + query;
+    const where = at + (to.native === "doc" ? "" : `/frames/${to.native}${to.video ? "/video" : ""}`) + "?" + query;
     const request = () => innerCall.run(sessionOf(owner), () => call(where, sent ? { method, headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(sent) } : { method }));
     const r = await (to.workspace ? workspaceScope.run({ id: to.workspace }, request) : request());
     if (method === "GET" && r.status === 409) return Response.json({ error: "The design changed. Run design_get again." }, { status: 409 });
@@ -126,7 +128,7 @@ export function pictureLinkApp(call: Call) {
         const count = saved.native.frames.length;
         noteWork(to.user, to.turn, { id: `design:${saved.id}`, kind: "link", title: saved.name, href: `/design/${saved.id}`, status: "done", detail: `${count} ${count === 1 ? "frame" : "frames"}` });
       }
-      return Response.json({ kept: to.native === "doc" ? "the design's document" : `the picture of frame ${to.native + 1}`, saved_at: saved.native?.at });
+      return Response.json({ kept: to.native === "doc" ? "the design's document" : `the ${to.video ? "video" : "picture"} of frame ${to.native + 1}`, saved_at: saved.native?.at });
     }
     const said = (await r.json().catch(() => ({}))) as { error?: string };
     // 409: saved by someone else since this document was got

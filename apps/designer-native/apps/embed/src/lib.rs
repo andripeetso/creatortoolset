@@ -177,7 +177,12 @@ mod ffi {
                 (!arg.is_null()).then(|| std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(arg) }.to_bytes()).to_owned())
             })
             .collect();
-        catch_unwind(|| figcraft_cli::run(args, &mut std::io::stdout(), &mut std::io::stderr())).unwrap_or(1)
+        catch_unwind(|| {
+            // a frame as a video and a movie's copy are the Designer's own (video.rs); the rest is FigCraft's
+            crate::video::cli(&args, &mut std::io::stdout(), &mut std::io::stderr())
+                .unwrap_or_else(|| figcraft_cli::run(args, &mut std::io::stdout(), &mut std::io::stderr()))
+        })
+        .unwrap_or(1)
     }
 
     #[unsafe(no_mangle)]

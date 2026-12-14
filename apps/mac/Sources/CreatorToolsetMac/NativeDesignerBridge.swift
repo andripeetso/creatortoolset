@@ -635,10 +635,10 @@ final class NativeDesignerBridge {
 
     /// The frames of the server's save still to draw as videos: those that move and have no video there yet, with
     /// each one's place among the frames.
-    nonisolated static func videosToDraw(slides: [[String: Any]], moves: [Int: Int]) -> [(n: Int, id: Int, ms: Int)] {
+    nonisolated static func videosToDraw(slides: [[String: Any]], moves: [Int: Int]) -> [(n: Int, id: Int)] {
         slides.enumerated().compactMap { n, slide in
-            guard slide["video"] as? Bool != true, let id = slide["id"] as? Int, let ms = moves[id] else { return nil }
-            return (n, id, ms)
+            guard slide["video"] as? Bool != true, let id = slide["id"] as? Int, moves[id] != nil else { return nil }
+            return (n, id)
         }
     }
 
@@ -681,7 +681,7 @@ final class NativeDesignerBridge {
                     throw error
                 }
                 let mp4 = try await Task.detached { try Data(contentsOf: file) }.value
-                _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(frame.n)/video?revision=\(revision)&ms=\(frame.ms)", mp4)
+                _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(frame.n)/video?revision=\(revision)", mp4)
             }
             return ["ok": true, "videos": todo.count]
         } catch SiteError.status(409, _) {

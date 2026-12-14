@@ -59,20 +59,39 @@ export function completeFrame(bytes: Buffer): boolean {
   return false;
 }
 
-/** A whole MP4: its boxes run one after another to the last byte, the movie's description among them. An upload cut
- * short has neither, and a frame's published video is never replaced. */
-export function completeMp4(bytes: Buffer): boolean {
-  let described = false;
-  let at = 0;
-  while (at + 8 <= bytes.length) {
-    const kind = bytes.toString("latin1", at + 4, at + 8);
-    if (at === 0 && kind !== "ftyp") return false;
+/** The boxes laid one after another from `from` to `to`, each with where its contents start and end; null when they do not fill it exactly. */
+function boxes(bytes: Buffer, from: number, to: number): { kind: string; start: number; end: number }[] | null {
+  const found = [];
+  let at = from;
+  while (at + 8 <= to) {
     let size = bytes.readUInt32BE(at);
-    if (size === 1) size = at + 16 <= bytes.length ? Number(bytes.readBigUInt64BE(at + 8)) : 0;
-    else if (size === 0) size = bytes.length - at;
-    if (size < 8 || at + size > bytes.length) return false;
-    described ||= kind === "moov";
+    let start = at + 8;
+    if (size === 1) {
+      if (at + 16 > to) return null;
+      size = Number(bytes.readBigUInt64BE(at + 8));
+      start = at + 16;
+    } else if (size === 0) size = to - at;
+    if (size < start - at || at + size > to) return null;
+    found.push({ kind: bytes.toString("latin1", at + 4, at + 8), start, end: at + size });
     at += size;
   }
-  return described && at === bytes.length;
+  return at === to ? found : null;
+}
+
+/** How many milliseconds a whole MP4 plays, as its own header says; null for a file that is not one or was cut short
+ * (its boxes do not run to its last byte, or the movie's description is missing). A frame's published video is never
+ * replaced, so only a whole one is kept. */
+export function mp4Length(bytes: Buffer): number | null {
+  const top = boxes(bytes, 0, bytes.length);
+  const movie = top?.[0]?.kind === "ftyp" ? top.find((box) => box.kind === "moov") : undefined;
+  const header = movie && boxes(bytes, movie.start, movie.end)?.find((box) => box.kind === "mvhd");
+  if (!header) return null;
+  // version 1 keeps its two dates and the length in 64 bits
+  const wide = bytes[header.start] === 1;
+  const at = header.start + (wide ? 20 : 12);
+  if (at + (wide ? 12 : 8) > header.end) return null;
+  const scale = bytes.readUInt32BE(at);
+  const length = wide ? Number(bytes.readBigUInt64BE(at + 4)) : bytes.readUInt32BE(at + 4);
+  const ms = scale ? Math.round((length * 1000) / scale) : 0;
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
 }

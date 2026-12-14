@@ -663,8 +663,9 @@ export interface DesignNative {
   /**
    * The current page's top-level frames, ordered from left to right. A zero width means the render is pending. `ms`: the
    * frame moves (a video fills one of its layers, or it has keyframes) and plays that long, as the Mac app's Designer
-   * said when it drew the picture. `video`: its MP4 is here too (GET /api/designs/:id/native/frames/<n>/video), drawn
-   * and sent by the Mac app at an export.
+   * said when it drew the picture, or as its video plays. `video`: its MP4 is here too (GET
+   * /api/designs/:id/native/frames/<n>/video), drawn and sent by the Mac app at an export, or by the account's AI
+   * with the document it hands in.
    */
   frames: { id?: number; name: string; w: number; h: number; ms?: number; video?: true }[];
 }
