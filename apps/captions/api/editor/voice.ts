@@ -33,6 +33,8 @@ import { change, read } from "./styles";
  */
 
 const API = "https://api.elevenlabs.io";
+/** Always request ElevenLabs v4 explicitly; omitting model_id falls back to eleven_multilingual_v2. */
+export const VOICE_MODEL = "eleven_v4";
 /** The longest text spoken in one go: about six minutes of speech, under what every ElevenLabs model takes in one request. */
 export { MAX_VOICE_CHARS };
 /** A voice the account made (or cloned), not one ElevenLabs gives everyone. */
@@ -174,14 +176,14 @@ export async function makeVoice(
   const spokenText = ttsText || text;
   const invalid = directionError(input);
   if (invalid) throw new VoiceError(invalid);
-  const { speed, stability, previous_text, next_text, timestamps = false } = input;
-  const voice_settings = speed === undefined && stability === undefined ? undefined : { speed, stability };
+  const { stability, previous_text, next_text, timestamps = false } = input;
+  const voice_settings = stability === undefined ? undefined : { stability };
   const library = await ensureLibrary(user.username, input.projectId);
   if (!library || !(await mayAdd(user, library))) throw new VoiceError("Needs a Media Library this account can add to");
   const lib = library;
   const db = libraryDb();
   const digestFor = (id: string) => createHash("sha256").update(JSON.stringify([
-    user.username, lib, input.projectId, id, text, speed, stability, previous_text, next_text, timestamps,
+    VOICE_MODEL, user.username, lib, input.projectId, id, text, stability, previous_text, next_text, timestamps,
     ...(ttsText && ttsText !== text ? [ttsText] : []),
   ])).digest("hex");
   const find = (digest: string) => db.prepare("SELECT version_id, save_ref, voice_name FROM voice_receipts WHERE digest = ?")
@@ -233,7 +235,7 @@ export async function makeVoice(
   }
 
   async function generate(): Promise<MadeVoice | VoiceWaits> {
-    const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}${timestamps ? "/with-timestamps" : ""}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: spokenText, previous_text, next_text, voice_settings }) });
+    const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}${timestamps ? "/with-timestamps" : ""}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model_id: VOICE_MODEL, text: spokenText, previous_text, next_text, voice_settings }) });
     // ElevenLabs says what the voice cost in its character-cost header
     void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: voice from a script", units: Number(res.headers.get("character-cost")) || spokenText.length, unit: "characters" });
     const dir = await mkdtemp(path.join(tmpdir(), "ct-voice-"));
@@ -377,11 +379,11 @@ voiceApp.post("/", (c) => {
     const s = (v: unknown) => (typeof v === "string" ? v : "");
     const edit = b.edit && typeof b.edit === "object" && !Array.isArray(b.edit) ? (b.edit as Record<string, unknown>) : undefined;
     const projectId = await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : typeof edit?.projectId === "string" ? edit.projectId : null);
-    const { speed, stability, previous_text, next_text } = b as VoiceDirection;
+    const { stability, previous_text, next_text } = b as VoiceDirection;
     return makeVoice(c.get("user"), {
       reuse: b.reuse === true, retake: b.retake === true, timestamps: b.timestamps === true,
       text: s(b.text), ...(typeof b.tts_text === "string" && b.tts_text.trim() ? { tts_text: b.tts_text } : {}),
-      voice: s(b.voice), name: s(b.name), speed, stability, previous_text, next_text,
+      voice: s(b.voice), name: s(b.name), stability, previous_text, next_text,
       ...(edit ? { edit } : {}), ...(projectId ? { projectId } : {}),
     });
   });

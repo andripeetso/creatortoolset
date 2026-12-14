@@ -7,9 +7,9 @@ import { makeVoice, savedVoice, type VoiceReceipt } from "@/lib/editor";
 
 export const delivery = {
   inherit: { label: "Use settings above", settings: {} },
-  measured: { label: "Measured · 0.95×, steadier", settings: { speed: 0.95, stability: 0.7 } },
-  lively: { label: "Lively · 1.05×, more expressive", settings: { speed: 1.05, stability: 0.35 } },
-  intimate: { label: "Quiet emphasis · 0.95×, more expressive", settings: { speed: 0.95, stability: 0.35 } },
+  measured: { label: "Steadier", settings: { stability: 0.7 } },
+  balanced: { label: "Balanced", settings: { stability: 0.5 } },
+  expressive: { label: "More expressive", settings: { stability: 0.35 } },
 };
 
 /** Keep the paid takes while the sheet is open. Documentary takes can also resume from library receipts. */

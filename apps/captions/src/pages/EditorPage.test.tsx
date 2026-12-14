@@ -248,7 +248,6 @@ describe("New edit: a script, nothing filmed", () => {
     const b = "Then take a step. ".repeat(275).trim();
     const script = a + "\n\n" + b;
     await type("edit-spoken", script);
-    await choose("voice-speed", "0.95");
     await choose("voice-stability", "0.7");
     act(() => document.querySelector<HTMLInputElement>('fieldset input[type="checkbox"]')!.click());
     expect(document.body.textContent).toContain("2 parts");
@@ -262,7 +261,7 @@ describe("New edit: a script, nothing filmed", () => {
     await flush();
     expect(document.querySelector('audio[aria-label="Listen to the first take"]')).toBeTruthy();
     expect(posted).toHaveLength(0);
-    expect(reads()[0]?.body).toMatchObject({ text: a, next_text: b.slice(0, 300), speed: 0.95, stability: 0.7, timestamps: true, reuse: true });
+    expect(reads()[0]?.body).toMatchObject({ text: a, next_text: b.slice(0, 300), stability: 0.7, timestamps: true, reuse: true });
     await submit();
     expect(reads()).toHaveLength(2);
     expect(reads()[1]?.body).toMatchObject({ text: b, previous_text: a.slice(-300) });
@@ -309,7 +308,7 @@ describe("New edit: a script, nothing filmed", () => {
     await submit();
     const reads = calls.filter(c => c.url === "/api/editor/voice" && c.body.text === "Ready?");
     expect(reads).toHaveLength(1);
-    expect(reads[0]?.body.speed).toBe(0.95);
+    expect(reads[0]?.body.stability).toBe(0.7);
     expect(posted.at(-1)?.sources).toEqual(["ver_voice", "ver_voice_2", "ver_voice_3"]);
   });
 

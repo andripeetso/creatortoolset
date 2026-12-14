@@ -188,7 +188,7 @@ export const editorTools: ToolModule = {
     },
     {
       name: "voice_make",
-      description: "Speak one approved passage (up to 5,000 characters) with ElevenLabs credits and save to the Media Library. Voice is a name or id, default last used. Pass optional tts_text when pronunciation needs phonetic respelling while keeping canonical display/caption spelling in text. For long scripts use voice_plan first.",
+      description: "Speak one approved passage (up to 5,000 characters) with ElevenLabs v4 and save to the Media Library. Voice is a name or id, default last used. Pass optional tts_text when pronunciation needs phonetic respelling while keeping canonical display/caption spelling in text. For long scripts use voice_plan first.",
       inputSchema: {
         type: "object",
         properties: {
@@ -200,7 +200,6 @@ export const editorTools: ToolModule = {
           reuse: { type: "boolean", description: "Resume an identical saved take in this workspace, including its direction and neighbouring words. Set on the first request and each retry." },
           previous_text: { type: "string", description: "Spoken words immediately before this take, for continuity." },
           next_text: { type: "string", description: "Spoken words immediately after this take, for continuity." },
-          speed: { type: "number", minimum: VOICE_LIMITS.speed[0], maximum: VOICE_LIMITS.speed[1], description: "1 is natural speed." },
           stability: { type: "number", minimum: VOICE_LIMITS.stability[0], maximum: VOICE_LIMITS.stability[1], description: "Lower for more variation, higher for steadier delivery." },
         },
         required: ["text"],
@@ -483,7 +482,7 @@ export const editorTools: ToolModule = {
     },
     voice_make: async (a, ctx) => {
       if (!a.text) throw new ToolError("Give text: what the voice says.");
-      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "tts_text", "voice", "name", "reuse", "retake", "timestamps", "speed", "stability", "previous_text", "next_text"]));
+      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "tts_text", "voice", "name", "reuse", "retake", "timestamps", "stability", "previous_text", "next_text"]));
       // Upload none and their computer offline: it goes into the Media Library once that computer is back, as use_file's
       // save does; its card runs until then (library-save.ts ends it)
       if (v.waiting) return { said: v.waiting, save: v.save, note: "Not saved yet: say the line. There is no version_id to make a video from until it is in the library." };

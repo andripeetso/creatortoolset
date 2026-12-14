@@ -107,7 +107,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(status).toBe(200);
     expect(body).toMatchObject({ name: "Voice: Roll the mat out. Then the ramp", voice: { id: "v_mine", name: "Jordan" } });
     const said = calls.find((c) => c.url.includes("text-to-speech"))!;
-    expect(said).toEqual({ url: "https://api.elevenlabs.io/v1/text-to-speech/v_mine", key: "jordans-own", body: { text: "Roll the mat out. Then the ramp goes down, slowly, onto the floor." } });
+    expect(said).toEqual({ url: "https://api.elevenlabs.io/v1/text-to-speech/v_mine", key: "jordans-own", body: { model_id: "eleven_v4", text: "Roll the mat out. Then the ramp goes down, slowly, onto the floor." } });
     const row = libraryDb().prepare("SELECT a.kind, a.title, a.filed_roll, a.created_by, v.id FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.id = ?").get(body.assetId);
     expect(row).toMatchObject({ kind: "audio", title: "Voice: Roll the mat out. Then the ramp", filed_roll: null, created_by: "jordan", id: body.versionId });
     // the recording is a source an edit takes
@@ -142,7 +142,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
   });
 
   it("rejects invalid directions before a provider call and empty audio before import", async () => {
-    for (const bad of [{ speed: 1.3 }, { stability: -0.1 }, { stability: "high" }, { next_text: 7 }, { previous_text: "a".repeat(5001) }]) {
+    for (const bad of [{ stability: 1.3 }, { stability: -0.1 }, { stability: "high" }, { next_text: 7 }, { previous_text: "a".repeat(5001) }]) {
       expect((await read(call("jordan", "POST", "/api/editor/voice", { text: "Hello", voice: "Sam", ...bad }))).status).toBe(400);
     }
     expect(calls).toHaveLength(0);
@@ -161,7 +161,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     const { wordsOf } = await import("../library/transcribe");
     expect(wordsOf(libraryDb(), first.versionId)).toEqual([{ w: "Go", s: 0, e: 0.2 }, { w: "on", s: 0.6, e: 0.9 }]);
     expect((await make({ name: "Another name" })).body).toMatchObject({ versionId: first.versionId, reused: true });
-    expect((await make({ speed: 0.95 })).body.versionId).not.toBe(first.versionId);
+    expect((await make({ stability: 0.35 })).body.versionId).not.toBe(first.versionId);
     expect((await make({}, "wren")).body.versionId).not.toBe(first.versionId);
     const pickup = (await make({ retake: true })).body;
     expect(pickup.versionId).not.toBe(first.versionId);
@@ -299,9 +299,9 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(planned.value).toMatchObject({ take: { text: "Chapter 1: Warm up\nRoll the mat out." }, warnings: [expect.stringContaining("headings")] });
     expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
     const context = { previous_text: "Ready?", next_text: "Then step forward." };
-    const made = await tool("voice_make", { text: "Roll the mat out.", voice: "Sam", name: "Tiny Acrobatics mat", speed: 0.95, stability: 0, ...context });
+    const made = await tool("voice_make", { text: "Roll the mat out.", voice: "Sam", name: "Tiny Acrobatics mat", stability: 0, ...context });
     expect(calls.find(c => c.url.includes("text-to-speech"))?.body).toEqual({
-      text: "Roll the mat out.", voice_settings: { speed: 0.95, stability: 0 }, ...context,
+      model_id: "eleven_v4", text: "Roll the mat out.", voice_settings: { stability: 0 }, ...context,
     });
     expect(made.value?.voice_id).toBe("v_stock");
     expect(made.error).toBe(false);

@@ -1,6 +1,5 @@
 /** One request speaks only text. Neighbouring words help a new take continue the same thought. */
 export interface VoiceDirection {
-  speed?: number;
   stability?: number;
   previous_text?: string;
   next_text?: string;
@@ -8,14 +7,12 @@ export interface VoiceDirection {
 
 export const MAX_VOICE_CHARS = 5000;
 export const MAX_SCRIPT_CHARS = 100_000;
-export const VOICE_LIMITS = { speed: [0.7, 1.2], stability: [0, 1] } as const;
+export const VOICE_LIMITS = { stability: [0, 1] } as const;
 
 export function directionError(input: VoiceDirection): string | undefined {
-  for (const key of ["speed", "stability"] as const) {
-    const n = input[key];
-    const [min, max] = VOICE_LIMITS[key];
-    if (n !== undefined && (!Number.isFinite(n) || n < min || n > max)) return `Give ${key} between ${min} and ${max}.`;
-  }
+  const n = input.stability;
+  const [min, max] = VOICE_LIMITS.stability;
+  if (n !== undefined && (!Number.isFinite(n) || n < min || n > max)) return `Give stability between ${min} and ${max}.`;
   for (const key of ["previous_text", "next_text"] as const) {
     const value = input[key];
     if (value !== undefined && (typeof value !== "string" || value.length > MAX_VOICE_CHARS))

@@ -123,7 +123,6 @@ export const documentaryTools: ToolModule = {
           part: num,
           voice: str,
           retake: flag,
-          speed: num,
           stability: num,
         },
         required: ["action"],

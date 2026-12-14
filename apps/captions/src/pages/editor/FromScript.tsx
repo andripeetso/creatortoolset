@@ -140,13 +140,6 @@ export function FromScript({
           <legend className="mb-2 text-sm font-medium">Delivery</legend>
           <div className="flex flex-wrap gap-3">
             <label className="flex items-center gap-2 text-sm">
-              Pace
-              <select id="voice-speed" className={SELECT} value={direction.speed ?? ""} onChange={e => setDirection({ ...direction, speed: e.target.value ? Number(e.target.value) : undefined })}>
-                <option value="">Voice default</option>
-                {[0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15].map(n => <option key={n} value={n}>{n}×</option>)}
-              </select>
-            </label>
-            <label className="flex items-center gap-2 text-sm">
               Stability
               <select id="voice-stability" className={SELECT} value={direction.stability ?? ""} onChange={e => setDirection({ ...direction, stability: e.target.value ? Number(e.target.value) : undefined })}>
                 <option value="">Voice default</option>
