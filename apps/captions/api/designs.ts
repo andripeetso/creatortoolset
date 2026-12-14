@@ -2,7 +2,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
-import { completeFrame, designerSlides } from "./lib/designer-document";
+import { completeFrame, completeMp4, designerSlides } from "./lib/designer-document";
+import { sendFile } from "./lib/send-file";
 import { designName, framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
 import { CUTOUT_KIND, SPLIT_KIND } from "../contracts/devices";
 import { DESIGN_FONTS, weightsOf } from "../src/lib/design/fonts";
@@ -1960,6 +1961,7 @@ designsApp.get("/:id/renders/:name", async (c) => {
 const nativeDir = (d: Design) => path.join(picturesOf(d.owner, d.id), "native", d.native?.revision ?? "");
 const nativeDoc = (d: Design) => path.join(nativeDir(d), "document.figcraft");
 const nativeFrame = (d: Design, n: number) => path.join(nativeDir(d), `frame-${n}.png`);
+const nativeVideo = (d: Design, n: number) => path.join(nativeDir(d), `frame-${n}.mp4`);
 
 async function whole(file: string, bytes: Buffer | string): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
@@ -2067,11 +2069,46 @@ designsApp.put("/:id/native/frames/:n", (c) =>
       }
       await whole(nativeFrame(d, n), bytes);
       const frames = d.native.frames.slice();
-      frames[n] = { ...frame, ...size };
+      // a frame that moves says how long with its picture, so the export names it a video before one is drawn
+      const ms = Number(c.req.query("ms"));
+      frames[n] = { ...frame, ...size, ...(Number.isSafeInteger(ms) && ms > 0 ? { ms } : {}) };
       return save({ ...d, native: { ...d.native, frames }, updatedAt: stamp(d) });
     });
   }),
 );
+
+// A frame that moves, as the MP4 the Mac app's Designer drew of it at an export: kept beside its picture, for the same save.
+designsApp.put("/:id/native/frames/:n/video", (c) =>
+  answer(c, async () => {
+    const n = Number(c.req.param("n"));
+    const ms = Number(c.req.query("ms"));
+    const bytes = Buffer.from(await c.req.arrayBuffer());
+    if (bytes.length > DESIGN_LIMITS.nativeBytes) throw new DesignError(`A frame's video can be up to ${DESIGN_LIMITS.nativeBytes / 1_000_000} MB`);
+    if (!completeMp4(bytes) || !Number.isSafeInteger(ms) || ms <= 0) throw new DesignError("Send the complete frame as an MP4, with how long it plays");
+    return designTurn(c)(async () => {
+      const d = await mine(c);
+      if (!d.native?.revision || c.req.query("revision") !== d.native.revision) throw new Changed(d);
+      const frame = d.native.frames[n];
+      if (!Number.isInteger(n) || !frame) throw new DesignError("Choose a frame in this design");
+      if (frame.video) {
+        if (!(await readFile(nativeVideo(d, n))).equals(bytes)) throw new Changed(d);
+        return d;
+      }
+      await whole(nativeVideo(d, n), bytes);
+      const frames = d.native.frames.slice();
+      frames[n] = { ...frame, ms, video: true };
+      return save({ ...d, native: { ...d.native, frames }, updatedAt: stamp(d) });
+    });
+  }),
+);
+
+designsApp.get("/:id/native/frames/:n/video", async (c) => {
+  const d = await read(c.get("user").username, c.req.param("id"));
+  const n = Number(c.req.param("n"));
+  if (c.req.query("v") && Number(c.req.query("v")) !== d?.native?.at) return c.json({ error: "The design changed. Try exporting again." }, 409);
+  if (!d?.native || !Number.isInteger(n) || !d.native.frames[n]?.video) return c.json({ error: "This frame has no video yet" }, 404);
+  return sendFile(c, nativeVideo(d, n), "video/mp4", undefined, "private, no-cache");
+});
 
 designsApp.get("/:id/native/frames/:n", (c) => designTurn(c)(async () => {
   const d = await read(c.get("user").username, c.req.param("id"));

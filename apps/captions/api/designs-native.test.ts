@@ -109,4 +109,32 @@ describe("native document revisions", () => {
     expect((await send("DELETE", "/api/designs/" + d.id)).status).toBe(200);
     expect(existsSync(path.join(dataDir, "designs", "jordan", d.id))).toBe(false);
   });
+
+  it("keeps a moving frame's video beside its picture, whole and for that save only", async () => {
+    const { p, at, rev } = await start();
+    const box = (kind: string, body = Buffer.alloc(8)) => Buffer.concat([Buffer.from([0, 0, 0, body.length + 8]), Buffer.from(kind, "latin1"), body]);
+    const mp4 = Buffer.concat([box("ftyp"), box("moov"), box("mdat", Buffer.alloc(40, 7))]);
+    const video = (r: string, ms: string) => p + "/frames/0/video?revision=" + r + "&ms=" + ms;
+    expect((await send("GET", p + "/frames/0/video")).status).toBe(404);
+    // the picture says the frame moves; the video comes with an export
+    const drawn = await (await send("PUT", p + "/frames/0?revision=" + rev + "&ms=4000", png(10, 15))).json<Design>();
+    expect(drawn.native!.frames[0]).toMatchObject({ w: 10, h: 15, ms: 4000 });
+    expect(drawn.native!.frames[0]!.video).toBeUndefined();
+    for (const cut of [mp4.subarray(0, -5), Buffer.concat([box("ftyp"), box("mdat")]), png(10, 15)]) expect((await send("PUT", video(rev, "4000"), cut)).status).toBe(400);
+    expect((await send("PUT", video(rev, "0"), mp4)).status).toBe(400);
+    expect((await send("PUT", video(rev, "4000"), mp4, "robin")).status).toBe(404);
+    expect((await send("PUT", video(randomUUID(), "4000"), mp4)).status).toBe(409);
+    const kept = await (await send("PUT", video(rev, "4000"), mp4)).json<Design>();
+    expect(kept.native!.frames[0]).toMatchObject({ ms: 4000, video: true });
+    expect(kept.native!.at).toBe(at);
+    expect(await (await send("GET", p + "/frames/0/video?v=" + at)).bytes()).toEqual(mp4);
+    expect((await send("GET", p + "/frames/0/video", undefined, "robin")).status).toBe(404);
+    // a retry of the same bytes is the same save; other bytes never replace a published video
+    expect((await send("PUT", video(rev, "4000"), mp4)).status).toBe(200);
+    expect((await send("PUT", video(rev, "4000"), Buffer.concat([mp4, box("free")]))).status).toBe(409);
+    // the next save of the document starts without it
+    const next = await (await send("PUT", p + "?since=" + at, await doc("two"))).json<Design>();
+    expect(next.native!.frames[0]!.video).toBeUndefined();
+    expect((await send("GET", p + "/frames/0/video")).status).toBe(404);
+  });
 });

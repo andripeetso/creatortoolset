@@ -136,6 +136,9 @@ impl egui::DroppedFile for DroppedPath {
     }
 }
 
+/// One drop of files, each as the Designer takes it, and where in the view it was let go.
+type Readied = (egui::Pos2, Vec<PathBuf>);
+
 /// The graphics setup: the system's own, without the one check whose shader fails to compile on some Metal drivers
 /// (no draw here is indirect).
 pub fn wgpu_config() -> WgpuConfiguration {
@@ -164,6 +167,8 @@ pub struct Designer {
     events: Vec<Event>,
     hovered: Vec<egui::HoveredFile>,
     dropped: Vec<egui::DroppedFileHandle>,
+    /// Dropped movies, copied as the Designer plays them on a thread of their own (video.rs): let go in the next frame.
+    readied: Arc<Mutex<Vec<Readied>>>,
     started: Instant,
     last_frame: Option<Instant>,
     /// A frame is running: what it asks for later is in its answer.
@@ -225,6 +230,8 @@ impl Designer {
             figcraft_text::scan_system_fonts();
             fonts_ready();
         });
+        // copies of movies an earlier run made and was done with
+        crate::video::sweep(Duration::ZERO);
         let mut host = Host::new(config.data_dir.clone());
         host.set_egui_context(&ctx);
         let mut session = Session::empty();
@@ -267,6 +274,7 @@ impl Designer {
             events: Vec::new(),
             hovered: Vec::new(),
             dropped: Vec::new(),
+            readied: Arc::default(),
             started: Instant::now(),
             last_frame: None,
             in_frame,
@@ -337,6 +345,17 @@ impl Designer {
                         self.events.push(at);
                         self.hovered = paths.iter().map(|p| egui::HoveredFile { path: Some(p.into()), ..Default::default() }).collect();
                     }
+                    "drop" if paths.iter().any(|path| crate::video::is_movie(Path::new(path))) => {
+                        // a phone's movie is copied as the Designer plays it first: seconds, so not in this frame
+                        self.fig.toast("Preparing the video…");
+                        let (readied, ctx, paths) = (Arc::clone(&self.readied), self.ctx.clone(), paths.clone());
+                        let at = egui::pos2(x / zoom, y / zoom);
+                        std::thread::spawn(move || {
+                            let copies = paths.iter().map(|path| crate::video::playable(Path::new(path))).collect();
+                            readied.lock().unwrap_or_else(PoisonError::into_inner).push((at, copies));
+                            ctx.request_repaint();
+                        });
+                    }
                     "drop" => {
                         self.events.push(at);
                         self.dropped.extend(paths.iter().map(|p| Arc::new(DroppedPath(p.into())) as egui::DroppedFileHandle));
@@ -366,6 +385,10 @@ impl Designer {
                 log::warn!("Could not apply the app theme: {error}");
                 host_theme = None; // retry next frame without reporting the stale preference as a click
             }
+        }
+        for (at, copies) in std::mem::take(&mut *self.readied.lock().unwrap_or_else(PoisonError::into_inner)) {
+            self.events.push(Event::PointerMoved(at));
+            self.dropped.extend(copies.into_iter().map(|path| Arc::new(DroppedPath(path)) as egui::DroppedFileHandle));
         }
         let now = Instant::now();
         let pixels_per_point = self.scale * self.ctx.zoom_factor();

@@ -28,13 +28,15 @@ enum NativeDesignerAsk {
     case saveOriginal
     /// Takes the server's document in place of the one open here, whose unsaved changes go.
     case reload
+    /// Each frame that moves is drawn as a video and sent beside its picture: for an export, after a full save.
+    case videos
     case close
 }
 
 func isNativeDesignerAsk(_ ask: String) -> Bool {
     switch ask {
     case "native-designer:status", "native-designer:save", "native-designer:save-quick", "native-designer:save-over",
-         "native-designer:save-original", "native-designer:reload", "native-designer:close": return true
+         "native-designer:save-original", "native-designer:reload", "native-designer:videos", "native-designer:close": return true
     default: return ["open", "viewport", "session"].contains { ask.hasPrefix("native-designer:\($0):") }
     }
 }
@@ -78,6 +80,7 @@ func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
     case "native-designer:save-over": return .save(frames: true, over: true)
     case "native-designer:save-original": return .saveOriginal
     case "native-designer:reload": return .reload
+    case "native-designer:videos": return .videos
     case "native-designer:close": return .close
     default: break
     }
@@ -263,6 +266,11 @@ final class NativeDesignerBridge {
         if case .close = ask, let scope, scope == activeScope, let view, webView?.editorView === view {
             webView?.editorOpen = false
         }
+        // A video still being drawn is not waited for when the page leaves or wants another document.
+        switch ask {
+        case .open, .close, .reload: videoRun &+= 1
+        default: break
+        }
         await acquire()
         defer { release() }
         if case .open(let designId, let rect, let script, let fonts) = ask {
@@ -288,6 +296,8 @@ final class NativeDesignerBridge {
             return await saveNow(frames: true, replacing: (at: 0, source: expected))
         case .reload:
             return await reload(discard: discard, expected: expected)
+        case .videos:
+            return await drawVideos()
         case .close:
             return await closeNow()
         default:
@@ -296,7 +306,7 @@ final class NativeDesignerBridge {
     }
 
     func statusReply() -> [String: Any] {
-        ["scoped": true, "available": FilmcraftEmbed.designer != nil, "running": isRunning, "open": activeDesignId != nil,
+        ["scoped": true, "videos": true, "available": FilmcraftEmbed.designer != nil, "running": isRunning, "open": activeDesignId != nil,
          "designId": activeDesignId as Any? ?? NSNull(), "dirty": isDirty]
     }
 
@@ -572,6 +582,8 @@ final class NativeDesignerBridge {
                 let folder = doc.deletingLastPathComponent().appendingPathComponent("frames")
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 defer { try? FileManager.default.removeItem(at: folder) }
+                // A frame that moves says so with its picture. A Designer that cannot tell still saves the pictures.
+                let moves = (try? await moving(doc, ids: slides.compactMap { $0["id"] as? Int })) ?? [:]
                 for (n, slide) in slides.enumerated() where (slide["w"] as? Int ?? 0) == 0 {
                     guard let id = slide["id"] as? Int else { throw NativeEditorRPCError.remoteError("Reopen the document to update its slides.") }
                     let file = folder.appendingPathComponent("\(revision)-\(n).png")
@@ -581,7 +593,8 @@ final class NativeDesignerBridge {
                         throw NativeEditorRPCError.remoteError("The design changed while drawing its frames. Save again to finish the export.")
                     }
                     let png = try await Task.detached { try Data(contentsOf: file) }.value
-                    _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(n)?revision=\(revision)", png)
+                    let ms = moves[id].map { "&ms=\($0)" } ?? ""
+                    _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(n)?revision=\(revision)\(ms)", png)
                 }
                 needsPictures = false
             }
@@ -594,6 +607,87 @@ final class NativeDesignerBridge {
         } catch {
             emit(["type": "save_error", "designId": designId, "error": error.localizedDescription])
             await pollOnce(tell: true)
+            return ["ok": false, "error": error.localizedDescription]
+        }
+    }
+
+    // MARK: Videos
+
+    /// Moves when the page leaves, reloads or opens another design: a video still being drawn is no longer wanted.
+    private var videoRun: UInt64 = 0
+
+    /// Which of these frames of the saved working copy move (a video fills a layer, or it has keyframes), and how
+    /// many milliseconds each plays.
+    private func moving(_ doc: URL, ids: [Int]) async throws -> [Int: Int] {
+        let answer = try await rpc("designer.moving", ["document": doc.path, "ids": ids], timeout: 120) as? [String: Any]
+        guard let frames = answer?["frames"] as? [[String: Any]] else { throw NativeEditorRPCError.invalidResponse("No frame list") }
+        return Self.lengths(frames)
+    }
+
+    /// The Designer's `designer.moving` answer by frame: its id to how long it plays. A row without both is left out.
+    nonisolated static func lengths(_ frames: [[String: Any]]) -> [Int: Int] {
+        var lengths: [Int: Int] = [:]
+        for frame in frames {
+            if let id = frame["id"] as? Int, let ms = frame["ms"] as? Int, ms > 0 { lengths[id] = ms }
+        }
+        return lengths
+    }
+
+    /// The frames of the server's save still to draw as videos: those that move and have no video there yet, with
+    /// each one's place among the frames.
+    nonisolated static func videosToDraw(slides: [[String: Any]], moves: [Int: Int]) -> [(n: Int, id: Int, ms: Int)] {
+        slides.enumerated().compactMap { n, slide in
+            guard slide["video"] as? Bool != true, let id = slide["id"] as? Int, let ms = moves[id] else { return nil }
+            return (n, id, ms)
+        }
+    }
+
+    /// Each frame that moves, drawn as an MP4 and sent beside its picture, for the save the server has. The Designer
+    /// draws one on threads of its own (a minute of video takes minutes) and is asked how far it is, so the page can
+    /// say; the person may keep the window, but an edit ends it: the video would be of an older design.
+    private func drawVideos() async -> [String: Any] {
+        guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
+            return ["ok": false, "error": "No design is open in the Designer."]
+        }
+        let (gen, run) = (generation, videoRun)
+        do {
+            guard let site = await getSite?(), site.base == base else {
+                throw NativeEditorRPCError.remoteError("The server changed. Open the design again before exporting.")
+            }
+            let bytes = try await site.getData("/api/designs/\(designId)")
+            guard let info = try JSONSerialization.jsonObject(with: bytes) as? [String: Any], let native = info["native"] as? [String: Any],
+                  native["at"] as? Double == activeAt, let slides = native["frames"] as? [[String: Any]],
+                  let revision = native["revision"] as? String, isValidDesignID(revision), !(try await hasEdits(doc)) else { throw SiteError.status(409) }
+            let todo = Self.videosToDraw(slides: slides, moves: try await moving(doc, ids: slides.compactMap { $0["id"] as? Int }))
+            let folder = doc.deletingLastPathComponent().appendingPathComponent("videos")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            for (k, frame) in todo.enumerated() {
+                let file = folder.appendingPathComponent("\(revision)-\(frame.n).mp4")
+                let ask: [String: Any] = ["document": doc.path, "id": frame.id, "path": file.path]
+                do {
+                    while true {
+                        guard let state = try await rpc("designer.video", ask) as? [String: Any] else { throw NativeEditorRPCError.invalidResponse("No video state") }
+                        if state["done"] as? Bool == true { break }
+                        emit(["type": "video", "designId": designId, "n": k + 1, "of": todo.count,
+                              "drawn": state["drawn"] as? Int ?? 0, "frames": state["of"] as? Int ?? 0])
+                        try await Task.sleep(for: .milliseconds(400))
+                        guard generation == gen, videoRun == run, !(try await hasEdits(doc)) else {
+                            throw NativeEditorRPCError.remoteError("The design changed while its video was drawn. Export again.")
+                        }
+                    }
+                } catch {
+                    _ = try? await rpc("designer.video", ["path": file.path, "stop": true])
+                    throw error
+                }
+                let mp4 = try await Task.detached { try Data(contentsOf: file) }.value
+                _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(frame.n)/video?revision=\(revision)&ms=\(frame.ms)", mp4)
+            }
+            return ["ok": true, "videos": todo.count]
+        } catch SiteError.status(409, _) {
+            return ["ok": false, "changed": true, "error": "The design changed. Export again to get the new slides."]
+        } catch {
+            AppLog.write("[native-designer] drawing videos failed: \(error.localizedDescription)")
             return ["ok": false, "error": error.localizedDescription]
         }
     }

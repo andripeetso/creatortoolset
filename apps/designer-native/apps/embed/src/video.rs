@@ -1,0 +1,436 @@
+//! A frame of a design as a video: its layers drawn once per frame of the video, as a PNG export of the same frame
+//! draws them, with the page's Motion timeline at that moment and the videos that fill its layers played from their
+//! start. FigCraft's own `motion.export` needs keyframes and holds a video fill on its first picture; a slide with a
+//! video behind its words has no keyframes and is nothing without the video playing.
+//!
+//! The host asks over the control channel ([`control`]): `designer.moving` for which frames move, `designer.video`
+//! to draw one, asked again until it is done so the host can show how far it is.
+//!
+//! A movie on its way in is copied first as the Designer plays it ([`playable`]).
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Poll, Waker};
+use std::time::Duration;
+
+use figcraft_doc::anim::motion;
+use figcraft_doc::color::PaintKind;
+use figcraft_doc::{Document, ExportSetting, NodeId};
+use figcraft_engine::cmd::animation::LaidOutText;
+use figcraft_engine::cmd::file::{drawn_layers, export_area, load};
+use figcraft_format::video::Mp4Encoder;
+use figcraft_render::Live;
+use serde_json::{Value, json};
+
+/// How long a frame plays, and at how many pictures a second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Length {
+    pub ms: u32,
+    pub fps: u32,
+}
+
+/// `id` and the layers in it that show: a hidden group hides what is in it.
+fn shown(doc: &Document, id: NodeId, out: &mut HashSet<NodeId>) {
+    let Some(node) = doc.node(id).filter(|node| node.visible) else { return };
+    out.insert(id);
+    for child in &node.children {
+        shown(doc, *child, out);
+    }
+}
+
+/// How long `frame` plays, and whether keyframes or clips move its layers; `None` for a still. A timeline the person
+/// set is the length, at its rate. Else it is the longest video filling one of the frame's layers, once through: a
+/// timeline nobody set is two seconds, and a video with a title fading in over it is not cut to that.
+fn plan(doc: &Document, frame: NodeId) -> Option<(Length, bool)> {
+    let page = doc.page_of(frame)?;
+    let mut inside = HashSet::new();
+    shown(doc, frame, &mut inside);
+    let animated = motion::animated_nodes(doc, page).iter().any(|id| inside.contains(id));
+    if let Some(timeline) = doc.timelines.get(&page).filter(|_| animated) {
+        return Some((Length { ms: timeline.duration_ms, fps: timeline.fps }, true));
+    }
+    let mut longest: Option<(f64, f64)> = None;
+    for node in inside.iter().filter_map(|id| doc.node(*id)) {
+        for paint in node.fills.iter().chain(&node.strokes).filter(|paint| paint.visible) {
+            let PaintKind::Image(image) = &paint.kind else { continue };
+            // one that waits for a click never starts in a file
+            if !image.video.autoplay {
+                continue;
+            }
+            let timing = figcraft_render::images::video_timing(&image.image, doc.images.get(&image.image));
+            if let Some(timing) = timing.filter(|timing| longest.is_none_or(|(secs, _)| timing.0 > secs)) {
+                longest = Some(timing);
+            }
+        }
+    }
+    let Some((secs, per_frame)) = longest else {
+        let timeline = motion::TimelineSettings::default();
+        return animated.then_some((Length { ms: timeline.duration_ms, fps: timeline.fps }, true));
+    };
+    let mut fps = (1.0 / per_frame).round().clamp(1.0, 240.0) as u32;
+    // a phone's 60 a second is twice the pictures to draw, for a video no feed plays smoother than 30
+    while fps > 30 {
+        fps /= 2;
+    }
+    Some((Length { ms: (secs * 1000.0).round().max(1.0) as u32, fps }, animated))
+}
+
+/// How long `frame` plays; `None` for a still.
+pub fn length(doc: &Document, frame: NodeId) -> Option<Length> {
+    plan(doc, frame).map(|(length, _)| length)
+}
+
+/// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height}`. `progress` hears
+/// (pictures drawn, pictures in all) after each one, and stops the work by answering `false`.
+pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Value), String> {
+    let page = doc.page_of(frame).ok_or("this frame is not in the document")?;
+    let (Length { ms, fps }, animated) = plan(doc, frame).ok_or("nothing in this frame moves")?;
+    let setting = ExportSetting::default();
+    let area = export_area(doc, &[frame], &setting).ok_or("this frame has nothing to draw")?;
+    let count = ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).max(1);
+    let mut video: Option<Mp4Encoder> = None;
+    for i in 0..count {
+        let secs = f64::from(i) / f64::from(fps);
+        let moved = animated.then(|| motion::evaluate_measured(doc, page, secs * 1000.0, &LaidOutText));
+        let at = moved.as_ref().unwrap_or(doc);
+        let live = Live { time: secs, pointer: None };
+        let mut picture = figcraft_render::render_area_at(at, &drawn_layers(at, &[frame], &setting), area, 1.0, live)
+            .ok_or_else(|| format!("picture {} of the video could not be drawn", i + 1))?;
+        figcraft_render::to_srgb(&mut picture, at.color_profile);
+        let encoder = match &mut video {
+            Some(encoder) => encoder,
+            None => video.insert(Mp4Encoder::new(picture.width(), picture.height(), fps)?),
+        };
+        encoder.push(&figcraft_render::to_rgba8(&picture))?;
+        if !progress(i + 1, count) {
+            return Err("The video was stopped.".into());
+        }
+    }
+    let video = video.ok_or("the video has no pictures")?;
+    let (width, height) = video.size();
+    let bytes = video.finish(u64::from(ms))?;
+    Ok((bytes, json!({"ms": ms, "fps": fps, "frames": count, "width": width, "height": height})))
+}
+
+/// One video being drawn on a thread of its own.
+#[derive(Default)]
+struct Job {
+    drawn: AtomicU32,
+    of: AtomicU32,
+    stop: AtomicBool,
+    ended: Mutex<Option<Result<Value, String>>>,
+}
+
+/// The videos being drawn, by the file each is written to.
+static JOBS: Mutex<Option<HashMap<PathBuf, Arc<Job>>>> = Mutex::new(None);
+
+fn draw(document: &Path, frame: NodeId, out: &Path, job: &Job) -> Result<Value, String> {
+    let (doc, _) = load(&document.to_string_lossy()).map_err(|e| e.to_string())?;
+    let (bytes, info) = mp4(&doc, frame, &|drawn, of| {
+        job.drawn.store(drawn, Ordering::Relaxed);
+        job.of.store(of, Ordering::Relaxed);
+        !job.stop.load(Ordering::Relaxed)
+    })?;
+    std::fs::write(out, bytes).map_err(|e| format!("the video could not be written: {e}"))?;
+    Ok(info)
+}
+
+fn path_of(params: &Value, key: &str) -> Result<PathBuf, String> {
+    params.get(key).and_then(Value::as_str).filter(|path| !path.is_empty()).map(PathBuf::from).ok_or_else(|| format!("`{key}`: a file's path"))
+}
+
+fn frame_of(value: &Value) -> Result<NodeId, String> {
+    value.as_u64().map(NodeId).ok_or_else(|| "`id`: a frame's id".to_string())
+}
+
+/// The control channel's own methods, answered here instead of by the Designer's window; `None` for any other.
+///
+/// - `designer.moving {document, ids}` → `{frames: [{id, ms, fps}]}`: which of these frames of the saved document
+///   move, and for how long.
+/// - `designer.video {document, id, path}` → `{done: false, drawn, of}` while frame `id` is drawn, then once
+///   `{done: true, ms, fps, frames, width, height}` with the MP4 at `path`. The first call starts it; `stop: true`
+///   ends it early.
+pub fn control(method: &str, params: &Value) -> Option<Result<Value, String>> {
+    match method {
+        "designer.moving" => Some((|| {
+            let (doc, _) = load(&path_of(params, "document")?.to_string_lossy()).map_err(|e| e.to_string())?;
+            let ids = params.get("ids").and_then(Value::as_array).ok_or("`ids`: the frames' ids")?;
+            let mut frames = Vec::new();
+            for id in ids {
+                let id = frame_of(id)?;
+                if let Some(Length { ms, fps }) = length(&doc, id) {
+                    frames.push(json!({"id": id.0, "ms": ms, "fps": fps}));
+                }
+            }
+            Ok(json!({"frames": frames}))
+        })()),
+        "designer.video" => Some((|| {
+            let out = path_of(params, "path")?;
+            let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+            let jobs = jobs.get_or_insert_default();
+            if params.get("stop").and_then(Value::as_bool) == Some(true) {
+                if let Some(job) = jobs.remove(&out) {
+                    job.stop.store(true, Ordering::Relaxed);
+                }
+                return Ok(json!({"done": true, "stopped": true}));
+            }
+            if let Some(job) = jobs.get(&out).cloned() {
+                let Some(ended) = job.ended.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+                    return Ok(json!({"done": false, "drawn": job.drawn.load(Ordering::Relaxed), "of": job.of.load(Ordering::Relaxed)}));
+                };
+                jobs.remove(&out);
+                let mut info = ended?;
+                info["done"] = json!(true);
+                return Ok(info);
+            }
+            let (document, frame) = (path_of(params, "document")?, frame_of(&params["id"])?);
+            let job = Arc::new(Job::default());
+            let (working, to) = (Arc::clone(&job), out.clone());
+            std::thread::Builder::new()
+                .name("designer-video".into())
+                .spawn(move || {
+                    // a panic in the engine must still end the job, or the host would ask about it for ever
+                    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&document, frame, &to, &working)))
+                        .unwrap_or_else(|_| Err("The video could not be drawn.".into()));
+                    *working.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(ended);
+                })
+                .map_err(|e| e.to_string())?;
+            jobs.insert(out, job);
+            Ok(json!({"done": false, "drawn": 0, "of": 0}))
+        })()),
+        _ => None,
+    }
+}
+
+/// How long a copy made for the Designer is kept: it reads a file within moments of being given it.
+const COPY_KEPT: Duration = Duration::from_secs(600);
+
+/// Where those copies wait.
+fn copies() -> PathBuf {
+    std::env::temp_dir().join("creator-toolset-designer-movies")
+}
+
+/// Takes away the copies older than `age`: all of them at zero, when a Designer starts.
+pub fn sweep(age: Duration) {
+    let Ok(entries) = std::fs::read_dir(copies()) else { return };
+    for entry in entries.flatten() {
+        let since = entry.metadata().and_then(|about| about.modified()).ok().and_then(|at| at.elapsed().ok());
+        if since.is_none_or(|since| since >= age) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Whether `path` names a movie as a phone or a camera writes them.
+pub fn is_movie(path: &Path) -> bool {
+    path.extension().and_then(OsStr::to_str).is_some_and(|ext| ["mp4", "mov", "m4v"].iter().any(|movie| ext.eq_ignore_ascii_case(movie)))
+}
+
+/// A movie as the Designer takes it. A phone films HEVC, lying on its side and often in 4K; the Designer plays H.264
+/// and keeps a video whole in the document and in memory. So the system's own converter makes a copy (H.264,
+/// upright, at most 1080p, its sound kept), under the movie's own name since a layer is named after its file, and
+/// that copy is what the Designer is given. A file that is no movie, and a movie the converter can't read, is given
+/// as it is: the Designer says itself why it can't play one.
+pub fn playable(path: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    if !is_movie(path) {
+        return path.to_path_buf();
+    }
+    sweep(COPY_KEPT);
+    let folder = copies().join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let copy = folder.join(format!("{}.mp4", path.file_stem().unwrap_or_default().to_string_lossy()));
+    let converted = std::fs::create_dir_all(&folder).is_ok()
+        && Command::new("/usr/bin/avconvert")
+            .arg("--source")
+            .arg(path)
+            .arg("--output")
+            .arg(&copy)
+            .args(["--preset", "Preset1920x1080", "--replace"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    if converted {
+        return copy;
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    path.to_path_buf()
+}
+
+/// `work` on a thread of its own, as a future: the window keeps drawing while a movie is copied.
+fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = T> {
+    let slot = Arc::new(Mutex::new((None::<T>, None::<Waker>)));
+    let theirs = Arc::clone(&slot);
+    std::thread::spawn(move || {
+        let made = work();
+        let mut slot = theirs.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.0 = Some(made);
+        if let Some(waker) = slot.1.take() {
+            waker.wake();
+        }
+    });
+    std::future::poll_fn(move |cx| {
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.0.take() {
+            Some(made) => Poll::Ready(made),
+            None => {
+                slot.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    })
+}
+
+/// Each of `paths` as the Designer takes it ([`playable`]), off the asking thread when one of them is a movie.
+pub async fn playable_all(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !paths.iter().any(|path| is_movie(path)) {
+        return paths;
+    }
+    on_thread(move || paths.iter().map(|path| playable(path)).collect()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use figcraft_doc::color::{ImageScaleMode, Paint};
+    use figcraft_engine::Session;
+    use figcraft_format::video::{Clip, Player, test_clip};
+    use serde_json::json;
+
+    use super::{Length, control, is_movie, length, mp4, playable, playable_all};
+
+    /// A layer filled with a video of three grey pictures (dark, light, middle) at 10 a second, and a plain one.
+    fn design() -> (Session, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+        let mut session = Session::new();
+        let mut rect = |x: f64| {
+            let made = session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 32, "height": 32})).expect("a rectangle");
+            figcraft_doc::NodeId(made["id"].as_u64().expect("its id"))
+        };
+        let (video, plain) = (rect(0.0), rect(100.0));
+        let doc = session.doc_mut().expect("a document");
+        let (hash, ..) = figcraft_format::add_image(doc, test_clip(&[30, 220, 120]).expect("a clip")).expect("the clip in the document");
+        doc.get_mut(video).expect("the layer").fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+        (session, video, plain)
+    }
+
+    /// The red of the middle pixel of each picture of an MP4, one per `step` seconds.
+    fn greys(mp4: Vec<u8>, step: f64, count: usize) -> Vec<u8> {
+        let mut player = Player::new(Clip::open(Arc::new(mp4)).expect("an MP4 that plays")).expect("a player");
+        (0..count)
+            .map(|i| {
+                let picture = player.frame_at(i as f64 * step + step / 2.0).expect("a picture");
+                picture.rgba[((picture.height / 2 * picture.width + picture.width / 2) * 4) as usize]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_video_fill_plays_through_the_exported_video() {
+        let (session, video, plain) = design();
+        let doc = session.doc().expect("a document");
+        assert_eq!(length(doc, video), Some(Length { ms: 300, fps: 10 }));
+        assert_eq!(length(doc, plain), None, "a still stays a picture");
+        assert!(mp4(doc, plain, &|_, _| true).is_err());
+
+        let (bytes, info) = mp4(doc, video, &|_, _| true).expect("the video");
+        assert_eq!(info, json!({"ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32}));
+        let seen = greys(bytes, 0.1, 3);
+        // not the first picture three times: each is the clip's own, within what the encoder loses
+        for (seen, clip) in seen.iter().zip([30u8, 220, 120]) {
+            assert!(seen.abs_diff(clip) < 24, "{seen} for the clip's {clip}");
+        }
+    }
+
+    #[test]
+    fn keyframes_play_for_the_pages_timeline() {
+        let (mut session, _, plain) = design();
+        session.execute("motion.timeline", &json!({"duration": 200, "fps": 10})).expect("a timeline");
+        for (time, opacity) in [(0, 1.0), (200, 0.0)] {
+            session
+                .execute("motion.keyframe", &json!({"ids": [plain.0], "property": "Opacity", "time": time, "value": {"Scalar": opacity}}))
+                .expect("a keyframe");
+        }
+        let doc = session.doc().expect("a document");
+        assert_eq!(length(doc, plain), Some(Length { ms: 200, fps: 10 }));
+        let (bytes, _) = mp4(doc, plain, &|_, _| true).expect("the video");
+        let seen = greys(bytes, 0.1, 2);
+        assert!(seen[1] > seen[0].saturating_add(8), "the layer fades towards the white behind it: {seen:?}");
+
+        // a video under keyframes: as long as the video, until the person sets the timeline
+        let (mut session, video, _) = design();
+        session.execute("motion.keyframe", &json!({"ids": [video.0], "property": "Opacity", "time": 0})).expect("a keyframe");
+        assert_eq!(length(session.doc().expect("a document"), video), Some(Length { ms: 300, fps: 10 }));
+        session.execute("motion.timeline", &json!({"duration": 200, "fps": 20})).expect("a timeline");
+        assert_eq!(length(session.doc().expect("a document"), video), Some(Length { ms: 200, fps: 20 }));
+    }
+
+    #[test]
+    fn a_video_that_waits_for_a_click_or_is_hidden_makes_no_video() {
+        let (mut session, video, _) = design();
+        session.execute("proto.videoPlayback", &json!({"id": video.0, "autoplay": false})).expect("autoplay off");
+        assert_eq!(length(session.doc().expect("a document"), video), None);
+        session.execute("proto.videoPlayback", &json!({"id": video.0, "autoplay": true})).expect("autoplay on");
+        session.doc_mut().expect("a document").get_mut(video).expect("the layer").visible = false;
+        assert_eq!(length(session.doc().expect("a document"), video), None);
+    }
+
+    #[test]
+    fn a_movie_is_copied_as_the_designer_plays_it_and_anything_else_is_given_as_it_is() {
+        let folder = std::env::temp_dir().join(format!("designer-movie-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let (movie, picture, broken) = (folder.join("First steps.MOV"), folder.join("cover.png"), folder.join("broken.mp4"));
+        std::fs::write(&movie, test_clip(&[30, 220, 120]).expect("a clip")).expect("the movie");
+        std::fs::write(&broken, b"not a movie").expect("a file");
+        assert!(is_movie(&movie) && is_movie(&broken) && !is_movie(&picture) && !is_movie(&folder.join("loop.webm")));
+        assert_eq!(playable(&picture), picture);
+        assert_eq!(playable(&broken), broken, "what the converter can't read goes in as it is");
+        // only where the system has the converter: a Mac
+        if std::path::Path::new("/usr/bin/avconvert").exists() {
+            let copies = pollster::block_on(playable_all(vec![picture.clone(), movie.clone()]));
+            assert_eq!(copies[0], picture);
+            assert_ne!(copies[1], movie);
+            assert_eq!(copies[1].file_name().and_then(|name| name.to_str()), Some("First steps.mp4"), "the layer keeps the movie's name");
+            // let go on the canvas, as a drop is: a layer whose video plays
+            let mut session = Session::new();
+            session.execute("file.import", &json!({"path": copies[1], "x": 0, "y": 0})).expect("the copy on the canvas");
+            let doc = session.doc().expect("a document");
+            let layers = &doc.node(doc.pages[0]).expect("the page").children;
+            assert!(layers.iter().any(|layer| length(doc, *layer).is_some()), "the Designer plays it");
+            let _ = std::fs::remove_dir_all(copies[1].parent().expect("its folder"));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_host_asks_until_the_video_is_written() {
+        let (mut session, video, plain) = design();
+        let folder = std::env::temp_dir().join(format!("designer-video-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let (document, out) = (folder.join("design.figcraft"), folder.join("frame.mp4"));
+        session.execute("file.save", &json!({"path": document})).expect("saved");
+
+        let moving = control("designer.moving", &json!({"document": document, "ids": [video.0, plain.0]})).expect("ours").expect("an answer");
+        assert_eq!(moving, json!({"frames": [{"id": video.0, "ms": 300, "fps": 10}]}));
+
+        let ask = json!({"document": document, "id": video.0, "path": out});
+        let mut answer = control("designer.video", &ask).expect("ours").expect("started");
+        for _ in 0..600 {
+            if answer["done"] == json!(true) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            answer = control("designer.video", &ask).expect("ours").expect("an answer");
+        }
+        assert_eq!(answer, json!({"done": true, "ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32}));
+        assert_eq!(greys(std::fs::read(&out).expect("the file"), 0.1, 3).len(), 3);
+        assert!(control("engine.execute", &json!({})).is_none(), "the Designer's own methods are not answered here");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}

@@ -18,6 +18,9 @@ figcraft-engine = { git = "https://github.com/storytold/figcraft", rev = "a87da8
 figcraft-ui-egui = { git = "https://github.com/storytold/figcraft", rev = "a87da82e0d7e2e33f3a488a24325cf36e7dac470" }
 figcraft-text = { git = "https://github.com/storytold/figcraft", rev = "a87da82e0d7e2e33f3a488a24325cf36e7dac470" }
 figcraft-cli = { git = "https://github.com/storytold/figcraft", rev = "a87da82e0d7e2e33f3a488a24325cf36e7dac470" }
+figcraft-doc = { git = "https://github.com/storytold/figcraft", rev = "a87da82e0d7e2e33f3a488a24325cf36e7dac470" }
+figcraft-render = { git = "https://github.com/storytold/figcraft", rev = "a87da82e0d7e2e33f3a488a24325cf36e7dac470" }
+figcraft-format = { git = "https://github.com/storytold/figcraft", rev = "a87da82e0d7e2e33f3a488a24325cf36e7dac470", features = ["mp4-encode"] }
 egui = "0.37"
 eframe = { version = "0.37", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }

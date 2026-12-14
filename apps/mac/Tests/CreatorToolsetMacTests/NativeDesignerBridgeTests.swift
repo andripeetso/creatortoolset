@@ -38,6 +38,8 @@ final class NativeDesignerBridgeTests: XCTestCase {
     }
 
     func testOnlyTheAsksThePageSendsAreAsks() {
+        XCTAssertTrue(isNativeDesignerAsk("native-designer:videos"))
+        guard case .videos? = nativeDesignerAsk("native-designer:videos") else { return XCTFail("the export's videos") }
         XCTAssertTrue(isNativeDesignerAsk("native-designer:status"))
         XCTAssertTrue(isNativeDesignerAsk("native-designer:save-quick"))
         XCTAssertFalse(isNativeDesignerAsk("native-designer:quit"))
@@ -100,9 +102,18 @@ final class NativeDesignerBridgeTests: XCTestCase {
         defer { pump.cancel(); embed.destroy(engine); withExtendedLifetime(layer) {} }
 
         let fake = FakeSite()
+        // the server has no document until the first save, then that save with its pictures drawn
+        let saved = NSLock()
+        nonisolated(unsafe) var hasDocument = false
         fake.answer = { request in
-            if request.method == "GET" { return (200, #"{"id":"\#(self.design)","name":"Slides","updatedAt":1}"#) }
-            return (200, #"{"native":{"at":2,"revision":"00000000-0000-4000-8000-000000000001","frames":[{"id":3,"w":0},{"id":2,"w":0}]}}"#)
+            let revision = "00000000-0000-4000-8000-000000000001"
+            if request.method == "GET" {
+                let has = saved.withLock { hasDocument }
+                let native = has ? #","native":{"at":2,"revision":"\#(revision)","frames":[{"id":3,"w":100,"h":160},{"id":2,"w":120,"h":160}]}"# : ""
+                return (200, #"{"id":"\#(self.design)","name":"Slides","updatedAt":1\#(native)}"#)
+            }
+            saved.withLock { hasDocument = true }
+            return (200, #"{"native":{"at":2,"revision":"\#(revision)","frames":[{"id":3,"w":0},{"id":2,"w":0}]}}"#)
         }
         let bridge = NativeDesignerBridge()
         bridge.workRoot = root
@@ -115,11 +126,25 @@ final class NativeDesignerBridgeTests: XCTestCase {
         ]}}
         """#)
         XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        // the left frame fades over a fifth of a second: it moves, the right one is a still
+        _ = try await bridge.rpc("engine.execute", ["command": "motion.timeline", "params": ["duration": 200, "fps": 10]])
+        _ = try await bridge.rpc("engine.execute", ["command": "motion.keyframe", "params": ["ids": [3], "property": "Opacity", "time": 0]])
         let sent = await bridge.save(frames: true)
         XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        var events: [[String: Any]] = []
+        bridge.dispatchEvent = { events.append($0) }
+        let drawn = await bridge.handleAsk("native-designer:videos")
+        XCTAssertEqual(drawn["ok"] as? Bool, true, "\(drawn)")
+        XCTAssertEqual(drawn["videos"] as? Int, 1)
         await bridge.close()
         let puts = fake.requests.filter { $0.method == "PUT" }
-        XCTAssertEqual(puts.count, 3)
+        XCTAssertEqual(puts.count, 4)
+        // the picture of the frame that moves says how long it plays, and its video follows for the same save
+        XCTAssertTrue(puts.contains { $0.path.contains("/frames/0?revision=") && $0.path.hasSuffix("&ms=200") })
+        XCTAssertTrue(puts.contains { $0.path.contains("/frames/1?revision=") && !$0.path.contains("ms=") })
+        let video = try XCTUnwrap(puts.first { $0.path.contains("/frames/0/video?revision=") && $0.path.hasSuffix("&ms=200") }?.body)
+        XCTAssertEqual(String(decoding: video.dropFirst(4).prefix(4), as: UTF8.self), "ftyp")
+        XCTAssertFalse(puts.contains { $0.path.contains("/frames/1/video") })
         XCTAssertTrue(puts.first?.body.starts(with: [80, 75, 3, 4]) == true)
         for (index, width) in [100, 120].enumerated() {
             let png = try XCTUnwrap(puts.first { $0.path.contains("/frames/\(index)?revision=") }?.body)
@@ -504,6 +529,16 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertEqual(finished["ok"] as? Bool, true)
         XCTAssertNil(bridge.activeDesignId)
         XCTAssertTrue(fake.requests.contains { $0.method == "PUT" && $0.path.hasSuffix("frames/0?revision=" + revision) })
+    }
+
+    func testOnlyAFrameThatMovesAndHasNoVideoYetIsDrawnAsOne() {
+        let moves = NativeDesignerBridge.lengths([["id": 3, "ms": 4000, "fps": 30], ["id": 5, "ms": 0], ["ms": 900], ["id": 7, "ms": 1200]])
+        XCTAssertEqual(moves, [3: 4000, 7: 1200])
+        let slides: [[String: Any]] = [["id": 2, "w": 100], ["id": 3, "w": 100, "ms": 4000], ["id": 7, "w": 100, "ms": 1200, "video": true], ["w": 100]]
+        let todo = NativeDesignerBridge.videosToDraw(slides: slides, moves: moves)
+        XCTAssertEqual(todo.map(\.n), [1])
+        XCTAssertEqual(todo.first?.id, 3)
+        XCTAssertEqual(todo.first?.ms, 4000)
     }
 
     func testADesignsWorkingFolderIsItsOwnOnItsServer() {

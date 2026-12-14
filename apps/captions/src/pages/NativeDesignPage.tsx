@@ -1,7 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Download, X } from "lucide-react";
 import { toast } from "sonner";
-import { framesReady, DESIGN_LIMITS, type Design } from "@contracts/design";
+import { framesReady, DESIGN_LIMITS, type Design, type DesignNative } from "@contracts/design";
 import { AppBar } from "@/components/AppBar";
 import { useShareTheme } from "@/components/ShareTheme";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,7 @@ import { everyLayer } from "@/lib/design/tree";
 import { getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
-import { closeNativeDesigner, designerFonts, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
+import { closeNativeDesigner, designerFonts, drawNativeDesignerVideos, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
 import type { NativeViewport } from "@/lib/native-editor";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
 import { zipStored } from "@/lib/story-split";
@@ -24,23 +24,32 @@ const SAVE_AFTER_MS = 4000;
 
 /** A frame the Designer drew at its last full save. The address names the save, so a kept copy is never an older frame. */
 const frameUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/${n}?v=${d.native?.at ?? 0}`;
+/** A frame that moves, as the video the Designer drew of it at the last export of that save. */
+const videoUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/${n}/video?v=${d.native?.at ?? 0}`;
 
-/** The frames as files: one PNG, or a zip of them in their order. */
+/** The frames as files, a PNG each and an MP4 for one whose video is drawn: one file, or a zip of them in their order. */
 async function downloadFrames(d: Design): Promise<void> {
   if (!d.native || !framesReady(d.native)) throw new Error("The latest slides are still being drawn. Try exporting again.");
   const frames = d.native.frames;
   const files: { name: string; data: Uint8Array }[] = [];
-  for (const n of frames.keys()) {
-    const r = await fetch(frameUrl(d, n));
-    if (!r.ok) throw new Error(`Frame ${n + 1} has no picture yet`);
-    files.push({ name: `${fileName(d.name)}-${String(n + 1).padStart(2, "0")}.png`, data: new Uint8Array(await r.arrayBuffer()) });
+  for (const [n, frame] of frames.entries()) {
+    const r = await fetch(frame.video ? videoUrl(d, n) : frameUrl(d, n));
+    if (!r.ok) throw new Error(`Frame ${n + 1} has no ${frame.video ? "video" : "picture"} yet`);
+    files.push({ name: `${fileName(d.name)}-${String(n + 1).padStart(2, "0")}.${frame.video ? "mp4" : "png"}`, data: new Uint8Array(await r.arrayBuffer()) });
   }
   if (!files.length) throw new Error("This design has no frames to export");
-  if (files.length === 1) downloadBlob(files[0]!.name, new Blob([files[0]!.data as BlobPart], { type: "image/png" }));
+  if (files.length === 1) downloadBlob(files[0]!.name, new Blob([files[0]!.data as BlobPart], { type: frames[0]!.video ? "video/mp4" : "image/png" }));
   else downloadBlob(`${fileName(d.name)}.zip`, zipStored(files));
 }
 
-const exportLabel = (frames: number) => (frames === 1 ? "Export PNG" : `Export ${frames} PNGs`);
+/** What an export gives: a PNG a frame, and a video for each of the `videos` frames among them. */
+function exportLabel(frames: number, videos = 0): string {
+  const some = (n: number, one: string) => (frames === 1 ? one : `${n} ${one}${n === 1 ? "" : "s"}`);
+  if (!videos) return `Export ${some(frames, "PNG")}`;
+  return videos >= frames ? `Export ${some(frames, "video")}` : `Export ${some(frames - videos, "PNG")} and ${some(videos, "video")}`;
+}
+/** The frames that move, as the Mac app's Designer said when it drew them: an export there draws each as a video. */
+const moving = (native?: DesignNative) => native?.frames.filter((f) => f.ms).length ?? 0;
 
 /**
  * /design/:id decides where a design opens. In a Mac app that has the Designer, every design opens there: its engine
@@ -96,14 +105,16 @@ function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () =
         {onDone && <Button size="sm" onClick={onDone}>Done</Button>}
         <Button size="sm" disabled={!frames.length} onClick={() => void downloadFrames(design).catch((e) => setError(message(e)))}>
           <Download className="h-4 w-4" />
-          {exportLabel(frames.length)}
+          {exportLabel(frames.length, frames.filter((f) => f.video).length)}
         </Button>
       </AppBar>
       <p className="px-6 pt-4 text-sm text-zinc-500">{error ?? (older ? "Update the Mac app to edit this design or finish drawing its slides." : ready ? "This design is edited in the Designer of the Creator Toolset Mac app. Here are its frames as they were last saved." : "The latest slides are still being drawn. Open this design in the Mac app to finish the export.")}</p>
       <div className="flex flex-wrap gap-6 p-6">
         {frames.map((f, n) => (
           <figure key={n} className="flex flex-col gap-2">
-            <img src={frameUrl(design, n)} alt={f.name} width={f.w} height={f.h} loading="lazy" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />
+            {f.video
+              ? <video src={videoUrl(design, n)} poster={frameUrl(design, n)} aria-label={f.name} width={f.w} height={f.h} controls loop muted playsInline preload="none" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />
+              : <img src={frameUrl(design, n)} alt={f.name} width={f.w} height={f.h} loading="lazy" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />}
             <figcaption className="text-xs text-zinc-500">{f.name}</figcaption>
           </figure>
         ))}
@@ -133,6 +144,8 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
   const [script, setScript] = useState<NativeScript | null | undefined>(first.native ? null : undefined);
   const [saved, setSaved] = useState<"saved" | "unsaved" | "saving">("saved");
   const [exporting, setExporting] = useState(false);
+  /** How far the videos of an export are, in words. */
+  const [drawing, setDrawing] = useState<string | null>(null);
   /** Someone else saved this design since it was opened here (the assistant, another computer): the person picks. */
   const [other, setOther] = useState<Design>();
   const otherAt = other?.native?.at ?? other?.updatedAt;
@@ -357,6 +370,8 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
       void getDesign(first.id).then((d) => {
         if (scope.current === key && d.native?.at === knownAt.current) setDesign(d);
       }, () => undefined);
+    } else if (e.type === "video") {
+      setDrawing(`Drawing video${e.of > 1 ? ` ${e.n} of ${e.of}` : ""}${e.frames ? ` ${Math.floor((100 * e.drawn) / e.frames)}%` : "…"}`);
     } else if (e.type === "save_error") {
       setSaved("unsaved");
       if (e.changed) void conflict(key);
@@ -387,6 +402,12 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
       const key = scope.current;
       const at = await save(true);
       if (!at || key !== scope.current) return;
+      // a frame that moves is drawn as a video now: too slow for every save, so only an export waits for it
+      if ((await nativeDesignerStatus()).videos) {
+        const drawn = await drawNativeDesignerVideos(key);
+        if (key !== scope.current) return;
+        if (!drawn.ok) throw new Error(drawn.error);
+      }
       const latest = await getDesign(design.id);
       if (key !== scope.current) return;
       if (latest.native?.at !== at) throw new Error("The design changed. Export again to get the new slides.");
@@ -395,6 +416,7 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
       setError(message(e));
     } finally {
       setExporting(false);
+      setDrawing(null);
     }
   };
 
@@ -431,11 +453,11 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
           void save(true).then((at) => { if (at && scope.current) onDone(); });
         }}>Done</Button>}
         <span className="text-xs text-zinc-500" aria-live="polite">
-          {renaming || saved === "saving" ? "Saving" : saved === "unsaved" ? "Not saved" : pending ? "Preparing previews…" : ""}
+          {exporting && drawing ? drawing : renaming || saved === "saving" ? "Saving" : saved === "unsaved" ? "Not saved" : pending ? "Preparing previews…" : ""}
         </span>
         <Button size="sm" disabled={phase !== "open" || busy || exporting || otherAt !== undefined || (!frames && saved === "saved")} onClick={() => void exportFrames()}>
           <Download className="h-4 w-4" />
-          {exportLabel(frames)}
+          {exportLabel(frames, moving(design.native))}
         </Button>
       </AppBar>
       <h3 className="sr-only" data-picked>

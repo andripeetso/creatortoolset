@@ -660,8 +660,13 @@ export interface DesignNative {
   size: number;
   /** Immutable picture set of this save. Older documents predate revision folders. */
   revision?: string;
-  /** The current page's top-level frames, ordered from left to right. A zero width means the render is pending. */
-  frames: { id?: number; name: string; w: number; h: number }[];
+  /**
+   * The current page's top-level frames, ordered from left to right. A zero width means the render is pending. `ms`: the
+   * frame moves (a video fills one of its layers, or it has keyframes) and plays that long, as the Mac app's Designer
+   * said when it drew the picture. `video`: its MP4 is here too (GET /api/designs/:id/native/frames/<n>/video), drawn
+   * and sent by the Mac app at an export.
+   */
+  frames: { id?: number; name: string; w: number; h: number; ms?: number; video?: true }[];
 }
 
 export const framesReady = (native: DesignNative) => native.frames.every((frame) => frame.w > 0 && frame.h > 0);

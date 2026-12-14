@@ -63,7 +63,9 @@ fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
 
 impl Services for Host {
     fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
-        self.remembering(self.dialog(title).add_filter("Supported files", exts).pick_file(), false)
+        let picked = self.remembering(self.dialog(title).add_filter("Supported files", exts).pick_file(), false);
+        // a movie picked for a fill is copied as one dropped on the canvas is (video.rs)
+        Box::pin(async move { crate::video::playable_all(vec![picked.await?]).await.pop() })
     }
 
     fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> ManyFuture {
@@ -74,7 +76,10 @@ impl Services for Host {
             if let (Some(folder), Ok(mut last)) = (paths.first().and_then(|path| path.parent()), last.lock()) {
                 *last = Some(folder.to_path_buf());
             }
-            (!paths.is_empty()).then_some(paths)
+            if paths.is_empty() {
+                return None;
+            }
+            Some(crate::video::playable_all(paths).await)
         })
     }
 

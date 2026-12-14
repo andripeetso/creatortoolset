@@ -41,6 +41,7 @@ vi.mock("@/lib/sync", async (real) => ({
     return () => void (designsChanged = () => {});
   },
 }));
+vi.mock("@/lib/download", async (real) => ({ ...(await real<typeof import("@/lib/download")>()), downloadBlob: vi.fn() }));
 vi.mock("@/components/AppBar", () => ({
   AppBar: ({ children, trail }: { children?: React.ReactNode; trail?: React.ReactNode }) => (
     <header>
@@ -379,6 +380,55 @@ describe("where a design opens", () => {
       expect(host!.textContent).toContain("could not be drawn");
       expect(get).not.toHaveBeenCalled();
     } finally { get.mockRestore(); }
+  });
+
+  it("draws a frame that moves as a video for an export, and plays it where there is no Designer", async () => {
+    const clip: Design = { ...kept, native: { ...kept.native!, frames: [kept.native!.frames[0]!, { name: "Clip", w: 1080, h: 1350, ms: 4000 }] } };
+    const drawn: Design = { ...clip, native: { ...clip.native!, frames: [clip.native!.frames[0]!, { ...clip.native!.frames[1]!, video: true }] } };
+    const picture = `/api/designs/${clip.id}/native/frames/0?v=1700`;
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1, 2, 3])));
+    try {
+      // a Mac app from before videos is never asked for one: its export is the pictures
+      macApp(true);
+      await show(clip);
+      await press("Export 1 PNG and 1 video");
+      expect(asks).not.toContain("native-designer:videos");
+      expect(get.mock.calls.map(([url]) => url)).toEqual([picture, `/api/designs/${clip.id}/native/frames/1?v=1700`]);
+      await act(async () => root!.unmount());
+      get.mockClear();
+
+      const handler = (window as unknown as { webkit: { messageHandlers: { thisMac: { postMessage: (m: string) => Promise<object> } } } }).webkit.messageHandlers.thisMac;
+      const real = handler.postMessage;
+      let finish: (answer: object) => void = () => {};
+      handler.postMessage = async (m) => {
+        if (m === "native-designer:status") return { ...(await real(m)), videos: true };
+        if (unpack(m) !== "native-designer:videos") return real(m);
+        asks.push(unpack(m));
+        return new Promise<object>((answer) => void (finish = answer));
+      };
+      await show(clip);
+      await press("Export 1 PNG and 1 video");
+      expect(asks.at(-1)).toBe("native-designer:videos");
+      expect(get).not.toHaveBeenCalled();
+      await says({ type: "video", designId: clip.id, n: 1, of: 1, drawn: 30, frames: 120 });
+      expect(host!.textContent).toContain("Drawing video 25%");
+      served = drawn;
+      await act(async () => {
+        finish({ ok: true });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+      expect(get.mock.calls.map(([url]) => url)).toEqual([picture, `/api/designs/${clip.id}/native/frames/1/video?v=1700`]);
+      expect(host!.textContent).not.toContain("Drawing video");
+      await act(async () => root!.unmount());
+    } finally { get.mockRestore(); }
+
+    delete document.documentElement.dataset.macNativeDesigner;
+    delete (window as unknown as { webkit?: unknown }).webkit;
+    await show(drawn);
+    expect(host!.querySelector("video")?.getAttribute("src")).toBe(`/api/designs/${clip.id}/native/frames/1/video?v=1700`);
+    expect([...host!.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual([picture]);
+    expect(host!.textContent).toContain("Export 1 PNG and 1 video");
   });
 
   it("reloads the latest design on Try again when a design changed while opening", async () => {

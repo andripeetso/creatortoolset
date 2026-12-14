@@ -58,3 +58,21 @@ export function completeFrame(bytes: Buffer): boolean {
   }
   return false;
 }
+
+/** A whole MP4: its boxes run one after another to the last byte, the movie's description among them. An upload cut
+ * short has neither, and a frame's published video is never replaced. */
+export function completeMp4(bytes: Buffer): boolean {
+  let described = false;
+  let at = 0;
+  while (at + 8 <= bytes.length) {
+    const kind = bytes.toString("latin1", at + 4, at + 8);
+    if (at === 0 && kind !== "ftyp") return false;
+    let size = bytes.readUInt32BE(at);
+    if (size === 1) size = at + 16 <= bytes.length ? Number(bytes.readBigUInt64BE(at + 8)) : 0;
+    else if (size === 0) size = bytes.length - at;
+    if (size < 8 || at + size > bytes.length) return false;
+    described ||= kind === "moov";
+    at += size;
+  }
+  return described && at === bytes.length;
+}

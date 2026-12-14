@@ -7,6 +7,7 @@ mod designer;
 mod host;
 #[doc(hidden)]
 pub mod input;
+mod video;
 
 /// `log` records of the Designer's own crates at info, the others' at warn, on standard error: the host's log.
 struct StderrLog;

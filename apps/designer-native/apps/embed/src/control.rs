@@ -132,7 +132,12 @@ fn serve(mut out: TcpStream, token: &str, queue: &Queue, wake: &Wake, stopped: &
         let method = request.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let waits = request.get("timeoutMs").and_then(Value::as_u64).map_or(TIMEOUT, |ms| Duration::from_millis(ms).min(MAX_TIMEOUT));
-        let reply = run(id, method, params, waits, queue, wake);
+        // a frame as a video is drawn from the saved document on threads of its own, never in the window's frame
+        let reply = match crate::video::control(&method, &params) {
+            Some(Ok(result)) => json!({"id": id, "ok": true, "result": result}),
+            Some(Err(error)) => refusal(&id, &error),
+            None => run(id, method, params, waits, queue, wake),
+        };
         writeln!(out, "{reply}")?;
     }
 }

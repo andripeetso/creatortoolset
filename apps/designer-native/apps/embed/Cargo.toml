@@ -31,6 +31,10 @@ figcraft-ui-egui = { workspace = true }
 figcraft-text = { workspace = true }
 # the Designer without a window (`dg_cli_main`): the same engine, for scripts and the assistant's shell
 figcraft-cli = { workspace = true }
+# the document, its drawing and the MP4 writer, for a frame as a video (src/video.rs)
+figcraft-doc = { workspace = true }
+figcraft-render = { workspace = true }
+figcraft-format = { workspace = true }
 egui = { workspace = true }
 # the desktop app's own feature list, so both build the same eframe
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
@@ -41,3 +45,7 @@ rfd = { workspace = true }
 arboard = { workspace = true, features = ["image-data"] }
 open = "5"
 pollster = "1"
+
+[dev-dependencies]
+# `video::test_clip`: a clip small enough for a test
+figcraft-format = { workspace = true, features = ["test-support"] }

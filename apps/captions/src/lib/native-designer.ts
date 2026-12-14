@@ -18,6 +18,8 @@ export interface NativeDesignerStatus {
   designId?: string | null;
   /** the open design has changes the server does not have */
   dirty?: boolean;
+  /** it draws a frame that moves as a video (an older Mac app exports pictures only) */
+  videos?: boolean;
 }
 
 export type NativeDesignerEvent = { scope?: string } & (
@@ -26,6 +28,7 @@ export type NativeDesignerEvent = { scope?: string } & (
   | { type: "dirty"; designId: string; dirty: boolean }
   | { type: "saved"; designId: string; frames: number; pending?: boolean; /** the save's Design.native.at */ at?: number }
   | { type: "save_error"; designId: string; error?: string; /** someone else saved the design since it was opened here */ changed?: boolean }
+  | { type: "video"; designId: string; /** which of the videos being drawn */ n: number; of: number; /** how many of its pictures are drawn (`frames`: 0 until it knows) */ drawn: number; frames: number }
   | { type: "closed"; designId: string });
 
 type Reply = Record<string, unknown> | null;
@@ -49,7 +52,7 @@ async function ask(message: string): Promise<Reply> {
 export async function nativeDesignerStatus(): Promise<NativeDesignerStatus> {
   const r = await ask("status");
   if (!r) return { available: false };
-  return { available: r.available === true, scoped: r.scoped === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true };
+  return { available: r.available === true, scoped: r.scoped === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true, videos: r.videos === true };
 }
 
 type SaveResult = { ok: true; at?: number; dirty?: boolean; pending?: boolean } | { ok: false; error: string; changed?: boolean };
@@ -73,6 +76,9 @@ export const setNativeDesignerSystemTheme = (scope: string, system: boolean) => 
 
 export const saveNativeDesigner = (scope: string, frames: boolean | "over" | "original", expected?: number) =>
   scoped(scope, typeof frames === "string" ? "save-" + frames : frames ? "save" : "save-quick", expected);
+
+/** Each frame that moves, drawn as a video and sent beside its picture: after a full save, for an export. Slow (a minute of video takes minutes); "video" events say how far it is. */
+export const drawNativeDesignerVideos = (scope: string) => scoped(scope, "videos");
 
 export const reloadNativeDesigner = (scope: string, expected: number, discard: boolean) => scoped(scope, "reload", expected, discard);
 
@@ -100,7 +106,7 @@ export function designerFonts(own: readonly { id: string }[]): string[] {
   return [...app, ...own.map((f) => `/api/designs/fonts/${f.id}`)];
 }
 
-const EVENTS = new Set<NativeDesignerEvent["type"]>(["dirty", "saved", "save_error", "closed", "selection", "theme"]);
+const EVENTS = new Set<NativeDesignerEvent["type"]>(["dirty", "saved", "save_error", "closed", "selection", "theme", "video"]);
 
 /** What the Designer says by itself: the open design changed, was saved, or was closed. Returns the unsubscribe. */
 export function onNativeDesignerEvent(handler: (e: NativeDesignerEvent) => void): () => void {
