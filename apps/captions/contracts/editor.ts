@@ -486,6 +486,8 @@ export interface Item {
   enabled?: boolean;
   /** its own setting of a processing the editor's page offers, by name; absent = the timeline's (src/lib/nle/model.ts processingOf) */
   processing?: Record<string, unknown>;
+  /** EDJ v2 per-property keyframes in source frames (`[frame, value, ease]`) */
+  keys?: Partial<Record<KeyProp, Key[]>>;
 }
 
 /**

@@ -147,7 +147,7 @@ export function notesKeyOf(feedback?: readonly { at: number; text: string }[]): 
 /** A version's card state before anything is made for it. */
 export const emptyCards = (style: string): CardsState => ({ style, calls: 0, draws: 0, drawn: [], liked: [] });
 
-const VARIANT = /^(v[1-9]|m[1-9]\d?)$/; // a draft's name, as store.ts has it
+const VARIANT = /^([vms][1-9]\d?)$/; // a draft's name, as store.ts has it
 export const CARD_ID_RE = /^c(?:[1-9]|1\d|2[0-4])$/;
 
 export const cardExtOf = (card: Pick<PlannedCard, "mode"> | undefined): CardExt =>

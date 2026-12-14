@@ -955,6 +955,63 @@ describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
     ]);
     expect(edits[0]!.add?.track).toBe("A2");
   });
+
+  it("applies, resolves clip-relative shorthand, clears, and diffs EDJ v2 keyframes across V and A tracks", () => {
+    const t = three();
+    // Shot 1: V1:0 has in=100, len=30 on a 30fps timeline with a 60fps source (1.0s = 60 source frames)
+    const out = make(
+      t,
+      {
+        key: "V1:0",
+        keys: {
+          zoom: [
+            { p: 0, v: 1, ease: "ease" },
+            { p: 1, v: 1.35, ease: "ease" },
+          ],
+          pan: [
+            { t_s: 0, v: -120, ease: "linear" },
+            { t_s: 0.5, v: 120, ease: "linear" },
+          ],
+        },
+      },
+      {
+        key: "A1:0",
+        keys: {
+          gain_db: [
+            [100, -18, "linear"],
+            [160, -6, "linear"],
+          ],
+        },
+      },
+    );
+    expect(out.tracks.V1.items[0]!.keys).toEqual({
+      zoom: [
+        [100, 1, "ease"],
+        [160, 1.35, "ease"],
+      ],
+      pan: [
+        [100, -120, "linear"],
+        [130, 120, "linear"],
+      ],
+    });
+    expect(out.tracks.A1.items[0]!.keys).toEqual({
+      gain_db: [
+        [100, -18, "linear"],
+        [160, -6, "linear"],
+      ],
+    });
+    expect(timelineDiff(t, out).join(" | ")).toContain("keys zoom, pan");
+
+    // Clearing one prop preserves others; null clears all keys
+    const partial = make(out, { key: "V1:0", keys: { pan: null } });
+    expect(partial.tracks.V1.items[0]!.keys).toEqual({
+      zoom: [
+        [100, 1, "ease"],
+        [160, 1.35, "ease"],
+      ],
+    });
+    const cleared = make(partial, { key: "V1:0", keys: null });
+    expect(cleared.tracks.V1.items[0]!.keys).toBeUndefined();
+    expect(timelineDiff(partial, cleared).join(" | ")).toContain("keys removed");
+  });
 });
-
-

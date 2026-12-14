@@ -21,7 +21,7 @@ import { applyPostFiles, clampManifestTtlDays, mediaPaths, safeEditFile } from "
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, editWorkspacePerms, enrichPreview, filedAs, findEditByReviewAsset, HAND_NOTE, handCut, listDraftHistoryPage, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, parseHistoryCursor, purgeEdit, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, initialSources, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, missingClips, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, DRAFT, draftRev, editWorkspacePerms, enrichPreview, filedAs, findEditByReviewAsset, HAND_NOTE, handCut, listDraftHistoryPage, markDraft, MAX_SOURCES, newestDraft, parseHistoryCursor, purgeEdit, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, initialSources, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, missingClips, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
@@ -42,7 +42,7 @@ import { Readable } from "node:stream";
 import { PROPOSAL_STILLS } from "../../contracts/editor-styles";
 import path from "node:path";
 import { describeEdits } from "../../contracts/edit-summary";
-import { cleanEdits, isSymbolicUnmaterialized } from "../../contracts/edit-timeline";
+import { cleanEdits, isSymbolicUnmaterialized, resolveClipKeys } from "../../contracts/edit-timeline";
 import type { ClosedGenerator, ClosedSymbol, SymbolicMeta } from "../../contracts/closed-manifest";
 import type { FramingMode } from "../../contracts/editor-policy";
 import { trackIdsOf, type TimelineSource } from "../../contracts/editor";
@@ -110,9 +110,6 @@ import { getWorkspace, resolveProjectId } from "../lib/workshop/workspace";
  */
 
 export const editorApp = new Hono<{ Variables: AuthVars }>();
-
-/** Max library sources an edit can hold (raised from 50 for full vlogs, documentaries, and multi-clip projects). */
-const MAX_SOURCES = 500;
 
 /** Full unified V1..V9 / A1..A9 capability set for direct timeline composition (`compose: true`). */
 const COMPOSE_VIDEO_FIELDS = ["zoom", "pan", "tilt", "rot", "opacity", "speed", "fade_in", "fade_out", "enabled", "flip", "crop", "freeze", "hidden"];
@@ -280,6 +277,19 @@ function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]
       it.len = len;
       if (typeof it.opacity === "number" && Number.isFinite(it.opacity)) it.opacity = Math.max(0, Math.min(1, it.opacity));
       if (typeof it.gain_db === "number" && Number.isFinite(it.gain_db)) it.gain_db = Math.max(-60, Math.min(30, it.gain_db));
+      if (it.keys !== undefined && (id.startsWith("V") || id.startsWith("A"))) {
+        const srcFps = typeof src?.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
+        const resolved = resolveClipKeys(it.keys as Record<string, unknown> | null, {
+          srcIn: it.in,
+          lenFrames: it.len,
+          tlFps,
+          srcFps,
+          speed: typeof it.speed === "number" ? it.speed : undefined,
+          trackKind: id.startsWith("V") ? "V" : "A",
+        });
+        if (resolved) it.keys = resolved;
+        else if (it.keys === null) delete it.keys;
+      }
       if (it.fade_in !== undefined || it.fade_out !== undefined) {
         if (typeof it.fade_in === "number" && Number.isFinite(it.fade_in)) it.fade_in = Math.max(0, Math.round(it.fade_in));
         else delete it.fade_in;
@@ -438,9 +448,6 @@ editorApp.post("/", async (c) => {
     if (mode === "direct" && !rawSources.length && !rawUploads.length) {
       const owner = (projectId && (await getWorkspace(userObj)).projects.find((p) => p.id === projectId)?.owner) || user;
       e = await createEdit(user, b, viaTool(c), projectId, homeOf(owner));
-    } else if (rawSources.length > STORE_MAX_SOURCES) {
-      if (!(await editSources(user, rawSources))) return clipsNotFound(c, user, rawSources);
-      e = await createEdit(user, { ...b, sources: rawSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId);
     } else {
       e = await createEdit(user, b, viaTool(c), projectId);
     }
@@ -459,12 +466,11 @@ editorApp.post("/", async (c) => {
     const turn = jobTurn(c.req.header("authorization"));
     const nextMeta: EditMeta = {
       ...e,
-      ...(rawSources.length > STORE_MAX_SOURCES ? { sources: rawSources } : {}),
       ...(mode ? { mode } : {}),
       ...(policyPatch ? { policy: resolveEditPolicy({ ...e, policy: policyPatch }) } : {}),
       ...(b.directorPending === true && turn && !unattended(user, turn) ? { directorPending: true as const } : {}),
     };
-    if (nextMeta !== e && (rawSources.length > STORE_MAX_SOURCES || mode || policyPatch || nextMeta.directorPending)) {
+    if (nextMeta !== e && (mode || policyPatch || nextMeta.directorPending)) {
       await saveEdit(nextMeta);
       e = nextMeta;
     }
@@ -651,7 +657,7 @@ editorApp.post("/empty", async (c) => {
     const name = typeof b.name === "string" && b.name.trim() ? { name: b.name } : {};
     const placedSources = built ? Object.keys(built.timeline.sources) : [];
     let e = placedSources.length
-      ? await createEdit(user.username, { ...name, sources: placedSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId)
+      ? await createEdit(user.username, { ...name, sources: placedSources }, viaTool(c), projectId)
       : await createEdit(user.username, name, viaTool(c), projectId, homeOf(owner));
     if (!e) return notFound(c);
     const { perms: createdPerms } = await editWorkspacePerms(user.username, e);
@@ -665,10 +671,9 @@ editorApp.post("/empty", async (c) => {
       await purgeEdit(e.id);
       return c.json(READ_ONLY_ERR, 403);
     }
-    if (placedSources.length > STORE_MAX_SOURCES || mode || policyPatch) {
+    if (mode || policyPatch) {
       e = {
         ...e,
-        ...(placedSources.length > STORE_MAX_SOURCES ? { sources: placedSources } : {}),
         ...(mode ? { mode } : {}),
         ...(policyPatch ? { policy: resolveEditPolicy({ ...e, policy: policyPatch }) } : {}),
       };
@@ -3104,7 +3109,7 @@ editorApp.get("/:id/baked/:variant/:file", async (c) => {
   const r = await load(c);
   if (!r) return notFound(c);
   const { variant, file } = c.req.param();
-  if (!/^(v[1-9]|m[1-9]\d?)$/.test(variant) || !/^[a-zA-Z0-9._-]+\.(mp4|webm|wav)$/.test(file)) {
+  if (!DRAFT.test(variant) || !/^[a-zA-Z0-9._-]+\.(mp4|webm|wav)$/.test(file)) {
     return notFound(c);
   }
   let absPath: string;

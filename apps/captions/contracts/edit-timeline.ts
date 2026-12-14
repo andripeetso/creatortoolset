@@ -5,7 +5,7 @@
  * on the rendered cut and sent with a comment (src/components/ReviewEdits.tsx).
  */
 
-import { TRANS_TYPES, type EdjTrans, type WindowCrop } from "./editor";
+import { KEY_EASES, KEY_PROPS, TRANS_TYPES, type EdjTrans, type Key, type KeyEase, type KeyProp, type WindowCrop } from "./editor";
 import { cleanGrade, describeGrade, type Grade } from "./grade";
 import {
   isSymbolicUnmaterialized,
@@ -135,6 +135,8 @@ export interface ItemEdit {
   gain?: number;
   /** Alias for `gain`, normalized to `gain` by cleanEdits */
   gainDb?: number;
+  /** EDJ v2 keyframes per property (`[srcFrame, value, ease?]` or `{ p: 0..1 | t_s | f, v, ease? }`); null clears all keys, prop: null/[] clears that prop */
+  keys?: EditKeys | null;
   /** an overlay switched off */
   off?: boolean;
   /** V1..V9 / A1..A9 playback rate (0.25..4; 1 resets). On V1 its voice follows and what follows ripples. */
@@ -143,6 +145,143 @@ export interface ItemEdit {
   add?: ClipAdd;
   /** V1: the shot is cut from this take instead; it replaces the whole shot */
   take?: TakeSwap;
+}
+
+/** A keyframe input: canonical `[srcFrame, value, ease]` or clip-relative shorthand `{ p: 0..1, v, ease? }` / `{ t_s, v, ease? }` / `{ f, v, ease? }`. */
+export type KeyInput =
+  | Key
+  | { p: number; v: number; ease?: KeyEase }
+  | { t_s: number; v: number; ease?: KeyEase }
+  | { f: number; v: number; ease?: KeyEase };
+
+export type EditKeys = Partial<Record<KeyProp, KeyInput[] | null>>;
+
+export const VIDEO_KEY_PROPS: readonly KeyProp[] = ["zoom", "pan", "tilt", "rot", "opacity"];
+export const AUDIO_KEY_PROPS: readonly KeyProp[] = ["gain_db"];
+
+const keyBounds = (prop: KeyProp): [number, number, number] => {
+  switch (prop) {
+    case "zoom":
+      return [0.05, 10, 1000];
+    case "pan":
+    case "tilt":
+      return [-5000, 5000, 10];
+    case "rot":
+      return [-360, 360, 100];
+    case "opacity":
+      return [0, 1, 1000];
+    case "gain_db":
+      return [-60, 30, 10];
+  }
+};
+
+const cleanEase = (v: unknown): KeyEase | undefined =>
+  v === undefined ? "ease" : typeof v === "string" && (KEY_EASES as readonly string[]).includes(v) ? (v as KeyEase) : undefined;
+
+const cleanKeyEntry = (raw: unknown, prop: KeyProp): KeyInput | undefined => {
+  const [lo, hi, per] = keyBounds(prop);
+  if (Array.isArray(raw)) {
+    if (raw.length < 2 || raw.length > 3) return undefined;
+    const f = raw[0];
+    const val = real(raw[1], lo, hi, per);
+    const ease = cleanEase(raw[2]);
+    if (typeof f !== "number" || !Number.isFinite(f) || f < 0 || f > 1e8 || val === undefined || !ease) return undefined;
+    return [Math.round(f), val, ease];
+  }
+  if (!raw || typeof raw !== "object") return undefined;
+  const o = raw as Record<string, unknown>;
+  const val = real(o.v ?? o.value, lo, hi, per);
+  const ease = cleanEase(o.ease);
+  if (val === undefined || !ease) return undefined;
+  const hasP = o.p !== undefined;
+  const hasTs = o.t_s !== undefined;
+  const hasF = o.f !== undefined;
+  if (Number(hasP) + Number(hasTs) + Number(hasF) !== 1) return undefined;
+  if (hasP) {
+    const p = real(o.p, 0, 1, 10_000);
+    return p !== undefined ? { p, v: val, ease } : undefined;
+  }
+  if (hasTs) {
+    const t_s = real(o.t_s, 0, 1e6, 1000);
+    return t_s !== undefined ? { t_s, v: val, ease } : undefined;
+  }
+  const f = o.f;
+  if (typeof f !== "number" || !Number.isFinite(f) || f < 0 || f > 1e8) return undefined;
+  return [Math.round(f), val, ease];
+};
+
+/** Validate and normalize an `EditKeys | null` payload for a video or audio track (`undefined` = invalid). */
+export function cleanKeys(v: unknown, trackKind: "V" | "A"): EditKeys | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const allowed = trackKind === "V" ? VIDEO_KEY_PROPS : AUDIO_KEY_PROPS;
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (!entries.length) return undefined;
+  const out: EditKeys = {};
+  for (const [prop, rawList] of entries) {
+    if (!(allowed as readonly string[]).includes(prop)) return undefined;
+    const kp = prop as KeyProp;
+    if (rawList === null) {
+      out[kp] = null;
+      continue;
+    }
+    if (!Array.isArray(rawList) || rawList.length > 200) return undefined;
+    if (rawList.length === 0) {
+      out[kp] = null;
+      continue;
+    }
+    const list: KeyInput[] = [];
+    for (const entry of rawList) {
+      const cleaned = cleanKeyEntry(entry, kp);
+      if (!cleaned) return undefined;
+      list.push(cleaned);
+    }
+    out[kp] = list;
+  }
+  return out;
+}
+
+/**
+ * Resolve validated `EditKeys` (which may mix source-frame `[f, v, ease]` tuples with clip-relative `{ p }` / `{ t_s }`)
+ * into canonical EDJ v2 `Partial<Record<KeyProp, Key[]>>` sorted by source frame with one key per frame.
+ */
+export function resolveClipKeys(
+  raw: EditKeys | Record<string, unknown> | null | undefined,
+  ctx: { srcIn: number; lenFrames: number; tlFps: number; srcFps: number; speed?: number; trackKind: "V" | "A"; existing?: Partial<Record<KeyProp, Key[]>> },
+): Partial<Record<KeyProp, Key[]>> | undefined {
+  if (raw === null) return undefined;
+  const cleaned = cleanKeys(raw, ctx.trackKind);
+  if (cleaned === undefined) return ctx.existing;
+  if (cleaned === null) return undefined;
+  const spd = typeof ctx.speed === "number" && Number.isFinite(ctx.speed) && ctx.speed > 0 ? ctx.speed : 1;
+  const sfps = ctx.srcFps > 0 ? ctx.srcFps : ctx.tlFps || 30;
+  const tlFps = ctx.tlFps > 0 ? ctx.tlFps : 30;
+  const clipSrcFrames = (ctx.lenFrames / tlFps) * spd * sfps;
+  const next: Partial<Record<KeyProp, Key[]>> = { ...(ctx.existing ?? {}) };
+  for (const [k, list] of Object.entries(cleaned) as [KeyProp, KeyInput[] | null][]) {
+    if (!list || !list.length) {
+      delete next[k];
+      continue;
+    }
+    const byFrame = new Map<number, Key>();
+    for (const entry of list) {
+      if (Array.isArray(entry)) {
+        const f = Math.max(0, Math.round(entry[0]));
+        byFrame.set(f, [f, entry[1], entry[2]]);
+      } else if ("p" in entry) {
+        const f = Math.max(0, Math.round(ctx.srcIn + entry.p * clipSrcFrames));
+        byFrame.set(f, [f, entry.v, entry.ease ?? "ease"]);
+      } else if ("t_s" in entry) {
+        const f = Math.max(0, Math.round(ctx.srcIn + entry.t_s * spd * sfps));
+        byFrame.set(f, [f, entry.v, entry.ease ?? "ease"]);
+      } else {
+        const f = Math.max(0, Math.round(entry.f));
+        byFrame.set(f, [f, entry.v, entry.ease ?? "ease"]);
+      }
+    }
+    next[k] = [...byFrame.values()].sort((a, b) => a[0] - b[0]);
+  }
+  return Object.keys(next).length ? next : undefined;
 }
 
 const neutral = (e: ItemEdit) =>
@@ -168,6 +307,7 @@ const neutral = (e: ItemEdit) =>
   e.trans === undefined &&
   e.gain === undefined &&
   e.gainDb === undefined &&
+  e.keys === undefined &&
   !e.off &&
   e.speed === undefined &&
   !e.add &&
@@ -274,6 +414,10 @@ function cleanModifiers(e: Record<string, unknown>, track: string, allowWindowCr
     const rawGain = e.gain !== undefined ? e.gain : e.gainDb;
     const gain = real(rawGain, -60, 30);
     if (gain !== undefined) out.gain = gain;
+  }
+  if (e.keys !== undefined && (video || audio)) {
+    const keys = cleanKeys(e.keys, video ? "V" : "A");
+    if (keys !== undefined) out.keys = keys;
   }
   const fadeIn = nonNegInt(e.fade_in);
   if (fadeIn !== undefined) out.fade_in = fadeIn;
@@ -394,6 +538,10 @@ export function diagnoseEditField(raw: Record<string, unknown>, field: string, k
     case "gainDb":
       if (!audio) return `${field} is only supported on audio tracks A1..A9 (not ${track})`;
       return `${field} must be a finite number in dB between -60 and 30 (got ${JSON.stringify(val)})`;
+    case "keys": {
+      const allowed = video ? VIDEO_KEY_PROPS : audio ? AUDIO_KEY_PROPS : KEY_PROPS;
+      return `keys must be null or an object of ${allowed.join("/")}: null | array of [srcFrame, value, "ease"|"linear"|"hold"] or { p: 0..1 | t_s | f, v, ease? } (got ${JSON.stringify(val)})`;
+    }
     case "off":
       if (track === "V1" || track === "A1") return `off is only supported on overlay tracks V2..V9 / A2..A9 (not ${track})`;
       return `off must be true (got ${JSON.stringify(val)})`;
@@ -504,6 +652,7 @@ export function describeEdit(e: ItemEdit, fps: number): string {
     e.fade_out !== undefined && (e.fade_out > 0 ? `fade out ${f(e.fade_out)}` : "fade out cleared"),
     e.trans !== undefined && (e.trans ? `${e.trans.type} transition (${f(e.trans.len)})` : "transition removed"),
     gain !== undefined && `${gain > 0 ? "+" : ""}${gain} dB`,
+    e.keys !== undefined && (e.keys === null ? "keyframes cleared" : `keyframed ${Object.keys(e.keys).join(", ")}`),
     e.off && "switched off",
     e.speed !== undefined && (e.key.startsWith("V1:")
       ? `plays at ${Math.round(e.speed * 100)} % with its voice, what follows moves up`

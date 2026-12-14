@@ -1094,6 +1094,31 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
     expect(() => patchEditsOf([{ key: "V1:0", opacity: 2 }], items)).toThrow(/opacity: opacity must be a finite number between 0 and 1/);
     expect(() => patchEditsOf([{ key: "V2:10", crop: [0.6, 0, 0.5, 0] }], items)).toThrow(/crop: crop array must be \[left, top, right, bottom\]/);
     expect(() => patchEditsOf([{ key: "V1:0", trans: { type: "wipe", len: 10 } }], items)).toThrow(/trans: trans must be null or/);
+
+    // EDJ v2 keyframes (tuple + clip-relative shorthand + null clear + track validation)
+    const keyed = patchEditsOf(
+      [
+        {
+          key: "V1:0",
+          keys: {
+            zoom: [{ p: 0, v: 1 }, { p: 1, v: 1.25, ease: "linear" }],
+            pan: [[0, -100], [60, 100, "ease"]],
+          },
+        },
+        { key: "V2:10", keys: null },
+        { key: "A1:0", keys: { gain_db: [{ t_s: 0, v: -20 }, { t_s: 2, v: -8 }] } },
+      ],
+      items,
+    );
+    expect(keyed).toHaveLength(3);
+    expect(keyed[0]!.keys).toEqual({
+      zoom: [{ p: 0, v: 1, ease: "ease" }, { p: 1, v: 1.25, ease: "linear" }],
+      pan: [[0, -100, "ease"], [60, 100, "ease"]],
+    });
+    expect(keyed[1]!.keys).toBeNull();
+    expect(keyed[2]!.keys).toEqual({ gain_db: [{ t_s: 0, v: -20, ease: "ease" }, { t_s: 2, v: -8, ease: "ease" }] });
+    expect(() => patchEditsOf([{ key: "A1:0", keys: { zoom: [[0, 1]] } }], items)).toThrow(/keys: keys must be null or an object of gain_db/);
+    expect(() => patchEditsOf([{ key: "V1:0", keys: { gain_db: [[0, -6]] } }], items)).toThrow(/keys: keys must be null or an object of zoom\/pan\/tilt\/rot\/opacity/);
   });
 
   it("timeline_compose sends compose: true PUT, supports staging and work cards, and exposes step label (WS-07)", async () => {

@@ -82,7 +82,7 @@ export interface RunRenderSandboxResult {
   frames?: SandboxStageFrame[];
 }
 
-const VALID_VARIANT = /^(v[1-9]|m[1-9]\d?)$/;
+const VALID_VARIANT = /^([vms][1-9]\d?)$/;
 
 function sanitizeVariant(raw?: string): string {
   const v = (raw ?? "v1").trim();

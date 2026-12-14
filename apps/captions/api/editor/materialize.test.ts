@@ -1162,11 +1162,15 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     const { markDraft, markDraftSync } = await import("./store");
     const edit = (await createEdit("mira", { name: "Draft Name Guard" }, false, undefined, homeOf("mira")))!;
     const tl = baseTimeline("Guard");
-    for (const bad of ["../../../users", "hero", "v0", "v10", "../v1"]) {
+    for (const bad of ["../../../users", "hero", "v0", "s0", "v100", "../v1"]) {
       await expect(saveDraft(edit.id, bad, { timeline: tl, notes: [] })).rejects.toThrow(/Invalid draft name/i);
       await expect(markDraft(edit.id, bad, { timeline: tl, notes: [] })).rejects.toThrow(/Invalid draft name/i);
       expect(() => markDraftSync(edit.id, bad, { timeline: tl, notes: [] })).toThrow(/Invalid draft name/i);
       expect(() => draftManifestPath(edit.id, bad)).toThrow(/Invalid draft name/i);
+    }
+    for (const good of ["v10", "s1", "s12"]) {
+      await expect(saveDraft(edit.id, good, { timeline: tl, notes: [] })).resolves.toBeUndefined();
+      expect(draftManifestPath(edit.id, good)).toContain(`${good}.manifest.json`);
     }
   });
 

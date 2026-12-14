@@ -239,7 +239,7 @@ export interface CutMomentsOptions {
   cardCues?: Readonly<Record<string, readonly CardCue[]>>;
 }
 
-const CARD_FILE_RE = /^cards\/(v[1-9]|m[1-9]\d?)\/(c(?:[1-9]|1\d|2[0-4]))\.[^/]+$/;
+const CARD_FILE_RE = /^cards\/([vms][1-9]\d?)\/(c(?:[1-9]|1\d|2[0-4]))\.[^/]+$/;
 const CARD_KEY_RE = /^card-(c(?:[1-9]|1\d|2[0-4]))$/;
 
 function parseCardRef(

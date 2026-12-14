@@ -1,5 +1,5 @@
 import { DEFAULT_EYELINE, defaultTrackName, isOverlayTrack, isStillSource, isTrackId, timelineTrackIds, TRACKS, type AnyTrackId, type EdjTrans, type Item, type Timeline, type TimelineSource, type Track } from "../../contracts/editor";
-import { editedSpan, isEdgeCrop, playPlan, splitView, type EdgeCrop, type ItemEdit, type TakeSwap, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
+import { editedSpan, isEdgeCrop, playPlan, resolveClipKeys, splitView, type EdgeCrop, type ItemEdit, type TakeSwap, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
 import { coverZoom } from "./broll";
 import { isSpeechTrack } from "./bed";
@@ -59,7 +59,14 @@ function subtractSpans(a: number, b: number, cuts: [number, number][]): [number,
   return out.filter(([x0, x1]) => x1 > x0);
 }
 /** Apply unified visual/audio properties from an edit onto a timeline item. */
-function applyItemMods(item: RichItem, e: ItemEdit | undefined, src: TimelineSource | undefined, tl: Timeline, track: AnyTrackId): void {
+function applyItemMods(
+  item: RichItem,
+  e: ItemEdit | undefined,
+  src: TimelineSource | undefined,
+  tl: Timeline,
+  track: AnyTrackId,
+  keyCtx?: { srcIn: number; lenFrames: number; speed?: number },
+): void {
   if (!e) return;
   const video = track[0] === "V";
   const audio = track[0] === "A";
@@ -120,9 +127,9 @@ function applyItemMods(item: RichItem, e: ItemEdit | undefined, src: TimelineSou
   if (audio) {
     const g = e.gain !== undefined ? e.gain : e.gainDb;
     if (g !== undefined && Number.isFinite(g)) {
-      const keyed = item as RichItem & { gain_db?: number; keys?: { gain_db?: [number, number, string?][] } };
+      const keyed = item as RichItem & { gain_db?: number };
       const gainKeys = keyed.keys?.gain_db;
-      if (Array.isArray(gainKeys) && gainKeys.length > 0) {
+      if (Array.isArray(gainKeys) && gainKeys.length > 0 && !(e.keys && e.keys.gain_db !== undefined)) {
         const finiteKeyVals = gainKeys.map((k) => k[1]).filter((v) => typeof v === "number" && Number.isFinite(v));
         const prevBase =
           typeof item.gainDb === "number" && Number.isFinite(item.gainDb)
@@ -139,8 +146,8 @@ function applyItemMods(item: RichItem, e: ItemEdit | undefined, src: TimelineSou
             gain_db: gainKeys.map(([f, v, ease]) => [
               f,
               Math.round(clampAudioGain((Number.isFinite(v) ? v : 0) + delta) * 100) / 100,
-              ...(ease !== undefined ? [ease] : []),
-            ] as [number, number, string?]),
+              ease ?? "ease",
+            ]),
           };
         }
       }
@@ -148,6 +155,19 @@ function applyItemMods(item: RichItem, e: ItemEdit | undefined, src: TimelineSou
       if (g === 0 && track !== "A2") delete item.gainDb;
       else item.gainDb = g;
     }
+  }
+  if (e.keys !== undefined && (video || audio)) {
+    const resolved = resolveClipKeys(e.keys, {
+      srcIn: keyCtx?.srcIn ?? item.in,
+      lenFrames: keyCtx?.lenFrames ?? item.len,
+      tlFps: tl.fps,
+      srcFps: src?.fps || tl.fps,
+      speed: keyCtx?.speed ?? item.speed,
+      trackKind: video ? "V" : "A",
+      existing: item.keys,
+    });
+    if (resolved) item.keys = resolved;
+    else delete item.keys;
   }
   if (e.fade_in !== undefined) {
     if (e.fade_in === 0) delete item.fade_in;
@@ -446,6 +466,7 @@ export function timelineDiff(before: Timeline, after: Timeline): string[] {
         (a.fade_in ?? 0) !== (b.fade_in ?? 0) && ((a.fade_in ?? 0) ? `fade in ${sec(a.fade_in!)}` : "fade in removed"),
         (a.fade_out ?? 0) !== (b.fade_out ?? 0) && ((a.fade_out ?? 0) ? `fade out ${sec(a.fade_out!)}` : "fade out removed"),
         !cropEq(b.trans, a.trans) && (a.trans ? `transition ${a.trans.type} ${sec(a.trans.len)}` : "transition removed"),
+        !cropEq(b.keys, a.keys) && (a.keys && Object.keys(a.keys).length ? `keys ${Object.keys(a.keys).join(", ")}` : "keys removed"),
         (a.enabled !== false) !== (b.enabled !== false) && (a.enabled !== false ? "enabled" : "disabled"),
       ].filter(Boolean);
       if (what.length) out.push(`${t} ${name(after, a)}: ${what.join(", ")}`);
@@ -778,6 +799,19 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     const srcStart = orig.in + Math.round(((start - orig.rec + slip) * oldSpd * sfps(orig.src)) / tl.fps);
     const srcAt = (k: number) => srcStart + Math.round((k * newSpd * sfps(orig.src)) / tl.fps);
     if (srcAt(0) < 0 || (src && !isStillSource(src) && srcAt(len) > src.dur)) throw new EditRefused(`${e?.label ?? p.label}: no more footage there`);
+    if (e?.keys !== undefined) {
+      const resolved = resolveClipKeys(e.keys, {
+        srcIn: srcStart,
+        lenFrames: len,
+        tlFps: tl.fps,
+        srcFps: sfps(orig.src),
+        speed: newSpd,
+        trackKind: "V",
+        existing: take && take.src !== orig0.src ? undefined : orig0.keys,
+      });
+      if (resolved) shot.keys = resolved;
+      else delete shot.keys;
+    }
     const [bodyA, bodyB] = [p.rec + Math.max(0, -head), end(p) - Math.max(0, -tail)];
     const cutFrameFor = (k: number) => Math.min(bodyB - 1, Math.max(bodyA, start + Math.floor((k * newSpd) / oldSpd)));
     // a frame it gained takes the voice of the edge it was pulled from
@@ -831,6 +865,19 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
         }
         if (g !== undefined) aItem.gainDb = g;
         else delete aItem.gainDb;
+        if (ae?.keys !== undefined) {
+          const resolvedA = resolveClipKeys(ae.keys, {
+            srcIn: aItem.in,
+            lenFrames: segLen,
+            tlFps: tl.fps,
+            srcFps: sfps(voice!.src),
+            speed: newSpd,
+            trackKind: "A",
+            existing: aItem.keys,
+          });
+          if (resolvedA) aItem.keys = resolvedA;
+          else delete aItem.keys;
+        }
         if (ae?.fade_in !== undefined) {
           if (ae.fade_in === 0) delete aItem.fade_in;
           else aItem.fade_in = ae.fade_in;

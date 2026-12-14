@@ -131,7 +131,7 @@ const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const root = () => path.join(env.dataDir, "editor");
 export const editDir = (id: string) => path.join(root(), id);
 const fileOf = (id: string) => path.join(editDir(id), "edit.json");
-export const MAX_SOURCES = 50;
+export const MAX_SOURCES = 500;
 
 /** The edit, trashed or not; null for an id that is no edit. */
 /** The name of an edit nobody named: the script step gives it the video's first line (script.ts). */
@@ -359,8 +359,8 @@ export interface DraftFile {
   rev?: number;
 }
 
-/** A draft's name: a version (v1…) or a moment of a long recording (m1…m20, moments.ts). Nothing else is a file name here. */
-export const DRAFT = /^(v[1-9]|m[1-9]\d?)$/;
+/** A draft's name: a version (v1…v99), a moment (m1…m99), or a short/branch (s1…s99). Nothing else is a file name here. */
+export const DRAFT = /^([vms][1-9]\d?)$/;
 
 export const draftRev = (id: string, name: string): number => (DRAFT.test(name) ? rawFileRev(path.join(editDir(id), "drafts", `${name}.json`)) : 0);
 

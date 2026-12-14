@@ -1058,7 +1058,7 @@ describe("timelineSignature + composited / staged_framed lookAt", () => {
 
       // 3. Alpha source with keyframed keys.opacity (and no static opacity) still routes through framingFilter
       const keyOpacityTl: Timeline = {
-        ...makeTl({ keys: { opacity: [[0, 0.5], [2, 0.5]] } } as Partial<Item>),
+        ...makeTl({ keys: { opacity: [[0, 0.5, "linear"], [2, 0.5, "linear"]] } }),
         sources: {
           bg: { name: "BG", fps: 25, versionId: "bg", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", file: "cards/bg-blue.png" },
           fg: { name: "FG", fps: 25, versionId: "fg", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", alpha: true, file: "cards/fg-red.png" },

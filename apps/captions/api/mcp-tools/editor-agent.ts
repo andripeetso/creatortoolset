@@ -1,4 +1,4 @@
-import { cleanEdits, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
+import { cleanEdits, cleanKeys, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFeedback, type Item, type LineTakes, type Timeline } from "../../contracts/editor";
 import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
 import { coverageOfPlan, coverageTool } from "./editor-coverage";
@@ -19,7 +19,7 @@ import { clock, pick, str, ToolError, when, type Args, type ToolContext, type To
 const SFX_BUDGET_MS = 40_000;
 
 const edit = { type: "string", description: "the edit's id" };
-const version = { type: "string", description: "the version's name as editor_view lists it (v1, v2)" };
+const version = { type: "string", description: "the version's name as editor_view lists it (v1, v2, m1, s1)" };
 const renderOpt = { type: "boolean", description: "default true; false stages the change without rendering yet so you can combine calls before editor_render" };
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const obj = (v: unknown): Args => (v && typeof v === "object" && !Array.isArray(v) ? (v as Args) : {});
@@ -51,6 +51,7 @@ const PATCH_FIELDS = [
   "opacity",
   "crop",
   "edgeCrop",
+  "keys",
   "fade_in",
   "fade_out",
   "trans",
@@ -79,6 +80,13 @@ function samePatchValue(k: string, g: unknown, v: unknown): boolean {
     }
     return false;
   }
+  if (k === "keys") {
+    if (g === null) return v === null;
+    if (v === undefined) return false;
+    const normV = cleanKeys(g, "V");
+    const normA = cleanKeys(g, "A");
+    return (normV !== undefined && deepEqual(normV, v)) || (normA !== undefined && deepEqual(normA, v));
+  }
   if (v === undefined) return false;
   if (k === "zoom" || k === "opacity" || k === "speed") return typeof g === "number" && typeof v === "number" && Math.round(g * 1000) / 1000 === v;
   if (k === "rot") return typeof g === "number" && typeof v === "number" && Math.round(g * 100) / 100 === v;
@@ -102,7 +110,7 @@ function samePatchValue(k: string, g: unknown, v: unknown): boolean {
       if (ga[ak] === undefined) continue;
       if (ak === "gainDb") {
         if (!samePatchValue("gain", ga[ak], va.gain)) return false;
-      } else if (["zoom", "pan", "tilt", "rot", "opacity", "speed", "gain", "fade_in", "fade_out", "crop", "edgeCrop", "trans"].includes(ak)) {
+      } else if (["zoom", "pan", "tilt", "rot", "opacity", "speed", "gain", "fade_in", "fade_out", "crop", "edgeCrop", "keys", "trans"].includes(ak)) {
         if (!samePatchValue(ak, ga[ak], va[ak])) return false;
       } else if (!deepEqual(ga[ak], va[ak])) {
         return false;
@@ -154,6 +162,7 @@ export function patchEditsOf(list: unknown, items: TimelineItem[]): ItemEdit[] {
       if (Array.isArray(x.crop)) given.edgeCrop = x.crop;
       else given.crop = x.crop;
     }
+    if (x.keys !== undefined) given.keys = x.keys;
     if (x.fade_in != null) given.fade_in = x.fade_in;
     if (x.fade_out != null) given.fade_out = x.fade_out;
     if (x.trans !== undefined) given.trans = x.trans;
@@ -642,12 +651,12 @@ export const editorAgentTools: ToolModule = {
     {
       name: "timeline_compose",
       description:
-        "Compose or replace a version's full multi-track timeline directly from Media Library clips across V1..V9 and A1..A9 (video, still images, audio, voiceover, music, SFX) with full per-clip properties (rec, in, len, speed, zoom, pan, tilt, rot, opacity, crop, fade_in, fade_out, trans, gain_db/gainDb, flip, freeze, link). rec and len count the timeline's frames; a clip's start in its file is in_s in seconds, or in counted in that file's own frames, which is not the timeline's rate (a sound file counts 30 a second), so give in_s when a start comes from another file or from seconds. A clip that starts past the end of its file is refused. Missing workspace Media Library sources referenced by clip src are auto-resolved and durations/overlaps/fades are repaired deterministically. Works on empty timelines and direct-mode edits. Pass render: false to stage before editor_render.",
+        "Compose or replace a version's full multi-track timeline directly from Media Library clips across V1..V9 and A1..A9 (video, still images, audio, voiceover, music, SFX) with full per-clip properties (rec, in, len, speed, zoom, pan, tilt, rot, opacity, crop, keys, fade_in, fade_out, trans, gain_db/gainDb, flip, freeze, link). keys animates video props (zoom, pan, tilt, rot, opacity) or audio gain_db as [srcFrame, value, ease?] tuples or clip-relative { p: 0..1, v, ease? } / { t_s, v, ease? } objects (ease: 'ease'|'linear'|'hold', default 'ease'). rec and len count the timeline's frames; a clip's start in its file is in_s in seconds, or in counted in that file's own frames, which is not the timeline's rate (a sound file counts 30 a second), so give in_s when a start comes from another file or from seconds. A clip that starts past the end of its file is refused. Missing workspace Media Library sources referenced by clip src are auto-resolved and durations/overlaps/fades are repaired deterministically. Works on empty timelines and direct-mode edits. Pass render: false to stage before editor_render.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
-          version: { type: "string", description: "version name (default: newest draft or v1)" },
+          version: { type: "string", description: "version name (v1..v99, m1..m99, s1..s99; default: newest draft or v1)" },
           width: { type: "integer", description: "Timeline width in pixels (e.g. 1920 for 16:9, 1080 for 9:16)" },
           height: { type: "integer", description: "Timeline height in pixels (e.g. 1080 for 16:9, 1920 for 9:16)" },
           fps: { type: "number", description: "Timeline frame rate (e.g. 25, 30)" },
@@ -667,7 +676,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_patch",
       description:
-        "Change a version's cut without making it again across unified V1..V9 and A1..A9 tracks: supports add (any V1..V9/A1..A9, including on blank timelines), remove, head, tail, move, reorder (V1 index), slip, split, track, copy_of, take, speed (0.25..4), zoom (0.05..10), pan, tilt, rot (-360..360), opacity (0..1), crop (4-edge [l,t,r,b] or V1 WindowCrop), fade_in, fade_out, trans, gain/gainDb (-60..12), and off. Optional sources (auto-collected from add/take when omitted) and render (default true; pass false to stage before editor_render). All edits apply atomically or none.",
+        "Change a version's cut without making it again across unified V1..V9 and A1..A9 tracks: supports add (any V1..V9/A1..A9, including on blank timelines), remove, head, tail, move, reorder (V1 index), slip, split, track, copy_of, take, speed (0.25..4), zoom (0.05..10), pan, tilt, rot (-360..360), opacity (0..1), crop (4-edge [l,t,r,b] or V1 WindowCrop), keys ({ zoom|pan|tilt|rot|opacity on V*, gain_db on A* }: [srcFrame, val, ease?] or { p: 0..1 | t_s, v, ease? }, null clears), fade_in, fade_out, trans, gain/gainDb (-60..12), and off. Optional sources (auto-collected from add/take when omitted) and render (default true; pass false to stage before editor_render). All edits apply atomically or none.",
       inputSchema: {
         type: "object",
         properties: { edit, version, edits: { type: "array", items: { type: "object" } }, sources: { type: "array", items: str }, render: renderOpt },
