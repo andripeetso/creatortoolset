@@ -58,6 +58,7 @@ import {
   reframeTimeline,
   type AudioMixPreset,
 } from "./intent";
+import { branchTimeline, type BranchRange, type BranchReframeMode } from "./branch";
 import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, openHandEdits, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, reviseReqPath, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput, type SymbolicReviseRequest } from "./revise";
 import { writeJsonAtomic } from "../lib/write-json";
 import { lookAt, LOOK_MAX } from "./look";
@@ -3010,6 +3011,183 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       symbolCount: manifest.symbols.length,
       durationFrames: manifest.durationFrames,
       ...(rev ? { review: rev } : {}),
+    });
+  });
+});
+
+/**
+ * Atomic multi-track timeline branching: slices one or more ordered (possibly non-contiguous or reordered)
+ * ranges from a parent draft across all V1..V9 & A1..A9 tracks, preserves raw uncropped sources and EDJ v2
+ * keyframes, optionally reframes to a new canvas size, and saves as a new draft version or standalone edit.
+ */
+editorApp.post("/:id/branch", async (c) => {
+  const r = await load(c, true);
+  if (!r) return notFound(c);
+  const bad = (error: string) => c.json({ error, code: "invalid" }, 400);
+  const b = (await c.req.json().catch(() => null)) as {
+    version?: unknown;
+    from_version?: unknown;
+    ranges?: unknown;
+    width?: unknown;
+    height?: unknown;
+    fps?: unknown;
+    reframe?: unknown;
+    tracks?: unknown;
+    target_edit?: unknown;
+    target_version?: unknown;
+    title?: unknown;
+    render?: unknown;
+    stage?: unknown;
+  } | null;
+  if (!b || typeof b !== "object") return bad("Invalid request body");
+
+  const fromVersion =
+    (typeof b.version === "string" && b.version.trim()) ||
+    (typeof b.from_version === "string" && b.from_version.trim()) ||
+    newestDraft(r.e.id, draftNames(r.e.id)) ||
+    "v1";
+  if (!DRAFT.test(fromVersion)) return bad(`Invalid source version name: ${fromVersion}`);
+  const parentDraft = readDraft(r.e.id, fromVersion);
+  if (!parentDraft) return c.json({ error: `Draft ${fromVersion} not found`, code: "not_found" }, 404);
+
+  if (!Array.isArray(b.ranges) || !b.ranges.length) {
+    return bad("Give ranges: a non-empty array of { start_s, end_s } objects.");
+  }
+  const ranges: BranchRange[] = [];
+  for (let i = 0; i < b.ranges.length; i++) {
+    const raw = b.ranges[i] as Record<string, unknown> | null;
+    if (!raw || typeof raw !== "object") return bad(`Invalid ranges[${i}]`);
+    const start_s = Number(raw.start_s ?? raw.startS ?? raw.from ?? raw.from_s);
+    const end_s = Number(raw.end_s ?? raw.endS ?? raw.to ?? raw.to_s);
+    if (!Number.isFinite(start_s) || !Number.isFinite(end_s) || start_s < 0 || end_s <= start_s) {
+      return bad(`Invalid ranges[${i}]: expected 0 <= start_s < end_s`);
+    }
+    ranges.push({ start_s, end_s });
+  }
+
+  const reframeRaw = typeof b.reframe === "string" ? b.reframe.trim() : "";
+  if (reframeRaw && reframeRaw !== "keep" && reframeRaw !== "cover") {
+    return bad("reframe must be 'keep' or 'cover'");
+  }
+  const tracks = Array.isArray(b.tracks)
+    ? b.tracks.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim())
+    : undefined;
+  const title = typeof b.title === "string" ? b.title.trim().slice(0, 120) : undefined;
+
+  let branched: ReturnType<typeof branchTimeline>;
+  try {
+    branched = branchTimeline(parentDraft.timeline, {
+      ranges,
+      ...(typeof b.width === "number" && Number.isFinite(b.width) ? { width: b.width } : {}),
+      ...(typeof b.height === "number" && Number.isFinite(b.height) ? { height: b.height } : {}),
+      ...(typeof b.fps === "number" && Number.isFinite(b.fps) ? { fps: b.fps } : {}),
+      ...(reframeRaw ? { reframe: reframeRaw as BranchReframeMode } : {}),
+      ...(tracks?.length ? { tracks } : {}),
+      ...(title ? { title } : {}),
+      ...(r.e.eyeline ? { eyeline: r.e.eyeline } : {}),
+    });
+  } catch (err) {
+    return bad(err instanceof Error ? err.message : String(err));
+  }
+
+  const libSources = [
+    ...new Set(
+      Object.entries(branched.timeline.sources)
+        .map(([id, s]) => s.versionId || id)
+        .filter((id) => !id.startsWith("local_") && !id.startsWith("sandbox_")),
+    ),
+  ];
+
+  const targetEditRaw = typeof b.target_edit === "string" ? b.target_edit.trim() : "";
+  let targetEdit: EditMeta = r.e;
+  let createdNewEdit = false;
+
+  if (targetEditRaw === "new") {
+    const newName = title || `${r.e.name} (short)`;
+    const created = libSources.length
+      ? await createEdit(r.user, { name: newName, brief: r.e.brief, sources: libSources, mode: "direct" }, viaTool(c), r.e.projectId)
+      : await createEdit(r.user, { name: newName, brief: r.e.brief, mode: "direct" }, viaTool(c), r.e.projectId, r.e.workspaceId);
+    if (!created) return bad("Could not create target edit for branch");
+    targetEdit = created;
+    createdNewEdit = true;
+  } else if (targetEditRaw && targetEditRaw !== r.e.id) {
+    const other = readEdit(targetEditRaw);
+    const otherRole = await editRole(r.user, other);
+    if (!other || !otherRole || !(await seesEdit(r.user, other))) return notFound(c);
+    const { perms } = await editWorkspacePerms(r.user, other);
+    const userObj = safeUser(c.get("user"));
+    if (!mayUse(userObj, "editor", perms)) return c.json(TOOL_OFF, 403);
+    if (!mayChange(userObj, "editor", perms)) return c.json(READ_ONLY_ERR, 403);
+    targetEdit = other;
+  }
+
+  const targetVersionRaw = typeof b.target_version === "string" ? b.target_version.trim() : "";
+  let targetVersion = targetVersionRaw;
+  if (targetVersion) {
+    if (!DRAFT.test(targetVersion)) return bad(`Invalid target_version: ${targetVersion}`);
+  } else if (createdNewEdit) {
+    targetVersion = "v1";
+  } else {
+    const existing = new Set(draftNames(targetEdit.id));
+    let nextS = "";
+    for (let n = 1; n <= 99; n++) {
+      const candidate = `s${n}`;
+      if (!existing.has(candidate)) {
+        nextS = candidate;
+        break;
+      }
+    }
+    if (!nextS) return bad("All s1..s99 branch slots are used; specify target_version explicitly.");
+    targetVersion = nextS;
+  }
+
+  const render = b.render === true;
+  const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : undefined;
+
+  return serialFor(targetEdit.id, async () => {
+    const prev = readDraft(targetEdit.id, targetVersion);
+    const by = viaTool(c) ? AI_NOTE : HAND_NOTE;
+    const note = `${by} branched from ${r.e.id === targetEdit.id ? fromVersion : `${r.e.id}:${fromVersion}`} (${branched.summary})`;
+    await saveDraft(targetEdit.id, targetVersion, {
+      timeline: branched.timeline,
+      notes: [...(prev?.notes ?? []).slice(-4), note],
+    });
+    if (libSources.length) {
+      const latest = readEdit(targetEdit.id);
+      if (latest) {
+        const merged = [...new Set([...latest.sources, ...libSources])].slice(0, MAX_SOURCES);
+        if (merged.length !== latest.sources.length) {
+          await saveEdit({ ...latest, sources: merged });
+        }
+      }
+    }
+    if (render && !hasLocalSources(branched.timeline)) {
+      await prepareRenderStaging(targetEdit.id, targetVersion, stageArg, viaTool(c));
+      await queueRender(libraryDb(), targetEdit.workspaceId, targetEdit.id, targetVersion, r.user);
+    }
+    const rev = draftRev(targetEdit.id, targetVersion);
+    c.header("ETag", `"rev-${rev}"`);
+    return c.json({
+      ok: true,
+      id: targetEdit.id,
+      editId: targetEdit.id,
+      name: targetEdit.name,
+      draft: targetVersion,
+      version: targetVersion,
+      fromEditId: r.e.id,
+      fromVersion,
+      createdEdit: createdNewEdit,
+      width: branched.timeline.width,
+      height: branched.timeline.height,
+      fps: branched.timeline.fps,
+      durationS: branched.durationS,
+      clipCount: branched.clipCount,
+      tracks: branched.tracks,
+      reframe: branched.reframe,
+      summary: branched.summary,
+      rev,
+      ...(render ? {} : { staged: true }),
+      ...(render && stageArg === true ? { stage: true } : {}),
     });
   });
 });

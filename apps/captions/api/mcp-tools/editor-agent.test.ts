@@ -1466,6 +1466,61 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
     expect(normal.stage).toBeUndefined();
     expect(String(normal.note)).toContain("will be filed in Review");
   });
+
+  it("timeline_branch forwards ranges/reframe/target options to POST /:id/branch and only emits a work card when render=true", async () => {
+    expect(editorAgentTools.defs.some((d) => d.name === "timeline_branch")).toBe(true);
+    expect(editorAgentTools.steps?.timeline_branch).toBe("Branching the timeline");
+
+    const { ctx: badCtx } = fakeCtx(() => ({}));
+    await expect(handler("timeline_branch")({ edit: EDIT, ranges: [] }, badCtx)).rejects.toThrow(/ranges/);
+
+    const { ctx, calls } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}/branch` && method === "POST") {
+        const b = body as Args;
+        return {
+          ok: true,
+          id: EDIT,
+          editId: EDIT,
+          name: "Short 1",
+          draft: b.target_version ?? "s1",
+          version: b.target_version ?? "s1",
+          staged: b.render !== true,
+          durationS: 25,
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const staged = (await handler("timeline_branch")(
+      {
+        edit: EDIT,
+        version: "v1",
+        ranges: [{ start_s: 120, end_s: 125 }, { start_s: 10, end_s: 30 }],
+        width: 1080,
+        height: 1920,
+        reframe: "cover",
+        target_version: "s1",
+        title: "Hook Short",
+      },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(staged.version).toBe("s1");
+    expect(staged.staged).toBe(true);
+    expect(calls[0]?.body).toEqual({
+      version: "v1",
+      ranges: [{ start_s: 120, end_s: 125 }, { start_s: 10, end_s: 30 }],
+      width: 1080,
+      height: 1920,
+      reframe: "cover",
+      target_version: "s1",
+      title: "Hook Short",
+    });
+    expect(editorAgentTools.work?.("timeline_branch", {}, staged)).toBeNull();
+
+    const rendered = (await handler("timeline_branch")(
+      { edit: EDIT, ranges: [{ start_s: 0, end_s: 15 }], render: true },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(editorAgentTools.work?.("timeline_branch", {}, rendered)?.card.detail).toBe("Rendering the branched timeline");
+  });
 });
-
-

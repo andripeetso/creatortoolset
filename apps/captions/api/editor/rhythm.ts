@@ -102,11 +102,15 @@ export function timelineWords(tl: Timeline, spoken: Record<string, TimedWord[]>)
     const s1 = s0 + (a.len / tl.fps) * spd;
     const recS = a.rec / tl.fps;
     const endS = (a.rec + a.len) / tl.fps;
-    for (const w of list) {
-      if (w.e <= s0 || w.s >= s1) continue;
-      const at = Math.max(recS, recS + (w.s - s0) / spd);
-      const end = Math.min(endS, recS + (w.e - s0) / spd);
-      const text = w.w.trim();
+    for (const raw of list) {
+      const w = raw as TimedWord & { text?: string; start?: number; end?: number };
+      const ws = typeof w.s === "number" ? w.s : typeof w.start === "number" ? w.start : NaN;
+      const we = typeof w.e === "number" ? w.e : typeof w.end === "number" ? w.end : NaN;
+      const label = typeof w.w === "string" ? w.w : typeof w.text === "string" ? w.text : "";
+      if (!Number.isFinite(ws) || !Number.isFinite(we) || we <= s0 || ws >= s1) continue;
+      const at = Math.max(recS, recS + (ws - s0) / spd);
+      const end = Math.min(endS, recS + (we - s0) / spd);
+      const text = label.trim();
       if (text && end > at) out.push({ w: text, at, end });
     }
   }

@@ -82,5 +82,48 @@ describe("Edit Workspace Pack (load by path)", () => {
     writeFileSync(pack!.files.progress, "# Progress\n- Tried custom LUT\n", "utf-8");
     buildEditPack(edit!.id);
     expect(readFileSync(pack!.files.progress, "utf-8")).toContain("Tried custom LUT");
+
+    // When a draft exists, buildEditPack defaults to the newest draft and writes timeline.json + timeline-words.json
+    const { saveDraft } = await import("./store");
+    const { packContent } = await import("./pack");
+    await saveDraft(edit!.id, "v1", {
+      timeline: {
+        name: "Demo Cut",
+        fps: 30,
+        width: 1080,
+        height: 1920,
+        sources: { v1_src: { name: "clip1.mp4", versionId: "v1_src", fps: 30, tc: 0, dur: 375, w: 1080, h: 1920 } },
+        tracks: {
+          V1: { name: "Speaker", items: [{ src: "v1_src", rec: 0, len: 60, in: 0 }] },
+          V2: { name: "B-roll", items: [] },
+          A1: { name: "Voice", items: [{ src: "v1_src", rec: 0, len: 60, in: 0 }] },
+          A2: { name: "Music", items: [] },
+          A3: { name: "SFX", items: [] },
+        },
+        markers: [{ rec: 0, name: "Hook", color: "BLUE", note: "Open strong" }],
+      },
+      notes: ["initial cut"],
+    });
+
+    const withDraft = buildEditPack(edit!.id);
+    expect(withDraft?.version).toBe("v1");
+    expect(withDraft?.files.timeline && existsSync(withDraft.files.timeline)).toBe(true);
+    expect(withDraft?.files.timelineWords && existsSync(withDraft.files.timelineWords)).toBe(true);
+    expect(withDraft?.timelineWordCount).toBe(2);
+
+    const tlJson = JSON.parse(readFileSync(withDraft!.files.timeline!, "utf-8")) as { version: string; durationS: number; timeline: { markers: unknown[] } };
+    expect(tlJson.version).toBe("v1");
+    expect(tlJson.durationS).toBe(2);
+    expect(tlJson.timeline.markers).toHaveLength(1);
+
+    const twJson = JSON.parse(readFileSync(withDraft!.files.timelineWords!, "utf-8")) as { wordCount: number; words: Array<{ w: string; at: number; end: number }> };
+    expect(twJson.wordCount).toBe(2);
+    expect(twJson.words.map((w) => w.w)).toEqual(["Hello", "world"]);
+
+    const remote = packContent(withDraft!, "alex") as { timeline?: { version: string }; timelineWords?: { wordCount: number } };
+    expect(remote.timeline?.version).toBe("v1");
+    expect(remote.timelineWords?.wordCount).toBe(2);
+    const onDemandWords = packContent(withDraft!, "alex", "timeline-words") as { wordCount: number } | null;
+    expect(onDemandWords?.wordCount).toBe(2);
   });
 });

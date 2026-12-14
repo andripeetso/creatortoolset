@@ -16,8 +16,9 @@ import { analyzeAudioQc, type AudioQcReport } from "./audio-qc";
 import { decodeSoundMap, gatedLufs } from "./audio-view";
 import { stretchesOf } from "../library/stretches";
 import { energyFile } from "./analyze";
+import { speechPhrases, timelineWords, type SpeechPhrase, type TimelineWord } from "./rhythm";
 import type { SourceSound } from "./sound";
-import { editDir, readDraft, readEdit, readStep, type EditMeta } from "./store";
+import { draftNames, editDir, newestDraft, readDraft, readEdit, readStep, type EditMeta } from "./store";
 
 /**
  * Edit Workspace Pack ("load by path") + local deterministic render QC (`render_check`).
@@ -42,9 +43,19 @@ export interface PackFootageEntry {
   wordCount?: number;
 }
 
+export interface PackTimelineWords {
+  editId: string;
+  version: string;
+  durationS: number;
+  wordCount: number;
+  words: TimelineWord[];
+  phrases: SpeechPhrase[];
+}
+
 export interface EditPackResult {
   editId: string;
   name: string;
+  version?: string;
   packDir: string;
   files: {
     brief: string;
@@ -53,9 +64,12 @@ export interface EditPackResult {
     progress: string;
     rejected: string;
     transcriptsDir: string;
+    timeline?: string;
+    timelineWords?: string;
   };
   clipCount: number;
   transcriptCount: number;
+  timelineWordCount?: number;
   openCommentCount: number;
   rejectedCount: number;
 }
@@ -64,23 +78,41 @@ export function packDirOf(editId: string): string {
   return path.join(editDir(editId), "pack");
 }
 
+const INLINE_TIMELINE_WORDS_LIMIT = 2500;
+
 /**
  * The pack as an answer, for a server whose disk is not the caller's (a chat's AI runs on the person's own computer and
  * cannot open the pack's folder): what its files hold, each clip with its path on one of `owner`'s own computers, or
- * with `transcript` (a clip's versionId) that clip's full transcript. Null: the pack has no transcript for that clip.
+ * with `transcript` (a clip's versionId, `"timeline"`, or `"timeline-words"`) that specific artifact. Null: not found.
  */
 export function packContent(pack: EditPackResult, owner: string, transcript?: string): Record<string, unknown> | null {
   const json = <T>(file: string) => JSON.parse(readFileSync(file, "utf-8")) as T;
   const { clips } = json<{ clips: PackFootageEntry[] }>(pack.files.footage);
   if (transcript) {
+    if (transcript === "timeline") return pack.files.timeline ? json<Record<string, unknown>>(pack.files.timeline) : null;
+    if (transcript === "timeline-words") return pack.files.timelineWords ? json<Record<string, unknown>>(pack.files.timelineWords) : null;
     const file = clips.find((clip) => clip.versionId === transcript)?.transcriptFile;
     return file ? json<Record<string, unknown>>(file) : null;
   }
   const { packDir: _dir, files, ...counts } = pack;
+  const timelineData = files.timeline ? json<Record<string, unknown>>(files.timeline) : undefined;
+  const twData = files.timelineWords ? json<PackTimelineWords>(files.timelineWords) : undefined;
+  const timelineWordsPayload = twData
+    ? twData.wordCount <= INLINE_TIMELINE_WORDS_LIMIT
+      ? twData
+      : {
+          editId: twData.editId,
+          version: twData.version,
+          durationS: twData.durationS,
+          wordCount: twData.wordCount,
+          phrases: twData.phrases,
+          note: "Full word array omitted for size; call editor_pack with transcript='timeline-words' for every word.",
+        }
+    : undefined;
   return {
     ...counts,
     onServer: true,
-    note: "This pack's folder is on the server, not on your computer: its content is in this answer. A clip's localPath is its file on the user's computer (onComputer names it); a clip with transcript: true gives its full word-level transcript when you call editor_pack again with transcript = its versionId.",
+    note: "This pack's folder is on the server, not on your computer: its content is in this answer. A clip's localPath is its file on the user's computer (onComputer names it); a clip with transcript: true gives its full word-level transcript when you call editor_pack again with transcript = its versionId (or transcript = 'timeline' / 'timeline-words').",
     brief: json(files.brief),
     footage: clips.map(({ transcriptFile, ...clip }) => {
       const held = heldOn(clip.versionId, owner);
@@ -90,6 +122,8 @@ export function packContent(pack: EditPackResult, owner: string, transcript?: st
         ...(transcriptFile ? { transcript: true } : {}),
       };
     }),
+    ...(timelineData ? { timeline: timelineData } : {}),
+    ...(timelineWordsPayload ? { timelineWords: timelineWordsPayload } : {}),
     reviewNotes: json(files.reviewNotes),
     progress: readFileSync(files.progress, "utf-8"),
     rejected: readFileSync(files.rejected, "utf-8"),
@@ -139,14 +173,17 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
   mkdirSync(transcriptsDir, { recursive: true });
 
   const db = libraryDb();
-  const activeDraft = variant ? readDraft(editId, variant) : null;
+  const activeVariant = variant || newestDraft(editId, draftNames(editId));
+  const activeDraft = activeVariant ? readDraft(editId, activeVariant) : null;
   const tl: Timeline | undefined = activeDraft?.timeline;
 
   const sourceIds = [
     ...new Set([
       ...edit.sources,
       ...(edit.song ? [edit.song] : []),
-      ...Object.keys(tl?.sources ?? {}).filter((id) => !id.startsWith("local_") && !id.startsWith("sandbox_")),
+      ...Object.entries(tl?.sources ?? {})
+        .map(([id, s]) => s.versionId || id)
+        .filter((id) => !id.startsWith("local_") && !id.startsWith("sandbox_")),
     ]),
   ];
 
@@ -301,9 +338,50 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
   }
   for (const line of rejectedLines) appendRejectedNote(editId, line);
 
+  let timelineFile: string | undefined;
+  let timelineWordsFile: string | undefined;
+  let timelineWordCount: number | undefined;
+  if (tl && activeVariant) {
+    const fps = tl.fps > 0 ? tl.fps : 30;
+    let maxFrame = 0;
+    for (const tr of Object.values(tl.tracks)) {
+      for (const item of tr?.items ?? []) {
+        const end = item.rec + item.len;
+        if (end > maxFrame) maxFrame = end;
+      }
+    }
+    const durationS = Math.round((maxFrame / fps) * 100) / 100;
+    timelineFile = path.join(dir, "timeline.json");
+    writeJsonSync(timelineFile, {
+      editId: edit.id,
+      version: activeVariant,
+      durationS,
+      timeline: tl,
+      notes: activeDraft?.notes ?? [],
+    });
+
+    const a1Keys = [...new Set((tl.tracks.A1?.items ?? []).map((item) => item.src))];
+    const spoken = Object.fromEntries(
+      a1Keys.map((key) => [key, wordsOf(db, tl.sources[key]?.versionId || key) ?? []]),
+    );
+    const projected = timelineWords(tl, spoken);
+    const phrases = speechPhrases(projected, durationS);
+    timelineWordCount = projected.length;
+    timelineWordsFile = path.join(dir, "timeline-words.json");
+    writeJsonSync(timelineWordsFile, {
+      editId: edit.id,
+      version: activeVariant,
+      durationS,
+      wordCount: projected.length,
+      words: projected,
+      phrases,
+    } satisfies PackTimelineWords);
+  }
+
   return {
     editId: edit.id,
     name: edit.name,
+    ...(tl && activeVariant ? { version: activeVariant } : {}),
     packDir: dir,
     files: {
       brief: briefFile,
@@ -312,9 +390,12 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
       progress: progressFile,
       rejected: rejectedFile,
       transcriptsDir,
+      ...(timelineFile ? { timeline: timelineFile } : {}),
+      ...(timelineWordsFile ? { timelineWords: timelineWordsFile } : {}),
     },
     clipCount: footage.length,
     transcriptCount,
+    ...(timelineWordCount !== undefined ? { timelineWordCount } : {}),
     openCommentCount,
     rejectedCount: rejectedLines.length,
   };

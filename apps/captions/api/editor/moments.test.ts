@@ -123,6 +123,45 @@ describe("short videos from a long recording: the AI's moments, checked", () => 
     // the length asked for moves the range: a 5 s sentence fits "about 6 seconds", the 41 s story does not
     expect(momentMap(raw, sentences, 10, 6).plans.map((p) => p.title)).toEqual(["One sentence"]);
   });
+
+  it("supports multi-source assembled timelines via timelineSentencesFromWords, timelineMomentsMap, and allowCrossSource", async () => {
+    const { timelineMomentsMap, timelineSentencesFromWords } = await import("./moments");
+    // Cross-source range 29-33 is accepted when allowCrossSource is explicitly enabled
+    const cross = momentMap([{ first: 29, last: 33, title: "Bridge", score: 0.9 }], sentences, 5, 0, { allowCrossSource: true });
+    expect(cross.plans).toHaveLength(1);
+    expect(cross.plans[0]!.title).toBe("Bridge");
+
+    // Projected multi-source timeline words become unified sentences and map to branch-ready { start_s, end_s } ranges
+    const projectedWords = [
+      { w: "First", at: 0.0, end: 0.5 },
+      { w: "beat.", at: 0.5, end: 8.0 },
+      { w: "Second", at: 8.2, end: 8.7 },
+      { w: "punchline!", at: 8.7, end: 18.5 },
+      { w: "Closing", at: 20.0, end: 20.6 },
+      { w: "thought.", at: 20.6, end: 26.0 },
+    ];
+    const tlSentences = timelineSentencesFromWords(projectedWords);
+    expect(tlSentences).toHaveLength(3);
+    expect(tlSentences.map((s) => [s.n, s.src, s.s, s.e, s.text])).toEqual([
+      [1, "timeline", 0, 8, "First beat."],
+      [2, "timeline", 8.2, 18.5, "Second punchline!"],
+      [3, "timeline", 20, 26, "Closing thought."],
+    ]);
+
+    const mapped = timelineMomentsMap([{ first: 1, last: 2, title: "Opening hook", score: 0.92 }], tlSentences, 5, 20);
+    expect(mapped.moments).toEqual([
+      {
+        first: 1,
+        last: 2,
+        title: "Opening hook",
+        score: 0.92,
+        start_s: 0,
+        end_s: 18.5,
+        duration_s: 18.5,
+        text: "First beat. Second punchline!",
+      },
+    ]);
+  });
 });
 
 describe("short videos from a long recording: the step", () => {

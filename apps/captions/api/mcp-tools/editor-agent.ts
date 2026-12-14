@@ -910,6 +910,55 @@ export const editorAgentTools: ToolModule = {
       },
     },
     {
+      name: "timeline_branch",
+      description:
+        "Atomically branch one or more ordered time ranges (contiguous, non-contiguous, or reordered — e.g. a cold-open hook followed by the main beat) from a parent timeline into a new draft version (default next s1..s99) or standalone edit (target_edit: 'new' or an edit id). Slices and re-times all selected V1..V9 and A1..A9 tracks, markers, and speaker spans to start at 0 while preserving raw uncropped library sources, trims, transforms, speed, EDJ v2 keyframes, fades, and gains. Defaults to render: false so you can branch multiple shorts, refine hooks/captions/framing, and render when ready.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version: { type: "string", description: "Source draft version to branch from (default: newest draft or v1)" },
+          ranges: {
+            type: "array",
+            description: "Ordered list of { start_s, end_s } ranges in parent timeline seconds (non-contiguous and reordered allowed)",
+            items: {
+              type: "object",
+              properties: {
+                start_s: { type: "number" },
+                end_s: { type: "number" },
+              },
+              required: ["start_s", "end_s"],
+            },
+          },
+          width: { type: "integer", description: "Optional output width in pixels (e.g. 1080 for 9:16 vertical short)" },
+          height: { type: "integer", description: "Optional output height in pixels (e.g. 1920 for 9:16 vertical short)" },
+          fps: { type: "number", description: "Optional output frame rate (defaults to parent timeline fps)" },
+          reframe: {
+            type: "string",
+            enum: ["keep", "cover"],
+            description: "Framing mode: 'keep' preserves existing clip transforms/keys; 'cover' reframes video tracks to fill the new aspect ratio (default: 'cover' if aspect ratio changes, else 'keep')",
+          },
+          tracks: {
+            type: "array",
+            items: str,
+            description: "Optional subset of tracks to carry into the branch (e.g. ['V1','V2','A1','A2']); defaults to all tracks",
+          },
+          target_edit: {
+            type: "string",
+            description: "Optional destination edit id, or 'new' to create a standalone direct-mode edit in the same workspace/project (defaults to same edit)",
+          },
+          target_version: {
+            type: "string",
+            description: "Optional destination draft name (v1..v99, m1..m99, s1..s99); defaults to next unused s1..s99 (or v1 when target_edit='new')",
+          },
+          title: { type: "string", description: "Optional title for the branched timeline (and new edit when target_edit='new')" },
+          render: { type: "boolean", description: "Default false (stage branch without rendering); pass true to render immediately" },
+          stage: { type: "boolean", description: "Default false; pass true with render: true to run round-1 AI critique/self-fix before filing" },
+        },
+        required: ["edit", "ranges"],
+      },
+    },
+    {
       name: "timeline_map_emit",
       description: "Emit a lightweight symbolic ClosedManifest for a closed-rendered draft (and its Review map) for instant Review playback and on-demand materialization.",
       inputSchema: {
@@ -942,13 +991,13 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_pack",
       description:
-        "Materialize an inspectable Edit Workspace Pack on disk (<editDir>/pack/) containing brief.json, footage.json (real local paths, probes, LUFS, shot breakdowns), full word-level transcripts/*.json (untruncated), review-notes.json, progress.md, and rejected.md. Use this to work directly with local tools/scripts at zero context bloat. Where the app's server is not on the user's computer, the pack's folder is not yours to open, so the answer holds its content instead: brief, footage (each clip's localPath is its file on the user's computer, onComputer names that computer), reviewNotes, progress and rejected; transcript = a clip's versionId answers that clip's full word-level transcript.",
+        "Materialize an inspectable Edit Workspace Pack on disk (<editDir>/pack/) containing brief.json, footage.json (real local paths, probes, LUFS, shot breakdowns), full word-level transcripts/*.json (untruncated), timeline.json (full multi-track EDJ timeline + markers + notes for the active/requested draft), timeline-words.json (assembled cut word timings projected through all cuts + spoken phrases), review-notes.json, progress.md, and rejected.md. Use this to work directly with local tools/scripts at zero context bloat. Where the app's server is not on the user's computer, the answer holds its content directly; pass transcript = a clip's versionId, 'timeline', or 'timeline-words' for on-demand full JSON.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
-          version: { type: "string", description: "Optional version name (e.g. v1) to include its timeline sources." },
-          transcript: { type: "string", description: "Where the answer holds the pack's content: a clip's versionId, to get that clip's full word-level transcript." },
+          version: { type: "string", description: "Optional version name (e.g. v1, s1); defaults to the newest draft when omitted." },
+          transcript: { type: "string", description: "Where the answer holds the pack's content: a clip's versionId, 'timeline', or 'timeline-words'." },
         },
         required: ["edit"],
       },
@@ -1821,6 +1870,27 @@ export const editorAgentTools: ToolModule = {
       return formatIntentResult(ctx, a, draft, made, ["sectionsMoved", "durationS"]);
     },
 
+    timeline_branch: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      if (!Array.isArray(a.ranges) || !a.ranges.length) {
+        throw new ToolError("Give ranges: a non-empty array of { start_s, end_s } objects.");
+      }
+      const payload: Record<string, unknown> = { ranges: a.ranges };
+      if (typeof a.version === "string" && a.version.trim()) payload.version = a.version.trim();
+      else if (typeof a.draft === "string" && a.draft.trim()) payload.version = a.draft.trim();
+      if (typeof a.width === "number" && Number.isFinite(a.width)) payload.width = a.width;
+      if (typeof a.height === "number" && Number.isFinite(a.height)) payload.height = a.height;
+      if (typeof a.fps === "number" && Number.isFinite(a.fps)) payload.fps = a.fps;
+      if (typeof a.reframe === "string" && a.reframe.trim()) payload.reframe = a.reframe.trim();
+      if (Array.isArray(a.tracks)) payload.tracks = a.tracks;
+      if (typeof a.target_edit === "string" && a.target_edit.trim()) payload.target_edit = a.target_edit.trim();
+      if (typeof a.target_version === "string" && a.target_version.trim()) payload.target_version = a.target_version.trim();
+      if (typeof a.title === "string" && a.title.trim()) payload.title = a.title.trim();
+      if (a.render === true) payload.render = true;
+      if (a.stage === true) payload.stage = true;
+      return ctx.json<Args>(`${path}/branch`, "POST", payload);
+    },
+
     timeline_map_emit: async (a, ctx) => {
       const path = pathOf(a.edit);
       const draft = versionOf(a.version ?? a.draft);
@@ -1922,6 +1992,7 @@ export const editorAgentTools: ToolModule = {
     timeline_reframe: "Reframing the timeline",
     timeline_audio_mix: "Mixing timeline audio",
     timeline_arrange: "Arranging timeline sections",
+    timeline_branch: "Branching the timeline",
     timeline_map_emit: "Writing symbolic timeline map",
   },
   // a change that started work: its card opens the edit, and the chat resumes when the work ends (assistant.ts workEnded)
@@ -1944,7 +2015,8 @@ export const editorAgentTools: ToolModule = {
         name === "timeline_compose" ||
         name === "timeline_reframe" ||
         name === "timeline_audio_mix" ||
-        name === "timeline_arrange") &&
+        name === "timeline_arrange" ||
+        name === "timeline_branch") &&
       r.draft &&
       r.staged !== true
     ) {
@@ -1958,7 +2030,9 @@ export const editorAgentTools: ToolModule = {
               ? "Rendering the mixed timeline"
               : name === "timeline_arrange"
                 ? "Rendering the rearranged timeline"
-                : "Making the next version from the timeline edits";
+                : name === "timeline_branch"
+                  ? "Rendering the branched timeline"
+                  : "Making the next version from the timeline edits";
       // a cut's card ends when its version is filed, fails or stops (ended.ts), so it names the version it makes
       return {
         card: { ...card("cut", detail), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
