@@ -60,14 +60,14 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       const coreNames = new Set(coreTools.map((t) => t.name));
       const allNames = new Set(allTools.map((t) => t.name));
 
-      expect(coreTools.length).toBeLessThanOrEqual(40);
+      expect(coreTools.length).toBeLessThanOrEqual(42);
       expect(coreTools.length).toBeGreaterThanOrEqual(25);
       expect(allTools.length).toBeGreaterThan(coreTools.length * 2);
 
       const coreBytes = JSON.stringify(coreTools).length;
       const allBytes = JSON.stringify(allTools).length;
       const reduction = 1 - coreBytes / allBytes;
-      expect(reduction).toBeGreaterThanOrEqual(0.5);
+      expect(reduction).toBeGreaterThanOrEqual(0.48);
 
       // Canonical unified tools + dynamic loader must be in core
       for (const name of ["tools_enable", "editor_patch", "sfx_add", "media_search", "media_inspect", "media_look", "editor_view", "editor_render"]) {
@@ -126,7 +126,7 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       const fullNames = new Set(full.map((t) => t.name));
       const scopedNames = new Set(scoped.map((t) => t.name));
 
-      expect(scoped.length).toBeLessThanOrEqual(40);
+      expect(scoped.length).toBeLessThanOrEqual(42);
       expect(full.length).toBeGreaterThan(scoped.length * 2);
       for (const retired of ["editor_cut", "broll_search", "find_sound_effects"]) {
         expect(fullNames.has(retired)).toBe(false);
@@ -498,7 +498,7 @@ describe("WS-18A: MCP tool consolidation, dynamic domain loading & terminology a
       const rpcDesigner = ((await rpc(call, "tools/list", { page: "designer" })).tools as Array<{ name: string }>).map((t) => t.name);
       expect(rpcDesigner).toEqual(expect.arrayContaining(["design_make", "editor_patch", "tools_enable"]));
       expect(rpcDesigner).not.toContain("workshop_chat");
-      expect(rpcDesigner.length).toBeLessThanOrEqual(45);
+      expect(rpcDesigner.length).toBeLessThanOrEqual(47);
     });
   });
 

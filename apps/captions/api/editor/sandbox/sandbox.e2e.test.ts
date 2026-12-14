@@ -600,7 +600,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
   });
 
   it("E2E-9: invalid variant names, unmounted foreign symbol src/bakedAssetRef, and MCP viewOnly users are rejected/sanitized", async () => {
-    for (const badVariant of ["hero", "v10", "../x"]) {
+    for (const badVariant of ["hero", "v0", "v100", "../x"]) {
       await expect(
         runRenderSandbox({
           actor: "maker",
