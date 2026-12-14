@@ -87,7 +87,7 @@ const VALID_VARIANT = /^([vms][1-9]\d?)$/;
 function sanitizeVariant(raw?: string): string {
   const v = (raw ?? "v1").trim();
   if (!VALID_VARIANT.test(v)) {
-    throw new Error(`Invalid variant name "${v}". Use v1–v9 or m1–m99.`);
+    throw new Error(`Invalid variant name "${v}". Use v1–v99, m1–m99, or s1–s99.`);
   }
   return v;
 }

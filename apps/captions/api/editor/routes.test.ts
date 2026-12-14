@@ -109,9 +109,9 @@ describe.skipIf(rootReplaced)("AI Editor: edits and who sees them", () => {
   });
 
   it("makes an edit with clamped settings and lists it for its creator only", async () => {
-    const { id } = await json<{ id: string }>(create("maker", ["ver_a1", "ver_a2"], { versions: 9, targetS: -5 }));
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1", "ver_a2"], { versions: 25, targetS: -5 }));
     const e = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
-    expect(e).toMatchObject({ name: "Hook test", sources: ["ver_a1", "ver_a2"], versions: 5, targetS: 0, workspaceId: "maker", jobs: [] });
+    expect(e).toMatchObject({ name: "Hook test", sources: ["ver_a1", "ver_a2"], versions: 20, targetS: 0, workspaceId: "maker", jobs: [] });
 
     const names = async (user: string) => (await json<EditSummary[]>(call(user, "GET", "/api/editor"))).map((s) => s.createdBy).sort();
     expect(await names("maker")).toEqual(["maker"]);

@@ -64,7 +64,7 @@ export { EDIT_FORMATS, EDIT_MODES, defaultPolicyFor, inferEditPolicy, mergeEditP
 export const EDIT_STEPS = ["analyze", "script", "draft", "broll", "cards"] as const;
 export type EditStep = (typeof EDIT_STEPS)[number];
 
-export const MAX_VERSIONS = 5;
+export const MAX_VERSIONS = 20;
 
 /**
  * A cut's name (owner, 2026-11-20): each round of an edit is the next draft (its Review version number, as every
@@ -85,7 +85,7 @@ export interface EditBrief {
   brief: string;
   /** optional script text the takes were read from */
   script: string;
-  /** how many versions to cut, 1-5 */
+  /** how many versions to cut, 1-20 */
   versions: number;
   /** target length in seconds, 0 = none (with `moments`: about how long each one is) */
   targetS: number;

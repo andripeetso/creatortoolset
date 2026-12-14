@@ -105,7 +105,7 @@ export interface EditingStyle {
   name: string;
   /** how it should be cut, in the person's own words */
   notes: string;
-  /** 1-5 */
+  /** 1-20 */
   versions: number;
   /** target length in seconds, 0 = none */
   targetS: number;

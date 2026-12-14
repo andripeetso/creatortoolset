@@ -46,8 +46,8 @@ const answerWith = (o: object) => (ai.reply = `Here it is: ${JSON.stringify(o)}`
 
 describe("parseProposal", () => {
   it("keeps every setting inside what a style takes, and refuses an answer that saw nothing", () => {
-    const p = parseProposal(`{"name": "${"x".repeat(200)}", "seen": "Fast cuts.", "pace": "frantic", "punch": 1.27, "versions": 9, "target_s": -4, "notes": "Cut on every breath", "cards": "Bold yellow words"}`);
-    expect(p.style).toMatchObject({ pace: "tight", punch: 1.3, versions: 5, targetS: 0, notes: "Cut on every breath" });
+    const p = parseProposal(`{"name": "${"x".repeat(200)}", "seen": "Fast cuts.", "pace": "frantic", "punch": 1.27, "versions": 25, "target_s": -4, "notes": "Cut on every breath", "cards": "Bold yellow words"}`);
+    expect(p.style).toMatchObject({ pace: "tight", punch: 1.3, versions: 20, targetS: 0, notes: "Cut on every breath" });
     expect(p.style.name.length).toBe(60);
     expect(p.cards).toBe("Bold yellow words");
     expect(parseProposal(`{"seen": "Calm."}`).style).toMatchObject({ name: "Proposed style", pace: "tight", punch: 1.15, versions: 1 });

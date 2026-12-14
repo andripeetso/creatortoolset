@@ -136,7 +136,7 @@ describe.skipIf(rootReplaced)("making, changing and picking a style by asking", 
     expect(await styleOf(id)).toMatchObject({ name: "Tiny fast", notes: "Cut it fast with no pauses, and keep the bloopers in", versions: 3, targetS: 30, pace: "natural", punch: 1.3 });
 
     // a change, by id or by name: only what is sent moves; a number is kept as the route keeps it
-    expect((await tool(t.token, "editor_style_save", { id, versions: 9, pace: "tight" })).value).toMatchObject({ id, versions: 5, pace: "tight", target_s: 30 });
+    expect((await tool(t.token, "editor_style_save", { id, versions: 25, pace: "tight" })).value).toMatchObject({ id, versions: 20, pace: "tight", target_s: 30 });
     expect((await tool(t.token, "editor_style_save", { id: "tiny FAST", name: "Tiny faster" })).value).toMatchObject({ id, name: "Tiny faster" });
     // the working size: all offered aspect ratios, or the footage's own
     for (const [key, expected] of [
@@ -176,7 +176,7 @@ describe.skipIf(rootReplaced)("making, changing and picking a style by asking", 
     const listed = await tool(t.token, "editor_style_use");
     expect(listed.value).toEqual({
       styles: [
-        { id, name: "Tiny faster", versions: 5, target_s: 30, pace: "tight", punch: 1.3, size: "footage", has_notes: true, has_playbook: false },
+        { id, name: "Tiny faster", versions: 20, target_s: 30, pace: "tight", punch: 1.3, size: "footage", has_notes: true, has_playbook: false },
         { id: copied.id, name: "Like Tiny source", versions: 4, target_s: 20, pace: "tight", punch: 1.15, size: "footage", has_notes: false, has_playbook: false },
       ],
       link: SHEET,
@@ -186,8 +186,8 @@ describe.skipIf(rootReplaced)("making, changing and picking a style by asking", 
     // on an edit that has not run: made without starting, the style put on, then run
     const edit = (await tool(t.token, "editor_create", { sources: ["ver_a"], name: "Tiny styled", start: false })).value.id as string;
     expect((await editOf(edit)).style).toBeUndefined();
-    expect((await tool(t.token, "editor_style_use", { edit, style: "tiny faster" })).value).toEqual({ id: edit, name: "Tiny styled", versions: 5, target_s: 30, style: "Tiny faster", link: `http://localhost/editor/${edit}` });
-    expect(await editOf(edit)).toMatchObject({ versions: 5, targetS: 30, style: { id, name: "Tiny faster", notes: "Cut it fast with no pauses, and keep the bloopers in", pace: "tight" } });
+    expect((await tool(t.token, "editor_style_use", { edit, style: "tiny faster" })).value).toEqual({ id: edit, name: "Tiny styled", versions: 20, target_s: 30, style: "Tiny faster", link: `http://localhost/editor/${edit}` });
+    expect(await editOf(edit)).toMatchObject({ versions: 20, targetS: 30, style: { id, name: "Tiny faster", notes: "Cut it fast with no pauses, and keep the bloopers in", pace: "tight" } });
     expect(await tool(t.token, "editor_style_use", { edit })).toMatchObject({ error: true, text: "Give style: a style's id or name, or none to take the edit's style off." });
     expect((await editOf(edit)).style?.id).toBe(id);
     expect(await tool(t.token, "editor_style_use", { style: id })).toMatchObject({ error: true, text: "Give the edit's id: editor_list lists them." });

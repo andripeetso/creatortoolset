@@ -2260,7 +2260,7 @@ export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedV
   await saveDraft(edit.id, variant, {
     timeline,
     notes: saved.notes,
-    due: saved.round ?? 1,
+    ...(edit.mode === "agent" ? {} : { due: saved.round ?? 1 }),
     symbolic: {
       generator: "plan_render",
       materialized: false,

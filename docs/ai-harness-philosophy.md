@@ -68,6 +68,7 @@ Creator Toolset runs in two deployments: **This Mac** (local single-user / deskt
 - **Same creative capabilities everywhere:** Every editing, framing, audio-mixing, branching, inspection, and delivery capability (`timeline_compose`, `editor_patch`, `timeline_branch`, `editor_look`, `editor_pack`, `render_check({ edit, version })`, `editor_delivery`, `captions_export`) works identically on both Mac and Team Server.
 - **No silent degradation on Team Server:** When raw host paths are disallowed on a multi-user server (`CT_SERVER=server`), tools must still provide full server-side equivalents operating on edit IDs / draft versions (`editor_pack` returns inline JSON/transcripts, `render_check({ edit, version })` inspects the server-rendered draft preview, `editor_look` returns rendered frames and contact sheets).
 - **Preserve the multi-tenant boundary:** Only raw host filesystem paths (`path` arguments outside the edit/library store) are restricted to `This Mac`; never gate edit-scoped or library-scoped instruments behind `serverKind() === "mac"`.
+- **Equal wings across all Mac/server provider relays:** Every runnable provider driver in `apps/mac/Sources/CreatorToolsetMac/ClaudeRequest.swift` (Claude, Codex, Gemini, Grok, and ACP drivers including Antigravity, Cursor, OpenCode, and Pi) connects to the same Creator Toolset MCP surface without provider-specific tool ceilings or forced workflow prompts.
 
 ## Pre-Ship Checklist for AI & Harness Changes
 

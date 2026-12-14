@@ -315,12 +315,12 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
 
   it("editor_update changes what the edit was asked for and answers with what the route kept", async () => {
     const id = await edit("Tiny update");
-    const first = (await tool(anaKey, "editor_update", { edit: id, name: "Tiny tumbles, take two", brief: "Warm and quick", script: "We roll. Join us.", versions: 9, target_s: 30, broll_folder: "col_a" })).value;
-    expect(first).toEqual({ id, name: "Tiny tumbles, take two", changed: ["name", "brief", "script", "versions", "target_s", "broll_folder"], versions: 5, target_s: 30, broll_folder: "col_a", link: `http://localhost/editor/${id}` });
-    expect(await editOf(id)).toMatchObject({ name: "Tiny tumbles, take two", brief: "Warm and quick", script: "We roll. Join us.", versions: 5, targetS: 30, brollCollectionId: "col_a" });
+    const first = (await tool(anaKey, "editor_update", { edit: id, name: "Tiny tumbles, take two", brief: "Warm and quick", script: "We roll. Join us.", versions: 25, target_s: 30, broll_folder: "col_a" })).value;
+    expect(first).toEqual({ id, name: "Tiny tumbles, take two", changed: ["name", "brief", "script", "versions", "target_s", "broll_folder"], versions: 20, target_s: 30, broll_folder: "col_a", link: `http://localhost/editor/${id}` });
+    expect(await editOf(id)).toMatchObject({ name: "Tiny tumbles, take two", brief: "Warm and quick", script: "We roll. Join us.", versions: 20, targetS: 30, brollCollectionId: "col_a" });
 
     // the same again, and a name that can't be used: nothing changed, and it says so
-    expect((await tool(anaKey, "editor_update", { edit: id, versions: 5, name: " " })).value).toMatchObject({ name: "Tiny tumbles, take two", changed: [], note: "Nothing changed: it was so already, or the value could not be used (a name can't be empty)." });
+    expect((await tool(anaKey, "editor_update", { edit: id, versions: 20, name: " " })).value).toMatchObject({ name: "Tiny tumbles, take two", changed: [], note: "Nothing changed: it was so already, or the value could not be used (a name can't be empty)." });
     expect((await tool(anaKey, "editor_update", { edit: id, broll_folder: "none" })).value).toMatchObject({ changed: ["broll_folder"], broll_folder: "none" });
     expect((await editOf(id)).brollCollectionId).toBeNull();
     // a folder that is someone else's, and a call that changes nothing

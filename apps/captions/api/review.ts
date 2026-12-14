@@ -2769,7 +2769,7 @@ export function isScreenEvents(x: unknown): boolean {
 
 // ---------- Caption Studio ----------
 
-const opening = new Map<string, Promise<string>>();
+const opening = new Map<string, Promise<{ projectId: string; seeded?: boolean }>>();
 
 /** Open a version in Caption Studio: its linked project, or a new one on the
  *  same file. Waits for the editing proxy, so the editor opens ready. */
@@ -2787,7 +2787,29 @@ reviewApp.post("/assets/:id/v/:n/captions", async (c) => {
   if (!job) {
     job = (async () => {
       const link = version.captions;
-      if (link && (await clipReadyToEdit(link.projectId, link.clipId, user))) return link.projectId;
+      if (link && (await clipReadyToEdit(link.projectId, link.clipId, user))) return { projectId: link.projectId };
+      let initialData: { words: unknown[]; originalWords: unknown[]; cues: unknown[] } | undefined;
+      if (version.draft) {
+        try {
+          const [{ readDraft }, { timelineSpeechInfo }, { cuesFromTimelineWords }] = await Promise.all([
+            import("./editor/store"),
+            import("./editor/pack"),
+            import("./editor/captions"),
+          ]);
+          const draft = readDraft(version.draft.edit, version.draft.name);
+          if (draft?.timeline) {
+            const { words } = timelineSpeechInfo(draft.timeline);
+            if (words.length) {
+              const built = cuesFromTimelineWords(words);
+              if (built.cues.length) {
+                initialData = built;
+              }
+            }
+          }
+        } catch {
+          // Best-effort zero-retranscription seeding: fall back cleanly to normal project creation.
+        }
+      }
       const created = await createProjectFromFile({
         owner: user.username,
         // the file's own name (the video's may be an older version's)
@@ -2797,14 +2819,15 @@ reviewApp.post("/assets/:id/v/:n/captions", async (c) => {
         duration: version.duration,
         // the video's workspace (a filed one is in its folder's), not the window's
         workspace: (await folderWorkspace(v.meta.projectId)) ?? v.meta.workspace,
+        ...(initialData ? { initialData } : {}),
       });
       await setVersion(id, n, { captions: created });
-      return created.projectId;
+      return { projectId: created.projectId, ...(initialData ? { seeded: true } : {}) };
     })().finally(() => opening.delete(key));
     opening.set(key, job);
   }
   try {
-    return c.json({ projectId: await job });
+    return c.json(await job);
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
   }

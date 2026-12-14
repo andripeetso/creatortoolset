@@ -133,7 +133,7 @@ export const editorTools: ToolModule = {
           name: { ...str, description: "Edit name." },
           brief: { ...str, description: "Editorial brief." },
           script: { ...str, description: "Script text." },
-          versions: { type: "integer", description: "Version count (1-5)." },
+          versions: { type: "integer", description: "Version count (1-20)." },
           target_s: { type: "integer", description: "Target length in seconds (0 = natural length)." },
           broll_folder: { ...str, description: 'Media Library folder id, or "none".' },
           animation_style: { ...str, description: 'Animation style id or name, or "none".' },
@@ -154,7 +154,7 @@ export const editorTools: ToolModule = {
           },
           remove_steps: { type: "array", items: str, description: "Remove specific post-processing step ids without clearing others." },
           render: { type: "boolean", description: "Set false to stage steps/animation_style without rendering yet; call editor_render when ready." },
-          add_sources: { type: "array", items: str, description: "Additional Media Library version_ids (up to 50 total)." },
+          add_sources: { type: "array", items: str, description: "Additional Media Library version_ids (up to 500 total)." },
         },
         required: ["edit"],
       },
@@ -170,7 +170,7 @@ export const editorTools: ToolModule = {
     {
       name: "editor_timeline",
       description:
-        "Make an edit with a timeline right away (no AI cut): sources (optional library version_ids, up to 50) are laid end to end on v1, ready to open and edit on the timeline. Leave sources out for an empty timeline. shape = the frame: wide (16:9, 1920×1080: YouTube, documentaries), tall (9:16) or square; left out, the first picture's own shape, and tall when the sources are sound only.",
+        "Make an edit with a timeline right away (no AI cut): sources (optional library version_ids, up to 500) are laid end to end on v1, ready to open and edit on the timeline. Leave sources out for an empty timeline. shape = the frame: wide (16:9, 1920×1080: YouTube, documentaries), tall (9:16) or square; left out, the first picture's own shape, and tall when the sources are sound only.",
       inputSchema: { type: "object", properties: { name: str, sources: { type: "array", items: str }, shape: { type: "string", enum: ["wide", "tall", "square"] } } },
     },
     // editing styles: make or change one, put one on an edit (editor-styles.ts)

@@ -491,7 +491,7 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
   await saveDraft(edit.id, version.name, {
     timeline,
     notes,
-    due: 1,
+    ...(edit.mode === "agent" ? {} : { due: 1 }),
     ...(prevSymbolic?.pendingRevision
       ? {
           symbolic: {

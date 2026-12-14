@@ -120,9 +120,9 @@ describe.skipIf(rootReplaced)("Editing styles: the person's own list", () => {
     const s = await made("maker", { name: "  Fast and warm  " });
     expect(s).toMatchObject({ name: "Fast and warm", notes: "", versions: 1, targetS: 0, pace: "tight", punch: 1.15, grade: null, brollCollectionId: null, steps: null });
     const put = (user: string, body: object) => call(user, "PUT", `/api/editor/styles/${s.id}`, body);
-    const changed = await json<EditingStyle>(put("maker", { notes: "Short lines. No intro.", versions: 9, targetS: 44.6, pace: "natural", punch: 1.24, grade: "warm", brollCollectionId: "col_a" }));
+    const changed = await json<EditingStyle>(put("maker", { notes: "Short lines. No intro.", versions: 25, targetS: 44.6, pace: "natural", punch: 1.24, grade: "warm", brollCollectionId: "col_a" }));
     // versions and seconds are kept in range, and a punch-in is the nearest of the three a style has
-    expect(changed).toMatchObject({ name: "Fast and warm", notes: "Short lines. No intro.", versions: 5, targetS: 45, pace: "natural", punch: 1.3, grade: "warm", brollCollectionId: "col_a" });
+    expect(changed).toMatchObject({ name: "Fast and warm", notes: "Short lines. No intro.", versions: 20, targetS: 45, pace: "natural", punch: 1.3, grade: "warm", brollCollectionId: "col_a" });
     expect((await styles("maker")).styles).toEqual([changed]);
 
     expect((await styles("other")).styles).toEqual([]);

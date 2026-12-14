@@ -984,6 +984,95 @@ describe("plug-in data and edit references", () => {
       mountPlugins(new Hono(), []);
     }
   });
+
+  it.skipIf(!hasFfmpeg)("seeds Caption Studio directly from linked Editor draft timeline words without retranscribing", async () => {
+    const { createEdit, saveDraft } = await import("./editor/store");
+    const { libraryDb } = await import("./library/db");
+    const { projectsApp } = await import("./projects");
+
+    const libId = "lib_seed_1";
+    const db = libraryDb();
+    const now = Date.now();
+    db.prepare(
+      "INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES (?, 'owner', 'Clips', 'local', '{}', ?)",
+    ).run(libId, now);
+    db.prepare(
+      "INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at) VALUES (?, ?, 'video', 'Intro Take', 'owner', ?, NULL)",
+    ).run("asset_seed_1", libId, now);
+    db.prepare(
+      "INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, 'seed.mp4', 1000, 'seedsha', 'ready', 'owner', ?)",
+    ).run("ver_seed_1", "asset_seed_1", now);
+    const words = [
+      { start: 0.1, end: 0.4, text: "Hello" },
+      { start: 0.45, end: 0.8, text: "world" },
+      { start: 0.85, end: 1.1, text: "from" },
+      { start: 1.15, end: 1.6, text: "editor" },
+    ];
+    db.prepare(
+      "INSERT OR REPLACE INTO transcripts (version_id, provider, language, text, segments, words, created_at) VALUES (?, 'local', 'en', 'Hello world from editor', ?, ?, ?)",
+    ).run(
+      "ver_seed_1",
+      JSON.stringify([{ start: 0, end: 2, text: "Hello world from editor", words }]),
+      JSON.stringify(words),
+      now,
+    );
+
+    const edit = await createEdit("owner", { name: "Seeded Cut", sources: ["ver_seed_1"], workspaceId: "owner" });
+    expect(edit).not.toBeNull();
+    await saveDraft(edit!.id, "v1", {
+      notes: [],
+      timeline: {
+        name: "Seeded Cut",
+        fps: 25,
+        width: 160,
+        height: 90,
+        sources: { ver_seed_1: { versionId: "ver_seed_1", name: "Intro Take", file: "seed.mp4", fps: 25, dur: 50, w: 160, h: 90, tc: 0 } },
+        tracks: {
+          V1: { name: "V1", items: [{ src: "ver_seed_1", in: 0, len: 50, rec: 0 }] },
+          V2: { name: "V2", items: [] },
+          A1: { name: "A1", items: [{ src: "ver_seed_1", in: 0, len: 50, rec: 0 }] },
+          A2: { name: "A2", items: [] },
+          A3: { name: "A3", items: [] },
+        },
+        markers: [],
+      },
+    });
+
+    const mp4 = path.join(dataDir, "seeded-render.mp4");
+    expect(h264(mp4).status).toBe(0);
+    const added = await addVersion(
+      undefined,
+      {
+        owner: "owner",
+        name: "Seeded Cut.mp4",
+        mime: "video/mp4",
+        bytes: statSync(mp4).size,
+        draft: { edit: edit!.id, name: "v1" },
+      },
+      async (dest) => {
+        writeFileSync(dest, readFileSync(mp4));
+      },
+    );
+    expect(added).not.toBeNull();
+
+    const res = await app.request(`/assets/${added!.meta.id}/v/${added!.n}/captions`, { method: "POST" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { projectId: string; seeded?: boolean };
+    expect(body.projectId).toBeTruthy();
+    expect(body.seeded).toBe(true);
+
+    const projApp = new Hono<{ Variables: AuthVars }>();
+    projApp.use("*", async (c, next) => {
+      c.set("user", { username: "owner", role: "user", cloud: false, off: [] });
+      await next();
+    });
+    projApp.route("/", projectsApp);
+    const projRes = await projApp.request(`/${body.projectId}`);
+    expect(projRes.status).toBe(200);
+    const proj = (await projRes.json()) as { clips: Array<{ words?: Array<{ text: string }>; cues?: Array<{ words: Array<{ text: string }> }> }> };
+    expect(proj.clips[0]?.words?.map((w) => w.text)).toEqual(["Hello", "world", "from", "editor"]);
+    expect(proj.clips[0]?.cues?.length).toBeGreaterThan(0);
+  });
 });
 
 
