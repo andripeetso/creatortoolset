@@ -1113,7 +1113,11 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
     if (!cleared.removed) return;
     const timeline = introAgain(draft.timeline, cleared.timeline);
     const ai = `${AI_NOTE} (B-roll)`;
-    await saveDraft(edit.id, variant, { timeline, notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE) && n !== ai)], due: 1 });
+    await saveDraft(edit.id, variant, {
+      timeline,
+      notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE) && n !== ai)],
+      ...(edit.mode === "agent" ? {} : { due: 1 }),
+    });
   };
   // Policy "none" (e.g. POV vlog, podcast, screen demo, visualizer, slideshow): skip B-roll completely
   if (!cover && policy.brollPolicy === "none") {
@@ -1177,5 +1181,9 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   if (cover && !placed.timeline.tracks.V2.items.length) throw new NeedsKey(NO_COVER_IN_FOLDER);
   // a new cut the AI made: looked at again before Review (critique.ts), an earlier look's verdict gone with the old cut
   const ai = `${AI_NOTE} (B-roll)`;
-  await saveDraft(edit.id, variant, { timeline, notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE) && n !== ai), ...notes, ai], due: 1 });
+  await saveDraft(edit.id, variant, {
+    timeline,
+    notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE) && n !== ai), ...notes, ai],
+    ...(edit.mode === "agent" ? {} : { due: 1 }),
+  });
 }

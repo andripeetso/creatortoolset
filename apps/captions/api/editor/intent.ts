@@ -13,16 +13,18 @@ import type { FramingMode } from "../../contracts/editor-policy";
 import { duckKeyframes, isSpeechTrack, speechSpansOf, type KeyedItem } from "./bed";
 import { clampFades } from "./edits";
 import { fitted, frameForMode, panLimit, pathIn, tiltFor, tiltLimit } from "./framing";
+import type { TimelineWord } from "./rhythm";
 import { looksLikeMusicClip, looksLikeSfxOnMusicTrack, SFX_ANTISTACK_SAME_S, SFX_TRACKS, type SfxTrackId } from "./sfx";
 
 export const FRAMING_MODES = ["fill", "fit", "blur_bg", "letterbox"] as const;
 
-export const AUDIO_MIX_PRESETS = ["voice_first", "cinematic", "subtle", "punchy"] as const;
+export const AUDIO_MIX_PRESETS = ["voice_first", "documentary", "cinematic", "subtle", "punchy"] as const;
 export type AudioMixPreset = (typeof AUDIO_MIX_PRESETS)[number];
 
 /** Fallback static gain offsets used when a source has no measured LUFS yet. */
 const AUDIO_PRESET_LEVELS: Record<AudioMixPreset, { sfxDb: number; musicDb: number }> = {
   voice_first: { sfxDb: -12, musicDb: -20 },
+  documentary: { sfxDb: -14, musicDb: -25 },
   cinematic: { sfxDb: -10, musicDb: -16 },
   subtle: { sfxDb: -16, musicDb: -22 },
   punchy: { sfxDb: -8, musicDb: -18 },
@@ -31,6 +33,7 @@ const AUDIO_PRESET_LEVELS: Record<AudioMixPreset, { sfxDb: number; musicDb: numb
 /** Calibrated loudness targets (LUFS) relative to the -16 LUFS voice bus when measured source loudness is available. */
 const AUDIO_PRESET_LUFS: Record<AudioMixPreset, { sfxLufs: number; musicLufs: number; musicSwellLu: number }> = {
   voice_first: { sfxLufs: -24, musicLufs: -32, musicSwellLu: 8 },
+  documentary: { sfxLufs: -26, musicLufs: -33, musicSwellLu: 9 },
   cinematic: { sfxLufs: -22, musicLufs: -28, musicSwellLu: 8 },
   subtle: { sfxLufs: -28, musicLufs: -34, musicSwellLu: 8 },
   punchy: { sfxLufs: -20, musicLufs: -30, musicSwellLu: 8 },
@@ -184,6 +187,8 @@ export interface MixTimelineAudioOptions {
   cleanTracks?: boolean;
   /** Optional measured source integrated loudness (source key → LUFS) for LUFS-calibrated gain targeting. */
   measuredLufs?: Readonly<Record<string, number>>;
+  /** Optional projected timeline words for tight speech-activity ducking (swells music during spoken pauses). */
+  words?: readonly TimelineWord[];
 }
 
 export interface MixTimelineAudioResult {
@@ -397,7 +402,7 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
 
   // 4. Music normalization + dynamic ducking on A2 AND any music clips placed on A3..A9
   const nextTl: Timeline = { ...tl, tracks: tracks as Timeline["tracks"], ...(normalize ? { audioMixPreset: presetName } : {}) };
-  const speechSpans = duckMusic ? speechSpansOf(nextTl) : [];
+  const speechSpans = duckMusic ? speechSpansOf(nextTl, { words: opts?.words }) : [];
   const mixMusicItem = (raw: Item): KeyedItem & { gain_db?: number; norm_db?: number } => {
     const item = raw as KeyedItem & { gain_db?: number; norm_db?: number };
     const srcFps = tl.sources[item.src]?.fps || fps;

@@ -76,6 +76,7 @@ import { BACKGROUND_KINDS } from "./ended";
 import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
 import { facesOf, fileInReview, keepUpright, previewFile, previewSize, rendersOf } from "./preview";
 import { buildEditPack, checkPictures, packContent, runRenderCheck, timelineSpeechInfo } from "./pack";
+import { deliveryBundle } from "./film-credits";
 import { evaluateRender } from "./evaluator";
 import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
@@ -2028,12 +2029,14 @@ editorApp.post("/:id/drafts/:name/intent/audio-mix", (c) =>
       }
     }
     const stillUnmeasured = willNormalize ? [...nonVoiceIds].filter((id) => measuredLufs[id] === undefined).length : 0;
+    const { words: speechWords } = timelineSpeechInfo(d.timeline);
     const res = mixTimelineAudio(d.timeline, {
       ...(typeof presetRaw === "string" ? { preset: presetRaw as AudioMixPreset } : {}),
       ...(typeof b.normalize === "boolean" ? { normalize: b.normalize } : {}),
       ...(typeof b.duckMusic === "boolean" ? { duckMusic: b.duckMusic } : {}),
       ...(typeof b.cleanTracks === "boolean" ? { cleanTracks: b.cleanTracks } : {}),
       ...(Object.keys(measuredLufs).length ? { measuredLufs } : {}),
+      ...(speechWords.length ? { words: speechWords } : {}),
     });
     const summary =
       stillUnmeasured > 0
@@ -2052,6 +2055,37 @@ editorApp.post("/:id/drafts/:name/intent/audio-mix", (c) =>
     };
   }),
 );
+
+/** Direct delivery artifacts for a draft: exact-timing `.srt` (zero retranscription), YouTube `chapters.txt`, and RFC-4180 `credits.csv`. */
+editorApp.get("/:id/drafts/:name/delivery", async (c) => {
+  const r = await load(c);
+  if (!r) return notFound(c);
+  const name = c.req.param("name");
+  const d = readDraft(r.e.id, name);
+  if (!d) return notFound(c);
+  const bundle = deliveryBundle(libraryDb(), ownerOf(r.e), r.e.workspaceId, r.e.id, d.timeline);
+  const fmt = (c.req.query("format") ?? "json").toLowerCase();
+  if (fmt === "srt") return c.text(bundle.srt, 200, { "content-type": "application/x-subrip; charset=utf-8" });
+  if (fmt === "chapters") return c.text(bundle.chaptersTxt, 200, { "content-type": "text/plain; charset=utf-8" });
+  if (fmt === "credits") return c.text(bundle.creditsCsv, 200, { "content-type": "text/csv; charset=utf-8" });
+  if (fmt !== "json" && fmt !== "all") {
+    return c.json({ error: "format must be json, all, srt, chapters, or credits", code: "invalid" }, 400);
+  }
+  return c.json({
+    edit: r.e.id,
+    name: r.e.name,
+    version: name,
+    wordCount: bundle.wordCount,
+    chapterCount: bundle.chapterCount,
+    creditCount: bundle.creditCount,
+    srt: bundle.srt,
+    chaptersTxt: bundle.chaptersTxt,
+    creditsCsv: bundle.creditsCsv,
+    chapters: bundle.report.chapters,
+    usage: bundle.report.usage,
+    issues: bundle.report.issues,
+  });
+});
 
 /** High-level intent: reorders marker-delimited sections in lockstep across video, voice, overlays, SFX, and markers. */
 editorApp.post("/:id/drafts/:name/intent/arrange", (c) =>

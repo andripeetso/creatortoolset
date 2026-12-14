@@ -353,4 +353,38 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     await expect(makeVoice(robin, { text: "Hello", voice: "Sam", projectId: ws })).rejects.toThrow("Only the workspace's editors add a voice to its Media Library");
     expect(calls).toEqual([]);
   });
+
+  it("remaps canonical display spelling onto phonetic tts_text spoken timestamps and keeps display text for titles", async () => {
+    const { remapDisplayWords } = await import("./voice-alignment");
+    const spoken = [
+      { w: "In", s: 0.0, e: 0.2 },
+      { w: "nineteen", s: 0.2, e: 0.6 },
+      { w: "ninety", s: 0.6, e: 0.9 },
+      { w: "four", s: 0.9, e: 1.2 },
+      { w: "en", s: 1.2, e: 1.4 },
+      { w: "vid", s: 1.4, e: 1.6 },
+      { w: "ee", s: 1.6, e: 1.8 },
+      { w: "uh", s: 1.8, e: 2.0 },
+      { w: "launched", s: 2.0, e: 2.5 },
+    ];
+    const remapped = remapDisplayWords(spoken, "In 1994 NVIDIA launched");
+    expect(remapped.map((w) => w.w)).toEqual(["In", "1994", "NVIDIA", "launched"]);
+    expect(remapped[0]).toMatchObject({ w: "In", s: 0.0, e: 0.2 });
+    expect(remapped[3]).toMatchObject({ w: "launched", s: 2.0, e: 2.5 });
+    expect(remapped[1]!.s).toBeCloseTo(0.2, 2);
+    expect(remapped[2]!.e).toBeCloseTo(2.0, 2);
+    expect(remapped[1]!.e).toBeLessThanOrEqual(remapped[2]!.s + 1e-6);
+
+    const res = await read<{ versionId: string; name: string }>(
+      call("jordan", "POST", "/api/editor/voice", {
+        text: "In 1994 NVIDIA launched.",
+        tts_text: "In nineteen ninety four en vid ee uh launched.",
+        voice: "Sam",
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.name).toBe("Voice: In 1994 NVIDIA launched.");
+    const ttsCall = calls.find((c) => c.url.includes("text-to-speech"));
+    expect(ttsCall?.body).toMatchObject({ text: "In nineteen ninety four en vid ee uh launched." });
+  });
 });

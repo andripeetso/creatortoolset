@@ -61,6 +61,14 @@ Examples of removing ceilings instead of adding cages:
 - Letting models read and branch from an existing multi-track edit's raw clips and stems rather than slicing only a single flattened export.
 - Offering optional multi-deliverable export flags (e.g. captioned + clean + `.srt`) rather than forcing multi-tool choreography.
 
+## Mac vs. Team-Server Harness Parity
+
+Creator Toolset runs in two deployments: **This Mac** (local single-user / desktop server with direct filesystem access) and **Team Server** (`CT_SERVER=server`, multi-user hosted server with paired Mac devices).
+
+- **Same creative capabilities everywhere:** Every editing, framing, audio-mixing, branching, inspection, and delivery capability (`timeline_compose`, `editor_patch`, `timeline_branch`, `editor_look`, `editor_pack`, `render_check({ edit, version })`, `editor_delivery`, `captions_export`) works identically on both Mac and Team Server.
+- **No silent degradation on Team Server:** When raw host paths are disallowed on a multi-user server (`CT_SERVER=server`), tools must still provide full server-side equivalents operating on edit IDs / draft versions (`editor_pack` returns inline JSON/transcripts, `render_check({ edit, version })` inspects the server-rendered draft preview, `editor_look` returns rendered frames and contact sheets).
+- **Preserve the multi-tenant boundary:** Only raw host filesystem paths (`path` arguments outside the edit/library store) are restricted to `This Mac`; never gate edit-scoped or library-scoped instruments behind `serverKind() === "mac"`.
+
 ## Pre-Ship Checklist for AI & Harness Changes
 
 Before adding or changing an AI tool, prompt, or pipeline step, check all five:

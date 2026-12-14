@@ -2377,6 +2377,8 @@ export async function createProjectFromFile(o: {
   workspace?: string;
   /** Answer once the project is on disk: its editing copy is built behind it (clipReadyToEdit waits for that). */
   later?: boolean;
+  /** Optional initial clip data (e.g. pre-aligned timeline words/cues to seed Caption Studio without retranscribing). */
+  initialData?: Record<string, unknown>;
 }): Promise<{ projectId: string; clipId: string }> {
   const id = randomUUID();
   const clipId = randomUUID();
@@ -2403,7 +2405,7 @@ export async function createProjectFromFile(o: {
     revision: 0,
   });
   await writeJson(path.join(projDir(id), "data.json"), {});
-  await writeJson(clipDataPath(id, clipId), {});
+  await writeJson(clipDataPath(id, clipId), o.initialData ?? {});
   await linkOrCopy(o.file, clipOriginalPath(id, clipId));
   bumpUsage(o.owner, { projectsCreated: 1 });
   // later: a build that fails is tried once more, and reported, by whoever waits for it

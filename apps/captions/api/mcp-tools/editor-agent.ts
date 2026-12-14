@@ -245,7 +245,7 @@ async function patch(
   draft: string,
   edits: unknown[],
   sources: string[],
-  opts: { beforeDraft?: Draft; stagedSource?: boolean; render?: boolean } = {},
+  opts: { beforeDraft?: Draft; stagedSource?: boolean; render?: boolean; stage?: boolean } = {},
 ): Promise<Args> {
   const p = e.previews?.[draft] ?? null;
   const beforeDraft = opts.beforeDraft ?? (await ctx.json<Draft>(draftOf(path, draft)));
@@ -257,6 +257,7 @@ async function patch(
     edits,
     ...(sources.length ? { sources } : {}),
     ...(!render ? { render: false } : {}),
+    ...(typeof opts.stage === "boolean" ? { stage: opts.stage } : {}),
   });
   const after = (await ctx.json<Draft>(draftOf(path, draft))).timeline;
   const changed = timelineDiff(before, after);
@@ -669,6 +670,7 @@ export const editorAgentTools: ToolModule = {
           markers: { type: "array", items: { type: "object" }, description: "Optional timeline markers" },
           timeline: { type: "object", description: "Optional full timeline object (alternative to top-level tracks/width/height/fps)" },
           render: renderOpt,
+          stage: { type: "boolean", description: "Optional: false files directly to Review without critique staging; true stages through round-1 AI critique before filing" },
         },
         required: ["edit"],
       },
@@ -679,7 +681,14 @@ export const editorAgentTools: ToolModule = {
         "Change a version's cut without making it again across unified V1..V9 and A1..A9 tracks: supports add (any V1..V9/A1..A9, including on blank timelines), remove, head, tail, move, reorder (V1 index), slip, split, track, copy_of, take, speed (0.25..4), zoom (0.05..10), pan, tilt, rot (-360..360), opacity (0..1), crop (4-edge [l,t,r,b] or V1 WindowCrop), keys ({ zoom|pan|tilt|rot|opacity on V*, gain_db on A* }: [srcFrame, val, ease?] or { p: 0..1 | t_s, v, ease? }, null clears), fade_in, fade_out, trans, gain/gainDb (-60..12), and off. Optional sources (auto-collected from add/take when omitted) and render (default true; pass false to stage before editor_render). All edits apply atomically or none.",
       inputSchema: {
         type: "object",
-        properties: { edit, version, edits: { type: "array", items: { type: "object" } }, sources: { type: "array", items: str }, render: renderOpt },
+        properties: {
+          edit,
+          version,
+          edits: { type: "array", items: { type: "object" } },
+          sources: { type: "array", items: str },
+          render: renderOpt,
+          stage: { type: "boolean", description: "Optional: false files directly to Review without critique staging; true stages through round-1 AI critique before filing" },
+        },
         required: ["edit", "version", "edits"],
       },
     },
@@ -895,7 +904,7 @@ export const editorAgentTools: ToolModule = {
         properties: {
           edit,
           version,
-          preset: { type: "string", enum: ["voice_first", "cinematic", "subtle", "punchy"] },
+          preset: { type: "string", enum: ["voice_first", "documentary", "cinematic", "subtle", "punchy"] },
           normalize: { type: "boolean" },
           duckMusic: { type: "boolean" },
           cleanTracks: { type: "boolean" },
@@ -1009,6 +1018,24 @@ export const editorAgentTools: ToolModule = {
           edit,
           version: { type: "string", description: "Optional version name (e.g. v1, s1); defaults to the newest draft when omitted." },
           transcript: { type: "string", description: "Where the answer holds the pack's content: a clip's versionId, 'timeline', or 'timeline-words'." },
+        },
+        required: ["edit"],
+      },
+    },
+    {
+      name: "editor_delivery",
+      description:
+        "Generate direct delivery artifacts from a draft timeline with zero retranscription: exact-timing .srt (projected from A1 word transcripts), YouTube chapters.txt (from timeline markers), and RFC-4180 credits.csv (source/origin cue sheet). Works identically on Mac and Team Server.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version: { type: "string", description: "Optional draft version name (e.g. v1, s1); defaults to newest draft." },
+          format: {
+            type: "string",
+            enum: ["all", "srt", "chapters", "credits"],
+            description: "Which deliverable to return: 'all' (default, returns srt, chapters_txt, credits_csv and counts), 'srt', 'chapters', or 'credits'.",
+          },
         },
         required: ["edit"],
       },
@@ -1172,6 +1199,7 @@ export const editorAgentTools: ToolModule = {
         compose: true,
         timeline: tlPayload,
         ...(!render ? { render: false } : {}),
+        ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),
       });
       const afterDraft = await ctx.json<Draft>(draftOf(path, draft));
       const after = afterDraft.timeline;
@@ -1221,7 +1249,12 @@ export const editorAgentTools: ToolModule = {
       const existingSources = beforeDraft.timeline?.sources ?? {};
       const autoSources = edits.flatMap((ed) => [ed.add?.src, ed.take?.src]).filter((s): s is string => !!s && !(s in existingSources));
       const sources = [...new Set([...sourceIds(a.sources), ...autoSources])];
-      return patch(ctx, path, e, draft, edits, sources, { beforeDraft, stagedSource, render: a.render !== false });
+      return patch(ctx, path, e, draft, edits, sources, {
+        beforeDraft,
+        stagedSource,
+        render: a.render !== false,
+        ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),
+      });
     },
 
     card_make: async (a, ctx) => {
@@ -1874,7 +1907,7 @@ export const editorAgentTools: ToolModule = {
         ...(Array.isArray(a.tracks) ? { tracks: a.tracks } : {}),
         ...(typeof a.faceTrack === "boolean" ? { faceTrack: a.faceTrack } : {}),
         ...(a.render === false ? { render: false } : {}),
-        ...(a.stage === true ? { stage: true } : {}),
+        ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),
       });
       return formatIntentResult(ctx, a, draft, made, ["updated", "skipped"]);
     },
@@ -1888,7 +1921,7 @@ export const editorAgentTools: ToolModule = {
         ...(typeof a.duckMusic === "boolean" ? { duckMusic: a.duckMusic } : {}),
         ...(typeof a.cleanTracks === "boolean" ? { cleanTracks: a.cleanTracks } : {}),
         ...(a.render === false ? { render: false } : {}),
-        ...(a.stage === true ? { stage: true } : {}),
+        ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),
       });
       return formatIntentResult(ctx, a, draft, made, ["sfxNormalized", "sfxRerouted", "duckPoints"]);
     },
@@ -1901,7 +1934,7 @@ export const editorAgentTools: ToolModule = {
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/intent/arrange`, "POST", {
         sections,
         ...(a.render === false ? { render: false } : {}),
-        ...(a.stage === true ? { stage: true } : {}),
+        ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),
       });
       return formatIntentResult(ctx, a, draft, made, ["sectionsMoved", "durationS"]);
     },
@@ -1923,7 +1956,7 @@ export const editorAgentTools: ToolModule = {
       if (typeof a.target_version === "string" && a.target_version.trim()) payload.target_version = a.target_version.trim();
       if (typeof a.title === "string" && a.title.trim()) payload.title = a.title.trim();
       if (a.render === true) payload.render = true;
-      if (a.stage === true) payload.stage = true;
+      if (typeof a.stage === "boolean") payload.stage = a.stage;
       return ctx.json<Args>(`${path}/branch`, "POST", payload);
     },
 
@@ -1952,6 +1985,45 @@ export const editorAgentTools: ToolModule = {
       if (typeof a.version === "string" && a.version.trim()) q.set("variant", a.version.trim());
       if (typeof a.transcript === "string" && a.transcript.trim()) q.set("transcript", a.transcript.trim());
       return ctx.json<Args>(`${ep}/pack${q.size ? `?${q}` : ""}`);
+    },
+
+    editor_delivery: async (a, ctx) => {
+      const ep = pathOf(a.edit);
+      let draft = typeof a.version === "string" && a.version.trim()
+        ? versionOf(a.version)
+        : typeof a.draft === "string" && a.draft.trim()
+          ? versionOf(a.draft)
+          : "";
+      if (!draft) {
+        const e = await ctx.json<Edit>(ep);
+        draft = e.drafts.at(-1) ?? "v1";
+      }
+      const format = typeof a.format === "string" && a.format.trim() ? a.format.trim().toLowerCase() : "all";
+      if (!["all", "srt", "chapters", "credits"].includes(format)) {
+        throw new ToolError("format must be one of: all, srt, chapters, credits.");
+      }
+      const res = await ctx.json<Args>(`${draftOf(ep, draft)}/delivery`);
+      if (format === "srt") {
+        return { edit: res.edit, name: res.name, version: res.version, word_count: res.wordCount, srt: res.srt };
+      }
+      if (format === "chapters") {
+        return { edit: res.edit, name: res.name, version: res.version, chapter_count: res.chapterCount, chapters_txt: res.chaptersTxt, chapters: res.chapters };
+      }
+      if (format === "credits") {
+        return { edit: res.edit, name: res.name, version: res.version, credit_count: res.creditCount, credits_csv: res.creditsCsv, usage: res.usage };
+      }
+      return {
+        edit: res.edit,
+        name: res.name,
+        version: res.version,
+        word_count: res.wordCount,
+        chapter_count: res.chapterCount,
+        credit_count: res.creditCount,
+        srt: res.srt,
+        chapters_txt: res.chaptersTxt,
+        credits_csv: res.creditsCsv,
+        ...(Array.isArray(res.issues) && res.issues.length ? { issues: res.issues } : {}),
+      };
     },
 
     render_check: async (a, ctx) => {
@@ -2012,6 +2084,7 @@ export const editorAgentTools: ToolModule = {
     editor_coverage: "Checking footage against the plan",
     editor_view: "Reading the edit",
     editor_pack: "Building edit workspace pack",
+    editor_delivery: "Building delivery artifacts",
     render_check: "Checking rendered video",
     editor_evaluate: "Running independent evaluator",
     editor_takes: "Reading the takes",

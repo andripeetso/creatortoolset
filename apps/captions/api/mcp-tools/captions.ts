@@ -25,7 +25,7 @@ const TEXT_MAX = 12_000;
 /** The last renders of a project that captions_get names. */
 const EXPORTS_MAX = 3;
 
-const EXPORT_FORMATS = ["mp4", "h264", "h265", "srt", "vtt", "prores_alpha"] as const;
+const EXPORT_FORMATS = ["mp4", "h264", "h265", "clean", "srt", "vtt", "prores_alpha"] as const;
 type ExportFormat = (typeof EXPORT_FORMATS)[number];
 
 const linkOf = (origin: string, id: string) => `${origin}/captions?project=${id}`;
@@ -164,13 +164,21 @@ export const captionsTools: ToolModule = {
     {
       name: "captions_export",
       description:
-        "Export a Caption Studio project's captions: mp4/h264 (default) or h265 (burned-in video), prores_alpha (transparent ProRes 4444 MOV overlay), or srt / vtt (subtitle file returned directly). project = its id; clip = its name when several clips have captions; finals: true also puts rendered video files in Finals.",
+        "Export a Caption Studio project's captions in one or multiple formats in a single call: mp4/h264 (default) or h265 (burned-in video), clean (unburned original video download), prores_alpha (transparent ProRes 4444 MOV overlay), or srt / vtt (subtitle file returned directly). Use formats (array) or include_srt / include_vtt / include_clean alongside format to produce multi-deliverable bundles in one call. project = its id; clip = its name when several clips have captions; finals: true also puts rendered video files in Finals.",
       inputSchema: {
         type: "object",
         properties: {
           project: str,
           clip: str,
           format: { type: "string", enum: [...EXPORT_FORMATS] },
+          formats: {
+            type: "array",
+            items: { type: "string", enum: [...EXPORT_FORMATS] },
+            description: "Optional list of multiple deliverables to produce in one call (e.g. ['h264', 'clean', 'srt']).",
+          },
+          include_srt: { type: "boolean", description: "Include an .srt subtitle file alongside the primary export." },
+          include_vtt: { type: "boolean", description: "Include a .vtt subtitle file alongside the primary export." },
+          include_clean: { type: "boolean", description: "Include the unburned original video download URL alongside the primary export." },
           finals: { type: "boolean" },
         },
         required: ["project"],
@@ -411,55 +419,107 @@ export const captionsTools: ToolModule = {
     },
     captions_export: async (a, ctx) => {
       if (!a.project) throw new ToolError("Give the project's id: captions_list lists them.");
-      const format = (a.format === undefined ? "h264" : String(a.format).toLowerCase()) as ExportFormat;
-      if (!(EXPORT_FORMATS as readonly string[]).includes(format)) {
-        throw new ToolError(`format must be one of: ${EXPORT_FORMATS.join(", ")}.`);
+      const hasMulti =
+        Array.isArray(a.formats) || a.include_srt === true || a.include_vtt === true || a.include_clean === true;
+      const requested: ExportFormat[] = [];
+      const addFmt = (raw: unknown) => {
+        const fmt = String(raw).toLowerCase() as ExportFormat;
+        if (!(EXPORT_FORMATS as readonly string[]).includes(fmt)) {
+          throw new ToolError(`format must be one of: ${EXPORT_FORMATS.join(", ")}.`);
+        }
+        if (!requested.includes(fmt)) requested.push(fmt);
+      };
+      if (Array.isArray(a.formats)) {
+        if (!a.formats.length) throw new ToolError(`formats must contain at least one of: ${EXPORT_FORMATS.join(", ")}.`);
+        for (const f of a.formats) addFmt(f);
+        if (a.format !== undefined) addFmt(a.format);
+      } else {
+        addFmt(a.format === undefined ? "h264" : a.format);
       }
+      if (a.include_clean === true) addFmt("clean");
+      if (a.include_srt === true) addFmt("srt");
+      if (a.include_vtt === true) addFmt("vtt");
+
       const p = await ctx.json<Project>(`/api/projects/${encodeURIComponent(String(a.project))}`);
       if (p.captioning) throw new ToolError(`The captions for “${p.name}” are still being made. Export it once they are there: ask again in a minute.`);
-      const clip = pickClip(p, a.clip, true);
+      const needsCaptions = requested.some((f) => f !== "clean");
+      const clip = pickClip(p, a.clip, needsCaptions);
       const d = storedRenderData(clip);
-      if (!d || (!d.cues.length && !d.texts.length)) {
+      if (needsCaptions && (!d || (!d.cues.length && !d.texts.length))) {
         throw new ToolError(`“${clip.name}” has no captions yet, so there is nothing to export. They are made on the project's page (Transcribe).`);
       }
-      if (format === "srt" || format === "vtt") {
-        if (!d.cues.length) throw new ToolError(`“${clip.name}” has no caption cues to export as ${format.toUpperCase()}.`);
-        const content = format === "srt" ? buildSrt(d.cues, d.style) : buildVtt(d.cues, d.style);
-        return {
-          id: p.id,
-          name: p.name,
-          format,
-          file: `${exportName(p.name, clip.name)}.${format}`,
-          cues: d.cues.length,
-          content,
-          link: linkOf(ctx.origin, p.id),
-        };
-      }
-      const isAlpha = format === "prores_alpha";
       const gone = new ToolError(`The video “${clip.name}” is no longer on the server, so it cannot be exported. On the project's page the video can be added again.`);
-      if (!isAlpha && clip.hasOriginal === false) throw gone;
-      // the request the page's Export dialog sends (src/components/ExportDialog.tsx exportOne), with the frames drawn
-      // by the server: the page's default engine measures each line in the browser, which a tool cannot
-      const job = await ctx.json<Export>("/api/exports", "POST", {
-        kind: isAlpha ? "overlay" : "burn",
-        format: isAlpha ? "mov" : format === "mp4" ? "h264" : format,
-        name: exportName(p.name, clip.name),
-        duration: d.duration,
-        projectId: p.id,
-        clipId: clip.id,
-        width: d.width,
-        height: d.height,
-        // the frame rate an opened project has (src/lib/persist.ts applyServerProject)
-        fps: p.fps ?? p.clips[0]?.srcFps ?? 30,
-        engine: "wysiwyg",
-        renderSpec: renderSpecOf(d),
-        ...(a.finals === true ? { finals: true } : {}),
-        chat: true,
-      }).catch((e: unknown) => {
-        // a video kept in the Media Library that has left it since: the route's own check finds that
-        throw e instanceof ToolError && /not on the server/.test(e.message) ? gone : e;
-      });
-      return { id: p.id, name: p.name, format, export: job.id, file: job.filename, state: "Exporting by itself: captions_get shows when the file is ready.", link: linkOf(ctx.origin, p.id) };
+
+      const produceOne = async (fmt: ExportFormat): Promise<Args> => {
+        if (fmt === "srt" || fmt === "vtt") {
+          if (!d.cues.length) throw new ToolError(`“${clip.name}” has no caption cues to export as ${fmt.toUpperCase()}.`);
+          const content = fmt === "srt" ? buildSrt(d.cues, d.style) : buildVtt(d.cues, d.style);
+          return {
+            format: fmt,
+            file: `${exportName(p.name, clip.name)}.${fmt}`,
+            cues: d.cues.length,
+            content,
+          };
+        }
+        if (fmt === "clean") {
+          if (clip.hasOriginal === false) throw gone;
+          return {
+            format: "clean",
+            file: clip.name,
+            download: `${ctx.origin}/api/projects/${encodeURIComponent(p.id)}/clips/${encodeURIComponent(clip.id)}/original`,
+          };
+        }
+        const isAlpha = fmt === "prores_alpha";
+        if (!isAlpha && clip.hasOriginal === false) throw gone;
+        // the request the page's Export dialog sends (src/components/ExportDialog.tsx exportOne), with the frames drawn
+        // by the server: the page's default engine measures each line in the browser, which a tool cannot
+        const job = await ctx.json<Export>("/api/exports", "POST", {
+          kind: isAlpha ? "overlay" : "burn",
+          format: isAlpha ? "mov" : fmt === "mp4" ? "h264" : fmt,
+          name: exportName(p.name, clip.name),
+          duration: d.duration,
+          projectId: p.id,
+          clipId: clip.id,
+          width: d.width,
+          height: d.height,
+          // the frame rate an opened project has (src/lib/persist.ts applyServerProject)
+          fps: p.fps ?? p.clips[0]?.srcFps ?? 30,
+          engine: "wysiwyg",
+          renderSpec: renderSpecOf(d),
+          ...(a.finals === true ? { finals: true } : {}),
+          chat: true,
+        }).catch((e: unknown) => {
+          // a video kept in the Media Library that has left it since: the route's own check finds that
+          throw e instanceof ToolError && /not on the server/.test(e.message) ? gone : e;
+        });
+        return {
+          format: fmt,
+          export: job.id,
+          file: job.filename,
+          state: "Exporting by itself: captions_get shows when the file is ready.",
+        };
+      };
+
+      if (!hasMulti && requested.length === 1) {
+        const single = await produceOne(requested[0]!);
+        return { id: p.id, name: p.name, ...single, link: linkOf(ctx.origin, p.id) };
+      }
+
+      const deliverables: Record<string, Args> = {};
+      let firstExport: Args | undefined;
+      for (const fmt of requested) {
+        const item = await produceOne(fmt);
+        deliverables[fmt] = item;
+        if (!firstExport && item.export) firstExport = item;
+      }
+      return {
+        id: p.id,
+        name: p.name,
+        formats: requested,
+        deliverables,
+        ...(firstExport ? { export: firstExport.export, file: firstExport.file, state: firstExport.state } : {}),
+        link: linkOf(ctx.origin, p.id),
+      };
     },
   },
   steps: {

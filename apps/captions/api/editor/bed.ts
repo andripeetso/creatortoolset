@@ -16,6 +16,7 @@ import { libraryDb } from "../library/db";
 import { songFor } from "./plan";
 import { CARD_ID_RE, normalizeCardCues, readCardCues, type CardCue } from "./cards/state";
 import { librarySounds, placeSfx, SFX_TRACKS, sfxTypesForCueKind, type PlaceSfxOptions, type SfxMoment, type SfxSound } from "./sfx";
+import { speechPhrases, type TimelineWord } from "./rhythm";
 import type { EditMeta } from "./store";
 import { sourceOf } from "./timeline";
 
@@ -60,6 +61,8 @@ export interface BedDuckOptions {
   policy?: Partial<Pick<EditPolicy, "format" | "sfxStyle">>;
   /** Optional explicit speech spans in timeline frames; when omitted, derived from active voice tracks. */
   speechSpans?: [number, number][];
+  /** Optional projected timeline words for tight speech-activity ducking (swells music during spoken pauses). */
+  words?: readonly TimelineWord[];
   /** Optional explicit list of voice track IDs (in addition to A1 and speech-tagged A* tracks). */
   voiceTracks?: readonly string[];
   /** Optional measured source integrated loudness (LUFS) so bed level targets real LUFS instead of a blind offset. */
@@ -93,17 +96,37 @@ function mergeSpans(spans: readonly [number, number][], gapFrames: number): [num
 
 /**
  * Collects active speech spans (in timeline frames) across ALL active voice tracks (`A1` plus any unmuted speech-tagged
- * `A*` tracks such as guest mics, dialogue stems, or voiceover tracks).
+ * `A*` tracks such as guest mics, dialogue stems, or voiceover tracks). When `opts.words` is provided, uses tight
+ * spoken-phrase spans for clips covered by words (so music swells during pauses) and falls back to full clip spans for
+ * un-transcribed speech clips.
  */
-export function speechSpansOf(tl: Timeline, opts?: { voiceTracks?: readonly string[] }): [number, number][] {
+export function speechSpansOf(
+  tl: Timeline,
+  opts?: { voiceTracks?: readonly string[]; words?: readonly TimelineWord[] },
+): [number, number][] {
   const extra = opts?.voiceTracks ? new Set(opts.voiceTracks) : undefined;
-  const spans: [number, number][] = [];
+  const fps = tl.fps > 0 ? tl.fps : 30;
+  const words = opts?.words?.length ? opts.words : undefined;
+  const phraseSpans: [number, number][] = [];
+  if (words) {
+    const endS = Math.max(cutEnd(tl) / fps, words[words.length - 1]?.end ?? 0);
+    for (const p of speechPhrases([...words], endS)) {
+      const a = Math.max(0, Math.floor(p.from * fps));
+      const b = Math.max(a + 1, Math.ceil(p.to * fps));
+      phraseSpans.push([a, b]);
+    }
+  }
+  const spans: [number, number][] = [...phraseSpans];
   for (const id of trackIdsOf(tl.tracks, "A")) {
     const track = tl.tracks[id] as (Track & { role?: string; speech?: boolean; tags?: string[] }) | undefined;
     if (!track || !isSpeechTrack(id, track, extra)) continue;
     for (const item of track.items) {
       if (item.enabled === false || item.len <= 0) continue;
-      spans.push([item.rec, item.rec + item.len]);
+      const a = item.rec;
+      const b = item.rec + item.len;
+      // If tight phrase spans already cover words inside this clip, let pauses inside it breathe; otherwise fall back to clip bounds.
+      if (phraseSpans.length && phraseSpans.some(([pa, pb]) => pa < b && pb > a)) continue;
+      spans.push([a, b]);
     }
   }
   return mergeSpans(spans, 0);
@@ -125,10 +148,11 @@ export function resolveDuckParams(opts?: BedDuckOptions): { baseDb: number; duck
     duckedTargetLufs = -34;
   } else if (opts?.policy?.format === "documentary") {
     baseDb = -10;
-    duckDb = -12;
+    duckDb = -15;
     attackMs = 200;
     releaseMs = 500;
-    duckedTargetLufs = -30;
+    duckedTargetLufs = -33;
+    swellLu = 9;
   } else if (opts?.policy?.format === "montage_music") {
     baseDb = -6;
     duckDb = -8;
@@ -345,7 +369,7 @@ export function layBed(tl: Timeline, song: TimelineSource, opts?: BedDuckOptions
   const len = Math.min(end, Math.floor((song.dur / song.fps) * tl.fps));
   if (len <= 0) return tl;
   const params = resolveDuckParams(opts);
-  const spans = opts?.speechSpans ?? speechSpansOf(tl, { voiceTracks: opts?.voiceTracks });
+  const spans = opts?.speechSpans ?? speechSpansOf(tl, { voiceTracks: opts?.voiceTracks, words: opts?.words });
   const bedBase: KeyedItem = {
     src: song.versionId,
     in: 0,

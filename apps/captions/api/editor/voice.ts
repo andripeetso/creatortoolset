@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { alignedWords, saveAlignment } from "./voice-alignment";
+import { alignedWords, remapDisplayWords, saveAlignment } from "./voice-alignment";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -157,7 +157,7 @@ async function resolveTake(user: AuthVars["user"], lib: string, version: string 
 export async function makeVoice(
   user: AuthVars["user"],
   /** edit: the edit to make from the voice (POST /api/editor's body, no sources), when its save waits for a computer */
-  input: VoiceDirection & { reuse?: boolean; retake?: boolean; timestamps?: boolean; text: string; voice?: string; name?: string; edit?: Record<string, unknown>; projectId?: string },
+  input: VoiceDirection & { reuse?: boolean; retake?: boolean; timestamps?: boolean; text: string; tts_text?: string; voice?: string; name?: string; edit?: Record<string, unknown>; projectId?: string },
 ): Promise<MadeVoice | VoiceWaits> {
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
   const main = await mainSourceFor(user.username, input.projectId);
@@ -169,6 +169,9 @@ export async function makeVoice(
   const text = input.text.trim();
   if (!text) throw new VoiceError("Give the text the voice says.");
   if (text.length > MAX_VOICE_CHARS) throw new VoiceError(`The text is ${text.length.toLocaleString("en-US")} characters, and one voice recording takes up to ${MAX_VOICE_CHARS.toLocaleString("en-US")}: shorten it, or make it in parts.`);
+  const ttsText = typeof input.tts_text === "string" ? input.tts_text.trim() : "";
+  if (ttsText.length > MAX_VOICE_CHARS) throw new VoiceError(`tts_text is ${ttsText.length.toLocaleString("en-US")} characters, and one voice recording takes up to ${MAX_VOICE_CHARS.toLocaleString("en-US")}: shorten it, or make it in parts.`);
+  const spokenText = ttsText || text;
   const invalid = directionError(input);
   if (invalid) throw new VoiceError(invalid);
   const { speed, stability, previous_text, next_text, timestamps = false } = input;
@@ -179,6 +182,7 @@ export async function makeVoice(
   const db = libraryDb();
   const digestFor = (id: string) => createHash("sha256").update(JSON.stringify([
     user.username, lib, input.projectId, id, text, speed, stability, previous_text, next_text, timestamps,
+    ...(ttsText && ttsText !== text ? [ttsText] : []),
   ])).digest("hex");
   const find = (digest: string) => db.prepare("SELECT version_id, save_ref, voice_name FROM voice_receipts WHERE digest = ?")
     .get(digest) as Receipt | undefined;
@@ -229,16 +233,17 @@ export async function makeVoice(
   }
 
   async function generate(): Promise<MadeVoice | VoiceWaits> {
-    const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}${timestamps ? "/with-timestamps" : ""}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, previous_text, next_text, voice_settings }) });
+    const res = await call(key, `/v1/text-to-speech/${encodeURIComponent(voice.id)}${timestamps ? "/with-timestamps" : ""}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: spokenText, previous_text, next_text, voice_settings }) });
     // ElevenLabs says what the voice cost in its character-cost header
-    void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: voice from a script", units: Number(res.headers.get("character-cost")) || text.length, unit: "characters" });
+    void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: voice from a script", units: Number(res.headers.get("character-cost")) || spokenText.length, unit: "characters" });
     const dir = await mkdtemp(path.join(tmpdir(), "ct-voice-"));
     try {
       const title = (input.name?.trim() || `Voice: ${text.replace(/\s+/g, " ").split(" ").slice(0, 7).join(" ")}`).replace(/[/\\]/g, " ").slice(0, 100);
       const file = path.join(dir, "voice.mp3");
       const json = res.headers.get("content-type")?.includes("json");
       const data = timestamps && json ? await res.json().catch(() => null) as Record<string, unknown> | null : null;
-      const words = alignedWords(data?.normalized_alignment) ?? alignedWords(data?.alignment);
+      const rawWords = alignedWords(data?.normalized_alignment) ?? alignedWords(data?.alignment);
+      const words = rawWords && ttsText && ttsText !== text ? remapDisplayWords(rawWords, text) : rawWords;
       const audio = json ? Buffer.from(typeof data?.audio_base64 === "string" ? data.audio_base64 : "", "base64") : Buffer.from(await res.arrayBuffer());
       if (!audio.length) throw new VoiceError("ElevenLabs returned no recording. Check the request before making another take.", 502);
       await writeFile(file, audio);
@@ -375,7 +380,8 @@ voiceApp.post("/", (c) => {
     const { speed, stability, previous_text, next_text } = b as VoiceDirection;
     return makeVoice(c.get("user"), {
       reuse: b.reuse === true, retake: b.retake === true, timestamps: b.timestamps === true,
-      text: s(b.text), voice: s(b.voice), name: s(b.name), speed, stability, previous_text, next_text,
+      text: s(b.text), ...(typeof b.tts_text === "string" && b.tts_text.trim() ? { tts_text: b.tts_text } : {}),
+      voice: s(b.voice), name: s(b.name), speed, stability, previous_text, next_text,
       ...(edit ? { edit } : {}), ...(projectId ? { projectId } : {}),
     });
   });

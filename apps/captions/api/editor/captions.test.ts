@@ -110,3 +110,67 @@ describe("burn-in: Caption Studio draws the captions as an overlay", () => {
     expect(await captionsOverlay({ ...owner, username: "stranger" }, "job2", id, clip, 25)).toMatchObject({ error: expect.stringContaining("not there") });
   });
 });
+
+describe.skipIf(!available)("zero-retranscription Caption Studio seeding & delivery formatters", () => {
+  it("seeds Caption Studio immediately from timeline seedWords without invoking transcription", async () => {
+    heard.mockClear();
+    const seedWords = [
+      { w: "Welcome", at: 0.1, end: 0.45 },
+      { w: "to", at: 0.46, end: 0.6 },
+      { w: "the", at: 0.61, end: 0.72 },
+      { w: "show.", at: 0.73, end: 1.15 },
+      { w: "Let's", at: 2.0, end: 2.3 },
+      { w: "begin.", at: 2.32, end: 2.75 },
+    ];
+    const r = await captionsFromRender(owner, {
+      file: render,
+      name: "Seeded Cut",
+      workspace: "w1",
+      fps: 25,
+      to: CUT,
+      seedWords,
+    });
+    expect(r).toMatchObject({ captioning: false, seeded: true });
+    expect(heard).not.toHaveBeenCalled();
+    const saved = data(r.project, r.clip);
+    expect(saved.words).toHaveLength(6);
+    expect(saved.originalWords).toHaveLength(6);
+    expect(saved.cues).toHaveLength(2);
+    expect(saved.cues[0]).toMatchObject({ start: 0.1, end: 1.15 });
+    expect(saved.cues[1]).toMatchObject({ start: 2.0, end: 2.75 });
+  }, 30_000);
+
+  it("formats exact-timing .srt, YouTube chapters.txt, and RFC-4180 credits.csv directly from timeline data", async () => {
+    const { srtFromTimelineWords, formatChaptersTxt, formatCreditsCsv } = await import("./film-credits");
+    const srt = srtFromTimelineWords([
+      { w: "Hello", at: 0.25, end: 0.6 },
+      { w: "world.", at: 0.62, end: 1.05 },
+      { w: "Next", at: 2.1, end: 2.4 },
+      { w: "line", at: 2.45, end: 2.9 },
+    ]);
+    expect(srt).toContain("1\n00:00:00,250 --> 00:00:01,050\nHello world.");
+    expect(srt).toContain("2\n00:00:02,100 --> 00:00:02,900\nNext line");
+
+    const chapters = formatChaptersTxt([
+      { at: 65, title: "Main Story" },
+      { at: 0, title: "Intro" },
+    ]);
+    expect(chapters).toBe("0:00 Intro\n1:05 Main Story\n");
+
+    const csv = formatCreditsCsv([
+      {
+        at: 1.25,
+        duration: 4.5,
+        track: "V1",
+        title: 'Clip, "One"',
+        src: "v_clip_1",
+        version: "v_clip_1",
+        from: 0,
+        span: 4.5,
+        origin: { kind: "archive", title: "Public Archive", url: "https://example.org/a", license: "CC-BY" } as never,
+      },
+    ]);
+    expect(csv).toContain("at_s,duration_s,track,title,source,origin_kind,origin_title,origin_url,origin_license,beat,staged");
+    expect(csv).toContain('1.25,4.5,V1,"Clip, ""One""",v_clip_1,archive,Public Archive,https://example.org/a,CC-BY,,');
+  });
+});

@@ -743,9 +743,9 @@ describe("MCP intent tool registration and work-prefs schema", () => {
     expect(r3).toMatchObject({ sectionsMoved: 3, durationS: 14 });
   });
 
-  it("exposes timelineMode on set_work_prefs and lists all 3 intent tools in default core session", () => {
+  it("exposes timelineMode on set_work_prefs and lists all 3 intent tools plus timeline_branch and editor_delivery in default core session", () => {
     const coreTools = listToolsForSession({});
-    for (const name of intentTools) {
+    for (const name of [...intentTools, "timeline_branch", "editor_delivery"]) {
       expect(coreTools.some((t) => t.name === name)).toBe(true);
     }
     const allTools = listToolsForSession({ includeAll: true });
@@ -753,5 +753,49 @@ describe("MCP intent tool registration and work-prefs schema", () => {
     expect(setPrefs).toBeDefined();
     const props = (setPrefs!.inputSchema as { properties?: Record<string, { enum?: string[] }> }).properties;
     expect(props?.timelineMode?.enum).toEqual([...TIMELINE_MODES]);
+  });
+
+  it("ducks documentary preset with >= 15 dB separation and swells music during spoken pauses when words are supplied", () => {
+    const tl = makeTimeline({
+      sources: {
+        vo: { versionId: "vo", name: "narration.wav", fps: 30, tc: 0, dur: 600, w: 0, h: 0, mediaKind: "audio" },
+        guest: { versionId: "guest", name: "guest.wav", fps: 30, tc: 0, dur: 120, w: 0, h: 0, mediaKind: "audio" },
+        bed: { versionId: "bed", name: "Score.mp3", fps: 30, tc: 0, dur: 600, w: 0, h: 0, soundKind: "music" },
+      },
+      tracks: {
+        V1: { name: "V1", items: [] },
+        V2: { name: "V2", items: [] },
+        // Continuous 20s VO clip with a 4-second dramatic pause between 3.0s and 7.0s
+        A1: { name: "Voice", items: [{ src: "vo", in: 0, len: 600, rec: 0 }] },
+        A2: { name: "Music", items: [{ src: "bed", in: 0, len: 600, rec: 0 }] },
+        // Un-transcribed guest clip at 12s..15s must still duck via clip fallback
+        A3: { name: "Guest", items: [{ src: "guest", in: 0, len: 90, rec: 360 }] },
+      },
+    });
+
+    const words = [
+      { w: "Opening", at: 0.5, end: 1.5 },
+      { w: "line.", at: 1.6, end: 3.0 },
+      { w: "After", at: 7.0, end: 7.6 },
+      { w: "pause.", at: 7.7, end: 9.0 },
+    ];
+
+    const res = mixTimelineAudio(tl, {
+      preset: "documentary",
+      duckMusic: true,
+      measuredLufs: { bed: -14 },
+      words,
+    });
+    const bedItem = res.timeline.tracks.A2.items[0] as Item & { keys?: { gain_db?: [number, number, string?][] } };
+    const keys = bedItem.keys?.gain_db ?? [];
+    expect(keys.length).toBeGreaterThanOrEqual(8);
+    // Documentary targets -33 LUFS under -16 LUFS voice (17 LU separation); bed is -14 LUFS => -19 dB ducked, -10 dB swell
+    const vals = keys.map((k) => k[1]);
+    expect(Math.min(...vals)).toBe(-19);
+    expect(Math.max(...vals)).toBe(-10);
+    // Pause between 3.0s (frame 90) and 7.0s (frame 210) must swell back up to -10 dB
+    expect(keys.some(([frame, db]) => frame > 90 && frame < 210 && db === -10)).toBe(true);
+    // Un-transcribed guest clip at 12s..15s (frames 360..450) must still duck back down to -19 dB
+    expect(keys.some(([frame, db]) => frame >= 360 && frame <= 450 && db === -19)).toBe(true);
   });
 });

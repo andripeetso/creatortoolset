@@ -11,6 +11,9 @@ import { addEditedClip, clipWithCaptions, createProjectFromFile, projectsApp } f
 import { mayChange, mayUse, type SessionUser } from "../users";
 import { renderSpecOf, storedRenderData, type StoredClip } from "../../src/lib/export-request";
 import { remapCaptions, type CaptionData, type From } from "../../src/lib/nle/captions";
+import type { Cue, Word } from "../../src/lib/types";
+import { groupTimelineWords } from "./film-credits";
+import type { TimelineWord } from "./rhythm";
 
 /**
  * The Editor's captions are Caption Studio's (lib/nle/captions.ts). A cut's render, a file on this server, becomes a
@@ -21,9 +24,25 @@ import { remapCaptions, type CaptionData, type From } from "../../src/lib/nle/ca
  * public editor's) calls it with the file.
  */
 
-export interface CaptionsLink { project: string; clip: string; captioning: boolean; note?: string }
+export interface CaptionsLink { project: string; clip: string; captioning: boolean; seeded?: boolean; note?: string }
 
 const refuse = (status: ContentfulStatusCode, message: string) => new HTTPException(status, { message });
+
+/** Builds Caption Studio `words`, `originalWords`, and `cues` directly from projected timeline words (zero retranscription). */
+export function cuesFromTimelineWords(timelineWords: readonly TimelineWord[]): { words: Word[]; originalWords: Word[]; cues: Cue[] } {
+  const grouped = groupTimelineWords(timelineWords);
+  let nextWordId = 1;
+  const words: Word[] = [];
+  const cues: Cue[] = grouped.map((g, cueIdx) => {
+    const cueWords: Word[] = g.words.map((tw) => {
+      const w: Word = { id: nextWordId++, text: tw.w, start: tw.at, end: tw.end };
+      words.push(w);
+      return w;
+    });
+    return { id: cueIdx + 1, start: g.start, end: g.end, words: cueWords };
+  });
+  return { words, originalWords: words.map((w) => ({ ...w })), cues };
+}
 
 /** The captions of the cut `to` (its A1, timeline `fps`) from its render `file`; with `old`, moved from those. */
 export async function captionsFromRender(user: SessionUser, o: {
@@ -37,6 +56,8 @@ export async function captionsFromRender(user: SessionUser, o: {
   /** a source's frames per timeline frame (1 when unknown) */
   rate?: (src: string) => number;
   old?: { project: string; clip: string; from: From[] };
+  /** Optional projected timeline words (e.g. from ElevenLabs timestamps or prior transcript) to seed Caption Studio immediately without retranscribing. */
+  seedWords?: readonly TimelineWord[];
 }): Promise<CaptionsLink> {
   if (!mayUse(user, "captions")) throw refuse(403, `${TOOL_NAMES.captions} isn't switched on for your account`);
   if (!mayChange(user, "captions")) throw refuse(403, `${TOOL_NAMES.captions} is read-only for your account`);
@@ -46,6 +67,22 @@ export async function captionsFromRender(user: SessionUser, o: {
   const notHeard = (why: string) => `Not transcribed: ${why}. In ${TOOL_NAMES.captions}, Transcribe runs in the browser and needs no key.`;
 
   if (!o.old) {
+    if (o.seedWords?.length) {
+      const seeded = cuesFromTimelineWords(o.seedWords);
+      if (seeded.cues.length) {
+        const made = await createProjectFromFile({
+          owner: user.username,
+          name: o.name,
+          clipName: o.name,
+          file: o.file,
+          duration: info.duration,
+          later: true,
+          workspace: o.workspace,
+          initialData: seeded,
+        });
+        return { project: made.projectId, clip: made.clipId, captioning: false, seeded: true };
+      }
+    }
     const made = await createProjectFromFile({ owner: user.username, name: o.name, clipName: o.name, file: o.file, duration: info.duration, later: true, workspace: o.workspace });
     if ("refused" in route) return { project: made.projectId, clip: made.clipId, captioning: false, note: notHeard(route.refused) };
     captionInBackground(user, made.projectId, made.clipId, o.name, route.engine, o.workspace);

@@ -188,11 +188,13 @@ export const editorTools: ToolModule = {
     },
     {
       name: "voice_make",
-      description: "Speak one approved passage (up to 5,000 characters) with ElevenLabs credits and save to the Media Library. Voice is a name or id, default last used. Only text is spoken. For long scripts use voice_plan first.",
+      description: "Speak one approved passage (up to 5,000 characters) with ElevenLabs credits and save to the Media Library. Voice is a name or id, default last used. Pass optional tts_text when pronunciation needs phonetic respelling while keeping canonical display/caption spelling in text. For long scripts use voice_plan first.",
       inputSchema: {
         type: "object",
         properties: {
-          text: str, voice: str, name: str,
+          text: str,
+          tts_text: { type: "string", description: "Optional pronunciation override sent to ElevenLabs instead of text; canonical spelling in text is kept for titles and aligned captions/SRT." },
+          voice: str, name: str,
           timestamps: { type: "boolean", description: "Request word timings with the recording. Confirm availability with media_get." },
           retake: { type: "boolean", description: "Approve spending credits for a new read of this one passage, replacing its reuse link. Keeps the old media." },
           reuse: { type: "boolean", description: "Resume an identical saved take in this workspace, including its direction and neighbouring words. Set on the first request and each retry." },
@@ -481,7 +483,7 @@ export const editorTools: ToolModule = {
     },
     voice_make: async (a, ctx) => {
       if (!a.text) throw new ToolError("Give text: what the voice says.");
-      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "voice", "name", "reuse", "retake", "timestamps", "speed", "stability", "previous_text", "next_text"]));
+      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "tts_text", "voice", "name", "reuse", "retake", "timestamps", "speed", "stability", "previous_text", "next_text"]));
       // Upload none and their computer offline: it goes into the Media Library once that computer is back, as use_file's
       // save does; its card runs until then (library-save.ts ends it)
       if (v.waiting) return { said: v.waiting, save: v.save, note: "Not saved yet: say the line. There is no version_id to make a video from until it is in the library." };

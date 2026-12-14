@@ -214,7 +214,7 @@ describe("a Caption Studio project exported from the chat, with the captions bur
       return r.text;
     };
     expect(await said({})).toBe("Give the project's id: captions_list lists them.");
-    expect(await said({ project, format: "gif" })).toBe("format must be one of: mp4, h264, h265, srt, vtt, prores_alpha.");
+    expect(await said({ project, format: "gif" })).toBe("format must be one of: mp4, h264, h265, clean, srt, vtt, prores_alpha.");
     expect(await said({ project, clip: "other.mp4" })).toBe("“Tiny tumbles” has no clip “other.mp4”. Its clips: tumbles.mp4.");
     // Finals takes 1080p or more: the route's own words
     expect(await said({ project, finals: true })).toMatch(/360×640, below 1080p/);
@@ -469,6 +469,79 @@ describe("a Caption Studio project exported from the chat, with the captions bur
     expect(afterScriptCues[0]!.lines).toBeUndefined();
     expect(afterScriptCues[1]!.id).toBe(70);
     expect(afterScriptCues[1]!.lines).toEqual([1, 1]);
+  });
+
+  it("supports multi-deliverable captions_export (formats, include_srt, include_vtt, include_clean) and single clean export", async () => {
+    const { captionsTools } = await import("./captions");
+    const exportPosts: Record<string, unknown>[] = [];
+    const proj = {
+      id: "proj-multi",
+      name: "Episode One",
+      fps: 30,
+      clips: [
+        {
+          id: "clip-1",
+          name: "episode_one.mp4",
+          hasOriginal: true,
+          duration: 12,
+          srcWidth: 1920,
+          srcHeight: 1080,
+          cues: [
+            {
+              id: 1,
+              start: 0.5,
+              end: 2.0,
+              words: [
+                { id: 1, text: "Hello", start: 0.5, end: 1.0 },
+                { id: 2, text: "world", start: 1.1, end: 2.0 },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const ctx = {
+      user: { username: "ana", role: "admin" as const, cloud: true, off: [] },
+      origin: "https://captions.example",
+      api: async () => new Response("{}"),
+      sure: async () => {},
+      notTheirs: async () => false,
+      json: async <T>(url: string, method = "GET", body?: unknown): Promise<T> => {
+        if (url === "/api/exports" && method === "POST") {
+          exportPosts.push(body as Record<string, unknown>);
+          return { id: `exp-${exportPosts.length}`, kind: "burn", filename: "Episode One.mp4", status: "queued", progress: 0 } as unknown as T;
+        }
+        return proj as unknown as T;
+      },
+    };
+
+    const cleanOnly = (await captionsTools.handlers.captions_export!({ project: "proj-multi", format: "clean" }, ctx)) as Record<string, unknown>;
+    expect(cleanOnly).toMatchObject({
+      id: "proj-multi",
+      format: "clean",
+      file: "episode_one.mp4",
+      download: "https://captions.example/api/projects/proj-multi/clips/clip-1/original",
+    });
+    expect(exportPosts).toHaveLength(0);
+
+    const bundle = (await captionsTools.handlers.captions_export!(
+      { project: "proj-multi", format: "h264", include_clean: true, include_srt: true, include_vtt: true },
+      ctx,
+    )) as {
+      formats: string[];
+      export: string;
+      deliverables: Record<string, Record<string, unknown>>;
+    };
+    expect(bundle.formats).toEqual(["h264", "clean", "srt", "vtt"]);
+    expect(bundle.export).toBe("exp-1");
+    expect(bundle.deliverables.h264).toMatchObject({ format: "h264", export: "exp-1" });
+    expect(bundle.deliverables.clean).toMatchObject({
+      format: "clean",
+      download: "https://captions.example/api/projects/proj-multi/clips/clip-1/original",
+    });
+    expect(String(bundle.deliverables.srt?.content)).toContain("Hello world");
+    expect(String(bundle.deliverables.vtt?.content)).toContain("WEBVTT");
+    expect(exportPosts).toHaveLength(1);
   });
 });
 
