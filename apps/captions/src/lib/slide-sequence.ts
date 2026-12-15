@@ -10,7 +10,7 @@ export function slideSequence(id: string, name: string, revision: string | undef
   const track = (kind: "Video" | "Audio") => ({
     OTIO_SCHEMA: "Track.1", kind, name: kind === "Video" ? "V1" : "A1",
     children: slides.map((s) => {
-      const duration = range(s.ms || hold);
+      const duration = range(s.ms || s.holdMs || hold);
       if (kind === "Audio" && !s.video) return { OTIO_SCHEMA: "Gap.1", source_range: duration };
       return {
         OTIO_SCHEMA: "Clip.2", name: s.name, source_range: duration,

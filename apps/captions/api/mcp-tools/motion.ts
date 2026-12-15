@@ -1,4 +1,4 @@
-import type { Design } from "../../contracts/design";
+import { slideFiles, type Design } from "../../contracts/design";
 import { ToolError, str, type Args, type ToolContext, type ToolModule } from "./types";
 
 const integer = { type: "integer", minimum: 0 };
@@ -54,11 +54,15 @@ export const motionTools: ToolModule = {
       const url = `/api/designs/${encodeURIComponent(String(a.id))}`;
       const { native } = await ctx.json<Design>(url);
       if (!native || native.at !== reply.at) throw new ToolError("The design changed during export.");
+      const requested = Array.isArray(a.frames) ? new Set(a.frames) : undefined;
       const frames = native.frames.flatMap((f, n) => {
-        if (Array.isArray(a.frames) && !a.frames.includes(f.id)) return [];
-        const path = `${ctx.origin}${url}/native/frames/${n}`;
-        return [{ ...f, png: `${path}?v=${native.at}`, mp4: f.video ? `${path}/video?v=${native.at}` : undefined }];
+        if (requested && !requested.has(f.id)) return [];
+        if (!f.w || !f.h || (f.ms && !f.video)) throw new ToolError(`Slide ${n + 1} did not finish exporting.`);
+        const files = slideFiles(String(a.id), native, n, !!requested);
+        return [{ ...f, png: ctx.origin + files.png, mp4: f.video ? ctx.origin + files.mp4 : undefined }];
       });
+      if (requested && frames.length !== requested.size) throw new ToolError("A requested slide is missing from this page.");
+      if (!frames.length) throw new ToolError("No slides to export.");
       return { ...reply, frames };
     },
   },

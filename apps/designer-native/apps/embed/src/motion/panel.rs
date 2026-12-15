@@ -7,6 +7,28 @@ use std::time::{Duration, Instant};
 
 type Stamp = (u64, u64, NodeId, u32);
 type Preview = mpsc::Receiver<(Stamp, Result<ColorImage, String>)>;
+struct PictureJob {
+    doc: Arc<Document>,
+    stamp: Stamp,
+    resolution: f64,
+    ctx: egui::Context,
+    send: mpsc::Sender<(Stamp, Result<ColorImage, String>)>,
+}
+// The panel only submits after consuming its pending result. While a
+// render is underway scrubbing updates the next time without queuing frames.
+fn renderer() -> mpsc::Sender<PictureJob> {
+    let (tx, rx) = mpsc::channel::<PictureJob>();
+    std::thread::spawn(move || {
+        for PictureJob { doc, stamp, resolution, ctx, send } in rx {
+            let result = video::preview(&doc, stamp.2, true, f64::from(stamp.3) / 1000., resolution)
+                .map(|p| ColorImage::from_rgba_premultiplied([p.width() as usize, p.height() as usize], p.data()));
+            if send.send((stamp, result)).is_ok() {
+                ctx.request_repaint()
+            }
+        }
+    });
+    tx
+}
 
 struct Stroke {
     at: Instant,
@@ -68,6 +90,7 @@ pub struct Panel {
     time: f64,
     texture: Option<(Stamp, TextureHandle)>,
     pending: Option<Preview>,
+    renderer: Option<mpsc::Sender<PictureJob>>,
     failed: Option<Stamp>,
     matching: Option<Match>,
     drawing: bool,
@@ -108,6 +131,7 @@ impl Default for Panel {
             time: 0.,
             texture: None,
             pending: None,
+            renderer: None,
             failed: None,
             matching: None,
             drawing: false,
@@ -127,31 +151,6 @@ impl Default for Panel {
     }
 }
 
-fn span(n: &Node) -> Option<(f64, f64)> {
-    let mut lo = f64::INFINITY;
-    let mut hi = 0_f64;
-    let mut visit = |v: f64| {
-        lo = lo.min(v);
-        hi = hi.max(v)
-    };
-    for t in &n.motion.tracks {
-        for k in &t.keys {
-            visit(k.time_ms as f64)
-        }
-    }
-    for c in &n.motion.clips {
-        visit(c.delay_ms as f64);
-        visit(f64::from(c.delay_ms) + f64::from(c.duration_ms))
-    }
-    if let Some(m) = Motion::read(n) {
-        for c in m.tracks() {
-            for k in c {
-                visit(k.ms)
-            }
-        }
-    }
-    lo.is_finite().then_some((lo, hi))
-}
 fn swatch(ink: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", ink[0], ink[1], ink[2])
 }
@@ -176,7 +175,11 @@ impl Panel {
             self.close();
             return;
         }
-        let ids = ds.selection.clone();
+        let ids: Vec<_> = ds
+            .selection
+            .iter()
+            .flat_map(|&id| if ds.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) { ds.doc.frames_in(id) } else { vec![id] })
+            .collect();
         let Some(id) = ids.first().copied() else {
             self.close();
             return;
@@ -190,7 +193,15 @@ impl Panel {
             let open = self.open;
             let auto = self.auto;
             let copy = if self.source.is_some_and(|(uid, _)| uid == ds.uid) { self.copy } else { None };
-            *self = Self { open, auto, exporting: self.exporting.take(), source: Some((ds.uid, frame)), copy, ..Default::default() };
+            *self = Self {
+                open,
+                auto,
+                renderer: self.renderer.take(),
+                exporting: self.exporting.take(),
+                source: Some((ds.uid, frame)),
+                copy,
+                ..Default::default()
+            };
         }
         if let Some(t) = &ds.text_edit
             && t.anchor != t.caret
@@ -226,6 +237,7 @@ impl Panel {
         let mut more = false;
         let mut save = None;
         let mut sequence = false;
+        let mut selected_movie = false;
         let page = ds.page;
         let mut open = true;
         let window = egui::Window::new("Animate slide")
@@ -433,26 +445,28 @@ impl Panel {
                     save = Some(poster(&doc, frame).map(f64::from).unwrap_or(self.time))
                 }
             });
-            ui.collapsing("Whole page", |ui| {
+            ui.collapsing("Movie export", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Still length");
                     ui.add(egui::DragValue::new(&mut self.hold).range(1..=u32::MAX).speed(25).suffix(" ms"));
                     ui.checkbox(&mut self.portrait, "Fit 9:16");
                 });
                 sequence = ui
-                    .add_enabled(self.exporting.is_none(), egui::Button::new(if self.exporting.is_none() { "Export movie" } else { "Exporting movie…" }))
+                    .add_enabled(self.exporting.is_none(), egui::Button::new(if self.exporting.is_none() { "Export whole page" } else { "Exporting movie…" }))
                     .clicked();
+                selected_movie = ui.add_enabled(self.exporting.is_none(), egui::Button::new("Export selected slides")).clicked();
             });
         };
         window.show(&ctx, controls);
-        if sequence {
+        if sequence || selected_movie {
+            let only = selected_movie.then(|| ids.iter().filter_map(|&id| video::slide(&doc, id)).collect::<Vec<_>>());
             let (send, receive) = mpsc::channel();
             self.exporting = Some(receive);
             let (hold, portrait) = (self.hold, self.portrait);
             let doc = doc.clone();
             app.pick_save("Export movie", "Slides.mp4", &["mp4"], move |_, path| {
                 std::thread::spawn(move || {
-                    let _ = send.send(super::sequence::movie(&doc, page, &path, hold, portrait));
+                    let _ = send.send(super::sequence::movie(&doc, page, &path, hold, portrait, only.as_deref()));
                     ctx.request_repaint();
                 });
             });
@@ -493,6 +507,7 @@ impl Panel {
     }
     fn close(&mut self) {
         self.open = false;
+        self.renderer = None;
         self.player = None;
         self.preparing = None;
         self.clock = None;
@@ -550,14 +565,12 @@ impl Panel {
             self.pending = Some(rx);
             let ctx = ui.ctx().clone();
             let resolution = (scale * ctx.pixels_per_point() as f64).min(1.);
-            let doc = doc.clone();
-            std::thread::spawn(move || {
-                let result = video::preview(&doc, frame, true, f64::from(stamp.3) / 1000., resolution)
-                    .map(|p| ColorImage::from_rgba_premultiplied([p.width() as usize, p.height() as usize], p.data()));
-                if tx.send((stamp, result)).is_ok() {
-                    ctx.request_repaint()
-                }
-            });
+            let job = PictureJob { doc: doc.clone(), stamp, resolution, ctx, send: tx };
+            if self.renderer.get_or_insert_with(renderer).send(job).is_err() {
+                self.renderer = None;
+                self.pending = None;
+                self.error = Some("The preview worker stopped".into());
+            }
         }
         if let Some(rx) = &self.matching {
             match rx.try_recv() {

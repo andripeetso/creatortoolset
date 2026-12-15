@@ -669,10 +669,17 @@ export interface DesignNative {
    * /api/designs/:id/native/frames/<n>/video), drawn and sent by the Mac app at an export, or by the account's AI
    * with the document it hands in. videoVersion 1 means the renderer handled audio, even for a silent export.
    */
-  frames: { id?: number; name: string; w: number; h: number; ms?: number; video?: true; videoVersion?: 1; pictureSources?: string[]; section?: { id: number; name: string; ancestors?: number[] } }[];
+  frames: { id?: number; name: string; w: number; h: number; ms?: number; holdMs?: number; video?: true; videoVersion?: 1; pictureSources?: string[]; section?: { id: number; name: string; ancestors?: number[] } }[];
 }
 
 export const framesReady = (native: DesignNative) => native.frames.every((frame) => frame.w > 0 && frame.h > 0);
+
+/** A selected export can read one finished image before the rest of this save is drawn. */
+export function slideFiles(id: string, native: DesignNative, index: number, selected = false) {
+  const path = `/api/designs/${encodeURIComponent(id)}/native/frames/${index}`;
+  const suffix = `?v=${native.at}`;
+  return { png: path + suffix + (selected && !framesReady(native) ? "&selected=1" : ""), mp4: path + "/video" + suffix };
+}
 
 export interface DesignSummary {
   id: string;

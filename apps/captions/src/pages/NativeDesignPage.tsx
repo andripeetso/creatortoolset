@@ -1,7 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Download, X } from "lucide-react";
 import { toast } from "sonner";
-import { framesReady, DESIGN_LIMITS, type Design, type DesignNative } from "@contracts/design";
+import { slideFiles, framesReady, DESIGN_LIMITS, type Design, type DesignNative } from "@contracts/design";
 import { AppBar } from "@/components/AppBar";
 import { DesignLoader } from "@/components/design/DesignLoader";
 import { useShareTheme } from "@/components/ShareTheme";
@@ -53,11 +53,11 @@ async function downloadFrames(d: Design, only?: Set<number>, canRender = false, 
   if (only && frames.length !== only.size) throw new Error("The selected frames changed. Select them again.");
   if (!d.native || frames.some(({ frame }) => !frame.w || !frame.h)) throw new Error("The latest slides are still being drawn. Try exporting again.");
   if (canRender && frames.some(({ frame }) => frame.ms && !frame.video)) throw new Error("A video could not be drawn. Try exporting again.");
-  const early = only && !framesReady(d.native) ? "&selected=1" : "";
   const files: { name: string; data: Uint8Array }[] = [];
   const digits = Math.max(2, String(frames.length).length);
   for (const { n, frame } of frames) {
-    const r = await fetch(frame.video ? videoUrl(d, n) : frameUrl(d, n) + early);
+    const urls = slideFiles(d.id, d.native, n, !!only);
+    const r = await fetch(frame.video ? urls.mp4 : urls.png);
     if (!r.ok) throw new Error(`Frame ${n + 1} has no ${frame.video ? "video" : "picture"} yet`);
     files.push({ name: `${fileName(d.name)}-${String(files.length + 1).padStart(digits, "0")}.${frame.video ? "mp4" : "png"}`, data: new Uint8Array(await r.arrayBuffer()) });
   }

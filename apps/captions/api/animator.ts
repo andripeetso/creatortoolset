@@ -227,7 +227,7 @@ function toSummary(meta: AnimatorMeta): AnimationSummary {
     name: meta.name,
     text: meta.text,
     mode: meta.mode,
-    ...(hasClip ? { clipMode: meta.clipMode ?? meta.mode } : {}),
+    ...(hasClip ? { clipMode: meta.clipMode ?? meta.mode, clipRev: meta.clipRev, clipFps: meta.clipFps } : {}),
     ...(meta.styleId ? { styleId: meta.styleId } : {}),
     width: meta.width,
     height: meta.height,
@@ -307,6 +307,7 @@ function queueMacDraw(meta: AnimatorMeta): void {
   withdraw(db, vid);
   rmSync(path.join(animatorItemDir(meta.owner, meta.id), "draw"), { recursive: true, force: true });
   meta.drawMode = meta.mode;
+  meta.drawFps = meta.fps;
   meta.status = "queued";
   meta.error = undefined;
   meta.updatedAt = Date.now();
@@ -618,6 +619,7 @@ animatorApp.post("/:id/draw", async (c) => {
   writing.set(key, ctl);
   withdraw(libraryDb(), animatorVersionId(owner, id));
   delete meta.drawMode;
+  delete meta.drawFps;
   meta.customScript = false;
   meta.status = "writing";
   meta.error = undefined;
@@ -686,6 +688,7 @@ animatorApp.post("/:id/stop", (c) => {
   cancelAnimatorRelay(owner, id);
   withdraw(libraryDb(), animatorVersionId(owner, id));
   delete meta.drawMode;
+  delete meta.drawFps;
   meta.status = hasFinalClip(meta) ? "done" : "draft";
   meta.error = undefined;
   meta.updatedAt = Date.now();
@@ -1043,6 +1046,8 @@ async function runEffectCraftRender(
     syncMetaFromEcInfo(fresh, rendered.info);
     fresh.mode = mode;
     fresh.clipMode = mode;
+    fresh.clipRev = fresh.rev + 1;
+    fresh.clipFps = rendered.info.fps;
     fresh.status = "done";
     fresh.error = undefined;
     fresh.rev += 1;

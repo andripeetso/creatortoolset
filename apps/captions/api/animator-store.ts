@@ -44,6 +44,9 @@ export interface AnimatorMeta {
   mode: AnimationMode;
   /** Mode of the finished clip currently on disk (may differ from `mode` if toggled before redrawing). */
   clipMode?: AnimationMode;
+  clipRev?: number;
+  clipFps?: number;
+  drawFps?: number;
   /** Mode snapshotted when the active Mac draw was queued, so a mid-draw mode toggle cannot reject the upload. */
   drawMode?: AnimationMode;
   customScript: boolean;
@@ -160,7 +163,7 @@ export function animatorCardsDraw(vid: string): CardsDraw | null {
   return {
     width: meta.width,
     height: meta.height,
-    fps: meta.fps,
+    fps: meta.drawFps ?? meta.fps,
     script,
     cards: [
       {
@@ -174,7 +177,7 @@ export function animatorCardsDraw(vid: string): CardsDraw | null {
           seconds,
           width: meta.width,
           height: meta.height,
-          fps: meta.fps,
+          fps: meta.drawFps ?? meta.fps,
           words: [],
           mode,
           ...(meta.note ? { note: meta.note } : {}),
@@ -225,7 +228,10 @@ export function finishAnimatorDraw(vid: string): void {
   rmSync(animatorClipPath(ref.owner, ref.id, staleMode, false), { force: true });
   rmSync(path.join(animatorItemDir(ref.owner, ref.id), "draw"), { recursive: true, force: true });
   meta.clipMode = mode;
+  meta.clipRev = meta.rev + 1;
+  meta.clipFps = meta.drawFps ?? meta.fps;
   delete meta.drawMode;
+  delete meta.drawFps;
   meta.status = "done";
   meta.error = undefined;
   meta.rev += 1;
@@ -245,6 +251,7 @@ export function failAnimatorDraw(vid: string, why: string): void {
   if (!ref || !meta) return;
   rmSync(path.join(animatorItemDir(ref.owner, ref.id), "draw"), { recursive: true, force: true });
   delete meta.drawMode;
+  delete meta.drawFps;
   meta.status = "failed";
   meta.error = why.slice(0, 500) || "The draw failed";
   meta.updatedAt = Date.now();

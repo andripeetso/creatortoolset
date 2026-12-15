@@ -84,7 +84,16 @@ export async function designerDocument(bytes: Buffer, page?: number) {
         if (typeof node.name === "string" && /^\[(Generated|AI-edited|Source)\]/i.test(node.name)) sources.add(node.name);
         for (const inner of node.children ?? []) pending.push(inner);
       }
-      return { id, name: name || `Frame ${i + 1}`, w: 0, h: 0, ...(section ? { section } : {}), ...(sources.size ? { pictureSources: [...sources] } : {}) };
+      const data = doc.nodes[id]?.plugin_data as Record<string, unknown> | undefined;
+      const motion = data?.["ct.motion.v1"];
+      let holdMs: number | undefined;
+      if (typeof motion === "string") {
+        try {
+          const ms = JSON.parse(motion)?.duration;
+          if (Number.isSafeInteger(ms) && ms > 0) holdMs = ms;
+        } catch { /* An unreadable extension does not prevent opening the artwork. */ }
+      }
+      return { id, ...(holdMs ? { holdMs } : {}), name: name || `Frame ${i + 1}`, w: 0, h: 0, ...(section ? { section } : {}), ...(sources.size ? { pictureSources: [...sources] } : {}) };
     });
   return { frames, nodes: doc.nodes };
 }

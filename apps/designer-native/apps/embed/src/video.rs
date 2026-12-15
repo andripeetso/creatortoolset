@@ -268,11 +268,13 @@ fn scaled_picture(doc: &Document, frame: NodeId, animated: bool, secs: f64, scal
     let page = doc.page_of(frame).ok_or("this frame is not in the document")?;
     let setting = ExportSetting::default();
     let area = export_area(doc, &[frame], &setting).ok_or("this frame has nothing to draw")?;
-    let moved = animated.then(|| {
+    let moved = if animated {
         let mut at = motion::evaluate_measured(doc, page, secs * 1000.0, &LaidOutText);
-        crate::motion::evaluate(&mut at, frame, secs * 1000.0);
-        at
-    });
+        crate::motion::evaluate(&mut at, frame, secs * 1000.0)?;
+        Some(at)
+    } else {
+        None
+    };
     let at = moved.as_ref().unwrap_or(doc);
     let live = Live { time: secs, pointer: None };
     let mut picture = figcraft_render::render_area_at(at, &drawn_layers(at, &[frame], &setting), area, scale, live)

@@ -2241,7 +2241,9 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "craft-audio",
  "craft-media",
+ "craft-video",
  "eframe",
  "egui",
  "figcraft-cli",

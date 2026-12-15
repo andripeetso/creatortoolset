@@ -28,12 +28,23 @@ fn match_patch(a: &[u8], b: &[u8], size: (i32, i32), at: (i32, i32), search: i32
     }
     best
 }
+fn parent_space(doc: &Document, frame: NodeId, id: NodeId) -> Result<Affine, String> {
+    let parent = doc.node(id).and_then(|n| n.parent).ok_or("Missing tracked layer")?;
+    let map = doc.world_transform(parent).inverse() * doc.world_transform(frame);
+    if !map.as_coeffs().iter().all(|v| v.is_finite()) {
+        return Err("The parent transform has no inverse".into());
+    }
+    let [a, b, c, d, _, _] = map.as_coeffs();
+    Ok(Affine::new([a, b, c, d, 0., 0.]))
+}
 pub(super) fn track(doc: &Document, frame: NodeId, p: &Value) -> Result<(Curve, Curve), String> {
     let n = doc.get(frame).map_err(|e| e.to_string())?;
     let scale = (480. / n.width.max(n.height)).min(1.);
     let mut x = (p["point"][0].as_f64().ok_or("Select a tracking point")? * scale) as i32;
     let mut y = (p["point"][1].as_f64().ok_or("Select a tracking point")? * scale) as i32;
     let origin = (x, y);
+    let target = NodeId(p["node"].as_u64().ok_or("Select a layer to track")?);
+    let local = parent_space(doc, frame, target)?;
     let mut prev = None::<Vec<u8>>;
     let mut keys = (vec![], vec![]);
     let start = p["start"].as_u64().unwrap_or(0);
@@ -61,9 +72,10 @@ pub(super) fn track(doc: &Document, frame: NodeId, p: &Value) -> Result<(Curve, 
             x = nx;
             y = ny;
         }
-        let key = |v: i32| Key { ms: time as f64, value: f64::from(v) / scale, ease: Ease::Linear };
-        keys.0.push(key(x - origin.0));
-        keys.1.push(key(y - origin.1));
+        let key = |v: f64| Key { ms: time as f64, value: v / scale, ease: Ease::Linear };
+        let delta = local * Point::new(f64::from(x - origin.0), f64::from(y - origin.1));
+        keys.0.push(key(delta.x));
+        keys.1.push(key(delta.y));
         prev = Some(pixels);
         if time == end {
             break;
@@ -83,4 +95,15 @@ fn track_moves_with_the_feature() {
         }
     }
     assert_eq!(match_patch(&a, &b, (40, 40), (16, 17), 12).0, 23)
+}
+#[test]
+fn tracking_converts_slide_displacement_to_the_parents_axes() {
+    let mut s = figcraft_engine::Session::new();
+    let mut create = |p| NodeId(s.execute("node.create", &p).unwrap()["id"].as_u64().unwrap());
+    let f = create(json!({"type":"frame","x":400,"y":200}));
+    let parent = create(json!({"type":"frame","parent":f}));
+    let target = create(json!({"type":"ellipse","parent":parent}));
+    s.doc_mut().unwrap().node_mut(parent).unwrap().transform = Affine::new([0., 2., -3., 0., 80., 40.]);
+    let delta = parent_space(s.doc().unwrap(), f, target).unwrap() * Point::new(12., 6.);
+    assert_eq!(delta, Point::new(3., -4.));
 }

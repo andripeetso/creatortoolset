@@ -38,6 +38,8 @@ figcraft-render = { workspace = true }
 figcraft-format = { workspace = true }
 # Read the same MP4, MOV and WebM track tables as FigCraft without launching a process in the inspector.
 craft-media = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a", default-features = false, features = ["isobmff", "matroska"] }
+craft-video = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a", features = ["vp9-decode"] }
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
 egui = { workspace = true }
 # the desktop app's own feature list, so both build the same eframe
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }

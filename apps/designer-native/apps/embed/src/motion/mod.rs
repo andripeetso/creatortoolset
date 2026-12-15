@@ -16,6 +16,7 @@ pub use commands::{cli, requests};
 mod panel;
 pub use panel::Panel;
 mod link;
+mod overlay;
 pub mod sequence;
 pub mod sound;
 #[cfg(test)]
@@ -103,22 +104,43 @@ impl Motion {
 pub fn moving(n: &Node) -> bool {
     Motion::read(n).is_some_and(|m| m.animated())
 }
-pub fn timing(doc: &Document, id: NodeId, mut base: crate::video::Length) -> crate::video::Length {
-    let mut last = base.ms;
-    for layer in doc.subtree(id) {
-        let Some(m) = doc.node(layer).and_then(Motion::read) else { continue };
-        for c in m.tracks() {
-            if let Some(k) = c.last() {
-                last = last.max(k.ms.ceil() as u32)
-            }
-        }
-        if let Some(link) = m.link
-            && link.fps > 0
-        {
-            last = last.max((link.frames as f64 * 1000. / link.fps as f64).ceil() as u32)
+/// Shared by the ruler, cue alignment and automatic slide duration.
+fn span(n: &Node) -> Option<(f64, f64)> {
+    let mut first = f64::INFINITY;
+    let mut last = 0_f64;
+    let mut include = |a: f64, b: f64| {
+        first = first.min(a);
+        last = last.max(b)
+    };
+    for t in &n.motion.tracks {
+        if let (Some(a), Some(b)) = (t.keys.first(), t.end_ms()) {
+            include(a.time_ms.into(), b.into())
         }
     }
-    base.ms = last;
+    for c in &n.motion.clips {
+        include(c.delay_ms.into(), c.end_ms(0).into())
+    }
+    if let Some(m) = Motion::read(n) {
+        for curve in m.tracks() {
+            if let (Some(a), Some(b)) = (curve.first(), curve.last()) {
+                include(a.ms, b.ms)
+            }
+        }
+    }
+    first.is_finite().then_some((first, last))
+}
+pub fn timing(doc: &Document, id: NodeId, mut base: crate::video::Length) -> crate::video::Length {
+    for layer in doc.subtree(id) {
+        let Some(n) = doc.node(layer) else { continue };
+        if let Some((_, end)) = span(n) {
+            base.ms = base.ms.max(end.ceil() as u32)
+        }
+        if let Some(link) = Motion::read(n).and_then(|m| m.link)
+            && link.fps > 0.
+        {
+            base.ms = base.ms.max((link.frames as f64 * 1000. / link.fps).ceil() as u32)
+        }
+    }
     if let Some(m) = doc.node(id).and_then(Motion::read) {
         base.ms = m.duration.filter(|v| *v > 0).unwrap_or(base.ms);
         base.fps = m.fps.filter(|v| *v > 0).unwrap_or(base.fps);
@@ -146,13 +168,33 @@ impl Quote {
     }
     fn locate(&self, s: &str) -> Option<(usize, usize)> {
         let len = self.text.chars().count();
+        if self.text.is_empty() {
+            return None;
+        }
+        let original = format!("{}{}{}", self.before, self.text, self.after);
+        if original == s {
+            return Some((self.start, self.start + len));
+        }
+        // A surviving copy can be a better match for a different occurrence
+        // in the original sentence. Never steal that copy after a deletion.
+        let score_at = |old_left: &str, old_right: &str, left: &str, right: &str| {
+            left.chars().rev().zip(old_left.chars().rev()).take_while(|(a, b)| a == b).count()
+                + right.chars().zip(old_right.chars()).take_while(|(a, b)| a == b).count()
+        };
+        let fewer = original.matches(&self.text).count() > s.matches(&self.text).count();
         let mut best = None;
         let mut ambiguous = false;
         for (offset, _) in s.match_indices(&self.text) {
             let left = &s[..offset];
             let right = &s[offset + self.text.len()..];
-            let score = left.chars().rev().zip(self.before.chars().rev()).take_while(|(a, b)| a == b).count()
-                + right.chars().zip(self.after.chars()).take_while(|(a, b)| a == b).count();
+            let score = score_at(&self.before, &self.after, left, right);
+            if fewer
+                && original
+                    .match_indices(&self.text)
+                    .any(|(i, _)| i != self.before.len() && score_at(&original[..i], &original[i + self.text.len()..], left, right) >= score)
+            {
+                continue;
+            }
             if best.is_none_or(|(n, _)| score > n) {
                 best = Some((score, left.chars().count()));
                 ambiguous = false
@@ -248,22 +290,17 @@ fn lines(rs: &[Rect]) -> Vec<[f64; 4]> {
     rs.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect()
 }
 
-pub fn evaluate(doc: &mut Document, frame: NodeId, ms: f64) {
+pub fn evaluate(doc: &mut Document, frame: NodeId, ms: f64) -> Result<(), String> {
     let nodes: Vec<_> = doc.subtree(frame).into_iter().filter_map(|id| Some((id, Motion::read(doc.node(id)?)?))).collect();
     for (id, m) in &nodes {
         if !m.animated() {
             continue;
         }
+        if let Some(link) = &m.link {
+            link.sample(doc, *id, sample(&m.source, ms, ms).max(0.))?;
+        }
         let Some(n) = doc.node_mut(*id) else { continue };
         n.transform = Affine::translate((sample(&m.x, ms, 0.), sample(&m.y, ms, 0.))) * n.transform;
-        if let Some(link) = &m.link
-            && link.frames > 1
-        {
-            let at = ((sample(&m.source, ms, ms).max(0.) * f64::from(link.fps) / 1000.) as usize).min(link.frames - 1);
-            for (i, paint) in n.fills.iter_mut().take(link.frames).enumerate() {
-                paint.visible = i == at;
-            }
-        }
         if !m.source.is_empty() {
             for p in n.fills.iter_mut().chain(&mut n.strokes) {
                 if let PaintKind::Image(i) = &mut p.kind {
@@ -308,4 +345,5 @@ pub fn evaluate(doc: &mut Document, frame: NodeId, ms: f64) {
             }
         }
     }
+    Ok(())
 }

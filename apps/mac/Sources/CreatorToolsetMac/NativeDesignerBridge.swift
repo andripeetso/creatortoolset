@@ -241,38 +241,15 @@ final class NativeDesignerBridge {
     // would let all its waiters race each other on the next turn of the main actor.
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var busy = false
-    private func animatorInfo(_ id: String, site: Site) async throws -> (rev: Int, name: String, fps: Int, overlay: Bool) {
+    private func animatorInfo(_ id: String, site: Site) async throws -> (rev: Int, name: String, fps: Double, overlay: Bool) {
         let data = try await site.getData("/api/animator/\(id)")
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let item = json["item"] as? [String: Any], item["hasClip"] as? Bool == true,
-              let rev = item["rev"] as? Int, let fps = item["fps"] as? Int, fps > 0 else {
+              let fps = (item["clipFps"] ?? item["fps"]) as? Double, fps > 0 else {
             throw NativeEditorRPCError.remoteError("Export the animation in Animator first.")
         }
-        return (rev, item["name"] as? String ?? "Animation", fps, (item["clipMode"] ?? item["mode"]) as? String == "overlay")
-    }
-
-    nonisolated static func animationPictures(_ file: URL, overlay: Bool, folder: URL) async throws -> [String] {
-        if !overlay {
-            let movie = folder.appendingPathComponent(UUID().uuidString + ".mp4")
-            try FileManager.default.copyItem(at: file, to: movie)
-            return [movie.path]
-        }
-        guard let ffmpeg = HelperCheckJob.ffmpeg else { throw NativeEditorRPCError.remoteError("Needs FFmpeg") }
-        return try await Task.detached {
-            let frames = folder.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: frames, withIntermediateDirectories: true)
-            let process = Process()
-            process.executableURL = ffmpeg
-            process.arguments = ["-nostdin", "-v", "error", "-c:v", "libvpx-vp9", "-i", file.path,
-                                 "-an", "-pix_fmt", "rgba", "-fps_mode", "passthrough", frames.appendingPathComponent("%09d.png").path]
-            try process.run()
-            process.waitUntilExit()
-            let files = try FileManager.default.contentsOfDirectory(atPath: frames.path).sorted()
-            guard process.terminationStatus == 0, !files.isEmpty else {
-                throw NativeEditorRPCError.remoteError("Could not read the transparent animation.")
-            }
-            return files.map { frames.appendingPathComponent($0).path }
-        }.value
+        // A legacy export has no recorded revision. Never assign it the current project revision.
+        return (item["clipRev"] as? Int ?? 0, item["name"] as? String ?? "Animation", fps, (item["clipMode"] ?? item["mode"]) as? String == "overlay")
     }
 
     private func acquire() async {
@@ -371,9 +348,11 @@ final class NativeDesignerBridge {
                             let (file, _) = try await site.download("/api/animator/\(source)/clip")
                             defer { try? FileManager.default.removeItem(at: file) }
                             let current = try await animatorInfo(source, site: site)
-                            guard current.rev == metadata.rev, activeScope == scope, generation == gen else { return invalid }
-                            let files = try await Self.animationPictures(file, overlay: metadata.overlay, folder: folder)
-                            entry["pictures"] = files
+                            guard current.rev == metadata.rev, current.overlay == metadata.overlay, current.fps == metadata.fps, activeScope == scope, generation == gen else { return invalid }
+                            let asset = folder.appendingPathComponent(UUID().uuidString + (metadata.overlay ? ".webm" : ".mp4"))
+                            try FileManager.default.copyItem(at: file, to: asset)
+                            entry["pictures"] = [asset.path]
+                            entry["overlay"] = metadata.overlay
                             entry["revision"] = metadata.rev
                             entry["name"] = metadata.name
                             entry["fps"] = metadata.fps

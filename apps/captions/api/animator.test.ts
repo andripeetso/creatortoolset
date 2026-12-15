@@ -286,6 +286,7 @@ describe("standalone Animator API", () => {
     const created = await call("maker", "POST", "/api/animator", {
       name: "Ääni & Titel",
       text: "Switch mode test",
+      fps: 30,
       mode: "cutaway",
     });
     const { item } = (await created.json()) as { item: { id: string } };
@@ -297,7 +298,7 @@ describe("standalone Animator API", () => {
     const jobId = claimed.job!.id;
 
     // While the Mac is drawing MP4, the user switches mode to overlay for the next draw
-    const switchedMidDraw = await call("maker", "PATCH", `/api/animator/${item.id}`, { mode: "overlay" });
+    const switchedMidDraw = await call("maker", "PATCH", `/api/animator/${item.id}`, { mode: "overlay", fps: 60 });
     expect(switchedMidDraw.status).toBe(200);
 
     // Mac finishes uploading the MP4 that was actually drawn -> succeeds and records clipMode: "cutaway"
@@ -314,7 +315,7 @@ describe("standalone Animator API", () => {
     const detail = (await (await call("maker", "GET", `/api/animator/${item.id}`)).json()) as {
       item: { status: string; mode: string; clipMode?: string; hasClip: boolean; rev: number };
     };
-    expect(detail.item).toMatchObject({ status: "done", mode: "overlay", clipMode: "cutaway", hasClip: true, rev: 1 });
+    expect(detail.item).toMatchObject({ status: "done", mode: "overlay", fps: 60, clipMode: "cutaway", clipFps: 30, clipRev: 1, hasClip: true, rev: 1 });
 
     // Clip still plays as MP4 even though mode is now overlay, and download preserves UTF-8 filename
     const dlRes = await call("maker", "GET", `/api/animator/${item.id}/clip?download=1`);

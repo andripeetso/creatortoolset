@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 // design and opening of the document, including across network reconnects.
 type Data = Record<string, unknown>;
 type Work = { id: string; request: Data };
-type Window = { view: string; give: (work?: Work) => void };
+type Window = { view: string; give?: (work?: Work) => void; busy?: boolean; expiry?: ReturnType<typeof setTimeout> };
 type Reply = { owner: string; design: string; view: string; finish: (reply: Data) => void };
 const windows = new Map<string, Map<string, Window>>();
 const replies = new Map<string, Reply>();
@@ -13,22 +13,39 @@ const key = (owner: string, design: string) => JSON.stringify([owner, design]);
 export function listenForMotion(owner: string, design: string, view: string, signal: AbortSignal): Promise<{ work?: Work }> {
   if (signal.aborted) return Promise.resolve({});
   const k = key(owner, design);
-  windows.get(k)?.get(view)?.give();
   const views = windows.get(k) ?? new Map<string, Window>();
   windows.set(k, views);
+  const window: Window = views.get(view) ?? { view };
+  window.give?.();
+  clearTimeout(window.expiry);
+  views.set(view, window);
   return new Promise((resolve) => {
     const abort = () => give();
     const timer = setTimeout(abort, 22000);
     function give(work?: Work) {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
-      views.delete(view);
-      if (!views.size) windows.delete(k);
+      window.give = undefined;
+      // A busy opening still counts when choosing among multiple views.
+      if (!window.busy) expire(k, window, signal.aborted);
       resolve(work ? { work } : {});
     }
-    views.set(view, { view, give });
+    window.give = give;
     signal.addEventListener("abort", abort, { once: true });
   });
+}
+
+// Leave an opening registered between a reply or poll timeout and its next listen.
+function expire(k: string, window: Window, closed = false) {
+  clearTimeout(window.expiry);
+  const remove = () => {
+    const views = windows.get(k);
+    if (views?.get(window.view) !== window || window.busy || window.give) return;
+    views.delete(window.view);
+    if (!views.size) windows.delete(k);
+  };
+  if (closed) remove();
+  else window.expiry = setTimeout(remove, 1000);
 }
 
 export function motionReply(owner: string, design: string, view: string, id: string, data: Data) {
@@ -46,17 +63,21 @@ export async function motionRequest(owner: string, design: string, request: Data
     if (views) {
       if (!request.view && views.size > 1) return { error: "Choose the open view to use.", views: [...views.keys()] };
       const win = request.view ? views.get(String(request.view)) : views.values().next().value;
-      if (win) {
+      if (win?.give && !win.busy) {
+        const give = win.give;
+        win.busy = true;
         const id = randomUUID(); const view = win.view;
         return new Promise((resolve) => {
           const timer = setTimeout(() => finish({ error: "The window did not answer. Inspect the current revision before retrying a change." }), request.export ? 600000 : 90000);
-          function finish(reply: Data) {
+          const finish = (reply: Data) => {
             clearTimeout(timer);
             replies.delete(id);
+            win.busy = false;
+            if (!win.give) expire(k, win);
             resolve({ ...reply, view });
-          }
+          };
           replies.set(id, { owner, design, view: win.view, finish });
-          win.give({ id, request });
+          give({ id, request });
         });
       }
     }

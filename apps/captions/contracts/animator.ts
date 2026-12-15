@@ -73,6 +73,9 @@ export interface AnimationSummary {
   hasClip: boolean;
   /** Mode of the finished clip currently on disk (`cutaway` = MP4, `overlay` = WebM); may differ from `mode` until redrawn. */
   clipMode?: AnimationMode;
+  /** The completed render retains its identity when the project changes. */
+  clipRev?: number;
+  clipFps?: number;
   hasStill: boolean;
   hasPreview: boolean;
   layerCount?: number;

@@ -443,7 +443,7 @@ impl Designer {
             let ctx = ui.ctx().clone();
             let before = fig.session.journal.len();
             control::drain(requests, &mut fig.control_queue);
-            crate::motion::requests(&mut fig.session, &mut fig.control_queue);
+            crate::motion::requests(&mut fig.session, &mut fig.control_queue, requests, &ctx);
             windows::guard(fig, &ctx, |fig| fig.background_tick(&ctx));
             fig.close_path(&ctx);
             windows::guard(fig, &ctx, |fig| {

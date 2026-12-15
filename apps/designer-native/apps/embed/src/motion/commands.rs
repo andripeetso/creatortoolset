@@ -1,6 +1,6 @@
 use super::*;
 use figcraft_doc::anim::motion::{Clip, ClipDirection, ClipKind, ClipMode};
-use figcraft_engine::Session;
+use figcraft_engine::{BatchScope, BatchStep, EngineError, Session};
 use figcraft_ui_egui::{ControlReply, ControlRequest};
 use std::{ffi::OsString, path::Path};
 
@@ -138,25 +138,13 @@ fn preset(n: &Node, p: &Value, name: &str, start: u32, duration: u32, ease: Ease
 
 /// Convert helpers to regular document commands. Free-form engine commands can be
 /// interleaved, or used alone, including symbolic references in a native batch.
-fn expand(doc: &Document, p: &Value, changes: &mut BTreeMap<NodeId, Motion>, commands: &mut Vec<Value>) -> Result<(), String> {
-    let Some(op) = p["op"].as_str() else {
-        commands.push(p.clone());
-        return Ok(());
-    };
+fn expand(doc: &Document, p: &Value, prepared: Option<&mut Value>, commands: &mut Vec<Value>) -> Result<(), String> {
+    let op = p["op"].as_str().ok_or("Missing motion operation")?;
     let id = node(p, "node")?;
     let n = doc.node(id).ok_or_else(|| format!("Missing layer {}", id.0))?;
     if n.locked || doc.ancestors(id).iter().any(|&a| doc.node(a).is_some_and(|x| x.locked)) {
         return Err(format!("Locked layer {}", id.0));
     }
-    // Several helpers in the same undo step can target a single layer.
-    let mut current;
-    let n = if let Some(replacement) = commands.iter().rev().find(|c| c["command"] == "motion.replace" && c["params"]["node"].as_u64() == Some(id.0)) {
-        current = n.clone();
-        current.motion = serde_json::from_value(replacement["params"]["motion"].clone()).map_err(|e| e.to_string())?;
-        &current
-    } else {
-        n
-    };
     let frame = crate::video::slide(doc, id).ok_or("Select a layer inside a slide")?;
     let start = number(p, "start", 0)?;
     let duration = number(p, "duration", 500)?;
@@ -198,14 +186,14 @@ fn expand(doc: &Document, p: &Value, changes: &mut BTreeMap<NodeId, Motion>, com
         {
             params["index"] = json!(index)
         }
-        commands.push(json!({"command":"node.create","params":params,"as":p.get("as").cloned().unwrap_or_else(||json!(format!("stroke{}",commands.len())))}));
+        commands.push(json!({"command":"node.create","params":params}));
         return Ok(());
     }
     if op == "move" {
         commands.push(preset(n, p, p["kind"].as_str().unwrap_or("Fade"), start, duration, ease)?);
         return Ok(());
     }
-    let m = changes.entry(id).or_insert_with(|| Motion::read(n).unwrap_or_default());
+    let mut m = Motion::read(n).unwrap_or_default();
     match op {
         "set" => {
             let mut value = json!(m);
@@ -216,7 +204,7 @@ fn expand(doc: &Document, p: &Value, changes: &mut BTreeMap<NodeId, Motion>, com
                     value[k] = v.clone()
                 }
             }
-            *m = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            m = serde_json::from_value(value).map_err(|e| e.to_string())?;
         }
         "reveal" => {
             m.to = segment(start, duration, 0., 1., ease);
@@ -225,32 +213,16 @@ fn expand(doc: &Document, p: &Value, changes: &mut BTreeMap<NodeId, Motion>, com
         "erase" => m.from = segment(start, duration, 0., 1., ease),
         "bind" => m.anchor = Some(bind(doc, frame, node(p, "target")?, p)?.0),
         "detach" => m.anchor = None,
-        "retime" => commands.push(retime(n, m, p)?),
+        "retime" => commands.push(retime(n, &mut m, p)?),
         "sync" => {
-            let mut earliest = f64::INFINITY;
-            for curve in m.tracks() {
-                if let Some(k) = curve.first() {
-                    earliest = earliest.min(k.ms)
-                }
-            }
-            for t in &n.motion.tracks {
-                if let Some(k) = t.keys.first() {
-                    earliest = earliest.min(k.time_ms.into())
-                }
-            }
-            for c in &n.motion.clips {
-                earliest = earliest.min(c.delay_ms.into())
-            }
-            if !earliest.is_finite() {
-                return Err("Choose a layer with motion".into());
-            }
+            let (earliest, _) = span(n).ok_or("Choose a layer with motion")?;
             let cue = p["ms"].as_f64().ok_or("Give a word, marker or beat time in milliseconds")?;
-            commands.push(retime(n, m, &json!({"shift":cue-earliest}))?);
+            commands.push(retime(n, &mut m, &json!({"shift":cue-earliest}))?);
             m.other.insert("cue".into(), json!({"ms":cue,"label":p["label"]}));
         }
         "clear" => {
             let link = m.link.take();
-            *m = Motion { link, ..Default::default() };
+            m = Motion { link, ..Default::default() };
             commands.push(json!({"command":"motion.replace","params":{"node":id,"motion":{}}}));
         }
         "copy" => {
@@ -264,22 +236,51 @@ fn expand(doc: &Document, p: &Value, changes: &mut BTreeMap<NodeId, Motion>, com
         }
         "track" => {
             (m.x, m.y) = super::tracking::track(doc, frame, p)?;
+            if let Some(edit) = prepared {
+                edit["op"] = json!("set");
+                edit["values"] = json!({"x":m.x,"y":m.y});
+            }
         }
         _ => return Err(format!("Unknown motion operation {op}")),
     }
-    m.validate()
+    m.validate()?;
+    commands.push(m.set(id));
+    Ok(())
 }
 pub(super) fn apply(s: &mut Session, ops: &[Value], label: &str) -> Result<Value, String> {
-    let doc = s.doc().map_err(|e| e.to_string())?;
-    let mut commands = Vec::new();
-    let mut changes = BTreeMap::new();
-    for p in ops {
-        expand(doc, p, &mut changes, &mut commands)?
-    }
-    for (id, m) in changes {
-        commands.push(m.set(id))
-    }
-    s.execute("command.batch", &json!({"label":label,"commands":commands})).map_err(|e| e.to_string())
+    apply_ordered(s, ops, label, None)
+}
+
+fn apply_ordered(s: &mut Session, ops: &[Value], label: &str, mut prepared: Option<&mut [Value]>) -> Result<Value, String> {
+    // One public step per edit. Native references keep their original numbering
+    // even when a helper needs several internal commands.
+    let steps: Vec<_> = ops
+        .iter()
+        .map(|p| BatchStep {
+            command: p["command"].as_str().unwrap_or_default().to_owned(),
+            params: p.get("params").cloned().unwrap_or_else(|| json!({})),
+            name: p["as"].as_str().map(str::to_owned),
+        })
+        .collect();
+    let mut scope = BatchScope::new(&steps).map_err(|e| e.to_string())?;
+    s.grouped(label, |s| {
+        for (i, (p, step)) in ops.iter().zip(steps).enumerate() {
+            if p["op"].as_str().is_none() {
+                s.batch_step(&mut scope, &step.command, &step.params)?;
+                continue;
+            }
+            let mut commands = Vec::new();
+            let prepared = prepared.as_deref_mut().map(|edits| &mut edits[i]);
+            expand(s.doc()?, p, prepared, &mut commands).map_err(EngineError::Other)?;
+            if let [cmd] = commands.as_slice() {
+                s.batch_step(&mut scope, cmd["command"].as_str().unwrap(), &cmd["params"])?;
+            } else {
+                s.batch_step(&mut scope, "command.batch", &json!({"commands":commands}))?;
+            }
+        }
+        Ok(json!(scope.into_results()))
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn state(s: &Session, p: &Value) -> Result<Value, String> {
@@ -305,7 +306,7 @@ fn state(s: &Session, p: &Value) -> Result<Value, String> {
         "audio":ds.doc.node(ds.page).map(figcraft_doc::anim::motion::audio_of),"range":ds.text_edit.as_ref().map(|t|[t.anchor.min(t.caret),t.anchor.max(t.caret)])}))
 }
 
-fn run(s: &mut Session, p: &Value, live: bool) -> Result<Value, String> {
+fn run(s: &mut Session, p: &Value, live: bool, prepared: Option<&mut [Value]>) -> Result<Value, String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let ds = s.ds().map_err(|e| e.to_string())?;
     if live && ds.path.as_deref() != p["document"].as_str() {
@@ -348,7 +349,7 @@ fn run(s: &mut Session, p: &Value, live: bool) -> Result<Value, String> {
                 }
             }
         }
-        let result = apply(s, ops, p["label"].as_str().unwrap_or("Animate slide"))?;
+        let result = apply_ordered(s, ops, p["label"].as_str().unwrap_or("Animate slide"), prepared)?;
         let ds = s.ds().map_err(|e| e.to_string())?;
         return Ok(json!({"document":ds.uid,"revision":ds.revision,"changed":result,"selection":ds.selection}));
     }
@@ -383,7 +384,44 @@ fn allowed(command: &str) -> bool {
     )
 }
 
-pub fn requests(s: &mut Session, queue: &mut Vec<ControlRequest>) {
+// Render and analyse immutable snapshots away from the event loop. Replaying
+// the ordered edits on the snapshot lets a tracker see earlier edits. Only
+// the curves travel back to the UI, where the normal revision and undo rules
+// apply. A timed-out request stays cancellable until the actual commit.
+fn background(s: &Session, mut q: ControlRequest, pending: crate::control::Queue, ctx: egui::Context) {
+    let Ok(ds) = s.ds() else {
+        let _ = q.reply.send(ControlReply { id: q.id, result: Err("No open design".into()) });
+        return;
+    };
+    let (doc, uid, revision, page, path, selection) = (ds.doc.clone(), ds.uid, ds.revision, ds.page, ds.path.clone(), ds.selection.clone());
+    std::thread::spawn(move || {
+        if q.is_cancelled() {
+            return;
+        }
+        let mut view = Session::new();
+        let ds = view.ds_mut().unwrap();
+        ds.doc = doc;
+        ds.uid = uid;
+        ds.revision = revision;
+        ds.page = page;
+        ds.selection = selection;
+        ds.path = path;
+        let mut edits = q.params["edits"].as_array().cloned().unwrap_or_default();
+        let result = run(&mut view, &q.params, true, Some(&mut edits));
+        if result.as_ref().is_ok_and(|v| v.get("changed").is_some()) {
+            if q.is_cancelled() {
+                return;
+            }
+            q.params["edits"] = Value::Array(edits);
+            pending.lock().unwrap_or_else(|e| e.into_inner()).push(q);
+            ctx.request_repaint();
+        } else {
+            q.state.commit(|| q.reply.send(ControlReply { id: q.id, result }));
+        }
+    });
+}
+
+pub fn requests(s: &mut Session, queue: &mut Vec<ControlRequest>, pending: &crate::control::Queue, ctx: &egui::Context) {
     let mut i = 0;
     while i < queue.len() {
         if queue[i].method != "designer.motion" {
@@ -391,8 +429,13 @@ pub fn requests(s: &mut Session, queue: &mut Vec<ControlRequest>) {
             continue;
         }
         let q = queue.remove(i);
-        if q.state.start() {
-            let result = run(s, &q.params, true);
+        if q.params["times"].is_array()
+            || q.params.get("audio").is_some()
+            || q.params["edits"].as_array().is_some_and(|ops| ops.iter().any(|op| op["op"] == "track"))
+        {
+            background(s, q, pending.clone(), ctx.clone());
+        } else if q.state.start() {
+            let result = run(s, &q.params, true, None);
             let _ = q.reply.send(ControlReply { id: q.id, result });
         }
     }
@@ -417,7 +460,7 @@ pub fn cli(args: &[OsString]) -> Result<Value, String> {
     let p: Value = serde_json::from_slice(&std::fs::read(request).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let mut s = Session::new();
     s.execute("file.open", &json!({"path":Path::new(file)})).map_err(|e| e.to_string())?;
-    let result = run(&mut s, &p, false)?;
+    let result = run(&mut s, &p, false, None)?;
     if let Some(path) = out {
         s.execute("file.save", &json!({"path":Path::new(path)})).map_err(|e| e.to_string())?;
     } else if p.get("edits").is_some() {

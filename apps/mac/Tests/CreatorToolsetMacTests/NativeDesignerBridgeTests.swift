@@ -142,6 +142,24 @@ final class NativeDesignerBridgeTests: XCTestCase {
         let look = try await bridge.rpc("designer.motion", ["document": file.path, "frame": frame, "times": [0, 250, 600]]) as? [String: Any]
         let images = try XCTUnwrap(look?["images"] as? [[String: Any]])
         XCTAssertEqual(Set(images.compactMap { $0["png"] as? String }).count, 3)
+        // The tracker prepares curves from the unsaved slide on a worker. The
+        // surrounding edits still run in order in one live request.
+        let state = try await bridge.rpc("designer.motion", ["document": file.path, "frame": frame]) as? [String: Any]
+        let layers = try XCTUnwrap(state?["layers"] as? [[String: Any]])
+        let ink = try XCTUnwrap(layers.first { $0["path"] is String }?["id"] as? Int)
+        let tracked: [[String: Any]] = [
+            ["command": "motion.keyframe", "params": ["ids": [ink], "property": "Opacity", "time": 50]],
+            ["op": "track", "node": ink, "point": [60, 60], "start": 100, "duration": 200],
+            ["op": "sync", "node": ink, "ms": 10]
+        ]
+        _ = try await bridge.rpc("designer.motion", ["document": file.path, "uid": try XCTUnwrap(state?["document"]),
+            "revision": try XCTUnwrap(state?["revision"]), "edits": tracked])
+        let after = try await bridge.rpc("designer.motion", ["document": file.path, "frame": frame]) as? [String: Any]
+        let result = try XCTUnwrap((after?["layers"] as? [[String: Any]])?.first { $0["id"] as? Int == ink })
+        let motion = try XCTUnwrap(result["motion"] as? [String: Any])
+        let keys = try XCTUnwrap(motion["x"] as? [[String: Any]])
+        XCTAssertEqual(keys.count, 3)
+        XCTAssertEqual(keys.first?["ms"] as? Int, 110)
         _ = try await run("file.save", ["path": file.path])
         let poster = root.appendingPathComponent("Poster.png")
         let reply = try await bridge.rpc("designer.poster", ["document": file.path, "frame": frame, "path": poster.path]) as? [String: Any]

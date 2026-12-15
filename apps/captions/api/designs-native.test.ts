@@ -42,6 +42,18 @@ describe("native document revisions", () => {
     return { d, p, original, initial, saved, rev: saved.native!.revision!, at: saved.native!.at };
   }
 
+  it("keeps a custom still hold without marking the slide as a video", async () => {
+    const { p, at } = await start();
+    const bytes = await designerArchive({ pages: [1], nodes: {
+      1: { id: 1, type: "page", children: [2] },
+      2: { id: 2, type: "frame", plugin_data: { "ct.motion.v1": JSON.stringify({ duration: 1450 }) } },
+    } });
+    const save = await send("PUT", p + "?since=" + at + "&revision=" + randomUUID(), bytes);
+    const frame = (await save.json<Design>()).native!.frames[0]!;
+    expect(frame.holdMs).toBe(1450);
+    expect(frame.ms).toBeUndefined();
+  });
+
   it("exports the selected page without changing the file's opening page", async () => {
     const { p, at } = await start();
     const bytes = await designerArchive({ pages: [1, 3], current_page: 1, nodes: {
