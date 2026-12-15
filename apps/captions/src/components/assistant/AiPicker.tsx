@@ -12,14 +12,15 @@ import { cn } from "@/lib/utils";
  * The message box's AI button, in both chats: 3-pane picker with left provider rail (Favorites + providers),
  * sub-provider grouped models respecting hidden/favorite settings, and dynamic Reasoning + Mode options.
  */
-export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fallback?: Selection; onChange: (ai: Selection | null) => void }) {
+export function AiPicker({ ai, fallback: given, onChange, forLayouts = false }: { ai?: Selection; fallback?: Selection; onChange: (ai: Selection | null) => void; forLayouts?: boolean }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [showLegacy, setShowLegacy] = useState(false);
   const [railTab, setRailTab] = useState<string>("");
   const view = useProviders().data;
   const set = view && activeSet(view);
-  const fallback = given ?? set?.settings.default;
+  const base = given ?? (forLayouts ? set?.settings.jobs.workshop : undefined) ?? set?.settings.default;
+  const fallback: Selection | undefined = forLayouts && base ? { ...base, effort: "low" } : base;
   const shown = ai ?? fallback;
   if (!view || !set || !shown) return null;
 
@@ -73,8 +74,8 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
         <button
           type="button"
           className="flex h-8 min-w-0 max-w-36 shrink items-center gap-1.5 rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          aria-label={`AI for this chat: ${label}${ai ? "" : " (default)"}`}
-          title={ai ? `This chat's AI: ${nameOf(shown.instance)}, ${label}` : `Default AI: ${nameOf(shown.instance)}, ${label}`}
+          aria-label={forLayouts ? `Layout model · ${label}` : `AI for this chat: ${label}${ai ? "" : " (default)"}`}
+          title={forLayouts ? `Layout model · ${nameOf(shown.instance)}, ${label} · Low effort` : ai ? `This chat's AI: ${nameOf(shown.instance)}, ${label}` : `Default AI: ${nameOf(shown.instance)}, ${label}`}
         >
           <ProviderLogo driver={driverOf(shown.instance)} inherit className="size-3.5 opacity-80" />
           <span className={cn("truncate", !ai && "opacity-70")}>{label}</span>
@@ -107,7 +108,7 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
           selectedModelOf={(inst) => (ai?.instance === inst.id ? ai.model : "")}
           onPickModel={(inst, m) => {
             const nextMode = resolveModeForPick(inst, m, infoMaps.get(inst.id) ?? new Map(), shown.instance, shown.mode);
-            pick(withSelectionMode({ instance: inst.id, model: m, effort: shown.effort }, nextMode));
+            pick(forLayouts ? { instance: inst.id, model: m, effort: "low" } : withSelectionMode({ instance: inst.id, model: m, effort: shown.effort }, nextMode));
           }}
           showLegacy={showLegacy}
           onToggleLegacy={() => setShowLegacy((v) => !v)}
@@ -123,7 +124,7 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
             )
           }
         />
-        <ModelOptionsColumn
+        {!forLayouts && <ModelOptionsColumn
           heading="Reasoning"
           efforts={activeEfforts}
           effort={shown.effort}
@@ -133,7 +134,7 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
           fallbackMode={fallback?.mode}
           onEffort={(e) => pick(withSelectionMode({ ...shown, effort: e }, shown.mode))}
           onMode={(nextMode) => pick(withSelectionMode(shown, nextMode))}
-        />
+        />}
       </PopoverContent>
     </Popover>
   );

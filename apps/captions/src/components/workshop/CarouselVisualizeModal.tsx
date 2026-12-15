@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, LayoutGrid, RectangleHorizontal, X } from "lucide-react";
 import { CtMark } from "@/components/CtMark";
 import { backdropClose } from "@/components/ui/dialog";
@@ -26,11 +26,14 @@ export type LayoutPass = {
 };
 
 type View = "all" | "swipe";
+type PreviewCard = (index: number, width: number) => ReactNode;
 
 const pickOn = "rounded-md border border-violet-500/60 bg-violet-600/20 px-2 py-0.5 text-[11px] text-violet-950 dark:text-violet-100";
 const pickOff = "rounded-md border border-border bg-background/70 px-2 py-0.5 text-[11px] text-muted-foreground hover:border-violet-400/50 hover:text-foreground";
 
 export function CarouselVisualizeModal({
+  start,
+  previewCard,
   blocks,
   caption,
   typeId,
@@ -42,6 +45,8 @@ export function CarouselVisualizeModal({
   onReorder,
   onLayouts,
 }: {
+  start: "all" | number;
+  previewCard: PreviewCard;
   blocks: VisualizeBlock[];
   caption: string;
   typeId?: string | null;
@@ -61,14 +66,17 @@ export function CarouselVisualizeModal({
     () => visualizeCarousel({ typeId: type.id, blocks, caption, compose }),
     [type.id, blocks, caption, compose],
   );
-  const [view, setView] = useState<View>("all");
-  const [index, setIndex] = useState(0);
+  const [view, setView] = useState<View>(start === "all" ? "all" : "swipe");
+  const [planning, setPlanning] = useState(false);
+  const slides = planning ? model.slides : model.slides.filter((s) => !s.ghost).map((s, i) => ({ ...s, n: i + 1 }));
+  const card: PreviewCard = planning ? (i, width) => <CarouselSlideCard slide={slides[i]!} width={width} /> : previewCard;
+  const [index, setIndex] = useState(start === "all" ? 0 : start);
   const [dragKey, setDragKey] = useState<string | null>(null);
   const [overKey, setOverKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<null | "gen" | "pick">(null);
   const [layoutError, setLayoutError] = useState<string | null>(null);
-  const count = model.slides.length;
-  const current = model.slides[Math.min(index, Math.max(0, count - 1))];
+  const count = slides.length;
+  const current = slides[Math.min(index, Math.max(0, count - 1))];
   const live = !!compose;
   const variants = live ? storedLayouts!.variants : [];
 
@@ -136,6 +144,11 @@ export function CarouselVisualizeModal({
             <h2 id="carousel-visualize-title" className="text-base font-semibold">
               Visualize carousel
             </h2>
+            <div className="mt-1 flex flex-wrap gap-1">
+              <button type="button" aria-pressed={!planning} className={planning ? pickOff : pickOn} onClick={() => setPlanning(false)}>Live layouts</button>
+              <button type="button" aria-pressed={planning} className={planning ? pickOn : pickOff} onClick={() => setPlanning(true)}>Image plan</button>
+            </div>
+            {planning && <>
             <p className="mt-0.5 text-[11px] text-muted-foreground">
               {type.summary} · {type.min}–{type.max} slides
             </p>
@@ -184,6 +197,7 @@ export function CarouselVisualizeModal({
                 {layoutError ? <span className="text-[11px] text-red-500">{layoutError}</span> : null}
               </div>
             ) : null}
+            </>}
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -206,7 +220,7 @@ export function CarouselVisualizeModal({
           </div>
         </div>
 
-        {model.gaps.length ? (
+        {planning && model.gaps.length ? (
           <ul className="shrink-0 border-b border-border bg-muted/30 px-4 py-2 text-[12px] text-amber-800 dark:text-amber-200/90">
             {model.gaps.map((g) => (
               <li key={g.id}>{g.text}</li>
@@ -215,9 +229,10 @@ export function CarouselVisualizeModal({
         ) : null}
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-zinc-925 px-4 py-5">
-          {view === "all" ? (
+          {!count ? <p className="py-12 text-center text-sm text-muted-foreground">No slides</p> :
+          view === "all" ? (
             <div className="flex flex-wrap justify-center gap-5">
-              {model.slides.map((s) => {
+              {slides.map((s, i) => {
                 const draggable = canDrag && !s.ghost && !!s.blockKey;
                 return (
                   <div
@@ -241,7 +256,8 @@ export function CarouselVisualizeModal({
                     }}
                     className={`flex flex-col items-center gap-1.5 ${overKey === s.blockKey && dragKey && dragKey !== s.blockKey ? "opacity-80 ring-2 ring-violet-400/70" : ""} ${dragKey === s.blockKey ? "opacity-40" : ""}`}
                   >
-                    <div
+                    <button
+                      type="button"
                       draggable={draggable}
                       aria-label={draggable ? `Reorder ${slideChrome(s)}` : slideChrome(s)}
                       onDragStart={(e) => {
@@ -259,25 +275,24 @@ export function CarouselVisualizeModal({
                       }}
                       className={draggable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}
                     >
-                      <CarouselSlideCard slide={s} width={196} />
-                    </div>
-                    <p className="text-[11px] text-zinc-400">{slideChrome(s)}</p>
+                      {card(i, 196)}
+                    </button>
+                    <p className="text-[11px] text-muted-foreground">{slideChrome(s)}</p>
                   </div>
                 );
               })}
             </div>
           ) : current ? (
             <SwipeView
-              slides={model.slides}
+              slides={slides}
+              card={card}
               index={Math.min(index, count - 1)}
               onIndex={setIndex}
               busy={busy === "gen"}
-              canRedo={!!onLayouts && aiAvailable && !locked && live}
+              canRedo={planning && !!onLayouts && aiAvailable && !locked && live}
               onRedo={redoSlide}
             />
-          ) : (
-            <p className="py-12 text-center text-sm text-zinc-500">No slides</p>
-          )}
+          ) : null}
         </div>
       </div>
     </div>
@@ -286,6 +301,7 @@ export function CarouselVisualizeModal({
 
 function SwipeView({
   slides,
+  card,
   index,
   onIndex,
   busy,
@@ -293,6 +309,7 @@ function SwipeView({
   onRedo,
 }: {
   slides: ReturnType<typeof visualizeCarousel>["slides"];
+  card: PreviewCard;
   index: number;
   onIndex: (i: number) => void;
   busy: boolean;
@@ -305,7 +322,7 @@ function SwipeView({
   const next = slides[index + 1];
   return (
     <div className="flex flex-col items-center gap-4">
-      <div className="flex items-center justify-center gap-3">
+      <div className="flex w-full items-center justify-center gap-1 md:gap-3">
         <button
           type="button"
           disabled={index <= 0}
@@ -316,19 +333,19 @@ function SwipeView({
           <ChevronLeft className="h-5 w-5" />
         </button>
         {prev ? (
-          <button type="button" onClick={() => onIndex(index - 1)} className="hidden opacity-40 transition hover:opacity-70 sm:block" aria-label="Previous slide">
-            <CarouselSlideCard slide={prev} width={132} />
+          <button type="button" onClick={() => onIndex(index - 1)} className="hidden opacity-40 transition hover:opacity-70 md:block" aria-label="Previous slide">
+            {card(index - 1, 132)}
           </button>
         ) : (
-          <div className="hidden w-[132px] sm:block" />
+          <div className="hidden w-[132px] md:block" />
         )}
-        <CarouselSlideCard slide={slide} width={300} />
+        <div className="min-w-0">{card(index, 300)}</div>
         {next ? (
-          <button type="button" onClick={() => onIndex(index + 1)} className="hidden opacity-40 transition hover:opacity-70 sm:block" aria-label="Next slide">
-            <CarouselSlideCard slide={next} width={132} />
+          <button type="button" onClick={() => onIndex(index + 1)} className="hidden opacity-40 transition hover:opacity-70 md:block" aria-label="Next slide">
+            {card(index + 1, 132)}
           </button>
         ) : (
-          <div className="hidden w-[132px] sm:block" />
+          <div className="hidden w-[132px] md:block" />
         )}
         <button
           type="button"
@@ -359,7 +376,7 @@ function SwipeView({
             key={s.key}
             type="button"
             onClick={() => onIndex(i)}
-            className={`h-1.5 w-4 rounded-full ${i === index ? "bg-white" : "bg-white/25 hover:bg-white/50"}`}
+            className={`h-1.5 w-4 rounded-full ${i === index ? "bg-foreground" : "bg-foreground/25 hover:bg-foreground/50"}`}
             aria-label={slideChrome(s)}
           />
         ))}

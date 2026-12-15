@@ -1,0 +1,119 @@
+/* The Writing pane can be a fraction of the window. Leave the field its own
+   line when the slide and the editing controls no longer fit side by side. */
+.live-rows { container: slides / inline-size; }
+.live-row { align-items: center; }
+.live-thumbnail { width: clamp(178px, 32cqw, 238px); flex: none; margin-left: 2cqw; cursor: zoom-in; }
+@container slides (width < 470px) {
+  .live-row { flex-wrap: wrap; }
+  .live-row > button:first-child { align-self: flex-start; }
+  .live-thumbnail { width: min(100%, 238px); margin: 0 auto; }
+  .live-row > div:first-of-type { flex-basis: calc(100% - 24px); }
+}
+
+.live-slide, .live-swatch {
+  --ink: #103934;
+  --paper: #fff9eb;
+  --accent: #ffc849;
+  --spot: #ffd365;
+  --display: "Inter ExtraBold", sans-serif;
+  --weight: 800;
+}
+:is(.live-slide, .live-swatch)[data-theme="Punch"] {
+  --ink: #23183e;
+  --paper: #f5f1ff;
+  --accent: #c5fa67;
+  --spot: #c3a8ff;
+  --display: "Archivo Black", sans-serif;
+  --weight: 400;
+}
+:is(.live-slide, .live-swatch)[data-theme="Serif"] {
+  --ink: #451e27;
+  --paper: #fff2ee;
+  --accent: #ffaba0;
+  --spot: #ffa197;
+  --display: "DM Serif Display", Georgia, serif;
+  --weight: 400;
+}
+.live-swatch {
+  font: var(--weight) 13px/1 var(--display);
+  color: var(--ink);
+  background: linear-gradient(110deg, var(--paper) 64%, var(--accent) 64%);
+}
+.live-slide {
+  container-type: inline-size;
+  flex: none;
+  max-width: 100%;
+  aspect-ratio: 4/5;
+  overflow: hidden;
+  border-radius: 5px;
+  box-shadow: 0 1px 2px #0001, 0 4px 12px #0001, 0 0 0 1px #0000000b;
+  text-align: left;
+  color: var(--ink);
+  background: var(--paper);
+  user-select: none;
+}
+.live-slide[data-tone="dark"] { color: var(--paper); background: var(--ink); --spot: var(--accent); }
+.live-slide[data-tone="accent"] { background: var(--accent); --spot: var(--paper); }
+.live-sheet {
+  display: grid;
+  height: 100%;
+  padding: 7.7cqw;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  row-gap: 5cqw;
+  font: 700 3.6cqw/1 "Inter", sans-serif;
+}
+.live-folio, .live-progress { display: flex; justify-content: space-between; align-items: center; }
+.live-folio { letter-spacing: .04em; font-variant-numeric: tabular-nums; }
+.live-slide[data-tone="dark"] .live-folio svg { color: var(--accent); }
+.live-progress { height: 1.9em; gap: 6cqw; }
+.live-progress > div { flex: 1; background: color-mix(in srgb, currentColor 15%, transparent); }
+.live-progress > div > div { height: .85cqw; background: currentColor; }
+.live-copy {
+  --fit: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1em;
+  overflow: auto;
+  scrollbar-width: thin;
+  text-wrap: pretty;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 500 calc(6.25cqw * var(--fit))/1.3 system-ui, sans-serif;
+  letter-spacing: -.025em;
+}
+.live-copy > * { flex: none; }
+.live-copy > :first-child { margin-top: auto; }
+.live-copy > :last-child { margin-bottom: auto; }
+.live-copy .live-headline {
+  font-family: var(--display);
+  font-weight: var(--weight);
+  line-height: 1.075;
+  letter-spacing: -.05em;
+  text-wrap: balance;
+  /* The display face's descenders extend past the last line box. Keep that
+     overhang inside the measured area even on a bottom-aligned headline. */
+  padding-block: .075em;
+}
+.live-copy mark {
+  color: inherit;
+  background: linear-gradient(transparent 69%, var(--spot) 69% 94%, transparent 94%);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.live-slide[data-tone="dark"] mark { color: var(--spot); background: none; }
+.live-copy img { width: 100%; height: 8em; object-fit: cover; border-radius: 1.6cqw; }
+.live-copy img.solo { height: 100%; }
+.live-copy[data-layout="center"] { text-align: center; text-wrap: balance; }
+.live-copy[data-layout="split"] > p:last-child {
+  margin-top: auto;
+  margin-bottom: .1em;
+  padding-top: .55em;
+  border-top: .55cqw solid;
+}
+.live-copy[data-layout="split"] > :first-child { margin-bottom: auto; }
+.live-copy[data-layout="steps"] p {
+  font: var(--weight) 1.23em/1.15 var(--display);
+  letter-spacing: -.035em;
+}
+.live-copy[data-layout="steps"] p + p { border-top: .45cqw solid; padding-top: .75em; }

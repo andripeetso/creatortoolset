@@ -30,6 +30,7 @@ export function DocView({
   kind,
   preview,
   onPreview,
+  visualize,
   onVisualize,
   onDesign,
   notMine,
@@ -40,6 +41,7 @@ export function DocView({
   kind: WorkshopDocument["kind"];
   preview: boolean;
   onPreview: () => void;
+  visualize?: boolean;
   onVisualize?: () => void;
   /** Design: the carousel's slides as pictures (the designer, /design/:id). */
   onDesign?: () => void;
@@ -77,7 +79,9 @@ export function DocView({
         </button>
       ) : null}
       {kind === "carousel" && onVisualize ? (
-        <button type="button" onClick={onVisualize} className={barBtn} title="Visualize: the slides side by side" aria-label="Visualize">
+        <button type="button" onClick={onVisualize} aria-pressed={!!visualize}
+          className={`${barBtn} aria-pressed:bg-muted aria-pressed:text-foreground`}
+          title={visualize ? "Hide slide layouts" : "See each layout beside its text"} aria-label="Visualize">
           <LayoutGrid className="h-3 w-3" /> <span className={barName}>Visualize</span>
         </button>
       ) : null}

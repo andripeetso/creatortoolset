@@ -1520,8 +1520,9 @@ export default function WorkshopSessionPage() {
                           <DocView
                             kind={activeDoc.kind}
                             preview={docPreview}
-                            onPreview={() => setDocPreview((p) => !p)}
-                            onVisualize={() => setVisualize(true)}
+                            onPreview={() => { setVisualize(false); setDocPreview((p) => !p); }}
+                            visualize={visualize}
+                            onVisualize={() => { setDocPreview(false); setVisualize((v) => !v); }}
                             onDesign={canCreateDesign ? () => void openDesign() : existingDesignId ? () => navigate(`/design/${existingDesignId}`) : undefined}
                             notMine={notMine}
                             onNotMine={toggleNotMine}

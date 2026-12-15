@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { GripVertical, Loader2, Lock, LockOpen, MessageCircleQuestion, Plus, Shuffle, X } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { CarouselVisualizeModal, type LayoutPass } from "./CarouselVisualizeModal";
+import { useCarouselPreview } from "./CarouselPreview";
 import { CaptionHistory } from "./CaptionHistory";
 import { CopyButton } from "./CopyButton";
 import { InlinePicture } from "./PiecePictures";
@@ -637,6 +638,8 @@ function PieceEditor({
   onVersionCaption?: (key: string, text: string) => void;
 }) {
   const [blocks, setBlocks] = useState<EditorBlock[]>(() => fromBlocks(doc.blocks));
+  const carousel = useCarouselPreview(doc, blocks, visualize && !preview && doc.kind === "carousel", !!onLayouts && !locked && aiAvailable);
+  const [overview, setOverview] = useState<"all" | number | null>(null);
   const [hooks, setHooks] = useState<EditorBlock[]>(() => fromBlocks(doc.hooks ?? []));
   const [caption, setCaption] = useState(doc.caption?.text ?? "");
   const [pinned, setPinned] = useState(doc.pinned?.text ?? "");
@@ -853,8 +856,9 @@ function PieceEditor({
   return (
     <div className="relative flex min-h-0 flex-1 flex-col bg-transparent">
       {writing || (locked && !quiet) || saving ? (
-        <span className="absolute right-4 top-2 z-10 rounded-full border border-border bg-background/90 px-2 py-0.5 text-[10px] text-muted-foreground">{writing || (locked && !quiet) ? "Writing…" : "Saving…"}</span>
+        <span className={`pointer-events-none absolute right-4 z-10 rounded-full border border-border bg-background/90 px-2 py-0.5 text-[10px] text-muted-foreground ${carousel ? "bottom-2" : "top-2"}`}>{writing || (locked && !quiet) ? "Writing…" : "Saving…"}</span>
       ) : null}
+      {carousel?.toolbar(() => setOverview("all"), onCloseVisualize)}
       {/* the bar's 8px at all times, out of the right padding (index.css): the text does not move when the piece outgrows its card */}
       <div className="min-h-0 flex-1 overflow-y-scroll px-5 pb-10 pt-8 bars:pr-3">
         {preview ? (
@@ -934,7 +938,7 @@ function PieceEditor({
               </div>
             ) : (
               <>
-            <div className={doc.kind === "carousel" ? "space-y-2" : undefined}>
+            <div className={carousel ? "live-rows space-y-3" : doc.kind === "carousel" ? "space-y-2" : undefined}>
             {blocks.map((b, i) => (
               <div
                 key={b.key}
@@ -951,7 +955,7 @@ function PieceEditor({
                   setOverKey(null);
                 }}
                 onPointerDown={() => (b.id && touched(b) ? setSeenIds((s) => new Set(s).add(b.id!)) : undefined)}
-                className={`group flex gap-2 ${doc.kind === "carousel" ? `${SLIDE_SURFACE} transition-shadow duration-1000 ${touched(b) ? "ring-2 ring-emerald-400/70" : ""}` : `py-4 ${i < blocks.length - 1 ? "border-b border-border/70" : ""}`} ${b.id && lockedIds.includes(b.id) ? "!ring-amber-400/40" : ""} ${overKey === b.key && dragKey && dragKey !== b.key ? "bg-muted/40" : ""} ${dragKey === b.key ? "opacity-50" : ""}`}
+                className={`group flex gap-2 ${carousel ? "live-row" : ""} ${doc.kind === "carousel" ? `${SLIDE_SURFACE} transition-shadow duration-1000 ${touched(b) ? "ring-2 ring-emerald-400/70" : ""}` : `py-4 ${i < blocks.length - 1 ? "border-b border-border/70" : ""}`} ${b.id && lockedIds.includes(b.id) ? "!ring-amber-400/40" : ""} ${overKey === b.key && dragKey && dragKey !== b.key ? "bg-muted/40" : ""} ${dragKey === b.key ? "opacity-50" : ""}`}
               >
                 <button
                   type="button"
@@ -1066,6 +1070,11 @@ function PieceEditor({
                     </div>
                   ) : null}
                 </div>
+                {carousel && (
+                  <button type="button" className="live-thumbnail" aria-label={`Enlarge slide ${i + 1}`} onClick={() => setOverview(i)}>
+                    {carousel.card(i)}
+                  </button>
+                )}
               </div>
             ))}
             </div>
@@ -1247,13 +1256,15 @@ function PieceEditor({
           </div>
         )}
       </div>
-      {visualize && doc.kind === "carousel" && (
+      {carousel && overview !== null && (
         <CarouselVisualizeModal
+          start={overview}
+          previewCard={carousel.card}
           blocks={blocks}
           caption={caption}
           typeId={doc.carouselType}
           locked={locked || writing}
-          onClose={() => onCloseVisualize?.()}
+          onClose={() => setOverview(null)}
           onType={(id) => onCarouselType?.(id)}
           onReorder={move}
           storedLayouts={doc.carouselLayouts}
