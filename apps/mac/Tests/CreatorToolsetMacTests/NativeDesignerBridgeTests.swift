@@ -682,6 +682,45 @@ final class NativeDesignerBridgeTests: XCTestCase {
     }
 
     @MainActor
+    func testOpeningReportsTheIncomingScopeAndRegistersConcurrentFontDownloadsInOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = FakeSite()
+        let secondRequested = DispatchSemaphore(value: 0)
+        fake.answer = { _ in (200, #"{"id":"\#(self.design)","name":"Slides","native":{"at":1000,"frames":[]}}"#) }
+        fake.bytes = { request in
+            switch request.path {
+            case "/fonts/First.ttf":
+                XCTAssertEqual(secondRequested.wait(timeout: .now() + 3), .success)
+                return Data("first".utf8)
+            case "/fonts/Second.ttf":
+                secondRequested.signal()
+                return Data("second".utf8)
+            default: return request.path.contains("/native?v=") ? Data("document".utf8) : nil
+            }
+        }
+        let designer = Designer()
+        let control = MockControlServer(token: "test") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        defer { bridge.terminateSynchronously() }
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "test")
+        var events: [[String: Any]] = []
+        bridge.dispatchEvent = { if $0["type"] as? String == "opening" { events.append($0) } }
+        let action = #"open:{"designId":"\#(design)","rect":\#(rect),"fonts":["/fonts/First.ttf","/fonts/Second.ttf"]}"#
+        let data = try JSONSerialization.data(withJSONObject: ["scope": "incoming", "action": action])
+        let result = await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertTrue(events.allSatisfy { $0["scope"] as? String == "incoming" && $0["designId"] as? String == design })
+        XCTAssertEqual(events.compactMap { $0["stage"] as? String }, ["fonts", "fonts", "checking", "download", "canvas"])
+        XCTAssertEqual(events.prefix(2).compactMap { $0["n"] as? Int }, [1, 2])
+        XCTAssertEqual(events.first?["of"] as? Int, 2)
+        let fonts = control.calls.compactMap { ($0.params["params"] as? [String: Any])?["data"] as? String }
+        XCTAssertEqual(fonts, ["first", "second"].map { Data($0.utf8).base64EncodedString() })
+    }
+
+    @MainActor
     func testCloseAndReloadCheckTheLiveTabAndKeepItOnFailure() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

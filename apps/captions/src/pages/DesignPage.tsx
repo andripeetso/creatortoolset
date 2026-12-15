@@ -50,6 +50,7 @@ import { cn } from "@/lib/utils";
 import { lookOf, styled, unlinked, withLook, type Look } from "@/lib/design/styles";
 import { PictureObjectUrls, referencedPictures } from "@/lib/design/object-urls";
 import { DesignStylesContext } from "@/components/design/StylesSection";
+import { DesignLoader } from "@/components/design/DesignLoader";
 import { DesignGate } from "@/pages/NativeDesignPage";
 import { designerForChat } from "@/lib/native-designer";
 
@@ -118,7 +119,7 @@ export default function DesignRoute() {
   // Clicking the same link again should bring the frames back after a pan.
   const focus = useMemo(() => designFocus(location.search), [location]);
   // in the Mac app the design opens in its own Designer; this page's designer is for everywhere else (NativeDesignPage.tsx)
-  return <DesignGate key={id} id={id} focus={focus} page={() => <DesignPage id={id} focus={focus} />} />;
+  return <DesignGate key={id} id={id} focus={focus} page={(design) => <DesignPage initial={design} focus={focus} />} />;
 }
 
 /**
@@ -130,7 +131,7 @@ export default function DesignRoute() {
 export function DesignEditor({ id, onDone }: { id: string; onDone: () => void }) {
   return (
     <div role="dialog" aria-label="Design" className="fixed inset-0 z-50 bg-background">
-      <DesignGate key={id} id={id} onDone={onDone} page={() => <DesignPage id={id} onDone={onDone} />} />
+      <DesignGate key={id} id={id} onDone={onDone} page={(design) => <DesignPage initial={design} onDone={onDone} />} />
     </div>
   );
 }
@@ -163,7 +164,8 @@ function DesignSide({ name, narrow, open, onOpenChange, children }: {
   );
 }
 
-function DesignPage({ id, focus, onDone }: { id: string; focus?: DesignFocus; onDone?: () => void }) {
+function DesignPage({ initial, focus, onDone }: { initial: Design; focus?: DesignFocus; onDone?: () => void }) {
+  const { id } = initial;
   // the layers, the canvas and what is picked side by side: beside the chats (chat mode) the page asks for that much
   usePageNeeds(920);
   const narrow = usePhoneClipLayout();
@@ -242,20 +244,13 @@ function DesignPage({ id, focus, onDone }: { id: string; focus?: DesignFocus; on
   useEffect(() => void (roomNow.current = room), [room]);
 
   useEffect(() => {
-    getDesign(id).then(
-      (d) => {
-        // the server's pages as this window lays them out (its widths of the words, not the server's guess): what the
-        // window changes is told from what the server has by that, never by the measuring alone
-        const pages = layoutPages(d.pages, measureWords);
-        server.current = { pages, styles: d.styles ?? {}, at: d.updatedAt };
-        setDesign(d);
-        setHist(freshHist({ pages, styles: d.styles ?? {} }));
-        // a canvas with no frame yet opens with the frame tool out: its sizes are in the panel, and a drag draws one
-        if (!d.pages.length) setTool("frame");
-      },
-      (e) => setError(message(e)),
-    );
-  }, [id]);
+    // Start from the same snapshot DesignGate just fetched. Measure it here so layout alone isn't an edit.
+    const pages = layoutPages(initial.pages, measureWords);
+    server.current = { pages, styles: initial.styles ?? {}, at: initial.updatedAt };
+    setDesign(initial);
+    setHist(freshHist({ pages, styles: initial.styles ?? {} }));
+    if (!pages.length) setTool("frame");
+  }, [initial]);
 
   // the words measured again once their fonts are here: every auto layout laid out with them, as it is (no step to undo)
   const ready = hist !== null;
@@ -1565,9 +1560,9 @@ function DesignPage({ id, focus, onDone }: { id: string; focus?: DesignFocus; on
 
   if (!design || !hist) {
     return (
-      <div className="flex min-h-screen flex-col">
+      <div className="flex h-screen flex-col">
         <AppBar tool="Designer">{onDone && <Button size="sm" onClick={onDone}>Done</Button>}</AppBar>
-        <p className="p-6 text-sm text-zinc-500">{error ?? "Opening the design…"}</p>
+        <DesignLoader design={initial} status="Preparing canvas" />
       </div>
     );
   }

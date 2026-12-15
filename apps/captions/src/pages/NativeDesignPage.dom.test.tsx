@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Design } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
+import { getDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { saveDesignerBeforeMessage } from "@/lib/native-designer";
 import { ShareThemeProvider } from "@/components/ShareTheme";
@@ -118,6 +119,48 @@ afterEach(async () => {
 });
 
 describe("where a design opens", () => {
+  it("shows the canvas loader from the first read through the current Mac opening, then reveals the slot", async () => {
+    let loaded!: (design: Design) => void;
+    vi.mocked(getDesign).mockImplementationOnce(() => new Promise<Design>((resolve) => { loaded = resolve; }));
+    let opened!: (answer: object) => void;
+    macApp(true, true, (ask) => ask.startsWith("native-designer:open:") ? new Promise((resolve) => { opened = resolve; }) : undefined);
+    await show(kept);
+    const status = () => host!.querySelector('[role="status"]');
+    expect(status()?.textContent).toContain("Loading design");
+    expect(status()?.querySelector("svg")).toBeTruthy();
+    expect(status()?.querySelector(".editor-loader-sweep")).toBeTruthy();
+    await act(async () => loaded({ ...kept, native: { ...kept.native!, size: 45_000_000 } }));
+    expect(status()?.textContent).toContain(kept.name);
+    expect(status()?.textContent).toContain("2 frames");
+    expect(status()?.textContent).toContain("45 MB");
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(status()?.textContent).toContain("Opening design");
+    expect(host!.querySelector('[data-editor-slot="open"]')).toBeNull();
+    const scope = scoped.find((ask) => ask.action.startsWith("open:"))!.scope;
+    const event = { type: "opening", designId: kept.id, scope };
+    await says({ ...event, stage: "fonts", n: 3, of: 5 });
+    expect(status()?.textContent).toContain("Loading font 3 of 5");
+    await says({ ...event, stage: "download", scope: "previous" });
+    expect(status()?.textContent).toContain("Loading font 3 of 5");
+    await says({ ...event, stage: "download" });
+    expect(status()?.textContent).toContain("Downloading design");
+    await says({ ...event, stage: "canvas" });
+    expect(status()?.textContent).toContain("Preparing canvas");
+    await act(async () => opened({ ok: true }));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(status()).toBeNull();
+    expect(host!.querySelector('[data-editor-slot="open"]')).toBeTruthy();
+  });
+
+  it("replaces the initial loader with a retry if reading the design fails", async () => {
+    vi.mocked(getDesign).mockRejectedValueOnce(new Error("Could not open design"));
+    await show(plain);
+    expect(host!.querySelector('[role="status"]')).toBeNull();
+    expect(host!.textContent).toContain("Could not open design");
+    await press("Retry");
+    expect(host!.textContent).toContain("the page's own designer");
+  });
+
   it("fits linked styles together and a preview's slide alone without reopening the design", async () => {
     macApp(true);
     const href = "/design/" + kept.id;
@@ -601,6 +644,7 @@ describe("where a design opens", () => {
     const first = asks.find((a) => a.startsWith("native-designer:open:"))!;
     expect(first).not.toContain('"script"');
     expect(host!.textContent).toContain("The server did not answer with the design.");
+    expect(host!.querySelector('[role="status"]')).toBeNull();
     expect(host!.textContent).not.toContain("Open as before");
     refuse = false;
     await press("Try again");

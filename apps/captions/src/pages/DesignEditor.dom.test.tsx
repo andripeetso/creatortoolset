@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Design, GroupLayer } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
+import { getDesign } from "@/lib/designs";
 
 // The designer opened over another page (the video editor) on one design: Done saves the change not sent yet, then
 // hands back. The canvas itself is left out (no 2D canvas here): the change is made in the properties panel.
@@ -43,6 +44,7 @@ const settle = () => act(async () => void (await new Promise((r) => setTimeout(r
 const button = (name: string) => [...document.querySelectorAll<HTMLElement>("button,[role=checkbox]")].find((b) => b.textContent?.trim() === name || b.getAttribute("aria-label") === name);
 
 it("opens the one design full screen, and Done saves what was not saved yet before it hands back", async () => {
+  vi.mocked(getDesign).mockClear();
   const onDone = vi.fn();
   host = document.createElement("div");
   document.body.append(host);
@@ -50,6 +52,7 @@ it("opens the one design full screen, and Done saves what was not saved yet befo
   act(() => root!.render(<MemoryRouter><DesignEditor id="d1" onDone={onDone} /></MemoryRouter>));
   await settle();
   expect(document.querySelector('[role="dialog"][aria-label="Design"]')).toBeTruthy();
+  expect(getDesign).toHaveBeenCalledTimes(1);
   // the assistant beside the page is told which design is open
   expect(document.body.textContent).toContain("design id d1");
   // a change: the frame made see-through (saved 700 ms later on its own; Done does not wait for that)

@@ -287,7 +287,7 @@ final class NativeDesignerBridge {
         defer { release() }
         if case .open(let designId, let rect, let script, let fonts) = ask {
             webView?.editorViewport = rect
-            let answer = await open(designId: designId, script: script, fonts: fonts, source: expected)
+            let answer = await open(designId: designId, script: script, fonts: fonts, source: expected, scope: scope)
             if answer["ok"] as? Bool == true {
                 activeScope = scope
                 selection = nil
@@ -446,21 +446,35 @@ final class NativeDesignerBridge {
     /// Hands the Designer the fonts a design may be set in, before the design opens: the app's own and the person's are
     /// files of the server, not fonts of this Mac, and words set in one would be drawn in another. One that does not
     /// load is logged and the design opens without it.
-    private func loadFonts(_ fonts: [String], site: Site) async {
-        for address in fonts where !loadedFonts.contains(address) {
-            do {
-                let bytes = try await site.getData(address)
-                _ = try await run("text.loadFont", ["data": bytes.base64EncodedString()], timeout: 60)
-                loadedFonts.insert(address)
-            } catch {
-                AppLog.write("[native-designer] the font at \(address) was not loaded: \(error.localizedDescription)")
+    private func loadFonts(_ fonts: [String], site: Site, progress: (Int, Int) -> Void) async {
+        let missing = fonts.filter { !loadedFonts.contains($0) }
+        // Overlap the network round trips, keeping only a few files in memory and registering faces in order.
+        let batchSize = 4
+        for start in stride(from: 0, to: missing.count, by: batchSize) {
+            let batch = missing[start..<min(start + batchSize, missing.count)]
+            let downloads = batch.map { address in Task { try await site.getData(address) } }
+            for (index, download) in downloads.enumerated() {
+                let address = missing[start + index]
+                progress(start + index + 1, missing.count)
+                do {
+                    let bytes = try await download.value
+                    _ = try await run("text.loadFont", ["data": bytes.base64EncodedString()], timeout: 60)
+                    loadedFonts.insert(address)
+                } catch {
+                    AppLog.write("[native-designer] the font at \(address) was not loaded: \(error.localizedDescription)")
+                }
             }
         }
     }
 
-    private func open(designId: String, script: DesignerScript?, fonts: [String] = [], source: Double? = nil) async -> [String: Any] {
+    private func open(designId: String, script: DesignerScript?, fonts: [String], source: Double?, scope: String?) async -> [String: Any] {
         generation &+= 1
         let gen = generation
+        // activeScope still belongs to the previous tab until this open succeeds.
+        func progress(_ stage: String, _ n: Int = 0, _ of: Int = 0) {
+            guard let scope, generation == gen else { return }
+            dispatchEvent?(["type": "opening", "designId": designId, "scope": scope, "stage": stage, "n": n, "of": of])
+        }
         do {
             try ensureRunning()
             if let webView { view?.followAppearance(of: webView) }
@@ -477,8 +491,12 @@ final class NativeDesignerBridge {
                 emit(["type": "dirty", "designId": designId, "dirty": isDirty])
                 return ["ok": true]
             }
-            if activeDesignId != nil { try await closeDocument() }
-            await loadFonts(fonts, site: site)
+            if activeDesignId != nil {
+                progress("closing")
+                try await closeDocument()
+            }
+            await loadFonts(fonts, site: site) { progress("fonts", $0, $1) }
+            progress("checking")
             // the design as the server has it now, read for certain: a design whose document could not be asked about
             // is never rebuilt from its script over that document
             let answer = try await site.getData("/api/designs/\(designId)")
@@ -493,21 +511,26 @@ final class NativeDesignerBridge {
             let left = Self.unsentCopy(in: folder)
             let doc = left?.copy ?? folder.appendingPathComponent(designerFileName(info["name"] as? String ?? ""))
             if left != nil {
+                progress("canvas")
                 _ = try await run("file.open", ["path": doc.path], timeout: 120)
             } else if let kept {
+                progress("download")
                 let (downloaded, _) = try await site.download("/api/designs/\(designId)/native?v=\(Int64(kept))")
                 try? FileManager.default.removeItem(at: doc)
                 try FileManager.default.moveItem(at: downloaded, to: doc)
                 if let written = Self.modified(doc) { Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: kept), in: folder) }
+                progress("canvas")
                 _ = try await run("file.open", ["path": doc.path], timeout: 120)
             } else if let script {
                 let pictures = folder.appendingPathComponent("pictures")
                 try FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
-                for id in script.pictures {
+                for (index, id) in script.pictures.enumerated() {
+                    progress("pictures", index + 1, script.pictures.count)
                     let (downloaded, _) = try await site.download("/api/designs/\(designId)/pictures/\(id)")
                     try? FileManager.default.removeItem(at: pictures.appendingPathComponent(id))
                     try FileManager.default.moveItem(at: downloaded, to: pictures.appendingPathComponent(id))
                 }
+                progress("building")
                 _ = try await run("file.new", ["name": String(doc.deletingPathExtension().lastPathComponent)])
                 _ = try await run("command.batch", ["label": "Open design", "commands": designerSteps(script.steps, picturesIn: pictures)], timeout: 300)
                 _ = try await run("file.save", ["path": doc.path], timeout: 120)

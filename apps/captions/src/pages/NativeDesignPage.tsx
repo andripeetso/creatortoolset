@@ -3,6 +3,7 @@ import { Download, X } from "lucide-react";
 import { toast } from "sonner";
 import { framesReady, DESIGN_LIMITS, type Design, type DesignNative } from "@contracts/design";
 import { AppBar } from "@/components/AppBar";
+import { DesignLoader } from "@/components/design/DesignLoader";
 import { useShareTheme } from "@/components/ShareTheme";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
@@ -14,6 +15,7 @@ import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
 import { closeNativeDesigner, designerFonts, designerForChat, drawNativeDesignerVideos, exportNativeDesigner, focusNativeDesigner, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, saveNativeForChat, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
 import type { NativeViewport } from "@/lib/native-editor";
+import type { NativeDesignerEvent } from "@/lib/native-designer";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
 import { zipStored } from "@/lib/story-split";
 import { onTopic } from "@/lib/sync";
@@ -22,6 +24,19 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const fileName = (name: string) => name.replace(/[^\p{L}\p{N} _-]+/gu, " ").trim().replace(/\s+/g, "-") || "design";
 /** How long after a change the design saves by itself. */
 const SAVE_AFTER_MS = 4000;
+
+function openingStatus(event: Extract<NativeDesignerEvent, { type: "opening" }>): string {
+  switch (event.stage) {
+    case "closing": return "Closing previous design";
+    case "fonts": return `Loading font ${event.n} of ${event.of}`;
+    case "checking": return "Checking latest version";
+    case "download": return "Downloading design";
+    case "pictures": return `Loading picture ${event.n} of ${event.of}`;
+    case "building": return "Building frames";
+    case "canvas": return "Preparing canvas";
+    default: return "Opening design";
+  }
+}
 
 /** A frame the Designer drew at its last full save. The address names the save, so a kept copy is never an older frame. */
 const frameUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/${n}?v=${d.native?.at ?? 0}`;
@@ -65,10 +80,11 @@ function pickedFrames(native: DesignNative | undefined, selection: number[]) {
  * draws under the page. Anywhere else a design the Designer keeps shows as its frames' pictures, and one it never had
  * opens in `page`, the page's own designer.
  */
-export function DesignGate({ id, page, onDone, focus }: { id: string; page: () => ReactNode; onDone?: () => void; focus?: DesignFocus }) {
+export function DesignGate({ id, page, onDone, focus }: { id: string; page: (design: Design) => ReactNode; onDone?: () => void; focus?: DesignFocus }) {
   const editable = canChange(useMe(), "design");
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
   const [canRender, setCanRender] = useState(false);
   const [selectionExport, setSelectionExport] = useState(false);
   const [where, setWhere] = useState<"asking" | "native" | "older" | "page">(() => (editable && hasNativeDesigner() ? "asking" : "page"));
@@ -87,7 +103,7 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: () =
     return () => void (gone = true);
     // asked once a design: `where` is only read to see whether there is anything to ask
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  }, [id, retry]);
   const watching = (where === "page" || where === "older") && !!design?.native;
   useEffect(() => {
     if (!watching) return;
@@ -99,15 +115,20 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: () =
   }, [id, watching]);
   if (!design || where === "asking") {
     return (
-      <div className="flex min-h-screen flex-col">
+      <div className="flex h-screen flex-col">
         <AppBar tool="Designer" to="/design">{onDone && <Button size="sm" onClick={onDone}>Done</Button>}</AppBar>
-        <p className="p-6 text-sm text-zinc-500">{error ?? "Opening the design…"}</p>
+        {error ? (
+          <div className="flex flex-1 items-center justify-center gap-3">
+            <p className="text-sm text-zinc-500">{error}</p>
+            <Button size="sm" onClick={() => { setError(null); setRetry((n) => n + 1); }}>Retry</Button>
+          </div>
+        ) : <DesignLoader design={design} status={design ? "Opening Designer" : "Loading design"} />}
       </div>
     );
   }
-  if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page();
+  if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page(design);
   if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} canRender={canRender} selectionExport={selectionExport} focus={focus} onDone={onDone} onReload={setDesign} />;
-  return design.native ? <NativeFrames design={design} focus={focus} onDone={onDone} older={where === "older"} /> : page();
+  return design.native ? <NativeFrames design={design} focus={focus} onDone={onDone} older={where === "older"} /> : page(design);
 }
 
 /** A design the Designer keeps, where there is no Designer (a plain browser, a phone): its frames as pictures. */
@@ -161,6 +182,7 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
   const [renaming, setRenaming] = useState(false);
   const queuedName = useRef<string | null>(null);
   const [phase, setPhase] = useState<"opening" | "open" | "error">("opening");
+  const [opening, setOpening] = useState("Preparing fonts");
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
   /** The commands that rebuild a design the Designer never had (null: it has one; undefined: being worked out). */
@@ -332,11 +354,13 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
     sentRef.current = "";
     let sent = false;
     setPhase("opening");
+    setOpening("Preparing fonts");
     setLiveExport(undefined);
     setSelection([]);
     void (async () => {
       await loadOwnFonts();
       if (scope.current !== key) return;
+      setOpening("Opening design");
       sent = true;
       const opened = await openNativeDesigner(key, { designId: first.id, rect: readViewport(slot.current), fonts: designerFonts(ownFonts()), ...(script ? { script: { steps: script.steps, pictures: script.pictures } } : {}) }, first.updatedAt);
       if (scope.current !== key) return;
@@ -406,7 +430,9 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
   useEffect(() => onNativeDesignerEvent((e) => {
     const key = scope.current;
     if (!key || e.designId !== first.id || (e.scope && e.scope !== key)) return;
-    if (e.type === "theme") {
+    if (e.type === "opening") {
+      if (e.scope === key) setOpening(openingStatus(e));
+    } else if (e.type === "theme") {
       if (e.scope === key) setChoice(e.choice);
     } else if (e.type === "dirty") {
       dirty.current = e.dirty;
@@ -556,7 +582,7 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
       )}
       {/* the Designer is drawn under the page here: nothing is painted over it */}
       <div ref={slot} data-editor-slot={phase === "open" ? "open" : ""} className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-3${phase === "open" ? "" : " bg-background"}`}>
-        {phase === "opening" && <p className="text-sm text-zinc-500">Opening the design…</p>}
+        {phase === "opening" && <DesignLoader design={design} status={opening} />}
         {phase === "error" && (
           <>
             <p className="max-w-md text-center text-sm text-zinc-500">{error ?? "The Designer did not open the design."}</p>

@@ -24,6 +24,7 @@ export interface NativeDesignerStatus {
 }
 
 export type NativeDesignerEvent = { scope?: string } & (
+  | { type: "opening"; designId: string; scope: string; stage: "closing" | "fonts" | "checking" | "download" | "pictures" | "building" | "canvas"; n: number; of: number }
   | { type: "theme"; designId: string; choice: ThemeChoice }
   | { type: "selection"; designId: string; ids: number[] }
   | { type: "export"; designId: string; frames: number; videos: number; selected?: number[]; selectedVideos?: number }
@@ -129,7 +130,7 @@ export function designerFonts(own: readonly { id: string }[]): string[] {
   return [...app, ...own.map((f) => `/api/designs/fonts/${f.id}`)];
 }
 
-const EVENTS = new Set<NativeDesignerEvent["type"]>(["dirty", "saved", "save_error", "closed", "selection", "theme", "video", "export"]);
+const EVENTS = new Set<NativeDesignerEvent["type"]>(["opening", "dirty", "saved", "save_error", "closed", "selection", "theme", "video", "export"]);
 
 /** What the Designer says by itself: the open design changed, was saved, or was closed. Returns the unsubscribe. */
 export function onNativeDesignerEvent(handler: (e: NativeDesignerEvent) => void): () => void {
