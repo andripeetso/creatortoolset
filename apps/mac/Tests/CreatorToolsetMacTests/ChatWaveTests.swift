@@ -2,6 +2,23 @@ import WebKit
 import XCTest
 @testable import CreatorToolsetMac
 
+private final class WaveTestPage: WKWebView {
+    var captures = 0
+    var onCapture: (() -> Void)?
+    var failNextCapture = false
+
+    override func takeSnapshot(with configuration: WKSnapshotConfiguration?,
+                               completionHandler: @escaping @MainActor @Sendable (NSImage?, Error?) -> Void) {
+        captures += 1
+        onCapture?()
+        if failNextCapture {
+            failNextCapture = false
+            return completionHandler(nil, CocoaError(.userCancelled))
+        }
+        super.takeSnapshot(with: configuration, completionHandler: completionHandler)
+    }
+}
+
 final class ChatWaveTests: XCTestCase {
     private let size = CGSize(width: 2880, height: 1800)
     private let button = CGPoint(x: 56, y: 56)
@@ -161,13 +178,26 @@ final class ChatWaveTests: XCTestCase {
 
     /// A page in a window that is never put on screen: a picture can be taken of it, so a press makes a wave.
     @MainActor
-    private func page() async throws -> (view: WKWebView, window: NSWindow) {
-        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+    private func page() async throws -> (view: WaveTestPage, window: NSWindow) {
+        let view = WaveTestPage(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
         view.loadHTMLString("<body style='background:#345'>page</body>", baseURL: nil)
         for _ in 0 ..< 100 where view.isLoading { try await Task.sleep(for: .milliseconds(50)) }
         return (view, window)
+    }
+
+    @MainActor
+    func testFailedHoverCaptureRetriesOnPress() async throws {
+        let page = try await page()
+        let host = ChatWaveHost(page.view)
+        page.view.failNextCapture = true
+        host.handle("ready") { _, _ in }
+        let picture = await withCheckedContinuation { reply in
+            host.screenNow { picture, _ in reply.resume(returning: picture) }
+        }
+        XCTAssertNotNil(picture)
+        XCTAssertEqual(page.view.captures, 2)
     }
 
     /// Two presses, the second before the first one's picture of the screen has come: both pictures made a wave, the
@@ -235,9 +265,9 @@ final class ChatWaveTests: XCTestCase {
         XCTAssertEqual(waves(), 0)
     }
 
-    /// "drawn" asked twice while one wave is up: the first answer was dropped for the second.
+    /// A second "drawn" shares the first capture and both requests get an answer.
     @MainActor
-    func testEveryDrawnIsAnsweredWhenTheWaveIsOver() async throws {
+    func testTwoDrawnMessagesTakeOnePictureAndGetTwoAnswers() async throws {
         let page = try await page()
         let host = ChatWaveHost(page.view)
         var up = false
@@ -249,8 +279,17 @@ final class ChatWaveTests: XCTestCase {
         await fulfillment(of: [started], timeout: 10)
         guard up else { throw XCTSkip("no picture of a page can be taken here") }
         var answers = 0
+        let before = page.view.captures
+        let captured = expectation(description: "the new screen is captured")
+        page.view.onCapture = { captured.fulfill() }
         host.handle("drawn") { _, _ in answers += 1 }
+        await fulfillment(of: [captured], timeout: 3)
+        let duplicate = expectation(description: "a repeated draw must not start another capture")
+        duplicate.isInverted = true
+        page.view.onCapture = { duplicate.fulfill() }
         host.handle("drawn") { _, _ in answers += 1 }
+        await fulfillment(of: [duplicate], timeout: 0.15)
+        XCTAssertEqual(page.view.captures - before, 1)
         XCTAssertEqual(answers, 0, "not before the wave is over")
         host.handle("stop") { _, _ in }
         XCTAssertEqual(answers, 2)

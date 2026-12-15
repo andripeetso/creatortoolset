@@ -37,11 +37,9 @@ private let waveLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Creator
     private var oldPage = false
     /// The sound of a held wave (WaveSound.swift); a click makes none.
     let sound: WaveSound
-    /// The picture taken when the pointer came onto the button ("ready"), and who waits for one being taken (nil when
-    /// none is).
-    private var early: (picture: Picture, at: CFTimeInterval)?
-    private var earlyWaiting: [(Picture?) -> Void]?
-    private var earlySlot: WaveSlot?
+    /// Only WebKit's part is prepared on hover. The editor can keep playing or change
+    /// documents without moving its slot, so its frame always comes from the press.
+    private var early: (page: Task<Picture?, Never>, slot: WaveSlot?, at: CFTimeInterval)?
     /// A switch is on its way, from the press until its wave is over: a picture taken meanwhile could be of either
     /// screen, so none is taken or kept.
     private var switching = false
@@ -97,58 +95,48 @@ private let waveLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Creator
         }
     }
 
-    /// A picture of the screen as it is now, kept for a press in the next few seconds. Taken after the screen's next
-    /// update, so with the button's look under the pointer.
+    /// Start the expensive page capture on hover. A press can await the same task
+    /// whether the picture is ready or WebKit is still drawing it.
     private func prepare() {
-        guard !switching, wave == nil, earlyWaiting == nil, let view else { return }
-        // (taking one holds the page still for as long: not again while the last is fresh)
+        guard !switching, wave == nil, let view, let renderer = WaveRenderer.shared else { return }
         let slot = WaveSlot(view)
-        if let e = early, earlySlot == slot, CACurrentMediaTime() - e.at < 2 { return }
-        early = nil
-        earlySlot = slot
+        let at = CACurrentMediaTime()
+        if let early, early.slot == slot, at - early.at < 2 { return }
         waveLog.notice("ready: taking the picture early")
-        earlyWaiting = []
-        Self.snapshot(view) { [weak self] picture in
-            guard let self else { return }
-            let at = CACurrentMediaTime()
-            let waiting = self.earlyWaiting ?? []
-            self.earlyWaiting = nil
-            // A picture already used for a press must not be reused for the next one.
-            if let picture, waiting.isEmpty, !self.switching { self.early = (picture, at) }
-            waiting.forEach { $0(picture) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.1) { [weak self] in
-                if self?.early?.at == at { self?.early = nil }
-            }
+        let page = Task {
+            let picture = await renderer.pagePicture(view, afterUpdates: true)
+            return WaveSlot(view) == slot ? picture : nil
+        }
+        early = (page, slot, at)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.1) { [weak self] in
+            if self?.early?.at == at { self?.early = nil }
         }
     }
 
-    /// The screen as it is on show now: the picture taken as the pointer came onto the button when it is recent (or
-    /// still being taken: that comes sooner than a new one), else a new one.
-    private func screenNow(_ done: @escaping (Picture?, Bool) -> Void) {
+    /// Consume the prepared page once, only while its layout still matches.
+    func screenNow(_ done: @escaping (Picture?, Bool) -> Void) {
         guard let view else { return done(nil, false) }
-        let sameSlot = earlySlot == WaveSlot(view)
-        if let e = early, sameSlot, CACurrentMediaTime() - e.at < 3 {
-            early = nil
-            return done(e.picture, true)
+        let prepared = early.flatMap { e in
+            e.slot == WaveSlot(view) && CACurrentMediaTime() - e.at < 3 ? e.page : nil
         }
         early = nil
-        if sameSlot, earlyWaiting != nil { return earlyWaiting!.append { done($0, true) } }
-        // not after the next update: the page changes only once this is answered
-        Self.snapshot(view, afterUpdates: false) { done($0, false) }
+        Self.snapshot(view, afterUpdates: false, prepared: prepared) { done($0, prepared != nil) }
     }
 
     /// WebKit leaves a transparent hole where the native editor or Designer draws. Take
     /// both pictures together, at this layout, before the wave bends any of their pixels.
-    static func snapshot(_ view: WKWebView, afterUpdates: Bool = true, done: @escaping (Picture?) -> Void) {
+    private static func snapshot(_ view: WKWebView, afterUpdates: Bool = true, prepared: Task<Picture?, Never>? = nil,
+                                 done: @escaping (Picture?) -> Void) {
         guard let renderer = WaveRenderer.shared else { return done(nil) }
         let slot = WaveSlot(view)
         let editor = (view as? AppWebView)?.editorView
-        let config = WKSnapshotConfiguration()
-        config.afterScreenUpdates = afterUpdates
+        let page = prepared ?? Task { await renderer.pagePicture(view, afterUpdates: afterUpdates) }
         Task {
-            async let page = renderer.pagePicture(view, config)
             let frame = slot == nil ? nil : await editor?.waveFrame()
-            guard let picture = await page, WaveSlot(view) == slot else { return done(nil) }
+            var picture = await page.value
+            // A failed hover capture still leaves time to take the page on press.
+            if picture == nil, prepared != nil { picture = await renderer.pagePicture(view, afterUpdates: false) }
+            guard let picture, WaveSlot(view) == slot else { return done(nil) }
             guard let slot else { return done(picture) }
             guard let frame else { return done(nil) }
             done(renderer.composite(picture, over: frame, in: slot.rect))
@@ -570,7 +558,9 @@ final class WaveRenderer {
         try loader.newTexture(cgImage: image, options: textureOptions)
     }
 
-    @MainActor func pagePicture(_ view: WKWebView, _ config: WKSnapshotConfiguration) async -> Picture? {
+    @MainActor func pagePicture(_ view: WKWebView, afterUpdates: Bool) async -> Picture? {
+        let config = WKSnapshotConfiguration()
+        config.afterScreenUpdates = afterUpdates
         guard let image = try? await view.takeSnapshot(configuration: config),
               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let texture = try? await loader.newTexture(cgImage: cg, options: textureOptions) else { return nil }
@@ -788,8 +778,9 @@ final class ChatWaveView: NSView, CAMetalDisplayLinkDelegate {
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
         let now = CACurrentMediaTime()
         // the first frame: the clock moves later by however long the first picture took past `holdFrom`
+        let firstFrame = shownAt == nil
         let state = shared.withLock { s -> Shared in
-            if shownAt == nil { s.started += max(0, (now - s.started) * 1000 - WaveClock.holdFrom) / 1000 }
+            if firstFrame { s.started += max(0, (now - s.started) * 1000 - WaveClock.holdFrom) / 1000 }
             return s
         }
         if state.over { return }
@@ -801,7 +792,7 @@ final class ChatWaveView: NSView, CAMetalDisplayLinkDelegate {
             if gap > due * 4 { waveLog.notice("a frame \(Int(gap)) ms after the last, at \(Int(ms)) ms") }
         }
         frames += 1
-        if shownAt == nil {
+        if firstFrame {
             shownAt = ms
             waveLog.notice("first frame at \(Int(ms)) ms")
         }

@@ -66,11 +66,16 @@ final class EmbeddedEditorTests: XCTestCase {
         let strip = try XCTUnwrap(renderer.device.makeTexture(descriptor: .texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: 4, height: 1, mipmapped: false)))
         strip.replace(region: MTLRegionMake2D(0, 0, 4, 1), mipmapLevel: 0, withBytes: colours, bytesPerRow: 16)
+        let hover = try XCTUnwrap(renderer.device.makeTexture(descriptor: .texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: 4, height: 1, mipmapped: false)))
+        let red = [UInt32](repeating: 0xffff0000, count: 4)
+        hover.replace(region: MTLRegionMake2D(0, 0, 4, 1), mipmapLevel: 0, withBytes: red, bytesPerRow: 16)
+        var current = hover
         Told.draw = {
             layer.drawableSize = CGSize(width: 4, height: 1)
             guard let frame = layer.nextDrawable(), !frame.texture.isFramebufferOnly,
                   let buffer = renderer.queue.makeCommandBuffer(), let blit = buffer.makeBlitCommandEncoder() else { return }
-            blit.copy(from: strip, to: frame.texture)
+            blit.copy(from: current, to: frame.texture)
             blit.endEncoding()
             buffer.present(frame)
             buffer.commit()
@@ -83,13 +88,23 @@ final class EmbeddedEditorTests: XCTestCase {
             """, baseURL: nil)
         for _ in 0 ..< 100 where page.isLoading { try await Task.sleep(for: .milliseconds(50)) }
         page.pageZoom = 1.25
+        let wave = ChatWaveHost(page, sound: WaveSound(plays: false))
         var before: MTLTexture?
         for left in [0.0, 128.0] {
+            // A hover before the layout changes must be discarded when the slot moves.
+            if left != 0 { wave.handle("ready") { _, _ in } }
             page.editorViewport = try XCTUnwrap(EditorViewport(["x": left, "y": 32.0, "width": 256 - left, "height": 128.0]))
             _ = try await page.evaluateJavaScript("document.getElementById('chat').style.width = '\(left)px'")
-            let picture = await withCheckedContinuation { reply in
-                ChatWaveHost.snapshot(page) { reply.resume(returning: $0) }
+            // The video advances from red to green/blue while the pointer rests on the button.
+            if left == 0 {
+                wave.handle("ready") { _, _ in }
+                try await Task.sleep(for: .milliseconds(300))
+                current = strip
             }
+            let (picture, prepared) = await withCheckedContinuation { reply in
+                wave.screenNow { reply.resume(returning: ($0, $1)) }
+            }
+            XCTAssertEqual(prepared, left == 0, "reuse only the prepared page for the current layout")
             let image = try XCTUnwrap(picture?.texture)
             XCTAssertTrue(layer.framebufferOnly)
             let read = try XCTUnwrap(renderer.device.makeTexture(descriptor: .texture2DDescriptor(
@@ -148,6 +163,43 @@ final class EmbeddedEditorTests: XCTestCase {
         var row = [UInt32](repeating: 0, count: output.width)
         output.getBytes(&row, bytesPerRow: row.count * 4, from: MTLRegionMake2D(0, output.height / 2, output.width, 1), mipmapLevel: 0)
         XCTAssertFalse(row.contains { $0 & 0x00e0e0e0 == 0 }, "black gap during the wipe")
+    }
+
+    @MainActor func testWaveAcceptsAnOnTimeFrameAndIgnoresALatePresentation() async throws {
+        let editor = EmbeddedEditorView(Told.embed)
+        editor.place(CGRect(x: 0, y: 0, width: 80, height: 60), shown: true)
+        try editor.start(port: 51234, token: "test")
+        defer { Told.draw = nil; editor.destroy() }
+        let layer = try XCTUnwrap(editor.layer as? CAMetalLayer)
+        layer.device = try XCTUnwrap(WaveRenderer.shared).device
+        layer.drawableSize = editor.bounds.size
+        layer.framebufferOnly = true
+        var held: CAMetalDrawable?
+        let presented = expectation(description: "the timed-out frame arrives")
+        Told.draw = {
+            guard let frame = layer.nextDrawable(), !frame.texture.isFramebufferOnly else { return }
+            if held == nil {
+                frame.addPresentedHandler { _ in presented.fulfill() }
+                held = frame
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { frame.present() }
+            }
+        }
+        // Withhold presentation until the timeout has actually answered. Its late
+        // callback must neither answer twice nor take the next request's place.
+        let timedOut = expectation(description: "a missing presentation releases the switch")
+        Task {
+            let expired = await editor.waveFrame()
+            XCTAssertNil(expired)
+            timedOut.fulfill()
+        }
+        await fulfillment(of: [timedOut], timeout: 2)
+        let late = try XCTUnwrap(held)
+        late.present()
+        let next = await editor.waveFrame()
+        await fulfillment(of: [presented], timeout: 2)
+        XCTAssertNotNil(next)
+        XCTAssertFalse(next === late)
     }
 
     @MainActor func testNativeEditorsProvideReadableFramesForTheWave() async throws {
