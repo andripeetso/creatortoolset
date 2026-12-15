@@ -47,11 +47,24 @@ const elevenLabs = vi.fn(async (input: string | URL | Request, init?: RequestIni
   if (url.includes("/v2/voices")) {
     return Response.json({
       voices: [
-        { voice_id: "v_stock", name: "Sam", category: "premade", preview_url: "https://example.com/sam.mp3" },
+        { voice_id: "v_stock", name: "Sam", category: "premade", preview_url: "https://example.com/sam.mp3", labels: { accent: "british" } },
         { voice_id: "v_mine", name: "Jordan", category: "cloned", preview_url: null },
       ],
       has_more: false,
     });
+  }
+  if (url.includes("/v1/shared-voices")) {
+    return Response.json({
+      voices: [
+        { voice_id: "vTXE4HycltDRUu5VX8bb", public_owner_id: "owner_mateo", name: "Mateo", preview_url: "https://example.com/mateo.mp3", accent: "polish" },
+      ],
+    });
+  }
+  if (url.includes("/v1/voices/vTXE4HycltDRUu5VX8bb")) {
+    return Response.json({ voice_id: "vTXE4HycltDRUu5VX8bb", name: "Mateo", category: "professional", labels: { accent: "polish" } });
+  }
+  if (url.includes("/v1/voices/")) {
+    return Response.json({ detail: { status: "voice_not_found", message: "Voice not found" } }, { status: 404 });
   }
   return speech();
 });
@@ -90,7 +103,14 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
   it("lists the account's voices on its own key, its own voices first, and none used last yet", async () => {
     const { status, body } = await read<VoicesView>(call("jordan", "GET", "/api/editor/voice"));
     expect(status).toBe(200);
-    expect(body).toEqual({ voices: [{ id: "v_mine", name: "Jordan", own: true }, { id: "v_stock", name: "Sam", own: false, preview: "https://example.com/sam.mp3" }], last: null });
+    expect(body).toEqual({
+      voices: [
+        { id: "v_mine", name: "Jordan", own: true, link: "https://elevenlabs.io/app/voice-library?voiceId=v_mine" },
+        { id: "v_stock", name: "Sam", own: false, preview: "https://example.com/sam.mp3", accent: "british", link: "https://elevenlabs.io/app/voice-library?voiceId=v_stock" },
+      ],
+      last: null,
+      libraryUrl: "https://elevenlabs.io/app/voice-library",
+    });
     expect(calls).toEqual([{ url: "https://api.elevenlabs.io/v2/voices?page_size=100&include_total_count=false", key: "jordans-own" }]);
   });
 
@@ -294,7 +314,24 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
       const text = r.content![0]!.text;
       return { error: !!r.isError, text, value: r.isError || !/^[[{]/.test(text) ? null : (JSON.parse(text) as Record<string, string>) };
     };
-    expect((await rpc("tools/list")).result.tools!.map((t) => t.name)).toContain("voice_make");
+    const toolNames = (await rpc("tools/list")).result.tools!.map((t) => t.name);
+    expect(toolNames).toContain("voice_list");
+    expect(toolNames).toContain("voice_make");
+    const listed = await tool("voice_list");
+    expect(listed.error).toBe(false);
+    expect(listed.value).toMatchObject({
+      library_url: "https://elevenlabs.io/app/voice-library",
+      voices: [
+        { id: "v_mine", name: "Jordan", own: true, link: "https://elevenlabs.io/app/voice-library?voiceId=v_mine" },
+        { id: "v_stock", name: "Sam", own: false, preview: "https://example.com/sam.mp3", accent: "british", link: "https://elevenlabs.io/app/voice-library?voiceId=v_stock" },
+      ],
+    });
+    const shared = await tool("voice_list", { accent: "polish", gender: "male" });
+    expect(shared.error).toBe(false);
+    expect(shared.value).toMatchObject({
+      voices: [{ id: "vTXE4HycltDRUu5VX8bb", name: "Mateo", accent: "polish", preview: "https://example.com/mateo.mp3", link: "https://elevenlabs.io/app/voice-lab/share/owner_mateo/vTXE4HycltDRUu5VX8bb" }],
+    });
+    expect(calls.some((c) => c.url.includes("/v1/shared-voices?") && c.url.includes("accent=polish") && c.url.includes("gender=male"))).toBe(true);
     expect(await tool("voice_make")).toMatchObject({ error: true, text: "Give text: what the voice says." });
     expect(await tool("voice_make", { text: "Roll the mat out." })).toMatchObject({ error: true, text: "Which voice? Give voice: Jordan (your own), Sam." });
     expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
@@ -312,6 +349,12 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(made.value).toMatchObject({ name: "Tiny Acrobatics mat", voice: "Sam", next: expect.stringContaining("editor_create") });
     expect(made.value!.link).toMatch(/\/library\?library=[^&]+&asset=[^&]+$/);
     expect(calls.find((c) => c.url.includes("text-to-speech"))).toMatchObject({ url: "https://api.elevenlabs.io/v1/text-to-speech/v_stock", key: "robins-own" });
+    // a shared voice id returned by voice_list works directly in voice_make without hardcoding
+    calls.length = 0;
+    const fromLibrary = await tool("voice_make", { text: "Step right up.", voice: "vTXE4HycltDRUu5VX8bb" });
+    expect(fromLibrary.error).toBe(false);
+    expect(fromLibrary.value).toMatchObject({ voice: "Mateo", voice_id: "vTXE4HycltDRUu5VX8bb" });
+    expect(calls.find((c) => c.url.includes("text-to-speech"))).toMatchObject({ url: "https://api.elevenlabs.io/v1/text-to-speech/vTXE4HycltDRUu5VX8bb" });
     // the take it answered is what editor_create takes as the only source
     const edit = await tool("editor_create", { sources: [made.value!.version_id], script: "Roll the mat out.", start: false });
     expect(edit.error).toBe(false);

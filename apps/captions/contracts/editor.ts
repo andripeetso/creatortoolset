@@ -728,13 +728,17 @@ export type ExportGaps = Partial<Record<ExportEditor, string[]>>;
 export const exportEditor = (id: string): ExportEditor | null =>
   id === "resolve-studio" || id === "resolve" ? "resolve" : id === "final-cut" || id === "premiere" ? id : null;
 
-/** A voice of the person's ElevenLabs account. `own`: one they made or cloned, not one given to everyone. */
+/** A voice of the person's ElevenLabs account or Voice Library. `own`: one they made or cloned, not one given to everyone. */
 export interface Voice {
   id: string;
   name: string;
   own: boolean;
   /** a short sample to listen to, when the voice has one */
   preview?: string;
+  /** accent label when ElevenLabs provides one (e.g. british, polish) */
+  accent?: string;
+  /** direct link to open this voice on ElevenLabs */
+  link?: string;
 }
 
 /** The voices to choose from, the account's own first, and the id of the one used last (null: none yet). */
@@ -742,6 +746,7 @@ export interface VoicesView {
   notice?: string;
   voices: Voice[];
   last: string | null;
+  libraryUrl?: string;
 }
 
 /** `voice`: a voice's id or name; left out, the one used last. `name`: the recording's title in the library. */

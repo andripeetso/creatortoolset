@@ -187,8 +187,20 @@ export const editorTools: ToolModule = {
       inputSchema: { type: "object", properties: { text: str, audition: { type: "boolean", description: "Plan a short opening of up to 350 characters as take one. Keep this on for subsequent parts." }, part: { type: "integer", minimum: 1 } }, required: ["text"] },
     },
     {
+      name: "voice_list",
+      description: "List voices from the user's ElevenLabs account (with audio preview URLs and ElevenLabs links), or search the ElevenLabs Voice Library by keyword, accent, or gender. Free read-only lookup; never picks a voice automatically.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          search: { type: "string", description: "Optional keyword search in ElevenLabs' shared Voice Library (omit to list the account's saved voices)." },
+          accent: { type: "string", description: "Optional accent filter in ElevenLabs' shared Voice Library (e.g. british, australian, irish, polish, swedish)." },
+          gender: { type: "string", enum: ["male", "female"], description: "Optional gender filter when searching ElevenLabs' shared Voice Library." },
+        },
+      },
+    },
+    {
       name: "voice_make",
-      description: "Speak one approved passage (up to 5,000 characters) with ElevenLabs v4 and save to the Media Library. Voice is a name or id, default last used. Pass optional tts_text when pronunciation needs phonetic respelling while keeping canonical display/caption spelling in text. For long scripts use voice_plan first.",
+      description: "Speak one approved passage (up to 5,000 characters) with ElevenLabs v4 and save to the Media Library. Voice is a name or id (use voice_list to show options and links first), default last used. Pass optional tts_text when pronunciation needs phonetic respelling while keeping canonical display/caption spelling in text. For long scripts use voice_plan first.",
       inputSchema: {
         type: "object",
         properties: {
@@ -466,6 +478,20 @@ export const editorTools: ToolModule = {
         link: `${ctx.origin}/editor/${id}/${draft}`,
       };
     },
+    voice_list: async (a, ctx) => {
+      const q = new URLSearchParams();
+      for (const k of ["search", "accent", "gender"] as const) {
+        if (typeof a[k] === "string" && a[k].trim()) q.set(k, a[k].trim());
+      }
+      const v = await ctx.json(`/api/editor/voice${q.size ? `?${q}` : ""}`);
+      return {
+        voices: v.voices,
+        last: v.last ?? null,
+        library_url: v.libraryUrl,
+        ...(v.notice ? { notice: v.notice } : {}),
+        next: "Present the voice options with their preview audio and ElevenLabs links so the user can pick one before calling voice_make.",
+      };
+    },
     voice_prepare: async (a, ctx) => ctx.json("/api/editor/voice/prepare", "POST", pick(a, ["version_ids"])),
     voice_plan: async (a) => {
       if (typeof a.text !== "string" || !a.text.trim()) throw new ToolError("Give the spoken script as text.");
@@ -477,7 +503,7 @@ export const editorTools: ToolModule = {
       return {
         warnings: voiceWarnings(a.text),
         parts: takes.map(({ text }, i) => ({ part: i + 1, characters: text.length, opening: text.slice(0, 65), ending: text.slice(-65) })),
-        next: "Review the words, pronunciation, pace and emphasis. With permission, test a short passage using voice_make. Pass part and the same audition setting and text to voice_plan for the exact take and its context.",
+        next: "Review the words, pronunciation, pace and emphasis. Use voice_list to show voice options and ElevenLabs links if no voice is chosen yet. With permission, test a short passage using voice_make. Pass part and the same audition setting and text to voice_plan for the exact take and its context.",
       };
     },
     voice_make: async (a, ctx) => {
@@ -507,6 +533,7 @@ export const editorTools: ToolModule = {
     editor_feedback: "Keeping the notes on the cut",
     editor_cut: "Working on the cut's timeline",
     editor_timeline: "Making a timeline",
+    voice_list: "Listing voices",
     voice_prepare: "Preparing audio waveforms",
     voice_plan: "Planning the narration",
     voice_make: "Making the voice",

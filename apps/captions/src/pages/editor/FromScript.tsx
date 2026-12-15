@@ -60,7 +60,8 @@ export function FromScript({
   const copy = documentary && !narration.limit ? spokenCopy(script) : null;
   const sample = first && "versionId" in first ? first : null;
   const [here] = useHere(sample?.libraryId ?? null, sample ? [sample.versionId] : []);
-  const preview = view?.voices.find((v) => v.id === voice)?.preview;
+  const selected = view?.voices.find((v) => v.id === voice);
+  const preview = selected?.preview;
   const own = view?.voices.filter((v) => v.own) ?? [];
   const others = view?.voices.filter((v) => !v.own) ?? [];
   return (
@@ -132,6 +133,16 @@ export function FromScript({
               )}
             </select>
             {preview && <audio key={preview} controls preload="none" src={preview} aria-label="Listen to this voice" className="h-9" />}
+            {selected?.link && (
+              <a href={selected.link} target="_blank" rel="noopener noreferrer" className="text-xs text-zinc-500 underline hover:text-zinc-900 dark:hover:text-zinc-100">
+                Open on ElevenLabs
+              </a>
+            )}
+            {view?.libraryUrl && (
+              <a href={view.libraryUrl} target="_blank" rel="noopener noreferrer" className="text-xs text-zinc-500 underline hover:text-zinc-900 dark:hover:text-zinc-100">
+                Browse Voice Library
+              </a>
+            )}
           </div>
         )}
       </div>

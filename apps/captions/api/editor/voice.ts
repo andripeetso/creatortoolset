@@ -103,16 +103,72 @@ function keyOf(user: AuthVars["user"]): string {
   return r.key;
 }
 
+const VOICE_LIBRARY_URL = "https://elevenlabs.io/app/voice-library";
+const voiceLink = (id: string, owner?: string | null) =>
+  owner
+    ? `https://elevenlabs.io/app/voice-lab/share/${encodeURIComponent(owner)}/${encodeURIComponent(id)}`
+    : `${VOICE_LIBRARY_URL}?voiceId=${encodeURIComponent(id)}`;
+
 /**
  * The account's voices, its own first.
  * ponytail: the first 100 (one page); follow next_page_token, or pass a search, when someone has more.
  */
 export async function voicesOf(key: string): Promise<Voice[]> {
   const res = await call(key, "/v2/voices?page_size=100&include_total_count=false");
-  const { voices = [] } = (await res.json()) as { voices?: { voice_id: string; name?: string; category?: string; preview_url?: string | null }[] };
+  const { voices = [] } = (await res.json()) as {
+    voices?: { voice_id: string; name?: string; category?: string; preview_url?: string | null; labels?: { accent?: string } }[];
+  };
   return voices
-    .map((v) => ({ id: v.voice_id, name: v.name || v.voice_id, own: OWN.has(v.category ?? ""), ...(v.preview_url ? { preview: v.preview_url } : {}) }))
+    .map((v) => ({
+      id: v.voice_id,
+      name: v.name || v.voice_id,
+      own: OWN.has(v.category ?? ""),
+      ...(v.preview_url ? { preview: v.preview_url } : {}),
+      ...(v.labels?.accent ? { accent: v.labels.accent } : {}),
+      link: voiceLink(v.voice_id),
+    }))
     .sort((a, b) => Number(b.own) - Number(a.own));
+}
+
+/** Search ElevenLabs' shared Voice Library so users can discover voices beyond their saved list without hardcoding any. */
+export async function sharedVoicesOf(key: string, filter: { search?: string; accent?: string; gender?: string }): Promise<Voice[]> {
+  const q = new URLSearchParams({ page_size: "20", language: "en", sort: "usage_character_count_1y" });
+  if (filter.search?.trim()) q.set("search", filter.search.trim());
+  if (filter.accent?.trim()) q.set("accent", filter.accent.trim());
+  if (filter.gender === "male" || filter.gender === "female") q.set("gender", filter.gender);
+  const res = await call(key, `/v1/shared-voices?${q}`);
+  const { voices = [] } = (await res.json()) as {
+    voices?: { voice_id: string; public_owner_id?: string | null; name?: string; preview_url?: string | null; accent?: string | null }[];
+  };
+  return voices.map((v) => ({
+    id: v.voice_id,
+    name: v.name || v.voice_id,
+    own: false,
+    ...(v.preview_url ? { preview: v.preview_url } : {}),
+    ...(v.accent ? { accent: v.accent } : {}),
+    link: voiceLink(v.voice_id, v.public_owner_id),
+  }));
+}
+
+/** Resolve an explicit ElevenLabs Voice Library ID that is not yet in the user's saved /v2/voices list. */
+async function lookupVoiceById(key: string, id: string): Promise<Voice | null> {
+  if (!/^[A-Za-z0-9]{15,32}$/.test(id)) return null;
+  try {
+    const res = await call(key, `/v1/voices/${encodeURIComponent(id)}`);
+    const v = (await res.json()) as { voice_id?: string; name?: string; category?: string; preview_url?: string | null; labels?: { accent?: string } };
+    if (!v.voice_id) return null;
+    return {
+      id: v.voice_id,
+      name: v.name || v.voice_id,
+      own: OWN.has(v.category ?? ""),
+      ...(v.preview_url ? { preview: v.preview_url } : {}),
+      ...(v.labels?.accent ? { accent: v.labels.accent } : {}),
+      link: voiceLink(v.voice_id),
+    };
+  } catch (e) {
+    if (e instanceof DeclinedRead) return null;
+    throw e;
+  }
 }
 
 /** The voice the person used last, by id. */
@@ -204,7 +260,15 @@ export async function makeVoice(
     if (prior) return resume(prior, wanted);
   }
   const key = keyOf(user);
-  const voice = pickVoice(await voicesOf(key), input.voice ?? "", last);
+  const voices = await voicesOf(key);
+  let voice: Voice;
+  try {
+    voice = pickVoice(voices, input.voice ?? "", last);
+  } catch (e) {
+    const remote = input.voice?.trim() ? await lookupVoiceById(key, input.voice.trim()) : null;
+    if (!remote) throw e;
+    voice = remote;
+  }
   const digest = digestFor(voice.id);
   // Resolve a voice named rather than identified by ID before checking for an existing recording.
   if (input.reuse && !input.retake && wanted !== voice.id) {
@@ -309,13 +373,22 @@ voiceApp.get("/", (c) =>
   answer(c, async () => {
     const user = c.get("user");
     const last = lastVoice(user.username);
+    const search = c.req.query("search")?.trim() || undefined;
+    const accent = c.req.query("accent")?.trim() || undefined;
+    const gender = c.req.query("gender")?.trim() || undefined;
+    const browsing = Boolean(search || accent || gender);
     try {
-      const voices = await voicesOf(keyOf(user));
-      return { voices, last: voices.some((v) => v.id === last) ? last : null } satisfies VoicesView;
+      const key = keyOf(user);
+      const voices = browsing ? await sharedVoicesOf(key, { search, accent, gender }) : await voicesOf(key);
+      return {
+        voices,
+        last: browsing ? last : voices.some((v) => v.id === last) ? last : null,
+        libraryUrl: VOICE_LIBRARY_URL,
+      } satisfies VoicesView;
     } catch (error) {
-      if (!(error instanceof VoiceError) || !last) throw error;
+      if (browsing || !(error instanceof VoiceError) || !last) throw error;
       // A previously used voice can still recover saved takes while the provider is unavailable.
-      return { voices: [{ id: last, name: "Last used voice", own: false }], last, notice: error.message } satisfies VoicesView;
+      return { voices: [{ id: last, name: "Last used voice", own: false, link: voiceLink(last) }], last, libraryUrl: VOICE_LIBRARY_URL, notice: error.message } satisfies VoicesView;
     }
   }),
 );
