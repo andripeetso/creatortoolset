@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import { completeFrame, designerSlides, mp4Length } from "./lib/designer-document";
@@ -2095,6 +2095,11 @@ designsApp.put("/:id/native/frames/:n/video", (c) =>
       if (frame.video) {
         if (!(await readFile(nativeVideo(d, n))).equals(bytes)) throw new Changed(d);
         return d;
+      }
+      // with what its other frames keep: one design holds so much video and no more, however many frames it has
+      const kept = await Promise.all(d.native.frames.map((f, i) => (f.video ? stat(nativeVideo(d, i)).then((file) => file.size, () => 0) : 0)));
+      if (kept.reduce((sum, size) => sum + size, bytes.length) > DESIGN_LIMITS.videoBytes) {
+        throw new DesignError(`A design's videos can be up to ${DESIGN_LIMITS.videoBytes / 1_000_000} MB together`);
       }
       await whole(nativeVideo(d, n), bytes);
       const frames = d.native.frames.slice();

@@ -139,8 +139,22 @@ describe("native document revisions", () => {
     expect((await send("PUT", video(rev), mp4)).status).toBe(200);
     expect((await send("PUT", video(rev), Buffer.concat([mp4, box("free")]))).status).toBe(409);
     // the next save of the document starts without it
-    const next = await (await send("PUT", p + "?since=" + at, await doc("two"))).json<Design>();
+    const next = await (await send("PUT", p + "?since=" + at, await doc("two", [150, 0]))).json<Design>();
     expect(next.native!.frames[0]!.video).toBeUndefined();
     expect((await send("GET", p + "/frames/0/video")).status).toBe(404);
+    // all a design's videos together have a limit of their own: the second frame's would pass it
+    const limits = DESIGN_LIMITS as { videoBytes: number };
+    const allowed = limits.videoBytes;
+    try {
+      limits.videoBytes = mp4.length + 10;
+      const again = (n: number) => send("PUT", p + "/frames/" + n + "/video?revision=" + next.native!.revision, mp4);
+      expect((await again(0)).status).toBe(200);
+      const over = await again(1);
+      expect(over.status).toBe(400);
+      expect((await over.json<{ error: string }>()).error).toContain("together");
+      expect((await send("GET", p + "/frames/1/video")).status).toBe(404);
+    } finally {
+      limits.videoBytes = allowed;
+    }
   });
 });

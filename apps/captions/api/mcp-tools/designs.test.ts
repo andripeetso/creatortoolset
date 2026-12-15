@@ -354,7 +354,10 @@ describe("the Designer's tools", () => {
       const clip = path.join(work, "frame.mp4");
       writeFileSync(clip, Buffer.concat([box("ftyp", Buffer.alloc(8)), box("moov", box("mvhd", length))]));
       expect((await call("design_file", { id: made.out.id, path: got, frames: [frame], videos: [clip, ""], based_on: read.out.designer.saved_at })).error).toBe(true);
-      expect((await call<{ designer_video: string }>("design_get", {})).out.designer_video).toContain("ct-designer video");
+      // how a frame holds video is said when asked for, never with every list or design
+      expect((await call<{ designer_video: string }>("design_get", { video: true })).out.designer_video).toContain("ct-designer video");
+      expect((await call("design_get", {})).text).not.toContain("ct-designer video");
+      expect(read.out.how).toContain("video: true");
       const filed = await call<{ id: string; run: string; then: string }>("design_file", { id: made.out.id, path: got, frames: [frame], videos: [clip], based_on: read.out.designer.saved_at });
       expect(filed.out.id).toBe(made.out.id);
       expect(filed.out.then).toContain("call design_file with this id");
@@ -365,6 +368,11 @@ describe("the Designer's tools", () => {
       expect(handed.said).toContain("the video of frame 1");
       const moving = (await (await fetch(`${at}/api/designs/${made.out.id}`, { headers: { authorization: anaKey } })).json()) as Design;
       expect(moving.native!.frames[0]).toMatchObject({ video: true, ms: 4000 });
+      // a frame's video may be as large as the document: the gate before the routes leaves it to the route's own
+      // checks (51 MB of nothing is no MP4), where anything else of that size is turned away unread
+      const large = await fetch(`${at}/api/designs/${made.out.id}/native/frames/0/video?revision=${moving.native!.revision}`, { method: "PUT", headers: { "content-type": "application/octet-stream", authorization: anaKey }, body: new Uint8Array(51 * 1024 * 1024) });
+      expect(large.status).toBe(400);
+      expect(((await large.json()) as { error: string }).error).toContain("MP4");
       expect((await shell(read.out.designer.document.run, work)).code).not.toBe(0);
       expect(readFileSync(got)).toEqual(await doc("as the AI changed it"));
       expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("as the AI changed it"));

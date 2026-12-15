@@ -136,8 +136,8 @@ impl egui::DroppedFile for DroppedPath {
     }
 }
 
-/// One drop of files, each as the Designer takes it, and where in the view it was let go.
-type Readied = (egui::Pos2, Vec<PathBuf>);
+/// One drop of files, each as the Designer takes it, where in the view it was let go, and the document in front then.
+type Readied = (egui::Pos2, Vec<PathBuf>, Option<u64>);
 
 /// The graphics setup: the system's own, without the one check whose shader fails to compile on some Metal drivers
 /// (no draw here is indirect).
@@ -289,6 +289,11 @@ impl Designer {
         Ok(designer)
     }
 
+    /// The document in front, by the id the engine keeps for it while it is open.
+    fn front(&self) -> Option<u64> {
+        self.fig.session.ds().ok().map(|document| document.uid)
+    }
+
     fn pixels(&self) -> (u32, u32) {
         let side = |points: f32| (points * self.scale).round().max(0.0) as u32;
         (side(self.size.x), side(self.size.y))
@@ -349,10 +354,10 @@ impl Designer {
                         // a phone's movie is copied as the Designer plays it first: seconds, so not in this frame
                         self.fig.toast("Preparing the video…");
                         let (readied, ctx, paths) = (Arc::clone(&self.readied), self.ctx.clone(), paths.clone());
-                        let at = egui::pos2(x / zoom, y / zoom);
+                        let (at, onto) = (egui::pos2(x / zoom, y / zoom), self.front());
                         std::thread::spawn(move || {
                             let copies = paths.iter().map(|path| crate::video::playable(Path::new(path))).collect();
-                            readied.lock().unwrap_or_else(PoisonError::into_inner).push((at, copies));
+                            readied.lock().unwrap_or_else(PoisonError::into_inner).push((at, copies, onto));
                             ctx.request_repaint();
                         });
                     }
@@ -386,7 +391,12 @@ impl Designer {
                 host_theme = None; // retry next frame without reporting the stale preference as a click
             }
         }
-        for (at, copies) in std::mem::take(&mut *self.readied.lock().unwrap_or_else(PoisonError::into_inner)) {
+        for (at, copies, onto) in std::mem::take(&mut *self.readied.lock().unwrap_or_else(PoisonError::into_inner)) {
+            // another design was opened while the movie was copied: it was not dropped on that one
+            if self.front() != onto {
+                self.fig.toast("The video was not added: another document is open now.");
+                continue;
+            }
             self.events.push(Event::PointerMoved(at));
             self.dropped.extend(copies.into_iter().map(|path| Arc::new(DroppedPath(path)) as egui::DroppedFileHandle));
         }

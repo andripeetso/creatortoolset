@@ -132,91 +132,108 @@ pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -
     Ok((bytes, json!({"ms": ms, "fps": fps, "frames": count, "width": width, "height": height})))
 }
 
-/// One video being drawn on a thread of its own.
+/// The videos of one export being drawn on a thread of their own.
 #[derive(Default)]
 struct Job {
+    /// Which of the videos is being drawn (from 1), of how many.
+    video: AtomicU32,
+    videos: AtomicU32,
+    /// How many of its pictures are drawn, of how many.
     drawn: AtomicU32,
     of: AtomicU32,
     stop: AtomicBool,
     ended: Mutex<Option<Result<Value, String>>>,
 }
 
-/// The videos being drawn, by the file each is written to.
+/// The exports being drawn, by the folder each writes its videos to.
 static JOBS: Mutex<Option<HashMap<PathBuf, Arc<Job>>>> = Mutex::new(None);
 
-fn draw(document: &Path, frame: NodeId, out: &Path, job: &Job) -> Result<Value, String> {
+/// Each of `frames` that moves, as `<folder>/<its id>.mp4`, from the document read once: `{videos: [{id, path, ms,
+/// fps, frames, width, height}]}`.
+fn draw(document: &Path, frames: &[NodeId], folder: &Path, job: &Job) -> Result<Value, String> {
     let (doc, _) = load(&document.to_string_lossy()).map_err(|e| e.to_string())?;
-    let (bytes, info) = mp4(&doc, frame, &|drawn, of| {
-        job.drawn.store(drawn, Ordering::Relaxed);
-        job.of.store(of, Ordering::Relaxed);
-        !job.stop.load(Ordering::Relaxed)
-    })?;
-    std::fs::write(out, bytes).map_err(|e| format!("the video could not be written: {e}"))?;
-    Ok(info)
+    let moving: Vec<NodeId> = frames.iter().copied().filter(|frame| length(&doc, *frame).is_some()).collect();
+    job.videos.store(moving.len() as u32, Ordering::Relaxed);
+    let mut videos = Vec::new();
+    for (n, frame) in moving.iter().enumerate() {
+        job.drawn.store(0, Ordering::Relaxed);
+        job.of.store(0, Ordering::Relaxed);
+        job.video.store(n as u32 + 1, Ordering::Relaxed);
+        let (bytes, mut info) = mp4(&doc, *frame, &|drawn, of| {
+            job.drawn.store(drawn, Ordering::Relaxed);
+            job.of.store(of, Ordering::Relaxed);
+            !job.stop.load(Ordering::Relaxed)
+        })?;
+        let path = folder.join(format!("{}.mp4", frame.0));
+        std::fs::write(&path, bytes).map_err(|e| format!("the video could not be written: {e}"))?;
+        info["id"] = json!(frame.0);
+        info["path"] = json!(path);
+        videos.push(info);
+    }
+    Ok(json!({"videos": videos}))
 }
 
 fn path_of(params: &Value, key: &str) -> Result<PathBuf, String> {
-    params.get(key).and_then(Value::as_str).filter(|path| !path.is_empty()).map(PathBuf::from).ok_or_else(|| format!("`{key}`: a file's path"))
+    params.get(key).and_then(Value::as_str).filter(|path| !path.is_empty()).map(PathBuf::from).ok_or_else(|| format!("`{key}`: a path"))
 }
 
-fn frame_of(value: &Value) -> Result<NodeId, String> {
-    value.as_u64().map(NodeId).ok_or_else(|| "`id`: a frame's id".to_string())
+fn frames_of(params: &Value) -> Result<Vec<NodeId>, String> {
+    let ids = params.get("ids").and_then(Value::as_array).ok_or("`ids`: the frames' ids")?;
+    ids.iter().map(|id| id.as_u64().map(NodeId).ok_or_else(|| "`ids`: the frames' ids".to_string())).collect()
 }
 
 /// The control channel's own methods, answered here instead of by the Designer's window; `None` for any other.
 ///
 /// - `designer.moving {document, ids}` → `{frames: [{id, ms, fps}]}`: which of these frames of the saved document
 ///   move, and for how long.
-/// - `designer.video {document, id, path}` → `{done: false, drawn, of}` while frame `id` is drawn, then once
-///   `{done: true, ms, fps, frames, width, height}` with the MP4 at `path`. The first call starts it; `stop: true`
-///   ends it early.
+/// - `designer.video {document, ids, folder}` → `{done: false, video, videos, drawn, of}` while the frames among
+///   `ids` that move are drawn (which video of how many, how many of its pictures of how many), then once
+///   `{done: true, videos: [{id, path, ms, …}]}` with each MP4 in `folder`. The first call starts it, reading the
+///   document once for all of them; `stop: true` ends it early.
 pub fn control(method: &str, params: &Value) -> Option<Result<Value, String>> {
     match method {
         "designer.moving" => Some((|| {
             let (doc, _) = load(&path_of(params, "document")?.to_string_lossy()).map_err(|e| e.to_string())?;
-            let ids = params.get("ids").and_then(Value::as_array).ok_or("`ids`: the frames' ids")?;
-            let mut frames = Vec::new();
-            for id in ids {
-                let id = frame_of(id)?;
-                if let Some(Length { ms, fps }) = length(&doc, id) {
-                    frames.push(json!({"id": id.0, "ms": ms, "fps": fps}));
-                }
-            }
-            Ok(json!({"frames": frames}))
+            let moving = frames_of(params)?.into_iter().filter_map(|id| {
+                let Length { ms, fps } = length(&doc, id)?;
+                Some(json!({"id": id.0, "ms": ms, "fps": fps}))
+            });
+            Ok(json!({"frames": moving.collect::<Vec<_>>()}))
         })()),
         "designer.video" => Some((|| {
-            let out = path_of(params, "path")?;
+            let folder = path_of(params, "folder")?;
             let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
             let jobs = jobs.get_or_insert_default();
             if params.get("stop").and_then(Value::as_bool) == Some(true) {
-                if let Some(job) = jobs.remove(&out) {
+                if let Some(job) = jobs.remove(&folder) {
                     job.stop.store(true, Ordering::Relaxed);
                 }
                 return Ok(json!({"done": true, "stopped": true}));
             }
-            if let Some(job) = jobs.get(&out).cloned() {
+            if let Some(job) = jobs.get(&folder).cloned() {
                 let Some(ended) = job.ended.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-                    return Ok(json!({"done": false, "drawn": job.drawn.load(Ordering::Relaxed), "of": job.of.load(Ordering::Relaxed)}));
+                    let at = |count: &AtomicU32| count.load(Ordering::Relaxed);
+                    return Ok(json!({"done": false, "video": at(&job.video), "videos": at(&job.videos), "drawn": at(&job.drawn), "of": at(&job.of)}));
                 };
-                jobs.remove(&out);
-                let mut info = ended?;
-                info["done"] = json!(true);
-                return Ok(info);
+                jobs.remove(&folder);
+                let mut said = ended?;
+                said["done"] = json!(true);
+                return Ok(said);
             }
-            let (document, frame) = (path_of(params, "document")?, frame_of(&params["id"])?);
+            let (document, frames) = (path_of(params, "document")?, frames_of(params)?);
             let job = Arc::new(Job::default());
-            let (working, to) = (Arc::clone(&job), out.clone());
+            let (working, to) = (Arc::clone(&job), folder.clone());
             std::thread::Builder::new()
                 .name("designer-video".into())
                 .spawn(move || {
                     // a panic in the engine must still end the job, or the host would ask about it for ever
-                    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&document, frame, &to, &working)))
+                    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&document, &frames, &to, &working)))
                         .unwrap_or_else(|_| Err("The video could not be drawn.".into()));
                     *working.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(ended);
                 })
                 .map_err(|e| e.to_string())?;
-            jobs.insert(out, job);
-            Ok(json!({"done": false, "drawn": 0, "of": 0}))
+            jobs.insert(folder, job);
+            Ok(json!({"done": false, "video": 0, "videos": 0, "drawn": 0, "of": 0}))
         })()),
         _ => None,
     }
@@ -246,22 +263,51 @@ pub fn is_movie(path: &Path) -> bool {
     path.extension().and_then(OsStr::to_str).is_some_and(|ext| ["mp4", "mov", "m4v"].iter().any(|movie| ext.eq_ignore_ascii_case(movie)))
 }
 
-/// The system's own converter's copy of the movie at `source`, written to `copy`: H.264, upright, at most 1080p, its
-/// sound kept; `part` picks seconds of it (`--start`, `--duration`). False where there is no converter (anything but
-/// a Mac) and for a file it can't read.
-fn convert(source: &Path, copy: &Path, part: &[String]) -> bool {
+/// One run of the system's own converter: `source` copied to `copy` within `preset`'s size, H.264, upright, its sound
+/// kept; `more` are its other arguments. False where there is no converter (anything but a Mac) and for a file it
+/// can't read.
+fn avconvert(source: &Path, copy: &Path, preset: &str, more: &[String]) -> bool {
     Command::new("/usr/bin/avconvert")
         .arg("--source")
         .arg(source)
         .arg("--output")
         .arg(copy)
-        .args(["--preset", "Preset1920x1080", "--replace"])
-        .args(part)
+        .args(["--preset", preset, "--replace"])
+        .args(more)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// A video file's picture size, as the Designer reads it.
+fn size_of(movie: &Path) -> Option<(u32, u32)> {
+    std::fs::read(movie).ok().and_then(|bytes| figcraft_format::video::size(&bytes))
+}
+
+/// The copy of the movie at `source` the Designer is given, written to `copy`; `part` picks seconds of it (`--start`,
+/// `--duration`). At most 1080p: a frame is 1080 wide, and the Designer keeps a video whole in the document and in
+/// memory. But a movie filmed lying down comes out 1080 high, and filling a tall frame stretches that soft. When it
+/// had more, it is copied again with up to 4K kept: about four times the bytes, and half as slow again to export.
+fn convert(source: &Path, copy: &Path, part: &[String]) -> bool {
+    const LARGE: &str = "Preset3840x2160";
+    if !avconvert(source, copy, "Preset1920x1080", part) {
+        return false;
+    }
+    if size_of(copy).is_some_and(|(w, h)| w > h && (h == 1080 || w == 1920)) {
+        // only the converter knows a movie's size upright: a moment of it copied large says whether there was more
+        let probe = copy.with_extension("probe.mp4");
+        let had_more = avconvert(source, &probe, LARGE, &["--duration".into(), "0.1".into()]) && size_of(&probe).is_some_and(|(_, h)| h > 1080);
+        let _ = std::fs::remove_file(&probe);
+        // beside the copy, then over it: the smaller one stays when the larger can't be made
+        let large = copy.with_extension("large.mp4");
+        if had_more && avconvert(source, &large, LARGE, part) {
+            let _ = std::fs::rename(&large, copy);
+        }
+        let _ = std::fs::remove_file(&large);
+    }
+    true
 }
 
 /// A movie as the Designer takes it. A phone films HEVC, lying on its side and often in 4K; the Designer plays H.264
@@ -356,6 +402,10 @@ fn movie_command(args: &[OsString]) -> Result<Value, String> {
     if !file.is_file() {
         return Err(format!("{} is not a file", file.display()));
     }
+    // the converter writes over what is at --out: never over the person's own footage
+    if out.canonicalize().is_ok_and(|out| file.canonicalize().is_ok_and(|file| file == out)) {
+        return Err(format!("--out names the movie itself: give the copy another name, {} stays as it is", file.display()));
+    }
     if !convert(&file, &out, &part) {
         return Err(format!("{} could not be converted: the converter is the Mac's own, and reads MP4, MOV and M4V files", file.display()));
     }
@@ -432,7 +482,7 @@ mod tests {
     use figcraft_format::video::{Clip, Player, test_clip};
     use serde_json::json;
 
-    use super::{Length, cli, control, is_movie, length, mp4, playable, playable_all};
+    use super::{Length, cli, control, is_movie, length, mp4, playable, playable_all, size_of};
 
     fn words(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
@@ -541,6 +591,26 @@ mod tests {
             let asked = words(&["movie", &movie.to_string_lossy(), "--out", &part.to_string_lossy(), "--duration", "0.2"]);
             assert_eq!(cli(&asked, &mut out, &mut err), Some(0), "{}", String::from_utf8_lossy(&err));
             assert!(Clip::open(Arc::new(std::fs::read(&part).expect("the part"))).is_some());
+            // never over the movie itself: that would be the person's footage gone
+            let kept = std::fs::read(&movie).expect("the movie");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let over = words(&["movie", &movie.to_string_lossy(), "--out", &movie.to_string_lossy(), "--duration", "0.1"]);
+            assert_eq!(cli(&over, &mut out, &mut err), Some(1));
+            assert!(String::from_utf8_lossy(&err).contains("stays as it is"), "{}", String::from_utf8_lossy(&err));
+            assert_eq!(std::fs::read(&movie).expect("the movie"), kept);
+
+            // filmed lying down with more than 1080p: more is kept, since a tall frame stretches it; upright: 1080p
+            for ((w, h), copied) in [((2560, 1440), (2560, 1440)), ((1440, 2560), (1080, 1920)), ((1280, 720), (1280, 720))] {
+                let filmed = folder.join(format!("filmed-{w}.mp4"));
+                let mut video = figcraft_format::video::Mp4Encoder::new(w, h, 10).expect("an encoder");
+                for grey in [40u8, 200] {
+                    video.push(&vec![grey; (w * h * 4) as usize]).expect("a picture");
+                }
+                std::fs::write(&filmed, video.finish(200).expect("the movie")).expect("written");
+                let copy = playable(&filmed);
+                assert_eq!(size_of(&copy), Some(copied), "{w} × {h}");
+                let _ = std::fs::remove_dir_all(copy.parent().expect("its folder"));
+            }
         }
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -583,26 +653,30 @@ mod tests {
     }
 
     #[test]
-    fn the_host_asks_until_the_video_is_written() {
+    fn the_host_asks_until_every_video_of_the_export_is_written() {
         let (mut session, video, plain) = design();
         let folder = std::env::temp_dir().join(format!("designer-video-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("a folder");
-        let (document, out) = (folder.join("design.figcraft"), folder.join("frame.mp4"));
+        let document = folder.join("design.figcraft");
         session.execute("file.save", &json!({"path": document})).expect("saved");
 
         let moving = control("designer.moving", &json!({"document": document, "ids": [video.0, plain.0]})).expect("ours").expect("an answer");
         assert_eq!(moving, json!({"frames": [{"id": video.0, "ms": 300, "fps": 10}]}));
 
-        let ask = json!({"document": document, "id": video.0, "path": out});
+        // every frame is named; the one that moves is drawn, the still is left a picture
+        let ask = json!({"document": document, "ids": [plain.0, video.0], "folder": folder});
         let mut answer = control("designer.video", &ask).expect("ours").expect("started");
         for _ in 0..600 {
             if answer["done"] == json!(true) {
                 break;
             }
+            assert!(answer["video"].as_u64() <= answer["videos"].as_u64().max(Some(1)), "{answer}");
             std::thread::sleep(Duration::from_millis(50));
             answer = control("designer.video", &ask).expect("ours").expect("an answer");
         }
-        assert_eq!(answer, json!({"done": true, "ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32}));
+        let out = folder.join(format!("{}.mp4", video.0));
+        let drawn = json!({"id": video.0, "path": out, "ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32});
+        assert_eq!(answer, json!({"done": true, "videos": [drawn]}));
         assert_eq!(greys(std::fs::read(&out).expect("the file"), 0.1, 3).len(), 3);
         assert!(control("engine.execute", &json!({})).is_none(), "the Designer's own methods are not answered here");
         let _ = std::fs::remove_dir_all(&folder);

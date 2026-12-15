@@ -72,16 +72,15 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertEqual((placed[2]["params"] as? [String: Any])?["path"] as? String, "ct-picture:../../secret")
     }
 
-    /// Set CT_DESIGNER_DYLIB to the built library to exercise the actual engine without opening a window.
+    /// The Designer itself with no window, its frames run from here, and a bridge that drives it; `stop` ends it.
+    /// Set CT_DESIGNER_DYLIB to the built library to exercise the actual engine: without it the test is skipped.
     @MainActor
-    func testEngineSavesTheDocumentAndExportsInTheServersSlideOrder() async throws {
+    private func windowlessDesigner(in root: URL) throws -> (embed: FilmcraftEmbed, engine: UnsafeMutableRawPointer, bridge: NativeDesignerBridge, stop: () -> Void) {
         guard ProcessInfo.processInfo.environment["CT_DESIGNER_DYLIB"] != nil else {
             throw XCTSkip("Set CT_DESIGNER_DYLIB to test the embedded Designer.")
         }
         let embed = try XCTUnwrap(FilmcraftEmbed.designer)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let layer = CAMetalLayer()
         layer.frame = CGRect(x: 0, y: 0, width: 1100, height: 740)
         layer.contentsScale = 1
@@ -99,7 +98,66 @@ final class NativeDesignerBridgeTests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(10))
             }
         }
-        defer { pump.cancel(); embed.destroy(engine); withExtendedLifetime(layer) {} }
+        let bridge = NativeDesignerBridge()
+        bridge.workRoot = root
+        bridge.attachForTesting(port: port, token: token)
+        return (embed, engine, bridge, { pump.cancel(); embed.destroy(engine); withExtendedLifetime(layer) {} })
+    }
+
+    /// A movie let go on the canvas is copied first as the Designer plays it, then added where it was dropped. One
+    /// whose design was left for another meanwhile is added to neither.
+    @MainActor
+    func testADroppedMovieIsAddedToTheDesignItWasDroppedOnAndNoOther() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (embed, engine, bridge, stop) = try windowlessDesigner(in: root)
+        defer { stop() }
+        func run(_ command: String, _ params: [String: Any] = [:]) async throws -> Any {
+            try await bridge.rpc("engine.execute", ["command": command, "params": params], timeout: 60)
+        }
+        /// How many layers of the document in front carry the movie's name.
+        func added() async throws -> Int {
+            let seen = try await bridge.rpc("document.inspect", [:], timeout: 30)
+            return String(decoding: try JSONSerialization.data(withJSONObject: seen), as: UTF8.self).components(separatedBy: "\"First steps\"").count - 1
+        }
+        func settles(_ count: Int) async throws -> Bool {
+            for _ in 0..<60 {
+                if try await added() == count { return true }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            return false
+        }
+        // a movie to drop: the Designer's own export of a layer with a keyframe
+        _ = try await run("file.new", ["name": "First"])
+        let made = try await run("shape.rectangle", ["x": 0, "y": 0, "width": 64, "height": 64]) as? [String: Any]
+        let layer = try XCTUnwrap(made?["id"] as? Int)
+        _ = try await run("motion.timeline", ["duration": 300, "fps": 10])
+        _ = try await run("motion.keyframe", ["ids": [layer], "property": "Opacity", "time": 0])
+        let movie = root.appendingPathComponent("First steps.mp4")
+        _ = try await run("motion.export", ["format": "mp4", "path": movie.path])
+        let drop = String(decoding: try JSONSerialization.data(withJSONObject: ["t": "files", "phase": "drop", "paths": [movie.path], "x": 600, "y": 380]), as: UTF8.self)
+
+        embed.event(engine, drop)
+        let landed = try await settles(1)
+        XCTAssertTrue(landed, "the movie is a layer of the design it was dropped on")
+
+        // dropped again, and another document opened before its copy was ready
+        embed.event(engine, drop)
+        _ = try await run("file.new", ["name": "Second"])
+        try await Task.sleep(for: .seconds(6))
+        let inSecond = try await added()
+        XCTAssertEqual(inSecond, 0, "another document never takes it")
+        _ = try await run("doc.switch", ["index": 0])
+        let inFirst = try await added()
+        XCTAssertEqual(inFirst, 1, "and the first has the one it was given")
+    }
+
+    @MainActor
+    func testEngineSavesTheDocumentAndExportsInTheServersSlideOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, _, bridge, stop) = try windowlessDesigner(in: root)
+        defer { stop() }
 
         let fake = FakeSite()
         // the server has no document until the first save, then that save with its pictures drawn
@@ -115,10 +173,7 @@ final class NativeDesignerBridgeTests: XCTestCase {
             saved.withLock { hasDocument = true }
             return (200, #"{"native":{"at":2,"revision":"\#(revision)","frames":[{"id":3,"w":0},{"id":2,"w":0}]}}"#)
         }
-        let bridge = NativeDesignerBridge()
-        bridge.workRoot = root
         bridge.getSite = { Site(base: fake.url, cookies: []) }
-        bridge.attachForTesting(port: port, token: token)
         let opened = await bridge.handleAsk(#"""
         native-designer:open:{"designId":"\#(design)","rect":\#(rect),"script":{"pictures":[],"steps":[
             {"command":"node.create","params":{"type":"frame","name":"Right","x":140,"y":0,"width":120,"height":160}},
@@ -531,13 +586,11 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertTrue(fake.requests.contains { $0.method == "PUT" && $0.path.hasSuffix("frames/0?revision=" + revision) })
     }
 
-    func testOnlyAFrameThatMovesAndHasNoVideoYetIsDrawnAsOne() {
+    func testAFrameThatHasItsVideoIsNotAskedAboutAgain() {
         let moves = NativeDesignerBridge.lengths([["id": 3, "ms": 4000, "fps": 30], ["id": 5, "ms": 0], ["ms": 900], ["id": 7, "ms": 1200]])
         XCTAssertEqual(moves, [3: 4000, 7: 1200])
         let slides: [[String: Any]] = [["id": 2, "w": 100], ["id": 3, "w": 100, "ms": 4000], ["id": 7, "w": 100, "ms": 1200, "video": true], ["w": 100]]
-        let todo = NativeDesignerBridge.videosToDraw(slides: slides, moves: moves)
-        XCTAssertEqual(todo.map(\.n), [1])
-        XCTAssertEqual(todo.first?.id, 3)
+        XCTAssertEqual(NativeDesignerBridge.withoutVideo(slides), [2, 3])
     }
 
     func testADesignsWorkingFolderIsItsOwnOnItsServer() {

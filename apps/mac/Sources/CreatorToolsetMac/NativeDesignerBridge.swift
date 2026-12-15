@@ -633,18 +633,15 @@ final class NativeDesignerBridge {
         return lengths
     }
 
-    /// The frames of the server's save still to draw as videos: those that move and have no video there yet, with
-    /// each one's place among the frames.
-    nonisolated static func videosToDraw(slides: [[String: Any]], moves: [Int: Int]) -> [(n: Int, id: Int)] {
-        slides.enumerated().compactMap { n, slide in
-            guard slide["video"] as? Bool != true, let id = slide["id"] as? Int, moves[id] != nil else { return nil }
-            return (n, id)
-        }
+    /// The frames of the server's save with no video there yet: the Designer is asked about these alone.
+    nonisolated static func withoutVideo(_ slides: [[String: Any]]) -> [Int] {
+        slides.filter { $0["video"] as? Bool != true }.compactMap { $0["id"] as? Int }
     }
 
     /// Each frame that moves, drawn as an MP4 and sent beside its picture, for the save the server has. The Designer
-    /// draws one on threads of its own (a minute of video takes minutes) and is asked how far it is, so the page can
-    /// say; the person may keep the window, but an edit ends it: the video would be of an older design.
+    /// reads the working copy once and draws them one after another on a thread of its own (a minute of video takes
+    /// minutes); it is asked how far it is, so the page can say. The person may keep the window, but an edit ends it:
+    /// the videos would be of an older design.
     private func drawVideos() async -> [String: Any] {
         guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
             return ["ok": false, "error": "No design is open in the Designer."]
@@ -658,32 +655,42 @@ final class NativeDesignerBridge {
             guard let info = try JSONSerialization.jsonObject(with: bytes) as? [String: Any], let native = info["native"] as? [String: Any],
                   native["at"] as? Double == activeAt, let slides = native["frames"] as? [[String: Any]],
                   let revision = native["revision"] as? String, isValidDesignID(revision), !(try await hasEdits(doc)) else { throw SiteError.status(409) }
-            let todo = Self.videosToDraw(slides: slides, moves: try await moving(doc, ids: slides.compactMap { $0["id"] as? Int }))
-            let folder = doc.deletingLastPathComponent().appendingPathComponent("videos")
+            let ids = Self.withoutVideo(slides)
+            guard !ids.isEmpty else { return ["ok": true, "videos": 0] }
+            // a folder of this save's own: what an earlier export left of another save is never taken for this one
+            let folder = doc.deletingLastPathComponent().appendingPathComponent("videos-\(revision)")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: folder) }
-            for (k, frame) in todo.enumerated() {
-                let file = folder.appendingPathComponent("\(revision)-\(frame.n).mp4")
-                let ask: [String: Any] = ["document": doc.path, "id": frame.id, "path": file.path]
-                do {
-                    while true {
-                        guard let state = try await rpc("designer.video", ask) as? [String: Any] else { throw NativeEditorRPCError.invalidResponse("No video state") }
-                        if state["done"] as? Bool == true { break }
-                        emit(["type": "video", "designId": designId, "n": k + 1, "of": todo.count,
-                              "drawn": state["drawn"] as? Int ?? 0, "frames": state["of"] as? Int ?? 0])
-                        try await Task.sleep(for: .milliseconds(400))
-                        guard generation == gen, videoRun == run, !(try await hasEdits(doc)) else {
-                            throw NativeEditorRPCError.remoteError("The design changed while its video was drawn. Export again.")
-                        }
+            let ask: [String: Any] = ["document": doc.path, "ids": ids, "folder": folder.path]
+            var drawn: [[String: Any]] = []
+            do {
+                while true {
+                    guard let state = try await rpc("designer.video", ask) as? [String: Any] else { throw NativeEditorRPCError.invalidResponse("No video state") }
+                    if state["done"] as? Bool == true {
+                        drawn = state["videos"] as? [[String: Any]] ?? []
+                        break
                     }
-                } catch {
-                    _ = try? await rpc("designer.video", ["path": file.path, "stop": true])
-                    throw error
+                    // nothing is said of a design whose frames all stand still
+                    if let of = state["videos"] as? Int, of > 0 {
+                        emit(["type": "video", "designId": designId, "n": max(1, state["video"] as? Int ?? 1), "of": of,
+                              "drawn": state["drawn"] as? Int ?? 0, "frames": state["of"] as? Int ?? 0])
+                    }
+                    try await Task.sleep(for: .milliseconds(400))
+                    guard generation == gen, videoRun == run, !(try await hasEdits(doc)) else {
+                        throw NativeEditorRPCError.remoteError("The design changed while its video was drawn. Export again.")
+                    }
                 }
-                let mp4 = try await Task.detached { try Data(contentsOf: file) }.value
-                _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(frame.n)/video?revision=\(revision)", mp4)
+            } catch {
+                _ = try? await rpc("designer.video", ["folder": folder.path, "stop": true])
+                throw error
             }
-            return ["ok": true, "videos": todo.count]
+            for video in drawn {
+                guard let id = video["id"] as? Int, let path = video["path"] as? String,
+                      let n = slides.firstIndex(where: { $0["id"] as? Int == id }) else { continue }
+                let mp4 = try await Task.detached { try Data(contentsOf: URL(fileURLWithPath: path)) }.value
+                _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(n)/video?revision=\(revision)", mp4)
+            }
+            return ["ok": true, "videos": drawn.count]
         } catch SiteError.status(409, _) {
             return ["ok": false, "changed": true, "error": "The design changed. Export again to get the new slides."]
         } catch {
