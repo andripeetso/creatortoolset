@@ -55,6 +55,7 @@ void dg_embed_event(void *designer, const char *event_json);
  *    "cursor": "default",    default, none, pointer, text, crosshair, grab, grabbing, not-allowed, ew-resize,
  *                            ns-resize, move, wait
  *    "ime": {"x":1,"y":2,"w":3,"h":18},   where text is being typed, for the input system's window; null when nowhere
+ *    "designerExport": {"path":"...", "frames":3, "videos":1},   the current document's slides and how many export as MP4
  *    "themeChoice": "light"}               only when the user asks the host to switch to light, dark or system
  */
 const char *dg_embed_frame(void *designer);

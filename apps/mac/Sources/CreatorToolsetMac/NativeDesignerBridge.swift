@@ -156,6 +156,7 @@ final class NativeDesignerBridge {
     private var needsPictures = false
     private var needsRevision = false
     private var selection: [Int]?
+    private var exportSummary: EditorFrame.DesignerExport?
 
     var isRunning: Bool { controlPort != nil && controlToken != nil }
 
@@ -279,6 +280,7 @@ final class NativeDesignerBridge {
             if answer["ok"] as? Bool == true {
                 activeScope = scope
                 selection = nil
+                exportSummary = nil
                 return ["ok": true, "dirty": isDirty, "pending": needsPictures, "at": activeAt ?? 0]
             }
             return answer
@@ -903,6 +905,12 @@ final class NativeDesignerBridge {
         }
         if own?["active"] as? Bool == true,
            let info = try? await rpc("document.inspect", ["depth": 0, "fields": ["name"], "document": doc.path], timeout: 5) as? [String: Any] {
+            guard activeDesignId == designId, activeDoc == doc else { return }
+            // The working copy already knows about a clip while its saved preview is still a PNG.
+            if let summary = view?.designerExport, summary.path == doc.path, summary != exportSummary || tell {
+                exportSummary = summary
+                emit(["type": "export", "designId": designId, "frames": summary.frames, "videos": summary.videos])
+            }
             let picked = info["selection"] as? [Int] ?? []
             if picked != selection || tell {
                 selection = picked

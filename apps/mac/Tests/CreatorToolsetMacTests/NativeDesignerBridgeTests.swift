@@ -156,7 +156,7 @@ final class NativeDesignerBridgeTests: XCTestCase {
     func testEngineSavesTheDocumentAndExportsInTheServersSlideOrder() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (_, _, bridge, stop) = try windowlessDesigner(in: root)
+        let (embed, engine, bridge, stop) = try windowlessDesigner(in: root)
         defer { stop() }
 
         let fake = FakeSite()
@@ -184,6 +184,9 @@ final class NativeDesignerBridgeTests: XCTestCase {
         // the left frame fades over a fifth of a second: it moves, the right one is a still
         _ = try await bridge.rpc("engine.execute", ["command": "motion.timeline", "params": ["duration": 200, "fps": 10]])
         _ = try await bridge.rpc("engine.execute", ["command": "motion.keyframe", "params": ["ids": [3], "property": "Opacity", "time": 0]])
+        let summary = try XCTUnwrap(EditorFrame(String(cString: XCTUnwrap(embed.frame(engine)))).designerExport)
+        XCTAssertEqual(summary.frames, 2)
+        XCTAssertEqual(summary.videos, 1, "Export offers the movie before the first save")
         let sent = await bridge.save(frames: true)
         XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
         var events: [[String: Any]] = []

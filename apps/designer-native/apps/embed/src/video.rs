@@ -11,6 +11,7 @@
 //! An AI that builds a design from its shell has the same through `ct-designer` ([`cli`]): a movie's copy, a frame as
 //! a video, and a frame at one moment of it to look at.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -23,7 +24,8 @@ use std::time::Duration;
 
 use figcraft_doc::anim::motion;
 use figcraft_doc::color::PaintKind;
-use figcraft_doc::{Document, ExportSetting, NodeId};
+use figcraft_doc::{Document, ExportSetting, NodeId, NodeKind};
+use figcraft_engine::DocState;
 use figcraft_engine::cmd::animation::LaidOutText;
 use figcraft_engine::cmd::file::{drawn_layers, export_area, load};
 use figcraft_format::video::Mp4Encoder;
@@ -59,13 +61,13 @@ fn plan(doc: &Document, frame: NodeId) -> Option<(Length, bool)> {
     }
     let mut longest: Option<(f64, f64)> = None;
     for node in inside.iter().filter_map(|id| doc.node(*id)) {
-        for paint in node.fills.iter().chain(&node.strokes).filter(|paint| paint.visible) {
+        for paint in node.fills.iter().chain(&node.strokes).filter(|paint| paint.visible && paint.opacity > 0.0) {
             let PaintKind::Image(image) = &paint.kind else { continue };
-            // one that waits for a click never starts in a file
-            if !image.video.autoplay {
+            let data = doc.images.get(&image.image);
+            if !figcraft_render::images::is_video(&image.image, data) {
                 continue;
             }
-            let timing = figcraft_render::images::video_timing(&image.image, doc.images.get(&image.image));
+            let timing = figcraft_render::images::video_timing(&image.image, data);
             if let Some(timing) = timing.filter(|timing| longest.is_none_or(|(secs, _)| timing.0 > secs)) {
                 longest = Some(timing);
             }
@@ -88,6 +90,58 @@ pub fn length(doc: &Document, frame: NodeId) -> Option<Length> {
     plan(doc, frame).map(|(length, _)| length)
 }
 
+/// Name the files on the Export button before a save or a render. Count the same top-level
+/// frames as the saved slide list, once per edit, never once per playback frame.
+#[derive(Default)]
+pub struct ExportSummary {
+    key: Option<(u64, NodeId, u64)>,
+    counts: (usize, usize),
+}
+
+impl ExportSummary {
+    pub fn for_design(&mut self, ds: &DocState) -> Option<Value> {
+        let path = ds.path.as_ref()?;
+        let key = (ds.uid, ds.page, ds.revision);
+        if self.key != Some(key) {
+            if ds.interaction.is_some() {
+                return None;
+            }
+            let mut counts = (0, 0);
+            for &id in &ds.doc.node(ds.page)?.children {
+                if ds.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Frame)) {
+                    counts.0 += 1;
+                    counts.1 += usize::from(length(&ds.doc, id).is_some());
+                }
+            }
+            self.counts = counts;
+            self.key = Some(key);
+        }
+        Some(json!({"path": path, "frames": self.counts.0, "videos": self.counts.1}))
+    }
+}
+
+/// A presentation can wait for a click. A movie has no click, so its clips play from the start.
+/// Only copy the document when a layer needs that change, once for the entire render.
+fn for_export(doc: &Document, frame: NodeId) -> Cow<'_, Document> {
+    let mut inside = HashSet::new();
+    shown(doc, frame, &mut inside);
+    let mut copy = Cow::Borrowed(doc);
+    for id in inside {
+        let Some(node) = doc.node(id) else { continue };
+        if !node.fills.iter().chain(&node.strokes).any(|p| matches!(&p.kind, PaintKind::Image(i) if !i.video.autoplay)) {
+            continue;
+        }
+        if let Ok(node) = copy.to_mut().get_mut(id) {
+            for paint in node.fills.iter_mut().chain(&mut node.strokes) {
+                if let PaintKind::Image(image) = &mut paint.kind {
+                    image.video.autoplay = true;
+                }
+            }
+        }
+    }
+    copy
+}
+
 /// `frame` as it shows `secs` into its video: the page's timeline at that moment when keyframes move its layers
 /// (`animated`), and the videos that fill its layers played that far. Its own area, as its PNG has it.
 fn picture(doc: &Document, frame: NodeId, animated: bool, secs: f64) -> Result<figcraft_render::Pixmap, String> {
@@ -106,17 +160,18 @@ fn picture(doc: &Document, frame: NodeId, animated: bool, secs: f64) -> Result<f
 /// `frame` as a PNG of the moment `secs` into its video: what one picture of [`mp4`] shows, to look at.
 pub fn still(doc: &Document, frame: NodeId, secs: f64) -> Result<Vec<u8>, String> {
     let animated = plan(doc, frame).is_some_and(|(_, animated)| animated);
-    figcraft_render::encode_png(&picture(doc, frame, animated, secs.max(0.0))?)
+    figcraft_render::encode_png(&picture(&for_export(doc, frame), frame, animated, secs.max(0.0))?)
 }
 
 /// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height}`. `progress` hears
 /// (pictures drawn, pictures in all) after each one, and stops the work by answering `false`.
 pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Value), String> {
     let (Length { ms, fps }, animated) = plan(doc, frame).ok_or("nothing in this frame moves")?;
+    let doc = for_export(doc, frame);
     let count = ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).max(1);
     let mut video: Option<Mp4Encoder> = None;
     for i in 0..count {
-        let picture = picture(doc, frame, animated, f64::from(i) / f64::from(fps))?;
+        let picture = picture(&doc, frame, animated, f64::from(i) / f64::from(fps))?;
         let encoder = match &mut video {
             Some(encoder) => encoder,
             None => video.insert(Mp4Encoder::new(picture.width(), picture.height(), fps)?),
@@ -514,6 +569,29 @@ mod tests {
     }
 
     #[test]
+    fn a_click_to_play_video_inside_a_slide_is_offered_and_exported_as_a_movie() {
+        let (mut session, video, _) = design();
+        let slide = session.execute("node.create", &json!({"type":"frame","width":32,"height":32,"x":0,"y":0})).unwrap();
+        let frame = figcraft_doc::NodeId(slide["id"].as_u64().unwrap());
+        session.ds_mut().unwrap().path = Some("slides.figcraft".into());
+        let mut summary = super::ExportSummary::default();
+        let counts = |summary: &mut super::ExportSummary, session: &Session| summary.for_design(session.ds().unwrap()).unwrap();
+        assert_eq!(counts(&mut summary, &session)["videos"], 0, "the loose clip is outside the slide");
+        session.execute("node.reparent", &json!({"ids":[video], "parent":frame})).unwrap();
+        session.execute("proto.videoPlayback", &json!({"ids":[video], "autoplay":false})).unwrap();
+        assert_eq!(counts(&mut summary, &session), json!({"path":"slides.figcraft","frames":1,"videos":1}));
+        let doc = session.doc().unwrap();
+        let (bytes, info) = mp4(doc, frame, &|_, _| true).unwrap();
+        assert_eq!(info["ms"], 300);
+        let seen = greys(bytes, 0.1, 3);
+        assert!(seen[0] < 60 && seen[1] > 180, "the exported clip plays without a click: {seen:?}");
+        let super::PaintKind::Image(image) = &doc.node(video).unwrap().fills[0].kind else { panic!() };
+        assert!(!image.video.autoplay, "presentation preferences stay as set");
+        session.execute("node.set", &json!({"id":video, "props":{"visible":false}})).unwrap();
+        assert_eq!(counts(&mut summary, &session)["videos"], 0);
+    }
+
+    #[test]
     fn a_video_fill_plays_through_the_exported_video() {
         let (session, video, plain) = design();
         let doc = session.doc().expect("a document");
@@ -554,11 +632,10 @@ mod tests {
     }
 
     #[test]
-    fn a_video_that_waits_for_a_click_or_is_hidden_makes_no_video() {
+    fn a_loose_clip_exports_even_with_autoplay_off_but_a_hidden_one_does_not() {
         let (mut session, video, _) = design();
         session.execute("proto.videoPlayback", &json!({"id": video.0, "autoplay": false})).expect("autoplay off");
-        assert_eq!(length(session.doc().expect("a document"), video), None);
-        session.execute("proto.videoPlayback", &json!({"id": video.0, "autoplay": true})).expect("autoplay on");
+        assert_eq!(length(session.doc().expect("a document"), video), Some(Length { ms: 300, fps: 10 }));
         session.doc_mut().expect("a document").get_mut(video).expect("the layer").visible = false;
         assert_eq!(length(session.doc().expect("a document"), video), None);
     }

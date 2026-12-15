@@ -42,14 +42,15 @@ async function downloadFrames(d: Design): Promise<void> {
   else downloadBlob(`${fileName(d.name)}.zip`, zipStored(files));
 }
 
-/** What an export gives: a PNG a frame, and a video for each of the `videos` frames among them. */
+/** The file types the person will get, including both kinds in a mixed carousel. */
 function exportLabel(frames: number, videos = 0): string {
+  if (!frames) return "Export";
   const some = (n: number, one: string) => (frames === 1 ? one : `${n} ${one}${n === 1 ? "" : "s"}`);
   if (!videos) return `Export ${some(frames, "PNG")}`;
-  return videos >= frames ? `Export ${some(frames, "video")}` : `Export ${some(frames - videos, "PNG")} and ${some(videos, "video")}`;
+  return videos >= frames ? `Export ${some(frames, "MP4")}` : `Export ${some(frames - videos, "PNG")} and ${some(videos, "MP4")}`;
 }
-/** The frames that move, as the Mac app's Designer said when it drew them: an export there draws each as a video. */
-const moving = (native?: DesignNative) => native?.frames.filter((f) => f.ms).length ?? 0;
+/** Earlier Mac apps can download an existing movie but can only make pictures. */
+const moving = (native: DesignNative | undefined, canRender: boolean) => native?.frames.filter((f) => f.video || (canRender && f.ms)).length ?? 0;
 
 /**
  * /design/:id decides where a design opens. In a Mac app that has the Designer, every design opens there: its engine
@@ -60,6 +61,7 @@ export function DesignGate({ id, page, onDone }: { id: string; page: () => React
   const editable = canChange(useMe(), "design");
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [canRender, setCanRender] = useState(false);
   const [where, setWhere] = useState<"asking" | "native" | "older" | "page">(() => (editable && hasNativeDesigner() ? "asking" : "page"));
   useEffect(() => {
     let gone = false;
@@ -67,7 +69,11 @@ export function DesignGate({ id, page, onDone }: { id: string; page: () => React
       (d) => !gone && setDesign(d),
       (e) => !gone && setError(message(e)),
     );
-    if (where === "asking") void nativeDesignerStatus().then((s) => !gone && setWhere(!s.available ? "page" : s.scoped ? "native" : "older"));
+    if (where === "asking") void nativeDesignerStatus().then((s) => {
+      if (gone) return;
+      setCanRender(!!s.videos);
+      setWhere(!s.available ? "page" : s.scoped ? "native" : "older");
+    });
     return () => void (gone = true);
     // asked once a design: `where` is only read to see whether there is anything to ask
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -90,7 +96,7 @@ export function DesignGate({ id, page, onDone }: { id: string; page: () => React
     );
   }
   if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page();
-  if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} onDone={onDone} onReload={setDesign} />;
+  if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} canRender={canRender} onDone={onDone} onReload={setDesign} />;
   return design.native ? <NativeFrames design={design} onDone={onDone} older={where === "older"} /> : page();
 }
 
@@ -127,8 +133,9 @@ function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () =
  * A design in the Mac app's Designer: the page is the bar over it, and leaves the rest of the window to the Designer.
  * A design made before the Designer had a document for it is rebuilt there from its frames the first time it opens.
  */
-function NativeDesignPage({ design: first, onDone, onReload }: {
+function NativeDesignPage({ design: first, canRender, onDone, onReload }: {
   design: Design;
+  canRender: boolean;
   onDone?: () => void;
   onReload: (latest: Design) => void;
 }) {
@@ -144,6 +151,7 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
   const [script, setScript] = useState<NativeScript | null | undefined>(first.native ? null : undefined);
   const [saved, setSaved] = useState<"saved" | "unsaved" | "saving">("saved");
   const [exporting, setExporting] = useState(false);
+  const [liveExport, setLiveExport] = useState<{ frames: number; videos: number }>();
   /** How far the videos of an export are, in words. */
   const [drawing, setDrawing] = useState<string | null>(null);
   /** Someone else saved this design since it was opened here (the assistant, another computer): the person picks. */
@@ -255,6 +263,7 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
       setSaved("saved");
       setError(null);
       setDesign(d);
+      setLiveExport(undefined);
       setPending(!framesReady(d.native));
     } finally {
       settled(key);
@@ -304,6 +313,7 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
     sentRef.current = "";
     let sent = false;
     setPhase("opening");
+    setLiveExport(undefined);
     void (async () => {
       await loadOwnFonts();
       if (scope.current !== key) return;
@@ -364,6 +374,8 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
       setSaved((s) => s === "saving" ? s : e.dirty ? "unsaved" : "saved");
     } else if (e.type === "selection") {
       setSelection(e.ids);
+    } else if (e.type === "export" && e.scope === key) {
+      setLiveExport({ frames: e.frames, videos: e.videos });
     } else if (e.type === "saved") {
       if (e.at) knownAt.current = Math.max(knownAt.current, e.at);
       setPending(!!e.pending);
@@ -403,7 +415,7 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
       const at = await save(true);
       if (!at || key !== scope.current) return;
       // a frame that moves is drawn as a video now: too slow for every save, so only an export waits for it
-      if ((await nativeDesignerStatus()).videos) {
+      if (canRender) {
         const drawn = await drawNativeDesignerVideos(key);
         if (key !== scope.current) return;
         if (!drawn.ok) throw new Error(drawn.error);
@@ -411,6 +423,10 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
       const latest = await getDesign(design.id);
       if (key !== scope.current) return;
       if (latest.native?.at !== at) throw new Error("The design changed. Export again to get the new slides.");
+      if (canRender && (latest.native.frames.some((f) => f.ms && !f.video) || (liveExport?.videos ?? 0) > moving(latest.native, false))) {
+        throw new Error("A video could not be drawn. Try exporting again.");
+      }
+      setDesign(latest);
       await downloadFrames(latest);
     } catch (e) {
       setError(message(e));
@@ -420,7 +436,8 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
     }
   };
 
-  const frames = design.native?.frames.length ?? design.pages.filter((p) => !p.loose).length;
+  const frames = liveExport?.frames ?? design.native?.frames.length ?? design.pages.filter((p) => !p.loose).length;
+  const videos = liveExport?.videos ?? moving(design.native, canRender);
   return (
     <div className="flex h-screen flex-col">
       <AppBar tool="Designer" to="/design" trail={
@@ -457,7 +474,7 @@ function NativeDesignPage({ design: first, onDone, onReload }: {
         </span>
         <Button size="sm" disabled={phase !== "open" || busy || exporting || otherAt !== undefined || (!frames && saved === "saved")} onClick={() => void exportFrames()}>
           <Download className="h-4 w-4" />
-          {exportLabel(frames, moving(design.native))}
+          {exportLabel(frames, videos)}
         </Button>
       </AppBar>
       <h3 className="sr-only" data-picked>

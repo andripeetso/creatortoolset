@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Design } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
+import { downloadBlob } from "@/lib/download";
 import { ShareThemeProvider } from "@/components/ShareTheme";
 import { SHARE_THEME_KEY } from "@/lib/share-theme";
 
@@ -69,7 +70,7 @@ function macApp(designer: boolean, supportsScope = true, answer?: (action: strin
         postMessage: async (m: string) => {
           if (m.startsWith("native-designer:session:")) scoped.push(JSON.parse(m.slice("native-designer:session:".length)));
           asks.push(unpack(m));
-          if (m === "native-designer:status") return { available: true, scoped: supportsScope, open: false, designId: null, dirty: false };
+          if (m === "native-designer:status") return { available: true, scoped: supportsScope, open: false, designId: null, dirty: false, ...answer?.(m) };
           return answer?.(unpack(m)) ?? { ok: true };
         },
       },
@@ -382,6 +383,34 @@ describe("where a design opens", () => {
     } finally { get.mockRestore(); }
   });
 
+  it("offers MP4 as soon as the slide contains video and downloads one movie, never its cover", async () => {
+    const slide = { ...kept, native: { ...kept.native!, frames: [kept.native!.frames[0]!] } };
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1, 2, 3])));
+    vi.mocked(downloadBlob).mockClear();
+    try {
+      macApp(true, true, (action) => action === "native-designer:status" ? { videos: true } : undefined);
+      await show(slide);
+      const scope = scoped[0]!.scope;
+      const summary = { type: "export", designId: slide.id, scope, frames: 1, videos: 1 };
+      await says({ ...summary, scope: "previous" });
+      expect(host!.textContent).toContain("Export PNG");
+      await says(summary);
+      expect(host!.textContent).toContain("Export MP4");
+      await says({ ...summary, videos: 0 });
+      expect(host!.textContent).toContain("Export PNG");
+      await says(summary);
+      const clip = { ...slide.native.frames[0]!, ms: 4000 };
+      served = { ...slide, native: { ...slide.native, frames: [clip] } };
+      await press("Export MP4");
+      expect(host!.textContent).toContain("video could not be drawn");
+      expect(get).not.toHaveBeenCalled();
+      served = { ...slide, native: { ...slide.native, frames: [{ ...clip, video: true }] } };
+      await press("Export MP4");
+      expect(get.mock.calls.map(([url]) => url)).toEqual([`/api/designs/${slide.id}/native/frames/0/video?v=1700`]);
+      expect(downloadBlob).toHaveBeenCalledWith("Tiny-Acrobatics-carousel-01.mp4", expect.objectContaining({ type: "video/mp4", size: 3 }));
+    } finally { get.mockRestore(); }
+  });
+
   it("draws a frame that moves as a video for an export, and plays it where there is no Designer", async () => {
     const clip: Design = { ...kept, native: { ...kept.native!, frames: [kept.native!.frames[0]!, { name: "Clip", w: 1080, h: 1350, ms: 4000 }] } };
     const drawn: Design = { ...clip, native: { ...clip.native!, frames: [clip.native!.frames[0]!, { ...clip.native!.frames[1]!, video: true }] } };
@@ -391,7 +420,7 @@ describe("where a design opens", () => {
       // a Mac app from before videos is never asked for one: its export is the pictures
       macApp(true);
       await show(clip);
-      await press("Export 1 PNG and 1 video");
+      await press("Export 2 PNGs");
       expect(asks).not.toContain("native-designer:videos");
       expect(get.mock.calls.map(([url]) => url)).toEqual([picture, `/api/designs/${clip.id}/native/frames/1?v=1700`]);
       await act(async () => root!.unmount());
@@ -407,7 +436,7 @@ describe("where a design opens", () => {
         return new Promise<object>((answer) => void (finish = answer));
       };
       await show(clip);
-      await press("Export 1 PNG and 1 video");
+      await press("Export 1 PNG and 1 MP4");
       expect(asks.at(-1)).toBe("native-designer:videos");
       expect(get).not.toHaveBeenCalled();
       await says({ type: "video", designId: clip.id, n: 1, of: 1, drawn: 30, frames: 120 });
@@ -428,7 +457,7 @@ describe("where a design opens", () => {
     await show(drawn);
     expect(host!.querySelector("video")?.getAttribute("src")).toBe(`/api/designs/${clip.id}/native/frames/1/video?v=1700`);
     expect([...host!.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual([picture]);
-    expect(host!.textContent).toContain("Export 1 PNG and 1 video");
+    expect(host!.textContent).toContain("Export 1 PNG and 1 MP4");
   });
 
   it("reloads the latest design on Try again when a design changed while opening", async () => {

@@ -154,6 +154,7 @@ pub struct Designer {
     ctx: egui::Context,
     fig: FigApp,
     video_controls: VideoControls,
+    export_summary: crate::video::ExportSummary,
     render: RenderState,
     surface: wgpu::Surface<'static>,
     /// The view's size in points and its pixels per point, as the host last said.
@@ -265,6 +266,7 @@ impl Designer {
             ctx,
             fig,
             video_controls: VideoControls::default(),
+            export_summary: crate::video::ExportSummary::default(),
             render,
             surface,
             size: vec2(config.width, config.height),
@@ -477,6 +479,11 @@ impl Designer {
             json!({"x": r.min.x * zoom, "y": r.min.y * zoom, "w": r.width() * zoom, "h": r.height() * zoom})
         });
         let mut reply = json!({"after": after, "cursor": cursor(output.platform_output.cursor_icon), "ime": ime});
+        if let Ok(ds) = self.fig.session.ds()
+            && let Some(summary) = self.export_summary.for_design(ds)
+        {
+            reply["designerExport"] = summary;
+        }
         if host_theme.is_some_and(|theme| self.fig.session.prefs.theme != theme) {
             reply["themeChoice"] = json!(self.fig.session.prefs.theme);
         }

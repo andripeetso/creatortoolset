@@ -72,6 +72,9 @@ final class EmbeddedEditorTests: XCTestCase {
         XCTAssertEqual(frame.after, 16)
         XCTAssertEqual(frame.cursor, "grab")
         XCTAssertEqual(frame.ime, CGRect(x: 1, y: 2, width: 3, height: 18))
+        XCTAssertNil(frame.designerExport)
+        let designer = EditorFrame(#"{"designerExport":{"path":"slides.figcraft","frames":3,"videos":2}}"#)
+        XCTAssertEqual(designer.designerExport, .init(path: "slides.figcraft", frames: 3, videos: 2))
         XCTAssertNil(EditorFrame(#"{"after":0,"cursor":"default","ime":null}"#).ime)
         XCTAssertEqual(EditorFrame("").after, -1, "no answer: no frame until the editor wakes the app")
     }

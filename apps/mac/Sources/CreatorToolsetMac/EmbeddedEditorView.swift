@@ -40,6 +40,12 @@ struct EditorViewport: Equatable {
 
 /// What one frame of the editor answered (fc_embed_frame).
 struct EditorFrame: Equatable {
+    struct DesignerExport: Equatable {
+        let path: String
+        let frames: Int
+        let videos: Int
+    }
+    var designerExport: DesignerExport?
     /// Milliseconds until it wants the next frame: 0 at once, -1 not before it wakes this app.
     var after = -1.0
     var cursor = "default"
@@ -52,6 +58,10 @@ struct EditorFrame: Equatable {
         after = reply["after"] as? Double ?? -1
         cursor = reply["cursor"] as? String ?? "default"
         themeChoice = reply["themeChoice"] as? String
+        if let summary = reply["designerExport"] as? [String: Any], let path = summary["path"] as? String,
+           let frames = summary["frames"] as? Int, let videos = summary["videos"] as? Int {
+            designerExport = DesignerExport(path: path, frames: frames, videos: videos)
+        }
         if let at = reply["ime"] as? [String: Any], let x = at["x"] as? Double, let y = at["y"] as? Double,
            let w = at["w"] as? Double, let h = at["h"] as? Double {
             ime = CGRect(x: x, y: y, width: w, height: h)
@@ -195,6 +205,7 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
     private var late: Timer?
     private var sleeping: Timer?
     private var last = EditorFrame("")
+    var designerExport: EditorFrame.DesignerExport? { last.designerExport }
 
     @objc private func slept(_ sender: Any) { wantFrame() }
 
