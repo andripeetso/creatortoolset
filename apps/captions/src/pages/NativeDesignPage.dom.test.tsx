@@ -595,6 +595,26 @@ describe("where a design opens", () => {
     expect(calls.map((c) => c.op)).toEqual(["choose-folder", "choose-folder", "release-folder"]);
   });
 
+  it("pauses dirty autosave while choosing a folder so confirming the picker does not fail export", async () => {
+    let pick!: (reply: object) => void;
+    macApp(true, true, (m) => m === "native-designer:status" ? { videos: true, selectionExport: true }
+      : m === "native-designer:export" ? { ok: true, at: 1700 } : undefined);
+    exportFolder((op) => op === "choose-folder" ? new Promise((resolve) => { pick = resolve; }) : undefined);
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));
+    try {
+      await show(kept);
+      const scope = scoped[0]!.scope;
+      await says({ type: "dirty", designId: kept.id, scope, dirty: true });
+      await press("Export 2 PNGs");
+      await press("Choose folder…");
+      await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
+      expect(asks).not.toContain("native-designer:save-quick");
+      await act(async () => pick({ folder: "chosen", path: "/Volumes/Exports" }));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+      expect(dialog()!.textContent).toContain("Saved 2 files");
+    } finally { get.mockRestore(); }
+  });
+
   it("writes individual files to the chosen folder and links the names actually saved in the timeline", async () => {
     const mixed = { ...kept, native: { ...kept.native!, frames: [
       { id: 10, name: "Still", w: 30, h: 40 },

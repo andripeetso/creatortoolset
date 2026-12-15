@@ -376,7 +376,9 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertEqual(fake.requests.filter { $0.method == "PUT" && $0.path.contains("/video?") }.count, 1)
 
         var started = 0
+        var savedEvents: [[String: Any]] = []
         bridge.dispatchEvent = { event in
+            if event["type"] as? String == "saved" { savedEvents.append(event) }
             guard event["stage"] as? String == "slides" else { return }
             started += 1
             Task { @MainActor in
@@ -385,7 +387,22 @@ final class NativeDesignerBridgeTests: XCTestCase {
         }
         let stopped = try await ask("export")
         XCTAssertEqual(stopped["ok"] as? Bool, false)
+        XCTAssertNil(stopped["changed"])
         XCTAssertEqual(started, 1)
+        XCTAssertEqual(savedEvents.last?["at"] as? Double, 2)
+        XCTAssertEqual(savedEvents.last?["pending"] as? Bool, true)
+        XCTAssertEqual(bridge.statusReply()["dirty"] as? Bool, false)
+        XCTAssertEqual(bridge.statusReply()["open"] as? Bool, true)
+
+        bridge.dispatchEvent = { event in
+            guard event["stage"] as? String == "upload" else { return }
+            Task { @MainActor in
+                _ = await bridge.handleAsk(#"native-designer:session:{"scope":"test","action":"stop-export"}"#)
+            }
+        }
+        let stoppedUpload = try await ask("export")
+        XCTAssertEqual(stoppedUpload["ok"] as? Bool, false)
+        XCTAssertNil(stoppedUpload["changed"])
         XCTAssertEqual(bridge.statusReply()["open"] as? Bool, true)
     }
 

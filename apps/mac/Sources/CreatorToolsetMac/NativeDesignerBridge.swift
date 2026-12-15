@@ -775,7 +775,13 @@ final class NativeDesignerBridge {
                 let (moves, posters) = (try? await moving(doc, ids: wanted.compactMap { $0.element["id"] as? Int })) ?? ([:], [])
                 for (index, item) in wanted.enumerated() {
                     if let exportRun {
-                        guard exportRun == videoRun else { return ["ok": false, "error": "Export stopped"] }
+                        guard exportRun == videoRun else {
+                            if sendDocument || index > 0 {
+                                emit(["type": "saved", "designId": designId, "frames": slides.count, "pending": needsPictures, "at": activeAt ?? 0])
+                            }
+                            await pollOnce(tell: true)
+                            return ["ok": false, "error": "Export stopped"]
+                        }
                         emit(["type": "export-progress", "designId": designId, "stage": "slides", "n": index + 1, "of": wanted.count])
                     }
                     let (n, slide) = item
@@ -862,6 +868,7 @@ final class NativeDesignerBridge {
                 throw NativeEditorRPCError.remoteError("The server changed. Open the design again before exporting.")
             }
             let bytes = try await site.getData("/api/designs/\(designId)")
+            guard videoRun == run else { return ["ok": false, "error": "Export stopped"] }
             guard let info = try JSONSerialization.jsonObject(with: bytes) as? [String: Any], let native = info["native"] as? [String: Any],
                   native["at"] as? Double == activeAt, let slides = native["frames"] as? [[String: Any]],
                   let revision = native["revision"] as? String, isValidDesignID(revision), !(try await hasEdits(doc)) else { throw SiteError.status(409) }
@@ -871,7 +878,8 @@ final class NativeDesignerBridge {
                 let answer = try await rpc("designer.moving", ["document": doc.path, "ids": requests.legacy, "checkAudio": true], timeout: 120) as? [String: Any]
                 guard let rows = answer?["frames"] as? [[String: Any]] else { throw NativeEditorRPCError.invalidResponse("No frame list") }
                 ids += rows.compactMap { $0["audio"] as? Bool == true ? $0["id"] as? Int : nil }
-                guard generation == gen, videoRun == run, activeDoc == doc, !(try await hasEdits(doc)) else { throw SiteError.status(409) }
+                guard videoRun == run else { return ["ok": false, "error": "Export stopped"] }
+                guard generation == gen, activeDoc == doc, !(try await hasEdits(doc)) else { throw SiteError.status(409) }
             }
             guard !ids.isEmpty else { return ["ok": true, "videos": 0] }
             // a folder of this save's own: what an earlier export left of another save is never taken for this one
@@ -902,17 +910,20 @@ final class NativeDesignerBridge {
                 throw error
             }
             for (index, video) in drawn.enumerated() {
+                guard videoRun == run else { return ["ok": false, "error": "Export stopped"] }
                 if exporting {
                     emit(["type": "export-progress", "designId": designId, "stage": "upload", "n": index + 1, "of": drawn.count])
                 }
                 guard let id = video["id"] as? Int, let path = video["path"] as? String,
                       let n = slides.firstIndex(where: { $0["id"] as? Int == id }) else { continue }
                 let mp4 = try await Task.detached { try Data(contentsOf: URL(fileURLWithPath: path)) }.value
-                guard generation == gen, videoRun == run, activeDoc == doc, !(try await hasEdits(doc)) else { throw SiteError.status(409) }
+                guard videoRun == run else { return ["ok": false, "error": "Export stopped"] }
+                guard generation == gen, activeDoc == doc, !(try await hasEdits(doc)) else { throw SiteError.status(409) }
                 let version = video["audio"] is Bool ? "&videoVersion=1" : ""
                 _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(n)/video?revision=\(revision)\(version)", mp4)
             }
-            guard generation == gen, run == videoRun, activeDoc == doc, native["at"] as? Double == activeAt else { throw SiteError.status(409) }
+            guard videoRun == run else { return ["ok": false, "error": "Export stopped"] }
+            guard generation == gen, activeDoc == doc, native["at"] as? Double == activeAt else { throw SiteError.status(409) }
             return ["ok": true, "videos": drawn.count]
         } catch SiteError.status(409, _) {
             return ["ok": false, "changed": true, "error": "The design changed. Export again to get the new slides."]

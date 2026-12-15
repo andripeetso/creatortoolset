@@ -427,7 +427,7 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
   // and retain any render error until a successful retry.
   useEffect(() => {
     if (phase !== "open" || otherAt !== undefined || busy || (saved !== "unsaved" && !(pending && !error))) return;
-    if (exportOpen && !dirty.current) return;
+    if (exportOpen) return;
     if (error && !dirty.current) return;
     const timer = setTimeout(() => void save(!dirty.current), error ? 15000 : SAVE_AFTER_MS);
     return () => clearTimeout(timer);
