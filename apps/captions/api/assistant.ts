@@ -59,7 +59,7 @@ import { localDelivery, reviewHelp, reviewScript, reviewSource } from "./editor/
 import { EDIT_START } from "./editor/house";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
 import { checkpointNote, jobStatus, latestJob, resumeNote, stepLabel } from "./assistant-progress";
-import { lastWorkMessage, statusQuestion } from "../contracts/assistant";
+import { inlineParts, lastWorkMessage, statusQuestion, trimMessage, type InlineAttachment } from "../contracts/assistant";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantMessageAi, AssistantPaste, AssistantProvider, AssistantReceipt, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
@@ -604,6 +604,7 @@ function dropAttachments(username: string, messages: AssistantMessage[]): void {
 
 interface TurnInput {
   text: string;
+  inline?: InlineAttachment[];
   images: Array<AssistantImage & { bytes: Buffer }>;
   pasted: AssistantPaste[];
   /** Dropped videos and recordings: ids from the body, resolved to this account's files by POST /turn. */
@@ -647,11 +648,27 @@ interface TurnInput {
 const nameOf = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? v.trim().replace(/\s+/g, " ").slice(0, 80) : fallback);
 const capped = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
 
+/** Accept only positions in these words and references to files sent in the same turn. */
+function placements(value: unknown, text: string, counts: Record<InlineAttachment["kind"], number>): InlineAttachment[] {
+  if (value === undefined) return [];
+  const error = "The file positions did not come through. Add the files again.";
+  if (!Array.isArray(value)) throw new Error(error);
+  let previous = 0;
+  const seen = new Set<string>();
+  return value.map((item) => {
+    const { at, kind, index } = (item ?? {}) as InlineAttachment;
+    if (!Number.isInteger(at) || at < previous || at > text.length || typeof kind !== "string" || !Object.hasOwn(counts, kind) ||
+        !Number.isInteger(index) || index < 0 || index >= counts[kind] || seen.has(`${kind}:${index}`)) throw new Error(error);
+    previous = at;
+    seen.add(`${kind}:${index}`);
+    return { at, kind, index };
+  });
+}
+
 /** POST /turn's body, checked: a bad picture or paste is refused (one sentence), the page's own context is cut to size. */
 function parseTurn(raw: unknown): TurnInput {
   const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const text = typeof b.text === "string" ? b.text.trim() : "";
-  if (text.length > MAX_TEXT) throw new Error(`Keep the message under ${MAX_TEXT} characters.`);
+  const words = typeof b.text === "string" ? b.text : "";
   if (b.images !== undefined && !Array.isArray(b.images)) throw new Error("The pictures did not come through: send them again.");
   if (b.pasted !== undefined && !Array.isArray(b.pasted)) throw new Error("The pasted text did not come through: send it again.");
   const rawImages = (b.images ?? []) as unknown[];
@@ -686,6 +703,10 @@ function parseTurn(raw: unknown): TurnInput {
   if (b.localFiles !== undefined && (!Array.isArray(b.localFiles) || b.localFiles.length > MAX_FILES || b.localFiles.some((x) => typeof x !== "string" || !x.startsWith("/") || x.length > 1000 || /[\n\r\0]/.test(x))))
     throw new Error(`Send up to ${MAX_FILES} videos at a time.`);
   const local = (b.localFiles ?? []) as string[];
+  const { text, inline } = trimMessage(words, placements(b.inline, words, {
+    images: images.length, pasted: pasted.length, files: new Set(fileIds).size, localFiles: local.length, folders: paths.length,
+  }));
+  if (text.length > MAX_TEXT) throw new Error(`Keep the message under ${MAX_TEXT} characters.`);
   if (b.clips !== undefined && (!Array.isArray(b.clips) || b.clips.length > MAX_CLIPS || b.clips.some((x) => typeof x !== "string" || !x || x.length > 100)))
     throw new Error(`Add up to ${MAX_CLIPS} library clips at a time.`);
   const clipIds = [...new Set((b.clips ?? []) as string[])];
@@ -707,7 +728,7 @@ function parseTurn(raw: unknown): TurnInput {
       }
     : undefined;
   const ai = b.ai === null ? null : b.ai === undefined ? undefined : readSelection(b.ai);
-  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], refInputs, refs: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(typeof b.resumeOf === "string" ? { resumeOf: b.resumeOf } : {}), ...(b.comments === false ? { noComments: true as const } : b.comments === "all" ? { allComments: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
+  return { text, inline, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], refInputs, refs: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(typeof b.resumeOf === "string" ? { resumeOf: b.resumeOf } : {}), ...(b.comments === false ? { noComments: true as const } : b.comments === "all" ? { allComments: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
 }
 
 /** A turn's `ai`, checked for shape (its model goes to the AI program as an argument); whose AI it is, sendTurn checks. */
@@ -725,11 +746,11 @@ const picturePath = (msgId: string, name: string, i: number, ext: string) => `at
 const pastedName = (name: string, i: number, id: string) => `pasted/${id}/${String(i + 1).padStart(2, "0")}-${slug(name, 40)}.txt`;
 
 /** A message's stored pictures with their paths in the folder, numbered over the ones that exist (as startHeld reads them). */
-function folderPictures(username: string, m: AssistantMessage): Array<{ path: string; file: string }> {
-  const out: Array<{ path: string; file: string }> = [];
+function folderPictures(username: string, m: AssistantMessage) {
+  const out: Array<{ id: string; path: string; file: string }> = [];
   for (const im of m.images ?? []) {
     const found = imageFile(username, im.id);
-    if (found) out.push({ path: picturePath(m.id, im.name, out.length, IMAGE_EXT[found.type]), file: found.file });
+    if (found) out.push({ id: im.id, path: picturePath(m.id, im.name, out.length, IMAGE_EXT[found.type]), file: found.file });
   }
   return out;
 }
@@ -1124,10 +1145,10 @@ export function noteChoices(username: string, turn: string, choices: string[]): 
   saveSoon(username, turn);
 }
 
-/** The chat a reply is in, up to that reply: each message's role and words, for a report the person sends (api/bug-report.ts). */
-export function chatBefore(username: string, turn: string): Array<{ role: string; text: string }> {
+/** Include attachment paths only when the assistant reads its history, never in a bug report. */
+export function chatBefore(username: string, turn: string, withFiles = false): Array<{ role: string; text: string }> {
   const list = everyChat(load(username)).find((l) => l.some((m) => m.id === turn)) ?? [];
-  return list.slice(0, list.findIndex((m) => m.id === turn)).map((m) => ({ role: m.role, text: m.text ?? "" }));
+  return list.slice(0, list.findIndex((m) => m.id === turn)).map((m) => ({ role: m.role, text: withFiles ? promptWords(username, m, true) : m.text ?? "" }));
 }
 
 /* ---- a tool asks before it deletes, publishes or sends (mcp.ts sure) ---- */
@@ -2265,6 +2286,31 @@ const pictures = (username: string, m: AssistantMessage, folder: boolean): strin
   return folder ? `[${word} in attached/${m.id.slice(0, 8)}/: ${folderPictures(username, m).map((p) => path.basename(p.path)).join(", ")}]` : `[${word}, not with this turn: ${m.images!.map((im) => im.name).join(", ")}]`;
 };
 
+/** Put the actual relay filenames and file ids beside the words that refer to them.
+ * Resolve pictures by stored id so a missing earlier picture never shifts the association. */
+function promptWords(username: string, m: AssistantMessage, folder: boolean, newest = false) {
+  if (!m.inline?.length) return m.text;
+  const pictures = folder && m.images?.length ? folderPictures(username, m) : [];
+  return inlineParts(m.text, m.inline).map((part) => {
+    if (typeof part === "string") return part;
+    const { kind, index } = part;
+    switch (kind) {
+      case "images": {
+        const im = m.images?.[index];
+        const path = pictures.find((p) => p.id === im?.id)?.path;
+        return path ? `[Image: ${path}]` : `[Image ${index + 1}: ${im?.name ?? "missing"}]`;
+      }
+      case "pasted": {
+        const name = m.pasted?.[index] ?? "";
+        return newest ? `[File: ${pastedName(name, index, m.id)}]` : `[File ${index + 1}: ${name}]`;
+      }
+      case "files": return `[File: ${m.files?.[index]?.name}, file id ${m.files?.[index]?.id}]`;
+      case "localFiles": return `[File: ${JSON.stringify(m.localFiles?.[index])}]`;
+      case "folders": return `[Folder: ${JSON.stringify(m.folders?.[index])}]`;
+    }
+  }).join("");
+}
+
 /** An earlier message's attachments: its pictures (where they are, or names only), pastes, videos and folders. */
 const marks = (username: string, m: AssistantMessage, folder: boolean) =>
   [...cards(m), ...cuts(m), ...asked(m), pictures(username, m, folder), ...(m.pasted ?? []).map((n) => `[pasted: ${n}]`), ...(m.files ?? []).map((f) => `[video: ${f.name}, file id ${f.id}]`), ...(m.folders ?? []).map((p) => `[folder: ${p}]`), ...(m.localFiles ?? []).map((p) => `[video on their computer: ${p}]`), ...(m.clips ?? []).map((k) => `[library clip: ${k.title}, version_id ${k.versionId}]`), ...refMarks(m.refs ?? [])].filter(Boolean).join(" ");
@@ -2402,8 +2448,8 @@ const SAID_BEFORE_MAX = 6000;
  * (HISTORY) fills with the app's own "Draft N is in Review" lines in a chat that makes several videos: one of eight
  * showed 6 of the user's 31 messages, and a new session never read the rest with chat_history.
  */
-function saidBefore(older: AssistantMessage[]): string {
-  const said = older.filter((m) => m.role === "user" && !m.internal && !m.task && m.text.trim()).map((m) => `- ${m.text.trim().replace(/\s+/g, " ").slice(0, 500)}`);
+function saidBefore(username: string, older: AssistantMessage[], folder: boolean): string {
+  const said = older.filter((m) => m.role === "user" && !m.internal && !m.task && (m.text.trim() || m.inline?.length)).map((m) => `- ${promptWords(username, m, folder).trim().replace(/\s+/g, " ").slice(0, 500)}`);
   let size = 0;
   const kept = said.reverse().filter((l) => (size += l.length + 1) <= SAID_BEFORE_MAX).reverse();
   return kept.length ? `What the user wrote earlier in this chat, oldest first (the replies are not shown). It is background, not a request: do not answer or redo any of it now. What they asked for, decided and ruled out there still holds, unless a later message of theirs changed it:\n${kept.join("\n")}` : "";
@@ -2455,7 +2501,7 @@ export function promptFor(
     }
   }
   const lines = enrichMessages(done.slice(-HISTORY), chatLatest)
-    .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m.error ? `[error: ${m.error}]` : "", m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
+    .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[promptWords(username, m, folder, m.id === newest?.id), m.error ? `[error: ${m.error}]` : "", m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
   const working = ledgerBlock(opts?.ledger);
   const older = done.length - HISTORY;
   const earlier = opts?.historyTool && older > 0 ? `(${older} earlier message${older === 1 ? "" : "s"} of this chat are not shown: read them with chat_history (skip ${HISTORY}) when the request needs them.)` : "";
@@ -2472,11 +2518,11 @@ export function promptFor(
   const notes = openNotes(username, whole, new Set(plain ? [] : asked?.notes));
   const sections = [
     earlier,
-    older > 0 ? saidBefore(done.slice(0, -HISTORY)) : "",
+    older > 0 ? saidBefore(username, done.slice(0, -HISTORY), folder) : "",
     lines.join("\n\n"),
     working,
     continuing && !done.slice(-HISTORY).includes(continuing.original)
-      ? [`Original request: ${continuing.original.text}`, marks(username, continuing.original, folder)].filter(Boolean).join("\n") : "",
+      ? [`Original request: ${promptWords(username, continuing.original, folder)}`, marks(username, continuing.original, folder)].filter(Boolean).join("\n") : "",
     continuing && checkpointNote(continuing.history),
     editProposalReply(whole, newest),
     videosNow(whole),
@@ -2812,7 +2858,7 @@ function productionNote(username: string, list: AssistantMessage[], files: Recor
   const film = list.slice(first - 1);
   const plan = film.map(m => m.editPlan).lastIndexOf(true);
   const brief = film[0]!;
-  const note = [`Active video brief: ${brief.text} ${marks(username, brief, true)}`];
+  const note = [`Active video brief: ${promptWords(username, brief, true)} ${marks(username, brief, true)}`];
   if (plan >= 0 && plan < film.length - 2) {
     note.push(`Latest proposed plan (check the creator's response): ${film[plan]!.text}`);
     for (const answer of film.slice(plan + 1, -1)) {
@@ -3624,7 +3670,8 @@ function startHeld(
       sayLater(username, reply.id);
       return false;
     }
-    h.fit = resumeNote(job, marks(username, job.original, true));
+    const original = { ...job.original, text: promptWords(username, job.original, true) };
+    h.fit = resumeNote({ ...job, original }, marks(username, job.original, true));
   }
   const images = (asked.images ?? []).flatMap((im) => {
     const f = imageFile(username, im.id);
@@ -4165,6 +4212,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     id: randomUUID(),
     role: "user",
     text: input.text,
+    ...(input.inline ? { inline: input.inline } : {}),
     ...(input.resumeOf ? { resumeOf: input.resumeOf } : {}),
     at: now,
     ...(images.length ? { images } : {}),
@@ -4649,7 +4697,8 @@ assistantApp.get("/chats/:id/cleanup", async (c) => {
 
 export function steerText(username: string, messages: AssistantMessage[], asked: AssistantMessage, pasted: AssistantPaste[]) {
   const comments = asked.notes?.length ? openNotes(username, messages, new Set(asked.notes)) : "";
-  return [asked.text, asked.quote, ...pasted.map((p) => p.name + "\n" + p.text), comments].filter(Boolean).join("\n\n");
+  return [promptWords(username, asked, false), asked.quote, ...pasted.map((p, i) =>
+    (asked.inline?.some((a) => a.kind === "pasted" && a.index === i) ? `[File ${i + 1}: ${p.name}]` : p.name) + "\n" + p.text), comments].filter(Boolean).join("\n\n");
 }
 
 // A steer is addressed to both messages. If either has moved on, never redirect

@@ -1,3 +1,4 @@
+import { storedInline } from "./draft-inline";
 import { create } from "zustand";
 import type { Selection } from "@contracts/providers";
 import { EMPTY_DRAFT, draftEmpty, folderName, type Draft, type DraftFile } from "./draft";
@@ -54,6 +55,7 @@ const stripFile = (f: DraftFile): DraftFile | null => {
 
 const serializeDraft = (d: Draft, keepImages: boolean): Draft => ({
   ...d,
+  inline: storedInline(d, keepImages),
   images: keepImages ? d.images : [],
   files: d.files.map(stripFile).filter((f): f is DraftFile => f !== null),
 });

@@ -33,9 +33,9 @@ afterEach(() => {
   useWorkspace.getState().reset();
 });
 
-function setTextarea(el: HTMLTextAreaElement, value: string) {
-  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-  set.call(el, value);
+function setMessage(el: HTMLDivElement, value: string) {
+  el.textContent = value;
+  window.getSelection()?.collapse(el, el.childNodes.length);
   el.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
@@ -224,6 +224,41 @@ async function mountChatMode(opts?: ApiOpts) {
 }
 
 describe("chat drafts in AssistantDock", () => {
+  it("keeps the drop point through typing while a file loads and sends it beside those words", async () => {
+    const { calls } = await mountChatMode({ startEmpty: true });
+    const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
+    act(() => setMessage(box, "Check  here"));
+    const range = document.createRange();
+    range.setStart(box.firstChild!, 6);
+    range.collapse(true);
+    const old = document.caretRangeFromPoint;
+    document.caretRangeFromPoint = () => range;
+    const file = new File(["note"], "words.md");
+    let finish!: (bytes: ArrayBuffer) => void;
+    file.arrayBuffer = () => new Promise<ArrayBuffer>((done) => { finish = done; });
+    const drop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, "dataTransfer", { value: { items: [], files: [file], getData: () => "" } });
+    try {
+      await act(async () => { box.dispatchEvent(drop); });
+    } finally {
+      document.caretRangeFromPoint = old;
+    }
+    expect(box.querySelector("[data-kind=pending]")?.textContent).toContain("words.md");
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
+    act(() => {
+      box.firstChild!.textContent = "Please check ";
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => finish(new TextEncoder().encode("note").buffer));
+    expect(box.textContent).toBe("Please check words.md here");
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
+    await flush();
+    expect(calls.find((c) => c.url.endsWith("/turn"))?.body).toMatchObject({
+      text: "Please check  here", pasted: [{ name: "words.md", text: "note" }],
+      inline: [{ kind: "pasted", index: 0, at: 13 }],
+    });
+  });
+
   it("parks a draft in the sidebar, isolates its workspace when switching away, and restores it on click", async () => {
     const { calls } = await mountChatMode();
 
@@ -245,8 +280,8 @@ describe("chat drafts in AssistantDock", () => {
       useChatDrafts.getState().updateDraft(activeId, { workspaceId: "ws-b" });
       useWorkspace.getState().view("ws-b");
     });
-    const box = document.querySelector<HTMLTextAreaElement>("textarea")!;
-    await act(async () => setTextarea(box, "Edit footage from the weekend shoot"));
+    const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
+    await act(async () => setMessage(box, "Edit footage from the weekend shoot"));
     await flush();
 
     // Draft card appears in the sidebar with workspace name and preview
@@ -269,7 +304,7 @@ describe("chat drafts in AssistantDock", () => {
     await act(async () => parkedBtn.click());
     await flush();
     expect(useWorkspace.getState().currentProjectId).toBe("ws-b");
-    expect(document.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("Edit footage from the weekend shoot");
+    expect(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!.textContent).toBe("Edit footage from the weekend shoot");
   });
 
   it("supports multiple parked drafts and discarding a draft removes it", async () => {
@@ -282,11 +317,11 @@ describe("chat drafts in AssistantDock", () => {
     };
 
     await clickNew();
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "First draft idea"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "First draft idea"));
     await flush();
 
     await clickNew();
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Second draft idea"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Second draft idea"));
     await flush();
 
     expect(document.body.textContent).toContain("First draft idea");
@@ -311,7 +346,7 @@ describe("chat drafts in AssistantDock", () => {
     const draftId = useChatDrafts.getState().activeDraftId!;
     await act(async () => {
       useChatDrafts.getState().updateDraft(draftId, { workspaceId: "ws-b", pagePath: "/workshop/sessions/reel-1" });
-      setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Tighten this hook");
+      setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Tighten this hook");
     });
     await flush();
 
@@ -341,7 +376,7 @@ describe("chat drafts in AssistantDock", () => {
 
   it("keeps the page beside a new chat sent into the empty chat the server already has", async () => {
     const { calls } = await mountChatMode({ startEmpty: true });
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Tighten this hook"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Tighten this hook"));
     await flush();
     await act(async () => {
       useChatDrafts.getState().updateDraft(useChatDrafts.getState().activeDraftId!, { pagePath: "/workshop/sessions/reel-1" });
@@ -358,7 +393,7 @@ describe("chat drafts in AssistantDock", () => {
     await mountChatMode({ startEmpty: true });
     expect(useChatDrafts.getState().drafts).toHaveLength(0);
 
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Draft from empty chat"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Draft from empty chat"));
     await flush();
 
     const activeId = useChatDrafts.getState().activeDraftId;
@@ -371,7 +406,7 @@ describe("chat drafts in AssistantDock", () => {
 
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
     await flush();
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Unfinished draft"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Unfinished draft"));
     await flush();
     expect(useChatDrafts.getState().activeDraftId).toBeTruthy();
 
@@ -391,7 +426,7 @@ describe("chat drafts in AssistantDock", () => {
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
     await flush();
     const draftId = useChatDrafts.getState().activeDraftId!;
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Slow send draft"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Slow send draft"));
     await flush();
 
     // Start sending while DELETE /api/assistant is still in flight -> draft stays on screen (old chat does not flash)
@@ -425,7 +460,7 @@ describe("chat drafts in AssistantDock", () => {
     const draftId = useChatDrafts.getState().activeDraftId!;
     await act(async () => {
       useChatDrafts.getState().updateDraft(draftId, { workspaceId: "ws-b" });
-      setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Make a reel cut");
+      setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Make a reel cut");
     });
     await flush();
 
@@ -440,7 +475,7 @@ describe("chat drafts in AssistantDock", () => {
 
     // Restored after failure
     expect(useChatDrafts.getState().activeDraftId).toBe(draftId);
-    expect(document.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("Make a reel cut");
+    expect(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!.textContent).toBe("Make a reel cut");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("Server busy");
 
     // Dismissing the error removes the alert
@@ -454,7 +489,7 @@ describe("chat drafts in AssistantDock", () => {
 
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
     await flush();
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Will fail"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Will fail"));
     await flush();
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
     await flush();
@@ -555,7 +590,7 @@ describe("chat drafts in AssistantDock", () => {
     });
     await flush();
     const draftId = useChatDrafts.getState().activeDraftId!;
-    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Discard me"));
+    await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Discard me"));
     await flush();
     expect(useWorkspace.getState().currentProjectId).toBe("ws-b");
 
@@ -617,10 +652,9 @@ describe("chat drafts in AssistantDock", () => {
     expect(picker()?.textContent).toContain("Something new");
 
     const typeMention = async (value: string) => {
-      const box = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
       await act(async () => {
-        setTextarea(box, value);
-        box.setSelectionRange(value.length, value.length);
+        setMessage(box, value);
         box.dispatchEvent(new Event("select", { bubbles: true }));
       });
       await flush();

@@ -1,19 +1,19 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Clapperboard, FileText, Film, Folder, Loader2, Paperclip, Quote, X } from "lucide-react";
-import type { AssistantRef } from "@contracts/assistant";
+import { trimMessage, type AssistantRef } from "@contracts/assistant";
 import { ICON_BTN, MicButton, SendButton, VoiceDone, VoiceError, VoiceStatus, boxClass, useChatVoice } from "@/components/chat/MessageBox";
 import { attachScreen } from "@/lib/assistant";
 import { refKey, withClips, withRefs, type DraggedClip } from "@/lib/chat-clips";
 import { canSnapshot } from "@/lib/page-context";
 import { backdropClose } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { MAX_PICTURES, draftEmpty, filesPending, folderName, lineCount, type Draft } from "./draft";
+import { MAX_PICTURES, draftEmpty, filesPending, readingFiles, folderName, lineCount, type Draft } from "./draft";
 import { MentionMenu, type MentionMenuHandle } from "./MentionMenu";
 import { parseTrigger, refIcon, refSubtitle, stripTrigger } from "./mention-data";
 import { cn } from "@/lib/utils";
-
-const MAX_ROWS_PX = 160;
+import { MessageEditor, type EditorHandle, type FileInsertion } from "./MessageEditor";
+import { removeAttachment, type InsertionPoint } from "./draft-inline";
 
 /**
  * The assistant's message box: one rounded bar with the paperclip, mic and send inside, and above it what goes
@@ -27,6 +27,7 @@ export function Composer({
   setDraft,
   onSend,
   onStop,
+  insertion,
   onFiles,
   onRemoveFile,
   onPaste,
@@ -42,6 +43,7 @@ export function Composer({
   setDraft: (d: Draft | ((cur: Draft) => Draft)) => void;
   onSend: (draft: Draft) => void;
   onStop: () => void;
+  insertion?: Ref<FileInsertion>;
   /** Picked files (the paperclip): the dock shrinks and adds them. */
   onFiles: (files: File[]) => void;
   /** A video chip's X: the dock stops its upload and deletes what reached the server (one not sent yet sent nothing). */
@@ -59,25 +61,27 @@ export function Composer({
   /** The AI button (AiPicker), before send. */
   aiPicker?: ReactNode;
 }) {
-  const box = useRef<HTMLTextAreaElement>(null);
+  const box = useRef<EditorHandle>(null);
   const pick = useRef<HTMLInputElement>(null);
   const menuWrap = useRef<HTMLDivElement>(null);
   const mentionRef = useRef<MentionMenuHandle>(null);
-  const [openPaste, setOpenPaste] = useState<number | null>(null);
+  const [openPaste, setOpenPaste] = useState<Draft["pasted"][number] | null>(null);
   const [bigPicture, setBigPicture] = useState<string | null>(null);
   const [shooting, setShooting] = useState(false);
   const [shotFailed, setShotFailed] = useState(false);
-  const [caret, setCaret] = useState(0);
+  const [caret, setCaret] = useState<InsertionPoint>({ at: 0, preceding: 0 });
   const [dismissed, setDismissed] = useState<string | null>(null);
   const { text } = draft;
-  const setText = (t: string) => setDraft((d) => ({ ...d, text: t }));
   const v = useChatVoice((said) => {
-    setDraft((d) => ({ ...d, text: d.text.trim() ? `${d.text.trimEnd()} ${said}` : said }));
+    setDraft((d) => ({ ...d, text: d.inline?.length ? d.text + " " + said : d.text.trim() ? `${d.text.trimEnd()} ${said}` : said }));
     requestAnimationFrame(() => box.current?.focus());
   });
   const { voice, recording, writing } = v;
 
-  const trigger = !recording && !writing ? parseTrigger(text, caret) : null;
+  // A mention can't extend across a file.
+  const start = draft.inline?.[caret.preceding - 1]?.at ?? 0;
+  const parsed = !recording && !writing ? parseTrigger(text.slice(start), caret.at - start) : null;
+  const trigger = parsed && { ...parsed, start: parsed.start + start, end: parsed.end + start };
   const triggerKey = trigger ? `${trigger.mode}:${trigger.start}` : null;
   const menuOpen = !!trigger && dismissed !== triggerKey;
 
@@ -96,40 +100,27 @@ export function Composer({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [menuOpen, triggerKey]);
 
-  const restoreCaret = (pos: number) => {
-    setCaret(pos);
-    requestAnimationFrame(() => {
-      const el = box.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(pos, pos);
-    });
+  const pickMention = (update: (d: Draft) => Draft) => {
+    if (!trigger) return;
+    const next = stripTrigger(text, trigger);
+    const point = { at: next.caret, preceding: caret.preceding };
+    setDraft((d) => ({
+      ...update(d), text: next.text,
+      inline: d.inline?.map((m, i) => i < point.preceding ? m : { ...m, at: Math.max(point.at, m.at - (text.length - next.text.length)) }),
+    }));
+    setDismissed(null);
+    setCaret(point);
+    requestAnimationFrame(() => box.current?.focus(point));
   };
 
   const pickRef = (ref: AssistantRef) => {
-    if (!trigger) return;
-    const next = stripTrigger(text, trigger);
-    setDraft((d) => ({ ...d, text: next.text, refs: withRefs(d.refs, [ref]) }));
+    pickMention((d) => ({ ...d, refs: withRefs(d.refs, [ref]) }));
     onPickRef?.(ref);
-    setDismissed(null);
-    restoreCaret(next.caret);
   };
 
   const pickClip = (clip: DraggedClip) => {
-    if (!trigger) return;
-    const next = stripTrigger(text, trigger);
-    setDraft((d) => ({ ...d, text: next.text, clips: withClips(d.clips, [clip]) }));
-    setDismissed(null);
-    restoreCaret(next.caret);
+    pickMention((d) => ({ ...d, clips: withClips(d.clips, [clip]) }));
   };
-
-  // the box grows with what you write, up to a few lines
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, MAX_ROWS_PX)}px`;
-  }, [text, voice.phase]);
 
   // and a new quote (Cite, Ask assistant) puts you in the box to write about it
   useEffect(() => {
@@ -137,23 +128,19 @@ export function Composer({
   }, [autoFocus, quote]);
 
   const empty = draftEmpty(draft);
-  const uploading = filesPending(draft);
+  const blocked = readingFiles(draft) ? "Reading files" : filesPending(draft) ? "Uploading the video" : undefined;
   const send = () => {
-    if (empty || uploading) return;
-    onSend({ ...draft, text: text.trim() });
+    if (empty || blocked) return;
+    onSend({ ...draft, ...trimMessage(text, draft.inline) });
     setOpenPaste(null);
   };
 
-  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     if (menuOpen && mentionRef.current?.onKeyDown(e)) return;
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       send();
     }
-  };
-
-  const syncCaret = (el: HTMLTextAreaElement) => {
-    setCaret(el.selectionStart ?? el.value.length);
   };
 
   const iconBtn = ICON_BTN;
@@ -242,12 +229,12 @@ export function Composer({
                   <span className="block text-muted-foreground">Folder</span>
                 </span>
               </div>
-              <button type="button" onClick={() => setDraft((d) => ({ ...d, folders: d.folders.filter((x) => x !== p) }))} className={chipX} aria-label={`Remove ${folderName(p)}`}>
+              <button type="button" onClick={() => setDraft((d) => removeAttachment(d, "folders", d.folders.indexOf(p)))} className={chipX} aria-label={`Remove ${folderName(p)}`}>
                 <X className="size-3" />
               </button>
             </div>
           ))}
-          {draft.files.map((f) => (
+          {draft.files.map((f, i) => (
             <div key={f.key} className="group/chip relative motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95" title={f.error ?? f.name}>
               <div className={cn("flex h-14 max-w-52 items-center gap-1.5 rounded-lg border bg-muted px-2.5 text-[11px]", f.error && "border-destructive/60")}>
                 {f.id || f.path || f.error || f.file ? <Film className="size-4 shrink-0 text-[var(--tint)]" aria-hidden /> : <Loader2 className="size-4 shrink-0 animate-spin text-[var(--tint)]" aria-hidden />}
@@ -262,7 +249,7 @@ export function Composer({
                 type="button"
                 onClick={() => {
                   onRemoveFile?.(f);
-                  setDraft((d) => ({ ...d, files: d.files.filter((x) => x.key !== f.key) }));
+                  setDraft((d) => removeAttachment(d, "files", i));
                 }}
                 className={chipX}
                 aria-label={`Remove ${f.name}`}
@@ -276,7 +263,7 @@ export function Composer({
               <button type="button" onClick={() => setBigPicture(`data:${im.type};base64,${im.data}`)} aria-label={`Show ${im.name}`}>
                 <img src={`data:${im.type};base64,${im.data}`} alt={im.name} className="size-14 rounded-lg border object-cover" />
               </button>
-              <button type="button" onClick={() => setDraft((d) => ({ ...d, images: d.images.filter((_, j) => j !== i) }))} className={chipX} aria-label={`Remove ${im.name}`}>
+              <button type="button" onClick={() => setDraft((d) => removeAttachment(d, "images", i))} className={chipX} aria-label={`Remove ${im.name}`}>
                 <X className="size-3" />
               </button>
             </div>
@@ -285,10 +272,10 @@ export function Composer({
             <div key={`p${i}`} className="group/chip relative motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95">
               <button
                 type="button"
-                onClick={() => setOpenPaste((o) => (o === i ? null : i))}
+                onClick={() => setOpenPaste((o) => (o === p ? null : p))}
                 className={cn(
                   "flex h-14 max-w-52 items-center gap-1.5 rounded-lg border bg-muted px-2.5 text-left text-[11px] hover:border-foreground/30",
-                  openPaste === i && "border-[color-mix(in_srgb,var(--tint)_60%,transparent)]",
+                  openPaste === p && "border-[color-mix(in_srgb,var(--tint)_60%,transparent)]",
                 )}
                 title={p.name}
               >
@@ -306,7 +293,7 @@ export function Composer({
               <button
                 type="button"
                 onClick={() => {
-                  setDraft((d) => ({ ...d, pasted: d.pasted.filter((_, j) => j !== i) }));
+                  setDraft((d) => removeAttachment(d, "pasted", i));
                   setOpenPaste(null);
                 }}
                 className={chipX}
@@ -318,8 +305,8 @@ export function Composer({
           ))}
         </div>
       )}
-      {openPaste !== null && draft.pasted[openPaste] && (
-        <pre className="max-h-40 overflow-auto rounded-lg border bg-muted/60 p-2 font-sans text-[11px] whitespace-pre-wrap text-muted-foreground">{draft.pasted[openPaste].text}</pre>
+      {openPaste && draft.pasted.includes(openPaste) && (
+        <pre className="max-h-40 overflow-auto rounded-lg border bg-muted/60 p-2 font-sans text-[11px] whitespace-pre-wrap text-muted-foreground">{openPaste.text}</pre>
       )}
 
       <div ref={menuWrap} className="group/composer relative">
@@ -346,7 +333,7 @@ export function Composer({
         onKeyDown={(e) => recording && e.key === "Escape" && voice.cancel()}
         onMouseDown={(e) => {
           // a click on the box's padding or the button row's gaps puts you in the field
-          if ((e.target as HTMLElement).closest("button, textarea, [role=menu], [role=listbox]")) return;
+          if ((e.target as HTMLElement).closest("button, [contenteditable], [role=menu], [role=listbox]")) return;
           e.preventDefault();
           box.current?.focus();
         }}
@@ -354,22 +341,24 @@ export function Composer({
         {recording || writing ? (
           <VoiceStatus v={v} />
         ) : (
-          <textarea
+          <MessageEditor
             ref={box}
-            rows={1}
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              syncCaret(e.currentTarget);
+            insertion={insertion}
+            draft={draft}
+            setDraft={setDraft}
+            onRemoveFile={onRemoveFile}
+            onOpen={(mark) => {
+              if (mark.kind === "images") {
+                const im = draft.images[mark.index]!;
+                setBigPicture(`data:${im.type};base64,${im.data}`);
+              } else if (mark.kind === "pasted") {
+                const paste = draft.pasted[mark.index]!;
+                setOpenPaste((open) => open === paste ? null : paste);
+              }
             }}
-            onClick={(e) => syncCaret(e.currentTarget)}
-            onKeyUp={(e) => syncCaret(e.currentTarget)}
-            onSelect={(e) => syncCaret(e.currentTarget)}
-            onKeyDown={onKey}
-            onPaste={(e) => onPaste(e.clipboardData) && e.preventDefault()}
-            placeholder="Message"
-            aria-label="Message the assistant"
-            className="max-h-40 min-h-8 w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-5 outline-none placeholder:text-muted-foreground/70"
+            onCaret={setCaret}
+            onKey={onKey}
+            onPaste={onPaste}
           />
         )}
 
@@ -436,7 +425,7 @@ export function Composer({
             <MicButton v={v} />
             <span className="ml-auto flex min-w-0 items-center gap-1.5">
               {aiPicker}
-              <SendButton empty={empty} waiting={waiting} blocked={uploading ? "Uploading the video" : undefined} disabled={writing} onSend={send} onStop={onStop} />
+              <SendButton empty={empty} waiting={waiting} blocked={blocked} disabled={writing} onSend={send} onStop={onStop} />
             </span>
           </>
         )}

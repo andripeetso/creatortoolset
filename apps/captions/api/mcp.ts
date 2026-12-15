@@ -1670,7 +1670,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     chat_history: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       if (!turn) throw new ToolError("Only a chat's reply can read its chat.");
-      const all = chatBefore(user.username, turn);
+      const all = chatBefore(user.username, turn, true);
       const end = Math.max(0, all.length - Math.max(0, Math.floor(Number(a.skip) || 0)));
       const start = Math.max(0, end - Math.min(50, Math.max(1, Math.floor(Number(a.count) || 20))));
       return { total: all.length, from: start, messages: all.slice(start, end).map((m) => ({ role: m.role, text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}… (cut: ${m.text.length} characters in all)` : m.text })) };

@@ -136,11 +136,10 @@ describe("Composer @ and / MentionMenu", () => {
     });
   }
 
-  function typeIn(textarea: HTMLTextAreaElement, value: string) {
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  function typeIn(textarea: HTMLDivElement, value: string) {
     act(() => {
-      setter.call(textarea, value);
-      textarea.setSelectionRange(value.length, value.length);
+      textarea.textContent = value;
+      window.getSelection()?.collapse(textarea, textarea.childNodes.length);
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
@@ -170,7 +169,7 @@ describe("Composer @ and / MentionMenu", () => {
       );
     }
     act(() => root!.render(<Box />));
-    const textarea = host.querySelector<HTMLTextAreaElement>("textarea")!;
+    const textarea = host.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
     return { textarea, getDraft: () => latestDraft, onSend };
   }
 
@@ -348,7 +347,7 @@ describe("Composer @ and / MentionMenu", () => {
       textarea.dispatchEvent(alt4);
     });
     expect(alt4.defaultPrevented).toBe(true);
-    expect(textarea.value).toBe("@");
+    expect(textarea.textContent).toBe("@");
 
     // Pressing Enter while Visual styles is still loading does NOT send the raw "@" message
     const earlyEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });

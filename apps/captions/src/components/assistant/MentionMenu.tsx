@@ -15,8 +15,8 @@ import {
 } from "./mention-data";
 
 export interface MentionMenuHandle {
-  /** Handles a textarea keydown while the menu is open; returns true when consumed. */
-  onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => boolean;
+  /** Handles a composer keydown while the menu is open; returns true when consumed. */
+  onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => boolean;
 }
 
 export interface MentionMenuProps {

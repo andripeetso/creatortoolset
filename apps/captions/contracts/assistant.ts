@@ -42,11 +42,41 @@ export interface AssistantMessageAi {
 /** Stored privately with the reply. A lost acknowledgement may be retried after restart. */
 export type AssistantReceipt = { id: string; device: string; outcome: "done" | "fail" };
 
+/** A file between words. The offset counts UTF-16 units in plain text. The index
+ * is into this message's attachment list, never a filename or a global id.
+ * Consecutive attachments at one offset keep their order in the array. */
+export type InlineAttachment = {
+  at: number;
+  kind: "images" | "pasted" | "files" | "localFiles" | "folders";
+  index: number;
+};
+
+/** Trim only outside the first and last attachment. Spaces between a file and the words belong to the message. */
+export function trimMessage<T extends { at: number }>(text: string, inline?: T[]) {
+  if (!inline?.length) return { text: text.trim() };
+  const start = Math.min(inline[0]!.at, text.length - text.trimStart().length);
+  const end = Math.max(inline[inline.length - 1]!.at, text.trimEnd().length);
+  return { text: text.slice(start, end), inline: inline.map((m) => ({ ...m, at: m.at - start })) };
+}
+
+export function inlineParts<T extends { at: number }>(text: string, inline: readonly T[] = []): (string | T)[] {
+  const parts: (string | T)[] = [];
+  let start = 0;
+  for (const item of inline) {
+    if (item.at > start) parts.push(text.slice(start, item.at));
+    parts.push(item);
+    start = item.at;
+  }
+  if (start < text.length) parts.push(text.slice(start));
+  return parts;
+}
+
 export interface AssistantMessage {
   id: string;
   /** "note" = something the app recorded, such as a key saved. */
   role: "user" | "assistant" | "note";
   text: string;
+  inline?: InlineAttachment[];
   at: number;
   /** Input delivered to an existing reply, kept in history under its own user message. */
   steerOf?: string;
@@ -279,6 +309,7 @@ export interface AssistantContext {
 /** POST /api/assistant/turn's body. */
 export interface AssistantTurnInput {
   text: string;
+  inline?: InlineAttachment[];
   images?: AssistantImage[];
   pasted?: AssistantPaste[];
   /**

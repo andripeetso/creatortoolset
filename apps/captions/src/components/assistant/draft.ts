@@ -1,5 +1,5 @@
 import type { DraggedClip } from "@/lib/chat-clips";
-import type { AssistantImage, AssistantPaste, AssistantRef } from "@contracts/assistant";
+import type { AssistantImage, AssistantPaste, AssistantRef, InlineAttachment } from "@contracts/assistant";
 import { PASTE_AS_FILE, fileBase64, shrinkImage } from "@/lib/workshop";
 import { chunkedUpload } from "@/lib/uploads";
 // What goes with an assistant message (Composer.tsx, AssistantDock.tsx): pictures and long pastes.
@@ -79,10 +79,18 @@ export async function droppedFiles(
  * the path.
  */
 export type DraftFile = { key: string; name: string; size: number; pct: number; id?: string; done?: boolean; error?: string; path?: string; file?: File };
+/** The draft keeps uploads and local files together until Send. A pending drop
+ * holds its spot while the computer reads the files, even as typing continues. */
+export type DraftItem = { key: string } & (
+  | { kind: Exclude<InlineAttachment["kind"], "localFiles">; index: number }
+  | { kind: "pending"; name: string }
+);
+export type DraftAttachment = DraftItem & { at: number };
+export const readingFiles = (d: Draft) => d.inline?.some((m) => m.kind === "pending");
 /** What's in the box: the words, pictures, long pastes (sent as files beside the words), videos, library clips, and tagged workspace items (`@` / `/`). */
-export type Draft = { text: string; images: AssistantImage[]; pasted: AssistantPaste[]; files: DraftFile[]; folders: string[]; clips: DraggedClip[]; refs: AssistantRef[] };
+export type Draft = { text: string; inline?: DraftAttachment[]; images: AssistantImage[]; pasted: AssistantPaste[]; files: DraftFile[]; folders: string[]; clips: DraggedClip[]; refs: AssistantRef[] };
 export const EMPTY_DRAFT: Draft = { text: "", images: [], pasted: [], files: [], folders: [], clips: [], refs: [] };
-export const draftEmpty = (d: Draft) => !d.text.trim() && !d.images.length && !d.pasted.length && !d.files.length && !d.folders.length && !d.clips.length && !d.refs.length;
+export const draftEmpty = (d: Draft) => !d.text.trim() && !readingFiles(d) && !d.images.length && !d.pasted.length && !d.files.length && !d.folders.length && !d.clips.length && !d.refs.length;
 /** A folder's last name, for its chip. */
 export const folderName = (p: string) => p.replace(/\/+$/, "").split("/").pop() || p;
 /** An upload started on Send but not made yet, or one failed: the message can't go yet (one not sent yet, or still uploading, can). */

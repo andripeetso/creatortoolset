@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
-import { lastWorkMessage } from "@contracts/assistant";
+import { inlineParts, lastWorkMessage, trimMessage, type InlineAttachment } from "@contracts/assistant";
 import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
 import { isLimitLine, isLimitNotice, limitResetAt } from "@contracts/plans";
 import { providerIssue, type Selection } from "@contracts/providers";
@@ -47,7 +47,10 @@ import { ChatPicture } from "@/components/chat/ChatPicture";
 import { AiPicker } from "./AiPicker";
 import { CLIP_CARDS, LIBRARY_REFS, readClips, readRefs, refKey, withClips, withRefs, type DraggedClip } from "@/lib/chat-clips";
 import { refIcon } from "./mention-data";
-import { EMPTY_DRAFT, MAX_FILES, MAX_FOLDERS, MAX_PASTED, MAX_PASTES, MAX_PICTURES, addVideo, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPdf, isPicture, readContextFile, removeUpload, startUploads, toPicture, uploadVideo, type Draft, type Upload } from "./draft";
+import { EMPTY_DRAFT, MAX_PASTED, MAX_PASTES, MAX_PICTURES, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPicture, readingFiles, removeUpload, startUploads, uploadVideo, type Draft, type Upload } from "./draft";
+import { attachmentKey, insertAt, restoredInline, sentInline } from "./draft-inline";
+import { finishAttachments, readAttachments } from "./read-attachments";
+import { shortName, type FileInsertion } from "./MessageEditor";
 import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
 import { chooseFolderOnMac, droppedOnMac, importPrint, macImports, macMediaUrl, thisMacBridge } from "@/lib/thisMac";
 import type { MacFile } from "@/lib/onMac";
@@ -94,7 +97,7 @@ const ORIGIN: Record<Corner, string> = { tl: "origin-top-left", tr: "origin-top-
 
 const QUEUE_KEY = "ct-assistant:queue";
 /** A message waiting its turn, with what goes with it (an older stored one is only { id, text }). */
-export type Queued = { id: string; steer?: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; comments?: false | "all" };
+export type Queued = { id: string; steer?: string; chat?: string; workspace?: string; text: string; inline?: InlineAttachment[]; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; comments?: false | "all" };
 const storedQueue = (): Queued[] => {
   try {
     return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]") as Queued[];
@@ -575,7 +578,7 @@ export function AssistantDock() {
     } catch {
       // pictures too big for this browser's storage: keep the words, the pictures stay until reload
       try {
-        save(queue.map((it) => ({ ...it, images: undefined })));
+        save(queue.map((it) => ({ ...it, images: undefined, inline: it.inline?.filter((m) => m.kind !== "images") })));
       } catch {
         /* the queue stays until reload */
       }
@@ -585,12 +588,21 @@ export function AssistantDock() {
   // Pictures and long pastes: dropped on the card, pasted, picked with the paperclip, or handed over from
   // elsewhere in the app (a screenshot of this screen). Each one is shrunk here to stay well under the server's cap.
   const [dropping, setDropping] = useState<false | "files" | "clips" | "refs">(false);
+  const insertion = useRef<FileInsertion>(null);
   const addPictures = useCallback(
     (imgs: AssistantImage[]) => {
       setError(null);
+      const key = attachmentKey();
+      const point = insertion.current?.(key);
       setDraft((d) => {
         if (d.images.length + imgs.length > MAX_PICTURES) setError(`Send up to ${MAX_PICTURES} pictures at a time`);
-        return { ...d, images: [...d.images, ...imgs].slice(0, MAX_PICTURES) };
+        const images = [...d.images, ...imgs].slice(0, MAX_PICTURES);
+        let next = { ...d, images };
+        for (let i = d.images.length; i < images.length; i++) {
+          const position = point && { ...point, preceding: point.preceding + i - d.images.length };
+          next = insertAt(next, { key: i === images.length - 1 ? key : attachmentKey(), kind: "images", index: i }, position);
+        }
+        return next;
       });
     },
     [setDraft],
@@ -615,112 +627,51 @@ export function AssistantDock() {
     }
     // one added while the others upload goes too
     startUploads(draft, uploads.current, (k) => patchFile(k, waiting));
-    if (!draft.files.every((f) => f.id || f.path)) return;
+    if (readingFiles(draft) || !draft.files.every((f) => f.id || f.path)) return;
     sendWhenUp.current = null;
-    const ready = { ...draft, text: draft.text.trim() };
+    const ready = { ...draft, ...trimMessage(draft.text, draft.inline) };
     if (waiting.kind === "chat") useChatDrafts.getState().clearReplyDraft(waiting.id);
     submit(ready);
     // submit is a fresh function each render; only the box decides when
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft, activeDraftId, view?.id]);
   const addFiles = useCallback(
-    async (files: File[], folder = false, paths?: Map<File, string>) => {
+    async (files: File[], drop?: React.DragEvent) => {
+      if (!files.length) return;
       setError(null);
-      const pics = files.filter(isPicture);
-      let media = files.filter((f) => !isPicture(f) && isMediaFile(f));
-      const rest = files.filter((f) => !isPicture(f) && !isMediaFile(f));
-      const problems: string[] = [];
-      const room = MAX_FILES - draftRef.current.files.length;
-      if (media.length > room) {
-        problems.push(`Send up to ${MAX_FILES} videos at a time: the first ${Math.max(room, 0)} were added`);
-        media = media.slice(0, Math.max(room, 0));
-      }
-      // dropped in the Mac app, a video goes as its path and nothing uploads. Otherwise it waits in the box and uploads
-      // on Send (nothing goes to the server before: a chip removed first sent nothing)
-      for (const f of media) {
-        const key = `${Date.now()}-${f.name}-${f.size}`;
-        setDraft((d) => ({ ...d, files: [...d.files, { key, name: f.name || "Recording", size: f.size, pct: 0 }] }));
-        addVideo(f, paths?.get(f), patchFile(key));
-      }
-      let imageRoom = Math.max(0, MAX_PICTURES - draftRef.current.images.length);
-      let picsAdded = 0;
-      const commitImages = (imgs: AssistantImage[]) => {
-        if (!imgs.length) return;
-        setDraft((d) => {
-          if (d.images.length + imgs.length > MAX_PICTURES) problems.push(`Send up to ${MAX_PICTURES} pictures at a time`);
-          const next = [...d.images, ...imgs].slice(0, MAX_PICTURES);
-          imageRoom = Math.max(0, MAX_PICTURES - next.length);
-          return { ...d, images: next };
-        });
+      const key = attachmentKey();
+      const point = insertion.current?.(key, drop);
+      setDraft((d) => insertAt(d, { key, kind: "pending", name: files[0]!.name || "Adding file" }, point));
+      // Inserting into an empty chat may have just promoted it to a new local draft.
+      const draftId = useChatMode.getState().on ? useChatDrafts.getState().activeDraftId : null;
+      const chatId = viewRef.current?.id;
+      const update = (fn: (d: Draft) => Draft) => {
+        const store = useChatDrafts.getState();
+        if (draftId) store.updateDraft(draftId, { draft: fn });
+        else if (chatId) store.setReplyDraft(chatId, fn);
       };
-      if (pics.length) {
-        try {
-          const converted = await Promise.all(pics.map(toPicture));
-          picsAdded = converted.length;
-          commitImages(converted);
-        } catch (e) {
-          problems.push(e instanceof Error ? e.message : String(e));
-        }
-      }
-      let addedContext = 0;
-      let pasteCount = draftRef.current.pasted.length;
-      let pasteChars = draftRef.current.pasted.reduce((n, p) => n + p.text.length, 0);
-      const texts: Draft["pasted"] = [];
-      const pdfImages: AssistantImage[] = [];
-      let unsupported: string | undefined;
-      for (const f of rest) {
-        if (pasteCount >= MAX_PASTES && (!isPdf(f) || imageRoom <= 0)) {
-          if (!folder) problems.push(`Send up to ${MAX_PASTES} text files at a time`);
-          if (imageRoom <= 0) break;
-          continue;
-        }
-        try {
-          const got = await readContextFile(f, imageRoom);
-          if (got.kind === "unsupported") {
-            unsupported ??= f.name;
-          } else if (got.kind === "images") {
-            pdfImages.push(...got.images);
-            imageRoom = Math.max(0, imageRoom - got.images.length);
-            addedContext++;
-          } else if (pasteCount >= MAX_PASTES) {
-            if (!folder) problems.push(`Send up to ${MAX_PASTES} text files at a time`);
-          } else if (pasteChars + got.text.length > MAX_PASTED) {
-            if (!folder) problems.push(`"${got.name}" is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`);
-          } else {
-            texts.push({ name: got.name, text: got.text });
-            pasteCount++;
-            pasteChars += got.text.length;
-            addedContext++;
-          }
-        } catch (e) {
-          if (!folder) problems.push(e instanceof Error ? e.message : String(e));
-        }
-      }
-      if (texts.length) {
-        setDraft((d) => {
-          const next = [...d.pasted];
-          let chars = next.reduce((n, p) => n + p.text.length, 0);
-          for (const t of texts) {
-            if (next.length >= MAX_PASTES) {
-              if (!folder) problems.push(`Send up to ${MAX_PASTES} text files at a time`);
-              break;
-            }
-            if (chars + t.text.length > MAX_PASTED) {
-              if (!folder) problems.push(`"${t.name}" is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`);
-              continue;
-            }
-            next.push(t);
-            chars += t.text.length;
-          }
-          return next.length === d.pasted.length ? d : { ...d, pasted: next };
+      const here = () => draftId ? useChatDrafts.getState().activeDraftId === draftId :
+        !useChatDrafts.getState().activeDraftId && viewRef.current?.id === chatId;
+      try {
+        const initial = draftRef.current;
+        const input = drop ? await droppedFiles(drop.dataTransfer, () => droppedOnMac({ chosen: true })) : { files };
+        const batch = await readAttachments(input, initial);
+        let added = false;
+        update((d) => {
+          const next = finishAttachments(d, key, batch);
+          added = next !== d;
+          return next;
         });
+        if (!added || !here()) return;
+        if (batch.problems.size) setError([...batch.problems].join(". "));
+        if ("paths" in input) {
+          const videos = [...input.paths].filter(([f]) => !isPicture(f) && isMediaFile(f)).map(([, p]) => p);
+          void chatWhereTheyAre(videos, () => new Promise((done) => setWhereAsk(() => (v: "ok" | "other" | null) => (setWhereAsk(null), done(v)))));
+        }
+      } catch (err) {
+        update((d) => ({ ...d, inline: d.inline?.filter((m) => m.key !== key) }));
+        if (here()) setError(err instanceof Error ? err.message : String(err));
       }
-      commitImages(pdfImages);
-      // a folder's other files (a camera's sidecars, binaries) are passed over unless nothing in it was readable
-      if (folder ? !picsAdded && !media.length && !addedContext : unsupported) {
-        problems.push(folder ? "That folder has no files the assistant can read" : `"${unsupported}" was not added: attach pictures, videos, recordings, PDFs, documents or text files`);
-      }
-      if (problems.length) setError([...new Set(problems)].join(". "));
     },
     [setDraft],
   );
@@ -738,10 +689,14 @@ export function AssistantDock() {
       if (cur.reduce((n, p) => n + p.text.length, 0) + t.length > MAX_PASTED)
         return (setError(`The pasted text is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`), true);
       setError(null);
-      setDraft((d) => ({ ...d, pasted: [...d.pasted, { name: d.pasted.length ? `Pasted text ${d.pasted.length + 1}` : "Pasted text", text: t }] }));
+      const key = attachmentKey();
+      const point = insertion.current?.(key);
+      setDraft((d) => insertAt({
+        ...d, pasted: [...d.pasted, { name: d.pasted.length ? `Pasted text ${d.pasted.length + 1}` : "Pasted text", text: t }],
+      }, { key, kind: "pasted", index: d.pasted.length }, point));
       return true;
     },
-    [addFiles],
+    [addFiles, setDraft],
   );
   // a paste while a dock button has focus (not the box) still lands in the box
   useEffect(() => {
@@ -915,8 +870,11 @@ export function AssistantDock() {
     if (it.quote) setQuote(it.quote);
   };
   /** The box with a message added back after what's there. */
-  const withMessage = (cur: Draft, it: Queued): Draft => ({
-      text: cur.text.trim() ? `${cur.text}\n\n${it.text}` : it.text,
+  const withMessage = (cur: Draft, it: Queued): Draft => {
+    const prefix = cur.text.trim() || cur.inline?.length ? `${cur.text}\n\n` : "";
+    return {
+      text: prefix + it.text,
+      ...restoredInline(cur, it, prefix),
       images: [...cur.images, ...(it.images ?? [])].slice(0, MAX_PICTURES),
       pasted: [...cur.pasted, ...(it.pasted ?? [])],
       files: [
@@ -924,10 +882,10 @@ export function AssistantDock() {
         ...(it.files ?? []).map((f) => ({ key: f.id, name: f.name, size: 0, pct: 100, id: f.id, done: true })),
         ...(it.local ?? []).map((p) => ({ key: p, name: folderName(p), size: 0, pct: 100, done: true, path: p })),
       ],
-      folders: [...new Set([...cur.folders, ...(it.folders ?? [])])],
       clips: withClips(cur.clips, it.clips ?? []),
       refs: withRefs(cur.refs, it.refs ?? []),
-  });
+    };
+  };
   // the pending highlighted text goes with this message and leaves the box
   const submit = ({ files, folders, clips, refs, ...d }: Draft, opts?: { keepDraft?: boolean }) => {
     follow();
@@ -941,6 +899,7 @@ export function AssistantDock() {
       ...(!rawDraft && view?.id ? { chat: view.id } : {}),
       ...(rawDraft?.workspaceId ? { workspace: rawDraft.workspaceId } : {}),
       ...d,
+      inline: sentInline({ files, inline: d.inline }),
       ...(files.some((f) => !f.path) ? { files: files.filter((f) => !f.path).map((f) => ({ id: f.id!, name: f.name })) } : {}),
       ...(files.some((f) => f.path) ? { local: files.flatMap((f) => (f.path ? [f.path] : [])) } : {}),
       ...(folders.length ? { folders } : {}),
@@ -1402,15 +1361,7 @@ export function AssistantDock() {
         }
         if (!chatting || !e.dataTransfer.files.length) return;
         e.preventDefault();
-        droppedFiles(e.dataTransfer, () => droppedOnMac({ chosen: true })).then(
-          (d) => {
-            if (d.folders.length) setDraft((cur) => ({ ...cur, folders: [...new Set([...cur.folders, ...d.folders])].slice(0, MAX_FOLDERS) }));
-            if (d.files.length || !d.folders.length) void addFiles(d.files, d.folder, d.paths);
-            const videos = [...d.paths].filter(([f]) => !isPicture(f) && isMediaFile(f)).map(([, p]) => p);
-            void chatWhereTheyAre(videos, () => new Promise((done) => setWhereAsk(() => (v: "ok" | "other" | null) => (setWhereAsk(null), done(v)))));
-          },
-          (err) => setError(err instanceof Error ? err.message : String(err)),
-        );
+        void addFiles(Array.from(e.dataTransfer.files), e);
       }}
     >
       {dropping && (
@@ -1698,6 +1649,7 @@ export function AssistantDock() {
           <FeedbackBar messages={activeDraft ? undefined : view?.messages} notes={activeDraft ? undefined : view?.openNotes} />
           <div className="relative">
           {feedbackOn ? <FeedbackSlot /> : <Composer
+            insertion={insertion}
             draft={draft}
             setDraft={setDraft}
             onSend={(d) => {
@@ -1770,6 +1722,7 @@ export function AssistantDock() {
  */
 export const turnOf = (it: Omit<Queued, "id">) => ({
   text: it.text,
+  ...(it.inline?.length ? { inline: it.inline } : {}),
   ...(it.images?.length ? { images: it.images } : {}),
   ...(it.pasted?.length ? { pasted: it.pasted } : {}),
   ...(it.files?.length ? { files: it.files.map((f) => f.id) } : {}),
@@ -1787,6 +1740,22 @@ export const turnOf = (it: Omit<Queued, "id">) => ({
  */
 export const commentsOf = (n: AssistantView["openNotes"], fb: { withComments: boolean; resend: boolean }): Pick<Queued, "comments"> =>
   !n?.fresh.length && n?.told.length && fb.resend ? { comments: "all" } : fb.withComments ? {} : { comments: false };
+
+function SentAttachment({ message, mark }: { message: AssistantMessage; mark: InlineAttachment }) {
+  const { kind, index } = mark;
+  const file = message[kind]?.[index];
+  if (!file) return null;
+  const name = typeof file === "string" ? folderName(file) : file.name;
+  const image = kind === "images" && message.images?.[index];
+  const Icon = kind === "folders" ? Folder : kind === "pasted" ? FileText : Film;
+  return (
+    <span className="mx-0.5 inline-flex max-w-[95%] items-center gap-1 rounded bg-white/15 px-1 align-[-3px] text-[13px] leading-5" title={name}>
+      {image ? <ChatPicture src={`/api/assistant/images/${encodeURIComponent(image.id)}`} name={name} className="size-4 rounded-sm" />
+        : <Icon className="size-3.5 shrink-0" aria-hidden />}
+      <span className="truncate">{shortName(name)}</span>
+    </span>
+  );
+}
 
 /** "2 pictures, Pasted text": what a queued message carries besides its words. */
 const attachmentsLabel = (it: Queued) =>
@@ -1953,9 +1922,11 @@ export function Message({
             ))}
           </div>
         )}
-        {m.text.trim() && (
+        {(m.text.trim() || !!m.inline?.length) && (
           <div className={cn("rounded-2xl rounded-br-md bg-[var(--tint)] px-3.5 py-2 whitespace-pre-wrap text-white", enter, "motion-safe:slide-in-from-bottom-2 motion-safe:zoom-in-95 motion-safe:origin-bottom-right")}>
-            <LinkedText text={m.text} linkClass="underline decoration-white/50 underline-offset-2 hover:decoration-white" />
+            {inlineParts(m.text, m.inline).map((part, i) => typeof part === "string"
+              ? <LinkedText key={i} text={part} linkClass="underline decoration-white/50 underline-offset-2 hover:decoration-white" />
+              : <SentAttachment key={i} message={m} mark={part} />)}
           </div>
         )}
         {/* which messages took Review comments to the AI: each comment goes once */}

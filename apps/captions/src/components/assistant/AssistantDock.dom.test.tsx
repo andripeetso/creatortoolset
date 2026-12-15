@@ -136,7 +136,7 @@ it("attaches Markdown files as context chips and rejects binary archives", async
 it("attaches pasted files and enforces the 5-file and 200,000-character limits", async () => {
   useChatMode.setState({ on: true });
   await mountDock({ id: "r", role: "assistant", text: "Hello", at: 2, status: "done" });
-  const box = document.querySelector<HTMLTextAreaElement>("textarea")!;
+  const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
   expect(box).not.toBeNull();
   const paste = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
   Object.defineProperty(paste, "clipboardData", {

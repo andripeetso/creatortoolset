@@ -383,6 +383,34 @@ describe("pictures, pastes and the page a message comes from", () => {
     }
   });
 
+  it("puts same-named pictures at their own words in the relay prompt and subsequent turns", async () => {
+    const cookie = await cookieOf("ana");
+    const send = (body: object) => app.request("/api/assistant/turn", { method: "POST", ...json(body, { cookie }) });
+    const image = { name: "Detail.png", type: "image/png", data: png };
+    const inline = [
+      { at: 4, kind: "images", index: 1 },
+      { at: 11, kind: "images", index: 0 },
+      { at: 11, kind: "pasted", index: 0 },
+    ];
+    const text = "Fix  keep  please";
+    expect((await send({ text, inline, images: [image, image], pasted: [{ name: "Brief", text: "Keep the heading" }] })).status).toBe(202);
+    const job = await claim();
+    const names = Object.keys(job.files!);
+    const first = names.find((f) => f.endsWith("/01-detail.png"));
+    const second = names.find((f) => f.endsWith("/02-detail.png"));
+    const brief = names.find((f) => f.endsWith("/01-brief.txt"));
+    expect(first && second && brief).toBeTruthy();
+    const marked = `User: Fix [Image: ${second}] keep  [Image: ${first}]`;
+    expect(job.user).toContain(marked + `[File: ${brief}]please`);
+    await finish(job.id);
+    const view = await (await app.request("/api/assistant", { headers: { cookie } })).json() as { messages: unknown[] };
+    expect(view.messages.at(-2)).toMatchObject({ text, inline });
+    expect((await send({ text: "Check those again" })).status).toBe(202);
+    const next = await claim();
+    expect(next.user).toContain(marked + "[File 1: Brief]please");
+    await finish(next.id);
+  });
+
   it("a picture is served to its owner alone", async () => {
     const mine = await app.request(`/api/assistant/images/${imageId}`, { headers: { cookie: await cookieOf("ana") } });
     expect(mine.status).toBe(200);
@@ -400,6 +428,8 @@ describe("pictures, pastes and the page a message comes from", () => {
     const big = "A".repeat(Math.ceil((8 * 1024 * 1024 + 3) / 3) * 4);
     for (const [why, body] of [
       ["svg", { text: "x", images: [im({ type: "image/svg+xml" })] }],
+      ["wrong file", { text: "x", inline: [{ kind: "images", index: 0, at: 1 }] }],
+      ["outside text", { text: "x", images: [im({})], inline: [{ kind: "images", index: 0, at: 2 }] }],
       ["seven", { text: "x", images: Array.from({ length: 7 }, () => im()) }],
       ["over 8 MB", { text: "x", images: [im({ data: big })] }],
       ["not base64", { text: "x", images: [im({ data: "a$b=" })] }],
