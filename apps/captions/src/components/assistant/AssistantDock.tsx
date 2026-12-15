@@ -36,6 +36,7 @@ import { bareNow, keepsOpenedFor, leavesChat, useChatMode, useChatModeKey, useCh
 import { historyDepth } from "@/lib/history-depth";
 import { cornerOf, storePlace, storedPlace, type Corner, type Place } from "@/lib/dock-place";
 import { pageContext } from "@/lib/page-context";
+import { saveDesignerBeforeMessage } from "@/lib/native-designer";
 import { speak, stopSpeaking, unlockAudio, useReadAloud } from "@/lib/read-aloud";
 import { persistChatBubble, useAppearance } from "@/lib/settings";
 import { onTopic } from "@/lib/sync";
@@ -487,6 +488,9 @@ export function AssistantDock() {
     };
     // a message goes to the chat it was written in, even when another one is open by now
     const sentAt = readNumber.current;
+    if (input.context.path.startsWith("/design/") && !(await saveDesignerBeforeMessage(input.context.path))) {
+      input.context.visible = "Recent changes in Designer may still be unsaved. " + (input.context.visible ?? "");
+    }
     const r = it.chat && viewRef.current?.chats ? await sendTurnTo(it.chat, input) : await sendTurn(input);
     setBusy(false);
     // the server has the chat's AI now: its view says it from here on

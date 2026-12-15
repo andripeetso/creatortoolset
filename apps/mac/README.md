@@ -373,8 +373,17 @@ one at most once a minute). A crash of the app itself is macOS's report in
   confirmed upload. Reopening a design recovers any unsent edits. During editing, large documents upload at
   most once a minute. Leaving the design also attempts a full save.
   The server checks the starting version and archive, then lists the current page's frames from left to right.
+  To organize slides, select them and right-click **Wrap in new section**, or draw a Section with Shift-S.
+  The top Export button saves each selected slide separately. A Section selects its slides, and a layer
+  selects its containing slide. Loose backdrops and Section backgrounds stay on the canvas. Clear the
+  selection to export the whole page.
   The Mac draws missing PNGs after editing pauses, on export and on close. Each upload names a specific
-  document revision. The server serves the pictures once the whole set is ready.
+  document revision. An export can download its selected slides as soon as they are ready. Galleries wait
+  for the complete set.
+  Sending a message with a design open saves pending edits first. The assistant gets the changes made by
+  hand since the previous message, including layer names and before and after values. The design's first
+  native save establishes the baseline. Its edit history records saved changes, so a drag across the canvas
+  can appear as a single move. Assistant uploads and preview generation do not count as manual edits.
   `Contents/Helpers/ct-designer` is the same engine from a shell (a program that only calls the library), and
   the AI tools this app runs find it on their `PATH`. `CT_DESIGNER_DYLIB=<full path>` runs a library of your own.
 

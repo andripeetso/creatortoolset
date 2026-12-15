@@ -245,6 +245,57 @@ final class NativeDesignerBridgeTests: XCTestCase {
     }
 
     @MainActor
+    func testExportDrawsOnlyTheSectionSelectedAtTheClick() async throws {
+        guard ProcessInfo.processInfo.environment["CT_DESIGNER_DYLIB"] != nil else { throw XCTSkip("Needs the embedded Designer") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let web = AppWebView()
+        defer { web.configuration.userContentController.removeAllScriptMessageHandlers() }
+        let fake = FakeSite()
+        let lock = NSLock()
+        nonisolated(unsafe) var sent = false
+        fake.answer = { request in
+            if request.method == "GET", !lock.withLock({ sent }) {
+                return (200, #"{"id":"\#(self.design)","name":"Slides","updatedAt":1}"#)
+            }
+            lock.withLock { sent = true }
+            return (200, #"{"native":{"at":2,"revision":"00000000-0000-4000-8000-000000000001","frames":[{"id":2,"w":0},{"id":3,"w":0},{"id":4,"w":0}]}}"#)
+        }
+        let bridge = NativeDesignerBridge()
+        bridge.webView = web
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        defer { bridge.terminateSynchronously() }
+        func ask(_ action: String) async throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["scope": "test", "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        let opened = try await ask(#"""
+        open:{"designId":"\#(design)","rect":\#(rect),"script":{"pictures":[],"steps":[
+            {"command":"node.create","params":{"type":"frame","x":0,"width":100,"height":160}},
+            {"command":"node.create","params":{"type":"frame","x":200,"width":100,"height":160}},
+            {"command":"node.create","params":{"type":"frame","x":400,"width":100,"height":160}}
+        ]}}
+        """#)
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        _ = try await bridge.rpc("engine.execute", ["command": "motion.timeline", "params": ["duration": 200, "fps": 10]])
+        _ = try await bridge.rpc("engine.execute", ["command": "motion.keyframe", "params": ["ids": [2, 4], "property": "Opacity", "time": 0]])
+        _ = try await bridge.rpc("engine.execute", ["command": "object.wrapInSection", "params": ["ids": [3, 4]]])
+        _ = try await bridge.rpc("ui.inspect")
+        let message = try await ask("save-message")
+        XCTAssertEqual(message["ok"] as? Bool, true, "\(message)")
+        XCTAssertFalse(fake.requests.contains { $0.path.contains("/frames/") })
+        let result = try await ask("export")
+        XCTAssertEqual(result["ok"] as? Bool, true, "\(result)")
+        XCTAssertEqual(result["selected"] as? [Int], [3, 4])
+        let puts = fake.requests.filter { $0.method == "PUT" && $0.path.contains("/frames/") }
+        XCTAssertEqual(puts.count, 3)
+        XCTAssertFalse(puts.contains { $0.path.contains("/frames/0") })
+        XCTAssertTrue(puts.contains { $0.path.contains("/frames/1?") })
+        XCTAssertTrue(puts.contains { $0.path.contains("/frames/2/video?") })
+    }
+
+    @MainActor
     func testExportUsesTheSelectedPageEvenAfterASwitchWithoutEdits() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -667,6 +718,16 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertEqual(moves, [3: 4000, 7: 1200])
         let slides: [[String: Any]] = [["id": 2, "w": 100], ["id": 3, "w": 100, "ms": 4000], ["id": 7, "w": 100, "ms": 1200, "video": true], ["w": 100]]
         XCTAssertEqual(NativeDesignerBridge.withoutVideo(slides), [2, 3])
+        XCTAssertEqual(NativeDesignerBridge.withoutVideo(slides, only: [3, 7]), [3])
+        XCTAssertEqual(NativeDesignerBridge.withoutVideo(slides, only: []), [])
+    }
+
+    func testExportDistinguishesASelectedSectionFromALooseLayerAndNoSelection() {
+        let picked = EditorFrame(#"{"designerExport":{"path":"a","frames":91,"videos":19,"selected":[3,7],"selectedVideos":1}}"#)
+        XCTAssertEqual(picked.designerExport?.selected, [3, 7])
+        XCTAssertEqual(picked.designerExport?.selectedVideos, 1)
+        XCTAssertEqual(EditorFrame(#"{"designerExport":{"path":"a","frames":91,"videos":19,"selected":[]}}"#).designerExport?.selected, [])
+        XCTAssertNil(EditorFrame(#"{"designerExport":{"path":"a","frames":91,"videos":19}}"#).designerExport?.selected)
     }
 
     func testADesignsWorkingFolderIsItsOwnOnItsServer() {

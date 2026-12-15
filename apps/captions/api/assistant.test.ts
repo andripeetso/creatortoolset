@@ -443,6 +443,34 @@ describe("pictures, pastes and the page a message comes from", () => {
     }
   });
 
+  it("gives the assistant just the manual Designer changes between messages", async () => {
+    const cookie = await cookieOf("ana");
+    const { designerFixture } = await import("./lib/designer-fixture");
+    const created = await app.request("/api/designs", { method: "POST", ...json({ format: "square", blank: true }, { cookie }) });
+    const d = await created.json() as { id: string; updatedAt: number };
+    const save = async (query: string, x: number) => {
+      const result = await app.request(`/api/designs/${d.id}/native?${query}`, {
+        method: "PUT", headers: { cookie, "content-type": "application/octet-stream" }, body: new Uint8Array(await designerFixture("Slides", [x])),
+      });
+      expect(result.status).toBe(200);
+      return (await result.json() as { native: { at: number } }).native.at;
+    };
+    const ask = async () => {
+      const context = { path: "/design/" + d.id + "?focus=2" };
+      expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Check the layout", context }, { cookie }) })).status).toBe(202);
+      const job = await claim();
+      await finish(job.id);
+      return job.user;
+    };
+    const at = await save("source=" + d.updatedAt, 20);
+    expect(await ask()).not.toContain("Manual Designer edits");
+    await save("since=" + at, 70);
+    const next = await ask();
+    expect(next).toContain("Manual Designer edits since the previous user message");
+    expect(next).toContain('"before":{"x":20},"after":{"x":70}');
+    expect(await ask()).not.toContain("Manual Designer edits");
+  });
+
   it("deleting an earlier conversation deletes its pictures", async () => {
     const cookie = await cookieOf("ana");
     const fresh = (await (await app.request("/api/assistant", { method: "DELETE", headers: { cookie } })).json()) as { past: Array<{ id: string }> };

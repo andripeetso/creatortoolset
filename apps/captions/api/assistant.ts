@@ -463,6 +463,8 @@ interface Held {
   /** What the message says about the project, as it was when the message was sent: which one is open (projectLine), or
    *  with dropped footage the question whether it belongs there (fitLine, askFit). */
   fit?: string;
+  /** Manual edits up to this message, shared by a new turn, a resumed session and a steer. */
+  designEdits?: string;
   /** A reply that carries on once a file on the user's computer is on this server (askSend): the tool it goes to. */
   send?: AssistantFileUse;
   /** When send is "library" for a song or sound effect (use_file sound), file it into Music or Sound effects. */
@@ -3715,7 +3717,7 @@ function startHeld(
     markError(reply, "Could not save or read the pasted text. Check the storage folder and try again.");
     return false;
   }
-  const input: TurnInput = { text: asked.text, images, pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], pasteSource, projectFiles, context: h.context, note: [sent, h.fit, production].filter(Boolean).join("\n") || undefined };
+  const input: TurnInput = { text: asked.text, images, pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], pasteSource, projectFiles, context: h.context, note: [sent, h.fit, h.designEdits, production].filter(Boolean).join("\n") || undefined };
   if (h.context?.mac) fromMac.add(reply.id);
   if (h.context) pages.set(reply.id, h.context);
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
@@ -4167,6 +4169,14 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   const fitOff = input.text === FIT_OFF && !!lastReply?.choices?.includes(FIT_OFF) && lastReply.choices.includes(FIT_NEW);
   if (fitOff) writeWorkPrefs(u.username, { askFit: false });
   const project = await inWs(() => currentProject(u)).catch(() => undefined);
+  const page = input.context?.path;
+  let designEdits: string | undefined;
+  if (page?.startsWith("/design/")) {
+    const previous = (target()?.messages ?? []).filter((m) => m.role === "user" && !m.internal && !m.woke && !statusQuestion(m));
+    const since = previous.at(input.again ? -2 : -1)?.at ?? 0;
+    const { designerNote } = await import("./designs");
+    designEdits = await designerNote(u, ws, page, since).catch(() => "The Designer edit history could not be read.");
+  }
   const footage = files.length || adds.length || input.paths.length || input.local.length;
   // the project is named once: by the question whether dropped footage belongs there, else by its own line
   const fit = fitOff ? FIT_OFF_SAID : !project ? undefined : footage && readWorkPrefs(u.username).askFit !== false ? fitLine(project.name) : projectLine(project);
@@ -4257,6 +4267,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     url: `${publicOrigin(c)}/api/mcp`,
     admin: u.role === "admin",
     at: now,
+    ...(designEdits ? { designEdits } : {}),
     ...(fit || about ? { fit: [fit, about].filter(Boolean).join("\n") } : {}),
     ...(input.later ? { later: true as const } : {}),
     ...(chat.ai ? { ai: chat.ai } : {}),
@@ -4715,7 +4726,7 @@ async function steerHeld(username: string, target: string, queued: string) {
   // Keep uploads and context that need a fresh folder intact in the ordinary queue.
   if (h.send || h.fromTurn || h.files.length || asked.images?.length || asked.adds?.length || asked.refs?.length ||
       asked.folders?.length || asked.clips?.length || asked.localFiles?.length || asked.resumeOf || asked.task || asked.internal) return false;
-  const input = steerText(username, list, asked, h.pasted);
+  const input = [steerText(username, list, asked, h.pasted), h.designEdits].filter(Boolean).join("\n\n");
   if (h.pasted.length) keepPastes(username, asked.id, h.pasted);
   if (h.steering?.target === target) return false;
   const id = randomUUID();

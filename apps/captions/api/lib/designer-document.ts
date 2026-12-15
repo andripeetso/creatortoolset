@@ -4,10 +4,14 @@ import { DESIGN_LIMITS, type DesignNative } from "../../contracts/design";
 import { indexZip } from "../../contracts/zip-index";
 
 const inflate = promisify(inflateRaw);
-type Node = { id: number; type: string; name?: string; children?: number[]; transform?: number[] };
+export type DesignerNode = { id: number; type: string; name?: string; parent?: number; children?: number[]; transform?: number[]; [key: string]: unknown };
 
 /** Read the slides from the chosen page in the archive. The file's opening page can be different. */
 export async function designerSlides(bytes: Buffer, page?: number): Promise<DesignNative["frames"]> {
+  return (await designerDocument(bytes, page)).frames;
+}
+
+export async function designerDocument(bytes: Buffer, page?: number) {
   const entries = indexZip(bytes);
   let document: Buffer | undefined;
   for (const [name, entry] of entries) {
@@ -23,7 +27,7 @@ export async function designerSlides(bytes: Buffer, page?: number): Promise<Desi
   }
   if (!document) throw Error("Missing document");
   const doc = JSON.parse(document.toString("utf8")) as {
-    format: string; version: number; pages: number[]; current_page?: number; nodes: Record<number, Node>; imageIndex?: { hash: string }[];
+    format: string; version: number; pages: number[]; current_page?: number; nodes: Record<number, DesignerNode>; imageIndex?: { hash: string }[];
   };
   if (doc.format !== "figcraft" || doc.version !== 1 || !Array.isArray(doc.pages) || !doc.pages.length) throw Error("Missing pages");
   for (const image of doc.imageIndex ?? []) if (!entries.has(`images/${image.hash}`)) throw Error("Missing picture");
@@ -35,10 +39,23 @@ export async function designerSlides(bytes: Buffer, page?: number): Promise<Desi
     if (!Number.isSafeInteger(node.id) || !node.type || doc.nodes[node.id] !== node) throw Error("Damaged layer");
     for (const child of node.children ?? []) if (!doc.nodes[child]) throw Error("Missing layer");
   }
-  return (doc.nodes[current]!.children ?? [])
-    .map((id) => doc.nodes[id]!)
-    .filter((node) => node.type === "frame")
-    .sort((a, b) => (a.transform?.[4] ?? 0) - (b.transform?.[4] ?? 0) || (a.transform?.[5] ?? 0) - (b.transform?.[5] ?? 0))
+  // A section organizes slides, including nested sections. Stop at each slide so
+  // frames used as artwork inside a slide never become extra exports.
+  const slides: { id: number; name?: string; x: number; y: number }[] = [];
+  const containers = [{ id: current, x: 0, y: 0 }];
+  const visited = new Set<number>();
+  for (const parent of containers) {
+    if (visited.has(parent.id)) throw Error("Repeated section");
+    visited.add(parent.id);
+    for (const id of doc.nodes[parent.id]!.children ?? []) {
+      const node = doc.nodes[id]!;
+      const x = parent.x + (node.transform?.[4] ?? 0);
+      const y = parent.y + (node.transform?.[5] ?? 0);
+      if (node.type === "section") containers.push({ id, x, y });
+      if (node.type === "frame") slides.push({ id, name: node.name, x, y });
+    }
+  }
+  const frames = slides.sort((a, b) => a.x - b.x || a.y - b.y)
     .map(({ id, name }, i) => {
       // Credits in layer names survive document downloads, layer moves and hand edits.
       // A file without these annotations has unknown provenance.
@@ -55,6 +72,7 @@ export async function designerSlides(bytes: Buffer, page?: number): Promise<Desi
       }
       return { id, name: name || `Frame ${i + 1}`, w: 0, h: 0, ...(sources.size ? { pictureSources: [...sources] } : {}) };
     });
+  return { frames, nodes: doc.nodes };
 }
 
 /** The dimensions alone are already present in a truncated upload. Validate the chunks

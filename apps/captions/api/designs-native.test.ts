@@ -59,6 +59,44 @@ describe("native document revisions", () => {
     expect(opening.native?.frames.map((f) => f.id)).toEqual([2]);
   });
 
+  it("indexes individual slides inside nested sections in canvas order, excluding backdrops and nested artwork", async () => {
+    const { p, at } = await start();
+    const bytes = await designerArchive({ pages: [1], nodes: {
+      1: { id: 1, type: "page", children: [2, 3, 4] },
+      2: { id: 2, type: "rectangle", name: "Group Backdrop" },
+      3: { id: 3, type: "section", children: [5], transform: [1, 0, 0, 1, 500, 20] },
+      4: { id: 4, type: "frame", transform: [1, 0, 0, 1, 200, 0] },
+      5: { id: 5, type: "section", children: [6, 7], transform: [1, 0, 0, 1, 100, 0] },
+      6: { id: 6, type: "frame", transform: [1, 0, 0, 1, 40, 0] },
+      7: { id: 7, type: "frame", children: [8] },
+      8: { id: 8, type: "frame", name: "[Source] A photo" },
+    } });
+    const result = await (await send("PUT", p + "?since=" + at, bytes)).json<Design>();
+    expect(result.native?.frames.map((f) => f.id)).toEqual([4, 7, 6]);
+    expect(result.native?.frames[1]?.pictureSources).toEqual(["[Source] A photo"]);
+  });
+
+  it("records only committed manual changes against the last handoff and keeps them across assistant saves", async () => {
+    const { p, d, at } = await start();
+    const scene = (x: number, words: string) => designerArchive({ pages: [1], nodes: {
+      1: { id: 1, type: "page", children: [2] },
+      2: { id: 2, type: "frame", parent: 1, name: "Cover", children: [3] },
+      3: { id: 3, type: "text", name: "Title", parent: 2, characters: words, ...(x ? { transform: [1, 0, 0, 1, x, 0] } : {}) },
+    } });
+    const history = "/api/designs/" + d.id + "/edits";
+    const handed = await (await send("PUT", p + "?since=" + at + "&revision=" + randomUUID(), await scene(0, "Draft"))).json<Design>();
+    expect(await (await send("GET", history)).json()).toEqual({ saves: [] });
+    const moved = await (await send("PUT", p + "?since=" + handed.native!.at, await scene(40, "Keep this"))).json<Design>();
+    expect((await send("PUT", p + "?since=" + handed.native!.at, await scene(95, "Stale"))).status).toBe(409);
+    const same = await (await send("PUT", p + "?since=" + moved.native!.at, await scene(40, "Keep this"))).json<Design>();
+    await send("PUT", p + "?since=" + same.native!.at + "&revision=" + randomUUID(), await scene(50, "Next draft"));
+    expect(await (await send("GET", history)).json()).toEqual({ saves: [{ at: moved.native!.at, changes: [
+      { id: 3, type: "text", name: "Title", frame: "Cover", before: { x: 0, characters: "Draft" }, after: { x: 40, characters: "Keep this" } },
+    ] }] });
+    expect(await (await send("GET", history + "?after=" + moved.native!.at)).json()).toEqual({ saves: [] });
+    expect((await send("GET", history, undefined, "robin")).status).toBe(404);
+  });
+
   it("keeps emoji whole at the title boundary", async () => {
     for (const n of [111, 112, 113, 119]) {
       const prefix = "a".repeat(n);
@@ -114,6 +152,9 @@ describe("native document revisions", () => {
     expect((await send("GET", p + "/frames/0?v=" + current.at)).status).toBe(404);
     expect((await send("PUT", frame(1, current.revision!), png(20, 15))).status).toBe(200);
     expect((await send("GET", p + "/frames/1")).status).toBe(404);
+    expect((await send("GET", p + "/frames/1?selected=1")).status).toBe(404);
+    expect((await send("GET", p + "/frames/1?selected=1&v=" + current.at)).status).toBe(200);
+    expect((await send("GET", p + "/frames/0?selected=1&v=" + current.at)).status).toBe(404);
     expect((await send("PUT", frame(0, rev), png(8, 15))).status).toBe(409);
     expect((await send("PUT", frame(0, current.revision!), png(40, 15))).status).toBe(200);
     expect((await render(at)).status).toBe(409);

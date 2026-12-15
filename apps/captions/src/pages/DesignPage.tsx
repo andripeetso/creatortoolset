@@ -51,6 +51,7 @@ import { lookOf, styled, unlinked, withLook, type Look } from "@/lib/design/styl
 import { PictureObjectUrls, referencedPictures } from "@/lib/design/object-urls";
 import { DesignStylesContext } from "@/components/design/StylesSection";
 import { DesignGate } from "@/pages/NativeDesignPage";
+import { designerForChat } from "@/lib/native-designer";
 
 /**
  * The designer (/design/:id): one canvas a design, with its frames lying where the person put them (a carousel's
@@ -350,6 +351,7 @@ function DesignPage({ id, focus, onDone }: { id: string; focus?: DesignFocus; on
   const framedAt = framedIds.map((id) => pages.findIndex((p) => p.id === id));
   /** The frames, without the pictures lying loose beside them: what is saved as PNGs, and what the limit counts. */
   const frameCount = pages.filter((p) => !p.loose).length;
+  const exportAt = (framedAt.length ? framedAt : picked.length ? [k] : [...pages.keys()]).filter((n) => !pages[n]?.loose);
 
   // every picture and drawing the pages show, loaded once each
   useEffect(() => {
@@ -462,11 +464,19 @@ function DesignPage({ id, focus, onDone }: { id: string; focus?: DesignFocus; on
     if (locked) return;
     unsaved.current = hist.now.pages;
     setSaved("unsaved");
-    const t = setTimeout(() => send(hist.now.pages), 700);
+    const t = setTimeout(() => { if (unsaved.current === hist.now.pages) send(hist.now.pages); }, 700);
     return () => clearTimeout(t);
     // the pages alone: the design's other fields change when it is saved, and saving must not save again
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hist?.now]);
+  useEffect(() => {
+    if (locked) return;
+    return designerForChat(id, async () => {
+      if (unsaved.current) send(unsaved.current);
+      await saving.current;
+      return !unsaved.current;
+    });
+  }, [id, locked, send]);
   // Leaving sends what that moment had not sent yet. Another page of the app: a save after the ones under way (the
   // app goes on running, so it finishes), and one refused because the design changed somewhere else in that moment is
   // made again on top of that change. The window closing: a save the browser carries on with after the page is gone,
@@ -1732,9 +1742,9 @@ function DesignPage({ id, focus, onDone }: { id: string; focus?: DesignFocus; on
           <Redo2 className="h-4 w-4" />
         </Button>
         </>}
-        <Button size="sm" disabled={!frameCount} onClick={() => void exportPngs()}>
+        <Button size="sm" disabled={!exportAt.length} onClick={() => void exportPngs(exportAt)}>
           <Download className="h-4 w-4" />
-          {frameCount === 1 ? "Export PNG" : `Export ${frameCount} PNGs`}
+          {exportAt.length === 1 ? "Export PNG" : `Export ${exportAt.length} PNGs`}
         </Button>
         {onDone && (
           <Button size="sm" variant="secondary" disabled={finishing} onClick={() => void finish()}>

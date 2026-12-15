@@ -2,7 +2,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
-import { completeFrame, designerSlides, mp4Length } from "./lib/designer-document";
+import { completeFrame, designerDocument, mp4Length } from "./lib/designer-document";
+import { changedItems, editHistory, editNote, nativeItems, pageItems } from "./lib/designer-edits";
+import { mayUse, type SessionUser } from "./users";
 import { DESIGN_SOURCES, DESIGN_VIEWING, inDesignWorkspace, LOOK_LISTED } from "./lib/design-guidance";
 import { sendFile } from "./lib/send-file";
 import { designName, framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
@@ -1437,6 +1439,38 @@ const KEPT_BY_DESIGNER = "This design is edited in the Designer of the Creator T
 // against `since` and the write after it are never split by another write
 const designTurn = (c: Context) => <T>(run: () => Promise<T>) => inTurn(`design:${c.req.param("id")}`, run);
 
+const editsOf = (d: Design) => path.join(picturesOf(d.owner, d.id), "edits");
+
+/** Write the edit log under the same design lock and commit timestamp as the document.
+ * An assistant handoff, a conversion and a preview upload never enter this path. */
+async function saveManual(previous: Design, d: Design, changes: ReturnType<typeof changedItems>, by?: { by: string; n?: number }) {
+  if (previous.name !== d.name) changes.push({ id: d.id, type: "design", before: { name: previous.name }, after: { name: d.name } });
+  if (!changes.length) return save(d, by);
+  const file = path.join(editsOf(d), d.updatedAt + ".json");
+  await whole(file, JSON.stringify(changes));
+  try {
+    return await save(d, by);
+  } catch (error) {
+    await rm(file, { force: true });
+    throw error;
+  }
+}
+
+designsApp.get("/:id/edits", (c) => answer(c, () => designTurn(c)(async () => {
+  const d = await mine(c);
+  return editHistory(editsOf(d), d.updatedAt, Number(c.req.query("after") ?? 0), Number(c.req.query("before") ?? Infinity));
+})));
+
+export async function designerNote(user: SessionUser, workspace: string | undefined, page: string, since: number) {
+  const id = /^\/design\/([^/?#]+)(?:[?#]|$)/.exec(page)?.[1];
+  if (!id || !UUID.test(id) || !mayUse(user, "design")) return;
+  return inTurn(`design:${id}`, async () => {
+    const d = await read(user.username, id);
+    if (!d || (d.project && d.project !== workspace)) return;
+    return editNote(d, await editHistory(editsOf(d), d.updatedAt, since), since);
+  });
+}
+
 designsApp.put("/:id", (c) =>
   answer(c, async () => {
     // the body first: a slow sender never holds the other writes to the design
@@ -1444,7 +1478,7 @@ designsApp.put("/:id", (c) =>
     return designTurn(c)(async () => {
       const d = await mine(c);
       const name = typeof b.name === "string" ? designName(b.name) || d.name : d.name;
-      if (!Array.isArray(b.pages)) return save({ ...d, name, updatedAt: stamp(d) });
+      if (!Array.isArray(b.pages)) return saveManual(d, { ...d, name, updatedAt: stamp(d) }, []);
       if (d.native) throw new DesignError(KEPT_BY_DESIGNER, 409);
       // `since`: the design's last change this window knows of. One made after it (an AI's frames, written while this
       // save was on its way) would be written over by frames that never saw it: the window puts its own changes onto
@@ -1471,7 +1505,8 @@ designsApp.put("/:id", (c) =>
       // could be kept is not, and nothing is saved over what is there
       if (!pages.length && !(Array.isArray(b.pages) && !b.pages.length)) throw new DesignError("None of the frames sent could be kept");
       const changed: string[] = [];
-      const saved = await save(await settle({ ...withStyles(d, styles), name, pages, updatedAt: stamp(d), writerFrom: by && d.writer === by ? d.writerFrom : d.updatedAt }, d.pages, checked.notes, false, changed), by ? { by, n } : undefined);
+      const next = await settle({ ...withStyles(d, styles), name, pages, updatedAt: stamp(d), writerFrom: by && d.writer === by ? d.writerFrom : d.updatedAt }, d.pages, checked.notes, false, changed);
+      const saved = await saveManual(d, next, changedItems(pageItems(d), pageItems(next)), by ? { by, n } : undefined);
       // what the check left out (past a limit, a picture the design does not have) is said, never dropped in silence
       // `changes`: what the save changed of what was sent that loses nothing (a second main given a key of its own)
       return { ...saved, ...(checked.notes.length ? { notes: checked.notes } : {}), ...(changed.length ? { changes: changed } : {}) };
@@ -2005,6 +2040,7 @@ designsApp.get("/:id/renders/:name", async (c) => {
 // still read from the original folder. Only a complete set for the requested save is served.
 const nativeDir = (d: Design) => path.join(picturesOf(d.owner, d.id), "native", d.native?.revision ?? "");
 const nativeDoc = (d: Design) => path.join(nativeDir(d), "document.figcraft");
+const nativeNodes = (d: Design) => path.join(nativeDir(d), "nodes.json");
 const nativeFrame = (d: Design, n: number) => path.join(nativeDir(d), `frame-${n}.png`);
 const nativeVideo = (d: Design, n: number) => path.join(nativeDir(d), `frame-${n}.mp4`);
 
@@ -2032,7 +2068,7 @@ designsApp.put("/:id/native", (c) =>
     if (bytes.length > DESIGN_LIMITS.nativeBytes) throw new DesignError(`A design's document can be up to ${DESIGN_LIMITS.nativeBytes / 1_000_000} MB`);
     const query = c.req.query();
     const page = query.page === undefined ? undefined : Number(query.page);
-    const frames = await designerSlides(bytes, page).catch(() => {
+    const { frames, nodes } = await designerDocument(bytes, page).catch(() => {
       throw new DesignError("The Designer document is incomplete or damaged. Export it again and retry.");
     });
     const revision = query.revision ?? randomUUID();
@@ -2066,6 +2102,9 @@ designsApp.put("/:id/native", (c) =>
         native: { revision, at, size: bytes.length, page, frames }, updatedAt: at };
       try {
         await whole(nativeDoc(next), bytes);
+        // Keep just the last scene graph for comparison. Reopening an older design
+        // needs one read of its archive, subsequent edits never reread the videos.
+        await whole(nativeNodes(next), JSON.stringify(nodes));
         const piece = pieceOf(next);
         if (creating) await saveNew(next);
         else if (piece && query.workshopVersion !== undefined) {
@@ -2080,6 +2119,11 @@ designsApp.put("/:id/native", (c) =>
             if (query.workshopVersion !== version) throw new Changed(d);
             await save(next);
           });
+        } else if (d.native && query.revision === undefined) {
+          // Signed assistant uploads always supply their own retryable revision (picture-link).
+          const old = await readFile(nativeNodes(d), "utf8").catch(() => null);
+          const prior = old ? JSON.parse(old) as typeof nodes : (await designerDocument(await readFile(nativeDoc(d)))).nodes;
+          await saveManual(d, next, changedItems(nativeItems(prior), nativeItems(nodes)));
         } else await save(next);
       } catch (e) {
         await rm(nativeDir(next), { recursive: true, force: true }).catch(() => {});
@@ -2167,7 +2211,10 @@ designsApp.get("/:id/native/frames/:n", (c) => designTurn(c)(async () => {
   const d = await read(c.get("user").username, c.req.param("id"));
   const n = Number(c.req.param("n"));
   if (c.req.query("v") && Number(c.req.query("v")) !== d?.native?.at) return c.json({ error: "The design changed. Try exporting again." }, 409);
-  const bytes = d?.native && framesReady(d.native) && Number.isInteger(n) && d.native.frames[n] ? await readFile(nativeFrame(d, n)).catch(() => null) : null;
+  // Only an explicit export of a specific save may read an individual finished
+  // slide early. Galleries still switch to the complete set together.
+  const selected = c.req.query("selected") === "1" && Number(c.req.query("v")) === d?.native?.at;
+  const bytes = d?.native && Number.isInteger(n) && d.native.frames[n]?.w && (selected || framesReady(d.native)) ? await readFile(nativeFrame(d, n)).catch(() => null) : null;
   return bytes ? c.body(new Uint8Array(bytes), 200, { "Content-Type": "image/png", "Cache-Control": "private, no-cache" }) : c.json({ error: "The pictures are not ready yet" }, 404);
 }));
 

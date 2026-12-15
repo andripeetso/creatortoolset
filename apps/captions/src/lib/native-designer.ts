@@ -20,12 +20,13 @@ export interface NativeDesignerStatus {
   dirty?: boolean;
   /** it draws a frame that moves as a video (an older Mac app exports pictures only) */
   videos?: boolean;
+  selectionExport?: boolean;
 }
 
 export type NativeDesignerEvent = { scope?: string } & (
   | { type: "theme"; designId: string; choice: ThemeChoice }
   | { type: "selection"; designId: string; ids: number[] }
-  | { type: "export"; designId: string; frames: number; videos: number }
+  | { type: "export"; designId: string; frames: number; videos: number; selected?: number[]; selectedVideos?: number }
   | { type: "dirty"; designId: string; dirty: boolean }
   | { type: "saved"; designId: string; frames: number; pending?: boolean; /** the save's Design.native.at */ at?: number }
   | { type: "save_error"; designId: string; error?: string; /** someone else saved the design since it was opened here */ changed?: boolean }
@@ -53,10 +54,10 @@ async function ask(message: string): Promise<Reply> {
 export async function nativeDesignerStatus(): Promise<NativeDesignerStatus> {
   const r = await ask("status");
   if (!r) return { available: false };
-  return { available: r.available === true, scoped: r.scoped === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true, videos: r.videos === true };
+  return { available: r.available === true, scoped: r.scoped === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true, videos: r.videos === true, selectionExport: r.selectionExport === true };
 }
 
-type SaveResult = { ok: true; at?: number; dirty?: boolean; pending?: boolean } | { ok: false; error: string; changed?: boolean };
+type SaveResult = { ok: true; at?: number; dirty?: boolean; pending?: boolean; selected?: number[] } | { ok: false; error: string; changed?: boolean };
 
 /** Even a delayed cleanup or viewport change belongs to exactly one opening of one document. */
 async function scoped(scope: string, action: string, expected?: number, discard?: boolean): Promise<SaveResult> {
@@ -65,7 +66,8 @@ async function scoped(scope: string, action: string, expected?: number, discard?
     return { ok: false, changed: r?.changed === true, error: typeof r?.error === "string" ? r.error :
       Number(r?.skipped) > 0 ? "Some slides could not be drawn. Try exporting again." : "The Designer did not finish. Open the design again." };
   }
-  return { ok: true, at: typeof r.at === "number" ? r.at : undefined, dirty: r.dirty === true, pending: r.pending === true };
+  return { ok: true, at: typeof r.at === "number" ? r.at : undefined, dirty: r.dirty === true, pending: r.pending === true,
+    selected: Array.isArray(r.selected) ? r.selected.filter(Number.isSafeInteger) : undefined };
 }
 
 export const openNativeDesigner = (scope: string, opts: { designId: string; rect: NativeViewport; fonts: string[]; script?: Pick<NativeScript, "steps" | "pictures"> }, source: number) =>
@@ -79,6 +81,24 @@ export const setNativeDesignerSystemTheme = (scope: string, system: boolean) => 
 
 export const saveNativeDesigner = (scope: string, frames: boolean | "over" | "original", expected?: number) =>
   scoped(scope, typeof frames === "string" ? "save-" + frames : frames ? "save" : "save-quick", expected);
+
+export const exportNativeDesigner = (scope: string) => scoped(scope, "export");
+
+// A message can arrive before the first dirty event, or while a large save is being deferred.
+// The Mac serializes this check with any save already in flight.
+let opened: { id: string; flush: () => Promise<boolean> } | undefined;
+export function designerForChat(id: string, flush: () => Promise<boolean>) {
+  opened = { id, flush };
+  return () => { if (opened?.flush === flush) opened = undefined; };
+}
+
+export const saveNativeForChat = (scope: string, quick: boolean) => scoped(scope, quick ? "save-message" : "save");
+
+export async function saveDesignerBeforeMessage(path: string): Promise<boolean> {
+  const here = opened;
+  if (!here || path.split("?")[0] !== "/design/" + here.id) return true;
+  return await here.flush().catch(() => false) && opened === here;
+}
 
 /** Each frame that moves, drawn as a video and sent beside its picture: after a full save, for an export. Slow (a minute of video takes minutes); "video" events say how far it is. */
 export const drawNativeDesignerVideos = (scope: string) => scoped(scope, "videos");

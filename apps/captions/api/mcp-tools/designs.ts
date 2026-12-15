@@ -9,6 +9,7 @@ import { inDesignWorkspace, LOOK_LISTED, NATIVE_VIEWING } from "../lib/design-gu
 import { resolveFontsDir } from "../export";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { pictureAt, pictureBody, pictureLink, shellQuoted } from "../picture-link";
+import type { editHistory } from "../lib/designer-edits";
 import { saveStyle } from "./editor-styles";
 import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, when } from "./types";
 
@@ -65,7 +66,7 @@ const DESIGNER_VIDEO = `Video: a video fills a layer as a picture does, so a fra
  */
 const DESIGNER_HOW = `This design is a document of the Designer, the design tool in the Creator Toolset Mac app. You change it yourself with the Designer's own engine: ct-designer, in the shell of the computer you run on (the Mac app puts it on your PATH; "command not found" means the Mac app there is older than the Designer: say that updating the app brings it, and stop).
 1. Get the document: run document.run in your working folder. Each download prints a new file path. Use that path as <file>.
-2. Read it: \`ct-designer info <file>\` lists its pages and frames with their ids. \`ct-designer export <file> --out <folder>\` draws every frame of the page as a PNG (--node <id>: one layer; --scale 2: twice the size). Look at them with your file-reading tool.
+2. Read it: \`ct-designer info <file>\` lists its pages and top-level objects with their ids. Use designer.frames for the individual slides inside sections. \`ct-designer export <file> --out <folder>\` draws the direct frames of the page as PNGs (--node <id>: one layer; --scale 2: twice the size). Look at them with your file-reading tool.
 3. Change it: \`ct-designer run script.json --in <file> --out <file> --in-place\` runs a JSON array of steps, each {"command", "params", "as"?}; {"$ref": "<an earlier step's as>"} in a later step's params is the id that step made, so one script builds a whole frame. Every menu item and tool of the Designer is a command: \`ct-designer commands | grep -i <word>\` finds them with their parameters (node.create, node.set, node.get, image.place for a picture file, frame.create, and the text., layout., effect., component. and style. families). Nothing is out of reach: auto layout, components and variants, masks, gradients, effects, vector shapes, styles and variables.
 4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. For system fonts export normally. ${NATIVE_VIEWING}
 5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below). Include workshop_version when given, then run the command it answers with.
@@ -125,8 +126,8 @@ export const designTools: ToolModule = {
     {
       name: "design_get",
       description:
-        "The Designer: the user's designs, each a canvas of frames (carousel slides, covers, thumbnails: pictures, and a frame can hold video too, a video behind its words or in a box, and be exported as one) made of layers they edit by hand. With no id it lists them. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture (strings, including numeric ids). Optional preview_width in pixels shows the saved frames at viewing size, e.g. 360 for a phone feed. outline: true gives ids, kinds, names and words only, no pictures (a big design); video: true says only how a frame holds video.",
-      inputSchema: { type: "object", properties: { id: str, look: str, picture_request: str, preview_width: { type: "integer", minimum: 1 }, frames: { type: "array", items: str }, outline: { type: "boolean" }, video: { type: "boolean" } } },
+        "The Designer: the user's designs, each a canvas of frames (carousel slides, covers, thumbnails: pictures, and a frame can hold video too, a video behind its words or in a box, and be exported as one) made of layers they edit by hand. With no id it lists them. Recent manual changes appear in manual_edits with before and after values. For older saves, pass manual_edits.more_before as edits_before. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture (strings, including numeric ids). Optional preview_width in pixels shows the saved frames at viewing size, e.g. 360 for a phone feed. outline: true gives ids, kinds, names and words only, no pictures (a big design); video: true says only how a frame holds video.",
+      inputSchema: { type: "object", properties: { id: str, look: str, edits_before: { type: "integer" }, picture_request: str, preview_width: { type: "integer", minimum: 1 }, frames: { type: "array", items: str }, outline: { type: "boolean" }, video: { type: "boolean" } } },
     },
     {
       name: "design_make",
@@ -174,6 +175,9 @@ export const designTools: ToolModule = {
       const asked = Array.isArray(a.frames) ? a.frames.map(String) : [];
       // one the Mac app's Designer keeps: its document is the design, and the AI works on that (DESIGNER_HOW)
       const kept = await ctx.json<Design>(at);
+      const before = typeof a.edits_before === "number" ? "?before=" + a.edits_before : "";
+      const edits = await ctx.json<Awaited<ReturnType<typeof editHistory>>>(at + "/edits" + before);
+      const manual = edits.saves.length ? { manual_edits: edits } : {};
       if (kept.native) {
         const link = pictureLink({ user: ctx.user.username, name: kept.name, design: kept.id, native: "doc", read: true, since: kept.native.at });
         // Each invocation gets its own folder, even if the same command is run again after editing.
@@ -187,6 +191,7 @@ export const designTools: ToolModule = {
           : { said: {}, images: [] };
         const styled = typeof source?.look === "object" ? source.look : null;
         return {
+          ...manual,
           id: kept.id,
           name: kept.name,
           link: `${ctx.origin}/design/${kept.id}`,
@@ -210,7 +215,7 @@ export const designTools: ToolModule = {
       }
       const read = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`);
       const look = typeof read.look === "object" ? read.look : null;
-      const snapshot = { id: read.id, name: read.name, saved_at: read.updatedAt, slides: read.slides, workshop_version: read.workshop_version };
+      const snapshot = { ...manual, id: read.id, name: read.name, saved_at: read.updatedAt, slides: read.slides, workshop_version: read.workshop_version };
       if (a.outline === true)
         return { ...snapshot, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
       const drawn = await seen(ctx, at, read.frames, read.updatedAt, asked, width);
@@ -223,6 +228,7 @@ export const designTools: ToolModule = {
       }
       return {
         ...read,
+        ...manual,
         saved_at: read.updatedAt,
         link: `${ctx.origin}/design/${read.id}`,
         // the look's pictures go as pictures, after the answer

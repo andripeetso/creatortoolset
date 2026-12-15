@@ -392,12 +392,15 @@ describe("the Designer's tools", () => {
       // the user saved in the Designer after the AI got the document: the AI's older copy never writes over that
       const stale = (await call<Kept>("design_get", { id: made.out.id })).out.designer.saved_at;
       await new Promise((r) => setTimeout(r, 5));
-      expect((await save(await doc("the user again"), "since=" + stale)).status).toBe(200);
+      expect((await save(await doc("the user again", [35]), "since=" + stale)).status).toBe(200);
+      expect((await call("design_get", { id: made.out.id })).out).toMatchObject({
+        manual_edits: { saves: [{ changes: [{ id: 2, before: { x: 0 }, after: { x: 35 } }] }] },
+      });
       const late = await shell((await call<{ run: string }>("design_file", { id: made.out.id, path: got, frames: [frame], name: "Do not rename", based_on: stale })).out.run, work);
       expect(late.code).not.toBe(0);
       expect((await call<{name:string}>("design_get", {id:made.out.id})).out.name).toBe("Tiny Acrobatics carousel");
       expect(late.said).toContain("design_get");
-      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("the user again"));
+      expect(Buffer.from(await (await fetch(`${at}/api/designs/${made.out.id}/native`, { headers: { authorization: anaKey } })).arrayBuffer())).toEqual(await doc("the user again", [35]));
 
       // a new design starts from a document too; another account's link reaches nothing of ana's
       const fresh = await call<{ id: string; name: string; run: string }>("design_file", { name: "Ramp week", path: got, frames: [frame] });

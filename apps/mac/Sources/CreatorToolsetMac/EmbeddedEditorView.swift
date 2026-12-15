@@ -44,6 +44,9 @@ struct EditorFrame: Equatable {
         let path: String
         let frames: Int
         let videos: Int
+        /// nil means nothing selected. An empty array means only loose layers were selected.
+        let selected: [Int]?
+        let selectedVideos: Int
     }
     var designerExport: DesignerExport?
     /// Milliseconds until it wants the next frame: 0 at once, -1 not before it wakes this app.
@@ -60,7 +63,8 @@ struct EditorFrame: Equatable {
         themeChoice = reply["themeChoice"] as? String
         if let summary = reply["designerExport"] as? [String: Any], let path = summary["path"] as? String,
            let frames = summary["frames"] as? Int, let videos = summary["videos"] as? Int {
-            designerExport = DesignerExport(path: path, frames: frames, videos: videos)
+            designerExport = DesignerExport(path: path, frames: frames, videos: videos,
+                                            selected: summary["selected"] as? [Int], selectedVideos: summary["selectedVideos"] as? Int ?? 0)
         }
         if let at = reply["ime"] as? [String: Any], let x = at["x"] as? Double, let y = at["y"] as? Double,
            let w = at["w"] as? Double, let h = at["h"] as? Double {
@@ -160,6 +164,7 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
     // MARK: Editor and Designer appearance
 
     var onThemeChoice: ((String) -> Void)?
+    var onDesignerExport: ((EditorFrame.DesignerExport) -> Void)?
     private var themeWatch: NSKeyValueObservation?
 
     /// Settings → Appearance sets theme-color, including when System changes. Send it with the
@@ -236,6 +241,7 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
         let reply = EditorFrame(embed.frame(editor).map { String(cString: $0) } ?? "")
         calling = false
         if let choice = reply.themeChoice { onThemeChoice?(choice) }
+        if let summary = reply.designerExport, summary != last.designerExport { onDesignerExport?(summary) }
         if reply.ime != last.ime { inputContext?.invalidateCharacterCoordinates() }
         last = reply
         showCursor()

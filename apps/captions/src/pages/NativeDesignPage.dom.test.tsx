@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Design } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
 import { downloadBlob } from "@/lib/download";
+import { saveDesignerBeforeMessage } from "@/lib/native-designer";
 import { ShareThemeProvider } from "@/components/ShareTheme";
 import { SHARE_THEME_KEY } from "@/lib/share-theme";
 import { ReplyText } from "@/components/ReplyText";
@@ -421,6 +422,63 @@ describe("where a design opens", () => {
       await press("Export 2 PNGs");
       expect(host!.textContent).toContain("could not be drawn");
       expect(get).not.toHaveBeenCalled();
+    } finally { get.mockRestore(); }
+  });
+
+  it("sends unsaved changes before chat without waiting for a dirty event or drawing previews", async () => {
+    macApp(true, true, (m) => m === "native-designer:status" ? { selectionExport: true } : undefined);
+    await show(kept);
+    await saveDesignerBeforeMessage("/design/another");
+    expect(asks).not.toContain("native-designer:save-message");
+    expect(await saveDesignerBeforeMessage("/design/" + kept.id + "?focus=3")).toBe(true);
+    expect(asks.at(-1)).toBe("native-designer:save-message");
+    expect(asks).not.toContain("native-designer:save");
+  });
+
+  it("exports a mixed selection in saved order while unrelated frames are still pending", async () => {
+    const mixed = { ...kept, native: { ...kept.native!, frames: [
+      { id: 10, name: "Other", w: 0, h: 0, ms: 500 },
+      { id: 11, name: "Still", w: 30, h: 40 },
+      { id: 12, name: "Movie", w: 30, h: 40, ms: 500, video: true as const },
+    ] } };
+    let selected: number[] | undefined = [12, 11];
+    macApp(true, true, (m) => m === "native-designer:status" ? { videos: true, selectionExport: true }
+      : m === "native-designer:export" ? { ok: true, at: 1700, selected } : undefined);
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));
+    vi.mocked(downloadBlob).mockClear();
+    try {
+      await show(mixed);
+      const summary = { type: "export", designId: mixed.id, scope: scoped[0]!.scope, frames: 3, videos: 2 };
+      await says({ ...summary, selected, selectedVideos: 1 });
+      await press("Export 1 PNG and 1 MP4");
+      expect(get.mock.calls.map(([url]) => url)).toEqual([
+        `/api/designs/${mixed.id}/native/frames/1?v=1700&selected=1`,
+        `/api/designs/${mixed.id}/native/frames/2/video?v=1700`,
+      ]);
+      expect(downloadBlob).toHaveBeenCalledWith("Tiny-Acrobatics-carousel.zip", expect.anything());
+      expect(asks).not.toContain("native-designer:videos");
+      await says({ ...summary, selected: [], selectedVideos: 0 });
+      await press("Select a frame");
+      expect(get).toHaveBeenCalledTimes(2);
+      await says(summary);
+      // The click landed before the next poll. The Mac's actual selection wins.
+      selected = [12];
+      await press("Export 1 PNG and 2 MP4s");
+      expect(get).toHaveBeenCalledTimes(3);
+      expect(downloadBlob).toHaveBeenLastCalledWith("Tiny-Acrobatics-carousel-03.mp4", expect.anything());
+    } finally { get.mockRestore(); }
+  });
+
+  it("uses picked frame IDs on an older Mac and leaves a marquee's loose backdrop out", async () => {
+    macApp(true);
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));
+    try {
+      await show({ ...kept, native: { ...kept.native!, frames: kept.native!.frames.map((f, n) => ({ ...f, id: n + 2 })) } });
+      await says({ type: "selection", designId: kept.id, scope: scoped[0]!.scope, ids: [3, 42] });
+      await press("Export PNG");
+      expect(get.mock.calls.map(([url]) => url)).toEqual([`/api/designs/${kept.id}/native/frames/1?v=1700`]);
+      await says({ type: "selection", designId: kept.id, scope: scoped[0]!.scope, ids: [] });
+      expect(host!.textContent).toContain("Export 2 PNGs");
     } finally { get.mockRestore(); }
   });
 

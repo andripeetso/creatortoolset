@@ -98,6 +98,10 @@ describe("designs: made from a carousel piece", () => {
     expect(body.pages).toHaveLength(1);
     expect(body.pages[0]).toMatchObject({ id: "p1", background: "#ffe08a" });
     expect(body.pages[0]!.layers).toMatchObject([{ id: "l1", type: "text", text: "My own new words", x: -20, size: 600 }, { type: "shape", fill: "#111111" }]);
+    const history = await call<{ saves: { changes: unknown[] }[] }>("GET", `/api/designs/${d.id}/edits`);
+    expect(history.body.saves[0]!.changes).toContainEqual(expect.objectContaining({
+      id: "p1/l1", before: expect.objectContaining({ x: first.layers[0]!.x }), after: expect.objectContaining({ x: -20, text: "My own new words" }),
+    }));
     // frames sent of which none can be kept save nothing over what is there
     expect((await call("PUT", `/api/designs/${d.id}`, { pages: ["not a frame", 7] })).body).toEqual({ error: "None of the frames sent could be kept" });
     // and a save that sends no list of frames changes none of them

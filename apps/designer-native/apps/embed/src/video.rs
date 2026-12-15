@@ -136,8 +136,10 @@ pub(super) fn slide(doc: &Document, layer: NodeId) -> Option<NodeId> {
 #[derive(Default)]
 pub struct ExportSummary {
     key: Option<(u64, NodeId, u64)>,
-    frames: usize,
+    frames: HashSet<NodeId>,
     moving: HashSet<NodeId>,
+    selection: Vec<NodeId>,
+    selected: Vec<NodeId>,
 }
 
 impl ExportSummary {
@@ -147,11 +149,12 @@ impl ExportSummary {
             if ds.interaction.is_some() {
                 return None;
             }
-            self.frames = 0;
+            self.frames.clear();
             self.moving.clear();
-            for &id in &ds.doc.node(ds.page)?.children {
+            self.selection.clear();
+            for id in ds.doc.top_frames(ds.page) {
                 if ds.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Frame)) {
-                    self.frames += 1;
+                    self.frames.insert(id);
                     let contents = Contents::of(&ds.doc, id);
                     if contents.animated || !contents.clips.is_empty() {
                         self.moving.insert(id);
@@ -166,7 +169,29 @@ impl ExportSummary {
     pub fn for_design(&mut self, ds: &DocState) -> Option<Value> {
         let path = ds.path.as_ref()?;
         self.refresh(ds)?;
-        Some(json!({"path": path, "frames": self.frames, "videos": self.moving.len()}))
+        let mut summary = json!({"path": path, "frames": self.frames.len(), "videos": self.moving.len()});
+        // Selection changes don't advance the document revision. A section contributes its
+        // slides, a layer its containing slide, and a loose backdrop nothing (even on its own).
+        if !ds.selection.is_empty() && self.selection != ds.selection {
+            self.selection.clone_from(&ds.selection);
+            let selected = &mut self.selected;
+            selected.clear();
+            for &id in &ds.selection {
+                if ds.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
+                    selected.extend(ds.doc.frames_in(id));
+                } else if let Some(frame) = ds.doc.top_level_frame(id) {
+                    selected.push(frame);
+                }
+            }
+            selected.retain(|id| self.frames.contains(id));
+            selected.sort_unstable();
+            selected.dedup();
+        }
+        if !ds.selection.is_empty() {
+            summary["selectedVideos"] = json!(self.selected.iter().filter(|id| self.moving.contains(id)).count());
+            summary["selected"] = json!(self.selected);
+        }
+        Some(summary)
     }
 
     /// Only offer a single MP4 when the whole selection belongs to one moving slide.
@@ -537,7 +562,15 @@ fn video_command(args: &[OsString]) -> Result<Value, String> {
     figcraft_text::scan_system_fonts_on_demand();
     let (doc, _) = load(&file.to_string_lossy()).map_err(|e| e.to_string())?;
     let Some(frame) = flags.get("frame").and_then(|values| values.last()) else {
-        let layers = doc.pages.iter().filter_map(|page| doc.node(*page)).flat_map(|page| &page.children);
+        // A section is a board for arranging slides, never one movie of the entire board.
+        let layers = doc
+            .pages
+            .iter()
+            .copied()
+            .flat_map(|page| std::iter::once(page).chain(doc.sections_in(page)))
+            .filter_map(|id| doc.node(id))
+            .flat_map(|parent| &parent.children)
+            .filter(|id| !doc.node(**id).is_some_and(|node| matches!(node.kind, NodeKind::Section { .. })));
         let moving = layers.filter_map(|id| {
             let Length { ms, fps } = length(&doc, *id)?;
             Some(json!({"id": id.0, "name": doc.node(*id)?.name, "ms": ms, "fps": fps}))
@@ -627,6 +660,30 @@ mod tests {
     }
 
     #[test]
+    fn export_tracks_the_selection_through_sections_and_ignores_loose_backdrops() {
+        let (mut session, video, backdrop) = design();
+        session.ds_mut().unwrap().path = Some("slides.figcraft".into());
+        let mut frame = |x| session.execute("node.create", &json!({"type":"frame","width":32,"height":32,"x":x,"y":0})).unwrap()["id"].clone();
+        let (movie, still, _other) = (frame(0), frame(50), frame(150));
+        session.execute("node.reparent", &json!({"ids":[video],"parent":movie})).unwrap();
+        let row = session.execute("object.wrapInSection", &json!({"ids":[movie,still]})).unwrap()["id"].clone();
+        session.execute("object.wrapInSection", &json!({"ids":[row]})).unwrap();
+        let mut summary = super::ExportSummary::default();
+        let mut pick = |ids| {
+            session.execute("select.set", &json!({"ids":ids})).unwrap();
+            summary.for_design(session.ds().unwrap()).unwrap()
+        };
+        let selected = pick(json!([row, backdrop]));
+        assert_eq!(selected["frames"], 3);
+        assert_eq!(selected["selected"], json!([movie, still]));
+        assert_eq!(selected["selectedVideos"], 1);
+        assert_eq!(pick(json!([video]))["selected"], json!([movie]));
+        assert_eq!(pick(json!([still]))["selectedVideos"], 0);
+        assert_eq!(pick(json!([backdrop]))["selected"], json!([]));
+        assert!(pick(json!([])).get("selected").is_none());
+    }
+
+    #[test]
     fn a_click_to_play_video_inside_a_slide_is_offered_and_exported_as_a_movie() {
         let (mut session, video, _) = design();
         let slide = session.execute("node.create", &json!({"type":"frame","width":32,"height":32,"x":0,"y":0})).unwrap();
@@ -637,7 +694,8 @@ mod tests {
         assert_eq!(counts(&mut summary, &session)["videos"], 0, "the loose clip is outside the slide");
         session.execute("node.reparent", &json!({"ids":[video], "parent":frame})).unwrap();
         session.execute("proto.videoPlayback", &json!({"ids":[video], "autoplay":false})).unwrap();
-        assert_eq!(counts(&mut summary, &session), json!({"path":"slides.figcraft","frames":1,"videos":1}));
+        let count = counts(&mut summary, &session);
+        assert_eq!((count["frames"].as_u64(), count["videos"].as_u64()), (Some(1), Some(1)));
         let doc = session.doc().unwrap();
         let (bytes, info) = mp4(doc, frame, &|_, _| true).unwrap();
         assert_eq!(info["ms"], 300);

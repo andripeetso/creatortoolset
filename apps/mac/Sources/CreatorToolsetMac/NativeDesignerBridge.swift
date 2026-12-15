@@ -25,6 +25,8 @@ enum NativeDesignerAsk {
     /// `frames`: each frame is also drawn and sent as a picture (slower: when the page leaves, and before an export).
     /// `over`: also over a document saved on the server by someone else since this one was opened ("Keep mine").
     case save(frames: Bool, over: Bool)
+    case saveMessage
+    case export
     /// Keep a recovered working copy over the original pages the person just reviewed.
     case saveOriginal
     /// Takes the server's document in place of the one open here, whose unsaved changes go.
@@ -78,6 +80,8 @@ func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
     case "native-designer:status": return .status
     case "native-designer:save": return .save(frames: true, over: false)
     case "native-designer:save-quick": return .save(frames: false, over: false)
+    case "native-designer:save-message": return .saveMessage
+    case "native-designer:export": return .export
     case "native-designer:save-over": return .save(frames: true, over: true)
     case "native-designer:save-original": return .saveOriginal
     case "native-designer:reload": return .reload
@@ -160,6 +164,7 @@ final class NativeDesignerBridge {
     private var sourceAt: Double?
     private var needsPictures = false
     private var needsRevision = false
+    private var savedFrameCount = 0
     private var selection: [Int]?
     private var exportSummary: EditorFrame.DesignerExport?
 
@@ -312,6 +317,23 @@ final class NativeDesignerBridge {
             guard over else { return await saveNow(frames: frames, currentPage: frames) }
             guard let expected, expected > 0 else { return ["ok": false, "changed": true, "error": "Check the other version first."] }
             return await saveNow(frames: frames, replacing: (at: expected, source: nil))
+        case .saveMessage:
+            return await saveNow(frames: false, forceSend: true)
+        case .export:
+            // The last painted selection at click time can be newer than the page's last poll.
+            guard let scope, let summary = view?.designerExport, summary.path == activeDoc?.path else { return invalid }
+            if summary.selected?.isEmpty == true { return ["ok": false, "error": "Select a frame to export."] }
+            let only = summary.selected.map { Set($0) }
+            // Older saves indexed only direct children of the page, missing frames in sections.
+            if summary.frames != savedFrameCount { needsRevision = true }
+            let run = videoRun
+            var result = await saveNow(frames: true, currentPage: true, only: only)
+            guard result["ok"] as? Bool == true else { return result }
+            guard scope == activeScope, run == videoRun else { return invalid }
+            let drawn = await drawVideos(only: only)
+            guard drawn["ok"] as? Bool == true else { return drawn }
+            if let ids = summary.selected { result["selected"] = ids }
+            return result
         case .saveOriginal:
             guard let expected, expected > 0, (activeAt ?? 0) == 0 else {
                 return ["ok": false, "changed": true, "error": "Check the original design first."]
@@ -329,7 +351,7 @@ final class NativeDesignerBridge {
     }
 
     func statusReply() -> [String: Any] {
-        ["scoped": true, "videos": true, "available": FilmcraftEmbed.designer != nil, "running": isRunning, "open": activeDesignId != nil,
+        ["scoped": true, "videos": true, "selectionExport": true, "available": FilmcraftEmbed.designer != nil, "running": isRunning, "open": activeDesignId != nil,
          "designId": activeDesignId as Any? ?? NSNull(), "dirty": isDirty]
     }
 
@@ -357,6 +379,7 @@ final class NativeDesignerBridge {
             throw error
         }
         view = made
+        made.onDesignerExport = { [weak self] summary in self?.showExport(summary) }
         made.onThemeChoice = { [weak self] choice in
             guard let self, let id = self.activeDesignId, self.webView?.editorView === self.view else { return }
             self.emit(["type": "theme", "designId": id, "choice": choice])
@@ -504,6 +527,7 @@ final class NativeDesignerBridge {
             sentModified = left != nil ? left?.sent.map { Date(timeIntervalSince1970: $0.modified) } : (kept == nil ? nil : Self.modified(doc))
             sourceAt = left == nil ? original : left?.sent?.source
             let frames = (info["native"] as? [String: Any])?["frames"] as? [[String: Any]] ?? []
+            savedFrameCount = frames.count
             // Old saves may have stale or missing previews, even when the stored frame list looks complete.
             needsRevision = kept != nil && (info["native"] as? [String: Any])?["revision"] == nil
             needsPictures = kept == nil || needsRevision || frames.contains { ($0["w"] as? Int ?? 0) == 0 }
@@ -547,7 +571,8 @@ final class NativeDesignerBridge {
         return bytes <= 5_000_000 || sinceLast >= 60
     }
 
-    private func saveNow(frames: Bool, currentPage: Bool = false, replacing: (at: Double, source: Double?)? = nil) async -> [String: Any] {
+    private func saveNow(frames: Bool, currentPage: Bool = false, replacing: (at: Double, source: Double?)? = nil,
+                         only: Set<Int>? = nil, forceSend: Bool = false) async -> [String: Any] {
         guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
             return ["ok": false, "error": "No design is open in the Designer."]
         }
@@ -577,7 +602,7 @@ final class NativeDesignerBridge {
                 return ["ok": true, "at": activeAt ?? 0]
             }
             let size = (try? doc.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            guard frames || Self.sendsNow(bytes: size, sinceLast: Date().timeIntervalSince(lastSend), lastFailed: lastSendFailed) else {
+            guard frames || forceSend || Self.sendsNow(bytes: size, sinceLast: Date().timeIntervalSince(lastSend), lastFailed: lastSendFailed) else {
                 await pollOnce(tell: true)
                 return ["ok": true, "sent": false]
             }
@@ -617,14 +642,17 @@ final class NativeDesignerBridge {
                 throw NativeEditorRPCError.remoteError("Update this server to save Designer pictures.")
             }
             needsRevision = false
+            savedFrameCount = slides.count
             needsPictures = slides.contains { ($0["w"] as? Int ?? 0) == 0 }
             if frames && needsPictures {
                 let folder = doc.deletingLastPathComponent().appendingPathComponent("frames")
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 defer { try? FileManager.default.removeItem(at: folder) }
                 // A frame that moves says so with its picture. A Designer that cannot tell still saves the pictures.
-                let moves = (try? await moving(doc, ids: slides.compactMap { $0["id"] as? Int })) ?? [:]
-                for (n, slide) in slides.enumerated() where (slide["w"] as? Int ?? 0) == 0 {
+                let missing = slides.enumerated().filter { ($0.element["w"] as? Int ?? 0) == 0 }
+                let wanted = missing.filter { item in only.map { $0.contains(item.element["id"] as? Int ?? -1) } ?? true }
+                let moves = (try? await moving(doc, ids: wanted.compactMap { $0.element["id"] as? Int })) ?? [:]
+                for (n, slide) in wanted {
                     guard let id = slide["id"] as? Int else { throw NativeEditorRPCError.remoteError("Reopen the document to update its slides.") }
                     let file = folder.appendingPathComponent("\(revision)-\(n).png")
                     _ = try await onDesign("file.export", ["ids": [id], "format": "png", "path": file.path], timeout: 120)
@@ -636,7 +664,7 @@ final class NativeDesignerBridge {
                     let ms = moves[id].map { "&ms=\($0)" } ?? ""
                     _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(n)?revision=\(revision)\(ms)", png)
                 }
-                needsPictures = false
+                needsPictures = wanted.count < missing.count
             }
             emit(["type": "saved", "designId": designId, "frames": slides.count, "pending": needsPictures, "at": activeAt ?? 0])
             await pollOnce(tell: true)
@@ -659,6 +687,7 @@ final class NativeDesignerBridge {
     /// Which of these frames of the saved working copy move (a video fills a layer, or it has keyframes), and how
     /// many milliseconds each plays.
     private func moving(_ doc: URL, ids: [Int]) async throws -> [Int: Int] {
+        if ids.isEmpty { return [:] }
         let answer = try await rpc("designer.moving", ["document": doc.path, "ids": ids], timeout: 120) as? [String: Any]
         guard let frames = answer?["frames"] as? [[String: Any]] else { throw NativeEditorRPCError.invalidResponse("No frame list") }
         return Self.lengths(frames)
@@ -674,15 +703,15 @@ final class NativeDesignerBridge {
     }
 
     /// The frames of the server's save with no video there yet: the Designer is asked about these alone.
-    nonisolated static func withoutVideo(_ slides: [[String: Any]]) -> [Int] {
-        slides.filter { $0["video"] as? Bool != true }.compactMap { $0["id"] as? Int }
+    nonisolated static func withoutVideo(_ slides: [[String: Any]], only: Set<Int>? = nil) -> [Int] {
+        slides.filter { $0["video"] as? Bool != true }.compactMap { $0["id"] as? Int }.filter { only?.contains($0) ?? true }
     }
 
     /// Each frame that moves, drawn as an MP4 and sent beside its picture, for the save the server has. The Designer
     /// reads the working copy once and draws them one after another on a thread of its own (a minute of video takes
     /// minutes); it is asked how far it is, so the page can say. The person may keep the window, but an edit ends it:
     /// the videos would be of an older design.
-    private func drawVideos() async -> [String: Any] {
+    private func drawVideos(only: Set<Int>? = nil) async -> [String: Any] {
         guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
             return ["ok": false, "error": "No design is open in the Designer."]
         }
@@ -695,7 +724,7 @@ final class NativeDesignerBridge {
             guard let info = try JSONSerialization.jsonObject(with: bytes) as? [String: Any], let native = info["native"] as? [String: Any],
                   native["at"] as? Double == activeAt, let slides = native["frames"] as? [[String: Any]],
                   let revision = native["revision"] as? String, isValidDesignID(revision), !(try await hasEdits(doc)) else { throw SiteError.status(409) }
-            let ids = Self.withoutVideo(slides)
+            let ids = Self.withoutVideo(slides, only: only)
             guard !ids.isEmpty else { return ["ok": true, "videos": 0] }
             // a folder of this save's own: what an earlier export left of another save is never taken for this one
             let folder = doc.deletingLastPathComponent().appendingPathComponent("videos-\(revision)")
@@ -814,6 +843,7 @@ final class NativeDesignerBridge {
             isDirty = false
             selection = nil
             needsRevision = native["revision"] == nil
+            savedFrameCount = (native["frames"] as? [[String: Any]])?.count ?? 0
             needsPictures = needsRevision || ((native["frames"] as? [[String: Any]]) ?? []).contains { ($0["w"] as? Int ?? 0) == 0 }
             Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: at), in: folder)
             try? FileManager.default.removeItem(at: old)
@@ -947,10 +977,7 @@ final class NativeDesignerBridge {
            let info = try? await rpc("document.inspect", ["depth": 0, "fields": ["name"], "document": doc.path], timeout: 5) as? [String: Any] {
             guard activeDesignId == designId, activeDoc == doc else { return }
             // The working copy already knows about a clip while its saved preview is still a PNG.
-            if let summary = view?.designerExport, summary.path == doc.path, summary != exportSummary || tell {
-                exportSummary = summary
-                emit(["type": "export", "designId": designId, "frames": summary.frames, "videos": summary.videos])
-            }
+            if let summary = view?.designerExport { showExport(summary, tell: tell) }
             let picked = info["selection"] as? [Int] ?? []
             if picked != selection || tell {
                 selection = picked
@@ -964,6 +991,18 @@ final class NativeDesignerBridge {
         guard activeDesignId == designId, tell || dirty != isDirty else { return }
         isDirty = dirty
         emit(["type": "dirty", "designId": designId, "dirty": dirty])
+    }
+
+    /// Selection changes update the button on the next paint, even during a preview upload.
+    private func showExport(_ summary: EditorFrame.DesignerExport, tell: Bool = false) {
+        guard let id = activeDesignId, summary.path == activeDoc?.path, summary != exportSummary || tell else { return }
+        exportSummary = summary
+        var event: [String: Any] = ["type": "export", "designId": id, "frames": summary.frames, "videos": summary.videos]
+        if let ids = summary.selected {
+            event["selected"] = ids
+            event["selectedVideos"] = summary.selectedVideos
+        }
+        emit(event)
     }
 
     private func emit(_ detail: [String: Any]) {

@@ -12,7 +12,7 @@ import { everyLayer } from "@/lib/design/tree";
 import { getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
-import { closeNativeDesigner, designerFonts, drawNativeDesignerVideos, focusNativeDesigner, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
+import { closeNativeDesigner, designerFonts, designerForChat, drawNativeDesignerVideos, exportNativeDesigner, focusNativeDesigner, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, saveNativeForChat, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
 import type { NativeViewport } from "@/lib/native-editor";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
 import { zipStored } from "@/lib/story-split";
@@ -29,17 +29,21 @@ const frameUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/$
 const videoUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/${n}/video?v=${d.native?.at ?? 0}`;
 
 /** The frames as files, a PNG each and an MP4 for one whose video is drawn: one file, or a zip of them in their order. */
-async function downloadFrames(d: Design): Promise<void> {
-  if (!d.native || !framesReady(d.native)) throw new Error("The latest slides are still being drawn. Try exporting again.");
-  const frames = d.native.frames;
+async function downloadFrames(d: Design, only?: Set<number>, canRender = false): Promise<void> {
+  const frames = (d.native?.frames ?? []).flatMap((frame, n) =>
+    !only || (frame.id !== undefined && only.has(frame.id)) ? [{ frame, n }] : []);
+  if (only && frames.length !== only.size) throw new Error("The selected frames changed. Select them again.");
+  if (!d.native || frames.some(({ frame }) => !frame.w || !frame.h)) throw new Error("The latest slides are still being drawn. Try exporting again.");
+  if (canRender && frames.some(({ frame }) => frame.ms && !frame.video)) throw new Error("A video could not be drawn. Try exporting again.");
+  const early = only && !framesReady(d.native) ? "&selected=1" : "";
   const files: { name: string; data: Uint8Array }[] = [];
-  for (const [n, frame] of frames.entries()) {
-    const r = await fetch(frame.video ? videoUrl(d, n) : frameUrl(d, n));
+  for (const { n, frame } of frames) {
+    const r = await fetch(frame.video ? videoUrl(d, n) : frameUrl(d, n) + early);
     if (!r.ok) throw new Error(`Frame ${n + 1} has no ${frame.video ? "video" : "picture"} yet`);
     files.push({ name: `${fileName(d.name)}-${String(n + 1).padStart(2, "0")}.${frame.video ? "mp4" : "png"}`, data: new Uint8Array(await r.arrayBuffer()) });
   }
   if (!files.length) throw new Error("This design has no frames to export");
-  if (files.length === 1) downloadBlob(files[0]!.name, new Blob([files[0]!.data as BlobPart], { type: frames[0]!.video ? "video/mp4" : "image/png" }));
+  if (files.length === 1) downloadBlob(files[0]!.name, new Blob([files[0]!.data as BlobPart], { type: frames[0]!.frame.video ? "video/mp4" : "image/png" }));
   else downloadBlob(`${fileName(d.name)}.zip`, zipStored(files));
 }
 
@@ -50,8 +54,11 @@ function exportLabel(frames: number, videos = 0): string {
   if (!videos) return `Export ${some(frames, "PNG")}`;
   return videos >= frames ? `Export ${some(frames, "MP4")}` : `Export ${some(frames - videos, "PNG")} and ${some(videos, "MP4")}`;
 }
-/** Earlier Mac apps can download an existing movie but can only make pictures. */
-const moving = (native: DesignNative | undefined, canRender: boolean) => native?.frames.filter((f) => f.video || (canRender && f.ms)).length ?? 0;
+/** Keep the original slide numbers, even when a marquee picked loose canvas artwork too. */
+function pickedFrames(native: DesignNative | undefined, selection: number[]) {
+  const ids = new Set(selection);
+  return native?.frames.filter((f) => f.id !== undefined && ids.has(f.id)) ?? [];
+}
 
 /**
  * /design/:id decides where a design opens. In a Mac app that has the Designer, every design opens there: its engine
@@ -63,6 +70,7 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: () =
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [canRender, setCanRender] = useState(false);
+  const [selectionExport, setSelectionExport] = useState(false);
   const [where, setWhere] = useState<"asking" | "native" | "older" | "page">(() => (editable && hasNativeDesigner() ? "asking" : "page"));
   useEffect(() => {
     let gone = false;
@@ -73,6 +81,7 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: () =
     if (where === "asking") void nativeDesignerStatus().then((s) => {
       if (gone) return;
       setCanRender(!!s.videos);
+      setSelectionExport(!!s.selectionExport);
       setWhere(!s.available ? "page" : s.scoped ? "native" : "older");
     });
     return () => void (gone = true);
@@ -97,7 +106,7 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: () =
     );
   }
   if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page();
-  if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} canRender={canRender} focus={focus} onDone={onDone} onReload={setDesign} />;
+  if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} canRender={canRender} selectionExport={selectionExport} focus={focus} onDone={onDone} onReload={setDesign} />;
   return design.native ? <NativeFrames design={design} focus={focus} onDone={onDone} older={where === "older"} /> : page();
 }
 
@@ -138,9 +147,10 @@ function NativeFrames({ design, focus, onDone, older }: { design: Design; focus?
  * A design in the Mac app's Designer: the page is the bar over it, and leaves the rest of the window to the Designer.
  * A design made before the Designer had a document for it is rebuilt there from its frames the first time it opens.
  */
-function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }: {
+function NativeDesignPage({ design: first, canRender, selectionExport, focus, onDone, onReload }: {
   design: Design;
   canRender: boolean;
+  selectionExport: boolean;
   focus?: DesignFocus;
   onDone?: () => void;
   onReload: (latest: Design) => void;
@@ -157,7 +167,7 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
   const [script, setScript] = useState<NativeScript | null | undefined>(first.native ? null : undefined);
   const [saved, setSaved] = useState<"saved" | "unsaved" | "saving">("saved");
   const [exporting, setExporting] = useState(false);
-  const [liveExport, setLiveExport] = useState<{ frames: number; videos: number }>();
+  const [liveExport, setLiveExport] = useState<{ frames: number; videos: number; selected?: number[]; selectedVideos?: number }>();
   /** How far the videos of an export are, in words. */
   const [drawing, setDrawing] = useState<string | null>(null);
   /** Someone else saved this design since it was opened here (the assistant, another computer): the person picks. */
@@ -214,7 +224,7 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
     }
   }, [first.id]);
 
-  const save = useCallback(async (frames: boolean | "over"): Promise<number | undefined> => {
+  const save = useCallback(async (frames: boolean | "over" | "export" | "message") => {
     const key = scope.current;
     if (!key || saving.current || (otherAt !== undefined && frames !== "over")) return;
     saving.current = true;
@@ -222,7 +232,9 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
     if (frames !== false) setSaved("saving");
     try {
       const target = frames === "over" && !other?.native ? "original" : frames;
-      const r = await saveNativeDesigner(key, target, frames === "over" ? otherAt : undefined);
+      const r = target === "export" ? await exportNativeDesigner(key)
+        : target === "message" ? await saveNativeForChat(key, selectionExport)
+        : await saveNativeDesigner(key, target, frames === "over" ? otherAt : undefined);
       if (scope.current !== key) return;
       if (!r.ok) {
         setSaved("unsaved");
@@ -239,11 +251,11 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
         queuedName.current = null;
         await saveName(name, key);
       }
-      return r.at ?? knownAt.current;
+      return { at: r.at ?? knownAt.current, selected: r.selected };
     } finally {
       settled(key);
     }
-  }, [conflict, other, otherAt, saveName, settled]);
+  }, [conflict, other, otherAt, saveName, selectionExport, settled]);
 
   const refresh = useCallback(async (d: Design, discard: boolean) => {
     const key = scope.current;
@@ -270,6 +282,7 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
       setError(null);
       setDesign(d);
       setLiveExport(undefined);
+      setSelection([]);
       setPending(!framesReady(d.native));
     } finally {
       settled(key);
@@ -320,6 +333,7 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
     let sent = false;
     setPhase("opening");
     setLiveExport(undefined);
+    setSelection([]);
     void (async () => {
       await loadOwnFonts();
       if (scope.current !== key) return;
@@ -354,6 +368,15 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
   }, [first, retry, send, ready, script]);
 
   useSlotSync(slot, phase === "open", send);
+
+  useEffect(() => {
+    if (phase !== "open") return;
+    return designerForChat(first.id, async () => {
+      // The bridge queues this request behind a save that was already in flight.
+      if (saving.current) return (await saveNativeForChat(scope.current, selectionExport)).ok;
+      return !!(await save("message"));
+    });
+  }, [first.id, phase, save, selectionExport]);
 
   useEffect(() => {
     if (!focus || phase !== "open" || !first.native) return;
@@ -392,7 +415,7 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
     } else if (e.type === "selection") {
       setSelection(e.ids);
     } else if (e.type === "export" && e.scope === key) {
-      setLiveExport({ frames: e.frames, videos: e.videos });
+      setLiveExport(e);
     } else if (e.type === "saved") {
       if (e.at) knownAt.current = Math.max(knownAt.current, e.at);
       setPending(!!e.pending);
@@ -424,28 +447,32 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
     } else void saveName(name, scope.current);
   };
 
+  // Older Mac apps report raw node IDs. Match only frames, ignoring loose canvas artwork.
+  const selected = selectionExport ? liveExport?.selected : selection.length ? selection : undefined;
+  const fallback = selected && !selectionExport ? pickedFrames(design.native, selected) : undefined;
+  const frames = fallback?.length ?? selected?.length ?? liveExport?.frames ?? design.native?.frames.length ?? design.pages.filter((p) => !p.loose).length;
+  const videos = (selected ? liveExport?.selectedVideos : liveExport?.videos)
+    ?? (fallback ?? design.native?.frames ?? []).filter((f) => f.video || (canRender && f.ms)).length;
+
   const exportFrames = async () => {
     setExporting(true);
     try {
       // the pictures are drawn now, from the design as it is
       const key = scope.current;
-      const at = await save(true);
-      if (!at || key !== scope.current) return;
+      const result = await save(selectionExport ? "export" : true);
+      if (!result?.at || key !== scope.current) return;
       // a frame that moves is drawn as a video now: too slow for every save, so only an export waits for it
-      if (canRender) {
+      if (canRender && !selectionExport) {
         const drawn = await drawNativeDesignerVideos(key);
         if (key !== scope.current) return;
         if (!drawn.ok) throw new Error(drawn.error);
       }
       const latest = await getDesign(design.id);
       if (key !== scope.current) return;
-      if (latest.native?.at !== at) throw new Error("The design changed. Export again to get the new slides.");
-      // The button's estimate can be one poll behind a deletion. Only this save knows which slides moved.
-      if (canRender && latest.native.frames.some((f) => f.ms && !f.video)) {
-        throw new Error("A video could not be drawn. Try exporting again.");
-      }
+      if (latest.native?.at !== result.at) throw new Error("The design changed. Export again to get the new slides.");
       setDesign(latest);
-      await downloadFrames(latest);
+      const ids = selectionExport ? result.selected : selected && pickedFrames(latest.native, selected).map((f) => f.id!);
+      await downloadFrames(latest, ids && new Set(ids), canRender);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -454,8 +481,6 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
     }
   };
 
-  const frames = liveExport?.frames ?? design.native?.frames.length ?? design.pages.filter((p) => !p.loose).length;
-  const videos = liveExport?.videos ?? moving(design.native, canRender);
   return (
     <div className="flex h-screen flex-col">
       <AppBar tool="Designer" to="/design" trail={
@@ -490,9 +515,11 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
         <span className="text-xs text-zinc-500" aria-live="polite">
           {exporting && drawing ? drawing : renaming || saved === "saving" ? "Saving" : saved === "unsaved" ? "Not saved" : pending ? "Preparing previews…" : ""}
         </span>
-        <Button size="sm" disabled={phase !== "open" || busy || exporting || otherAt !== undefined || (!frames && saved === "saved")} onClick={() => void exportFrames()}>
+        <Button size="sm" disabled={phase !== "open" || busy || exporting || otherAt !== undefined || (!frames && (!!selected || saved === "saved"))}
+          title={selected ? frames ? "Export selected frames" : "Select a frame or clear the selection" : "Export all frames on this page"}
+          onClick={() => void exportFrames()}>
           <Download className="h-4 w-4" />
-          {exportLabel(frames, videos)}
+          {selected && !frames ? "Select a frame" : exportLabel(frames, videos)}
         </Button>
       </AppBar>
       <h3 className="sr-only" data-picked>
