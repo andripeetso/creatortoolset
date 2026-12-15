@@ -142,6 +142,7 @@ export function revisePrompt(
   const body = escapeUntrusted([reviseText(view, comments), ...(shown?.length ? ["", ...shown] : [])].join("\n"));
   return [
     `Revise ${variant} of "${name}" from its open Review comments, with the editor tools: read the cut with editor_view, and follow the 3-tier workflow — for Closed-First symbolic drafts or bespoke motion/hybrid revisions, regenerate with render_sandbox (stage_only: true to inspect frames and Audio QC, then file_to_review: true) or update the symbolic map with timeline_map_emit; on materialized cuts, prefer timeline_reframe, timeline_audio_mix, and timeline_arrange for framing, audio mix/ducking, or section reordering, and use editor_patch, sfx_add, or card_make for targeted surgical tweaks (the comment's time and clips are below). Look at the result with editor_look, then answer every comment with editor_answer (version, answers: [{id, reply, resolve}]): what you changed, or why not.`,
+    "Match each note to the intended occurrence in the current cut. Trace the problem to the source, the edit or the render. If a shared choice caused it, check the other affected uses. Keep the fix within the request, preserve intentional exceptions and verify the changed passage and its joins.",
     ...(opts?.hadAppliedEdits
       ? ["Reviewer timeline edits were already saved onto the draft: if you make no further editor_patch, you must call editor_render so those changes are rendered and filed in Review."]
       : []),
