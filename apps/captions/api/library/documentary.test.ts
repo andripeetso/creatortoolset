@@ -15,7 +15,8 @@ const { fileReport, compareUses, shots } = await import("../editor/film-credits"
 const { emptyTracks } = await import("../editor/timeline");
 const { rehearseOutputs } = await import("./output-rehearsal");
 const { sourceKey, linkOf } = await import("./source-jobs");
-const { scriptRevision } = await import("../mcp-tools/documentary-script");
+const { scriptRevision, scriptTool } = await import("../mcp-tools/documentary-script");
+const { revisionNotes, recurringActions } = await import("../editor/film-revisions");
 const d = libraryDb();
 const clip = (id: string, collectionId?: string) => {
   const key = recordVersion(d, {
@@ -87,6 +88,7 @@ it("keeps withdrawn footage and a wrong era out of selected material, records mi
     end: 5,
     inspected: [1, 4],
     evidence: "people on the wall",
+    must_show: ["crowd", "gate opens"], seen: ["Crowd"], recipe: "scene 4",
     edit: "edit",
   };
   expect(() => saveMoment(d, "l", "dev", "wall", "clip", { ...m, end: 3.3 })).toThrow(/short/);
@@ -113,6 +115,20 @@ it("counts crops in original seconds, detects ordered repeats despite an insert 
   expect(first.usage.map((x) => x.version)).not.toContain("unused");
   expect(first.history).toBe("unverified");
   expect(first.issues).toHaveLength(1);
+  const wall = first.usage.find(u => u.track === "V1" && u.rec === 0)!;
+  expect(wall).toMatchObject({
+    sourceKey: "game.mp4", rec: 0, recipe: "scene 4", line: "A crowd gathered",
+    frames: [{ local_s: 1, original_s: wall.from, timeline_s: 0 }], unconfirmed: ["gate opens"],
+  });
+  const shifted = { ...wall, at: 8, duration: 6, version: "other", action: " Crowded  wall " };
+  const replacement = { ...shifted, src: "replacement" };
+  const note = [{ id: "fix", t: 1.5 }];
+  expect(revisionNotes(note, [wall], [shifted])[0]?.layers[0]).toMatchObject({ match: "source", candidates: [{ check_at: 11 }] });
+  expect(revisionNotes(note, [wall], [replacement])[0]?.layers[0]).toMatchObject({ match: "beat", candidates: [{ at: 8 }] });
+  expect(revisionNotes([{ id: "end", t: 3 }], [wall], [])).toMatchObject([{ layers: [] }]);
+  expect(recurringActions([wall], [{ review: "cut", n: 2, usage: [replacement] }])).toMatchObject([
+    { action: "crowded wall", uses: [{ at: 0 }, { at: 8, review: "cut" }] },
+  ]);
   tl.tracks.A2.mute = true;
   tl.tracks.V1.items[0]!.src = "crop.mp4";
   tl.tracks.V1.items[0]!.len = 75;
@@ -121,6 +137,31 @@ it("counts crops in original seconds, detects ordered repeats despite an insert 
   expect(compareUses(next, [first.usage]).repeats[0]?.opening).toBe(true);
   expect(next.map((x) => x.version)).not.toContain("score.wav");
   expect(JSON.parse(String(d.prepare("SELECT data FROM filed_shots WHERE review='cut' AND n=1").get()?.data)).usage).toEqual(first.usage);
+});
+it("previews the cost risk of pronunciation changes and reuses the exact directed read", async () => {
+  const orders: unknown[] = [];
+  const ctx = {
+    sure: async () => {},
+    json: async (_: string, method: string, body: unknown) => {
+      expect(method).toBe("POST");
+      orders.push(body);
+      return { versionId: "voice1", voice: { id: "narrator" } };
+    },
+  } as unknown as Parameters<typeof scriptTool>[4];
+  const text = "Meet us at the quay.";
+  const ref = scriptRevision(text, "Understated");
+  const args = { revision: ref.revision, digest: ref.digest, voice: "narrator", stability: 0.5, part: 1, tts_text: "Meet us at the key." };
+  const tool = (action: string, patch = {}) => scriptTool(d, "l", "dev", { ...args, action, ...patch }, ctx);
+  await tool("script", { text, performance: ref.performance });
+  expect(await tool("take_plan")).toMatchObject({ text, status: "may_charge", tts_text: args.tts_text });
+  expect(orders).toHaveLength(0);
+  await tool("approve_script");
+  await tool("record");
+  await tool("record");
+  expect(await tool("take_plan")).toMatchObject({ status: "saved", existing: { version: "voice1", stability: 0.5 } });
+  expect(await tool("take_plan", { tts_text: text })).toMatchObject({ status: "may_charge" });
+  expect(await tool("read_script")).toMatchObject({ text });
+  expect(orders).toMatchObject([{ text, tts_text: args.tts_text, voice: "narrator" }]);
 });
 it("rehearses twice and reverses the catalog with a linked piece, a shared source and an unknown intact", () => {
   const id = clip("mirror.mp4"),

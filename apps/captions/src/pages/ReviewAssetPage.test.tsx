@@ -139,6 +139,14 @@ describe("a cut whose faces aren't blurred yet", () => {
     return host.textContent ?? "";
   };
 
+  it("keeps the previous draft distinct from a new video-only upload", async () => {
+    const text = await render({ ...view, asset: { ...view.asset, versions: [
+      { ...version, draft: { edit: "earlier", name: "v1" } }, { ...version, n: 2 },
+    ] } });
+    expect(text).toContain("Video only");
+    expect(host!.querySelector('a[href="/editor/earlier/v1"]')).toBeNull();
+  });
+
   it("warns on a share link that is already on, and leaves it on", async () => {
     const share = { token: "t1", enabled: true, download: true };
     await render({ ...view, asset: { ...view.asset, owner: "owner", share, versions: [{ ...version, notBlurred: true }] } });

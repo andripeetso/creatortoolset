@@ -331,6 +331,13 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
       return { error: !!r.isError, text, value: r.isError || !/^[[{]/.test(text) ? null : (JSON.parse(text) as Record<string, string>) };
     };
     const toolNames = (await rpc("tools/list")).result.tools!.map((t) => t.name);
+    expect(toolNames).toContain("voice_favorite");
+    const bookmark = { id: "v_stock", name: "Sam", notes: "Let the last word fall", stability: 0.35 };
+    expect((await tool("voice_favorite", { ...bookmark, favorite: true })).value).toMatchObject({ favorites: [bookmark] });
+    expect((await tool("voice_favorite", { ...bookmark, favorite: true, stability: 1.2 })).error).toBe(true);
+    expect((await tool("voice_list", { favorites: true })).value).toMatchObject({ favorites: [bookmark] });
+    expect((await read(call("jordan", "GET", "/api/editor/voice?favorites=1"))).body).toMatchObject({ favorites: [] });
+    expect((await tool("voice_favorite", { id: "v_stock", favorite: false })).value).toMatchObject({ favorites: [] });
     expect(toolNames).toContain("voice_list");
     expect(toolNames).toContain("voice_make");
     const listed = await tool("voice_list");

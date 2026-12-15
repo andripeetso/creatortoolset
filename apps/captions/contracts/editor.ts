@@ -742,7 +742,15 @@ export interface Voice {
 }
 
 /** The voices to choose from, the account's own first, and the id of the one used last (null: none yet). */
+export interface FavoriteVoice {
+  id: string;
+  name: string;
+  notes?: string;
+  stability?: number;
+}
+
 export interface VoicesView {
+  favorites?: FavoriteVoice[];
   notice?: string;
   voices: Voice[];
   last: string | null;

@@ -1,6 +1,6 @@
 import { libraryDb } from "../library/db";
 import { libraryWorkspace } from "../work/server-work";
-import { voicePlan } from "../../contracts/voice-direction";
+import { MAX_VOICE_CHARS, directionError, voicePlan } from "../../contracts/voice-direction";
 import type { DatabaseSync } from "node:sqlite";
 import { VOICE_MODEL } from "../editor/voice";
 import { hash, requireProject } from "../library/documentary";
@@ -24,7 +24,7 @@ interface Script {
   adjacent: number[];
   approved?: string;
   production?: string;
-  takes: Record<number, { key: string; version?: string; pending?: boolean; save?: string; voice?: string }>;
+  takes: Record<number, { key: string; version?: string; pending?: boolean; save?: string; voice?: string; stability?: number; tts_text?: string }>;
 }
 export function scriptRevision(text: string, performance: string, prior?: Script): Script {
   if (prior && text === prior.text && performance === prior.performance) return prior;
@@ -87,7 +87,7 @@ export async function scriptTool(d: DatabaseSync, lib: string, project: string, 
     persist();
     return prior;
   }
-  if (prior.approved !== prior.digest) throw new ToolError("This script is awaiting review");
+  if (a.action !== "take_plan" && prior.approved !== prior.digest) throw new ToolError("This script is awaiting review");
   if (a.action === "production") {
     await ctx.sure("Start full production of " + label + " with the approved recordings?");
     if (JSON.stringify(read()) !== JSON.stringify(prior)) throw new ToolError("Read the latest script before production");
@@ -99,32 +99,46 @@ export async function scriptTool(d: DatabaseSync, lib: string, project: string, 
   const n = Number(a.part),
     part = parts[n - 1];
   if (!part || !Number.isInteger(n) || typeof a.voice !== "string" || !a.voice.trim()) throw new ToolError("Choose a voice and numbered passage");
+  const pronunciation = typeof a.tts_text === "string" ? a.tts_text.trim() : "";
+  if (pronunciation.length > MAX_VOICE_CHARS) throw new ToolError("Shorten the pronunciation copy for this passage.");
+  const stability = a.stability as number | undefined;
+  const invalid = directionError({ stability });
+  if (invalid) throw new ToolError(invalid);
+  const settings = { voice: a.voice, stability, ...(pronunciation && pronunciation !== part.text ? { tts_text: pronunciation } : {}) };
   const request = {
     ...part,
     projectId: libraryWorkspace(lib) ?? undefined,
-    voice: a.voice,
-    stability: a.stability,
+    ...settings,
     timestamps: true,
     reuse: true,
   };
   const key = hash({ ...request, model: VOICE_MODEL }),
     old = prior.takes[n];
+  if (a.action === "take_plan") {
+    return {
+      part: n, ...request, model: VOICE_MODEL, characters: (settings.tts_text ?? part.text).length,
+      existing: old, recheck: [n - 1, n + 1].filter(i => parts[i - 1]),
+      status: old?.pending ? "pending" : old?.key === key && old.version && !a.retake ? "saved" : "may_charge",
+    };
+  }
   if (old?.pending && old.save) {
     const result = await ctx.json("/api/editor/voice/saved/" + encodeURIComponent(old.save));
     if (result.waiting) return result;
     const fresh = read();
     if (!result.versionId || fresh?.revision !== prior.revision || fresh.takes[n]?.key !== old.key) throw new ToolError("Check the saved recording");
     prior.takes = fresh.takes;
-    prior.takes[n] = { key: old.key, version: String(result.versionId) };
+    const { pending, save, ...receipt } = old;
+    prior.takes[n] = { ...receipt, version: String(result.versionId) };
     persist();
     if (old.key === key) return { ...result, reused: true };
   } else if (old?.pending) {
     throw new ToolError("Verify the previous voice job before ordering a pickup");
   }
   if (old?.key === key && old.version && !a.retake) return old;
-  await ctx.sure("Spend voice credits for passage " + n + " (" + part.text.length + " characters) of " + label + " with " + a.voice + "?");
+  await ctx.sure("Spend voice credits for passage " + n + " (" + (settings.tts_text ?? part.text).length + " characters) of " + label + " with " + a.voice + "?" +
+    (settings.tts_text ? "\nPronunciation copy\n" + settings.tts_text : ""));
   if (JSON.stringify(read()) !== JSON.stringify(prior)) throw new ToolError("Read the latest recording status");
-  prior.takes[n] = { key, pending: true };
+  prior.takes[n] = { key, ...settings, pending: true };
   persist();
   const result = await ctx.json("/api/editor/voice", "POST", { ...request, retake: a.retake === true });
   const fresh = read();
@@ -132,10 +146,11 @@ export async function scriptTool(d: DatabaseSync, lib: string, project: string, 
   prior.takes = fresh.takes;
   prior.takes[n] = {
     key,
+    ...settings,
     pending: !!result.waiting,
     version: result.versionId as string,
     save: result.save as string,
-    voice: (result.voice as Args | undefined)?.id as string,
+    voice: String((result.voice as Args | undefined)?.id ?? settings.voice),
   };
   persist();
   return { ...result, part: n, recheck: [n - 1, n, n + 1].filter((i) => !!parts[i - 1]) };

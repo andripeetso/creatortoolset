@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono, type Context } from "hono";
-import type { MadeVoice, Voice, VoicesView } from "../../contracts/editor";
+import type { FavoriteVoice, MadeVoice, Voice, VoicesView } from "../../contracts/editor";
 import { directionError, MAX_VOICE_CHARS, type VoiceDirection } from "../../contracts/voice-direction";
 import type { AuthVars } from "../auth";
 import { creditBack, creditOut, isOutOfCredits } from "../credits";
@@ -44,7 +44,7 @@ const OWN = new Set(["cloned", "generated", "professional"]);
 export class VoiceError extends Error {
   constructor(
     message: string,
-    readonly status: 400 | 402 | 404 | 409 | 502 = 400,
+    readonly status: 400 | 402 | 403 | 404 | 409 | 502 = 400,
   ) {
     super(message);
   }
@@ -370,10 +370,39 @@ const answer = async (c: C, run: () => Promise<object>) => {
   }
 };
 
+// Account bookmarks. Saving one never adds a provider subscription, picks a narrator or orders speech.
+voiceApp.post("/favorite", (c) =>
+  answer(c, async () => {
+    const user = c.get("user");
+    if (!mayChange(user, "editor")) throw new VoiceError("The Editor is read only", 403);
+    const b = await c.req.json().catch(() => null);
+    const id = typeof b?.id === "string" && b.id.trim();
+    if (!id || typeof b.favorite !== "boolean") throw new VoiceError("Choose a voice and whether to keep it in Favorites.");
+    const name = typeof b.name === "string" ? b.name.trim() : "";
+    if (b.favorite && !name) throw new VoiceError("Give the voice a name.");
+    if (b.stability !== undefined && b.stability !== null && directionError({ stability: b.stability }))
+      throw new VoiceError("Give stability between 0 and 1.");
+    return change(user.username, (f) => {
+      const saved = f.favoriteVoices ?? [];
+      const old = saved.find(v => v.id === id);
+      const notes = typeof b.notes === "string" ? b.notes.trim() : old?.notes;
+      const stability = b.stability === undefined ? old?.stability : b.stability;
+      const next: FavoriteVoice = { id, name, ...(notes ? { notes } : {}), ...(stability != null ? { stability } : {}) };
+      f.favoriteVoices = !b.favorite ? saved.filter(v => v.id !== id) :
+        old ? saved.map(v => v.id === id ? next : v) : [...saved, next];
+      return { favorites: f.favoriteVoices };
+    });
+  }),
+);
+
 voiceApp.get("/", (c) =>
   answer(c, async () => {
     const user = c.get("user");
     const last = lastVoice(user.username);
+    const favorites = read(user.username).favoriteVoices ?? [];
+    const bookmarks = favorites.map(({ id, name }) => ({ id, name, own: false, link: voiceLink(id) }));
+    if (c.req.query("favorites") === "1") return { voices: bookmarks, favorites, last };
+    const saved = favorites.length ? { favorites } : {};
     const search = c.req.query("search")?.trim() || undefined;
     const accent = c.req.query("accent")?.trim() || undefined;
     const gender = c.req.query("gender")?.trim() || undefined;
@@ -381,7 +410,7 @@ voiceApp.get("/", (c) =>
     const page = c.req.query("page");
     if (search || accent || gender || language || page !== undefined) {
       const result = await sharedVoicesOf(keyOf(user), { search, accent, gender, language, page: Number(page ?? 0) });
-      return { ...result, last, libraryUrl: VOICE_LIBRARY_URL } satisfies VoicesView;
+      return { ...result, ...saved, last, libraryUrl: VOICE_LIBRARY_URL } satisfies VoicesView;
     }
     let voices: Voice[] = [];
     try {
@@ -391,11 +420,14 @@ voiceApp.get("/", (c) =>
         const prior = await lookupVoiceById(key, last);
         if (prior) voices.push(prior);
       }
-      return { voices, last: voices.some((v) => v.id === last) ? last : null, libraryUrl: VOICE_LIBRARY_URL } satisfies VoicesView;
+      for (const v of bookmarks) if (!voices.some(x => x.id === v.id)) voices.push(v);
+      return { voices, ...saved, last: voices.some((v) => v.id === last) ? last : null, libraryUrl: VOICE_LIBRARY_URL } satisfies VoicesView;
     } catch (error) {
-      if (!(error instanceof VoiceError) || !last) throw error;
+      if (!(error instanceof VoiceError) || (!last && !bookmarks.length)) throw error;
       // A previously used voice can still recover saved takes while the provider is unavailable.
-      return { voices: [...voices, { id: last, name: "Last used voice", own: false, link: voiceLink(last) }], last, libraryUrl: VOICE_LIBRARY_URL, notice: error.message } satisfies VoicesView;
+      for (const v of bookmarks) if (!voices.some(x => x.id === v.id)) voices.push(v);
+      if (last && !voices.some(x => x.id === last)) voices.push({ id: last, name: "Last used voice", own: false, link: voiceLink(last) });
+      return { voices, ...saved, last, libraryUrl: VOICE_LIBRARY_URL, notice: error.message } satisfies VoicesView;
     }
   }),
 );

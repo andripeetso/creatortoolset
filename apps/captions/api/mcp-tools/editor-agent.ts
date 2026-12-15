@@ -669,6 +669,10 @@ export const editorAgentTools: ToolModule = {
           sources: { type: "object", description: "Optional source metadata overrides; workspace library sources referenced by clip src are auto-resolved" },
           markers: { type: "array", items: { type: "object" }, description: "Optional timeline markers" },
           timeline: { type: "object", description: "Optional full timeline object (alternative to top-level tracks/width/height/fps)" },
+          replacements: {
+            type: "array", description: "Instead of tracks, replace only the named clips, e.g. a placeholder with a custom render. rec is the timeline start frame, expected_src is the current source key, src the new Media Library version, in its source frame (default 0). Preserves duration, transforms and other tracks. Include linked audio separately if it should change.",
+            items: { type: "object", properties: { track: str, rec: { type: "integer" }, expected_src: str, src: str, in: { type: "integer", minimum: 0 } }, required: ["track", "rec", "expected_src", "src"] },
+          },
           render: renderOpt,
           stage: { type: "boolean", description: "Optional: false files directly to Review without critique staging; true stages through round-1 AI critique before filing" },
         },
@@ -1180,7 +1184,10 @@ export const editorAgentTools: ToolModule = {
       if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
       const rawTimeline = a.timeline && typeof a.timeline === "object" && !Array.isArray(a.timeline) ? (a.timeline as Args) : null;
       const tracks = a.tracks && typeof a.tracks === "object" && !Array.isArray(a.tracks) ? (a.tracks as Args) : rawTimeline?.tracks;
-      if (!tracks || typeof tracks !== "object" || Array.isArray(tracks)) {
+      const replacing = a.replacements !== undefined;
+      if (replacing && (a.tracks || a.timeline || a.sources || a.markers || a.width || a.height || a.fps || a.name))
+        throw new ToolError("Pass replacements separately from a new timeline.");
+      if (!replacing && (!tracks || typeof tracks !== "object" || Array.isArray(tracks))) {
         throw new ToolError("Give tracks (an object mapping V1..V9 / A1..A9 to clip lists) or timeline with tracks.");
       }
       const tlPayload: Args = {
@@ -1193,11 +1200,11 @@ export const editorAgentTools: ToolModule = {
         ...(Array.isArray(a.markers) ? { markers: a.markers } : {}),
         tracks,
       };
-      const beforeDraft = await ctx.json<Draft>(draftOf(path, draft));
+      const beforeDraft = await ctx.json<Draft & { rev?: number }>(draftOf(path, draft));
       const render = a.render !== false;
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/timeline`, "PUT", {
-        compose: true,
-        timeline: tlPayload,
+        ...(replacing ? { replacements: a.replacements } : { compose: true, timeline: tlPayload }),
+        baseRev: beforeDraft.rev,
         ...(!render ? { render: false } : {}),
         ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),
       });

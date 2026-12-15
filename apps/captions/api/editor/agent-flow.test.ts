@@ -160,6 +160,8 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     expect(filed.isError).toBe(false);
     const review = filed.parsed?.review as { assetId: string; n: number } | undefined;
     expect(review?.assetId).toBeTruthy();
+    const listed = await mcpCall("get_review", { link: review!.assetId, frames: 0 });
+    expect(listed.parsed?.versions).toMatchObject([{ production: { kind: "Map", edit: editId, variant: "v1" } }]);
 
     // 6. review_set_approval("rejected") automatically logs the rejection to pack/rejected.md
     const rej = await mcpCall("review_set_approval", { link: `/review/${review!.assetId}`, status: "rejected", words: "Too bright" });
@@ -220,6 +222,31 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     expect(wide.isError, wide.text).toBe(false);
     const view = await mcpCall("editor_view", { edit: String(wide.parsed?.id) });
     expect(view.text).toContain("1920×1080");
+    const edit = wide.parsed?.id;
+    const insertDraft = await mcpCall("timeline_compose", { edit, render: false, tracks: {
+      V1: [{ src: "v_flow", in: 0, rec: 0, len: 10, zoom: 1.2, keys: { pan: [[0, 0, "linear"], [6, 30, "linear"]] } }],
+      A2: [{ src: "v_flow", in: 2, rec: 1, len: 8 }],
+    } });
+    expect(insertDraft.isError, insertDraft.text).toBe(false);
+    const { readDraft } = await import("./store");
+    const before = readDraft(String(edit), "v1")!.timeline;
+    db.prepare("INSERT INTO assets (id, library_id, title, kind, roll, created_at, created_by) VALUES ('a_insert', ?, 'Custom insert', 'video', 'b', ?, 'alex')").run(libId!, now);
+    db.prepare(`INSERT INTO asset_versions (id, asset_id, n, sha256, source_key, source_path, state, probe, bytes, created_at, created_by)
+      SELECT 'v_insert', 'a_insert', 1, 'sha_insert', 'key_insert', ?, state, probe, bytes, created_at, created_by FROM asset_versions WHERE id='v_flow'`).run(goodMaster);
+    db.prepare("UPDATE assets SET current_version_id='v_insert' WHERE id='a_insert'").run();
+    const swap = (expected_src: string, start: number) => mcpCall("timeline_compose", {
+      edit, render: false, replacements: [{ track: "V1", rec: 0, expected_src, src: "v_insert", in: start }],
+    });
+    expect((await swap("stale", 3)).isError).toBe(true);
+    expect((await swap("v_flow", 31)).isError).toBe(true);
+    const changed = await swap("v_flow", 4);
+    expect(changed.isError, changed.text).toBe(false);
+    const timeline = readDraft(String(edit), "v1")!.timeline;
+    expect(timeline.tracks.V1.items[0]).toEqual({ ...before.tracks.V1.items[0], src: "v_insert", in: 4,
+      keys: { pan: [[4, 0, "linear"], [10, 30, "linear"]] } });
+    expect(timeline.tracks.A2).toEqual(before.tracks.A2);
+    expect(timeline.sources.v_insert?.name).toBe("Custom insert");
+    expect((await swap("v_flow", 2)).isError).toBe(true);
     expect(await mcpCall("editor_timeline", { shape: "round" })).toMatchObject({ isError: true, text: "shape is wide, tall or square" });
   }, 30_000);
 });

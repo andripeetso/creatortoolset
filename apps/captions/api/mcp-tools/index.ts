@@ -251,6 +251,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   editor_step_use: "editor_admin",
   editor_pass_advance: "editor_admin",
   voice_list: "editor_admin",
+  voice_favorite: "editor_admin",
   voice_plan: "editor_admin",
   voice_check: "editor_admin",
   voice_prepare: "editor_admin",

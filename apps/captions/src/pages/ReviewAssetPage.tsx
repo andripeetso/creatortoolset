@@ -120,7 +120,7 @@ import { OriginalsPicture } from "@/components/OriginalsPicture";
 import { PlanOverlay } from "@/components/PlanOverlay";
 import { rateAt } from "@contracts/edit-timeline";
 import { payloadError } from "@contracts/review-payload";
-import { isSymbolicUnmaterialized } from "@contracts/closed-manifest";
+import { isSymbolicUnmaterialized, reviewProduction } from "@contracts/closed-manifest";
 import { MaterializeConfirmDialog } from "@/components/MaterializeConfirmDialog";
 import type { MaterializeTarget } from "@/lib/materialize";
 import { canChange, useMe } from "@/lib/auth";
@@ -1881,13 +1881,11 @@ function Header({
     setMaterializeOpen(false);
   }, [asset.id, version.n]);
   const unmaterializedSymbolic = isSymbolicUnmaterialized(version.symbolic);
-  const editorLink = version.edit
-    ? `/editor/${encodeURIComponent(version.edit.project)}/${encodeURIComponent(version.edit.draft)}`
-    : version.draft
-      ? `/editor/${encodeURIComponent(version.draft.edit)}/${encodeURIComponent(version.draft.name)}`
-      : version.symbolic?.editId && version.symbolic?.variant
-        ? `/editor/${encodeURIComponent(version.symbolic.editId)}/${encodeURIComponent(version.symbolic.variant)}`
-        : null;
+  const source = reviewProduction(version);
+  const editorLink = source.edit && source.variant
+    ? `/editor/${encodeURIComponent(source.edit)}/${encodeURIComponent(source.variant)}` : null;
+  const previousDraft = manage && !editorLink && [...asset.versions].reverse().find(v =>
+    v.n < version.n && !v.removed && v.status === "ready" && reviewProduction(v).kind === "Editor draft");
   const linkedDraft =
     version.draft ??
     (version.symbolic?.editId && version.symbolic?.variant
@@ -1992,14 +1990,21 @@ function Header({
         <DropdownMenuTrigger asChild>
           <button className="flex items-center gap-1 rounded-md border border-zinc-800 px-2 py-1 text-xs font-medium hover:bg-zinc-900">
             <Layers className="h-3.5 w-3.5" /> {versionLabel(version, asset.versions)}
+            {manage && !version.removed && version.status === "ready" && <span className="text-muted-foreground">· {source.kind}</span>}
             <ChevronDown className="h-3 w-3 text-zinc-500" />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-64">
           <DropdownMenuLabel>{asset.versions.some((v) => cutOf(v.name) || v.draft) ? "Drafts" : "Versions"}</DropdownMenuLabel>
+          {previousDraft && (
+            <DropdownMenuItem onClick={() => pickVersion(previousDraft.n)}>
+              View earlier edit · {versionLabel(previousDraft)}
+            </DropdownMenuItem>
+          )}
           {[...asset.versions].reverse().map((v) => (
             <DropdownMenuItem key={v.n} onClick={() => pickVersion(v.n)} className="flex items-center gap-2">
               <span className="shrink-0 font-medium">{versionLabel(v)}</span>
+              {manage && !v.removed && v.status === "ready" && <span className="shrink-0 text-xs text-muted-foreground">{reviewProduction(v).kind}</span>}
               {/* a cut's file name only repeats the label; its time tells two saves of one draft apart */}
               <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{cutOf(v.name) || v.draft ? whenSaid(v.createdAt) : v.name}</span>
               {v.captioned && <CC />}

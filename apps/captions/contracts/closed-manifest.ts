@@ -101,3 +101,17 @@ export interface SymbolicMeta {
 export function isSymbolicUnmaterialized(meta?: Pick<SymbolicMeta, "materialized"> | null): boolean {
   return Boolean(meta && !meta.materialized);
 }
+
+/** Classify versions independently. A replacement upload never inherits an earlier cut's tracks. */
+export function reviewProduction(v: {
+  draft?: { edit: string; name: string };
+  edit?: { project: string; draft: string };
+  symbolic?: { materialized: boolean; editId?: string; variant?: string };
+  timeline?: boolean;
+}) {
+  const edit = v.draft?.edit ?? v.edit?.project ?? v.symbolic?.editId;
+  const variant = v.draft?.name ?? v.edit?.draft ?? v.symbolic?.variant;
+  const kind = isSymbolicUnmaterialized(v.symbolic) ? "Map" :
+    edit && variant ? "Editor draft" : v.timeline ? "Timeline file" : "Video only";
+  return { kind, edit, variant };
+}

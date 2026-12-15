@@ -8,6 +8,7 @@ import { editorSource, useHere } from "@/lib/here";
 import { delivery, type useNarration } from "./useNarration";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { VoiceFavorites } from "./VoiceFavorites";
 import { listVoices } from "@/lib/editor";
 
 const SELECT = "h-9 w-fit max-w-full rounded-md border border-zinc-500/30 bg-transparent px-2 text-sm";
@@ -45,14 +46,17 @@ export function FromScript({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let current = true;
     listVoices().then(
       (v) => {
+        if (!current) return;
         setView(v);
         // the voice used last, else the first of their own (one they made), else none: they choose
         if (!voice) onVoice(v.last ?? v.voices.find((x) => x.own)?.id ?? "");
       },
-      (e) => setError(e instanceof Error ? e.message : String(e)),
+      (e) => current && setError(e instanceof Error ? e.message : String(e)),
     );
+    return () => { current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -62,8 +66,13 @@ export function FromScript({
   const [here] = useHere(sample?.libraryId ?? null, sample ? [sample.versionId] : []);
   const selected = view?.voices.find((v) => v.id === voice);
   const preview = selected?.preview;
-  const own = view?.voices.filter((v) => v.own) ?? [];
-  const others = view?.voices.filter((v) => !v.own) ?? [];
+  const favorites = view?.favorites ?? [];
+  const rest = view?.voices.filter(v => !favorites.some(f => f.id === v.id)) ?? [];
+  const groups = [
+    { label: "Favorites", voices: favorites },
+    { label: "Your voices", voices: rest.filter(v => v.own) },
+    { label: "ElevenLabs voices", voices: rest.filter(v => !v.own) },
+  ];
   return (
     <section aria-label="Script and voice" className="flex flex-col gap-4">
       <div className="flex flex-col gap-1.5">
@@ -107,30 +116,11 @@ export function FromScript({
           <div className="flex flex-wrap items-center gap-2">
             <select id="edit-voice" value={voice} disabled={!view || busy} onChange={(e) => onVoice(e.target.value)} className={SELECT}>
               {!voice && <option value="">{view ? "Choose a voice" : "Loading…"}</option>}
-              {own.length > 0 && others.length > 0 ? (
-                <>
-                  <optgroup label="Your voices">
-                    {own.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label="ElevenLabs voices">
-                    {others.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                </>
-              ) : (
-                [...own, ...others].map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}
-                  </option>
-                ))
-              )}
+              {groups.filter(g => g.voices.length).map(g => (
+                <optgroup key={g.label} label={g.label}>
+                  {g.voices.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                </optgroup>
+              ))}
             </select>
             {preview && <audio key={preview} controls preload="none" src={preview} aria-label="Listen to this voice" className="h-9" />}
             {selected?.link && (
@@ -147,6 +137,10 @@ export function FromScript({
         )}
       </div>
       {view && (
+        <VoiceFavorites view={view} selected={selected} busy={busy} direction={direction} setDirection={setDirection}
+          update={setView} onVoice={onVoice} />
+      )}
+      {view && (
         <fieldset disabled={busy} className="flex min-w-0 flex-col gap-2">
           <legend className="mb-2 text-sm font-medium">Delivery</legend>
           <div className="flex flex-wrap gap-3">
@@ -154,6 +148,7 @@ export function FromScript({
               Stability
               <select id="voice-stability" className={SELECT} value={direction.stability ?? ""} onChange={e => setDirection({ ...direction, stability: e.target.value ? Number(e.target.value) : undefined })}>
                 <option value="">Voice default</option>
+                {direction.stability != null && ![0.35, 0.5, 0.7].includes(direction.stability) && <option value={direction.stability}>{direction.stability}</option>}
                 <option value="0.35">More expressive</option>
                 <option value="0.5">Balanced</option>
                 <option value="0.7">Steadier</option>

@@ -19,6 +19,7 @@ import { Hono } from "hono";
 import { MY_KEYS } from "../contracts/service-keys";
 import { TOOLS as APP_TOOLS, TOOL_NAMES, readiness, type SetupView } from "../contracts/tools";
 import { CHECK, EDITORS, JOBS, MAKES, TALK, TIMELINE_MODES } from "../contracts/work-prefs";
+import { reviewProduction } from "../contracts/closed-manifest";
 import { EDIT_MODES, EDIT_STEPS } from "../contracts/editor";
 import { env, serverKind } from "./lib/env";
 import { routeFor } from "./lib/providers";
@@ -136,6 +137,10 @@ version back to any prior saved revision or filed Review version.
 Use a saved editing style when the creator names it or it matches this series. Apply new feedback to the current edit.
 Keep reusable preferences in a style when requested. Starting a video does not require creating a style.
 
+For a directed cut, editor_create with mode direct and start false gives an editable v1. Custom renders can be individual
+clips. timeline_compose accepts replacements to swap only those clips without changing the duration or rebuilding other layers.
+documentary_sources can store moment evidence, compare actions in credits and trace Review notes with changes.
+voice_list with favorites true reads personal narrator settings. voice_favorite saves them on request.
 For a narrated video use voice_plan on spoken copy before voice_make spends ElevenLabs credits. Honor script
 review and audition requests before a full read. Check uncut takes in order with voice_check and listen to the joins.
 For automatic B-roll give editor_create their version ids in order and the complete spoken script. A take with no
@@ -1121,7 +1126,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
           const fps = Number(versions.get(c.version as number)?.fps) || 0;
           const points = ((c.drawing as Args[] | undefined) ?? []).flatMap((s) => (s.points as number[][] | undefined) ?? []);
           return {
-            ...pick(c, ["id", "version", "text", "author", "resolved"]),
+            ...pick(c, ["id", "version", "text", "author", "resolved", "anchor", "anchors"]),
             when: when(c.createdAt),
             ...(typeof c.t === "number" ? { at: clock(c.t) + (typeof c.tEnd === "number" ? `–${clock(c.tEnd)}` : ""), start: c.t, end: c.tEnd, ...(fps ? { frame: Math.round(c.t * fps) } : {}) } : {}),
             ...(points.length ? { drawing_box: [Math.min(...points.map((p) => p[0]!)), Math.min(...points.map((p) => p[1]!)), Math.max(...points.map((p) => p[0]!)), Math.max(...points.map((p) => p[1]!))] } : {}),
@@ -1134,7 +1139,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         link: `${origin}/review/${asset.id}`,
         approval: (asset.approval as Args | undefined)?.status,
         versions: [...versions.values()].map((v) => ({
-          ...pick(v, ["n", "name", "duration", "fps", "width", "height", "status", "removed"]),
+          ...pick(v, ["n", "name", "duration", "fps", "width", "height", "status", "removed", "timeline"]),
+          ...(view.manage && !v.removed ? { production: reviewProduction(v) } : {}),
           // the file itself, where this caller may have it: a link the person presses (the owner's needs their sign-in)
           ...(asset.download && !v.removed && v.status !== "error" ? { download: `${origin}${path}/v/${v.n}/download` } : {}),
         })),
@@ -2459,7 +2465,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  * as one that can remove, so an AI app asks before it runs.
  */
 const READS = new Set("voice_list voice_plan voice_check anim_inspect anim_preview editor_view editor_guide editor_coverage editor_pack editor_delivery render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
-const REPLACES = new Set("design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
+const REPLACES = new Set("voice_favorite design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
 const ADDS = new Set("documentary_sources voice_prepare work_checkpoint present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_branch timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["documentary_sources", "report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);

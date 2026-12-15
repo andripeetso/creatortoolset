@@ -2326,10 +2326,13 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   const expected = parseExpectedRev(c, b);
   if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const compose = b.compose === true;
+  const replacing = b.replacements !== undefined;
   const render = b.render !== false;
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
   const rawTl = b.timeline as NleTimeline | undefined;
-  if (!compose && (!rawTl || typeof rawTl !== "object" || typeof rawTl.tracks !== "object" || typeof rawTl.sources !== "object" || typeof rawTl.timeline !== "object")) {
+  if (replacing && (!Array.isArray(b.replacements) || !b.replacements.length || rawTl || compose))
+    return bad("Give replacements alone or a whole timeline.");
+  if (!replacing && !compose && (!rawTl || typeof rawTl !== "object" || typeof rawTl.tracks !== "object" || typeof rawTl.sources !== "object" || typeof rawTl.timeline !== "object")) {
     return bad("timeline is the editor's whole timeline");
   }
   return withVersionLock(`${r.e.id}:${name}`, async () => {
@@ -2346,8 +2349,29 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     }
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");
-    const nle = compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
+    const nle = replacing ? toNle(d.timeline) : compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
     if (!nle) return bad("timeline must be an object with tracks");
+    const swaps = new Map<NleItem, { src: string; start: number }>();
+    if (replacing) {
+      // Edit the locked draft, retaining the original timing, processing and all other layers.
+      // Use the normal library resolution below. A shorter insert must not ripple the voice or its neighbors.
+      nle.sources = Object.assign(Object.create(null), nle.sources);
+      for (const swap of b.replacements as Record<string, unknown>[]) {
+        if (!swap || typeof swap.track !== "string" || !isTrackId(swap.track) || !Number.isInteger(swap.rec) ||
+            typeof swap.src !== "string" || !swap.src.trim() || typeof swap.expected_src !== "string" ||
+            (swap.in !== undefined && (typeof swap.in !== "number" || !Number.isInteger(swap.in) || swap.in < 0)))
+          return bad("Give track, start frame rec, expected_src, new src and an optional source frame in.");
+        const track = nle.tracks[swap.track];
+        if (track?.locked) return bad(`${swap.track} is locked`, "conflict");
+        const clips = track?.items.filter(it => it.rec === swap.rec && it.src === swap.expected_src);
+        const clip = clips?.[0];
+        if (!clip || clips.length !== 1 || swaps.has(clip)) return bad("Read the current cut and identify one matching clip per replacement.", "conflict");
+        swaps.set(clip, { src: clip.src, start: clip.in });
+        clip.src = swap.src;
+        clip.in = typeof swap.in === "number" ? swap.in : 0;
+        nle.sources[clip.src] ??= { versionId: clip.src } as NleTimeline["sources"][string];
+      }
+    }
     // Library sources added (or previously local and now relinked) must pass editSources + SQLite probe;
     // local sources stay draft-local until ingested via the editor's Process & ingest funnel.
     // Never accept `file`, `alpha`, or `rev` from the client: only server-owned card sources already in `d.timeline.sources` may carry them.
@@ -2383,6 +2407,18 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       if (!isProbeReady(row, probe)) return bad(`${row?.title ?? "A clip"} is not ready yet`, "conflict");
       const { file: _ignoredFile, local: _l, localPath: _lp, localSize: _ls, mediaKind: _mk, ...rest } = sources[k]!;
       sources[k] = { ...rest, ...sourceOf(k, row!.title, probe!, row!.kind) };
+    }
+    // EDJ keys live in source frames. Keep their offset in seconds from the clip's start.
+    for (const [clip, original] of swaps) {
+      const scale = (sources[clip.src]?.fps || d.timeline.fps) / (sources[original.src]?.fps || d.timeline.fps);
+      if (!clip.keys) continue;
+      clip.keys = structuredClone(clip.keys);
+      for (const keys of Object.values(clip.keys)) {
+        if (!keys) continue;
+        for (const k of keys) k[0] = Math.max(0, clip.in + Math.round((k[0] - original.start) * scale));
+        // Multiple source frames may map to one at a lower frame rate.
+        keys.splice(0, keys.length, ...new Map(keys.map(k => [k[0], k])).values());
+      }
     }
     const isOwner = r.user === ownerOf(r.e);
     const libPathRow = db.prepare(
@@ -2446,7 +2482,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     if (compose) {
       const past = repairComposeTimeline(nle, sources);
       if (past.length) return bad(past.join(". "));
-    } else {
+    } else if (!replacing) {
       // older editors left a clip's start, source in or length at a fraction of a frame: snap them, never refuse the save.
       // The start and end snap on their own, so clips that touched still touch.
       const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 0;
@@ -2482,7 +2518,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     // a draft keeps its five base tracks, whatever the editor sent
     for (const t of TRACKS) timeline.tracks[t] ??= { name: compose ? defaultTrackName(t) : t, items: [] };
     try {
-      await saveCutDraft(c, r, name, d, timeline, compose ? "on the timeline: composed timeline" : "on the timeline: the whole timeline saved", expected.rev);
+      await saveCutDraft(c, r, name, d, timeline, replacing ? "on the timeline: replaced clip sources" : compose ? "on the timeline: composed timeline" : "on the timeline: the whole timeline saved", expected.rev);
     } catch (err) {
       if (err instanceof VersionConflictError) return versionConflict(c, err);
       throw err;

@@ -5,8 +5,21 @@ import { wordsOf } from "../library/transcribe";
 import { timelineWords, speechPhrases } from "./rhythm";
 import { pictureUse } from "./picture-use";
 import { sourceSpan } from "./plan";
+import { actionLabel, recurringActions } from "./film-revisions";
 
 export interface Usage {
+  rec?: number;
+  sourceKey?: string;
+  ramp?: boolean;
+  line?: string;
+  spoken?: string;
+  recipe?: string;
+  inspected?: number[];
+  frames?: { local_s: number; original_s: number; timeline_s?: number }[];
+  must_show?: string[];
+  seen?: string[];
+  unconfirmed?: string[];
+  inspectionOutsideCut?: boolean;
   src: string;
   version: string;
   track: string;
@@ -55,8 +68,27 @@ export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
         for (const [a, b] of visible) {
           const span = (n: number) => (i.freeze || isStillSource(s) ? 0 : sourceSpan((n - i.rec) / tl.fps, i.speed, i.ramp));
           const start = part.in / (s.fps || tl.fps) + span(a);
-          const choice = choices.find((x) => start >= (x.moment.start ?? 0) - 1 / tl.fps && start < (x.moment.end ?? Infinity));
+          const consumed = span(b) - span(a);
+          const overlaps = choices.filter(({ moment: m }) =>
+            start < (m.end ?? Infinity) && (consumed ? start + consumed > (m.start ?? 0) : start >= (m.start ?? 0)));
+          const choice = overlaps.find(x => start >= (x.moment.start ?? 0)) ?? overlaps[0];
+          const moment = choice?.moment;
+          const inspected = moment?.inspected?.filter(t => t >= start && t < start + (consumed || 1 / (s.fps || tl.fps)));
+          const observed = new Set(moment?.seen?.map(actionLabel));
           items.push({
+            sourceKey: part.src,
+            rec: i.rec,
+            ...(i.ramp?.length ? { ramp: true } : {}),
+            ...(moment ? {
+              line: moment.line, recipe: moment.recipe, must_show: moment.must_show, seen: moment.seen,
+              inspected: inspected?.map(t => t + Number(source?.offset ?? 0)),
+              frames: inspected?.map(t => ({
+                local_s: t, original_s: t + Number(source?.offset ?? 0),
+                timeline_s: i.ramp?.length ? undefined : a / tl.fps + (consumed ? (t - start) / consumed * (b - a) / tl.fps : 0),
+              })),
+              inspectionOutsideCut: !!moment.inspected?.length && !inspected?.length,
+              unconfirmed: moment.must_show?.filter(label => !observed.has(actionLabel(label))),
+            } : {}),
             version,
             track,
             title: s.name,
@@ -64,7 +96,7 @@ export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
             at: a / tl.fps,
             duration: (b - a) / tl.fps,
             from: start + Number(source?.offset ?? 0),
-            span: span(b) - span(a),
+            span: consumed,
             origin,
             beat: choice?.beat,
             action: choice?.moment.action,
@@ -135,7 +167,13 @@ function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit
   const usage = shots(d, tl, edit);
   const history = d
     .prepare("SELECT review,n,data FROM filed_shots WHERE owner=? AND workspace=? AND edit<>? ORDER BY review,n")
-    .all(owner, workspace, edit);
+    .all(owner, workspace, edit)
+    .map(x => ({ review: String(x.review), n: Number(x.n), usage: JSON.parse(String(x.data)).usage as Usage[] }));
+  for (const u of usage) {
+    if (!u.track.startsWith("V")) continue;
+    const spoken = words.filter(w => w.at < u.at + u.duration && w.end > u.at).map(w => w.w).join(" ");
+    if (spoken) u.spoken = spoken;
+  }
   const captions = speechPhrases(words, words.at(-1)?.end ?? 0)
     .map((p) => ({ start: p.from, end: p.to, text: p.text.replace(/\p{P}/gu, "") }))
     .filter((x) => x.text.trim());
@@ -145,13 +183,15 @@ function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit
     .map((x) => ({ beat: x.beat, ...JSON.parse(String(x.data)) }));
   return {
     usage,
+    fps: tl.fps,
+    repeated_actions: recurringActions(usage, history),
     chapters: tl.markers.map((x) => ({ at: x.rec / tl.fps, title: x.name })),
     captions,
     issues,
     compared: history.map((x) => ({ review: x.review, n: x.n })),
     ...compareUses(
       usage,
-      history.map((x) => JSON.parse(String(x.data)).usage),
+      history.map(x => x.usage),
     ),
   };
 }

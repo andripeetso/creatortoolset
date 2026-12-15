@@ -25,6 +25,7 @@ import { libraryWorkspace } from "../work/server-work";
 import { dropTask, startTask, taskFor } from "../work/tasks";
 import { editRole, ownerOf, readDraft, readEdit } from "../editor/store";
 import { filmReport } from "../editor/film-credits";
+import { revisionNotes } from "../editor/film-revisions";
 import { guidance, scriptTool } from "./documentary-script";
 import { str, ToolError, type ToolModule, type Args, type ToolContext } from "./types";
 
@@ -51,8 +52,10 @@ const actions = [
   "undo",
   "list",
   "credits",
+  "changes",
   "script",
   "read_script",
+  "take_plan",
   "approve_script",
   "production",
   "record",
@@ -62,7 +65,7 @@ export const documentaryTools: ToolModule = {
     {
       name: "documentary_sources",
       description:
-        "Direct a documentary in this workspace. Start with destinations for folder IDs and steps. Search local footage then search online by query. Inspect actual ranges before acquiring, file by project and category, track moments and get revision credits. Script review and paid takes are separate.",
+        "Documentary tools. destinations lists folders. moment stores a line, required action, actual evidence and optional recipe. credits reports the visible cut, narration, unconfirmed details and repeated actions. changes maps timed Review comments (edit, review, n) to a new draft (variant). list searches prior choices including rejected shots. take_plan checks a passage without spending. Script review and paid takes are separate.",
       inputSchema: {
         type: "object",
         properties: {
@@ -109,6 +112,10 @@ export const documentaryTools: ToolModule = {
           decision: one("pending", "selected", "rejected", "missing"),
           reason: str,
           evidence: str,
+          must_show: { type: "array", items: str, description: "Details the line requires on screen." },
+          seen: { type: "array", items: str, description: "Only required details actually seen in the inspected range. Use matching labels." },
+          recipe: { type: "string", description: "Optional reference to a custom render recipe, its inputs or capture instructions." },
+          comment_id: str,
           inspected: times,
           own: flag,
           callback: str,
@@ -122,6 +129,7 @@ export const documentaryTools: ToolModule = {
           digest: str,
           part: num,
           voice: str,
+          tts_text: { type: "string", description: "Optional pronunciation copy for take_plan or record. Keep the approved display spelling in the script. Pass the same copy to reuse the take." },
           retake: flag,
           stability: num,
         },
@@ -211,6 +219,24 @@ async function run(a: Args, ctx: ToolContext) {
         visible.push({ version_id: x.asset.versionId, title: x.asset.title, seconds: x.seconds, snippet: x.snippet });
     return { hits: visible, next: "Verify the action with media_look. Search by provider for missing coverage." };
   }
+  if (action === "changes") {
+    if (!meta || !edit || !a.review || !Number.isInteger(a.n)) throw new ToolError("Give edit, review and the original version number n.");
+    const review = String(a.review);
+    const row = d.prepare("SELECT variant,data FROM filed_shots WHERE owner=? AND workspace=? AND edit=? AND review=? AND n=?")
+      .get(ownerOf(meta), workspace ?? "", edit, review, Number(a.n));
+    if (!row) throw new ToolError("No shot list for that edit and Review version. Check get_review for a timeline or use its original upload times.");
+    const view = await ctx.json<{ comments: { id: string; version: number; t?: number; tEnd?: number; resolved?: boolean }[] }>(
+      "/api/review/assets/" + encodeURIComponent(review) + "?quiet=1",
+    );
+    const variant = string(a.variant) ?? String(row.variant);
+    const draft = readDraft(edit, variant);
+    if (!draft) throw new ToolError("Draft not found");
+    const comments = view.comments.filter(c => c.version === a.n && (!a.comment_id || c.id === a.comment_id));
+    const current = filmReport(d, ownerOf(meta), workspace ?? "", edit, draft.timeline);
+    return { review, n: a.n, edit, variant, rev: draft.rev, fps: draft.timeline.fps,
+      notes: revisionNotes(comments, JSON.parse(String(row.data)).usage, current.usage),
+      next: "These are possible matches. Read the notes in get_review and compare rendered frames before resolving." };
+  }
   if (action === "credits" && meta && edit) {
     if (a.review) {
       const row = d
@@ -242,14 +268,20 @@ async function run(a: Args, ctx: ToolContext) {
       moments: d
         .prepare("SELECT project,beat,candidate,revision,data FROM film_moments WHERE library_id=? AND (?='' OR project=?)")
         .all(lib, project, project)
-        .map((row) => ({ ...row, data: JSON.parse(String(row.data)) })),
+        .map((row) => ({ ...row, data: JSON.parse(String(row.data)) as Moment }))
+        .filter(row => (!a.decision || row.data.decision === a.decision) && (!version || row.data.version === version) &&
+          (!a.query || JSON.stringify(row).toLowerCase().includes(String(a.query).trim().toLowerCase()))),
       jobs: d
         .prepare("SELECT ref,filed,error FROM source_jobs WHERE library_id=? AND actor=?")
         .all(lib, actor)
         .map((j) => ({ ...j, state: taskFor(SOURCE_TASK, String(j.ref))?.state })),
     };
   if (action === "moment" || action === "undo") {
+    const labels = (value: unknown) => Array.isArray(value) ? [...new Set(value.map(string).filter((x): x is string => !!x))] : undefined;
     const m: Moment = {
+      must_show: labels(a.must_show),
+      seen: labels(a.seen),
+      recipe: string(a.recipe),
       action: string(a.action_needed) ?? "",
       line: string(a.line) ?? "",
       intent: string(a.intent),
@@ -271,7 +303,7 @@ async function run(a: Args, ctx: ToolContext) {
       candidate = required(a.candidate, "a candidate ID");
     return { revision: change(() => saveMoment(d, lib, project, beat, candidate, m, Number(a.revision ?? 0), action === "undo")) };
   }
-  if (["script", "read_script", "approve_script", "record", "production"].includes(action)) return scriptTool(d, lib, project, a, ctx);
+  if (["script", "read_script", "take_plan", "approve_script", "record", "production"].includes(action)) return scriptTool(d, lib, project, a, ctx);
   if (!["search", "inspect", "acquire", "status", "retry", "cancel"].includes(action))
     throw new ToolError("Check the action and required edit or version");
   let r: SourceRequest;

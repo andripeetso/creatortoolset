@@ -53,6 +53,11 @@ beforeEach(() => {
       posted.push(JSON.parse(init.body as string));
       return reply({ id: "edit_1" });
     }
+    if (url === "/api/editor/voice/favorite" && voices) {
+      const { favorite, ...choice } = JSON.parse(init!.body as string);
+      voices.favorites = favorite ? [choice] : [];
+      return reply({ favorites: voices.favorites });
+    }
     if (url === "/api/editor/voice") {
       if (voices === null) return new Response(JSON.stringify({ error: "Add your ElevenLabs key in Settings → API keys" }), { status: 400 });
       if (init?.method !== "POST") return reply(voices);
@@ -324,6 +329,23 @@ describe("New edit: a script, nothing filmed", () => {
     await submit();
     expect(calls.filter(c => c.url === "/api/editor/voice").map(c => (c.body as { text: string }).text)).toEqual([a, b, b]);
     expect(posted.at(-1)).toMatchObject({ sources: ["ver_voice", "ver_voice_3"] });
+  });
+
+  it("keeps a personal voice with its delivery settings without ordering a recording", async () => {
+    await scriptMode();
+    await choose("edit-voice", "v_stock");
+    await choose("voice-stability", "0.35");
+    act(() => button("Add favorite").click());
+    await flush();
+    expect(field<HTMLSelectElement>("edit-voice")!.querySelector('optgroup[label="Favorites"] option')?.textContent).toBe("Sam");
+    expect(voices?.favorites?.[0]).toMatchObject({ id: "v_stock", stability: 0.35 });
+    await choose("voice-stability", "0.7");
+    act(() => button("Use saved stability (0.35)").click());
+    expect(field<HTMLSelectElement>("voice-stability")!.value).toBe("0.35");
+    act(() => button("Remove favorite").click());
+    await flush();
+    expect(voices!.favorites).toEqual([]);
+    expect(calls.some(c => c.url === "/api/editor/voice")).toBe(false);
   });
 
   it("opens on the voice used last; a voice with a sample can be listened to; a folder chosen is the edit's B-roll folder", async () => {

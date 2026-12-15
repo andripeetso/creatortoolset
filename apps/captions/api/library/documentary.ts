@@ -143,6 +143,9 @@ export interface Origin {
   parent?: string;
 }
 export interface Moment {
+  must_show?: string[];
+  seen?: string[];
+  recipe?: string;
   line: string;
   action: string;
   intent?: string;

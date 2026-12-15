@@ -192,12 +192,22 @@ export const editorTools: ToolModule = {
       inputSchema: {
         type: "object",
         properties: {
+          favorites: { type: "boolean", description: "Only personal favorites, including saved notes and stability. No provider lookup." },
           search: { type: "string", description: "Keyword for the shared Voice Library. Call with no arguments to list saved voices." },
           language: { type: "string", description: "Language code for the shared library, e.g. es or en. Omit for all languages." },
           page: { type: "integer", minimum: 0, description: "Shared library page, starting at 0. Page 0 alone browses all voices." },
           accent: { type: "string", description: "Optional accent filter in ElevenLabs' shared Voice Library (e.g. british, australian, irish, polish, swedish)." },
           gender: { type: "string", enum: ["male", "female"], description: "Optional gender filter when searching ElevenLabs' shared Voice Library." },
         },
+      },
+    },
+    {
+      name: "voice_favorite",
+      description: "Save or remove a personal narrator bookmark by exact ElevenLabs id. Use name from voice_list or a personal label. Optional notes can include pronunciation, an audition reference and delivery direction. No speech or provider change. Use saved settings explicitly when requested.",
+      inputSchema: {
+        type: "object",
+        properties: { id: str, name: str, favorite: { type: "boolean" }, notes: str, stability: { type: "number", minimum: 0, maximum: 1 } },
+        required: ["id", "favorite"],
       },
     },
     {
@@ -480,8 +490,10 @@ export const editorTools: ToolModule = {
         link: `${ctx.origin}/editor/${id}/${draft}`,
       };
     },
+    voice_favorite: async (a, ctx) => ctx.json("/api/editor/voice/favorite", "POST", pick(a, ["id", "name", "favorite", "notes", "stability"])),
     voice_list: async (a, ctx) => {
       const q = new URLSearchParams();
+      if (a.favorites === true) q.set("favorites", "1");
       for (const k of ["search", "accent", "gender", "language"] as const) {
         if (typeof a[k] === "string" && a[k].trim()) q.set(k, a[k].trim());
       }
@@ -492,6 +504,7 @@ export const editorTools: ToolModule = {
       const v = await ctx.json(`/api/editor/voice${q.size ? `?${q}` : ""}`);
       return {
         voices: v.voices,
+        ...(v.favorites ? { favorites: v.favorites } : {}),
         last: v.last ?? null,
         library_url: v.libraryUrl,
         ...(v.nextPage !== undefined ? { next_page: v.nextPage } : {}),
@@ -541,6 +554,7 @@ export const editorTools: ToolModule = {
     editor_cut: "Working on the cut's timeline",
     editor_timeline: "Making a timeline",
     voice_list: "Listing voices",
+    voice_favorite: "Updating voice favorites",
     voice_prepare: "Preparing audio waveforms",
     voice_plan: "Planning the narration",
     voice_make: "Making the voice",
