@@ -22,6 +22,7 @@ struct Clip {
     /// Position counted from the top, including strokes.
     paint: usize,
     bounds: geom::Rect,
+    slide_bounds: geom::Rect,
     duration: f64,
     frame: f64,
     looping: bool,
@@ -58,7 +59,8 @@ impl VideoControls {
                 (duration > 0.0 && frame > 0.0).then_some((duration, frame))
             });
             if let Some((duration, frame)) = *timing {
-                self.clips.push(Clip { id, paint, bounds, duration, frame, looping: image.video.looping });
+                let slide_bounds = doc.world_bounds(slide(doc, id)).unwrap_or(bounds).union(bounds);
+                self.clips.push(Clip { id, paint, bounds, slide_bounds, duration, frame, looping: image.video.looping });
             }
         }
         for &child in &node.children {
@@ -128,24 +130,35 @@ impl VideoControls {
             canvas.min += Vec2::splat(20.0);
         }
         let controls = canvas.with_max_y(canvas.bottom() - ds.view.bottom_inset as f32);
+        let screen = |b: geom::Rect| Rect::from_min_max(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).intersect(canvas);
         let visible = |clip: &Clip| {
-            let b = clip.bounds;
-            let rect = Rect::from_min_max(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).intersect(canvas);
+            let rect = screen(clip.bounds);
             (rect.width() >= 16.0 && rect.height() >= 16.0).then_some(rect)
         };
         let now = ui.input(|i| i.time);
         let mut bar = Rect::NOTHING;
-        let mut current = None;
+        let mut picture = Rect::NOTHING;
         let mut export = None;
         if let Some(mut preview) = self.active.take()
             && let Some(clip) = self.clips.iter().find(|c| c.id == preview.id)
             && let Some(rect) = visible(clip)
         {
-            current = Some(clip.id);
-            bar = control_bar(rect, controls);
+            picture = rect;
+            bar = control_bar(screen(clip.slide_bounds), controls).unwrap_or(Rect::NOTHING);
             preview.advance(clip, now);
             preview.draw(app, ui, ds, clip, rect);
-            let action = preview.controls(ui, clip, bar, now, self.saving.is_some());
+            let center = play_rect(rect.intersect(controls));
+            let outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !center.contains(p) && !bar.contains(p)));
+            if center.is_positive() && play_button(ui, clip.id, center, preview.last_tick.is_some()) {
+                preview.toggle(clip, now);
+            }
+            let action = if outside {
+                Action::Close
+            } else if bar.is_positive() {
+                preview.controls(ui, clip, bar, now, self.saving.is_some())
+            } else {
+                Action::Keep
+            };
             if action != Action::Close {
                 if action == Action::Export {
                     preview.last_tick = None;
@@ -155,12 +168,10 @@ impl VideoControls {
             }
         }
         for clip in &self.clips {
-            if current != Some(clip.id)
-                && let Some(rect) = visible(clip)
-                && badge(ui, clip, rect.intersect(controls), bar)
-            {
+            let Some(rect) = visible(clip) else { continue };
+            let center = play_rect(rect.intersect(controls));
+            if center.is_positive() && !center.intersects(picture) && !center.intersects(bar) && play_button(ui, clip.id, center, false) {
                 self.active = Some(Preview::new(ui.ctx(), clip.id, now));
-                ui.ctx().request_repaint();
             }
         }
         if let Some(id) = export {
@@ -227,7 +238,7 @@ fn clock(seconds: f64, duration: f64) -> String {
 
 fn button(ui: &Ui, rect: Rect, id: Id, label: &str) -> egui::Response {
     // Claim the drag too. Otherwise the canvas starts moving the layer on mouse-down.
-    let response = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+    let response = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
     a11y::button(&response, label);
     response
 }
@@ -237,31 +248,28 @@ fn pill(ui: &Ui, rect: Rect, hover: bool) {
     ui.painter().rect(rect, rect.height() / 2.0, bg, (1.0, Color32::from_white_alpha(72)), egui::StrokeKind::Inside);
 }
 
-fn badge(ui: &Ui, clip: &Clip, rect: Rect, bar: Rect) -> bool {
-    if rect.height() < 16.0 {
-        return false;
+fn play_rect(rect: Rect) -> Rect {
+    let edge = rect.width().min(rect.height());
+    if edge < 16.0 {
+        return Rect::NOTHING;
     }
-    let duration = clock(clip.duration, clip.duration);
-    let text = ui.painter().layout_no_wrap(duration, theme::semibold(12.0), Color32::WHITE);
-    let size = 28.0_f32.min(rect.width()).min(rect.height());
-    let width = size + text.size().x + 9.0;
-    let full = width + 12.0 <= rect.width() && size >= 24.0;
-    let w = if full { width } else { size };
-    let inset = 8.0_f32.min((rect.width() - w) / 2.0).min((rect.height() - size) / 2.0);
-    let badge = Rect::from_min_size(rect.left_bottom() + vec2(inset, -size - inset), vec2(w, size));
-    if badge.intersects(bar) {
-        return false;
+    Rect::from_center_size(rect.center(), Vec2::splat((edge / 3.0).clamp(24.0, 44.0).min(edge)))
+}
+
+/// Keep the same click target for pause, without painting over the moving picture.
+fn play_button(ui: &Ui, id: NodeId, rect: Rect, playing: bool) -> bool {
+    let play = button(ui, rect, Id::unique(("video", id)), if playing { "Pause video" } else { "Play video" });
+    if !playing {
+        let hovered = play.hovered() || play.has_focus();
+        pill(ui, rect, hovered);
+        let glyph = Rect::from_center_size(rect.center(), rect.size() * 0.55);
+        icons::paint(ui.painter(), glyph, Icon::Play, if hovered { theme::BRAND } else { Color32::WHITE });
     }
-    let play = button(ui, badge, Id::unique(("video", clip.id)), "Play video");
-    let hovered = play.hovered() || play.has_focus();
-    pill(ui, badge, hovered);
-    let center = badge.left_center() + vec2(size / 2.0, 0.0);
-    let glyph = Rect::from_center_size(center, Vec2::splat(if size >= 24.0 { 16.0 } else { 12.0 }));
-    icons::paint(ui.painter(), glyph, Icon::Play, if hovered { theme::BRAND } else { Color32::WHITE });
-    if full {
-        ui.painter().galley(badge.left_center() + vec2(size, -text.size().y / 2.0), text, Color32::WHITE);
+    let clicked = play.clicked();
+    if clicked {
+        ui.ctx().request_repaint();
     }
-    play.clicked()
+    clicked
 }
 
 #[derive(PartialEq)]
@@ -298,6 +306,13 @@ impl Preview {
                 }
             }
         }
+    }
+
+    fn toggle(&mut self, clip: &Clip, now: f64) {
+        if self.at >= clip.duration {
+            self.at = 0.0;
+        }
+        self.last_tick = self.last_tick.is_none().then_some(now);
     }
 
     /// Render just this patch of the page on the Designer's render thread. Rendering the layer
@@ -339,9 +354,6 @@ impl Preview {
     }
 
     fn controls(&mut self, ui: &mut Ui, clip: &Clip, bar: Rect, now: f64, saving: bool) -> Action {
-        if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !bar.contains(p))) {
-            return Action::Close;
-        }
         let id = Id::unique(("preview", self.id));
         ui.interact(bar, id.with("bar"), Sense::click_and_drag());
         pill(ui, bar, false);
@@ -349,7 +361,7 @@ impl Preview {
         let (icon, label) = if playing { (Icon::Pause, "Pause video") } else { (Icon::Play, "Play video") };
         for (center, icon, label) in [(bar.left_center() + vec2(16.0, 0.0), icon, label), (bar.right_center() - vec2(16.0, 0.0), Icon::Close, "Close preview")]
         {
-            let r = button(ui, Rect::from_center_size(center, Vec2::splat(30.0)), id.with(icon), label);
+            let r = button(ui, Rect::from_center_size(center, Vec2::splat(30.0)), id.with(icon), label).on_hover_text(label);
             if r.hovered() || r.has_focus() {
                 ui.painter().circle_filled(center, 13.0, Color32::from_white_alpha(48));
             }
@@ -359,14 +371,12 @@ impl Preview {
                 if icon == Icon::Close {
                     return Action::Close;
                 }
-                if self.at >= clip.duration {
-                    self.at = 0.0;
-                }
-                self.last_tick = (!playing).then_some(now);
+                self.toggle(clip, now);
             }
         }
         let save = Rect::from_center_size(bar.right_center() - vec2(55.0, 0.0), vec2(46.0, 26.0));
-        let mp4 = button(ui, save, id.with("mp4"), if saving { "Exporting MP4…" } else { "Export MP4 · For sound turn off Mute in Prototype" });
+        let label = if saving { "Exporting MP4…" } else { "Export MP4 · For sound turn off Mute in Prototype" };
+        let mp4 = button(ui, save, id.with("mp4"), label).on_hover_text(label);
         if mp4.hovered() || mp4.has_focus() {
             ui.painter().rect_filled(save, 6.0, Color32::from_white_alpha(48));
         }
@@ -409,19 +419,15 @@ impl Preview {
     }
 }
 
-/// Keep the picture visible even when the controls are wider than the video itself.
-fn control_bar(rect: Rect, canvas: Rect) -> Rect {
-    let size = vec2((rect.width() - 16.0).clamp(254.0, 390.0).min(canvas.width()), 32.0);
-    let mut corner = rect.left_bottom() + vec2(8.0, -40.0);
-    if rect.width() < size.x + 16.0 || rect.height() < 96.0 {
-        corner.x = rect.left();
-        if rect.bottom() + 38.0 <= canvas.bottom() {
-            corner.y = rect.bottom() + 6.0;
-        } else if rect.top() - 38.0 >= canvas.top() {
-            corner.y = rect.top() - 38.0;
-        }
+/// Keep the bar off the entire slide, including any text below the video.
+/// When zoomed in too far for either side, the centre click and Escape still work.
+fn control_bar(slide: Rect, canvas: Rect) -> Option<Rect> {
+    let size = vec2(slide.width().clamp(254.0, 390.0).min(canvas.width()), 32.0);
+    if size.x < 150.0 {
+        return None;
     }
-    Rect::from_min_size(corner.min(canvas.max - size).max(canvas.min), size)
+    let x = (slide.center().x - size.x / 2.0).min(canvas.right() - size.x).max(canvas.left());
+    [slide.bottom() + 8.0, slide.top() - 24.0 - size.y].into_iter().map(|y| Rect::from_min_size(pos2(x, y), size)).find(|bar| canvas.contains_rect(*bar))
 }
 
 fn job(ds: &DocState, clip: &Clip, frame: u64, view: View, dark_sections: bool) -> Job {
@@ -478,7 +484,7 @@ mod tests {
 
     #[test]
     fn seeking_to_the_end_of_a_loop_stays_on_its_last_picture() {
-        let clip = Clip { id: NodeId(1), paint: 0, bounds: geom::Rect::ZERO, duration: 1.12, frame: 0.04, looping: true };
+        let clip = Clip { id: NodeId(1), paint: 0, bounds: geom::Rect::ZERO, slide_bounds: geom::Rect::ZERO, duration: 1.12, frame: 0.04, looping: true };
         assert_eq!(clip.frame_at(0.0), 0);
         assert_eq!(clip.frame_at(1.079), 26);
         for seconds in [1.08, 1.119, 1.12, 1.121] {
@@ -548,13 +554,38 @@ mod tests {
     }
 
     #[test]
-    fn small_clips_keep_their_picture_clear_and_controls_inside_the_canvas() {
+    fn controls_fit_below_or_above_the_slide_or_stay_hidden() {
         let canvas = Rect::from_min_size(pos2(260.0, 40.0), vec2(500.0, 400.0));
-        for y in [60.0, 370.0] {
-            let clip = Rect::from_min_size(pos2(700.0, y), vec2(50.0, 50.0));
-            let bar = control_bar(clip, canvas);
+        for slide in [
+            Rect::from_min_size(pos2(700.0, 60.0), vec2(50.0, 50.0)),
+            Rect::from_min_size(pos2(700.0, 370.0), vec2(50.0, 50.0)),
+            Rect::from_center_size(canvas.center(), vec2(400.0, 300.0)),
+        ] {
+            let bar = control_bar(slide, canvas).unwrap();
             assert!(canvas.contains_rect(bar));
-            assert!(!bar.intersects(clip));
+            assert!(!bar.intersects(slide));
+        }
+        assert!(control_bar(canvas, canvas).is_none());
+    }
+
+    #[test]
+    fn play_is_centred_at_every_zoom_and_paints_nothing_during_playback() {
+        let ctx = framework::headless_context();
+        for size in [vec2(20.0, 30.0), vec2(80.0, 64.0), vec2(300.0, 320.0)] {
+            let video = Rect::from_min_size(pos2(40.0, 80.0), size);
+            let center = play_rect(video);
+            assert_eq!(center.center(), video.center());
+            assert_eq!(center.width(), center.height());
+            assert!(video.contains_rect(center));
+            for playing in [false, true] {
+                let input = egui::RawInput { events: vec![Event::PointerMoved(center.center())], ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    play_button(ui, NodeId(1), center, playing);
+                });
+                out.textures_delta.clear();
+                let painted = out.shapes.iter().any(|s| s.shape.visual_bounding_rect().intersects(video));
+                assert_eq!(painted, !playing);
+            }
         }
     }
 
@@ -611,7 +642,10 @@ mod tests {
             }
         }
         let file = std::env::temp_dir().join(format!("designer-preview-{}.mp4", std::process::id()));
-        let (session, video, plain) = design();
+        let (mut session, video, plain) = design();
+        let made = session.execute("node.create", &json!({"type":"frame","width":340,"height":340,"x":-330,"y":-150})).unwrap();
+        let slide = NodeId(made["id"].as_u64().unwrap());
+        session.execute("node.reparent", &json!({"ids":[video], "parent":slide})).unwrap();
         let mut app = FigApp::new(session, Box::new(SaveTo(file.clone())));
         let ctx = framework::headless_context();
         let mut controls = VideoControls::default();
@@ -634,7 +668,11 @@ mod tests {
         let doc = app.session.ds().unwrap().doc.clone();
         let selection = app.session.selection().to_vec();
         assert!(ctx.read_response(Id::unique(("video", plain))).is_none());
-        let badge = ctx.read_response(Id::unique(("video", video))).expect("a play button even before selection");
+        let play = ctx.read_response(Id::unique(("video", video))).expect("a play button even before selection").rect.center();
+        let bounds = video::bounds(&doc, video).unwrap();
+        assert!(play.distance(app.to_screen(bounds.center().x, bounds.center().y)) < 0.1);
+        let slide = doc.world_bounds(slide).unwrap();
+        let slide = Rect::from_min_max(app.to_screen(slide.x0, slide.y0), app.to_screen(slide.x1, slide.y1));
         let id = Id::unique(("preview", video));
         let mut gesture = |start: Pos2, end: Pos2, controls: &mut VideoControls| {
             for pressed in [true, false] {
@@ -647,7 +685,13 @@ mod tests {
             }
             frame(&mut app, controls, vec![]);
         };
-        gesture(badge.rect.center(), badge.rect.center(), &mut controls);
+        gesture(play, play, &mut controls);
+        assert!(controls.active.as_ref().unwrap().last_tick.is_some());
+        let bar = ctx.read_response(id.with("bar")).unwrap().rect;
+        assert!(!bar.intersects(slide));
+        gesture(play, play, &mut controls);
+        assert!(controls.active.as_ref().unwrap().last_tick.is_none());
+        gesture(play, play, &mut controls);
         assert!(controls.active.as_ref().unwrap().last_tick.is_some());
         let pause = ctx.read_response(id.with(Icon::Pause)).unwrap().rect.center();
         gesture(pause, pause, &mut controls);
