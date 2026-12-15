@@ -24,7 +24,7 @@ import { EDIT_MODES, EDIT_STEPS } from "../contracts/editor";
 import { env, serverKind } from "./lib/env";
 import { routeFor } from "./lib/providers";
 import { deviceName } from "./lib/devices";
-import { dockSkills, videoSettings } from "./lib/skills";
+import { dockSkillContext, videoSettings } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { myKeys } from "./my-keys";
@@ -640,6 +640,8 @@ export type ToolSessionOptions = {
   finalsOff?: boolean;
   /** Whether `skill_read` is active for this session. */
   skills?: boolean;
+  skillDrafts?: boolean;
+  skillSuggestions?: boolean;
   /** Whether live timeline NLE tools are active for this turn (overrides page-based NLE gating when set). */
   nle?: boolean;
   /** Whether layered Animator tools (`anim_*`) are backed by a local engine or connected Mac (default true when omitted). */
@@ -649,6 +651,12 @@ export type ToolSessionOptions = {
   /** Plugin tools registered on the server. */
   plugged?: PluginTools;
 };
+
+async function skillAvailability(username: string, turn?: string | null) {
+  if (!turn || unattended(username, turn)) return {};
+  const { skills, learning } = await dockSkillContext(username);
+  return { skills: skills.length > 0, skillDrafts: true, skillSuggestions: !!learning?.enabled };
+}
 
 /**
  * Returns the consolidated MCP tool definitions for a session.
@@ -698,6 +706,8 @@ export function listToolsForSession(opts: ToolSessionOptions = {}): ToolDef[] {
       if (plugged?.replaced.has(t.name)) return false;
       if (notHere(t.name, finalsOff)) return false;
       if (!skills && t.name === "skill_read") return false;
+      if (!opts.skillDrafts && (t.name === "skill_create" || t.name === "skill_update")) return false;
+      if (!opts.skillSuggestions && t.name === "skill_propose") return false;
       if (!allowNle && NLE_TOOLS.has(t.name)) return false;
       if (!allowAnimator && ANIMATOR_TOOLS.has(t.name)) return false;
       if (dock && t.name === "upload_file") return false;
@@ -2058,7 +2068,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
       const active = enableSessionDomains(sessionKey, domains);
       const dock = isJob(auth);
       const finalsHidden = !!(await mainSourceFor(user.username));
-      const skills = dock && !unattended(user.username, turn ?? "") && (await dockSkills(user.username)).length > 0;
+      const skillTools = await skillAvailability(user.username, turn);
       const nle = dock && nleHere(auth.get("authorization") ?? undefined);
       const animator = animatorEngineStatus(user.username).cli;
       const enabledSet = new Set<ToolDomain>(domains);
@@ -2066,7 +2076,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
         domains,
         dock,
         finalsOff: finalsHidden,
-        skills,
+        ...skillTools,
         nle,
         animator,
         hasEditorStyle: hasStyle(user.username),
@@ -2391,7 +2401,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
       const turnPage = pageOfTurn(turn)?.path;
       // skill_read (mcp-tools/skills.ts): only while the account has a skill on, in a reply someone is there for
       const finalsOff = !!(await mainSourceFor(user.username));
-      const skills = dock && !unattended(user.username, turn ?? "") && (await dockSkills(user.username)).length > 0;
+      const skillTools = await skillAvailability(user.username, turn);
       // the editor commands (mcp-tools/nle.ts): only on a turn sent from a timeline page, so no other chat carries them
       const nle = dock && nleHere(auth.get("authorization") ?? undefined);
       const animator = animatorEngineStatus(user.username).cli;
@@ -2417,7 +2427,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         sessionKey,
         dock,
         finalsOff,
-        skills,
+        ...skillTools,
         nle,
         animator,
         hasEditorStyle: hasStyle(user.username),

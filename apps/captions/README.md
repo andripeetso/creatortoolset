@@ -36,6 +36,21 @@ The built-in processes in `contracts/video-skills.ts` are available without an i
 skill slots. The Assistant opens the matching process through `editor_guide`. The Editor uses the cut guidance
 when choosing takes and shots, and the review criteria when checking a first cut. Personal skills still apply.
 
+## Personal skills in Assistant
+
+Ask Assistant to save a reusable method, for example “Save this as a skill for how I open a film.”
+Open **Review skill** to see the request, reason, scope and full draft. Edit the text, then choose **Save skill**
+or **Dismiss**. New skills belong to you and apply in the chat's workspace. With no workspace they apply
+everywhere. An update keeps the existing scope, which can include other workspaces. Use **Undo** after a save
+or open **Version history** from a personal skill's menu in **Settings → Skills** to restore earlier text.
+Personal skills supplement the built-in guidance. They stay separate from shared skills and Community.
+
+**Skill suggestions** starts off in each workspace. Turn it on to let Assistant look for repeated feedback in
+your approved edits with an editing style during video work. You can exclude individual skills from suggestions.
+Each suggestion shows your words from two different edits and needs the same review. Dismissed suggestions
+stay dismissed until there is new feedback. Asking directly for a draft works with suggestions off.
+A short standing preference can still go in Memory.
+
 ## Documentary projects
 
 In Assistant, describe the moment you need, including the era, action and duration. Choose the Media folder and computer in Settings → Folders. The Assistant can use a selected top-level Media Library folder for project membership. If it is the old A-roll group, verify the folder before binding it. Binding keeps the children and gives A-roll a separate home. Undo is available. Project membership and source category are independent.

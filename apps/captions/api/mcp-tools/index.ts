@@ -275,6 +275,9 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   remember: "assistant",
   forget: "assistant",
   skill_read: "assistant",
+  skill_create: "assistant",
+  skill_update: "assistant",
+  skill_propose: "assistant",
   chats_list: "assistant",
   chat_read: "assistant",
 };

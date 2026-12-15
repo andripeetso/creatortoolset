@@ -10,7 +10,7 @@ import type { SessionUser } from "./users";
 import { aiFor, aiScope, completeWithFallback } from "./ai-complete";
 import { cleanTitle, sourceOf, TITLE_SYSTEM, titlePrompt, type TitleSource } from "./lib/chat-title";
 import { findUser } from "./users";
-import { jobTurn, mintJobToken, moveJobTokens, onRecoverableJob, revokeJobTokens, touchJobTokens } from "./auth";
+import { innerCall, jobTurn, mintJobToken, moveJobTokens, onRecoverableJob, revokeJobTokens, touchJobTokens } from "./auth";
 import { announceSoon } from "./lib/announce-soon";
 import { noteFailure } from "./lib/failures";
 import { env, hasTeam, serverKind } from "./lib/env";
@@ -20,7 +20,9 @@ import { validTimezone } from "../contracts/automations";
 import { canSteer, steerReply } from "./lib/steering";
 import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, onRelayReady, onReplyDelivery, waitingForRelay, refusedDelivery, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
-import { dockSkills, skillLines } from "./lib/skills";
+import { dockSkillContext, removeSkill, restoreSkill, saveSkillProposal, SkillError, skillLines } from "./lib/skills";
+import { explicitWorkspaceId } from "./lib/workspace-scope";
+import type { SkillDraft, SkillProposal } from "../contracts/skills";
 import { slug } from "./lib/workshop/folder";
 import { myKeys } from "./my-keys";
 import { MY_KEYS, type MyKeyEnv } from "../contracts/service-keys";
@@ -97,6 +99,7 @@ Never give a cause for a job's or a computer's state that you did not read from 
 ${EDIT_START}
 
 You have Creator Toolset's MCP tools (the creator-toolset server) for the app's pre-work, Media Library, NLE timelines, Review, Finals, Workshop, Designer, Analyzer, and Animator. Use whatever combination of Creator Toolset tools and your own harness tools produces the best result for the user (never invent synthetic procedural WAV sound effects when real/library SFX exist, and never mutate original footage files):
+- When asked to save a reusable method, draft a personal skill (skill_create or skill_update in the assistant tools). Distill the goal and checks, leaving creative choices open. Use remember for a simple standing preference. A skill draft needs the person's Save, so leave it out of memory and don't claim it is saved.
 - setup_status: what is set up (the AI, logins, which keys are saved, the workspace count). Call it before you walk someone through setup.
 - report_bug: when the user says something in the app doesn't work, is stuck or is missing, or asks for a feature, it is a report for the Creator Toolset team. Help if you can, and offer to report it; look into it first (setup_status, the page they are on) and put everything you found in the report. It puts a Send report card under your reply: say in two lines what the report says and end your reply. It goes only when they press Send report.
 - The workshop_* tools (workspaces (workshop_projects), projects (workshop_sessions), pieces, a project's sources, the workspace the app is in; the API calls a workspace a project and a project a session), list_reviews, get_review, resolve_comment, review_set_approval and review_share (a video's public share link) work on the user's own content. review_comment writes a comment or a reply on a video, review_update renames or files it, review_folders lists or makes folders, review_trash bins it.
@@ -1140,9 +1143,10 @@ function everyChat(conv: Conv): AssistantMessage[][] {
  * A tool's question as a Yes / No card under the reply, with the call it stands for kept here. The same call asked
  * twice in one reply keeps its one card. false when the reply is gone or already has too many.
  */
-export function askConfirm(username: string, turn: string, question: string, call: { tool: string; args: unknown }, labels?: { yes: string; no: string }): boolean {
+export function askConfirm(username: string, turn: string, question: string, call: { tool: string; args: unknown }, labels?: { yes: string; no: string; skill?: SkillProposal }): boolean {
   const m = messageOf(username, turn);
   if (!m || m.role !== "assistant") return false;
+  if (labels?.skill && (m.status !== "thinking" || unattended(username, turn))) return false;
   const conv = load(username);
   const calls = (conv.calls ??= {});
   const list = (m.confirms ??= []);
@@ -2847,9 +2851,13 @@ function productionNote(username: string, list: AssistantMessage[], files: Recor
 async function turnKnows(username: string, reply: string): Promise<{ memory: string; skills: string }> {
   const ws = await workspaceOfTurn(username, reply);
   const inWs = <T,>(fn: () => Promise<T>) => (ws ? workspaceScope.run({ id: ws }, fn) : fn());
+  const { skills, learning } = await inWs(() => dockSkillContext(username));
+  const hint = ws && learning?.enabled && !unattended(username, reply)
+    ? "Skill suggestions are on here. During relevant video work you can check skill_propose for repeated feedback on approved edits. Leave one-off fixes in the project."
+    : "";
   return {
     memory: (await inWs(() => memoryBlock({ username } as SessionUser))) + (await workspaceNote(username, ws, reply)),
-    skills: skillLines(await inWs(() => dockSkills(username)), "tool"),
+    skills: [skillLines(skills, "tool"), hint].filter(Boolean).join("\n"),
   };
 }
 
@@ -4942,13 +4950,38 @@ assistantApp.post("/approvals/:id", async (c) => {
  */
 assistantApp.post("/confirms/:id", async (c) => {
   const u = c.get("user");
-  const b = (await c.req.json().catch(() => null)) as { yes?: unknown } | null;
-  if (typeof b?.yes !== "boolean") return c.json({ error: "Say yes: true or false" }, 400);
+  const b = (await c.req.json().catch(() => null)) as { yes?: unknown; undo?: boolean; skill?: Pick<SkillDraft, "when" | "body"> } | null;
+  if (b?.undo !== true && typeof b?.yes !== "boolean") return c.json({ error: "Say yes: true or false" }, 400);
   const id = c.req.param("id");
   const conv = load(u.username);
   const q = everyChat(conv).flat().flatMap((m) => m.confirms ?? []).find((x) => x.id === id);
   if (!q) return c.json({ error: "Not found" }, 404);
-  if (q.status !== "waiting" || answering.has(id)) return c.json({ error: "Already answered" }, 409);
+  if (q.skill && (u.role === "visitor" || innerCall.getStore() || (c.req.header("authorization") && !c.get("clientSession"))))
+    return c.json({ error: "Review this skill in Assistant." }, 403);
+  if (answering.has(id)) return c.json({ error: "Already answering" }, 409);
+  if (b.undo === true) {
+    const saved = q.skill?.saved;
+    if (!q.skill || !saved || q.status !== "done") return c.json({ error: "No skill save to undo." }, 409);
+    answering.add(id);
+    try {
+      const restored = q.skill.before
+        ? await restoreSkill(u.username, saved.id, q.skill.before.updatedAt, saved.updatedAt)
+        : await removeSkill(u.username, saved.id, saved.updatedAt);
+      if (!restored) return c.json({ error: "The skill is no longer available." }, 409);
+      delete q.skill.saved;
+      q.result = "Skill save undone";
+      save(u.username);
+      tell(u.username);
+      announce(u.username, "skills");
+      return c.json(view(u.username, u.role === "admin"));
+    } catch (e) {
+      if (e instanceof SkillError) return c.json({ error: e.message }, e.status);
+      throw e;
+    } finally {
+      answering.delete(id);
+    }
+  }
+  if (q.status !== "waiting") return c.json({ error: "Already answered" }, 409);
   const call = conv.calls?.[id];
   const findChat = () => {
     const v = load(u.username);
@@ -4958,6 +4991,28 @@ assistantApp.post("/confirms/:id", async (c) => {
   if (!b.yes) {
     q.status = "no";
     if (call) recordLedgerTool(findChat(), call.tool, "confirmed (no)");
+  } else if (q.skill) {
+    // A reviewed draft is saved directly, never by replaying the tool that proposed it.
+    if (typeof b.skill?.when !== "string" || typeof b.skill.body !== "string")
+      return c.json({ error: "Open the draft in an updated app to review the text before saving." }, 400);
+    answering.add(id);
+    try {
+      const { workspace } = q.skill;
+      if (workspace && !(await explicitWorkspaceId(u, workspace.id))) return c.json({ error: "This workspace is no longer available." }, 409);
+      const { id: skillId, updatedAt, name, when, body, on } = await saveSkillProposal(u.username, q.skill, b.skill);
+      q.skill.draft = { name, when, body };
+      q.skill.saved = { id: skillId, updatedAt };
+      q.status = "done";
+      q.result = on ? "Saved in Settings → Skills" : "Saved and switched off because the active skill limit is full";
+      announce(u.username, "skills");
+      if (call) recordLedgerTool(findChat(), call.tool, "Saved personal skill");
+      succeeded = true;
+    } catch (e) {
+      if (e instanceof SkillError) return c.json({ error: e.message }, e.status);
+      throw e;
+    } finally {
+      answering.delete(id);
+    }
   } else if (!call || !confirmRunner) {
     Object.assign(q, { status: "failed", result: "Expired: ask again" });
   } else {

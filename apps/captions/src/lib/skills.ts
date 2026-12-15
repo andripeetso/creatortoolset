@@ -1,6 +1,6 @@
 import type { EditFormat } from "@contracts/editor-policy";
 import type { VideoOverrides, VideoSettings } from "@contracts/video-skills";
-import type { SharedSkill, Skill, SkillDraft, SkillPlace } from "@contracts/skills";
+import type { SharedSkill, Skill, SkillDraft, SkillLearning, SkillPlace, SkillRevision } from "@contracts/skills";
 import { bodyOf } from "@/lib/body";
 
 /** Settings → Skills: the page's calls to /api/skills (api/skills.ts). A refusal's own words are the error. */
@@ -18,13 +18,17 @@ async function call<T>(path: string, method = "GET", body?: unknown): Promise<T>
 }
 
 /** The person's own skills, and the ones their packs and the server's plug-ins bring. */
-export const listSkills = () => call<{ skills: Skill[]; shared?: SharedSkill[]; video?: VideoSettings }>("");
+export const listSkills = () => call<{ skills: Skill[]; shared?: SharedSkill[]; video?: VideoSettings; learning?: Record<string, SkillLearning> }>("");
 export const updateVideoSkill = (format: EditFormat, patch: VideoOverrides) => call<VideoSettings>(`/video/${format}`, "PATCH", patch);
 export const resetVideoSkills = (format?: EditFormat) => call<VideoSettings>(format ? `/video/${format}` : "/video", "DELETE");
 export const addSkill = (draft: SkillDraft & { place: SkillPlace }) => call<Skill>("", "POST", draft);
 /** `projectIds: null` = every project. */
 export const updateSkill = (id: string, patch: Partial<SkillDraft> & { on?: boolean; projectIds?: string[] | null; place?: SkillPlace }) => call<Skill>(`/${encodeURIComponent(id)}`, "PATCH", patch);
 export const removeSkill = (id: string) => call<{ ok: true }>(`/${encodeURIComponent(id)}`, "DELETE");
+export const skillHistory = (id: string) => call<SkillRevision[]>(`/${encodeURIComponent(id)}/history`);
+export const restoreSkill = (id: string, revision: number, expected: number) => call<Skill>(`/${encodeURIComponent(id)}/restore`, "POST", { revision, expected });
+export const setSkillLearning = (workspace: string, patch: { enabled: boolean } | { skill: string; excluded: boolean }) =>
+  call<SkillLearning>(`/learning/${encodeURIComponent(workspace)}`, "PUT", patch);
 export const setSharedOn = (id: string, on: boolean) => call<SharedSkill>(`/shared/${encodeURIComponent(id)}`, "PATCH", { on });
 
 /** A dropped item as the browser hands it over: a file, or a folder to look through. */

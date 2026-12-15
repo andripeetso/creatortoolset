@@ -229,6 +229,7 @@ export interface AssistantApproval {
  * `result`); No drops it ("no").
  */
 export interface AssistantConfirm {
+  skill?: import("./skills").SkillProposal;
   id: string;
   question: string;
   at: number;

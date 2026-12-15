@@ -169,6 +169,21 @@ struct AssistantApproval: Decodable, Equatable, Identifiable {
 /// and the card then says how it went; No drops it. A newer server sends these, so every field
 /// may be missing.
 struct AssistantConfirm: Decodable, Equatable, Identifiable {
+    struct Skill: Decodable, Equatable {
+        struct Instructions: Decodable, Equatable {
+            var when: String
+            var body: String
+        }
+        struct Saved: Decodable, Equatable { var id: String }
+        var scope: String
+        var reason: String
+        var quotes: [String]
+        var suggested: Bool
+        var draft: Instructions
+        var before: Instructions?
+        var saved: Saved?
+    }
+    var skill: Skill?
     var id: String
     var question: String
     var at: Double
@@ -177,7 +192,7 @@ struct AssistantConfirm: Decodable, Equatable, Identifiable {
     /// Why it failed.
     var result: String?
 
-    enum CodingKeys: String, CodingKey { case id, question, at, status, result }
+    enum CodingKeys: String, CodingKey { case id, question, at, status, result, skill }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -186,6 +201,7 @@ struct AssistantConfirm: Decodable, Equatable, Identifiable {
         at = (try? c.decode(Double.self, forKey: .at)) ?? 0
         status = (try? c.decode(String.self, forKey: .status)) ?? ""
         result = try? c.decodeIfPresent(String.self, forKey: .result)
+        skill = try? c.decodeIfPresent(Skill.self, forKey: .skill)
     }
 }
 
@@ -535,8 +551,14 @@ final class AssistantModel: ObservableObject {
     }
 
     /// Yes or No to a question the reply put before deleting, publishing or sending something.
-    func answer(confirm id: String, yes: Bool) async {
-        await write("/api/assistant/confirms/\(id)", json: ["yes": yes])
+    func answer(confirm id: String, yes: Bool, skill: AssistantConfirm.Skill.Instructions? = nil) async {
+        var fields: [String: Any] = ["yes": yes]
+        if let skill { fields["skill"] = ["when": skill.when, "body": skill.body] }
+        await write("/api/assistant/confirms/\(id)", json: fields)
+    }
+
+    func undoSkillSave(_ id: String) async {
+        await write("/api/assistant/confirms/\(id)", json: ["undo": true])
     }
 
     /// The page the assistant opened was opened here: no other screen opens it again.

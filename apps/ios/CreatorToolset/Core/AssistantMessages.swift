@@ -392,14 +392,55 @@ struct AssistantApprovalCard: View {
 struct AssistantConfirmCard: View {
     let confirm: AssistantConfirm
     @State private var pressed: Bool?
+    @State private var reviewing = false
+    @State private var draft = AssistantConfirm.Skill.Instructions(when: "", body: "")
 
     var body: some View {
         if confirm.status == "waiting" {
-            AskCard(eyebrow: "The assistant asks", title: confirm.question) {
-                WideButton(title: "Yes", busy: pressed == true) { answer(true) }
-                WideButton(title: "No", kind: .plain, busy: pressed == false) { answer(false) }
+            AskCard(eyebrow: confirm.skill == nil ? "The assistant asks" : "Personal skill", title: confirm.question, detail: confirm.skill?.scope) {
+                if let skill = confirm.skill {
+                    WideButton(title: "Review skill", busy: pressed == true) {
+                        draft = skill.draft
+                        reviewing = true
+                    }
+                } else {
+                    WideButton(title: "Yes", busy: pressed == true) { answer(true) }
+                }
+                WideButton(title: confirm.skill == nil ? "No" : "Dismiss", kind: .plain, busy: pressed == false) { answer(false) }
             }
             .disabled(pressed != nil)
+            .sheet(isPresented: $reviewing) {
+                if let skill = confirm.skill {
+                    NavigationStack {
+                        Form {
+                            Section("Personal skill · \(skill.scope)") {
+                                Text(confirm.question).bold()
+                                Text(skill.reason)
+                            }
+                            Section(skill.suggested ? "Your feedback on two approved edits" : "Your request") {
+                                ForEach(skill.quotes.indices, id: \.self) { Text(skill.quotes[$0]) }
+                            }
+                            if let before = skill.before {
+                                DisclosureGroup("Current instructions") {
+                                    Text(before.when)
+                                    Text(before.body)
+                                }
+                            }
+                            Section("When to use it") { TextField("When to use it", text: $draft.when, axis: .vertical) }
+                            Section("Proposed instructions") { TextField("Instructions", text: $draft.body, axis: .vertical) }
+                        }
+                        .navigationTitle("Review skill")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { reviewing = false } }
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Save skill") { reviewing = false; answer(true) }
+                                    .disabled(draft.when.isEmpty || draft.body.isEmpty || pressed != nil)
+                            }
+                        }
+                    }
+                }
+            }
         } else if confirm.status == "failed" {
             // it went wrong: the reason, in red
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -412,8 +453,18 @@ struct AssistantConfirmCard: View {
         } else {
             HStack(spacing: 6) {
                 Image(systemName: confirm.status == "done" ? "checkmark" : "xmark").font(.caption.weight(.semibold))
-                Text(confirm.status == "done" ? "Done" : "Not done").fontWeight(.medium)
+                Text(confirm.status == "done" ? (confirm.skill == nil ? "Done" : confirm.result ?? "Saved") : "Not done").fontWeight(.medium)
                 Text(confirm.question).lineLimit(1).truncationMode(.tail)
+                if confirm.skill?.saved != nil {
+                    Button("Undo") {
+                        pressed = true
+                        Task {
+                            await AssistantModel.shared.undoSkillSave(confirm.id)
+                            pressed = nil
+                        }
+                    }
+                    .disabled(pressed != nil)
+                }
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -424,7 +475,7 @@ struct AssistantConfirmCard: View {
     private func answer(_ yes: Bool) {
         pressed = yes
         Task {
-            await AssistantModel.shared.answer(confirm: confirm.id, yes: yes)
+            await AssistantModel.shared.answer(confirm: confirm.id, yes: yes, skill: yes && confirm.skill != nil ? draft : nil)
             pressed = nil
         }
     }

@@ -75,6 +75,18 @@ final class AssistantTests: XCTestCase {
         XCTAssertNil(try self.view(Self.seeded).messages[8].confirms)
     }
 
+    func testPersonalSkillReview() throws {
+        let card = try JSONDecoder().decode(AssistantConfirm.self, from: Data(#"""
+        {"id":"q1","question":"Update your personal skill?","status":"waiting",
+         "skill":{"scope":"Tiny Acrobatics","reason":"Show the result","quotes":["Show the landing","Start at the end"],"suggested":true,
+                  "before":{"when":"Opening","body":"Start at takeoff"},"draft":{"when":"Opening","body":"Start with the landing"}}}
+        """#.utf8))
+        XCTAssertTrue(try XCTUnwrap(card.skill).suggested)
+        XCTAssertEqual(card.skill?.before?.body, "Start at takeoff")
+        XCTAssertEqual(card.skill?.draft.body, "Start with the landing")
+        XCTAssertNil(card.skill?.saved)
+    }
+
     func testNoAIConnectedReads() throws {
         let view = try view(Self.none)
         XCTAssertFalse(view.connected)

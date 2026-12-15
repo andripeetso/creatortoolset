@@ -128,7 +128,12 @@ export const unreadChat = (id: string) => call<unknown>(`/chats/${encodeURICompo
 export const branchChat = (id: string, from: string) => call<{ id: string }>(`/chats/${encodeURIComponent(id)}/branch`, "POST", { from });
 /** Allow or deny something the reply asked to do on the Mac. */
 /** Yes or No to a question the assistant put before deleting, publishing or sending something. */
-export const answerConfirm = (id: string, yes: boolean) => call<AssistantView>(`/confirms/${encodeURIComponent(id)}`, "POST", { yes });
+export const answerConfirm = (id: string, yes: boolean, skill?: { when: string; body: string }) =>
+  call<AssistantView>(`/confirms/${encodeURIComponent(id)}`, "POST", { yes, skill });
+export async function undoSkillSave(id: string) {
+  const result = await call<AssistantView>(`/confirms/${encodeURIComponent(id)}`, "POST", { undo: true });
+  if (!result.ok) throw new Error(result.error);
+}
 export const answerApproval = (id: string, allow: boolean) => call<AssistantView>(`/approvals/${encodeURIComponent(id)}`, "POST", { allow });
 
 /** A conversation as plain text, for Copy. */

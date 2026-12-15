@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -67,9 +68,9 @@ const tool = async (authorization: string, name: string, args: Row = {}) => {
 };
 
 /** One turn of the dock in a new chat (so every turn's prompt has the same history): what the Mac was sent, and the tools its token lists. */
-const dockTurn = async () => {
+const dockTurn = async (text = "What can you do?") => {
   await call(me, "/api/assistant", "DELETE");
-  expect((await call(me, "/api/assistant/turn", "POST", { text: "What can you do?" })).status).toBe(202);
+  expect((await call(me, "/api/assistant/turn", "POST", { text })).status).toBe(202);
   const job = await claim();
   const token = `Bearer ${job.mcp!.token}`;
   const tools = await toolsOf(token);
@@ -250,7 +251,7 @@ describe("where a skill reaches", () => {
     expect(dock.job.system + dock.job.user).not.toContain("Open on the result");
     expect(dock.job.files).toBeUndefined();
     // the assistant opens it with its one tool, by the name on its line
-    expect(JSON.parse((await tool(dock.token, "skill_read", { name: "Hook rules" })).text)).toEqual({ name: "Hook rules", when: HOOKS.when, text: HOOKS.body });
+    expect(JSON.parse((await tool(dock.token, "skill_read", { name: "Hook rules" })).text)).toEqual({ name: "Hook rules", when: HOOKS.when, text: HOOKS.body, revision: skill.updatedAt });
     expect(await tool(dock.token, "skill_read", { name: "Nothing" })).toEqual({ error: true, text: "No skill of that name is on. On now: Hook rules." });
     expect(await tool(fullKey, "skill_read", { name: "Hook rules" })).toEqual({ error: true, text: "skill_read is for the assistant only." });
     await dock.end();
@@ -284,7 +285,8 @@ describe("where a skill reaches", () => {
     const job = await claim();
     expect(job.system.startsWith(SYSTEM)).toBe(true);
     expect(job.system).not.toContain("[Skill ");
-    expect((await toolsOf(`Bearer ${job.mcp!.token}`)).map((t) => t.name)).not.toContain("skill_read");
+    expect((await toolsOf(`Bearer ${job.mcp!.token}`)).filter(t => String(t.name).startsWith("skill_"))).toEqual([]);
+    expect((await tool(`Bearer ${job.mcp!.token}`, "skill_create", { ...HOOKS, quote: "Three hooks." })).error).toBe(true);
     // not listed, and called by its name anyway it opens nothing
     expect(await tool(`Bearer ${job.mcp!.token}`, "skill_read", { name: "Hook rules" })).toEqual({ error: true, text: "A scheduled run reads no skills: carry on without one." });
     await relay(`${job.id}/done`, { text: "Done." });
@@ -450,6 +452,129 @@ describe("who may write a skill", () => {
     expect((await call(theirs, `/api/skills/${skill.id}`, "DELETE")).status).toBe(404);
     expect((await call(theirs, "/api/skills/read?name=Hook%20rules")).status).toBe(409);
     expect((await mine())[0]!.body).toBe(HOOKS.body);
+  });
+});
+
+describe("personal skill drafts", () => {
+  const latest = async () => (await call<import("../contracts/assistant").AssistantView>(me, "/api/assistant")).body.messages.flatMap(m => m.confirms ?? []).at(-1)!;
+  const reason = "Keep the opening focused.";
+  const draft = { ...HOOKS, reason, quote: "Save my opening method" };
+  const begin = async () => {
+    await clear();
+    const { project } = await workshop("Tiny Acrobatics");
+    await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: project });
+    return project;
+  };
+
+  it("shows only a draft until the person saves the reviewed text, with the original workspace and version-safe undo", async () => {
+    const project = await begin();
+    const chat = await dockTurn(draft.quote);
+    expect(chat.tools.map(t => t.name)).toContain("skill_create");
+    expect(chat.tools.map(t => t.name)).not.toContain("skill_propose");
+    expect(chat.job.user).not.toContain("Skill suggestions are on");
+    expect((await tool(fullKey, "skill_create", draft)).error).toBe(true);
+    expect((await tool(chat.token, "skill_create", { ...draft, quote: "Something else" })).error).toBe(true);
+    expect((await tool(chat.token, "skill_propose")).error).toBe(true);
+    expect((await tool(chat.token, "skill_create", draft)).text).toContain("awaiting_review");
+    await chat.end();
+    expect(await mine()).toEqual([]);
+    const card = await latest();
+    expect(card.skill).toMatchObject({ draft: HOOKS, workspace: { id: project }, suggested: false, quotes: [draft.quote] });
+    const path = "/api/assistant/confirms/" + card.id;
+    const body = { yes: true, skill: { ...HOOKS, name: "Different", body: "Show the result.", projectIds: null } };
+    expect((await call({ authorization: fullKey }, path, "POST", body)).status).toBe(403);
+    expect((await call({ cookie: await cookieOf("nico") }, path, "POST", body)).status).toBe(404);
+    expect((await call(me, path, "POST", { yes: true })).status).toBe(400);
+    expect((await call(me, path, "POST", body)).status).toBe(200);
+    expect((await call(me, path, "POST", body)).status).toBe(409);
+    const saved = (await mine())[0]!;
+    expect(saved).toMatchObject({ name: HOOKS.name, projectIds: [project], body: body.skill.body });
+    expect((await latest()).skill?.saved).toEqual({ id: saved.id, updatedAt: saved.updatedAt });
+    expect((await call({ authorization: fullKey }, path, "POST", { undo: true })).status).toBe(403);
+    expect((await call(me, path, "POST", { undo: true })).status).toBe(200);
+    expect((await call(me, path, "POST", { undo: true })).status).toBe(409);
+    expect(await mine()).toEqual([]);
+  });
+
+  it("preserves scope, lets the user dismiss and restore, and refuses stale revisions", async () => {
+    await begin();
+    const old = await add(HOOKS);
+    const chat = await dockTurn(draft.quote);
+    const revised = { ...draft, body: "Start with the payoff.", revision: old.updatedAt };
+    const path = "/api/skills/" + old.id;
+    expect((await tool(chat.token, "skill_update", { ...revised, revision: 1 })).error).toBe(true);
+    const propose = async (body: string) => {
+      expect((await tool(chat.token, "skill_update", { ...revised, body })).error).toBe(false);
+      const card = await latest();
+      expect(card.skill).toMatchObject({ scope: "All workspaces", before: HOOKS });
+      return "/api/assistant/confirms/" + card.id;
+    };
+    await call(me, await propose("Another option."), "POST", { yes: false });
+    expect((await mine())[0]).toEqual(old);
+    const stale = await propose("Earlier option.");
+    const accept = await propose(revised.body);
+    await chat.end();
+    expect((await call(me, accept, "POST", { yes: true, skill: revised })).status).toBe(200);
+    expect((await call(me, stale, "POST", { yes: true, skill: revised })).status).toBe(409);
+    const saved = (await mine())[0]!;
+    expect(saved.body).toBe(revised.body);
+    expect(saved.projectIds).toBeUndefined();
+    expect((await call(me, path + "/history")).body).toEqual([{ ...HOOKS, reason, updatedAt: old.updatedAt }]);
+    const restore = (expected: number) => call(me, path + "/restore", "POST", { revision: old.updatedAt, expected });
+    expect((await restore(old.updatedAt)).status).toBe(409);
+    expect((await restore(saved.updatedAt)).body).toMatchObject(HOOKS);
+    expect((await call(me, accept, "POST", { undo: true })).status).toBe(409);
+    expect((await call(me, path + "/history")).body).toHaveLength(2);
+  });
+
+  it("limits suggestions to opted-in skills and the maker's own feedback across distinct approved edits", async () => {
+    const workspaceId = await begin();
+    const old = await add(HOOKS);
+    const prefsPath = "/api/skills/learning/" + workspaceId;
+    const set = (patch: Row) => call(me, prefsPath, "PUT", patch);
+    expect((await call({ authorization: fullKey }, prefsPath, "PUT", { enabled: true })).status).toBe(403);
+    expect((await set({ enabled: true })).body).toEqual({ enabled: true, excluded: [] });
+    const { editDir } = await import("./editor/store");
+    const { workspaceStylesFile } = await import("./editor/styles");
+    const quotes = ["Show the landing first", "Start on the landing"];
+    const learned = [...quotes, "Other person's note"].map((text, i) => {
+      const editId = randomUUID();
+      mkdirSync(editDir(editId), { recursive: true });
+      writeFileSync(path.join(editDir(editId), "edit.json"), JSON.stringify({ id: editId, createdBy: i === 2 ? "nico" : "ana", projectId: workspaceId }));
+      return { editId, workspaceId, notes: [text], at: i + 1, cut: { seconds: 12 }, rounds: 0 };
+    });
+    const file = workspaceStylesFile(workspaceId);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ editing: [{ id: "cuts", name: "Cuts", learned }] }));
+    const chat = await dockTurn("Work on my video");
+    expect(chat.tools.map(t => t.name)).toContain("skill_propose");
+    expect(chat.job.user).toContain("Skill suggestions are on");
+    expect(chat.job.user).not.toContain(quotes[0]);
+    const propose = (args?: Row) => tool(chat.token, "skill_propose", args);
+    const notes = JSON.parse((await propose()).text);
+    expect(notes.feedback).toHaveLength(2);
+    expect(JSON.stringify(notes)).not.toContain("Other person's note");
+    const suggestion = { ...HOOKS, body: "Show the landing.", quotes, reason, revision: old.updatedAt };
+    expect((await propose({ ...suggestion, quotes: [quotes[0], quotes[0]] })).error).toBe(true);
+    await set({ skill: old.id, excluded: true });
+    expect((await propose(suggestion)).error).toBe(true);
+    await set({ skill: old.id, excluded: false });
+    expect((await propose(suggestion)).text).toContain("awaiting_review");
+    expect(JSON.parse((await propose()).text).feedback).toEqual([]);
+    await chat.end();
+    const card = await latest();
+    expect(card.skill).toMatchObject({ suggested: true, quotes });
+    await set({ enabled: false });
+    expect((await call(me, "/api/assistant/confirms/" + card.id, "POST", { yes: true, skill: suggestion })).status).toBe(409);
+    expect((await mine())[0]).toEqual(old);
+    await set({ enabled: true });
+    expect((await call(me, "/api/assistant/confirms/" + card.id, "POST", { yes: true, skill: suggestion })).status).toBe(200);
+    const next = await dockTurn("Edit my next reel");
+    expect(JSON.parse((await tool(next.token, "skill_read", { name: HOOKS.name })).text).text).toBe(suggestion.body);
+    await next.end();
+    expect((await call(me, "/api/assistant/confirms/" + card.id, "POST", { undo: true })).status).toBe(200);
+    expect((await mine())[0]).toMatchObject(HOOKS);
+    await set({ enabled: false });
   });
 });
 

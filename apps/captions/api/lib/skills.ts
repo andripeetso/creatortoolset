@@ -4,7 +4,7 @@ import path from "node:path";
 import { PACK_LIMITS, PACK_SLOTS, isPackSkillSlot, skillNameKey, type InstalledPack, type PackSkillSlot } from "../../contracts/packs";
 import { EDIT_FORMATS, type EditFormat } from "../../contracts/editor-policy";
 import { cutGuidance, videoFields, videoFieldText, type VideoOverrides, type VideoSettings } from "../../contracts/video-skills";
-import { SKILL_LIMITS, plainText, checkSkill, everyProject, isSkillPlace, oneLine, pickedByStyle, placeLabel, placeOf, type SharedSkill, type Skill, type SkillPlace } from "../../contracts/skills";
+import { SKILL_LIMITS, plainText, checkSkill, everyProject, isSkillPlace, oneLine, pickedByStyle, placeLabel, placeOf, type SharedSkill, type Skill, type SkillPlace, type SkillDraft, type SkillLearning, type SkillProposal, type SkillRevision } from "../../contracts/skills";
 import type { ProviderOpts } from "../ai-complete";
 import { env } from "./env";
 import { pluginSkills } from "./plugin";
@@ -18,7 +18,7 @@ import { ask, onComputer } from "../work/on-computer";
  * Community packs live on the pack's installed record (api/lib/packs.ts), and a plug-in's in the plug-in
  * (api/lib/plugin.ts pluginSkills). This file keeps the personal skills, shared switches and changes to the built-in video skills:
  *
- *   $DATA_DIR/skills/<username>.json   {skills: Skill[], switched?: {<shared id>: on}, video?: VideoSettings}   (0600)
+ *   $DATA_DIR/skills/<username>.json   personal skills, switches, video settings, revisions and suggestion preferences   (0600)
  *
  * Where each place's skills go:
  * - assistant: the person's own only, a line each in the prompt and skill_read for a body (dockSkills).
@@ -28,10 +28,10 @@ import { ask, onComputer } from "../work/on-computer";
  * - editor.script: only the one an edit's editing style names (skillText).
  * What reaches a job is fixed in size and cut here again, whatever the files hold: at most SKILL_LIMITS.perTurn skills,
  * an own body at SKILL_LIMITS.body and a shared one at PACK_LIMITS.skillChars. Video processes are separate and selected by format. An account with no personal skills gets no line,
- * no file and no tool: every function here answers empty for it, and none of them throws.
+ * no file and no skill_read tool. It can still ask for a draft.
  *
  * A skill saved before places has none and is the assistant's (placeOf), as it was; it no longer goes to the Workshop.
- * Skills are written only through api/skills.ts, by the person at their own screen. No AI job writes one.
+ * The person saves through Settings or an Assistant card. Proposals never enter a prompt as active skills.
  */
 
 const USER = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -60,12 +60,14 @@ interface State {
   skills: Skill[];
   switched: Record<string, boolean>;
   video?: VideoSettings;
+  history?: Record<string, SkillRevision[]>;
+  learning?: Record<string, SkillLearning & { offered?: number }>;
 }
 
 async function readState(username: string): Promise<State> {
   if (!USER.test(username)) return { skills: [], switched: {} };
   try {
-    const state = JSON.parse(await readFile(fileOf(username), "utf-8")) as { skills?: unknown; switched?: unknown; video?: VideoSettings };
+    const state = JSON.parse(await readFile(fileOf(username), "utf-8")) as Partial<State>;
     const switched = state.switched && typeof state.switched === "object" && !Array.isArray(state.switched) ? Object.fromEntries(Object.entries(state.switched).filter(([, v]) => typeof v === "boolean")) : {};
     const video: VideoSettings = {};
     for (const format of EDIT_FORMATS) {
@@ -78,7 +80,7 @@ async function readState(username: string): Promise<State> {
       }
       if (Object.keys(changes).length) video[format] = changes;
     }
-    return { skills: Array.isArray(state.skills) ? state.skills.filter(isSkill) : [], switched, video };
+    return { skills: Array.isArray(state.skills) ? state.skills.filter(isSkill) : [], switched, video, history: state.history, learning: state.learning };
   } catch {
     return { skills: [], switched: {} };
   }
@@ -101,7 +103,10 @@ export async function listWorkspaceSkills(workspaceId: string): Promise<Skill[]>
 
 /** The account's own skills (plus workspace-level custom skills when `workspaceId` is given) in the order added. */
 export async function listSkills(username: string, workspaceId?: string | null): Promise<Skill[]> {
-  const own = (await readState(username)).skills;
+  return withWorkspaceSkills((await readState(username)).skills, workspaceId);
+}
+
+async function withWorkspaceSkills(own: Skill[], workspaceId?: string | null): Promise<Skill[]> {
   if (!isSafeWs(workspaceId)) return own;
   const ws = await readWorkspaceState(workspaceId);
   if (!ws.length) return own;
@@ -121,7 +126,7 @@ function change<T>(username: string, fn: (state: State) => T): Promise<T> {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
     const switched = Object.entries(state.switched).slice(-SWITCHES_KEPT);
-    await writeFile(tmp, JSON.stringify({ skills: state.skills, ...(state.video && Object.keys(state.video).length ? { video: state.video } : {}), ...(switched.length ? { switched: Object.fromEntries(switched) } : {}) }), { mode: 0o600 });
+    await writeFile(tmp, JSON.stringify({ ...state, video: state.video && Object.keys(state.video).length ? state.video : undefined, switched: switched.length ? Object.fromEntries(switched) : undefined }), { mode: 0o600 });
     await rename(tmp, file);
     return out;
   };
@@ -244,18 +249,20 @@ const noProjects = (place: SkillPlace, projectIds: string[] | undefined) => {
  * Add a skill for one place (none named: the assistant, as before places): on, for every project unless some are
  * ticked. With SKILL_LIMITS.perTurn already on there it is kept switched off, so what the person typed is not lost.
  */
-export function addSkill(username: string, raw: { name?: unknown; when?: unknown; body?: unknown; projectIds?: unknown; place?: unknown }): Promise<Skill> {
+export function addSkill(username: string, raw: { name?: unknown; when?: unknown; body?: unknown; projectIds?: unknown; place?: unknown }, proposal?: SkillProposal): Promise<Skill> {
   if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Settings → Skills lists."));
   const place = placeOf(raw);
   let draft: ReturnType<typeof draftOf>;
-  const projectIds = projectIdsOf(raw.projectIds);
+  const projectIds = proposal?.workspace ? [proposal.workspace.id] : projectIdsOf(raw.projectIds);
   try {
     draft = draftOf(raw, place);
     noProjects(place, projectIds);
   } catch (e) {
     return Promise.reject(e);
   }
-  return change(username, ({ skills }) => {
+  return change(username, (state) => {
+    const { skills } = state;
+    if (proposal) checkLearning(state, proposal);
     if (skills.length >= SKILL_LIMITS.perAccount) throw new SkillError(`An account keeps up to ${SKILL_LIMITS.perAccount} skills. Delete one first.`);
     if (skills.some((s) => placeOf(s) === place && sameName(s.name, draft.name))) throw new SkillError(`You already have a skill named "${draft.name}".`);
     const now = Date.now();
@@ -272,11 +279,15 @@ export function addSkill(username: string, raw: { name?: unknown; when?: unknown
  * is for (`projectIds: null` = every project). At its new place it is checked as a new one is there: a line that says
  * when to use it where one is read, and no projects where a job has none.
  */
-export function updateSkill(username: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown; projectIds?: unknown; place?: unknown }): Promise<Skill | null> {
+export function updateSkill(username: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown; projectIds?: unknown; place?: unknown }, options?: { expected: number; reason: string; proposal?: SkillProposal }): Promise<Skill | null> {
   if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Settings → Skills lists."));
-  return change(username, ({ skills }) => {
+  return change(username, (state) => {
+    const { skills } = state;
     const skill = skills.find((s) => s.id === id);
     if (!skill) return null;
+    if (options && options.expected !== skill.updatedAt) throw staleSkill();
+    if (options?.proposal) checkLearning(state, options.proposal);
+    const { name, when, body, updatedAt } = skill;
     const place = raw.place === undefined ? placeOf(skill) : (raw.place as SkillPlace);
     const moved = place !== placeOf(skill);
     // a refusal below throws before anything is saved: `skills` is this call's own copy
@@ -300,17 +311,84 @@ export function updateSkill(username: string, id: string, raw: { name?: unknown;
     }
     // only a change that puts this skill in more places can pass the limit
     if (skill.on && (!wasOn || moved || raw.projectIds !== undefined) && tooManyOn(skills, place)) throw new SkillError(TOO_MANY);
-    skill.updatedAt = Date.now();
+    if (name !== skill.name || when !== skill.when || body !== skill.body) {
+      const history = state.history ??= {};
+      (history[id] ??= []).unshift({ name, when, body, updatedAt, reason: options?.reason ?? "Edited in Settings" });
+    }
+    skill.updatedAt = Math.max(updatedAt + 1, Date.now());
     return skill;
   });
 }
 
-export function removeSkill(username: string, id: string): Promise<boolean> {
-  return change(username, ({ skills }) => {
+export function removeSkill(username: string, id: string, expected?: number): Promise<boolean> {
+  return change(username, (state) => {
+    const { skills } = state;
     const at = skills.findIndex((s) => s.id === id);
-    if (at >= 0) skills.splice(at, 1);
-    return at >= 0;
+    if (at < 0) return false;
+    if (expected !== undefined && skills[at]!.updatedAt !== expected) throw staleSkill();
+    skills.splice(at, 1);
+    if (state.history) delete state.history[id];
+    for (const setting of Object.values(state.learning ?? {})) setting.excluded = setting.excluded.filter(x => x !== id);
+    return true;
   });
+}
+
+const staleSkill = () => new SkillError("This skill changed. Open the latest version before saving.", 409);
+
+export async function skillHistory(username: string, id: string) {
+  const state = await readState(username);
+  return state.skills.some(s => s.id === id) ? state.history?.[id] ?? [] : null;
+}
+
+export async function restoreSkill(username: string, id: string, revision: number, expected: number) {
+  const previous = (await skillHistory(username, id))?.find(v => v.updatedAt === revision);
+  if (!previous) throw staleSkill();
+  const { name, when, body } = previous;
+  return updateSkill(username, id, { name, when, body }, { expected, reason: "Restored an earlier version" });
+}
+
+/** Keep earlier versions and suggestion bookkeeping out of the normal list. */
+export async function skillSettings(username: string) {
+  const { skills, video, switched, learning = {} } = await readState(username);
+  const settings = Object.fromEntries(Object.entries(learning).map(([id, { enabled, excluded }]) => [id, { enabled, excluded }]));
+  return { skills, video: video ?? {}, switched, learning: settings };
+}
+
+export function setSkillLearning(username: string, workspace: string, patch: { enabled?: boolean; skill?: string; excluded?: boolean; offered?: number }) {
+  return change(username, state => {
+    const prefs = state.learning ??= {};
+    const current = prefs[workspace] ?? { enabled: false, excluded: [] };
+    if (patch.enabled !== undefined) current.enabled = patch.enabled;
+    if (patch.skill) {
+      if (!state.skills.some(s => s.id === patch.skill && placeOf(s) === "assistant" && skillOn(s, workspace))) throw staleSkill();
+      current.excluded = current.excluded.filter(id => id !== patch.skill);
+      if (patch.excluded) current.excluded.push(patch.skill);
+    }
+    if (patch.offered) {
+      if (!current.enabled || (current.offered ?? 0) >= patch.offered) throw new SkillError("This feedback has already been reviewed or suggestions are off.", 409);
+      current.offered = patch.offered;
+    }
+    prefs[workspace] = current;
+    return current;
+  });
+}
+
+function checkLearning(state: State, proposal: SkillProposal) {
+  if (!proposal.suggested) return;
+  const pref = proposal.workspace && state.learning?.[proposal.workspace.id];
+  if (!pref?.enabled || (proposal.before && pref.excluded.includes(proposal.before.id)))
+    throw new SkillError("Suggestions are off for this workspace or skill.", 409);
+}
+
+/** Only called by the person's Save button. Never trust scope, target or version from the submitted fields. */
+export async function saveSkillProposal(username: string, proposal: SkillProposal, edits?: Partial<SkillDraft>) {
+  const { before, draft, workspace, reason } = proposal;
+  const text = draftOf({ name: draft.name, when: edits?.when ?? draft.when, body: edits?.body ?? draft.body }, "assistant");
+  if (!before) return addSkill(username, { ...text, projectIds: workspace ? [workspace.id] : undefined }, proposal);
+  if (text.when === before.when && text.body === before.body) throw new SkillError("The text is unchanged. Dismiss this draft to keep the current skill.");
+  const saved = await updateSkill(username, before.id, text, { expected: before.updatedAt, reason, proposal });
+  if (!saved) throw staleSkill();
+  return saved;
 }
 
 /** Add a custom skill scoped to a workspace, shared across all members of that workspace. */
@@ -397,11 +475,16 @@ export async function skillsFor(username: string, projectId?: string | null): Pr
  * for its reply and its tools (workspaceScope), whatever the app has open, else the one the app is in. An account with
  * none costs one missed file read.
  */
-export async function dockSkills(username: string, workspaceId?: string | null): Promise<Skill[]> {
+export async function dockSkillContext(username: string, workspaceId?: string | null) {
   const here = workspaceId ?? workspaceScope.getStore()?.id ?? (await readUserMarker(username).catch(() => null))?.currentProjectId;
-  const all = (await listSkills(username, here)).filter((s) => s.on && placeOf(s) === "assistant");
-  if (!all.length) return [];
-  return all.filter((s) => skillOn(s, here)).slice(0, SKILL_LIMITS.perTurn);
+  const state = await readState(username);
+  const all = await withWorkspaceSkills(state.skills, here);
+  const skills = all.filter(s => placeOf(s) === "assistant" && skillOn(s, here)).slice(0, SKILL_LIMITS.perTurn);
+  return { skills, own: state.skills, learning: here ? state.learning?.[here] : undefined };
+}
+
+export async function dockSkills(username: string, workspaceId?: string | null): Promise<Skill[]> {
+  return (await dockSkillContext(username, workspaceId)).skills;
 }
 
 const nameOf = (s: Skill) => oneLine(s.name).slice(0, SKILL_LIMITS.name);

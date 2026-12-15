@@ -4,6 +4,8 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { VIDEO_SKILLS } from "@contracts/video-skills";
 import { useAuth } from "@/lib/auth";
+import { useWorkspace } from "@/lib/workspace";
+import { SkillSuggestions, SkillHistory } from "./PersonalSkills";
 import { SkillsView } from "./SkillsView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -12,6 +14,38 @@ const skill = (id: string, name: string, place?: string) => ({ id, name, when: p
 vi.mock("@/lib/local-cache", () => ({
   useCachedLoad: () => ({ data: { skills: [skill("a", "Hooks"), skill("b", "Pacing", "editor.script"), skill("c", "Fact check", "workshop.review")], shared: [] }, error: null, refresh: async () => {} }),
 }));
+
+it("offers suggestions only after opting in and can exclude an active personal skill without turning the skill off", async () => {
+  useAuth.setState({ me: { username: "ada", role: "admin", cloud: false, off: [] } });
+  const workspace = { id: "tiny", name: "Tiny Acrobatics", owner: "ada", audience: "", voice: "", cta: "", notes: "", createdAt: 1, updatedAt: 1 };
+  useWorkspace.setState({ projects: [workspace], currentProjectId: "tiny" });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const hooks = { id: "a", name: "Hooks", when: "For reels", body: "Show the result.", on: true, createdAt: 1, updatedAt: 3 };
+  const render = (enabled: boolean) => act(() => root.render(
+    <SkillSuggestions skills={[hooks, { ...hooks, id: "b", name: "Hidden", projectIds: ["other"] }]} learning={{ tiny: { enabled, excluded: ["a"] } }} onChanged={async () => {}} />
+  ));
+  render(false);
+  expect(host.textContent).toContain("Tiny Acrobatics");
+  expect(host.textContent).not.toContain("Hooks");
+  render(true);
+  expect(host.textContent).not.toContain("Hidden");
+  const option = host.querySelector<HTMLButtonElement>('[aria-label="Suggest updates to Hooks"]')!;
+  expect(option.getAttribute("aria-checked")).toBe("false");
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ enabled: true, excluded: [] }));
+  await act(async () => option.click());
+  expect(fetch).toHaveBeenCalledWith("/api/skills/learning/tiny", expect.objectContaining({ method: "PUT", body: JSON.stringify({ skill: "a", excluded: false }) }));
+  fetch.mockResolvedValueOnce(Response.json([{ ...hooks, body: "First version", updatedAt: 1, reason: "Revised opening" }]));
+  await act(async () => root.render(<SkillHistory skill={hooks} onChanged={async () => {}} onClose={vi.fn()} />));
+  const form = [...document.querySelectorAll("form")].find(f => f.textContent?.includes("First version"))!;
+  expect(form.textContent).toContain("Revised opening");
+  fetch.mockResolvedValueOnce(Response.json(hooks));
+  await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+  expect(fetch).toHaveBeenCalledWith("/api/skills/a/restore", expect.objectContaining({ body: JSON.stringify({ revision: 1, expected: 3 }) }));
+  fetch.mockRestore();
+  act(() => { root.unmount(); useWorkspace.setState({ projects: [], currentProjectId: null }); });
+  host.remove();
+});
 
 it("skills are one list, each tagged with where it is used, and a skill file dropped on it opens Add filled in", async () => {
   const host = document.body.appendChild(document.createElement("div"));

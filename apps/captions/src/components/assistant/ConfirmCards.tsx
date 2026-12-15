@@ -1,7 +1,12 @@
 import { useState } from "react";
 import { Check, CircleHelp, Loader2, X } from "lucide-react";
 import type { AssistantConfirm, AssistantView } from "@contracts/assistant";
-import { answerConfirm } from "@/lib/assistant";
+import { answerConfirm, undoSkillSave } from "@/lib/assistant";
+import { undoable } from "@/lib/undo";
+import { FormDialog } from "@/components/settings/ui";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { SKILL_LIMITS } from "@contracts/skills";
 import { cn } from "@/lib/utils";
 
 /**
@@ -20,15 +25,22 @@ export function ConfirmCards({ confirms, onView }: { confirms?: AssistantConfirm
 }
 
 function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView) => void }) {
+  const [review, setReview] = useState(false);
+  const [when, setWhen] = useState(q.skill?.draft.when ?? "");
+  const [body, setBody] = useState(q.skill?.draft.body ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const send = async (yes: boolean) => {
     setError(null);
     setBusy(true);
-    const r = await answerConfirm(q.id, yes);
+    const r = await answerConfirm(q.id, yes, yes && q.skill ? { when, body } : undefined);
     setBusy(false);
-    if (r.ok) onView(r.data);
-    else setError(r.error);
+    if (!r.ok) return setError(r.error);
+    if (yes && q.skill) {
+      undoable(q.skill.before ? "skill updated" : "skill added", () => undoSkillSave(q.id));
+      setReview(false);
+    }
+    onView(r.data);
   };
   const waiting = q.status === "waiting";
   return (
@@ -44,15 +56,39 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
         </span>
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium text-foreground">{q.question}</p>
+          {q.skill && <p className="text-xs text-muted-foreground">{q.skill.suggested ? "Suggestion" : "Personal skill"} · {q.skill.scope}</p>}
+          {q.skill && waiting && review && (
+            <FormDialog open wide title={q.question} description={`Personal Assistant skill · ${q.skill.scope}`}
+              onOpenChange={setReview} submitLabel="Save skill" onSubmit={() => send(true)} busy={busy} error={error}>
+              <p className="text-sm">{q.skill.reason}</p>
+              <div className="space-y-1 text-sm text-muted-foreground">
+                <p>{q.skill.suggested ? "Your feedback on two approved edits" : "Your request"}</p>
+                {q.skill.quotes.map((quote, i) => <blockquote className="border-l-2 pl-3" key={i}>“{quote}”</blockquote>)}
+              </div>
+              {q.skill.before && (
+                <details className="text-sm">
+                  <summary className="cursor-pointer font-medium">Current instructions</summary>
+                  <p className="mt-2">{q.skill.before.when}</p>
+                  <p className="mt-2 whitespace-pre-wrap break-words">{q.skill.before.body}</p>
+                </details>
+              )}
+              <label className="block space-y-1 text-sm">When to use it
+                <Input required value={when} maxLength={SKILL_LIMITS.when} onChange={e => setWhen(e.target.value)} />
+              </label>
+              <label className="block space-y-1 text-sm">Proposed instructions
+                <Textarea required className="min-h-40 max-h-[40vh]" value={body} maxLength={SKILL_LIMITS.body} onChange={e => setBody(e.target.value)} />
+              </label>
+            </FormDialog>
+          )}
           {waiting ? (
             <div className="mt-2 flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void send(true)}
+                onClick={() => q.skill ? setReview(true) : void send(true)}
                 className="rounded-full bg-[var(--tint)] px-3.5 py-1 text-xs font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] focus-visible:ring-offset-1 disabled:opacity-60"
               >
-                {q.yes ?? "Yes"}
+                {q.skill ? "Review skill" : q.yes ?? "Yes"}
               </button>
               <button
                 type="button"
@@ -68,7 +104,7 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
             <p className="mt-1.5 flex items-start gap-1 text-xs text-muted-foreground">
               {q.status === "done" ? (
                 <>
-                  <Check className="size-3.5 shrink-0 text-emerald-500" /> Done
+                  <Check className="size-3.5 shrink-0 text-emerald-500" /> {q.skill ? q.result : "Done"}
                 </>
               ) : q.status === "no" ? (
                 <>Skipped</>
@@ -79,7 +115,7 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
               )}
             </p>
           )}
-          {error && <p className="mt-1 text-xs text-destructive">{error}</p>}
+          {error && !review && <p className="mt-1 text-xs text-destructive">{error}</p>}
         </div>
       </div>
     </li>

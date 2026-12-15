@@ -1,5 +1,5 @@
 import { useRef, useState, type DragEvent, type ReactNode } from "react";
-import { FileText, Globe, Pencil, Plus, Trash2 } from "lucide-react";
+import { FileText, Globe, History, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   SKILL_LIMITS,
@@ -31,6 +31,7 @@ import { addSkill, droppedSkillFile, listSkills, removeSkill, setSharedOn, updat
 import { cn } from "@/lib/utils";
 import { Card, EmptyRow, ErrorRow, FormDialog, ListRow, LoadingRow, RowMenu, Section, SettingsSelect, markSave, saveFailed } from "@/components/settings/ui";
 import { msg } from "@/components/settings/helpers";
+import { SkillHistory, SkillSuggestions } from "./PersonalSkills";
 import { ProjectsPicker } from "./ProjectsPicker";
 import { PublishDialog } from "./PublishDialog";
 
@@ -53,6 +54,7 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
   // own: this window's saves read the list again too, and a pack installed here brings its skills
   const data = useCachedLoad("/api/skills", listSkills, { topic: ["skills", "packs"], own: true });
   const [editing, setEditing] = useState<{ skill?: Skill; draft?: SkillDraft } | null>(null);
+  const [history, setHistory] = useState<Skill | null>(null);
   const [publishing, setPublishing] = useState<Skill | null>(null);
   const [over, setOver] = useState(false);
   const reload = () => data.refreshAfterWrite().catch(() => {});
@@ -106,13 +108,14 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
           <Card>
             {own.length === 0 && shared.length === 0 && <EmptyRow title={showVideo ? "No added skills" : "No skills"} />}
             {own.map((s) => (
-              <OwnRow key={s.id} skill={s} tag={tagOf(placeOf(s))} onEdit={() => setEditing({ skill: s })} onPublish={() => setPublishing(s)} onChanged={reload} />
+              <OwnRow key={s.id} skill={s} tag={tagOf(placeOf(s))} onEdit={() => setEditing({ skill: s })} onHistory={() => setHistory(s)} onPublish={() => setPublishing(s)} onChanged={reload} />
             ))}
             {shared.map((s) => (
               <SharedRow key={s.id} skill={s} tag={tagOf(s.place)} onChanged={reload} />
             ))}
           </Card>
         </Section>
+        {places.includes("assistant") && <SkillSuggestions skills={own} learning={data.data.learning} onChanged={reload} />}
         {showVideo && (
           <VideoSkillsSection settings={data.data.video ?? {}} onSaved={(video) => data.set(old => old ? { ...old, video } : old)} />
         )}
@@ -130,6 +133,7 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
           }}
         />
       )}
+      {history && <SkillHistory skill={history} onClose={() => setHistory(null)} onChanged={reload} />}
       {publishing && <PublishDialog item={{ kind: "skill", id: publishing.id, defaultName: publishing.name }} onClose={() => setPublishing(null)} />}
     </>
   );
@@ -147,7 +151,7 @@ const named = (name: string, tag?: string) => (
   </span>
 );
 
-function OwnRow({ skill: s, tag, onEdit, onPublish, onChanged }: { skill: Skill; tag?: string; onEdit: () => void; onPublish: () => void; onChanged: () => Promise<void> }) {
+function OwnRow({ skill: s, tag, onEdit, onHistory, onPublish, onChanged }: { skill: Skill; tag?: string; onEdit: () => void; onHistory: () => void; onPublish: () => void; onChanged: () => Promise<void> }) {
   const place = placeOf(s);
   const save = (patch: Parameters<typeof updateSkill>[1]) => markSave(updateSkill(s.id, patch)).then(onChanged).catch((e) => saveFailed(msg(e)));
   return (
@@ -164,6 +168,7 @@ function OwnRow({ skill: s, tag, onEdit, onPublish, onChanged }: { skill: Skill;
             label={`More for ${s.name}`}
             items={[
               { label: "Edit", icon: <Pencil />, onSelect: onEdit },
+              { label: "Version history", icon: <History />, onSelect: onHistory },
               ...(isPackSkillSlot(place) ? [{ label: "Publish to Community", icon: <Globe />, onSelect: onPublish }] : []),
               {
                 label: "Delete",

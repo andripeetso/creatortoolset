@@ -68,6 +68,28 @@ export interface Skill {
 /** The three things a person types, pastes or drops. */
 export type SkillDraft = Pick<Skill, "name" | "when" | "body">;
 
+/** A private Assistant draft is inert until its owner saves the card. */
+export interface SkillProposal {
+  draft: SkillDraft;
+  before?: SkillDraft & { id: string; updatedAt: number };
+  workspace?: { id: string; name: string };
+  scope: string;
+  reason: string;
+  suggested: boolean;
+  quotes: string[];
+  saved?: { id: string; updatedAt: number };
+}
+
+export interface SkillRevision extends SkillDraft {
+  updatedAt: number;
+  reason: string;
+}
+
+export interface SkillLearning {
+  enabled: boolean;
+  excluded: string[];
+}
+
 /** A skill from an installed Community pack or a plug-in (api/lib/skills.ts sharedSkills): read only, never the assistant's. */
 export interface SharedSkill extends Omit<PackSkill, "slot"> {
   /** `pack:<pack id>:<name key>` or `plugin:<plug-in id>:<name key>`: what its switch and an editing style keep. */
