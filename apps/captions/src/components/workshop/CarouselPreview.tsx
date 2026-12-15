@@ -10,7 +10,7 @@ import { useAuth } from "@/lib/auth";
 import type { Selection } from "@contracts/providers";
 import { LiveSlide } from "./LiveSlide";
 import { MockupBadge } from "./MockupBadge";
-import { MockupStyleTools } from "./MockupStyleTools";
+import { useMockupStyleTools } from "./MockupStyleTools";
 import type { VisualizeBlock } from "./CarouselVisualizeModal";
 
 type Hints = Map<string, LayoutHint>;
@@ -26,9 +26,10 @@ function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints, ai }: {
   onHints: (hints: Hints) => void;
 }) {
   const [batch, setBatch] = useState<string[] | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failedBatch, setFailedBatch] = useState<string | null>(null);
   const texts = useMemo(() => new Set(blocks.map((b) => previewCopy(b.text).text).filter(Boolean)), [blocks]);
   const pending = JSON.stringify([...texts].filter((text) => !hints.has(text)));
+  const failed = failedBatch === pending;
   const accept = useEffectEvent((sent: string[], received: LayoutHint[]) => {
     const next = new Map([...hints].filter(([text]) => texts.has(text)));
     sent.forEach((text, i) => {
@@ -40,7 +41,10 @@ function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints, ai }: {
 
   useEffect(() => {
     if (batch || failed || pending === "[]") return;
-    const timer = window.setTimeout(() => setBatch(JSON.parse(pending)), 900);
+    const timer = window.setTimeout(() => {
+      setFailedBatch(null);
+      setBatch(JSON.parse(pending));
+    }, 900);
     return () => window.clearTimeout(timer);
   }, [pending, batch, failed]);
 
@@ -52,7 +56,7 @@ function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints, ai }: {
       if (!signal.aborted) accept(batch, result.hints);
     }).catch(() => {
       if (signal.aborted) return;
-      setFailed(true);
+      setFailedBatch(JSON.stringify(batch));
       setBatch(null);
     });
     return () => controller.abort();
@@ -61,7 +65,7 @@ function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints, ai }: {
   return (
     <>
       {batch && <Loader2 aria-label="Choosing layouts" className="size-3 animate-spin" />}
-      {failed && <span role="status">Could not suggest layouts <button type="button" className="underline" onClick={() => setFailed(false)}>Retry</button></span>}
+      {failed && <span role="status">Could not suggest layouts <button type="button" className="underline" onClick={() => setFailedBatch(null)}>Retry</button></span>}
     </>
   );
 }
@@ -76,18 +80,18 @@ export function useCarouselPreview(doc: WorkshopDocument, blocks: VisualizeBlock
   const [history, setHistory] = useState<SlideStyle[]>(() => [savedStyle(localStorage.getItem("workshop.slideStyle"))]);
   const [auto, setAuto] = useState(() => localStorage.getItem("workshop.autoLayout") !== "0");
   const [hints, setHints] = useState<Hints>(() => new Map());
-  if (!active) return null;
   const theme = history.at(-1)!;
   const show = (next: SlideStyle[]) => {
     const style = next.at(-1)!;
     setHistory(next);
     localStorage.setItem("workshop.slideStyle", typeof style === "string" ? style : JSON.stringify(style));
   };
-  const styleTools = (
-    <MockupStyleTools theme={theme} sessionId={doc.sessionId} docId={doc.id} canSuggest={canSuggest} ai={ai}
-      apply={(next) => { if (next !== theme) show([...history, next]); }}
-      undo={history.length > 1 ? () => show(history.slice(0, -1)) : undefined} />
-  );
+  const styleTools = useMockupStyleTools({
+    active, theme, sessionId: doc.sessionId, docId: doc.id, canSuggest, ai,
+    apply: (next) => { if (next !== theme) show([...history, next]); },
+    undo: history.length > 1 ? () => show(history.slice(0, -1)) : undefined,
+  });
+  if (!active) return null;
   const roles = rolesForCarousel(resolveCarouselType(doc.carouselType).id, blocks.length);
   return {
     styleTools,

@@ -8,10 +8,18 @@ describe("live carousel composition", () => {
     expect(previewLayout(copy, "explain")).toMatchObject({ layout: "split", lead: copy.words[1] });
   });
 
+  it("keeps a full-length slide within the request limit when lifting a question", () => {
+    const setup = "A".repeat(3995) + ".";
+    const copy = previewCopy(setup + " Go?");
+    expect(copy.words).toHaveLength(2);
+    expect(copy.text).toBe(setup + "\nGo?");
+    expect(copy.text).toHaveLength(4000);
+  });
+
   it("keeps pictures in reading order and strips marks and addresses from the layout request", () => {
     const copy = previewCopy("**Early light**\n\n![Sunrise](pic:abc123)\n\n[Go outside](/read)");
     expect(copy.areas.map((a) => a.kind)).toEqual(["text", "picture", "text"]);
-    expect(copy.text).toBe("Early light\n\nGo outside");
+    expect(copy.text).toBe("Early light\nGo outside");
     const layout = previewLayout(copy, "cover", { layout: "center", phrase: "Go outside" });
     expect(layout.lead).toBe(copy.words[0]);
     expect(layout.phrase).toBe("");

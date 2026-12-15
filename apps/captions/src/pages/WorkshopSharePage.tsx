@@ -411,7 +411,7 @@ export function WorkshopShareView({ token, embedded = false, src }: { token: str
               <div key={p.id} className="flex flex-col gap-3">
                 {p.kind === "carousel" ? (
                   <section className={PANEL}>
-                    <p className={`${PANEL_HEAD} ${PANEL_TITLE}`}>{carousels.length > 1 ? `${p.title} · ` : ""}Mockup previews</p>
+                    <p className={`${PANEL_HEAD} ${PANEL_TITLE}`}>{carousels.length > 1 ? `${p.title} · ` : ""}Image plan mockups</p>
                     <div className="p-3"><Previews piece={p} /></div>
                   </section>
                 ) : null}

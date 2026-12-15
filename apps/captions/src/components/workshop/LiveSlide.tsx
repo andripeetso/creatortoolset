@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, type CSSProperties } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ArrowRight } from "lucide-react";
 import { previewCopy, previewLayout, type LayoutHint, type PreviewCopy } from "@/lib/carousel-preview";
 import { contrast, resolveStyle, type MockupStyle, type SlideStyle } from "@/lib/carousel-style";
@@ -21,10 +21,14 @@ const fonts: Record<MockupStyle["face"], [string, number]> = {
 export function styleVars(style: SlideStyle) {
   const { paper, ink, accent, face } = resolveStyle(style);
   const [display, weight] = fonts[face];
-  const onAccent = contrast(accent, ink) >= contrast(paper, accent) ? ink : paper;
+  const inkRatio = contrast(accent, ink);
+  const paperRatio = contrast(paper, accent);
+  const onAccent = Math.max(inkRatio, paperRatio) >= 4.5
+    ? inkRatio >= paperRatio ? ink : paper
+    : contrast(accent, "#000000") >= 4.5 ? "#000000" : "#ffffff";
   return {
     "--paper": paper, "--ink": ink, "--accent": accent, "--on-accent": onAccent,
-    "--on-dark": contrast(accent, ink) >= 4.5 ? accent : "color-mix(in srgb, var(--paper) 65%, var(--accent))",
+    "--on-dark": inkRatio >= 4.5 ? accent : paper,
     "--spot": style === "Punch" ? "#c3a8ff" : accent,
     "--tracking": face === "sans" || face === "heavy" ? "-.045em" : face === "serif" ? "-.025em" : "0",
     "--display": display, "--weight": weight,
@@ -33,15 +37,22 @@ export function styleVars(style: SlideStyle) {
 
 // Measure the typeset result, including line breaks, fallback glyphs and pictures.
 // The frame stays still while the writer edits. Only overflowing copy needs a search.
-function fit(el: HTMLElement) {
-  if (!el.clientHeight) return;
+function overflows(el: HTMLElement) {
+  if (!el.clientHeight) return false;
   const size = (scale: number) => el.style.setProperty("--fit", String(scale));
   const fits = () => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth;
-  // Try a smaller headline before breaking a word across two lines.
+  el.removeAttribute("data-compact");
   el.style.overflowWrap = "normal";
   size(1);
-  if (fits()) return;
-  let low = 0.4;
+  if (fits()) return false;
+  // Soften the hierarchy before breaking words or shrinking below a readable size.
+  let low = 0.6;
+  size(low);
+  if (!fits()) {
+    el.setAttribute("data-compact", "");
+    if (el.scrollWidth > el.clientWidth) el.style.overflowWrap = "anywhere";
+    if (!fits()) return true;
+  }
   let high = 1;
   for (let i = 0; i < 6; i++) {
     const mid = (low + high) / 2;
@@ -50,7 +61,7 @@ function fit(el: HTMLElement) {
     else high = mid;
   }
   size(low);
-  if (el.scrollWidth > el.clientWidth) el.style.overflowWrap = "anywhere";
+  return false;
 }
 
 function ParagraphCopy({ area, phrase }: { area: PreviewCopy["words"][number]; phrase: string }) {
@@ -83,6 +94,7 @@ export const LiveSlide = memo(function LiveSlide({ source, sessionId, role, numb
   width?: number;
 }) {
   const body = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState(false);
   const copy = useMemo(() => previewCopy(source), [source]);
   const hint = hints?.get(copy.text);
   const { layout, lead, phrase, bookend } = previewLayout(copy, role, hint);
@@ -92,7 +104,7 @@ export const LiveSlide = memo(function LiveSlide({ source, sessionId, role, numb
   const tone = dark ? "dark" : pages === "mixed" && role === "close" ? "accent" : "paper";
   useLayoutEffect(() => {
     const el = body.current!;
-    const refit = () => fit(el);
+    const refit = () => setOverflow(overflows(el));
     refit();
     const observer = new ResizeObserver(refit);
     observer.observe(el);
@@ -116,16 +128,17 @@ export const LiveSlide = memo(function LiveSlide({ source, sessionId, role, numb
             const hero = area === lead && layout !== "steps";
             return (
               <p key={i} className={hero ? "live-headline" : undefined}
-                style={hero ? { fontSize: single && (bookend || area.text.length < 48) ? "2.36em" : area.text.length > 90 ? "1.32em" : "1.85em" } : undefined}>
+                style={hero ? { "--headline": area.text.length > 90 ? "1.32em" : single && (bookend || area.text.length < 48) ? "2.36em" : "1.85em" } as CSSProperties : undefined}>
                 <ParagraphCopy area={area} phrase={area === lead ? phrase : ""} />
               </p>
             );
           })}
           {!copy.areas.length && <span className="opacity-50">Slide {number}</span>}
         </div>
-        <div className="live-progress" aria-hidden>
-          <div><div style={{ width: `${100 * number / count}%` }} /></div>
-          {number < count ? <ArrowRight size="1.9em" strokeWidth={2.2} /> : null}
+        <div className="live-progress">
+          {overflow ? <span className="live-overflow">Too much text</span> :
+            <div aria-hidden><div style={{ width: `${100 * number / count}%` }} /></div>}
+          {number < count ? <ArrowRight aria-hidden size="1.9em" strokeWidth={2.2} /> : null}
         </div>
       </div>
     </div>

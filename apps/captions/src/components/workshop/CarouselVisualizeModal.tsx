@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, LayoutGrid, RectangleHorizontal, X } from "lucide-react";
 import { CtMark } from "@/components/CtMark";
 import { backdropClose } from "@/components/ui/dialog";
@@ -73,13 +73,17 @@ export function CarouselVisualizeModal({
   const [planning, setPlanning] = useState(false);
   const slides = planning ? model.slides : model.slides.filter((s) => !s.ghost).map((s, i) => ({ ...s, n: i + 1 }));
   const card: PreviewCard = planning ? (i, width) => <CarouselSlideCard slide={slides[i]!} width={width} /> : previewCard;
-  const [index, setIndex] = useState(start === "all" ? 0 : start);
+  // The image plan can insert placeholder slides before the selected block.
+  const [selected, setSelected] = useState(blocks[start === "all" ? 0 : start]?.key);
+  const index = Math.max(0, slides.findIndex((s) => s.key === selected));
+  const move = useEffectEvent((delta: number) => {
+    const next = slides[index + delta];
+    if (next) setSelected(next.key);
+  });
   const [dragKey, setDragKey] = useState<string | null>(null);
   const [overKey, setOverKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<null | "gen" | "pick">(null);
   const [layoutError, setLayoutError] = useState<string | null>(null);
-  const count = slides.length;
-  const current = slides[Math.min(index, Math.max(0, count - 1))];
   const live = !!compose;
   const variants = live ? storedLayouts!.variants : [];
 
@@ -104,10 +108,6 @@ export function CarouselVisualizeModal({
   };
 
   useEffect(() => {
-    setIndex((i) => (count ? Math.min(i, count - 1) : 0));
-  }, [count, type.id]);
-
-  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement | null)?.closest?.("form")) return;
       if (e.key === "Escape") {
@@ -121,15 +121,15 @@ export function CarouselVisualizeModal({
       if (e.metaKey || e.altKey || e.ctrlKey) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        setIndex((i) => Math.max(0, i - 1));
+        move(-1);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        setIndex((i) => Math.min(count - 1, i + 1));
+        move(1);
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose, view, count]);
+  }, [onClose, view]);
 
   const canDrag = !locked && blocks.filter((b) => b.text.trim() || b.id).length > 1;
 
@@ -224,7 +224,12 @@ export function CarouselVisualizeModal({
           </div>
         </div>
 
-        {!planning && <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">{styleTools}</div>}
+        {!planning && (
+          <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">
+            {styleTools}
+            <span className="ml-auto text-[11px] text-muted-foreground">Shared links show the image plan.</span>
+          </div>
+        )}
         {planning && model.gaps.length ? (
           <ul className="shrink-0 border-b border-border bg-muted/30 px-4 py-2 text-[12px] text-amber-800 dark:text-amber-200/90">
             {model.gaps.map((g) => (
@@ -234,7 +239,7 @@ export function CarouselVisualizeModal({
         ) : null}
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-zinc-925 px-4 py-5">
-          {!count ? <p className="py-12 text-center text-sm text-muted-foreground">No slides</p> :
+          {!slides.length ? <p className="py-12 text-center text-sm text-muted-foreground">No slides</p> :
           view === "all" ? (
             <div className="flex flex-wrap justify-center gap-5">
               {slides.map((s, i) => {
@@ -275,7 +280,7 @@ export function CarouselVisualizeModal({
                         setOverKey(null);
                       }}
                       onClick={() => {
-                        setIndex(s.n - 1);
+                        setSelected(s.key);
                         setView("swipe");
                       }}
                       className={draggable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}
@@ -287,17 +292,17 @@ export function CarouselVisualizeModal({
                 );
               })}
             </div>
-          ) : current ? (
+          ) : (
             <SwipeView
               slides={slides}
               card={card}
-              index={Math.min(index, count - 1)}
-              onIndex={setIndex}
+              index={index}
+              onIndex={(i) => setSelected(slides[i]?.key)}
               busy={busy === "gen"}
               canRedo={planning && !!onLayouts && aiAvailable && !locked && live}
               onRedo={redoSlide}
             />
-          ) : null}
+          )}
         </div>
       </div>
     </div>

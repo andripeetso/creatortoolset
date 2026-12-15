@@ -46,7 +46,9 @@ export function previewCopy(source: string) {
     part.kind === "picture" ? [part] : paragraphs(part.text),
   );
   const words = areas.filter((a): a is Paragraph => a.kind === "text");
-  return { areas, words, text: words.map((p) => p.text).join("\n\n") };
+  // Every break replaces at least one source character. Keep the model's
+  // input within the editor limit even when a space became a paragraph.
+  return { areas, words, text: words.map((p) => p.text).join("\n") };
 }
 
 export type PreviewCopy = ReturnType<typeof previewCopy>;

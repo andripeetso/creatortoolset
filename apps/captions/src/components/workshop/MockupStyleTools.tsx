@@ -8,7 +8,10 @@ import { styleVars } from "./LiveSlide";
 
 const button = "inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50";
 
-export function MockupStyleTools({ theme, apply, undo, canSuggest, sessionId, docId, ai }: {
+// Keep the draft and request with the editor when its controls move between
+// the writing toolbar and the overview.
+export function useMockupStyleTools({ active, theme, apply, undo, canSuggest, sessionId, docId, ai }: {
+  active: boolean;
   theme: SlideStyle;
   apply: (style: SlideStyle) => void;
   undo?: () => void;
@@ -25,8 +28,10 @@ export function MockupStyleTools({ theme, apply, undo, canSuggest, sessionId, do
   useEffect(() => {
     setBusy(false);
     setFailed(false);
+    if (!active || !canSuggest) setOpen(false);
     return () => request.current?.abort();
-  }, [ai, sessionId, docId, canSuggest]);
+  }, [active, ai, sessionId, docId, canSuggest]);
+  if (!active) return null;
 
   const close = () => {
     request.current?.abort();
