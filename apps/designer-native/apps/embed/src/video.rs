@@ -12,7 +12,7 @@
 //! a video, and a frame at one moment of it to look at.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -126,34 +126,55 @@ pub fn length(doc: &Document, frame: NodeId) -> Option<Length> {
     plan(doc, frame, &Contents::of(doc, frame))
 }
 
+/// A layer and its outermost frame share one slide. A loose movie has no slide.
+pub(super) fn slide(doc: &Document, layer: NodeId) -> Option<NodeId> {
+    doc.ancestors(layer).into_iter().rev().chain([layer]).find(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Frame)))
+}
+
 /// Name the files on the Export button before a save or a render. Count the same top-level
 /// frames as the saved slide list, once per edit, never once per playback frame.
 #[derive(Default)]
 pub struct ExportSummary {
     key: Option<(u64, NodeId, u64)>,
-    counts: (usize, usize),
+    frames: usize,
+    moving: HashSet<NodeId>,
 }
 
 impl ExportSummary {
-    pub fn for_design(&mut self, ds: &DocState) -> Option<Value> {
-        let path = ds.path.as_ref()?;
+    fn refresh(&mut self, ds: &DocState) -> Option<()> {
         let key = (ds.uid, ds.page, ds.revision);
         if self.key != Some(key) {
             if ds.interaction.is_some() {
                 return None;
             }
-            let mut counts = (0, 0);
+            self.frames = 0;
+            self.moving.clear();
             for &id in &ds.doc.node(ds.page)?.children {
                 if ds.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Frame)) {
-                    counts.0 += 1;
+                    self.frames += 1;
                     let contents = Contents::of(&ds.doc, id);
-                    counts.1 += usize::from(contents.animated || !contents.clips.is_empty());
+                    if contents.animated || !contents.clips.is_empty() {
+                        self.moving.insert(id);
+                    }
                 }
             }
-            self.counts = counts;
             self.key = Some(key);
         }
-        Some(json!({"path": path, "frames": self.counts.0, "videos": self.counts.1}))
+        Some(())
+    }
+
+    pub fn for_design(&mut self, ds: &DocState) -> Option<Value> {
+        let path = ds.path.as_ref()?;
+        self.refresh(ds)?;
+        Some(json!({"path": path, "frames": self.frames, "videos": self.moving.len()}))
+    }
+
+    /// Only offer a single MP4 when the whole selection belongs to one moving slide.
+    pub fn selected(&mut self, ds: &DocState) -> Option<NodeId> {
+        let (&first, rest) = ds.selection.split_first()?;
+        let frame = slide(&ds.doc, first)?;
+        self.refresh(ds)?;
+        (self.moving.contains(&frame) && rest.iter().all(|&id| slide(&ds.doc, id) == Some(frame))).then_some(frame)
     }
 }
 

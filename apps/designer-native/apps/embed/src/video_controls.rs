@@ -2,13 +2,12 @@
 //! including the playhead the presenter or an export sees, never changes.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CursorIcon, Id, Rect, Sense, TextureHandle, Ui, Vec2, pos2, vec2};
 use figcraft_doc::color::{PaintKind, Playhead};
-use figcraft_doc::{Document, NodeId, NodeKind, geom};
+use figcraft_doc::{Document, NodeId, geom};
 use figcraft_engine::{DocState, ToolId};
 use figcraft_render::View;
 use figcraft_ui_egui::canvas::render_worker::{Job, Pixels, Worker};
@@ -43,7 +42,6 @@ pub struct VideoControls {
     clips: Vec<Clip>,
     timings: HashMap<String, Option<(f64, f64)>>,
     active: Option<Preview>,
-    saving: Option<Save>,
 }
 
 impl VideoControls {
@@ -59,7 +57,7 @@ impl VideoControls {
                 (duration > 0.0 && frame > 0.0).then_some((duration, frame))
             });
             if let Some((duration, frame)) = *timing {
-                let slide_bounds = doc.world_bounds(slide(doc, id)).unwrap_or(bounds).union(bounds);
+                let slide_bounds = video::slide(doc, id).and_then(|frame| doc.world_bounds(frame)).unwrap_or(bounds).union(bounds);
                 self.clips.push(Clip { id, paint, bounds, slide_bounds, duration, frame, looping: image.video.looping });
             }
         }
@@ -80,11 +78,6 @@ impl VideoControls {
     }
 
     pub fn show(&mut self, app: &mut FigApp, ui: &mut Ui) {
-        if let Some(save) = &mut self.saving
-            && save.finished(app)
-        {
-            self.saving = None;
-        }
         let Ok(ds) = app.session.ds() else {
             self.stop();
             self.source = None;
@@ -138,7 +131,6 @@ impl VideoControls {
         let now = ui.input(|i| i.time);
         let mut bar = Rect::NOTHING;
         let mut picture = Rect::NOTHING;
-        let mut export = None;
         if let Some(mut preview) = self.active.take()
             && let Some(clip) = self.clips.iter().find(|c| c.id == preview.id)
             && let Some(rect) = visible(clip)
@@ -152,18 +144,7 @@ impl VideoControls {
             if center.is_positive() && play_button(ui, clip.id, center, preview.last_tick.is_some()) {
                 preview.toggle(clip, now);
             }
-            let action = if outside {
-                Action::Close
-            } else if bar.is_positive() {
-                preview.controls(ui, clip, bar, now, self.saving.is_some())
-            } else {
-                Action::Keep
-            };
-            if action != Action::Close {
-                if action == Action::Export {
-                    preview.last_tick = None;
-                    export = Some(clip.id);
-                }
+            if !outside && preview.show_controls(ui, clip, bar, now) {
                 self.active = Some(preview);
             }
         }
@@ -173,9 +154,6 @@ impl VideoControls {
             if center.is_positive() && !center.intersects(picture) && !center.intersects(bar) && play_button(ui, clip.id, center, false) {
                 self.active = Some(Preview::new(ui.ctx(), clip.id, now));
             }
-        }
-        if let Some(id) = export {
-            self.saving = Some(Save::start(app, ui.ctx().clone(), ds.doc.clone(), id));
         }
     }
 
@@ -189,44 +167,6 @@ impl VideoControls {
         if let Some(page) = shapes[..at].iter().rposition(|s| textures.meta(s.shape.texture_id()).is_some_and(|t| t.name == "figcraft-canvas")) {
             shapes[page + 1..=at].rotate_right(1);
         }
-    }
-}
-
-/// A clip's MP4 includes its slide's words and other layers. A loose clip can be saved on its own.
-fn slide(doc: &Document, clip: NodeId) -> NodeId {
-    doc.ancestors(clip).into_iter().rev().find(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Frame))).unwrap_or(clip)
-}
-
-struct Save {
-    result: Receiver<bool>,
-}
-
-impl Save {
-    fn start(app: &mut FigApp, ctx: egui::Context, doc: Arc<Document>, clip: NodeId) -> Self {
-        let frame = slide(&doc, clip);
-        let name = doc.node(frame).map_or("Video", |n| &n.name).replace(['/', ':'], "-");
-        let (send, result) = mpsc::channel();
-        let file = if name.to_lowercase().ends_with(".mp4") { name } else { format!("{name}.mp4") };
-        app.pick_save("Export MP4", &file, &["mp4"], move |app, path| {
-            app.toast("Exporting MP4…");
-            // Use the exact design the person previewed, even if they keep editing during export.
-            std::thread::spawn(move || {
-                let saved = crate::video::mp4(&doc, frame, &|_, _| true).is_ok_and(|(bytes, _)| figcraft_format::write_file_atomic(&path, &bytes).is_ok());
-                let _ = send.send(saved);
-                ctx.request_repaint();
-            });
-        });
-        Self { result }
-    }
-
-    fn finished(&mut self, app: &mut FigApp) -> bool {
-        match self.result.try_recv() {
-            Ok(true) => app.toast("Exported MP4"),
-            Ok(false) => app.toast("Could not export MP4"),
-            Err(TryRecvError::Disconnected) => {} // cancelled the Save dialog
-            Err(TryRecvError::Empty) => return false,
-        }
-        true
     }
 }
 
@@ -270,13 +210,6 @@ fn play_button(ui: &Ui, id: NodeId, rect: Rect, playing: bool) -> bool {
         ui.ctx().request_repaint();
     }
     clicked
-}
-
-#[derive(PartialEq)]
-enum Action {
-    Keep,
-    Close,
-    Export,
 }
 
 struct Preview {
@@ -353,7 +286,11 @@ impl Preview {
         }
     }
 
-    fn controls(&mut self, ui: &mut Ui, clip: &Clip, bar: Rect, now: f64, saving: bool) -> Action {
+    /// Returns false when the person closes the preview.
+    fn show_controls(&mut self, ui: &mut Ui, clip: &Clip, bar: Rect, now: f64) -> bool {
+        if !bar.is_positive() {
+            return true;
+        }
         let id = Id::unique(("preview", self.id));
         ui.interact(bar, id.with("bar"), Sense::click_and_drag());
         pill(ui, bar, false);
@@ -369,21 +306,11 @@ impl Preview {
             if r.clicked() {
                 ui.ctx().request_repaint();
                 if icon == Icon::Close {
-                    return Action::Close;
+                    return false;
                 }
                 self.toggle(clip, now);
             }
         }
-        let save = Rect::from_center_size(bar.right_center() - vec2(55.0, 0.0), vec2(46.0, 26.0));
-        let label = if saving { "Exporting MP4…" } else { "Export MP4 · For sound turn off Mute in Prototype" };
-        let mp4 = button(ui, save, id.with("mp4"), label).on_hover_text(label);
-        if mp4.hovered() || mp4.has_focus() {
-            ui.painter().rect_filled(save, 6.0, Color32::from_white_alpha(48));
-        }
-        let color = if saving { Color32::LIGHT_GRAY } else { Color32::WHITE };
-        icons::paint(ui.painter(), Rect::from_center_size(save.left_center() + vec2(9.0, 0.0), Vec2::splat(14.0)), Icon::Export, color);
-        ui.painter().text(save.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, if saving { "…" } else { "MP4" }, theme::semibold(11.0), color);
-        let action = if !saving && mp4.clicked() { Action::Export } else { Action::Keep };
         let readout = if bar.width() >= 240.0 {
             format!("{} / {}", clock(self.at, clip.duration), clock(clip.duration, clip.duration))
         } else if bar.width() >= 190.0 {
@@ -391,10 +318,10 @@ impl Preview {
         } else {
             String::new()
         };
-        let text = ui.painter().text(save.left_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, readout, theme::regular(11.0), Color32::WHITE);
+        let text = ui.painter().text(bar.right_center() - vec2(36.0, 0.0), Align2::RIGHT_CENTER, readout, theme::regular(11.0), Color32::WHITE);
         let track = Rect::from_min_max(bar.min + vec2(32.0, 4.0), pos2(text.min.x - 8.0, bar.bottom() - 4.0));
         if track.width() < 24.0 {
-            return action;
+            return true;
         }
         let mut row = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(track).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.spacing_mut().slider_width = track.width();
@@ -415,7 +342,7 @@ impl Preview {
         if seek.changed() {
             ui.ctx().request_repaint();
         }
-        action
+        true
     }
 }
 
@@ -463,7 +390,7 @@ mod tests {
     use egui::{Event, Pos2};
     use figcraft_doc::color::{ImageScaleMode, Paint};
     use figcraft_engine::Session;
-    use figcraft_ui_egui::{DialogFuture, Services, canvas::render_worker::render_now, framework};
+    use figcraft_ui_egui::{canvas::render_worker::render_now, framework};
     use serde_json::json;
 
     use super::*;
@@ -632,21 +559,12 @@ mod tests {
     }
 
     #[test]
-    fn play_pause_seek_export_and_close_on_the_canvas_leave_the_selection_alone() {
-        struct SaveTo(std::path::PathBuf);
-        impl Services for SaveTo {
-            fn pick_save(&mut self, _: &str, name: &str, exts: &[&str]) -> DialogFuture {
-                assert_eq!(exts, ["mp4"]);
-                assert!(name.ends_with(".mp4"));
-                Box::pin(std::future::ready(Some(self.0.clone())))
-            }
-        }
-        let file = std::env::temp_dir().join(format!("designer-preview-{}.mp4", std::process::id()));
+    fn play_pause_seek_and_close_on_the_canvas_leave_the_selection_alone() {
         let (mut session, video, plain) = design();
         let made = session.execute("node.create", &json!({"type":"frame","width":340,"height":340,"x":-330,"y":-150})).unwrap();
         let slide = NodeId(made["id"].as_u64().unwrap());
         session.execute("node.reparent", &json!({"ids":[video], "parent":slide})).unwrap();
-        let mut app = FigApp::new(session, Box::new(SaveTo(file.clone())));
+        let mut app = FigApp::new(session, Box::new(figcraft_ui_egui::NoServices));
         let ctx = framework::headless_context();
         let mut controls = VideoControls::default();
         let mut time = 0.0;
@@ -698,15 +616,7 @@ mod tests {
         assert!(controls.active.as_ref().unwrap().last_tick.is_none());
         gesture(pause + vec2(45.0, 0.0), pause + vec2(145.0, 0.0), &mut controls);
         assert!(controls.active.as_ref().unwrap().at > 0.15, "the bar seeks while paused");
-        let export = ctx.read_response(id.with("mp4")).unwrap().rect.center();
-        gesture(export, export, &mut controls);
-        if let Some(save) = controls.saving.take() {
-            assert!(save.result.recv_timeout(Duration::from_secs(10)).unwrap());
-        }
-        let bytes = std::fs::read(&file).unwrap();
-        std::fs::remove_file(file).unwrap();
-        let movie = figcraft_format::video::Clip::open(Arc::new(bytes)).expect("a playable MP4");
-        assert!((movie.timing().0 - 0.3).abs() < 0.01, "the whole clip even after a seek");
+        assert!(ctx.read_response(id.with("mp4")).is_none());
         let close = ctx.read_response(id.with(Icon::Close)).unwrap().rect.center();
         gesture(close, close, &mut controls);
         assert!(controls.active.is_none());

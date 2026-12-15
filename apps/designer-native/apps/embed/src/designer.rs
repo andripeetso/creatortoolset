@@ -154,7 +154,7 @@ pub struct Designer {
     ctx: egui::Context,
     fig: FigApp,
     video_controls: VideoControls,
-    export_summary: crate::video::ExportSummary,
+    exports: crate::frame_export::FrameExport,
     render: RenderState,
     surface: wgpu::Surface<'static>,
     /// The view's size in points and its pixels per point, as the host last said.
@@ -265,7 +265,7 @@ impl Designer {
             ctx,
             fig,
             video_controls: VideoControls::default(),
-            export_summary: crate::video::ExportSummary::default(),
+            exports: crate::frame_export::FrameExport::default(),
             render,
             surface,
             size: vec2(config.width, config.height),
@@ -435,7 +435,7 @@ impl Designer {
         // what FigCraft's desktop app does around each frame (its `raw_input_hook`, `logic` and `ui`)
         self.fig.before_input(&self.ctx);
         raw.events.extend(windows::take_input(&mut self.fig, ViewportId::ROOT));
-        let (fig, requests, videos) = (&mut self.fig, &self.requests, &mut self.video_controls);
+        let (fig, requests, videos, exports) = (&mut self.fig, &self.requests, &mut self.video_controls, &mut self.exports);
         self.in_frame.store(true, Ordering::Relaxed);
         let mut output = self.ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx().clone();
@@ -446,6 +446,7 @@ impl Designer {
                 videos.before_ui(&ctx);
                 fig.ui(ui);
                 videos.show(fig, ui);
+                exports.show(fig, ui);
             });
         });
         self.in_frame.store(false, Ordering::Relaxed);
@@ -480,7 +481,7 @@ impl Designer {
         });
         let mut reply = json!({"after": after, "cursor": cursor(output.platform_output.cursor_icon), "ime": ime});
         if let Ok(ds) = self.fig.session.ds()
-            && let Some(summary) = self.export_summary.for_design(ds)
+            && let Some(summary) = self.exports.summary.for_design(ds)
         {
             reply["designerExport"] = summary;
         }
