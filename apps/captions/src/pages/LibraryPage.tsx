@@ -223,10 +223,11 @@ export default function LibraryPage() {
   const open = asked && (!folderList.data || collections.some((c) => c.id === asked)) ? asked : null;
   const openFolder = collections.find((c) => c.id === open);
   const smart = openFolder?.kind === "smart" ? openFolder : undefined;
-  /** the plain folder open: clips move out of it, uploads and new folders go in it */
+  /** Only plain folders have memberships to move out of. */
   const into = openFolder && holdsClips(openFolder) ? openFolder.id : null;
-  /** the folder open takes folders: a plain one, or the A-roll or B-roll folder */
+  /** Adds and new folders can also target the A-roll and B-roll folders. */
   const nestHere = openFolder && takesFolders(openFolder) ? openFolder.id : null;
+  const trail = trailOf(collections, open, trash);
   // the footage folders (the owner's view; anyone else gets an error and no settings): an empty grid says whether clips
   // are on their way from one
   const watchLoad = useCachedLoad<WatchStatus>(libId ? `/api/library/${libId}/watch` : null, () => getWatch(libId!), { own: true });
@@ -536,7 +537,10 @@ export default function LibraryPage() {
   const macRemote = !!thisMacBridge() && !serverHere;
   const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
   // the add of files: the sheet, then the import queue (./library/AddFiles.tsx), the same in the AI Editor's Media Pool
-  const { add: addFilesRaw, checking, dialog: importDialog } = useAddFiles({ library, watch, folder: into, folderBlur: openFolder?.blur, faceBlur, onError: setError });
+  const { add: addFilesRaw, checking, dialog: importDialog } = useAddFiles({
+    library, watch, folder: nestHere, folderNames: nestHere ? trail.map((f) => f.name) : undefined,
+    folderBlur: openFolder?.blur, faceBlur, onError: setError,
+  });
   const addFiles = (files: FileList | File[] | null, paths?: Map<File, string>) => {
     setError(null);
     return addFilesRaw(files, paths);
@@ -893,7 +897,7 @@ export default function LibraryPage() {
     landing.current = false;
   };
   const rollFolderOf = (r: Roll) => collections.find((c) => rollOfFolder(c) === r);
-  const topOpen = open ? trailOf(collections, open, false)[0]?.id : undefined; // the top-level folder the open one is in
+  const topOpen = open ? trail[0]?.id : undefined; // the top-level folder the open one is in
   const allTabs: Tab[] =
     !library || trash || source
       ? []
@@ -1253,8 +1257,6 @@ export default function LibraryPage() {
     onFacets: setFacets,
   };
   const sidebar = library && <LibrarySidebar libraryId={library.id} remote={serverKind !== "mac"} {...narrowing} />;
-  // the trail back up, where the tabs don't already say it: the Trash, a folder inside another, a saved search
-  const trail = trailOf(collections, open, trash);
   // an open folder with its own tab lit (a roll's, or a folder made a tab) needs no trail
   const tabbed = view === "gallery" && tabs.some((t) => t.active && (t.id === "a" || t.id === "b" || t.id === topOpen));
   // a drop's files as cards (./library/Placeholders.tsx), first in the folder they were dropped in, until each clip's own card is here.
@@ -1262,7 +1264,7 @@ export default function LibraryPage() {
   // run); none while a search, a roll or a filter narrows the list
   const onPage = new Set(shown.map((a) => a.id));
   const inFolder = (u: QueueItem) =>
-    !trash && !term && !picked && !source && u.libraryId === libId && (u.folderId ?? null) === into && (kind === "all" || kindOf(u.file.name) === kind);
+    !trash && !term && !picked && !source && u.libraryId === libId && (u.folderId ?? null) === nestHere && (kind === "all" || kindOf(u.file.name) === kind);
   const visibleImport = (u: QueueItem) => inFolder(u) && !settled.has(u.key) && placeholderShown(u, (id) => onPage.has(id));
   const pending = useImportQueue((s) => s.items.some(visibleImport));
   const placeholders = pending && <ImportCards visible={visibleImport} aspect={view === "gallery" ? commonAspect(shown) : undefined} />;
@@ -1551,7 +1553,7 @@ export default function LibraryPage() {
                   </p>
                 )}
                 {checking > 0 && <p role="status" className="text-xs text-zinc-500">Checking {checking.toLocaleString()} {checking === 1 ? "file" : "files"}</p>}
-                <ImportProgress libraryId={library.id} inFolder={inFolder} filed={!!into} />
+                <ImportProgress libraryId={library.id} inFolder={inFolder} filed={!!nestHere} />
                 <LibraryProgressBar libraryId={library.id} />
                 {!firstScreen && !settling && <CantRead {...waitingFolders} />}
                 {statusOpen && !readOnly && (
@@ -1748,7 +1750,7 @@ export default function LibraryPage() {
       {libId && <ReorganizeDialog libraryId={libId} open={reorganizing} folders={collections} onClose={() => setReorganizing(false)} onDone={reloadFolders} />}
       {drop.dropping && mayAdd && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-4 border-dashed border-violet-500/70 bg-violet-950/30">
-          <p className="rounded-xl bg-zinc-950/90 px-5 py-3 text-base font-medium text-zinc-100">Drop to add to {into && openFolder ? openFolder.name : "the library"}</p>
+          <p className="rounded-xl bg-zinc-950/90 px-5 py-3 text-base font-medium text-zinc-100">Drop to add to {nestHere && openFolder ? openFolder.name : "the library"}</p>
         </div>
       )}
 

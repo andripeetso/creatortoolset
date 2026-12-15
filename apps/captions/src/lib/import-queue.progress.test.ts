@@ -46,6 +46,25 @@ afterEach(() => {
 });
 
 describe("import-queue copy and indexing progress", () => {
+  it("keeps the destination and workspace for Retry instead of indexing a card when the Mac refuses a copy", async () => {
+    const file = new File(["x"], "clip.mov");
+    const from = "/Volumes/Card/DCIM/clip.mov";
+    const to = "/Volumes/Media/A-roll/Summer/clip.mov";
+    m.importCopy.mockResolvedValueOnce({ copied: [], failed: [{ from, error: "Not a folder this app copies into." }] })
+      .mockResolvedValueOnce({ copied: [{ from, to }], failed: [] });
+    const [key] = addImports([file], {
+      libraryId: "lib_1", folderId: "col_summer", workspace: "tiny", mac: true, cost: false,
+      paths: new Map([[file, from]]), copies: new Map([[file, to]]),
+    });
+    await vi.waitFor(() => expect(useImportQueue.getState().items[0]).toMatchObject({ status: "failed", copyTo: to }));
+    expect(m.uploadFile).not.toHaveBeenCalled();
+    m.uploadFile.mockResolvedValueOnce({ assetId: "ast_1" });
+    retryImport(key!);
+    await vi.waitFor(() => expect(useImportQueue.getState().items[0]?.status).toBe("added"));
+    expect(m.importCopy).toHaveBeenLastCalledWith(expect.any(String), [{ from, to }], "tiny");
+    expect(m.uploadFile).toHaveBeenCalledWith("lib_1", file, expect.any(Function), "col_summer", to, expect.objectContaining({ workspace: "tiny" }));
+  });
+
   it("cancels the rest of a batch but still reports the server's in-place result", async () => {
     let finish!: () => void;
     const saving = new Promise<void>((resolve) => { finish = resolve; });

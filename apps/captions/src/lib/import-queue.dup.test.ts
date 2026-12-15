@@ -48,9 +48,9 @@ describe("import-queue duplicate filing and failure handling", () => {
     const landed = vi.fn();
     const off = onImported(landed);
     try {
-      addImports([file("clip.mp4")], { libraryId: "lib_1", folderId: "col_1", mac: false, cost: false });
+      addImports([file("clip.mp4")], { libraryId: "lib_1", folderId: "col_1", workspace: "tiny", mac: false, cost: false });
       await settled();
-      expect(mockLibrary.changeFolderItems).toHaveBeenCalledWith("lib_1", "col_1", ["a_existing"], true);
+      expect(mockLibrary.changeFolderItems).toHaveBeenCalledWith("lib_1", "col_1", ["a_existing"], true, "tiny");
       expect(useImportQueue.getState().items[0]).toMatchObject({ status: "added", assetId: "a_existing" });
       expect(landed).toHaveBeenCalledWith("lib_1", "col_1");
     } finally {

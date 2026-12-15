@@ -977,7 +977,7 @@ libraryApp.post("/:id/in-place", async (c) => {
     return refuse("This library keeps its files in a bucket");
   }
   const collectionId = typeof body.collectionId === "string" && body.collectionId ? body.collectionId : body.finals === true ? finalsCollectionId(libraryId) : undefined;
-  if (collectionId && !db().prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ? AND kind = 'manual'").get(collectionId, libraryId)) {
+  if (collectionId && !db().prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ? AND kind = 'manual'").get(collectionId, libraryId) && !rollFolder(db(), libraryId, collectionId)) {
     return c.json({ error: "Not found", code: "not_found" }, 404);
   }
   const folder = { path: path.dirname(real), mode: "reference" as const, collectionId, addedBy: user.username, blur: blurAtIntake(user.username, libraryId, body.blur, collectionId), proxy: proxyAsked(body.proxy), skipBrokenTrash: true };

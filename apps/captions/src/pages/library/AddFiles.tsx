@@ -12,11 +12,12 @@ import { fileLooks, ImportChoices, importOptions, type ImportAsk, type ImportCho
  * (processing, and copy or use where they are for files from outside, ./Import.tsx), then the import queue
  * (lib/import-queue.ts), which the top bar's import indicator shows. `dialog` is the sheet: render it once on the page.
  */
-export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onError }: {
+export function useAddFiles({ library, watch, folder, folderNames, folderBlur, faceBlur, onError }: {
   library: LibrarySummary | null | undefined;
   watch: WatchStatus | null | undefined;
-  /** the manual folder open on the page, when the files go in there */
+  /** Filing id and the matching breadcrumb at the time of the drop, including a roll folder. */
   folder: string | null;
+  folderNames?: string[];
   /** the open folder's Blur faces answer: "no" leaves its files as they are */
   folderBlur?: string;
   faceBlur: boolean;
@@ -37,7 +38,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     };
   }, []);
   const serverHere = isServerHere(useAuth((s) => s.kind), watch);
-  const importQ = useImportQuestion({ serverHere, copyImports: !!library?.settings.copyImports, onError });
+  const importQ = useImportQuestion({ serverHere, copyImports: !!library?.settings.copyImports, folderNames, onError });
   // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
   // setting says so (Library settings and Settings → Media Library, UploadSelect). Read at each add: an earlier answer
   // can change the setting for the files that follow
@@ -77,7 +78,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     const c = await chooseImport(all, outside);
     if (!c) return [];
     const copies = await importQ.answer(look, outside, c.copy, c.copyFolder);
-    return copies ? queue(all, here, look.paths, copies, c) : [];
+    return copies ? queue(all, here, look.paths, copies, c, outside.workspace) : [];
   };
 
   // Processing: two ticks, Blur faces and Generate proxies, each from the library's and the folder's settings. Blur faces
@@ -97,7 +98,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     const uploadOffered = macRemote && !!library?.settings && !hostsNone(library.settings.upload) && !library.readOnly;
     if (!blurOffered && !proxyOffered && !uploadOffered && !outside.count) return Promise.resolve({ ...start, copy: true, start });
     const canPickFolder = !outside.copyFolder && !!thisMacBridge();
-    const onPickCopyFolder = canPickFolder ? () => pickCopyFolder(outside.outsidePaths) : undefined;
+    const onPickCopyFolder = canPickFolder ? () => pickCopyFolder(outside.outsidePaths, outside.localFolders) : undefined;
     const onReleaseCopyFolder = canPickFolder ? releaseCopyFolder : undefined;
     // Two drops can finish their folder checks in the same render. Each must get its own answer.
     return new Promise((done) => {
@@ -111,6 +112,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
         uploadOffered,
         outside: outside.count,
         copyFolder: outside.copyFolder,
+        subfolder: outside.subfolder,
         cameraCard: outside.cameraCard,
         onPickCopyFolder,
         onReleaseCopyFolder,
@@ -127,10 +129,10 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   };
 
   // every file starts at once and waits only where its stage is full (lib/import-queue.ts); each has its card at once
-  const queue = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { upload?: boolean; start: Processing }): number[] => {
+  const queue = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { upload?: boolean; start: Processing }, workspace?: string): number[] => {
     if (!libId) return [];
     const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac: onMacNow(), hostsOriginals: hostsOriginals(sent()), readOnly: library?.readOnly });
-    return addImports(files, { libraryId: libId, folderId: folder ?? undefined, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
+    return addImports(files, { libraryId: libId, folderId: folder ?? undefined, workspace, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
   };
 
   return { add, checking: importAsk ? 0 : checking, dialog: <ImportChoices ask={importAsk} /> };

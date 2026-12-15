@@ -41,7 +41,8 @@ describe("every workspace's folders (Settings on All workspaces)", () => {
       <Storage devices={[mac]} storage={{ ...view(folders), importFolders: [{ host: "dev_1", workspace: "", folderId: "away" }] }} onChanged={() => {}} />,
     );
     const offline = render([songs, away]);
-    expect(offline).toContain("/Volumes/External/Imports");
+    expect(offline).toContain("/Volumes/External");
+    expect(offline).not.toContain("/Volumes/External/Imports");
     expect(offline).toContain("Reconnect this folder or choose another");
     const missing = render([songs]);
     expect(missing).toContain("Choose a folder for new imports");

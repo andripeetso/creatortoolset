@@ -313,6 +313,19 @@ describe("library: a file added where it is (picked in the Mac app on its own se
     expect(await read(add({ path: path.join(footage, "copy.mp4"), size: 5000 }))).toEqual({ duplicateOf: assetId });
   });
 
+  it("files local imports on a roll and in a folder under that roll", async () => {
+    const d = libraryDb();
+    d.prepare(`INSERT OR IGNORE INTO collections (id, library_id, name, kind, query, created_at) VALUES ('col_aroll', 'lib_a', 'A-roll', 'smart', '{"roll":"a"}', 0)`).run();
+    d.prepare("INSERT INTO collections (id, library_id, name, kind, parent_id, created_at) VALUES ('roll_child', 'lib_a', 'Summer', 'manual', 'col_aroll', 0)").run();
+    for (const [i, collectionId] of ["col_aroll", "roll_child"].entries()) {
+      const pathOnDisk = path.join(footage, collectionId + ".mp4");
+      writeFileSync(pathOnDisk, clip(5100 + i, 40 + i));
+      const { assetId } = await read(add({ path: pathOnDisk, size: 5100 + i, collectionId })) as { assetId: string };
+      expect(d.prepare("SELECT roll, filed_roll FROM assets WHERE id = ?").get(assetId)).toMatchObject({ roll: "a", filed_roll: "a" });
+      if (i) expect(d.prepare("SELECT 1 FROM collection_items WHERE collection_id = ? AND asset_id = ?").get(collectionId, assetId)).toBeTruthy();
+    }
+  });
+
   it("refuses what an upload must do instead (the page then uploads), and a hosted server", async () => {
     writeFileSync(path.join(footage, "notes.txt"), "a script");
     mkdirSync(path.join(dir, "inside"), { recursive: true });

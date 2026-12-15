@@ -80,7 +80,7 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
       const paths = rows.map((row) => `${FOLDER_LABELS[row.role]} → ${row.path}`).join("\n");
       const approved = await confirmDialog({
         title: "Change library folder?",
-        body: `${paths}\n\nNew imports go into ${rows[0]!.path}/Imports. Existing source folders stay connected. No files move.`,
+        body: `${paths}\n\nNew imports go into ${rows[0]!.path}. Existing source folders stay connected. No files move.`,
         ok: "Change folder",
       });
       if (!approved || !scope.active) return;

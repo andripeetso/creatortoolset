@@ -271,7 +271,7 @@ function Setup({ library, workspace, inline, onDone, onClose }: Props & { worksp
             {destinations.length ? "Files stay on this Mac or its connected drives." : "No folders on this Mac."}
           </div>
         } control={<Button size="sm" variant="outline" onClick={() => setReview(false)}>Edit folders</Button>} />
-        <Row title="Save new imports to" status={<span className="[overflow-wrap:anywhere]">{preferred ? `${preferred}/Imports` : "Choose a folder before copying."}</span>}
+        <Row title="Save new imports to" status={<span className="[overflow-wrap:anywhere]">{preferred || "Choose a folder before copying."}</span>}
           control={(destinations.length > 1 || (!preferred && destinations.length > 0)) &&
             <select aria-label="Save new imports to" className={selectStyle} value={preferred} onChange={(e) => set({ preferred: e.target.value })}>
               {!preferred && <option value="">Choose a folder</option>}

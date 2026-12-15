@@ -534,6 +534,16 @@ describe("Media Library folders", () => {
     el.dispatchEvent(e);
   };
 
+  it("targets the open roll itself when adding a video on its tab", async () => {
+    server.folders = [{ id: "col_a", name: "A-roll", parentId: null, kind: "smart", query: { roll: "a" } }];
+    const host = await mount("/library?f=col_a");
+    const input = host.querySelector<HTMLInputElement>('input[type="file"][multiple]')!;
+    Object.defineProperty(input, "files", { value: [new File(["x"], "clip.mov")] });
+    await act(async () => void input.dispatchEvent(new Event("change", { bubbles: true })));
+    await pressAdd();
+    expect(useImportQueue.getState().items[0]?.folderId).toBe("col_a");
+  });
+
   it("a folder opens from the address with the trail back up, in the Gallery too (it was never made a tab); a clip dropped on one moves there", async () => {
     server.folders = folders;
     localStorage.setItem("library:view", "gallery");

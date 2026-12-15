@@ -156,6 +156,51 @@ final class ImportTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: at("Lib/A001 2.mov"))[.modificationDate] as? Date, filmed)
     }
 
+    func testNamedLibraryCopyUsesOnlyAllowedWorkspaceMediaAndCreatesItsTrail() throws {
+        let suite = "import-tests-\(UUID().uuidString)"
+        let was = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        defer { MediaFiles.defaults.removePersistentDomain(forName: suite); MediaFiles.defaults = was }
+        let media = at("Footage")
+        let gone = at("Gone")
+        let clip = try write("Card/clip.mov")
+        try FileManager.default.createDirectory(atPath: media, withIntermediateDirectories: true)
+        MediaFiles.setServerFolders([
+            .init(id: "f1", path: media, workspaces: ["tiny"], use: "media"),
+            .init(id: "f2", path: gone, workspaces: ["tiny"], use: "media"),
+            .init(id: "f3", path: at("Exports"), workspaces: ["tiny"], use: "exports")
+        ], server: "s")
+        XCTAssertTrue(Imports.libraryFolders(server: "s", workspace: "tiny").isEmpty)
+        for path in [media, gone, at("Exports")] { MediaFiles.allow(path, server: "s") }
+        XCTAssertTrue(Imports.libraryFolders(server: "s", workspace: nil).isEmpty)
+        XCTAssertTrue(Imports.libraryFolders(server: "s", workspace: "other").isEmpty)
+        XCTAssertTrue(Imports.libraryFolders(server: "other", workspace: "tiny").isEmpty)
+        let folders = Imports.libraryFolders(server: "s", workspace: "tiny")
+        XCTAssertEqual(Set(folders), [media, gone])
+        try FileManager.default.createSymbolicLink(atPath: at("Footage/link"), withDestinationPath: at("Card"))
+        let target = at("Footage/A-roll/Summer/clip.mov")
+        let paths = [target, at("Footage/clip.mov"), at("Footage/link/out.mov"), at("Gone/A-roll/clip.mov"), at("Exports/A-roll/clip.mov")]
+        let result = Imports().copy(id: "named", paths.map { ImportPair(from: clip, to: $0) },
+                                    sources: [clip], destinations: [], libraryFolders: folders)
+        XCTAssertEqual((result["copied"] as? [[String: String]])?.map { $0["to"] }, [target])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: target)), try Data(contentsOf: URL(fileURLWithPath: clip)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: gone))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: at("Footage/Imports")))
+    }
+
+    func testNamedFolderOnEarlierMacUsesTheFolderMadeForTheBatch() throws {
+        let media = at("Footage")
+        try FileManager.default.createDirectory(atPath: media, withIntermediateDirectories: true)
+        let clip = try write("Card/clip.mov")
+        var destinations: [String] = []
+        _ = Imports.make(in: at("Footage/A-roll"), names: ["Summer"], allowed: [media]) { destinations.append($0) }
+        XCTAssertEqual(destinations, [at("Footage/A-roll/Summer")])
+        let target = at("Footage/A-roll/Summer/clip.mov")
+        let result = Imports().copy(id: "picked", [ImportPair(from: clip, to: target)], sources: [clip], destinations: destinations)
+        XCTAssertEqual((result["copied"] as? [[String: String]])?.first?["to"], target)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target))
+    }
+
     /// The import rule: a listed Media folder's Imports/ takes copies; with that Media folder gone (its drive away) nothing
     /// is written, not even the folder.
     func testCopiesIntoAMediaFoldersImportsOnlyWhileItIsThere() throws {

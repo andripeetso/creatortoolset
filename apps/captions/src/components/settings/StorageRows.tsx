@@ -306,9 +306,9 @@ export function ImportDestinations({ storage, devices, workspace, onChanged, sav
       const path = chosen?.origin.path;
       return (
         <Row key={host} title="New imports" description={computer}
-          tip="Copies and recordings go into Imports inside this folder. Existing files stay where they are."
+          tip="Copies follow the open Media Library folder. Top-level imports and recordings go into Imports."
           status={<>
-            {path && <span className="[overflow-wrap:anywhere]">{path}/Imports</span>}
+            {path && <span className="[overflow-wrap:anywhere]">{path}</span>}
             {!available && <Status tone="attention">{chosen ? "Reconnect this folder or choose another" : "Choose a folder for new imports"}</Status>}
           </>}
           control={(!chosen || rows.length > 1) && (!me || canChange(me, "media")) && (

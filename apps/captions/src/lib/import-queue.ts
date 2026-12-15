@@ -17,6 +17,7 @@ import { importGates, volumeOf } from "@/pages/library/import-pool";
 
 export interface QueueItem extends Upload {
   libraryId: string;
+  workspace?: string;
   /** indexed where it is on this Mac (the Mac app, a server elsewhere, uploading off), never uploaded */
   mac: boolean;
   /** photo in a remote proxies-only library: index on Mac when its path is known, else upload as person */
@@ -116,7 +117,8 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export interface AddOptions {
   libraryId: string;
-  /** the manual folder open when they were dropped: they go in there */
+  workspace?: string;
+  /** The plain folder or roll open when the files were dropped. */
   folderId?: string;
   /** added where they are on this computer (the drop's paths, or the Mac app on its own server) */
   here?: boolean;
@@ -144,6 +146,7 @@ export function addImports(files: File[], o: AddOptions): number[] {
   const added: QueueItem[] = files.map((file) => ({
     key: ++lastKey,
     libraryId: o.libraryId,
+    workspace: o.workspace,
     mac: o.mac,
     ...(!o.mac && o.macImages && kindOf(file.name) === "image" ? { macImage: true as const } : {}),
     ...(o.blur ? { blur: true } : {}),
@@ -236,7 +239,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
     // Indexed on the Mac it is matched by its first and last MiB, so no gigabytes are hashed here
     const dup = u.mac || (u.macImage && here)
       ? u.copyTo
-        ? await gates.server(async () => (await checkUpload(lib, u.file.size, `mac:${await quickPrint(u.file)}`).catch(() => null))?.duplicateOf ?? null)
+        ? await gates.server(async () => (await checkUpload(lib, u.file.size, `mac:${await quickPrint(u.file)}`, undefined, u.workspace).catch(() => null))?.duplicateOf ?? null)
         : null
       : await gates.server(() => alreadyThere(lib, u.file, () => ctl.signal.aborted || patch(u.key, { status: "checking", error: undefined })).catch(() => null));
     ctl.signal.throwIfAborted();
@@ -245,7 +248,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
         const added = await gates.server(() => {
           ctl.signal.throwIfAborted();
           patch(u.key, { status: "uploading", finishing: true });
-          return changeFolderItems(lib, u.folderId!, [dup], true).then(
+          return changeFolderItems(lib, u.folderId!, [dup], true, u.workspace).then(
             (x) => x.added ?? 0,
             (e) => {
               const code = (e as { code?: string }).code;
@@ -282,7 +285,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
         },
         u.folderId,
         at ?? null,
-        { signal: ctl.signal, onFinishing, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload },
+        { signal: ctl.signal, workspace: u.workspace, onFinishing, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload },
       );
     });
     ctl.signal.throwIfAborted();
@@ -321,10 +324,10 @@ async function copyFirst(u: QueueItem, from: string, signal: AbortSignal, mine: 
     importCancel,
   );
   try {
-    const r = await importCopy(id, [{ from, to: u.copyTo! }]);
+    const r = await importCopy(id, [{ from, to: u.copyTo! }], u.workspace);
     signal.throwIfAborted();
-    // shortcut: a Mac app that doesn't copy into Imports/ yet: indexed where it is, as an older app; gone once every Mac has the release
-    if (!r.copied[0] && r.failed[0]?.error === NOT_A_COPY_FOLDER) return from;
+    // Never report a successful copy by indexing a camera card instead.
+    if (!r.copied[0] && r.failed[0]?.error === NOT_A_COPY_FOLDER) throw new Error("Could not copy into this folder. Check Source media in Settings → Folders.");
     if (!r.copied[0]) throw new Error(r.failed[0]?.error ?? "Could not copy the file");
     stop(u.file.size);
     return r.copied[0].to;

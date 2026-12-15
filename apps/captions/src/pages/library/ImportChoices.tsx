@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { kindOf, LIBRARY_WORDS } from "@contracts/library";
-import { folderName } from "@/components/LibraryProcessing";
+import { IMPORTS_DIR } from "@contracts/storage";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -29,8 +29,9 @@ export type ImportAsk = {
   uploadOffered?: boolean;
   /** files from outside every folder this Mac reads (0: no Location section) */
   outside: number;
-  /** First Media folder on this Mac where copies go; undefined when none is set yet. */
+  /** The preferred Source media folder and the path below it, fixed when this add started. */
   copyFolder?: string;
+  subfolder?: string;
   /** Any outside file is on a mounted camera card volume (DCIM, M4ROOT, AVCHD, etc.). */
   cameraCard?: boolean;
   /** Choose a Media folder inline when none is set yet; returns PickedCopyFolder, { error }, or null/undefined on cancel. */
@@ -79,6 +80,7 @@ function Sheet({ ask }: { ask: ImportAsk }) {
   const [where, setWhere] = useState<"copy" | "here">("copy");
   const [pickedFolder, setPickedFolder] = useState<PickedCopyFolder | undefined>(undefined);
   const [folderError, setFolderError] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
   const liveRef = useRef<{ picked?: PickedCopyFolder; settled: boolean; mounted: boolean }>({ settled: false, mounted: false });
   liveRef.current.picked = pickedFolder;
   useEffect(() => {
@@ -104,9 +106,11 @@ function Sheet({ ask }: { ask: ImportAsk }) {
     ask.done(null);
   };
   const pickFolder = async () => {
-    if (!ask.onPickCopyFolder) return;
+    if (!ask.onPickCopyFolder || picking) return;
     setFolderError(null);
-    const res = await ask.onPickCopyFolder();
+    setPicking(true);
+    const res = await ask.onPickCopyFolder().catch(() => ({ error: "Could not choose a folder" }));
+    if (liveRef.current.mounted) setPicking(false);
     if (!res) return;
     if (!liveRef.current.mounted || liveRef.current.settled) {
       if ("path" in res) ask.onReleaseCopyFolder?.(res);
@@ -123,7 +127,8 @@ function Sheet({ ask }: { ask: ImportAsk }) {
   };
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (liveRef.current.settled) return;
+    if (liveRef.current.settled || picking) return;
+    if (where === "copy" && ask.outside && !targetFolder && ask.onPickCopyFolder) return pickFolder();
     liveRef.current.settled = true;
     if (where !== "copy" && pickedFolder) ask.onReleaseCopyFolder?.(pickedFolder);
     // unticking Blur faces is the answer: no second ask (owner, 2026-12-01)
@@ -132,7 +137,7 @@ function Sheet({ ask }: { ask: ImportAsk }) {
   const row = (id: string, control: React.ReactNode, title: string, line: string, extra?: React.ReactNode) => (
     <div key={id} className="flex items-start gap-2.5 text-sm">
       {control}
-      <span className="flex flex-col gap-0.5">
+      <span className="flex min-w-0 flex-col gap-0.5 [overflow-wrap:anywhere]">
         <label htmlFor={id} className="font-medium">
           {title}
         </label>
@@ -156,9 +161,9 @@ function Sheet({ ask }: { ask: ImportAsk }) {
     </div>
   );
   const copyLine = targetFolder
-    ? `Copied once into ${folderName(targetFolder)}/Imports.`
+    ? `${targetFolder.replace(/\/+$/, "")}/${ask.subfolder ?? IMPORTS_DIR}`
     : ask.onPickCopyFolder
-      ? "Choose a Media folder to copy into."
+      ? "Choose where this workspace keeps its source media."
       : "Copied once into your Media folder.";
   return (
     <Dialog open onOpenChange={(o) => !o && cancel()}>
@@ -197,7 +202,7 @@ function Sheet({ ask }: { ask: ImportAsk }) {
                   copyLine,
                   !ask.copyFolder && ask.onPickCopyFolder ? (
                     <span className="mt-1 flex flex-col gap-1">
-                      <Button type="button" size="xs" variant="outline" className="w-fit" onClick={() => void pickFolder()}>
+                      <Button type="button" size="xs" variant="outline" className="w-fit" disabled={picking} onClick={() => void pickFolder()}>
                         {pickedFolder ? "Change folder" : "Choose folder"}
                       </Button>
                       {folderError && <span className="text-xs text-red-400">{folderError}</span>}
@@ -219,7 +224,7 @@ function Sheet({ ask }: { ask: ImportAsk }) {
             <Button type="button" variant="outline" onClick={cancel}>
               Cancel
             </Button>
-            <Button type="submit" autoFocus>
+            <Button type="submit" autoFocus disabled={picking}>
               Add
             </Button>
           </div>

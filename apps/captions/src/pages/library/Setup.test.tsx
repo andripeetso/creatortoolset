@@ -104,7 +104,8 @@ describe("two-screen Media Library setup", () => {
     expect(shown()).toContain("/Volumes/Tiny/FOOTAGE");
     expect(shown()).toContain("/Volumes/Tiny/exports");
     await press("Continue");
-    expect(shown()).toContain("/Volumes/Tiny/FOOTAGE/Imports");
+    expect(shown()).toContain("/Volumes/Tiny/FOOTAGE");
+    expect(shown()).not.toContain("/Volumes/Tiny/FOOTAGE/Imports");
     expect(shown()).toContain("Analysis · High");
     expect(writes()).toEqual([]);
     expect(h.save).not.toHaveBeenCalled();
@@ -135,7 +136,7 @@ describe("two-screen Media Library setup", () => {
     await press("Continue");
     expect(shown()).toContain("Tiny server");
     expect(shown()).toContain("Uploads Final exports");
-    expect(shown()).toContain("/Second/Clips/Imports");
+    expect(shown()).toContain("/Second/Clips");
     await press("Index only");
     expect(shown()).not.toContain("video with sound");
     await press("Start indexing");
@@ -168,7 +169,7 @@ describe("two-screen Media Library setup", () => {
     }));
     await mount({ ...library, settings: { ...library.settings, setupAt: "2026-01-01", proxy: true, timeline: false, upload: "all", finalsUpload: "none", organize: "own" } });
     await press("Continue");
-    expect(shown()).toContain("/Tiny/footage/Imports");
+    expect(shown()).toContain("/Tiny/footage");
     expect(shown()).toContain("Uploads proxies, originals");
     expect(document.querySelector<HTMLSelectElement>('[aria-label="Organization"]')?.value).toBe("own");
     await press("Save changes");

@@ -1,4 +1,4 @@
-import { useState, type DragEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { kindOf, type LibrarySummary } from "@contracts/library";
 import { droppedFiles } from "@/components/assistant/draft";
 import { droppedOnMac, thisMacBridge } from "@/lib/thisMac";
@@ -8,7 +8,7 @@ import { holdsMediaFolder } from "./Import";
 /**
  * Files and folders dropped anywhere on the Media Library page: a dropped folder's media files and loose files go to
  * addFiles, where the import rule decides (./Import.tsx): inside a folder this Mac reads they are indexed where they are,
- * from outside one question says whether they are used where they are or copied into Imports/. A browser's files upload. Returns the page root's handlers,
+ * from outside one question says whether they are used where they are or copied into Source media. A browser's files upload. Returns the page root's handlers,
  * whether files are held over it and the dialog. A drag of the type `ignore` (the page's own clips) is not a drop of files.
  */
 
@@ -33,6 +33,14 @@ export function useLibraryDrop({
 }): { props: { onDragOver: (e: DragEvent) => void; onDragLeave: (e: DragEvent) => void; onDrop: (e: DragEvent) => void }; dropping: boolean; dialog: ReactNode } {
   const [dropping, setDropping] = useState(false);
   const libraryId = library?.id;
+  // a held drag repeats dragover every few hundred ms; when they stop (a drop or leave the page never heard, e.g. one
+  // taken by another handler or the Mac app), the overlay goes instead of covering the page for good
+  const quiet = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const stop = () => {
+    clearTimeout(quiet.current);
+    setDropping(false);
+  };
+  useEffect(() => () => clearTimeout(quiet.current), []);
 
   const props = {
     onDragOver: (e: DragEvent) => {
@@ -40,10 +48,12 @@ export function useLibraryDrop({
       e.preventDefault();
       e.stopPropagation(); // the page's drop, not the assistant's around it
       setDropping(true);
+      clearTimeout(quiet.current);
+      quiet.current = setTimeout(() => setDropping(false), 1500);
     },
-    onDragLeave: (e: DragEvent) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropping(false),
+    onDragLeave: (e: DragEvent) => !e.currentTarget.contains(e.relatedTarget as Node | null) && stop(),
     onDrop: (e: DragEvent) => {
-      setDropping(false);
+      stop();
       if (!libraryId || !e.dataTransfer.files.length) return;
       e.preventDefault();
       e.stopPropagation();

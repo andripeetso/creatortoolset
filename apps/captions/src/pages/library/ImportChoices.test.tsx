@@ -73,7 +73,7 @@ describe("the sheet of one add", () => {
       cameraCard: true,
       done,
     });
-    expect(document.body.textContent).toContain("Copied once into Footage/Imports.");
+    expect(document.body.textContent).toContain("/Volumes/SSD/Footage/Imports");
     expect(document.body.textContent).toContain("Files on a camera card go offline when the card is ejected.");
     expect([...document.querySelectorAll("button")].find((b) => b.textContent === "Choose folder")).toBeUndefined();
   });
@@ -96,11 +96,11 @@ describe("the sheet of one add", () => {
       onReleaseCopyFolder,
       done,
     });
-    expect(document.body.textContent).toContain("Choose a Media folder to copy into.");
+    expect(document.body.textContent).toContain("Choose where this workspace keeps its source media.");
     await act(async () => [...document.querySelectorAll("button")].find((b) => b.textContent === "Choose folder")!.click());
     expect(document.body.textContent).toContain("Choose a different folder");
     await act(async () => [...document.querySelectorAll("button")].find((b) => b.textContent === "Choose folder")!.click());
-    expect(document.body.textContent).toContain("Copied once into Media/Imports.");
+    expect(document.body.textContent).toContain("/Volumes/SSD/Media/Imports");
     await add();
     expect(done).toHaveBeenCalledWith({ blur: false, proxy: true, copy: true, copyFolder: { path: "/Volumes/SSD/Media", existed: false } });
     expect(onReleaseCopyFolder).not.toHaveBeenCalled();

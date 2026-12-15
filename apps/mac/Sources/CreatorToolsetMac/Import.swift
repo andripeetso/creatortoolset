@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 //   the library's folder on this Mac and answers when it is done with { copied:[{from,to}], failed:[{from,error}], stopped? }.
 //   `from` must lie under a recent drop or pick of this window, or (when `workspace` is given) pass MediaFiles.gate for that
 //   server and workspace as a regular non-hidden media file; `to` under ~/Movies/Creator Toolset, a folder chosen in this app's
-//   folder picker, or a listed Media folder's Imports/ of the page's own server (MediaFiles.importsFolders). The folder a destination is in
+//   folder picker, a listed Media folder's Imports/, or a named folder in this workspace's allowed Source media. The folder a destination is in
 //   must be there: a Media folder whose drive isn't connected is never made on the internal disk, its copy fails and the
 //   page offers Retry. A Media folder this Mac isn't allowed to read yet says so ("Allow … on this Mac"). A `from` inside
 //   any Media folder of any server this Mac is signed in to (any workspace's; real paths) is never copied: it is that
@@ -115,6 +115,12 @@ final class Imports: @unchecked Sendable {
     /// A copy from `server`'s page: that server's Media folders' Imports/ first (so a copy there checks that Media folder
     /// is there, never a picked folder around it), then `destinations`.
     static func copyDestinations(server: String) -> [String] { MediaFiles.importsFolders(server: server) + destinations }
+    /// A named library import mirrors the open folder under this workspace's Source media.
+    static func libraryFolders(server: String, workspace: String?) -> [String] {
+        guard !server.isEmpty, let workspace, !workspace.isEmpty else { return [] }
+        let media = MediaFiles.serverFolders(server).filter { $0.use == "media" }
+        return MediaFiles.folderGrants(media, workspace: workspace) { MediaFiles.isAllowed($0, server: server) }
+    }
     static func chose(_ folder: String) {
         let old = UserDefaults.standard.stringArray(forKey: chosenKey) ?? []
         if !old.contains(folder) { UserDefaults.standard.set(old + [folder], forKey: chosenKey) }
@@ -159,6 +165,7 @@ final class Imports: @unchecked Sendable {
             DispatchQueue.global(qos: .userInitiated).async {
                 let granted = ((!server.isEmpty && effectiveWorkspace != nil) ? MediaFiles.granted(server: server, workspace: effectiveWorkspace!) : []) + assistant
                 main(self.copy(id: id, files, sources: sources, granted: granted, destinations: Self.copyDestinations(server: server),
+                               libraryFolders: Self.libraryFolders(server: server, workspace: effectiveWorkspace),
                                waiting: MediaFiles.importsFolders(server: server, allowed: false), media: MediaFiles.signedInMediaFolders(), grant: { MediaFiles.add($0, server: server) }))
             }
         case .progress(let id)?:
@@ -242,7 +249,7 @@ final class Imports: @unchecked Sendable {
     /// folder written into is granted (`grant`) for playing and scanning.
     /// `granted`: this server+workspace's granted folders (never `workspace: nil`); `waiting`: Imports/ of Media folders not
     /// allowed on this Mac yet; `media`: every listed Media folder, never copied from.
-    func copy(id: String, _ files: [ImportPair], sources: [String], granted: [String] = [], destinations: [String], waiting: [String] = [], media: [String] = [],
+    func copy(id: String, _ files: [ImportPair], sources: [String], granted: [String] = [], destinations: [String], libraryFolders: [String] = [], waiting: [String] = [], media: [String] = [],
               places: Places = .shared, grant: (String) -> Void = { _ in }) -> [String: Any] {
         defer { lock.lock(); jobs[id] = nil; lock.unlock() }
         let size = { (p: String) in ((try? FileManager.default.attributesOfItem(atPath: p))?[.size] as? NSNumber)?.int64Value }
@@ -270,10 +277,16 @@ final class Imports: @unchecked Sendable {
             if let inMedia = Self.inside(src.path, media) {
                 failed.append(["from": f.from, "error": "\(f.from) is in the Media folder \(inMedia): drop the folder with the footage itself"]); continue
             }
-            guard let root = Self.destination(f.to, destinations) else {
+            // A real subfolder, never a loose file at the top of Source media. Resolve links before
+            // accepting the path and check the source folder itself before creating any children.
+            let parent = (f.to as NSString).deletingLastPathComponent
+            let library = Self.destination(parent, libraryFolders).flatMap { folder in
+                MediaFiles.isPlainMedia(f.to) && Self.inside(f.to, [folder]) != nil ? folder : nil
+            }
+            guard let root = library ?? Self.destination(f.to, destinations) else {
                 failed.append(["from": f.from, "error": Self.allowFirst(f.to, waiting: waiting) ?? "Not a folder this app copies into."]); continue
             }
-            let holder = (root as NSString).deletingLastPathComponent
+            let holder = library ?? (root as NSString).deletingLastPathComponent
             if let err = Self.copyHolderError(holder, places: places) {
                 failed.append(["from": f.from, "error": err]); continue
             }
@@ -293,7 +306,7 @@ final class Imports: @unchecked Sendable {
             } else {
                 _ = with(id) { $0.bytes += src.bytes }
             }
-            grant(root)
+            if library == nil { grant(root) }
             copied.append(["from": f.from, "to": name.path])
         }
         var reply: [String: Any] = ["copied": copied, "failed": failed]

@@ -72,3 +72,27 @@ describe("a drop goes to the import rule, with no question", () => {
     expect((await drop(lib, { folders: [], files: [c] })).addFiles).toHaveBeenCalledWith([c], new Map());
   });
 });
+
+describe("the drop overlay", () => {
+  it("goes away by itself when the drag's dragovers stop with no drop or leave heard", async () => {
+    vi.useFakeTimers();
+    try {
+      let got!: ReturnType<typeof useLibraryDrop>;
+      const Host = () => {
+        got = useLibraryDrop({ library: { id: "lib_1" } as LibrarySummary, readsFolders: true, addFiles: vi.fn(), onError: vi.fn() });
+        return null;
+      };
+      host = document.createElement("div");
+      root = createRoot(host);
+      await act(async () => root!.render(<Host />));
+      act(() => got.props.onDragOver({ preventDefault() {}, stopPropagation() {}, dataTransfer: { types: ["Files"] } } as never));
+      expect(got.dropping).toBe(true);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(got.dropping).toBe(true);
+      act(() => vi.advanceTimersByTime(600));
+      expect(got.dropping).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

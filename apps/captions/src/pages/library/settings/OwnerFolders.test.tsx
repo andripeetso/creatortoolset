@@ -127,7 +127,8 @@ describe("OwnerFolders", () => {
     const visibleButtons = [...host.querySelectorAll("button")].filter((b) => !b.closest("[inert]")).map((b) => b.textContent?.trim()).filter(Boolean);
     expect(visibleButtons).toContain("Change…");
     expect(visibleButtons).not.toContain("Add folder…");
-    expect(host.textContent).toContain("/Volumes/NAS/EXTRA/Imports");
+    expect(host.textContent).toContain("/Volumes/NAS/EXTRA");
+    expect(host.textContent).not.toContain("/Volumes/NAS/EXTRA/Imports");
   });
 
   it("keeps reconnect separate, previews the parent and selects its source in one save before waking the reader", async () => {

@@ -184,7 +184,7 @@ extension Shell {
         open.canCreateDirectories = true
         open.prompt = "Choose"
         open.message = copy
-            ? "Choose a Media folder on this Mac or an external drive. Imported files are copied into its Imports folder."
+            ? "Choose a Source media folder for this workspace, separate from Project files and Final exports."
             : "Choose the folder with your videos. Nothing is moved."
         guard open.runModal() == .OK, let url = open.url else { return ["path": NSNull()] }
         Imports.chose(url.path)   // a Media Library copy may write into it (Import.swift)
