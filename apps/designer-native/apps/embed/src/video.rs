@@ -32,6 +32,8 @@ use figcraft_format::video::Mp4Encoder;
 use figcraft_render::Live;
 use serde_json::{Value, json};
 
+use crate::video_audio::{self, Mix};
+
 /// How long a frame plays, and at how many pictures a second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Length {
@@ -89,10 +91,17 @@ impl<'a> Contents<'a> {
             self.visit(doc, child, moves);
         }
     }
+}
 
-    fn sounds(&self, doc: &Document) -> impl Iterator<Item = (Option<Arc<Vec<u8>>>, bool)> {
-        self.clips.iter().filter(|image| !image.video.muted).map(move |image| (doc.images.get(&image.image).and_then(|data| data.bytes()), image.video.looping))
-    }
+/// The inspector caches track presence by content hash. Export reads the selected snapshot independently.
+pub(super) fn audio_status(doc: &Document, frame: NodeId, cache: &mut HashMap<String, bool>) -> Option<video_audio::Status> {
+    let contents = Contents::of(doc, frame);
+    let ms = plan(doc, frame, &contents)?.ms;
+    Some(Mix::new(doc, frame, ms, &contents.clips, |hash| *cache.entry(hash.to_owned()).or_insert_with(|| has_audio(doc, hash))).status)
+}
+
+fn has_audio(doc: &Document, hash: &str) -> bool {
+    doc.images.get(hash).and_then(|data| data.bytes()).is_some_and(|bytes| video_audio::has_track(&bytes))
 }
 
 /// How long `frame` plays, or `None` for a still. A timeline the person
@@ -244,7 +253,7 @@ pub fn still(doc: &Document, frame: NodeId, secs: f64) -> Result<Vec<u8>, String
     figcraft_render::encode_png(&picture(&for_export(doc, frame), frame, animated, secs.max(0.0))?)
 }
 
-/// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height}`. `progress` hears
+/// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height, audio}`. `progress` hears
 /// (pictures drawn, pictures in all) after each one, and stops the work by answering `false`.
 pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Value), String> {
     let contents = Contents::of(doc, frame);
@@ -266,8 +275,9 @@ pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -
     let video = video.ok_or("the video has no pictures")?;
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(ms))?;
-    let bytes = crate::video_audio::with_sound(bytes, ms, contents.sounds(&doc))?;
-    Ok((bytes, json!({"ms": ms, "fps": fps, "frames": count, "width": width, "height": height})))
+    let mix = Mix::new(&doc, frame, ms, &contents.clips, |hash| has_audio(&doc, hash));
+    let bytes = mix.render(&doc, bytes, ms)?;
+    Ok((bytes, json!({"ms": ms, "fps": fps, "frames": count, "width": width, "height": height, "audio": mix.status.included})))
 }
 
 /// The videos of one export being drawn on a thread of their own.
@@ -332,9 +342,14 @@ pub fn control(method: &str, params: &Value) -> Option<Result<Value, String>> {
     match method {
         "designer.moving" => Some((|| {
             let (doc, _) = load(&path_of(params, "document")?.to_string_lossy()).map_err(|e| e.to_string())?;
+            let mut tracks = HashMap::new();
             let moving = frames_of(params)?.into_iter().filter_map(|id| {
                 let Length { ms, fps } = length(&doc, id)?;
-                Some(json!({"id": id.0, "ms": ms, "fps": fps}))
+                let mut frame = json!({"id": id.0, "ms": ms, "fps": fps});
+                if params["checkAudio"] == true {
+                    frame["audio"] = json!(audio_status(&doc, id, &mut tracks)?.included);
+                }
+                Some(frame)
             });
             Ok(json!({"frames": moving.collect::<Vec<_>>()}))
         })()),
@@ -424,13 +439,13 @@ fn size_of(movie: &Path) -> Option<(u32, u32)> {
     std::fs::read(movie).ok().and_then(|bytes| figcraft_format::video::size(&bytes))
 }
 
-/// The copy of the movie at `source` the Designer is given, written to `copy`; `part` picks seconds of it (`--start`,
-/// `--duration`). At most 1080p: a frame is 1080 wide, and the Designer keeps a video whole in the document and in
+/// The copy of the movie at `source` the Designer is given, written to `copy`.
+/// At most 1080p: a frame is 1080 wide, and the Designer keeps a video whole in the document and in
 /// memory. But a movie filmed lying down comes out 1080 high, and filling a tall frame stretches that soft. When it
 /// had more, it is copied again with up to 4K kept: about four times the bytes, and half as slow again to export.
-fn convert(source: &Path, copy: &Path, part: &[String]) -> bool {
+fn convert(source: &Path, copy: &Path) -> bool {
     const LARGE: &str = "Preset3840x2160";
-    if !avconvert(source, copy, "Preset1920x1080", part) {
+    if !avconvert(source, copy, "Preset1920x1080", &[]) {
         return false;
     }
     if size_of(copy).is_some_and(|(w, h)| w > h && (h == 1080 || w == 1920)) {
@@ -440,7 +455,7 @@ fn convert(source: &Path, copy: &Path, part: &[String]) -> bool {
         let _ = std::fs::remove_file(&probe);
         // beside the copy, then over it: the smaller one stays when the larger can't be made
         let large = copy.with_extension("large.mp4");
-        if had_more && avconvert(source, &large, LARGE, part) {
+        if had_more && avconvert(source, &large, LARGE, &[]) {
             let _ = std::fs::rename(&large, copy);
         }
         let _ = std::fs::remove_file(&large);
@@ -461,7 +476,7 @@ pub fn playable(path: &Path) -> PathBuf {
     sweep();
     let folder = copies().join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let copy = folder.join(format!("{}.mp4", path.file_stem().unwrap_or_default().to_string_lossy()));
-    let converted = std::fs::create_dir_all(&folder).is_ok() && convert(path, &copy, &[]);
+    let converted = std::fs::create_dir_all(&folder).is_ok() && convert(path, &copy);
     if converted {
         return copy;
     }
@@ -528,15 +543,35 @@ fn seconds(flags: &Flags, name: &str) -> Result<Option<f64>, String> {
     secs.map(Some).ok_or_else(|| format!("--{name}: seconds, such as 2.5"))
 }
 
+/// avconvert can trim with an edit list. The picture decoder reads the samples before the cut
+/// while the audio decoder starts at the cut. Encode the requested interval on both tracks.
+fn trim(source: &Path, out: &Path, start: f64, duration: Option<f64>) -> Result<(), String> {
+    let io = |e| format!("Could not trim the movie: {e}");
+    let temp = tempfile::Builder::new().suffix(".mp4").tempfile_in(out.parent().unwrap_or(Path::new("."))).map_err(io)?;
+    let mut cmd = video_audio::ffmpeg();
+    cmd.args(["-nostdin", "-v", "error", "-y", "-ss", &start.to_string(), "-i"]).arg(source);
+    if let Some(seconds) = duration {
+        cmd.args(["-t", &seconds.to_string()]);
+    }
+    // Match the upright 1080p and landscape 4K bounds of a full import, without upscaling.
+    let scale = "scale='min(iw,if(gt(iw,ih),3840,1080))':'min(ih,if(gt(iw,ih),2160,1920))':force_original_aspect_ratio=decrease:force_divisible_by=2";
+    let result = cmd
+        .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", scale, "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(temp.path())
+        .output()
+        .map_err(io)?;
+    if !result.status.success() || size_of(temp.path()).is_none() {
+        return Err(format!("Could not trim the movie. {}", String::from_utf8_lossy(&result.stderr).trim()));
+    }
+    temp.persist(out).map_err(|e| io(e.error))?;
+    Ok(())
+}
+
 fn movie_command(args: &[OsString]) -> Result<Value, String> {
     let (file, flags) = parsed(args, &["out", "start", "duration"])?;
     let out = flags.get("out").and_then(|values| values.last()).map(PathBuf::from).ok_or("--out: where the copy goes, such as clip.mp4")?;
-    let mut part = Vec::new();
-    for name in ["start", "duration"] {
-        if let Some(secs) = seconds(&flags, name)? {
-            part.extend([format!("--{name}"), secs.to_string()]);
-        }
-    }
+    let start = seconds(&flags, "start")?.unwrap_or_default();
+    let duration = seconds(&flags, "duration")?;
     if !file.is_file() {
         return Err(format!("{} is not a file", file.display()));
     }
@@ -544,7 +579,9 @@ fn movie_command(args: &[OsString]) -> Result<Value, String> {
     if out.canonicalize().is_ok_and(|out| file.canonicalize().is_ok_and(|file| file == out)) {
         return Err(format!("--out names the movie itself: give the copy another name, {} stays as it is", file.display()));
     }
-    if !convert(&file, &out, &part) {
+    if start > 0.0 || duration.is_some() {
+        trim(&file, &out, start, duration)?;
+    } else if !convert(&file, &out) {
         return Err(format!("{} could not be converted: the converter is the Mac's own, and reads MP4, MOV and M4V files", file.display()));
     }
     Ok(json!({"path": out}))
@@ -737,19 +774,26 @@ mod tests {
     }
 
     #[test]
-    fn only_unmuted_visible_video_contributes_sound() {
+    fn sound_follows_export_settings_and_layer_visibility() {
         let (mut session, video, _) = design();
         let audio = |session: &Session| {
             let doc = session.doc().unwrap();
-            super::Contents::of(doc, video).sounds(doc).map(|(data, loops)| (data.is_some(), loops)).collect::<Vec<_>>()
+            super::Mix::new(doc, video, 300, &super::Contents::of(doc, video).clips, |_| true).status.included
         };
-        assert!(audio(&session).is_empty());
-        session.execute("proto.videoPlayback", &json!({"ids":[video], "mute":false, "loop":false})).unwrap();
-        assert_eq!(audio(&session), [(true, false)]);
-        session.execute("proto.videoPlayback", &json!({"ids":[video], "loop":true})).unwrap();
-        assert_eq!(audio(&session), [(true, true)]);
+        assert!(audio(&session), "prototype mute defaults do not silence an MP4");
+        let set = |session: &mut Session, mode| {
+            session.execute("node.set", &json!({"id":video, "props":{"pluginData":{(super::video_audio::SETTING):mode}}})).unwrap();
+        };
+        set(&mut session, "prototype");
+        assert!(!audio(&session));
+        session.execute("proto.videoPlayback", &json!({"ids":[video], "mute":false})).unwrap();
+        assert!(audio(&session));
+        set(&mut session, "silent");
+        assert!(!audio(&session));
+        set(&mut session, "all");
+        assert!(audio(&session));
         session.execute("node.set", &json!({"id":video, "props":{"opacity":0}})).unwrap();
-        assert!(audio(&session).is_empty());
+        assert!(!audio(&session));
     }
 
     #[test]
@@ -761,7 +805,7 @@ mod tests {
         assert!(mp4(doc, plain, &|_, _| true).is_err());
 
         let (bytes, info) = mp4(doc, video, &|_, _| true).expect("the video");
-        assert_eq!(info, json!({"ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32}));
+        assert_eq!(info, json!({"ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32, "audio": false}));
         let seen = greys(bytes, 0.1, 3);
         // not the first picture three times: each is the clip's own, within what the encoder loses
         for (seen, clip) in seen.iter().zip([30u8, 220, 120]) {
@@ -914,7 +958,7 @@ mod tests {
             answer = control("designer.video", &ask).expect("ours").expect("an answer");
         }
         let out = folder.join(format!("{}.mp4", video.0));
-        let drawn = json!({"id": video.0, "path": out, "ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32});
+        let drawn = json!({"id": video.0, "path": out, "ms": 300, "fps": 10, "frames": 3, "width": 32, "height": 32, "audio": false});
         assert_eq!(answer, json!({"done": true, "videos": [drawn]}));
         assert_eq!(greys(std::fs::read(&out).expect("the file"), 0.1, 3).len(), 3);
         assert!(control("engine.execute", &json!({})).is_none(), "the Designer's own methods are not answered here");

@@ -2240,6 +2240,7 @@ name = "designer-embed"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "craft-media",
  "eframe",
  "egui",
  "figcraft-cli",

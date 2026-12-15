@@ -6,6 +6,21 @@ import XCTest
 
 final class NativeDesignerBridgeTests: XCTestCase {
     private let design = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+    func testCachedVideoNeedsAnAudioCheckUntilRenderedForThisRevision() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        typealias Exports = NativeDesignerBridge.AudioExports
+        var native: [String: Any] = ["revision": "one", "frames": [["id": 2, "video": true], ["id": 3], ["id": 7, "video": true]]]
+        XCTAssertEqual(Exports.unchecked(native, in: folder), [2, 7])
+        Exports.record([2], revision: "one", in: folder)
+        XCTAssertEqual(Exports.unchecked(native, in: folder), [7])
+        Exports.record([7], revision: "one", in: folder)
+        XCTAssertEqual(Exports.unchecked(native, in: folder), [])
+        native["revision"] = "two"
+        XCTAssertEqual(Exports.unchecked(native, in: folder), [2, 7])
+    }
     private let rect = #"{"x":0,"y":48,"width":1200,"height":700,"visible":true,"interactive":true,"holes":[]}"#
 
     func testAnOpenNamesADesignAndItsSlotAndMayCarryTheScriptThatRebuildsIt() {

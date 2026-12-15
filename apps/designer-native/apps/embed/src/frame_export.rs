@@ -1,18 +1,28 @@
 //! Save one complete moving slide from the Design panel's Export section.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Align, IdSalt, Layout, Ui, UiBuilder};
 use figcraft_doc::{Document, NodeId};
-use figcraft_ui_egui::{FigApp, RightTab, i18n::tr, widgets};
+use figcraft_ui_egui::{
+    FigApp, RightTab,
+    i18n::tr,
+    icons::{self, Icon},
+    right, widgets,
+};
+use serde_json::json;
 
-use crate::video::ExportSummary;
+use crate::video::{ExportSummary, audio_status};
+use crate::video_audio::{Mode, SETTING, Status};
 
 #[derive(Default)]
 pub struct FrameExport {
     pub summary: ExportSummary,
     saving: Option<Save>,
+    tracks: HashMap<String, bool>,
+    sound: Option<((u64, u64, NodeId), Status)>,
 }
 
 impl FrameExport {
@@ -51,16 +61,48 @@ impl FrameExport {
         let id = egui::Id::unique(("frame_mp4", ds.uid, frame));
         let mut row = ui.new_child(UiBuilder::new().scope_id(id).max_rect(slot).layout(layout));
         let label = if self.saving.is_some() { "Exporting…" } else { "Frame as MP4" };
-        let response = widgets::button(&mut row, label, false, self.saving.is_none()).on_hover_text(format!("Export {} as MP4", ds.doc.node(frame)?.name));
+        let key = (ds.uid, ds.revision, frame);
+        if self.sound.is_none_or(|(last, _)| last != key) {
+            self.sound = audio_status(&ds.doc, frame, &mut self.tracks).map(|status| (key, status));
+        }
+        let sound = self.sound.map(|(_, s)| s);
+        let how = if sound.is_some_and(|s| s.included) { "with audio" } else { "without audio" };
+        let response = widgets::button(&mut row, label, false, self.saving.is_none()).on_hover_text(format!("Export {} {how}", ds.doc.node(frame)?.name));
         if response.clicked() {
             self.saving = Some(Save::start(app, ui.ctx().clone(), ds.doc.clone(), frame));
+        } else if let Some(status) = sound {
+            audio_menu(app, &mut row, frame, status);
         }
         Some(response)
     }
 }
 
+fn audio_menu(app: &mut FigApp, ui: &mut Ui, frame: NodeId, status: Status) {
+    if !status.available {
+        ui.add_enabled_ui(false, |ui| {
+            icons::button(ui, Icon::SoundOff, 24.0, false, "").on_disabled_hover_text("This frame has no audio track.");
+        });
+        return;
+    }
+    let (icon, hint) = match status.mode {
+        Mode::All => (Icon::Sound, "MP4 includes all audio"),
+        Mode::Prototype if status.included => (Icon::Sound, "MP4 follows Prototype mutes"),
+        Mode::Prototype => (Icon::SoundOff, "All videos are muted in Prototype"),
+        Mode::Silent => (Icon::SoundOff, "MP4 exports without audio"),
+    };
+    let button = icons::button(ui, icon, 24.0, false, hint);
+    right::menu_popup(&button).width(190.0).show(|ui| {
+        for (mode, label) in [(Mode::All, "Include all audio"), (Mode::Prototype, "Use Prototype mutes"), (Mode::Silent, "Export without audio")] {
+            if right::menu_check(ui, status.mode == mode, label, "") {
+                app.run("node.set", json!({"id":frame, "props":{"pluginData":{(SETTING):mode.value()}}}));
+                ui.close();
+            }
+        }
+    });
+}
+
 struct Save {
-    result: Receiver<bool>,
+    result: Receiver<Result<bool, String>>,
 }
 
 impl Save {
@@ -72,7 +114,10 @@ impl Save {
             app.toast("Exporting MP4…");
             // Use the exact design the person selected, even if they keep editing during export.
             std::thread::spawn(move || {
-                let saved = crate::video::mp4(&doc, frame, &|_, _| true).is_ok_and(|(bytes, _)| figcraft_format::write_file_atomic(&path, &bytes).is_ok());
+                let saved = crate::video::mp4(&doc, frame, &|_, _| true).and_then(|(bytes, info)| {
+                    figcraft_format::write_file_atomic(&path, &bytes).map_err(|_| "Could not save the MP4.".to_string())?;
+                    Ok(info["audio"] == true)
+                });
                 let _ = send.send(saved);
                 ctx.request_repaint();
             });
@@ -82,8 +127,9 @@ impl Save {
 
     fn finished(&mut self, app: &mut FigApp) -> bool {
         match self.result.try_recv() {
-            Ok(true) => app.toast("Exported MP4"),
-            Ok(false) => app.toast("Could not export MP4"),
+            Ok(Ok(true)) => app.toast("Exported MP4 with audio"),
+            Ok(Ok(false)) => app.toast("Exported MP4 without audio"),
+            Ok(Err(error)) => app.toast(error),
             Err(TryRecvError::Disconnected) => {} // cancelled the Save dialog
             Err(TryRecvError::Empty) => return false,
         }
@@ -139,9 +185,13 @@ mod tests {
 
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("Cover.mp4");
+        let track = folder.path().join("tone.wav");
+        std::fs::write(&track, figcraft_format::audio::test_wav(300, 8000)).unwrap();
+        session.execute("motion.audio", &json!({"path":track})).unwrap();
         let mut app = FigApp::new(session, Box::new(SaveTo(file.clone())));
         let ctx = framework::headless_context();
         let mut controls = crate::video_controls::VideoControls::default();
+        let silent = std::cell::Cell::new(None);
         let mut render = |app: &mut FigApp, exports: &mut FrameExport, height, events| {
             let mut button = None;
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, height))), events, ..Default::default() };
@@ -151,13 +201,16 @@ mod tests {
                 controls.show(app, ui);
                 button = exports.show(app, ui).map(|response| response.rect);
             });
+            silent.set(out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Export without audio" => Some(t.pos + t.galley.size() / 2.0),
+                _ => None,
+            }));
             out.textures_delta.clear();
             button
         };
         render(&mut app, &mut exports, 1200.0, vec![]);
         render(&mut app, &mut exports, 1200.0, vec![]).expect("Frame as MP4 without adding a still export setting");
         app.session.execute("export.add", &json!({"ids":[frame]})).unwrap();
-        let doc = app.session.ds().unwrap().doc.clone();
         assert!(render(&mut app, &mut exports, 720.0, vec![]).is_none(), "scrolled out of view");
         let wheel = Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -173,18 +226,24 @@ mod tests {
         }
         let button = render(&mut app, &mut exports, 720.0, vec![]).expect("Frame as MP4 after scrolling to the Export section");
         assert!(app.ui.right_panel_rect.unwrap().contains_rect(button));
-        let mut click = |pos| {
+        let mut click = |app: &mut FigApp, exports: &mut FrameExport, pos| {
             for pressed in [true, false] {
                 let event = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-                render(&mut app, &mut exports, 720.0, vec![Event::PointerMoved(pos), event]);
+                render(app, exports, 720.0, vec![Event::PointerMoved(pos), event]);
             }
-            render(&mut app, &mut exports, 720.0, vec![]);
+            render(app, exports, 720.0, vec![]);
         };
-        click(ctx.read_response(egui::Id::unique(("video", video))).unwrap().rect.center());
+        assert!(exports.sound.unwrap().1.included);
+        click(&mut app, &mut exports, button.left_center() - vec2(16.0, 0.0));
+        click(&mut app, &mut exports, silent.get().expect("audio choices beside Frame as MP4"));
+        let doc = app.session.ds().unwrap().doc.clone();
+        assert_eq!(doc.node(frame).unwrap().plugin_data[SETTING], "silent");
+        assert!(!exports.sound.unwrap().1.included);
+        click(&mut app, &mut exports, ctx.read_response(egui::Id::unique(("video", video))).unwrap().rect.center());
         assert!(ctx.read_response(egui::Id::unique(("preview", video)).with("bar")).is_some());
-        click(button.center());
+        click(&mut app, &mut exports, button.center());
         if let Some(save) = exports.saving.take() {
-            assert!(save.result.recv_timeout(Duration::from_secs(10)).unwrap());
+            assert!(!save.result.recv_timeout(Duration::from_secs(10)).unwrap().unwrap());
         }
         assert_eq!(app.session.selection(), &[frame]);
         assert!(Arc::ptr_eq(&doc, &app.session.ds().unwrap().doc), "the existing PNG setting is untouched");
