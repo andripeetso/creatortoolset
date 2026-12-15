@@ -4,7 +4,7 @@ import { kindOf } from "@contracts/library";
 import { setDropPreview } from "@/lib/drop-thumbs";
 import { audioOf, changeFolderItems, checkUpload, getEstimate, uploadFile } from "@/lib/library";
 import { quickPrint, thumbOf } from "@/lib/onMac";
-import { importCancel, importCopy, importProgress, NOT_A_COPY_FOLDER, trackImportCopy } from "@/lib/thisMac";
+import { copiedPath, importCancel, importCopy, importProgress, trackImportCopy } from "@/lib/thisMac";
 import { alreadyThere, type Upload } from "@/pages/library/Uploads";
 import { importGates, volumeOf } from "@/pages/library/import-pool";
 
@@ -326,11 +326,9 @@ async function copyFirst(u: QueueItem, from: string, signal: AbortSignal, mine: 
   try {
     const r = await importCopy(id, [{ from, to: u.copyTo! }], u.workspace);
     signal.throwIfAborted();
-    // Never report a successful copy by indexing a camera card instead.
-    if (!r.copied[0] && r.failed[0]?.error === NOT_A_COPY_FOLDER) throw new Error("Could not copy into this folder. Check Source media in Settings → Folders.");
-    if (!r.copied[0]) throw new Error(r.failed[0]?.error ?? "Could not copy the file");
+    const path = copiedPath(r);
     stop(u.file.size);
-    return r.copied[0].to;
+    return path;
   } finally {
     stop();
   }

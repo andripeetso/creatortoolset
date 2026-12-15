@@ -27,7 +27,7 @@ it("reads the picker once and tracks each draft entry by the key returned for it
   const add = vi.spyOn(queue, "addImports").mockImplementation((batch) => batch.map((_, i) => 500 + i));
   let draft!: ReturnType<typeof useDraftFiles>;
   function Host({ id = "edit" }: { id?: string }) {
-    const files = useDraftFiles({ id, name: "Draft", control: { current: null }, enabled: true, editable: true });
+    const files = useDraftFiles({ id, workspace: "tiny", name: "Draft", control: { current: null }, enabled: true, editable: true });
     useLayoutEffect(() => { draft = files; });
     return null;
   }
@@ -38,13 +38,20 @@ it("reads the picker once and tracks each draft entry by the key returned for it
     expect(postMessage).toHaveBeenCalledExactlyOnceWith("picked");
     expect(entries).toHaveLength(files.length);
     expect(entries.at(-1)?.localPath).toBe("/media/clip-147.mov");
+    document.documentElement.dataset.macDevice = "mac_1";
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      folders: [{ role: "footage", origin: { host: "mac_1", path: "/media" } }],
+    })));
     const prepared = await draft.prepareIngest(entries);
+    expect(fetch).toHaveBeenCalledWith("/api/devices/storage", { headers: { "X-CT-Workspace": "tiny" } });
+    expect(prepared.outside.copyFolder).toBe("/media");
     await act(async () => {
       const keys = await draft.queueIngest(entries, prepared, { ...prepared.start, copy: false });
       expect(keys?.get(files[0]!.name)).toBe(500);
       expect(keys?.get(files[147]!.name)).toBe(647);
     });
     expect(add).toHaveBeenCalledOnce();
+    expect(add.mock.calls[0]![1].workspace).toBe("tiny");
     expect(postMessage.mock.calls.filter(([ask]) => ask === "picked")).toHaveLength(1);
 
     // A delayed reply must not add a previous draft's files after switching away and back.
@@ -56,6 +63,7 @@ it("reads the picker once and tracks each draft entry by the key returned for it
     await act(async () => release());
     expect(entries).toHaveLength(files.length);
   } finally {
+    delete document.documentElement.dataset.macDevice;
     await act(async () => root.unmount());
     vi.restoreAllMocks();
     vi.unstubAllGlobals();

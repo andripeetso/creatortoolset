@@ -470,9 +470,35 @@ describe("an edit's footage from this Mac (importPlace)", () => {
     m.checkUpload.mockResolvedValue({});
   });
 
-  it("a Mac app that doesn't copy into that Imports/ yet: the file is used where it is, never refused", async () => {
+  it("keeps the selected source on a stale drive report, even if the Mac id arrives late", async () => {
+    delete document.documentElement.dataset.macDevice;
+    m.pairThisMac.mockResolvedValueOnce({ aiOn: false, paired: true, device: "mac_1" });
+    m.chooseCopyFolderOnMac.mockClear();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+      importFolders: [{ workspace: "tiny", host: "mac_1", folderId: "chosen" }],
+      folders: [
+        { id: "other", role: "footage", origin: { host: "mac_1", path: "/Volumes/Other" } },
+        { id: "chosen", role: "footage", origin: { host: "mac_1", path: "/Volumes/Tiny/Footage" }, folderState: "disk_away" },
+      ],
+    }));
+    m.importCopy.mockImplementationOnce(async (_id, pairs) => ({ copied: pairs, failed: [] }));
+    expect(await importPlace("lib", file, "Summer", undefined, "tiny")).toBe("/Volumes/Tiny/Footage/Imports/Summer/a.mp4");
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/devices/storage", { headers: { "X-CT-Workspace": "tiny" } });
+    expect(m.chooseCopyFolderOnMac).not.toHaveBeenCalled();
+  });
+
+  it("does not offer to replace a saved folder when the Mac can't identify itself", async () => {
+    delete document.documentElement.dataset.macDevice;
+    (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage: vi.fn() } } };
+    m.pairThisMac.mockResolvedValueOnce(null);
+    m.chooseCopyFolderOnMac.mockClear();
+    await expect(importPlace("lib", file)).rejects.toThrow("Could not read Source media folders");
+    expect(m.chooseCopyFolderOnMac).not.toHaveBeenCalled();
+  });
+
+  it("reports a refused copy instead of returning the original as if it had been copied", async () => {
     m.importCopy.mockResolvedValue({ copied: [], failed: [{ from: "/Users/tiny/Downloads/a.mp4", error: "Not a folder this app copies into." }] });
-    expect(await importPlace("lib", file, "Summer reel")).toBe("/Users/tiny/Downloads/a.mp4");
+    await expect(importPlace("lib", file, "Summer reel")).rejects.toThrow("Could not copy into this folder");
   });
 
   it("copyImports copies even from a globally allowed folder into this workspace's Imports", async () => {
@@ -486,8 +512,13 @@ describe("an edit's footage from this Mac (importPlace)", () => {
   });
 
   it("its drive away: the copy fails and says so", async () => {
+    m.chooseCopyFolderOnMac.mockClear();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+      folders: [{ id: "saved", role: "footage", origin: { host: "mac_1", path: "/Volumes/Tiny/Footage" }, folderState: "disk_away" }],
+    }));
     m.importCopy.mockResolvedValue({ copied: [], failed: [{ from: "/Users/tiny/Downloads/a.mp4", error: "Footage isn't connected." }] });
     await expect(importPlace("lib", file, "Summer reel")).rejects.toThrow("Footage isn't connected.");
+    expect(m.chooseCopyFolderOnMac).not.toHaveBeenCalled();
   });
 
   it("cancelling the folder panel throws ImportCancelledError instead of asking for Settings", async () => {

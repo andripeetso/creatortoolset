@@ -21,7 +21,6 @@ vi.mock("@/lib/thisMac", () => ({
   importCancel: vi.fn(),
   importCopy: vi.fn(),
   importProgress: vi.fn(),
-  NOT_A_COPY_FOLDER: "NOT_A_COPY_FOLDER",
 }));
 vi.mock("@/pages/library/Uploads", () => mockUploads);
 

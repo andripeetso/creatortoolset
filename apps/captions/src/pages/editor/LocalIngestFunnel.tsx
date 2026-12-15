@@ -334,7 +334,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   const handlePickCopyFolder = async () => {
     if (!prepared) return;
     setFolderError(null);
-    const res = await pickCopyFolder(prepared.outside.outsidePaths);
+    const res = await pickCopyFolder(prepared.outside.outsidePaths, prepared.outside.localFolders);
     if (!res || !aliveRef.current) return;
     if ("error" in res) {
       setFolderError(res.error);
@@ -354,7 +354,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
       const copy = where === "copy";
       const chosen = copy ? pickedFolder : undefined;
       if (!copy && pickedFolder) releasePickedFolder();
-      // once handed to queueIngest/copyTarget, copyTarget owns any failure rollback
+      // Once handed to queueIngest, copyRoot owns any failure rollback.
       if (chosen) {
         pickedFolderRef.current = undefined;
         setPickedFolder(undefined);

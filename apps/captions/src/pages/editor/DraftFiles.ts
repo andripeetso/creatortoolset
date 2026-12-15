@@ -12,7 +12,7 @@ import type { NleSource, NleTimeline } from "@/lib/nle/model";
 import { pathOnMac, pathsOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useWorkspace } from "@/lib/workspace";
 import { faceBlurOn } from "@/pages/library/face-blur";
-import { isServerHere, useImportQuestion, type ImportLook } from "@/pages/library/Import";
+import { isServerHere, useImportQuestion, type CopyLocation, type ImportLook } from "@/pages/library/Import";
 import { fileLooks, importOptions, type ImportChoice, type Processing } from "@/pages/library/ImportChoices";
 import { readDropped } from "@/pages/library/LibraryDrop";
 import { summaryLine } from "@/pages/library/Placeholders";
@@ -69,7 +69,7 @@ export async function readyVersion(libraryId: string, key: number, alive: () => 
 
 export interface PreparedIngest {
   look: ImportLook;
-  outside: { files: File[]; rows: string[]; readGiven: boolean; count: number; copyFolder?: string; cameraCard?: boolean; outsidePaths?: string[] };
+  outside: CopyLocation & { files: File[]; readGiven: boolean; count: number; copyFolder?: string; cameraCard?: boolean; outsidePaths?: string[] };
   /** Initial toggle state shown to the user (proxy auto-enabled if any clip needs a proxy). */
   start: Processing;
   /** The library's own defaults, used by importOptions so explicit overrides are preserved. */
@@ -156,7 +156,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
   }, [enabled, workspace]);
 
   const serverHere = isServerHere(useAuth((s) => s.kind), watch);
-  const importQ = useImportQuestion({ serverHere, copyImports: !!libraries?.[0]?.settings?.copyImports, onError: (m) => toast.error(m) });
+  const importQ = useImportQuestion({ serverHere, workspace, copyImports: !!libraries?.[0]?.settings?.copyImports, onError: (m) => toast.error(m) });
 
   const hydrate = useCallback((tl: NleTimeline) => {
     const reg = registryRef.current;
@@ -266,6 +266,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
 
     const newKeys = addImports(files, {
       libraryId: library.id,
+      workspace: prepared.outside.workspace,
       here,
       paths: prepared.look.paths,
       copies,

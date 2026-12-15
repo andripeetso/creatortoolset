@@ -9,7 +9,7 @@ import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } fro
 import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, placesState, readWhereTheyAre, unchooseCopyFolder } from "@/lib/local-files";
 import { addFromMac, indexOnMac, quickPrint, type MacFile } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
-import { chooseCopyFolderOnMac, importCopy, importMake, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pairThisMac, pathOnMac, pathsOnMac, thisMacBridge } from "@/lib/thisMac";
+import { chooseCopyFolderOnMac, copiedPath, importCopy, importMake, importPrint, importScan, macImports, macMediaUrl, pairThisMac, pathOnMac, pathsOnMac, thisMacBridge } from "@/lib/thisMac";
 import { onTopic } from "@/lib/sync";
 import { WORDS } from "@/lib/wording";
 
@@ -56,15 +56,27 @@ export async function sourceRowsHere(workspace?: string): Promise<string[]> {
   return (await sourceFoldersHere(workspace)).map((f) => f.origin.path);
 }
 
-/**
- * The Source media rows here (`rows`: copies go under the first) and every folder a file added from this Mac is used
- * where it is from (`inPlace`): those rows and the folders allowed on this Mac in its open panel (Allow folder, Settings
- * → Folders' Allowed folders). A drop or a pick (a card, Downloads) is not one of them: its files are copied.
- */
+/** Source media and allowed folders are read in place. A drop or a pick alone doesn't put a folder on that list. */
 export async function readFoldersHere(workspace?: string, copyImports = false, host = thisMacDevice()) {
-  const [sources, mac] = await Promise.all([localSources(workspace, host), copyImports ? Promise.resolve(null) : macReadFolders()]);
-  const rows = sources.destination ? [sources.destination] : [];
-  return { sources, rows, inPlace: [...sources.here.map((f) => f.origin.path), ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
+  const [{ here, view }, mac] = await Promise.all([localSources(workspace, host), copyImports ? Promise.resolve(null) : macReadFolders()]);
+  // A scan is a snapshot. Keep the saved destination for both individual files and batches.
+  // The Mac checks this exact folder at copy time, including waking a sleeping share.
+  const scope = view?.importWorkspace ?? workspace;
+  const selected = host && view ? selectedImportFolder(view, host, scope, here) : undefined;
+  const location: CopyLocation = {
+    host, workspace: scope || undefined, revision: view?.revision,
+    rows: selected ? [selected.origin.path] : [],
+    localFolders: view?.folders?.filter((f) => f.origin.host === host),
+  };
+  return { location, inPlace: [...here.map((f) => f.origin.path), ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
+}
+
+/** The first import can arrive before the window has the Mac id. Resolve it before looking up settings. */
+async function foldersForImport(workspace?: string, copyImports = false) {
+  const host = thisMacDevice() ?? (await pairThisMac())?.device ?? thisMacDevice();
+  // An unanswered lookup is not an empty folder list. A picker can't register a folder without the Mac id either.
+  if (!host && macImports() && thisMacBridge()) throw new Error("Could not read Source media folders. Try again.");
+  return readFoldersHere(workspace, copyImports, host);
 }
 
 /**
@@ -131,9 +143,10 @@ export async function chatAddInPlace(file: File | MacFile, at: string, workspace
   }
 }
 
-/** The same rows whole: their Folders left out too (leftOutBy). */
+/** A recording's Save As panel can only suggest a folder currently reported as available. */
 export async function importSourceHere(workspace?: string): Promise<string | undefined> {
-  return (await localSources(workspace)).destination;
+  const { host, view, here } = await localSources(workspace);
+  return host && view ? importDestination(view, host, view.importWorkspace ?? workspace, here)?.origin.path : undefined;
 }
 
 async function sourceFoldersHere(workspace?: string): Promise<StorageFolder[]> {
@@ -146,8 +159,7 @@ async function localSources(workspace?: string, me = thisMacDevice()) {
   const here = (view?.folders ?? []).filter((f) => f.role === "footage" && f.origin.host === me);
   if (me && !view) throw new Error("Could not read Source media folders. Try again.");
   here.sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE));
-  const destination = me && view ? importDestination(view, me, view.importWorkspace ?? workspace, here)?.origin.path : undefined;
-  return { here, destination, view, host: me };
+  return { here, view, host: me };
 }
 
 export const SAME_FOLDER_ERROR = "Choose a different folder: that folder holds the files being imported.";
@@ -183,25 +195,24 @@ export async function pickCopyFolder(sourcePaths?: string[], folders: StorageFol
   return picked;
 }
 
-type CopyLocation = { rows: string[]; host?: string; workspace?: string; revision?: string; localFolders?: StorageFolder[] };
+export type CopyLocation = { rows: string[]; host?: string; workspace?: string; revision?: string; localFolders?: StorageFolder[] };
 
 /**
  * Where a copy goes: under the preferred Source media folder here, or, with none, a folder chosen now in the Mac app's open panel
- * and added as this Mac's Media folder (owner, 2026-12-01: no red line pointing at Settings mid-import). Pairs this Mac
- * first if unpaired, rejects picking a folder that holds the source files, and rolls back only grants newly added by the
+ * and added as this Mac's Media folder (owner, 2026-12-01: no red line pointing at Settings mid-import). Rejects picking
+ * a folder that holds the source files and rolls back only grants newly added by the
  * pick if registering fails. null: the panel was cancelled; undefined: nothing to choose with (a browser, no computer id).
  */
 async function copyRoot(
-  { rows, workspace, host = thisMacDevice(), revision, localFolders }: CopyLocation,
+  { rows, workspace, host, revision, localFolders }: CopyLocation,
   sourcePaths: string[],
   chosenFolder?: string | PickedCopyFolder,
 ): Promise<string | null | undefined> {
   if (rows[0]) return rows[0];
-  if (!host && thisMacBridge()) {
-    const paired = await pairThisMac();
-    host = paired?.device ?? thisMacDevice();
+  if (!host) {
+    if (chosenFolder && typeof chosenFolder !== "string") releaseCopyFolder(chosenFolder);
+    return undefined;
   }
-  if (!host) return undefined;
   let picked: PickedCopyFolder;
   if (chosenFolder) {
     picked = typeof chosenFolder === "string" ? { path: chosenFolder, existed: false } : chosenFolder;
@@ -246,19 +257,16 @@ const NO_MEDIA_FOLDER = "Add a Media folder in Settings → Folders";
 export async function importPlace(libraryId: string, file: File | MacFile, name?: string, knownAt?: string, workspace?: string, copyImports = false): Promise<string | undefined> {
   const at = knownAt ?? (file instanceof File && macImports() ? await pathOnMac(file) : undefined);
   if (!at) return undefined;
-  const { rows, inPlace } = await readFoldersHere(workspace, copyImports);
+  const { location, inPlace } = await foldersForImport(workspace, copyImports);
   if (inPlace.some((r) => underFolder(at, r))) return at;
   const quick = file instanceof File ? await quickPrint(file) : file.quick;
-  if ((await checkUpload(libraryId, file.size, `mac:${quick}`, undefined, workspace).catch(() => null))?.duplicateOf) return undefined;
-  const root = await copyRoot({ rows, workspace }, [at]);
+  if ((await checkUpload(libraryId, file.size, `mac:${quick}`, undefined, location.workspace).catch(() => null))?.duplicateOf) return undefined;
+  const root = await copyRoot(location, [at]);
   if (root === null) throw new ImportCancelledError();
   if (!root) throw new Error(NO_MEDIA_FOLDER);
   const dir = importTarget([root], name)!;
-  const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }], workspace);
-  // shortcut: a Mac app that doesn't copy into Imports/ yet uses the file where it is, as an older app does; gone once every Mac has the release
-  if (!r.copied[0] && r.failed[0]?.error === NOT_A_COPY_FOLDER) return at;
-  if (!r.copied[0]) throw new Error(r.failed[0]?.error ?? "Could not copy the file");
-  return r.copied[0].to;
+  const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }], location.workspace);
+  return copiedPath(r);
 }
 
 /**
@@ -507,8 +515,8 @@ export interface ImportLook {
  * or a browser's upload, each other file under the open folder (Imports/<the day>/ at the top), or null when
  * cancelled or there is no Media folder on this computer (the add is refused, `onError` says so). A file the library has already is never copied (import-queue.ts).
  */
-export function useImportQuestion({ serverHere, copyImports = false, folderNames, onError }: {
-  serverHere: boolean; copyImports?: boolean; folderNames?: string[]; onError: (e: string) => void;
+export function useImportQuestion({ serverHere, workspace, copyImports = false, folderNames, onError }: {
+  serverHere: boolean; workspace?: string; copyImports?: boolean; folderNames?: string[]; onError: (e: string) => void;
 }) {
   const prepare = async (files: File[], paths?: Map<File, string>): Promise<ImportLook> => {
     const from = addFrom(serverHere);
@@ -519,11 +527,8 @@ export function useImportQuestion({ serverHere, copyImports = false, folderNames
   // the files from outside every folder this Mac reads that a copy is possible for (an older Mac app can't copy: they are
   // indexed where they are)
   const outsideOf = async (look: ImportLook, files: File[]) => {
-    if (look.from === "browser" || !look.paths) return { files: [] as File[], readGiven: false, sources: undefined };
-    // The window can receive a drop before the Mac has published its id. Look up its saved
-    // folders before offering to set one up, including when the id only just became available.
-    const host = thisMacDevice() ?? (await pairThisMac())?.device ?? thisMacDevice();
-    const { sources, inPlace, readGiven } = await readFoldersHere(undefined, copyImports, host);
+    if (look.from === "browser" || !look.paths) return { files: [] as File[], readGiven: false, location: { rows: [], workspace } as CopyLocation };
+    const { location, inPlace, readGiven } = await foldersForImport(workspace, copyImports);
     const outside = files.filter((f) => {
       const at = look.paths!.get(f);
       // a camera card is asked every time, on the reading list or not: it is ejected and wiped, so an earlier
@@ -531,29 +536,21 @@ export function useImportQuestion({ serverHere, copyImports = false, folderNames
       return at && (isCameraCardPath(at) || !inPlace.some((r) => underFolder(at, r)));
     });
     // shortcut: an older Mac app can't copy, so a file from outside is indexed where it is, as before; gone once every Mac has 0.19
-    return { files: copyAvailable(look.from) ? outside : [], sources, readGiven };
+    return { files: copyAvailable(look.from) ? outside : [], location, readGiven };
   };
 
   /** The files from outside, read once for the sheet and its answer; `count`: how many the sheet asks Location for (0 asks nothing). */
   const outside = async (look: ImportLook, files: File[]) => {
     const o = await outsideOf(look, files);
     const outsidePaths = o.files.map((f) => look.paths!.get(f)!);
-    const { host, view, here } = o.sources ?? {};
-    // A scanner report is a snapshot. Keep the chosen drive even if the last scan missed it.
-    // The Mac checks that very folder at copy time, including waking a sleeping share.
-    const selected = host && view ? selectedImportFolder(view, host, view.importWorkspace, here) : undefined;
     const subfolder = folderNames?.length ? folderNames.map(finalsDirName).join("/") : `${IMPORTS_DIR}/${new Date().toISOString().slice(0, 10)}`;
     return {
       files: o.files,
       readGiven: o.readGiven,
-      rows: selected ? [selected.origin.path] : [],
-      host,
-      revision: view?.revision,
+      ...o.location,
       count: o.readGiven ? o.files.length : 0,
-      copyFolder: selected?.origin.path,
+      copyFolder: o.location.rows[0],
       subfolder,
-      workspace: view?.importWorkspace || undefined,
-      localFolders: view?.folders?.filter((f) => f.origin.host === host),
       cameraCard: outsidePaths.some(isCameraCardPath),
       outsidePaths,
     };

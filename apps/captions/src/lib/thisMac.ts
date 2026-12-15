@@ -516,9 +516,13 @@ async function importAsk<T>(ask: string, on = macImports()): Promise<T> {
   return r as T;
 }
 
-/** The Mac app's answer to a copy into a folder it doesn't copy into (Import.swift): a release before a Media folder's
- *  Imports/ was one, for a Media folder added with Allow on this Mac. The file is then used where it is. */
-export const NOT_A_COPY_FOLDER = "Not a folder this app copies into.";
+/** A refused copy must never leave the library pointing at the original on a removable card. */
+export function copiedPath(result: ImportCopied): string {
+  if (result.copied[0]) return result.copied[0].to;
+  const error = result.failed[0]?.error;
+  if (error === "Not a folder this app copies into.") throw new Error("Could not copy into this folder. Check Source media in Settings → Folders.");
+  throw new Error(error ?? "Could not copy the file");
+}
 
 /** The Mac app's refusals about the file itself (Import.swift copy): in a Media folder already, another workspace's or
  *  server's, or not one it can vouch for as dropped or picked here. Shown as they are, never worked around by uploading

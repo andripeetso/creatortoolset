@@ -890,7 +890,7 @@ describe("LocalIngestFunnel", () => {
       expect(document.body.textContent).toContain("Choose a Media folder to copy into.");
       await act(async () => buttonByText("Choose folder")!.click());
       await flush();
-      expect(mocks.pickCopyFolder).toHaveBeenCalledWith(["/Volumes/SD_CARD/DCIM/100MEDIA/C0001.MP4"]);
+      expect(mocks.pickCopyFolder).toHaveBeenCalledWith(["/Volumes/SD_CARD/DCIM/100MEDIA/C0001.MP4"], undefined);
       expect(document.body.textContent).toContain("Choose a different folder");
 
       await act(async () => buttonByText("Choose folder")!.click());
