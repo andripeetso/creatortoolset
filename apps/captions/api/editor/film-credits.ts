@@ -5,41 +5,62 @@ import { wordsOf } from "../library/transcribe";
 import { timelineWords, speechPhrases } from "./rhythm";
 import { pictureUse } from "./picture-use";
 import { sourceSpan } from "./plan";
-import { actionLabel, recurringActions } from "./film-revisions";
+import { actionLabel, byMoment, recurringActions } from "./film-revisions";
 
-export interface Usage {
-  rec?: number;
-  sourceKey?: string;
-  ramp?: boolean;
-  line?: string;
-  spoken?: string;
-  recipe?: string;
-  inspected?: number[];
-  frames?: { local_s: number; original_s: number; timeline_s?: number }[];
-  must_show?: string[];
-  seen?: string[];
-  unconfirmed?: string[];
-  inspectionOutsideCut?: boolean;
-  src: string;
-  version: string;
-  track: string;
+interface MomentUse {
   at: number;
   duration: number;
   from: number;
   span: number;
-  title: string;
-  origin?: Origin;
   action?: string;
   beat?: string;
   evidence?: string;
   callback?: string;
   staged?: boolean;
+  line?: string;
+  spoken?: string;
+  recipe?: string;
+  frames?: { local_s: number; original_s: number; timeline_s: number; seen?: string[] }[];
+  must_show?: string[];
+  seen?: string[];
+  unconfirmed?: string[];
+  inspectionOutsideCut?: boolean;
 }
+export interface Usage extends MomentUse {
+  rec?: number;
+  sourceKey?: string;
+  ramp?: boolean;
+  src: string;
+  version: string;
+  track: string;
+  title: string;
+  origin?: Origin;
+  // A continuous shot counts once for replay statistics, even with simultaneous actions.
+  moments?: MomentUse[];
+}
+
+function evidenceFor(m: Moment, start: number, end: number, offset: number, timelineAt: (t: number) => number) {
+  const labels = new Map<number, string[]>();
+  for (const { at, label } of m.observations ?? []) labels.set(at, [...(labels.get(at) ?? []), label]);
+  const inspected = new Set([...(m.inspected ?? []), ...labels.keys()]);
+  const frames = [...inspected].filter(t => t >= start && t < end).sort((a, b) => a - b)
+    .map(t => ({ local_s: t, original_s: t + offset, timeline_s: timelineAt(t), seen: labels.get(t) }));
+  // Untimed notes describe the entire selection. They cannot prove which side of a trim held the detail.
+  const whole = start <= (m.start ?? start) && end >= (m.end ?? end);
+  const seen = [...new Set([...(whole ? m.seen ?? [] : []), ...frames.flatMap(f => f.seen ?? [])])];
+  const observed = new Set(seen.map(actionLabel));
+  return {
+    action: m.action, evidence: m.evidence, callback: m.callback, line: m.line, recipe: m.recipe,
+    must_show: m.must_show, seen, frames, inspectionOutsideCut: inspected.size > frames.length,
+    unconfirmed: m.must_show?.filter(label => !observed.has(actionLabel(label))),
+  };
+}
+
 export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
   const items: Usage[] = [];
   const read = d.prepare(`SELECT s.data,r.offset FROM source_ranges r JOIN documentary_sources s USING(library_id,origin) WHERE r.version=?`);
   const chosen = d.prepare(
-    `SELECT beat,data FROM film_moments WHERE json_extract(data,'$.edit')=? AND json_extract(data,'$.version')=? AND json_extract(data,'$.decision')='selected'`,
+    `SELECT beat,data FROM film_moments WHERE json_extract(data,'$.edit')=? AND json_extract(data,'$.version')=? AND json_extract(data,'$.decision')='selected' ORDER BY json_extract(data,'$.start'), beat`,
   );
   const above: { start: number; end: number }[] = [];
   for (const track of [...trackIdsOf(tl.tracks, "V").reverse(), ...trackIdsOf(tl.tracks, "A")]) {
@@ -69,40 +90,44 @@ export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
           const span = (n: number) => (i.freeze || isStillSource(s) ? 0 : sourceSpan((n - i.rec) / tl.fps, i.speed, i.ramp));
           const start = part.in / (s.fps || tl.fps) + span(a);
           const consumed = span(b) - span(a);
-          const overlaps = choices.filter(({ moment: m }) =>
-            start < (m.end ?? Infinity) && (consumed ? start + consumed > (m.start ?? 0) : start >= (m.start ?? 0)));
-          const choice = overlaps.find(x => start >= (x.moment.start ?? 0)) ?? overlaps[0];
-          const moment = choice?.moment;
-          const inspected = moment?.inspected?.filter(t => t >= start && t < start + (consumed || 1 / (s.fps || tl.fps)));
-          const observed = new Set(moment?.seen?.map(actionLabel));
+          const offset = Number(source?.offset ?? 0);
+          const end = start + consumed;
+          const held = !consumed;
+          const timelineAt = (t: number) => {
+            if (held || t <= start) return a / tl.fps;
+            if (t >= end) return b / tl.fps;
+            if (!i.ramp?.length) return (a + (t - start) / consumed * (b - a)) / tl.fps;
+            // Invert the same monotone speed curve used to compute the source interval.
+            let lo = a, hi = b;
+            while (hi - lo > 1e-6) {
+              const mid = (lo + hi) / 2;
+              if (span(mid) - span(a) < t - start) lo = mid;
+              else hi = mid;
+            }
+            return hi / tl.fps;
+          };
+          const range = (left: number, right: number) => ({
+            from: left + offset, span: right - left, at: timelineAt(left),
+            duration: held ? (b - a) / tl.fps : timelineAt(right) - timelineAt(left),
+          });
+          const moments: MomentUse[] = [];
+          let cursor = start;
+          for (const { beat, moment } of choices) {
+            const left = Math.max(start, moment.start ?? 0), right = Math.min(end, moment.end ?? Infinity);
+            if (held ? left > start || start >= (moment.end ?? Infinity) : left >= right) continue;
+            // Keep gaps addressable for comments without assigning a neighboring action to them.
+            if (left > cursor) moments.push(range(cursor, left));
+            moments.push({
+              ...range(left, right), beat, staged: origin?.kind === "staged" || moment.staged,
+              ...evidenceFor(moment, left, held ? start + 1 / (s.fps || tl.fps) : right, offset, timelineAt),
+            });
+            cursor = Math.max(cursor, right);
+          }
+          if (moments.length && cursor < end) moments.push(range(cursor, end));
           items.push({
-            sourceKey: part.src,
-            rec: i.rec,
-            ...(i.ramp?.length ? { ramp: true } : {}),
-            ...(moment ? {
-              line: moment.line, recipe: moment.recipe, must_show: moment.must_show, seen: moment.seen,
-              inspected: inspected?.map(t => t + Number(source?.offset ?? 0)),
-              frames: inspected?.map(t => ({
-                local_s: t, original_s: t + Number(source?.offset ?? 0),
-                timeline_s: i.ramp?.length ? undefined : a / tl.fps + (consumed ? (t - start) / consumed * (b - a) / tl.fps : 0),
-              })),
-              inspectionOutsideCut: !!moment.inspected?.length && !inspected?.length,
-              unconfirmed: moment.must_show?.filter(label => !observed.has(actionLabel(label))),
-            } : {}),
-            version,
-            track,
-            title: s.name,
-            src: origin?.parent ?? origin?.id ?? version,
-            at: a / tl.fps,
-            duration: (b - a) / tl.fps,
-            from: start + Number(source?.offset ?? 0),
-            span: consumed,
-            origin,
-            beat: choice?.beat,
-            action: choice?.moment.action,
-            evidence: choice?.moment.evidence,
-            callback: choice?.moment.callback,
-            staged: origin?.kind === "staged" || choice?.moment.staged,
+            sourceKey: part.src, rec: i.rec, version, track, title: s.name, src: origin?.parent ?? origin?.id ?? version,
+            origin, staged: origin?.kind === "staged", ...(i.ramp?.length ? { ramp: true } : {}),
+            ...range(start, end), ...(moments.length > 1 ? { moments } : moments[0]),
           });
         }
       }
@@ -118,10 +143,11 @@ const matches = (a: Usage, b: Usage) =>
   (!!a.action && a.action.trim().toLowerCase() === b.action?.trim().toLowerCase());
 export function compareUses(current: Usage[], previous: Usage[][]) {
   const pictures = (s: Usage[]) => s.filter((x) => x.track.startsWith("V"));
-  const now = pictures(current);
+  const physical = pictures(current);
+  const now = byMoment(physical);
   const repeats: { film: number; at: number; earlier: number; count: number; opening: boolean }[] = [];
   // Compare order, allowing a brief insert on either side. One distinctive callback alone is fine.
-  for (const [film, list] of [now, ...previous.map(pictures)].entries()) {
+  for (const [film, list] of [now, ...previous.map(list => byMoment(pictures(list)))].entries()) {
     for (let i = 0; i < now.length; i++) {
       for (let j = 0; j < (film ? list.length : i); j++) {
         if (!matches(now[i]!, list[j]!)) continue;
@@ -153,7 +179,7 @@ export function compareUses(current: Usage[], previous: Usage[][]) {
       }
     }
   }
-  return { history: previous.length ? "available" : "unverified", within: pictureUse(now), repeats };
+  return { history: previous.length ? "available" : "unverified", within: pictureUse(physical), repeats };
 }
 function projectedWords(d: DatabaseSync, tl: Timeline) {
   const a1Items = tl.tracks.A1?.items ?? [];
@@ -163,17 +189,25 @@ function projectedWords(d: DatabaseSync, tl: Timeline) {
   );
 }
 
-function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, words: ReturnType<typeof projectedWords>) {
+export function currentShots(d: DatabaseSync, tl: Timeline, edit: string, words = projectedWords(d, tl)) {
   const usage = shots(d, tl, edit);
-  const history = d
-    .prepare("SELECT review,n,data FROM filed_shots WHERE owner=? AND workspace=? AND edit<>? ORDER BY review,n")
-    .all(owner, workspace, edit)
-    .map(x => ({ review: String(x.review), n: Number(x.n), usage: JSON.parse(String(x.data)).usage as Usage[] }));
   for (const u of usage) {
     if (!u.track.startsWith("V")) continue;
-    const spoken = words.filter(w => w.at < u.at + u.duration && w.end > u.at).map(w => w.w).join(" ");
-    if (spoken) u.spoken = spoken;
+    for (const part of u.moments ?? [u]) {
+      const spoken = words.filter(w => w.at < part.at + part.duration && w.end > part.at).map(w => w.w).join(" ");
+      if (spoken) part.spoken = spoken;
+    }
   }
+  return usage;
+}
+
+function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, words: ReturnType<typeof projectedWords>) {
+  const usage = currentShots(d, tl, edit, words);
+  const history = d
+    .prepare(`SELECT COALESCE(v.asset_id,s.review) AS review, COALESCE(v.n,s.n) AS n, s.data FROM filed_shots s
+      LEFT JOIN output_versions v ON v.id=s.version_id WHERE s.owner=? AND s.workspace=? AND s.edit<>? ORDER BY review,n`)
+    .all(owner, workspace, edit)
+    .map(x => ({ review: String(x.review), n: Number(x.n), usage: JSON.parse(String(x.data)).usage as Usage[] }));
   const captions = speechPhrases(words, words.at(-1)?.end ?? 0)
     .map((p) => ({ start: p.from, end: p.to, text: p.text.replace(/\p{P}/gu, "") }))
     .filter((x) => x.text.trim());
@@ -208,9 +242,11 @@ export function fileReport(
   review: string,
   n: number,
   tl: Timeline,
+  versionId: string,
 ) {
   const data = filmReport(d, owner, workspace, edit, tl);
-  d.prepare("INSERT OR IGNORE INTO filed_shots VALUES(?,?,?,?,?,?,?)").run(owner, workspace, edit, variant, review, n, JSON.stringify(data));
+  d.prepare("INSERT INTO filed_shots VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(version_id) DO NOTHING")
+    .run(owner, workspace, edit, variant, review, n, JSON.stringify(data), versionId);
   return data;
 }
 
@@ -313,7 +349,7 @@ function csvCell(val: unknown): string {
 /** Formats clip/source usage as an RFC-4180 `credits.csv` cue sheet. */
 export function formatCreditsCsv(usage: readonly Usage[]): string {
   const header = "at_s,duration_s,track,title,source,origin_kind,origin_title,origin_url,origin_license,beat,staged";
-  const rows = usage.map((u) => {
+  const rows = byMoment(usage).map((u) => {
     const orig = u.origin as (Origin & { title?: string; url?: string; license?: string }) | undefined;
     return [
       Math.round(u.at * 100) / 100,
@@ -348,6 +384,6 @@ export function deliveryBundle(d: DatabaseSync, owner: string, workspace: string
     creditsCsv,
     wordCount: words.length,
     chapterCount: report.chapters.length,
-    creditCount: report.usage.length,
+    creditCount: report.usage.reduce((count, u) => count + (u.moments?.length ?? 1), 0),
   };
 }

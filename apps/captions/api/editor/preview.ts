@@ -1962,7 +1962,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   await saveFiled(edit.id, added.meta.id, added.n, { variant, timeline });
   const db = libraryDb();
   const { fileReport } = await import("./film-credits");
-  fileReport(db, ownerOf(edit), edit.projectId ?? "", edit.id, variant, added.meta.id, added.n, timeline);
+  fileReport(db, ownerOf(edit), edit.projectId ?? "", edit.id, variant, added.meta.id, added.n, timeline, added.versionId);
   const words = Object.fromEntries(Object.keys(timeline.sources).flatMap((id) => {
     const w = timeline.sources[id]!.file ? null : wordsOf(db, timeline.sources[id]!.versionId || id);
     return w ? [[id, w]] : [];

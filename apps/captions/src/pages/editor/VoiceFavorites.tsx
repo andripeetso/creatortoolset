@@ -40,7 +40,8 @@ export function VoiceFavorites({ view, selected, busy, update, onVoice, directio
     }
   }
   function save(v: Voice, favorite: boolean, details = false) {
-    void run(() => favoriteVoice({ id: v.id, name: v.name, favorite,
+    const name = view.favorites?.find(f => f.id === v.id)?.name ?? v.name;
+    void run(() => favoriteVoice({ id: v.id, name, favorite,
       ...(details ? { notes, stability: direction.stability ?? null } : {}) }),
       ({ favorites }) => update({ ...view, favorites,
         voices: view.voices.some(x => x.id === v.id) ? view.voices : [...view.voices, v] }));

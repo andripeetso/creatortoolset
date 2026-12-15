@@ -145,6 +145,7 @@ export interface Origin {
 export interface Moment {
   must_show?: string[];
   seen?: string[];
+  observations?: { at: number; label: string }[];
   recipe?: string;
   line: string;
   action: string;
@@ -195,6 +196,9 @@ export function saveMoment(d: DatabaseSync, lib: string, project: string, beat: 
   }
   if (!beat || !candidate || !m.action || !m.line || !(m.duration > 0)) throw new Error("Give the spoken line, action and required duration");
   if (m.decision === "selected") {
+    if (m.observations !== undefined && (!Array.isArray(m.observations) ||
+      m.observations.some(o => typeof o?.label !== "string" || !o.label.trim() || !Number.isFinite(o.at) || o.at < (m.start ?? 0) || o.at >= (m.end ?? Infinity))))
+      throw new Error("Give each observation a label and a source time inside the selected range");
     const row = d
       .prepare(
         `SELECT s.data, r.offset, v.probe,a.kind FROM source_ranges r JOIN documentary_sources s USING(library_id,origin)
@@ -210,7 +214,8 @@ export function saveMoment(d: DatabaseSync, lib: string, project: string, beat: 
         end = m.end ?? -1,
         duration = JSON.parse(String(row.probe ?? "{}")).duration;
       if (start < 0 || end - start < m.duration - 1e-6 || !duration || end > duration + 1e-6) throw new Error("The verified range is too short");
-      if (new Set(m.inspected?.filter((t) => t >= start && t < end)).size < 2) throw new Error("Inspect movement inside the selected range");
+      const times = [...(m.inspected ?? []), ...(m.observations ?? []).map(o => o.at)];
+      if (new Set(times.filter((t) => t >= start && t < end)).size < 2) throw new Error("Inspect movement inside the selected range");
     }
   }
   d.prepare("INSERT OR REPLACE INTO film_moments VALUES(?,?,?,?,?,?,?)").run(...key, revision + 1, JSON.stringify(m), prior?.data ?? null);

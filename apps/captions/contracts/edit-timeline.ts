@@ -180,16 +180,11 @@ const cleanEase = (v: unknown): KeyEase | undefined =>
 
 const cleanKeyEntry = (raw: unknown, prop: KeyProp): KeyInput | undefined => {
   const [lo, hi, per] = keyBounds(prop);
-  if (Array.isArray(raw)) {
-    if (raw.length < 2 || raw.length > 3) return undefined;
-    const f = raw[0];
-    const val = real(raw[1], lo, hi, per);
-    const ease = cleanEase(raw[2]);
-    if (typeof f !== "number" || !Number.isFinite(f) || f < 0 || f > 1e8 || val === undefined || !ease) return undefined;
-    return [Math.round(f), val, ease];
-  }
   if (!raw || typeof raw !== "object") return undefined;
-  const o = raw as Record<string, unknown>;
+  if (Array.isArray(raw) && (raw.length < 2 || raw.length > 3)) return undefined;
+  const o: Record<string, unknown> = Array.isArray(raw)
+    ? { f: raw[0], v: raw[1], ease: raw[2] }
+    : raw as Record<string, unknown>;
   const val = real(o.v ?? o.value, lo, hi, per);
   const ease = cleanEase(o.ease);
   if (val === undefined || !ease) return undefined;
@@ -206,8 +201,9 @@ const cleanKeyEntry = (raw: unknown, prop: KeyProp): KeyInput | undefined => {
     return t_s !== undefined ? { t_s, v: val, ease } : undefined;
   }
   const f = o.f;
-  if (typeof f !== "number" || !Number.isFinite(f) || f < 0 || f > 1e8) return undefined;
-  return [Math.round(f), val, ease];
+  // Source positions can fall between frames or before frame zero after a trim or replacement.
+  if (typeof f !== "number" || !Number.isFinite(f) || Math.abs(f) > 1e8) return undefined;
+  return [f, val, ease];
 };
 
 /** Validate and normalize an `EditKeys | null` payload for a video or audio track (`undefined` = invalid). */
@@ -266,8 +262,7 @@ export function resolveClipKeys(
     const byFrame = new Map<number, Key>();
     for (const entry of list) {
       if (Array.isArray(entry)) {
-        const f = Math.max(0, Math.round(entry[0]));
-        byFrame.set(f, [f, entry[1], entry[2]]);
+        byFrame.set(entry[0], entry);
       } else if ("p" in entry) {
         const f = Math.max(0, Math.round(ctx.srcIn + entry.p * clipSrcFrames));
         byFrame.set(f, [f, entry.v, entry.ease ?? "ease"]);
@@ -275,8 +270,7 @@ export function resolveClipKeys(
         const f = Math.max(0, Math.round(ctx.srcIn + entry.t_s * spd * sfps));
         byFrame.set(f, [f, entry.v, entry.ease ?? "ease"]);
       } else {
-        const f = Math.max(0, Math.round(entry.f));
-        byFrame.set(f, [f, entry.v, entry.ease ?? "ease"]);
+        byFrame.set(entry.f, [entry.f, entry.v, entry.ease ?? "ease"]);
       }
     }
     next[k] = [...byFrame.values()].sort((a, b) => a[0] - b[0]);

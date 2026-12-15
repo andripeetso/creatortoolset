@@ -24,7 +24,7 @@ import { SOURCE_TASK, sourceKey, destinations, fileAcquisition, linkOf, target, 
 import { libraryWorkspace } from "../work/server-work";
 import { dropTask, startTask, taskFor } from "../work/tasks";
 import { editRole, ownerOf, readDraft, readEdit } from "../editor/store";
-import { filmReport } from "../editor/film-credits";
+import { currentShots, filmReport } from "../editor/film-credits";
 import { revisionNotes } from "../editor/film-revisions";
 import { guidance, scriptTool } from "./documentary-script";
 import { str, ToolError, type ToolModule, type Args, type ToolContext } from "./types";
@@ -113,7 +113,11 @@ export const documentaryTools: ToolModule = {
           reason: str,
           evidence: str,
           must_show: { type: "array", items: str, description: "Details the line requires on screen." },
-          seen: { type: "array", items: str, description: "Only required details actually seen in the inspected range. Use matching labels." },
+          seen: { type: "array", items: str, description: "Details seen in the whole range. After a trim only timed observations confirm a detail." },
+          observations: {
+            type: "array", description: "Details seen at specific frames. Give the matching must_show label and local source seconds at. These count as inspections.",
+            items: { type: "object", properties: { label: str, at: num }, required: ["label", "at"] },
+          },
           recipe: { type: "string", description: "Optional reference to a custom render recipe, its inputs or capture instructions." },
           comment_id: str,
           inspected: times,
@@ -219,32 +223,29 @@ async function run(a: Args, ctx: ToolContext) {
         visible.push({ version_id: x.asset.versionId, title: x.asset.title, seconds: x.seconds, snippet: x.snippet });
     return { hits: visible, next: "Verify the action with media_look. Search by provider for missing coverage." };
   }
-  if (action === "changes") {
-    if (!meta || !edit || !a.review || !Number.isInteger(a.n)) throw new ToolError("Give edit, review and the original version number n.");
+  if (action === "changes" || (action === "credits" && a.review)) {
+    if (!meta || !edit || !a.review || !Number.isInteger(a.n)) throw new ToolError("Give edit, review and the current Review version number n.");
     const review = String(a.review);
-    const row = d.prepare("SELECT variant,data FROM filed_shots WHERE owner=? AND workspace=? AND edit=? AND review=? AND n=?")
-      .get(ownerOf(meta), workspace ?? "", edit, review, Number(a.n));
+    const view = await ctx.json<{
+      asset: { versions: { n: number; versionId?: string }[] };
+      comments: { id: string; version: number; t?: number; tEnd?: number; resolved?: boolean }[];
+    }>("/api/review/assets/" + encodeURIComponent(review) + "?quiet=1");
+    const versionId = view.asset.versions.find(v => v.n === a.n)?.versionId;
+    const row = versionId && d.prepare("SELECT variant,data FROM filed_shots WHERE owner=? AND workspace=? AND edit=? AND version_id=?")
+      .get(ownerOf(meta), workspace ?? "", edit, versionId);
     if (!row) throw new ToolError("No shot list for that edit and Review version. Check get_review for a timeline or use its original upload times.");
-    const view = await ctx.json<{ comments: { id: string; version: number; t?: number; tEnd?: number; resolved?: boolean }[] }>(
-      "/api/review/assets/" + encodeURIComponent(review) + "?quiet=1",
-    );
+    const report = JSON.parse(String(row.data));
+    if (action === "credits") return report;
     const variant = string(a.variant) ?? String(row.variant);
     const draft = readDraft(edit, variant);
     if (!draft) throw new ToolError("Draft not found");
     const comments = view.comments.filter(c => c.version === a.n && (!a.comment_id || c.id === a.comment_id));
-    const current = filmReport(d, ownerOf(meta), workspace ?? "", edit, draft.timeline);
+    const current = currentShots(d, draft.timeline, edit);
     return { review, n: a.n, edit, variant, rev: draft.rev, fps: draft.timeline.fps,
-      notes: revisionNotes(comments, JSON.parse(String(row.data)).usage, current.usage),
+      notes: revisionNotes(comments, report.usage, current),
       next: "These are possible matches. Read the notes in get_review and compare rendered frames before resolving." };
   }
   if (action === "credits" && meta && edit) {
-    if (a.review) {
-      const row = d
-        .prepare("SELECT data FROM filed_shots WHERE owner=? AND edit=? AND review=? AND n=?")
-        .get(ownerOf(meta), edit, String(a.review), Number(a.n));
-      if (!row) throw new ToolError("No filed shot list for this revision");
-      return JSON.parse(String(row.data));
-    }
     const draft = readDraft(edit, string(a.variant) ?? "v1");
     if (!draft) throw new ToolError("Draft not found");
     return filmReport(d, ownerOf(meta), workspace ?? "", edit, draft.timeline);
@@ -281,6 +282,7 @@ async function run(a: Args, ctx: ToolContext) {
     const m: Moment = {
       must_show: labels(a.must_show),
       seen: labels(a.seen),
+      observations: a.observations as Moment["observations"],
       recipe: string(a.recipe),
       action: string(a.action_needed) ?? "",
       line: string(a.line) ?? "",

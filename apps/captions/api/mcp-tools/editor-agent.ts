@@ -1211,6 +1211,7 @@ export const editorAgentTools: ToolModule = {
       const afterDraft = await ctx.json<Draft>(draftOf(path, draft));
       const after = afterDraft.timeline;
       const changed = beforeDraft.timeline ? timelineDiff(beforeDraft.timeline, after) : [];
+      const queued = made.queued === true;
       const trackCounts = Object.entries(after.tracks ?? {})
         .filter(([, tr]) => Array.isArray(tr?.items) && tr.items.length > 0)
         .map(([id, tr]) => `${id}:${tr.items.length}`);
@@ -1231,10 +1232,13 @@ export const editorAgentTools: ToolModule = {
         duration_s: round2(durFrames / (after.fps || 25)),
         tracks: trackCounts,
         changed,
-        ...(render ? { queued: true } : { staged: true }),
+        queued,
+        ...(!queued ? { staged: true } : {}),
         ...(directorOff ? { director: false } : {}),
         link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
-        note: !render
+        note: made.local_unprocessed
+          ? "Timeline saved. Process and ingest the remaining local clips in the Editor before rendering."
+          : !queued
           ? "Timeline composed and staged without rendering; call editor_render when ready."
           : directorOff
             ? "Timeline composed and queued for rendering to Review."

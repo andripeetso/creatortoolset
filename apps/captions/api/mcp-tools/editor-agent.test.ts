@@ -1043,7 +1043,7 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
       if (path === `/api/editor/${EDIT}` && method === "GET") return editNoDir;
       if (path === `/api/editor/${EDIT}/drafts/v1` && method === "GET") return { timeline: emptyTl };
       if (path === `/api/editor/${EDIT}/drafts/v1/render` && method === "POST") return { id: EDIT, name: "Tiny", step: "preview" };
-      if (path === `/api/editor/${EDIT}/drafts/v1/timeline` && method === "PUT") return { id: EDIT, name: "Tiny" };
+      if (path === `/api/editor/${EDIT}/drafts/v1/timeline` && method === "PUT") return { id: EDIT, name: "Tiny", queued: true };
       if (path === `/api/editor/${EDIT}/drafts/v1/restore` && method === "POST") return { id: EDIT, name: "Tiny", restored: true, rev: 1, queued: true };
       if (path === `/api/editor/${EDIT}/feedback` && method === "POST") return { ...editNoDir, queued: true };
       if (path === `/api/editor/${EDIT}/pass` && method === "POST") {
@@ -1128,12 +1128,13 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
     const beforeTl = timeline({});
     const afterTl = timeline({ V1: [item("V1", 0, 90, "Intro", "ver_intro", 0)] }, { ver_intro: { name: "Intro", fps: 30, dur: 150 } });
     let composed = false;
-    const { ctx, calls } = fakeCtx((path, method) => {
+    let local = false;
+    const { ctx, calls } = fakeCtx((path, method, body) => {
       if (path === `/api/editor/${EDIT}` && method === "GET") return { id: EDIT, name: "Direct", drafts: ["v1"], previews: {} };
       if (path === `/api/editor/${EDIT}/drafts/v1` && method === "GET") return { timeline: composed ? afterTl : beforeTl };
       if (path === `/api/editor/${EDIT}/drafts/v1/timeline` && method === "PUT") {
         composed = true;
-        return { id: EDIT, name: "Direct", drafts: ["v1"] };
+        return { id: EDIT, name: "Direct", drafts: ["v1"], queued: !local && (body as { render?: boolean }).render !== false, local_unprocessed: local };
       }
       throw new Error(`unexpected ${method} ${path}`);
     });
@@ -1152,6 +1153,13 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
     expect(putCall.body).toMatchObject({ compose: true, render: false });
     expect(staged).toMatchObject({ id: EDIT, draft: "v1", staged: true });
     expect(editorAgentTools.work!("timeline_compose", { render: false }, staged)).toBeNull();
+    local = true;
+    const deferred = await handler("timeline_compose")({ edit: EDIT, replacements: [
+      { track: "V1", rec: 0, expected_src: "placeholder", src: "ver_intro" },
+    ] }, ctx) as Record<string, unknown>;
+    expect(deferred).toMatchObject({ queued: false, staged: true, note: expect.stringMatching(/ingest/) });
+    expect(editorAgentTools.work!("timeline_compose", {}, deferred)).toBeNull();
+    local = false;
 
     // Non-staged compose returns a work card with generic resume prompt
     const rendered = (await handler("timeline_compose")(

@@ -314,10 +314,13 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
 
   it("never silently buys another take after an ambiguous provider failure", async () => {
     speech = () => { throw new Error("disconnected"); };
-    const make = () => read(call("jordan", "POST", "/api/editor/voice", { text: "The next turn.", voice: "Jordan", reuse: true }));
+    const make = (retake = false) => read(call("jordan", "POST", "/api/editor/voice", { text: "The next turn.", voice: "Jordan", reuse: true, retake }));
     expect((await make()).body.error).toContain("Could not reach ElevenLabs");
     expect((await make()).body.error).toContain("Record again");
     expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(1);
+    speech = () => new Response(new Uint8Array([73, 68, 51, 15, 8]));
+    expect((await make(true)).status).toBe(200);
+    expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(2);
   });
 
   it("voice_make, the AI's tool: says what to give, names the voices to ask about, then hands over the take editor_create makes the video from", async () => {

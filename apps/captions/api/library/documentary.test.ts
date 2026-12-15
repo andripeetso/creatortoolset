@@ -11,7 +11,7 @@ const { libraryDb } = await import("./db");
 const { recordVersion, fileInCollection } = await import("./routes");
 const { bindProjects, projectFolder, recordOrigin, saveMoment, fileSource, eligibleSource } = await import("./documentary");
 const { fileRoll, ancestorRoll } = await import("./roll");
-const { fileReport, compareUses, shots } = await import("../editor/film-credits");
+const { fileReport, compareUses, shots, currentShots } = await import("../editor/film-credits");
 const { emptyTracks } = await import("../editor/timeline");
 const { rehearseOutputs } = await import("./output-rehearsal");
 const { sourceKey, linkOf } = await import("./source-jobs");
@@ -88,12 +88,13 @@ it("keeps withdrawn footage and a wrong era out of selected material, records mi
     end: 5,
     inspected: [1, 4],
     evidence: "people on the wall",
-    must_show: ["crowd", "gate opens"], seen: ["Crowd"], recipe: "scene 4",
+    must_show: ["crowd", "gate opens"], observations: [{ at: 1, label: "Crowd" }, { at: 4, label: "gate opens" }], recipe: "scene 4",
     edit: "edit",
   };
-  expect(() => saveMoment(d, "l", "dev", "wall", "clip", { ...m, end: 3.3 })).toThrow(/short/);
+  expect(() => saveMoment(d, "l", "dev", "wall", "clip", { ...m, duration: 5 })).toThrow(/short/);
   expect(() => saveMoment(d, "l", "dev", "wall", "clip", { ...m, own: true })).toThrow(/missing/);
-  expect(() => saveMoment(d, "l", "dev", "wall", "clip", { ...m, inspected: [5] })).toThrow(/movement/);
+  expect(() => saveMoment(d, "l", "dev", "wall", "clip", { ...m, observations: [], inspected: [5] })).toThrow(/movement/);
+  expect(() => saveMoment(d, "l", "dev", "wall", "clip", { ...m, observations: [{ at: 5, label: "gate opens" }] })).toThrow(/inside/);
   saveMoment(d, "l", "dev", "wall", "clip", m);
   saveMoment(d, "l", "play", "wall", "clip", { ...m, decision: "rejected", reason: "wrong era" });
   saveMoment(d, "l", "dev", "trade", "request", { ...m, decision: "missing", version: undefined, reason: "Request only" });
@@ -109,7 +110,7 @@ it("counts crops in original seconds, detects ordered repeats despite an insert 
     { src: "crop.mp4", rec: 180, in: 0, len: 90, zoom: 2 },
   ];
   tl.tracks.A2.items = [{ src: "score.wav", rec: 0, in: 0, len: 270 }];
-  const first = fileReport(d, "ana", "ws", "edit", "v1", "cut", 1, tl);
+  const first = fileReport(d, "ana", "ws", "edit", "v1", "cut", 1, tl, "cut-1");
   expect(first.within.replay_s).toBe(3);
   expect(first.usage[0]!.origin?.event).toBeUndefined();
   expect(first.usage.map((x) => x.version)).not.toContain("unused");
@@ -121,10 +122,17 @@ it("counts crops in original seconds, detects ordered repeats despite an insert 
     frames: [{ local_s: 1, original_s: wall.from, timeline_s: 0 }], unconfirmed: ["gate opens"],
   });
   const shifted = { ...wall, at: 8, duration: 6, version: "other", action: " Crowded  wall " };
+  expect(wall).not.toHaveProperty("inspected");
+  expect(wall.frames?.[0]?.seen).toEqual(["Crowd"]);
+  expect(wall.inspectionOutsideCut).toBe(true);
   const replacement = { ...shifted, src: "replacement" };
   const note = [{ id: "fix", t: 1.5 }];
   expect(revisionNotes(note, [wall], [shifted])[0]?.layers[0]).toMatchObject({ match: "source", candidates: [{ check_at: 11 }] });
   expect(revisionNotes(note, [wall], [replacement])[0]?.layers[0]).toMatchObject({ match: "beat", candidates: [{ at: 8 }] });
+  expect(revisionNotes(note, [wall], [replacement, { ...wall, at: 55, beat: "end" }])[0]?.layers[0]).toMatchObject({
+    match: "mixed", candidates: [{ at: 8, reasons: ["beat"] }, { at: 55, reasons: ["source"], check_at: 56.5 }],
+  });
+  expect(revisionNotes(note, [wall], [shifted])[0]?.layers[0]?.candidates).toMatchObject([{ reasons: ["beat", "source"] }]);
   expect(revisionNotes([{ id: "end", t: 3 }], [wall], [])).toMatchObject([{ layers: [] }]);
   expect(recurringActions([wall], [{ review: "cut", n: 2, usage: [replacement] }])).toMatchObject([
     { action: "crowded wall", uses: [{ at: 0 }, { at: 8, review: "cut" }] },
@@ -138,14 +146,45 @@ it("counts crops in original seconds, detects ordered repeats despite an insert 
   expect(next.map((x) => x.version)).not.toContain("score.wav");
   expect(JSON.parse(String(d.prepare("SELECT data FROM filed_shots WHERE review='cut' AND n=1").get()?.data)).usage).toEqual(first.usage);
 });
+it("keeps each action on its own frames, including overlapping actions, trims and gaps", () => {
+  const tl: Timeline = { name: "Story", width: 1920, height: 1080, fps: 30, tracks: emptyTracks(), sources: {}, markers: [] };
+  tl.sources.game = { versionId: "game.mp4", name: "Game", dur: 900, w: 1920, h: 1080, tc: 0, fps: 30 };
+  const item = { src: "game", rec: 0, in: 0, len: 300, speed: 2 };
+  tl.tracks.V1.items = [item];
+  const select = (beat: string, start: number, end: number) => saveMoment(d, "l", "dev", beat, "take", {
+    edit: "continuous", version: "game.mp4", decision: "selected", duration: 1, action: beat, line: beat,
+    evidence: beat, start, end, inspected: [start, end - 1], must_show: [beat], seen: [beat],
+  });
+  select("collect", 0, 6);
+  select("equip", 6, 12);
+  select("flash", 8, 10);
+  const cut = currentShots(d, tl, "continuous", [{ w: "Equip", at: 3.2, end: 3.8 }]);
+  expect(cut).toHaveLength(1);
+  expect(cut[0]?.moments).toMatchObject([
+    { beat: "collect", at: 0, duration: 3 }, { beat: "equip", at: 3, duration: 3, spoken: "Equip" },
+    { beat: "flash", at: 4, duration: 1 }, { at: 6, duration: 4 },
+  ]);
+  const layers = (t: number) => revisionNotes([{ id: "fix", t }], cut, cut)[0]!.layers.map(l => l.before.beat);
+  expect(layers(3)).toEqual(["equip"]);
+  expect(layers(4)).toEqual(["equip", "flash"]);
+  expect(layers(6)).toEqual([undefined]);
+  expect(compareUses(cut, []).within.replay_s).toBe(0);
+  expect(recurringActions(cut, [{ review: "prior", n: 1, usage: cut }]).map(x => x.action)).toEqual(["collect", "equip", "flash"]);
+  item.len = 60;
+  expect(shots(d, tl, "continuous")[0]).toMatchObject({ unconfirmed: ["collect"], seen: [] });
+});
+
 it("previews the cost risk of pronunciation changes and reuses the exact directed read", async () => {
   const orders: unknown[] = [];
   const ctx = {
     sure: async () => {},
-    json: async (_: string, method: string, body: unknown) => {
+    json: async (_: string, method: string, body: { voice: string }) => {
+      if (method === undefined) throw new Error("Save failed");
       expect(method).toBe("POST");
       orders.push(body);
-      return { versionId: "voice1", voice: { id: "narrator" } };
+      if (body.voice === "missing") throw new Error("No voice called missing");
+      if (body.voice === "offline") return { waiting: "Saving", save: "pending" };
+      return { versionId: "voice" + orders.length, voice: { id: "narrator" } };
     },
   } as unknown as Parameters<typeof scriptTool>[4];
   const text = "Meet us at the quay.";
@@ -162,6 +201,15 @@ it("previews the cost risk of pronunciation changes and reuses the exact directe
   expect(await tool("take_plan", { tts_text: text })).toMatchObject({ status: "may_charge" });
   expect(await tool("read_script")).toMatchObject({ text });
   expect(orders).toMatchObject([{ text, tts_text: args.tts_text, voice: "narrator" }]);
+  await expect(tool("record", { voice: "missing" })).rejects.toThrow(/No voice/);
+  expect(await tool("take_plan")).toMatchObject({ status: "saved", existing: { version: "voice1" } });
+  expect(await tool("record")).toMatchObject({ version: "voice1" });
+  expect(await tool("record", { retake: true })).toMatchObject({ versionId: "voice3" });
+  expect(orders).toHaveLength(3);
+  await tool("record", { voice: "offline" });
+  expect(await tool("record")).toMatchObject({ version: "voice3" });
+  await expect(tool("record", { voice: "offline" })).rejects.toThrow("Save failed");
+  expect(await tool("record", { retake: true })).toMatchObject({ versionId: "voice5" });
 });
 it("rehearses twice and reverses the catalog with a linked piece, a shared source and an unknown intact", () => {
   const id = clip("mirror.mp4"),

@@ -162,6 +162,12 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     expect(review?.assetId).toBeTruthy();
     const listed = await mcpCall("get_review", { link: review!.assetId, frames: 0 });
     expect(listed.parsed?.versions).toMatchObject([{ production: { kind: "Map", edit: editId, variant: "v1" } }]);
+    const lookup = { edit: editId, library_id: libId, review: review!.assetId, n: review!.n };
+    const changes = await mcpCall("documentary_sources", { ...lookup, action: "changes" });
+    expect(changes.isError, changes.text).toBe(false);
+    expect(changes.parsed).toMatchObject({ notes: [], variant: "v1" });
+    const credits = await mcpCall("documentary_sources", { ...lookup, action: "credits" });
+    expect(credits.parsed?.usage, credits.text).toBeInstanceOf(Array);
 
     // 6. review_set_approval("rejected") automatically logs the rejection to pack/rejected.md
     const rej = await mcpCall("review_set_approval", { link: `/review/${review!.assetId}`, status: "rejected", words: "Too bright" });
@@ -247,6 +253,18 @@ describe("Agentic video workflow integration (mode=agent, pack, render_check, lo
     expect(timeline.tracks.A2).toEqual(before.tracks.A2);
     expect(timeline.sources.v_insert?.name).toBe("Custom insert");
     expect((await swap("v_flow", 2)).isError).toBe(true);
+    // The trim removed the first half of the zoom. A clip starting at frame zero still opens halfway through it.
+    const trimmed = await mcpCall("timeline_compose", { edit, render: false, tracks: {
+      V1: [{ src: "v_flow", in: 10, rec: 0, len: 10, keys: {
+        zoom: [[0, 1, "linear"], [20, 2, "linear"]], pan: [[10.25, 0, "linear"], [10.5, 1, "linear"]],
+      } }],
+    } });
+    expect(trimmed.isError, trimmed.text).toBe(false);
+    expect((await swap("v_flow", 0)).isError).toBe(false);
+    const { valueAt } = await import("../../src/lib/nle/keyframes");
+    const zoom = readDraft(String(edit), "v1")!.timeline.tracks.V1.items[0]!;
+    expect([0, 5, 9].map(f => valueAt(zoom, "zoom", f, 25, 25))).toEqual([1.5, 1.75, 1.95]);
+    expect(zoom.keys?.pan).toEqual([[0.25, 0, "linear"], [0.5, 1, "linear"]]);
     expect(await mcpCall("editor_timeline", { shape: "round" })).toMatchObject({ isError: true, text: "shape is wide, tall or square" });
   }, 30_000);
 });

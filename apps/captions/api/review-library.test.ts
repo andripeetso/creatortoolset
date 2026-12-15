@@ -87,13 +87,21 @@ describe("Review in the Media Library", () => {
 
   it("follows stack, order, unstack, rename and the trash", async () => {
     const [a, b, c] = [await up("a.mp4"), await up("b.mp4"), await up("c.mp4")];
+    const idOf = async (review: string, n: number) => {
+      const { asset } = await read(app.request(`/assets/${review}?quiet=1`));
+      return asset.versions.find((v: { n: number }) => v.n === n)?.versionId;
+    };
+    const original = await idOf(c.id, 1);
+    expect(original).toBeTruthy();
     await app.request(`/assets/${a.id}/stack`, json({ from: b.id }));
     await app.request(`/assets/${a.id}/stack`, json({ from: c.id }));
     expect(row(b.id)).toBeUndefined(); // stacked away: gone from the library too
     expect(numbers(a.id)).toEqual(await metaNumbers(a.id));
     expect(Object.keys(numbers(a.id))).toHaveLength(3);
+    expect(await idOf(a.id, 3)).toBe(original);
 
     await app.request(`/assets/${a.id}/order`, json({ order: [3, 1, 2] }));
+    expect(await idOf(a.id, 1)).toBe(original);
     expect(numbers(a.id)).toEqual(await metaNumbers(a.id));
     expect(row(a.id)!.current_version_id).toBe((await readMeta(a.id))!.versions.at(-1)!.versionId);
 
@@ -102,6 +110,7 @@ describe("Review in the Media Library", () => {
     expect(numbers(a.id)).toEqual(await metaNumbers(a.id));
     const own = (await read(app.request("/"))).find((x: { id: string; name: string }) => x.name === "c");
     expect(numbers(own.id)).toEqual(await metaNumbers(own.id)); // its version id went with it, now V1
+    expect(await idOf(own.id, 1)).toBe(original);
 
     await app.request(`/assets/${a.id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "Final cut" }) });
     expect(row(a.id)!.title).toBe("Final cut");

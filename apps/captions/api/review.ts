@@ -1837,6 +1837,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
     lockedAt: m.lockedAt ?? null,
     versions: m.versions.map((v) => ({
       n: v.n,
+      ...(manage && v.versionId ? { versionId: v.versionId } : {}),
       name: v.name,
       duration: v.duration,
       fps: v.fps,
@@ -2067,7 +2068,7 @@ export async function addVersion(
   v: { owner: string; name: string; mime: string; bytes: number; projectId?: string; workspace?: string; edit?: { project: string; draft: string; fails?: Critique["fails"] }; draft?: { edit: string; name: string; by?: string; fails?: Critique["fails"] }; source?: VersionSource; local?: string | true; localDeviceId?: string; notBlurred?: boolean; blurred?: boolean; asFilmed?: boolean; next?: string },
   place: (dest: string) => Promise<void>,
   options: { relay?: { id: string; vid: string; onStart?: (versionDir: string) => void; onSettled?: () => void | Promise<void> } } = {},
-): Promise<{ meta: Meta; n: number } | null> {
+): Promise<{ meta: Meta; n: number; versionId: string } | null> {
   const id = assetId ?? randomUUID();
   const now = Date.now();
   const workspace = v.workspace ?? (await folderWorkspace(v.projectId));
@@ -2086,6 +2087,7 @@ export async function addVersion(
     } satisfies Meta);
   }
   // Reserve the version number under the lock, then fill it.
+  const versionId = randomUUID();
   let n = 0;
   let prevName: string | undefined;
   const reserved = await updateMeta(id, (m) => {
@@ -2100,6 +2102,7 @@ export async function addVersion(
     const hasLocal = !!localPath && path.isAbsolute(localPath);
     m.versions.push({
       n,
+      versionId,
       name: v.name,
       mime: v.mime,
       bytes: v.bytes,
@@ -2176,7 +2179,7 @@ export async function addVersion(
     emitAdded();
   }
   const meta = await readMeta(id);
-  return meta ? { meta, n } : null;
+  return meta ? { meta, n, versionId } : null;
 }
 
 reviewApp.post("/uploads/:uid/complete", async (c) => {

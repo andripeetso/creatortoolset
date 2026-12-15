@@ -331,6 +331,16 @@ describe("New edit: a script, nothing filmed", () => {
     expect(posted.at(-1)).toMatchObject({ sources: ["ver_voice", "ver_voice_3"] });
   });
 
+  it("preserves a personal label when updating a favorite from the provider list", async () => {
+    voices!.favorites = [{ id: "v_stock", name: "Series narrator" }];
+    await scriptMode();
+    await choose("edit-voice", "v_stock");
+    await choose("voice-stability", "0.35");
+    act(() => button("Save notes and stability").click());
+    await flush();
+    expect(voices?.favorites).toEqual([expect.objectContaining({ name: "Series narrator", stability: 0.35 })]);
+  });
+
   it("keeps a personal voice with its delivery settings without ordering a recording", async () => {
     await scriptMode();
     await choose("edit-voice", "v_stock");

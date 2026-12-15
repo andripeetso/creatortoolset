@@ -821,6 +821,7 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const savedLocal = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: localTimeline });
     expect(savedLocal.status).toBe(200);
     const editAfterLocal = await json<Edit>(savedLocal);
+    expect(editAfterLocal).toMatchObject({ queued: false, staged: true, local_unprocessed: true });
     expect(editAfterLocal.sources).toEqual([]);
     expect(editAfterLocal.jobs.filter((j) => j.kind === "post")).toEqual([]);
     const persisted = readDraft(id, "v1")!;
@@ -898,6 +899,14 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
       source: { versionId: "ver_img1", dur: 0, w: 1920, h: 1080, mediaKind: "image" },
       sound: false,
     });
+
+    // Replacing the last local placeholder should not require processing the discarded file.
+    const swap = (rec: number, expected_src: string, src: string) =>
+      call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { replacements: [{ track: "V1", rec, expected_src, src }] });
+    expect(await json(await swap(0, "local_abc", "ver_a1"))).toMatchObject({ queued: false, staged: true, local_unprocessed: true });
+    expect(await json(await swap(90, "local_still", "ver_img1"))).toMatchObject({ queued: true });
+    expect(Object.keys(readDraft(id, "v1")!.timeline.sources).sort()).toEqual(["ver_a1", "ver_img1"]);
+    await stopAll(id);
 
     const relinked = {
       ...localTimeline,

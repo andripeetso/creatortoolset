@@ -2415,9 +2415,8 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       clip.keys = structuredClone(clip.keys);
       for (const keys of Object.values(clip.keys)) {
         if (!keys) continue;
-        for (const k of keys) k[0] = Math.max(0, clip.in + Math.round((k[0] - original.start) * scale));
-        // Multiple source frames may map to one at a lower frame rate.
-        keys.splice(0, keys.length, ...new Map(keys.map(k => [k[0], k])).values());
+        // Offscreen and fractional keys still shape interpolation inside the shot.
+        for (const k of keys) k[0] = clip.in + (k[0] - original.start) * scale;
       }
     }
     const isOwner = r.user === ownerOf(r.e);
@@ -2515,6 +2514,12 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       : handCheck({ ...nle, sources }, rendersOf(d.timeline), toNle(d.timeline));
     if (problems.length) return bad(refusal(problems));
     const timeline = fromNle({ ...nle, sources });
+    if (replacing && localKeys.length) {
+      // A replaced local placeholder can leave the draft without ingesting it. Keep shared and split-screen uses.
+      const used = new Set(Object.values(timeline.tracks).flatMap(t =>
+        t?.items.flatMap(i => [i.src, ...(i.split ?? []).map(p => p.src)]) ?? []));
+      for (const { src } of swaps.values()) if (isLocalSource(timeline.sources[src]) && !used.has(src)) delete timeline.sources[src];
+    }
     // a draft keeps its five base tracks, whatever the editor sent
     for (const t of TRACKS) timeline.tracks[t] ??= { name: compose ? defaultTrackName(t) : t, items: [] };
     try {
@@ -2535,13 +2540,16 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       if (updated) r.e = updated;
     }
     const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
-    if (render && !hasLocalSources(timeline)) {
+    const local = hasLocalSources(timeline);
+    const queued = render && !local;
+    if (queued) {
       await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
       await queueRender(db, r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
-    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }), ...(render && stageArg === true ? { stage: true } : {}) });
+    return c.json({ ...viewFor(r), rev, queued, ...(!queued ? { staged: true } : {}),
+      ...(local ? { local_unprocessed: true } : {}), ...(queued && stageArg === true ? { stage: true } : {}) });
   });
 });
 

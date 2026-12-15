@@ -1004,4 +1004,13 @@ export const MIGRATIONS: string[] = [
      actor TEXT NOT NULL, request TEXT NOT NULL, result TEXT, filed TEXT, error TEXT);
    CREATE TABLE source_blocks(library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
      origin TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(library_id,origin));`,
+  // Review positions can change or be reused. Keep older reports even when the file has left the catalog.
+  `ALTER TABLE filed_shots RENAME TO numbered_shots;
+   CREATE TABLE filed_shots(owner TEXT NOT NULL, workspace TEXT NOT NULL, edit TEXT NOT NULL, variant TEXT NOT NULL,
+     review TEXT NOT NULL, n INTEGER NOT NULL, data TEXT NOT NULL, version_id TEXT UNIQUE);
+   INSERT INTO filed_shots
+     SELECT s.*, COALESCE((SELECT id FROM output_versions WHERE asset_id=s.review AND n=s.n),
+                          (SELECT id FROM asset_versions WHERE asset_id=s.review AND n=s.n))
+     FROM numbered_shots s;
+   DROP TABLE numbered_shots;`,
 ];
