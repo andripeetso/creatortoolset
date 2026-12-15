@@ -379,7 +379,9 @@ one at most once a minute). A crash of the app itself is macOS's report in
   selection to export the whole page. Downloaded files are numbered from 01 in export order.
   The Mac draws missing PNGs after editing pauses, on export and on close. Each upload names a specific
   document revision. An export can download its selected slides as soon as they are ready. Galleries wait
-  for the complete set.
+  for the complete set. The server records the renderer version with each MP4. Exporting a selection
+  upgrades older videos one at a time without replacing the document or the other slides. Closing
+  the design leaves those videos ready for the next export.
   Sending a message with a design open saves pending edits first. The assistant gets the changes made by
   hand since the previous message, including layer names and before and after values. The design's first
   native save establishes the baseline. Its edit history records saved changes, so a drag across the canvas

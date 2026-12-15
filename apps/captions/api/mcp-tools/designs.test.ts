@@ -395,7 +395,10 @@ describe("the Designer's tools", () => {
       writeFileSync(clip, Buffer.concat([box("ftyp", Buffer.alloc(8)), box("moov", box("mvhd", length))]));
       expect((await call("design_file", { id: made.out.id, path: got, frames: [frame], videos: [clip, ""], based_on: read.out.designer.saved_at })).error).toBe(true);
       // how a frame holds video is said when asked for, never with every list or design
-      expect((await call<{ designer_video: string }>("design_get", { video: true })).out.designer_video).toContain("ct-designer video");
+      const guide = (await call<{ designer_video: string }>("design_get", { video: true })).out.designer_video;
+      for (const term of ["ct-designer video", "with audio by default", "creatorToolset.mp4Audio", '"all"', '"prototype"', '"silent"', "ffprobe"]) {
+        expect(guide).toContain(term);
+      }
       expect((await call("design_get", {})).text).not.toContain("ct-designer video");
       expect(read.out.how).toContain("video: true");
       const filed = await call<{ id: string; run: string; then: string }>("design_file", { id: made.out.id, path: got, frames: [frame], videos: [clip], based_on: read.out.designer.saved_at });

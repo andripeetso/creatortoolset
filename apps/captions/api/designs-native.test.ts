@@ -212,7 +212,7 @@ describe("native document revisions", () => {
     expect(kept.native!.at).toBe(at);
     expect(await (await send("GET", p + "/frames/0/video?v=" + at)).bytes()).toEqual(mp4);
     expect((await send("GET", p + "/frames/0/video", undefined, "robin")).status).toBe(404);
-    // a retry of the same bytes is the same save; other bytes never replace a published video
+    // Ordinary writes are immutable, including after the audio upgrade.
     expect((await send("PUT", video(rev), mp4)).status).toBe(200);
     expect((await send("PUT", video(rev), Buffer.concat([mp4, box("free")]))).status).toBe(409);
     // the next save of the document starts without it
@@ -230,6 +230,24 @@ describe("native document revisions", () => {
       expect(over.status).toBe(400);
       expect((await over.json<{ error: string }>()).error).toContain("together");
       expect((await send("GET", p + "/frames/1/video")).status).toBe(404);
+
+      const url = p + "/frames/0/video";
+      const upgrade = url + "?revision=" + next.native!.revision + "&videoVersion=1";
+      const replacement = Buffer.concat([mp4, box("free")]);
+      expect((await send("PUT", upgrade, replacement)).status).toBe(400);
+      expect(await (await send("GET", url)).bytes()).toEqual(mp4);
+      limits.videoBytes = mp4.length + replacement.length;
+      expect((await again(1)).status).toBe(200);
+      expect((await send("PUT", upgrade.replace(next.native!.revision!, rev), replacement)).status).toBe(409);
+      const upgraded = await (await send("PUT", upgrade, replacement)).json<Design>();
+      expect(upgraded.native).toMatchObject({ revision: next.native!.revision, at: next.native!.at });
+      expect(upgraded.native!.frames[0]).toMatchObject({ video: true, videoVersion: 1 });
+      expect(upgraded.native!.frames[1]!.videoVersion).toBeUndefined();
+      expect((await send("PUT", upgrade, replacement)).status).toBe(200);
+      expect((await send("PUT", upgrade, mp4)).status).toBe(409);
+      expect((await again(0)).status).toBe(409);
+      expect(await (await send("GET", url + "?v=" + next.native!.at)).bytes()).toEqual(replacement);
+      expect(await (await send("GET", p + "/frames/1/video")).bytes()).toEqual(mp4);
     } finally {
       limits.videoBytes = allowed;
     }

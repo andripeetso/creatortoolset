@@ -6,6 +6,8 @@ use figcraft_doc::{
     anim::motion::{self, AudioTrack},
     color::ImagePaint,
 };
+use figcraft_engine::{Session, params};
+use serde_json::json;
 use std::process::Command;
 
 pub const SETTING: &str = "creatorToolset.mp4Audio";
@@ -25,6 +27,41 @@ impl Mode {
             Self::Silent => "silent",
         }
     }
+}
+
+/// Imports default to muted in FigCraft. Once a person edits Mute, remember that intent
+/// on the slide even if the last unmuted clip becomes indistinguishable from an import.
+pub fn remember_mutes(session: &mut Session, since: usize) -> figcraft_engine::Result<()> {
+    let log = &session.journal;
+    if log.len() == since {
+        return Ok(());
+    }
+    // FigCraft periodically drops the oldest entries of its command journal.
+    let recent = log.get(since..).unwrap_or(&log[log.len().saturating_sub(1)..]);
+    let mut frames = Vec::new();
+    for (command, args) in recent {
+        if command != "proto.videoPlayback" || !args["mute"].is_boolean() {
+            continue;
+        }
+        let doc = session.doc()?;
+        for id in params::targets(session, args) {
+            if let Some(frame) = crate::video::slide(doc, id)
+                && doc.node(frame).is_some_and(|node| !node.plugin_data.contains_key(SETTING))
+                && !frames.contains(&frame)
+            {
+                frames.push(frame);
+            }
+        }
+    }
+    for frame in frames {
+        session.execute("node.set", &json!({"id":frame,"props":{"pluginData":{(SETTING):Mode::Prototype.value()}}}))?;
+    }
+    Ok(())
+}
+
+/// The page's Motion tracks also play on slides without keyframes. Muted tracks add no time.
+pub fn tracks(doc: &Document, frame: NodeId) -> impl Iterator<Item = &AudioTrack> {
+    doc.page_of(frame).and_then(|id| doc.node(id)).map_or(&[][..], motion::audio_of).iter().filter(|t| t.volume > 0.0 && t.played_ms() > 0)
 }
 
 /// Inspect the original bytes. A movie that plays on the canvas may have no sound at all.
@@ -53,13 +90,7 @@ pub struct Mix<'a> {
 impl<'a> Mix<'a> {
     pub fn new(doc: &'a Document, frame: NodeId, ms: u32, clips: &[&'a ImagePaint], mut audible: impl FnMut(&str) -> bool) -> Self {
         let mut clips: Vec<_> = clips.iter().copied().filter(|c| audible(&c.image)).collect();
-        let mut tracks: Vec<_> = doc
-            .page_of(frame)
-            .and_then(|id| doc.node(id))
-            .map_or(&[][..], motion::audio_of)
-            .iter()
-            .filter(|t| t.volume > 0.0 && t.start_ms < ms && t.played_ms() > 0)
-            .collect();
+        let mut tracks: Vec<_> = tracks(doc, frame).filter(|t| t.start_ms < ms).collect();
         // A new fill and a saved prototype with every video muted have identical playback flags.
         // Include source audio by default, but keep an existing mix of muted and unmuted clips.
         let mode = match doc.node(frame).and_then(|n| n.plugin_data.get(SETTING)).map(String::as_str) {
@@ -120,21 +151,30 @@ impl<'a> Mix<'a> {
                 && crate::motion::sound::remap(doc, self.frame, clip, ms, &path, &remapped)?
             {
                 mix.args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"]).arg(remapped);
-            } else {
-                if looping {
-                    mix.args(["-stream_loop", "-1"]);
-                }
-                mix.arg("-i").arg(path);
+                inputs.push_str(&format!("[{count}:a:0]"));
+                return Ok(());
             }
+            mix.arg("-i").arg(path);
             if let Some(t) = track {
                 filters.push_str(&format!(
                     "[{count}:a:0]atrim=start={}ms:end={}ms,asetpts=PTS-STARTPTS,volume={},adelay={}:all=1[track{count}];",
                     t.trim_in_ms, t.trim_out_ms, t.volume, t.start_ms
                 ));
-                inputs.push_str(&format!("[track{count}]"));
             } else {
-                inputs.push_str(&format!("[{count}:a:0]"));
+                // Materialize the clip's leading offset and internal gaps before mixing. A loop
+                // repeats a full picture cycle, including any silence after the last audio packet.
+                let (seconds, _) = figcraft_render::images::video_timing(hash, doc.images.get(hash)).ok_or("Could not read the video duration.")?;
+                let cycle = (seconds * 48_000.0).round().max(1.0) as u64;
+                let end = u64::from(ms) * 48;
+                filters.push_str(&format!("[{count}:a:0]aresample=48000:async=1:first_pts=0"));
+                if looping && cycle < end {
+                    filters.push_str(&format!(",apad=whole_len={cycle},atrim=end_sample={cycle},aloop=loop=-1:size={cycle}"));
+                } else {
+                    filters.push_str(&format!(",atrim=end_sample={}", cycle.min(end)));
+                }
+                filters.push_str(&format!("[track{count}];"));
             }
+            inputs.push_str(&format!("[track{count}]"));
             Ok(())
         };
         for clip in &self.clips {
@@ -143,9 +183,9 @@ impl<'a> Mix<'a> {
         for t in &self.tracks {
             add(&t.source, false, Some(t), None)?;
         }
-        // adelay supplies actual silent samples. Rebuild timestamps from the mixed samples so
-        // a delayed first track cannot leave the AAC encoder with a missing or negative start.
-        mix.args(["-filter_complex", &format!("{filters}{inputs}amix=inputs={count},asetpts=N/SR/TB[sound]")]);
+        // A quiet or delayed second voice must not turn down the first. Limit only peaks.
+        let graph = format!("{filters}{inputs}amix=inputs={count}:normalize=0,alimiter=limit=0.95:level=0:latency=1,asetpts=N/SR/TB[sound]");
+        mix.args(["-filter_complex", &graph]);
         if film {
             mix.args(["-map", "0:v:0", "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]);
         }
@@ -176,8 +216,6 @@ pub fn ffmpeg() -> Command {
 mod tests {
     use super::*;
     use crate::video;
-    use figcraft_engine::Session;
-    use serde_json::json;
     use std::path::Path;
 
     #[test]
@@ -259,6 +297,60 @@ mod tests {
         let (bytes, info) = video::mp4(&doc, NodeId(frame), &|_, _| true).unwrap();
         assert_eq!(info["audio"], false);
         assert!(!has_track(&bytes));
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg on PATH"]
+    fn exported_sound_keeps_the_original_offset_and_silence_in_each_loop() {
+        let folder = tempfile::tempdir().unwrap();
+        let clip = folder.path().join("clip.mp4");
+        let movie = folder.path().join("slide.mp4");
+        for offset in ["0", "0.55"] {
+            let made = ffmpeg()
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=10:d=1", "-itsoffset", offset])
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=0.4", "-c:v", "libx264", "-c:a", "aac"])
+                .arg(&clip)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let mut session = Session::new();
+            let frame = session.execute("node.create", &json!({"type":"frame","x":0,"y":0,"width":32,"height":32})).unwrap()["id"].as_u64().unwrap();
+            session.execute("file.import", &json!({"path":clip,"x":0,"y":0})).unwrap();
+            session.execute("node.reparent", &json!({"ids":session.selection(),"parent":frame})).unwrap();
+            session.execute("motion.keyframe", &json!({"ids":[frame],"property":"Opacity","time":0})).unwrap();
+            session.execute("motion.timeline", &json!({"duration":3000,"fps":10})).unwrap();
+            let (bytes, _) = video::mp4(session.doc().unwrap(), NodeId(frame), &|_, _| true).unwrap();
+            std::fs::write(&movie, bytes).unwrap();
+            let pcm = samples(&movie);
+            for start in [0usize, 8000, 16000] {
+                let loud = |at: usize| pcm[start + at..start + at + 1200].iter().any(|&s| s > 500);
+                assert_eq!(loud(800), offset == "0", "first quarter at {start} with offset {offset}");
+                assert_eq!(loud(5200), offset != "0", "last half at {start} with offset {offset}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg on PATH"]
+    fn exported_sound_keeps_narration_level_before_during_and_after_a_quiet_track() {
+        let folder = tempfile::tempdir().unwrap();
+        let wav = folder.path().join("track.wav");
+        let movie = folder.path().join("slide.mp4");
+        std::fs::write(&wav, figcraft_format::audio::test_wav(1000, 8000)).unwrap();
+        let mut session = Session::new();
+        let frame = session.execute("node.create", &json!({"type":"frame","width":32,"height":32})).unwrap()["id"].as_u64().unwrap();
+        let voice = session.execute("motion.audio", &json!({"path":wav})).unwrap()["id"].clone();
+        session.execute("motion.audioUpdate", &json!({"id":voice,"volume":0.25})).unwrap();
+        let quiet = session.execute("motion.audio", &json!({"path":wav,"start":300})).unwrap()["id"].clone();
+        session.execute("motion.audioUpdate", &json!({"id":quiet,"trimOut":300,"volume":0.01})).unwrap();
+        let (bytes, info) = video::mp4(session.doc().unwrap(), NodeId(frame), &|_, _| true).unwrap();
+        assert_eq!(info["ms"], 1000);
+        std::fs::write(&movie, bytes).unwrap();
+        let pcm = samples(&movie);
+        for start in [800, 3200, 6400] {
+            let peak = *pcm[start..start + 800].iter().max().unwrap();
+            assert!((3000..5000).contains(&peak), "voice peak was {peak} at sample {start}");
+        }
     }
 
     #[test]

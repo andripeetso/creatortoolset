@@ -441,6 +441,7 @@ impl Designer {
         self.in_frame.store(true, Ordering::Relaxed);
         let mut output = self.ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx().clone();
+            let before = fig.session.journal.len();
             control::drain(requests, &mut fig.control_queue);
             crate::motion::requests(&mut fig.session, &mut fig.control_queue);
             windows::guard(fig, &ctx, |fig| fig.background_tick(&ctx));
@@ -448,6 +449,9 @@ impl Designer {
             windows::guard(fig, &ctx, |fig| {
                 videos.before_ui(&ctx);
                 fig.ui(ui);
+                if let Err(error) = crate::video_audio::remember_mutes(&mut fig.session, before) {
+                    fig.toast(error.to_string());
+                }
                 videos.show(fig, ui);
                 exports.show(fig, ui);
                 self.motion.show(fig, ui);

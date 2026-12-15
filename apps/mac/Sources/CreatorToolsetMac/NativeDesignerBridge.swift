@@ -169,7 +169,6 @@ final class NativeDesignerBridge {
     private var needsPictures = false
     private var needsRevision = false
     private var savedFrameCount = 0
-    private var uncheckedVideos = Set<Int>()
     private var selection: [Int]?
     private var exportSummary: EditorFrame.DesignerExport?
 
@@ -657,7 +656,6 @@ final class NativeDesignerBridge {
             sourceAt = left == nil ? original : left?.sent?.source
             let frames = (info["native"] as? [String: Any])?["frames"] as? [[String: Any]] ?? []
             savedFrameCount = frames.count
-            uncheckedVideos = AudioExports.unchecked(info["native"] as? [String: Any], in: folder)
             // Old saves may have stale or missing previews, even when the stored frame list looks complete.
             needsRevision = kept != nil && (info["native"] as? [String: Any])?["revision"] == nil
             needsPictures = kept == nil || needsRevision || frames.contains { ($0["w"] as? Int ?? 0) == 0 }
@@ -725,17 +723,7 @@ final class NativeDesignerBridge {
                 }
                 if pages.count > 1 { page = selected }
             }
-            var sendDocument = changed || replacing != nil || needsRevision || (currentPage && page != savedPage)
-            // Published videos are immutable within a revision. An older export may be silent
-            // even though this slide has sound. Check only requested, previously drawn slides.
-            let check = only.map { uncheckedVideos.intersection($0) } ?? uncheckedVideos
-            if currentPage && !sendDocument && !check.isEmpty {
-                let answer = try await rpc("designer.moving", ["document": doc.path, "ids": Array(check), "checkAudio": true], timeout: 120) as? [String: Any]
-                guard generation == gen, activeDoc == doc, Self.modified(doc) == written, !(try await hasEdits(doc)) else { throw SiteError.status(409) }
-                guard let rows = answer?["frames"] as? [[String: Any]] else { throw NativeEditorRPCError.invalidResponse("No frame list") }
-                sendDocument = rows.contains { $0["audio"] as? Bool == true }
-                if !sendDocument { uncheckedVideos.subtract(check) }
-            }
+            let sendDocument = changed || replacing != nil || needsRevision || (currentPage && page != savedPage)
             if changed { needsPictures = true }
             if !sendDocument && !(frames && needsPictures) {
                 await pollOnce(tell: true)
@@ -766,7 +754,6 @@ final class NativeDesignerBridge {
                 native = kept
                 lastSendFailed = false
                 activeAt = at
-                uncheckedVideos = []
                 savedPage = kept["page"] as? Int
                 sentModified = written
                 Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: at), in: doc.deletingLastPathComponent())
@@ -827,36 +814,10 @@ final class NativeDesignerBridge {
 
     // MARK: Videos
 
-    /// A receipt beside this design's working copy. Only MP4s rendered with audio support
-    /// for this exact revision can be reused without checking the slide's audio again.
-    struct AudioExports: Codable {
-        let revision: String
-        var ids: Set<Int>
-
-        private static func read(_ revision: String, in folder: URL) -> AudioExports {
-            if let data = try? Data(contentsOf: folder.appendingPathComponent("mp4-audio.json")),
-               let saved = try? JSONDecoder().decode(Self.self, from: data), saved.revision == revision { return saved }
-            return Self(revision: revision, ids: [])
-        }
-
-        static func unchecked(_ native: [String: Any]?, in folder: URL) -> Set<Int> {
-            guard let revision = native?["revision"] as? String, let frames = native?["frames"] as? [[String: Any]] else { return [] }
-            let drawn = frames.filter { $0["video"] as? Bool == true }.compactMap { $0["id"] as? Int }
-            return Set(drawn).subtracting(read(revision, in: folder).ids)
-        }
-
-        static func record(_ ids: [Int], revision: String, in folder: URL) {
-            guard !ids.isEmpty else { return }
-            var saved = read(revision, in: folder)
-            saved.ids.formUnion(ids)
-            try? JSONEncoder().encode(saved).write(to: folder.appendingPathComponent("mp4-audio.json"), options: .atomic)
-        }
-    }
-
     /// Moves when the page leaves, reloads or opens another design: a video still being drawn is no longer wanted.
     private var videoRun: UInt64 = 0
 
-    /// Which of these frames of the saved working copy move (a video fills a layer, or it has keyframes), and how
+    /// Which of these frames of the saved working copy move (video, animation or narration), and how
     /// many milliseconds each plays.
     private func moving(_ doc: URL, ids: [Int]) async throws -> ([Int: Int], Set<Int>) {
         if ids.isEmpty { return ([:], []) }
@@ -875,9 +836,16 @@ final class NativeDesignerBridge {
         return lengths
     }
 
-    /// The frames of the server's save with no video there yet: the Designer is asked about these alone.
-    nonisolated static func withoutVideo(_ slides: [[String: Any]], only: Set<Int>? = nil) -> [Int] {
-        slides.filter { $0["video"] as? Bool != true }.compactMap { $0["id"] as? Int }.filter { only?.contains($0) ?? true }
+    /// The server keeps the version with each video across computers and working copies.
+    /// Check older videos for missing sound before spending minutes drawing them again.
+    nonisolated static func videoRequests(_ slides: [[String: Any]], only: Set<Int>? = nil) -> (missing: [Int], legacy: [Int]) {
+        var missing: [Int] = [], legacy: [Int] = []
+        for slide in slides {
+            guard let id = slide["id"] as? Int, only?.contains(id) ?? true else { continue }
+            if slide["video"] as? Bool != true { missing.append(id) }
+            else if (slide["videoVersion"] as? Int ?? 0) < 1 { legacy.append(id) }
+        }
+        return (missing, legacy)
     }
 
     /// Each frame that moves, drawn as an MP4 and sent beside its picture, for the save the server has. The Designer
@@ -897,7 +865,14 @@ final class NativeDesignerBridge {
             guard let info = try JSONSerialization.jsonObject(with: bytes) as? [String: Any], let native = info["native"] as? [String: Any],
                   native["at"] as? Double == activeAt, let slides = native["frames"] as? [[String: Any]],
                   let revision = native["revision"] as? String, isValidDesignID(revision), !(try await hasEdits(doc)) else { throw SiteError.status(409) }
-            let ids = Self.withoutVideo(slides, only: only)
+            let requests = Self.videoRequests(slides, only: only)
+            var ids = requests.missing
+            if !requests.legacy.isEmpty {
+                let answer = try await rpc("designer.moving", ["document": doc.path, "ids": requests.legacy, "checkAudio": true], timeout: 120) as? [String: Any]
+                guard let rows = answer?["frames"] as? [[String: Any]] else { throw NativeEditorRPCError.invalidResponse("No frame list") }
+                ids += rows.compactMap { $0["audio"] as? Bool == true ? $0["id"] as? Int : nil }
+                guard generation == gen, videoRun == run, activeDoc == doc, !(try await hasEdits(doc)) else { throw SiteError.status(409) }
+            }
             guard !ids.isEmpty else { return ["ok": true, "videos": 0] }
             // a folder of this save's own: what an earlier export left of another save is never taken for this one
             let folder = doc.deletingLastPathComponent().appendingPathComponent("videos-\(revision)")
@@ -926,16 +901,15 @@ final class NativeDesignerBridge {
                 _ = try? await rpc("designer.video", ["folder": folder.path, "stop": true])
                 throw error
             }
-            var verified: [Int] = []
             for video in drawn {
                 guard let id = video["id"] as? Int, let path = video["path"] as? String,
                       let n = slides.firstIndex(where: { $0["id"] as? Int == id }) else { continue }
                 let mp4 = try await Task.detached { try Data(contentsOf: URL(fileURLWithPath: path)) }.value
-                _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(n)/video?revision=\(revision)", mp4)
-                if video["audio"] is Bool { verified.append(id) }
+                guard generation == gen, videoRun == run, activeDoc == doc, !(try await hasEdits(doc)) else { throw SiteError.status(409) }
+                let version = video["audio"] is Bool ? "&videoVersion=1" : ""
+                _ = try await site.putBytes("/api/designs/\(designId)/native/frames/\(n)/video?revision=\(revision)\(version)", mp4)
             }
             guard generation == gen, run == videoRun, activeDoc == doc, native["at"] as? Double == activeAt else { throw SiteError.status(409) }
-            AudioExports.record(verified, revision: revision, in: doc.deletingLastPathComponent())
             return ["ok": true, "videos": drawn.count]
         } catch SiteError.status(409, _) {
             return ["ok": false, "changed": true, "error": "The design changed. Export again to get the new slides."]
@@ -1020,7 +994,6 @@ final class NativeDesignerBridge {
             isDirty = false
             selection = nil
             needsRevision = native["revision"] == nil
-            uncheckedVideos = AudioExports.unchecked(native, in: folder)
             savedFrameCount = (native["frames"] as? [[String: Any]])?.count ?? 0
             needsPictures = needsRevision || ((native["frames"] as? [[String: Any]]) ?? []).contains { ($0["w"] as? Int ?? 0) == 0 }
             Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: at), in: folder)

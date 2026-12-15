@@ -16,20 +16,6 @@ final class NativeDesignerBridgeTests: XCTestCase {
 
     private let design = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
-    func testCachedVideoNeedsAnAudioCheckUntilRenderedForThisRevision() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        typealias Exports = NativeDesignerBridge.AudioExports
-        var native: [String: Any] = ["revision": "one", "frames": [["id": 2, "video": true], ["id": 3], ["id": 7, "video": true]]]
-        XCTAssertEqual(Exports.unchecked(native, in: folder), [2, 7])
-        Exports.record([2], revision: "one", in: folder)
-        XCTAssertEqual(Exports.unchecked(native, in: folder), [7])
-        Exports.record([7], revision: "one", in: folder)
-        XCTAssertEqual(Exports.unchecked(native, in: folder), [])
-        native["revision"] = "two"
-        XCTAssertEqual(Exports.unchecked(native, in: folder), [2, 7])
-    }
     private let rect = #"{"x":0,"y":48,"width":1200,"height":700,"visible":true,"interactive":true,"holes":[]}"#
 
     func testAnOpenNamesADesignAndItsSlotAndMayCarryTheScriptThatRebuildsIt() {
@@ -292,7 +278,9 @@ final class NativeDesignerBridgeTests: XCTestCase {
         // the picture of the frame that moves says how long it plays, and its video follows for the same save
         XCTAssertTrue(puts.contains { $0.path.contains("/frames/0?revision=") && $0.path.hasSuffix("&ms=200") })
         XCTAssertTrue(puts.contains { $0.path.contains("/frames/1?revision=") && !$0.path.contains("ms=") })
-        let video = try XCTUnwrap(puts.first { $0.path.contains("/frames/0/video?revision=") }?.body)
+        let upload = try XCTUnwrap(puts.first { $0.path.contains("/frames/0/video?revision=") })
+        XCTAssertTrue(upload.path.hasSuffix("&videoVersion=1"), "Even a silent render records audio support")
+        let video = upload.body
         XCTAssertEqual(String(decoding: video.dropFirst(4).prefix(4), as: UTF8.self), "ftyp")
         XCTAssertFalse(puts.contains { $0.path.contains("/frames/1/video") })
         XCTAssertTrue(puts.first?.body.starts(with: [80, 75, 3, 4]) == true)
@@ -869,13 +857,21 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertTrue(fake.requests.contains { $0.method == "PUT" && $0.path.hasSuffix("frames/0?revision=" + revision) })
     }
 
-    func testAFrameThatHasItsVideoIsNotAskedAboutAgain() {
-        let moves = NativeDesignerBridge.lengths([["id": 3, "ms": 4000, "fps": 30], ["id": 5, "ms": 0], ["ms": 900], ["id": 7, "ms": 1200]])
-        XCTAssertEqual(moves, [3: 4000, 7: 1200])
-        let slides: [[String: Any]] = [["id": 2, "w": 100], ["id": 3, "w": 100, "ms": 4000], ["id": 7, "w": 100, "ms": 1200, "video": true], ["w": 100]]
-        XCTAssertEqual(NativeDesignerBridge.withoutVideo(slides), [2, 3])
-        XCTAssertEqual(NativeDesignerBridge.withoutVideo(slides, only: [3, 7]), [3])
-        XCTAssertEqual(NativeDesignerBridge.withoutVideo(slides, only: []), [])
+    func testSelectedLegacyVideosUpgradeOnceEvenAfterReopening() throws {
+        var slides: [[String: Any]] = [
+            ["id": 2, "w": 100], ["id": 3, "ms": 4000], ["id": 7, "video": true], ["id": 9, "video": true], ["w": 100]
+        ]
+        let selected = NativeDesignerBridge.videoRequests(slides, only: [3, 7])
+        XCTAssertEqual(selected.missing, [3])
+        XCTAssertEqual(selected.legacy, [7])
+        XCTAssertEqual(NativeDesignerBridge.videoRequests(slides, only: []).legacy, [])
+        slides[2]["videoVersion"] = 1
+        let data = try JSONSerialization.data(withJSONObject: slides)
+        let reopened = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        let requests = NativeDesignerBridge.videoRequests(reopened)
+        XCTAssertEqual(requests.missing, [2, 3])
+        XCTAssertEqual(requests.legacy, [9])
+        XCTAssertEqual(NativeDesignerBridge.videoRequests(reopened, only: [7]).legacy, [])
     }
 
     func testExportDistinguishesASelectedSectionFromALooseLayerAndNoSelection() {

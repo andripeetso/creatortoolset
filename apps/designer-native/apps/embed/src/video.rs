@@ -68,12 +68,17 @@ pub(super) fn bounds(doc: &Document, id: NodeId) -> Option<geom::Rect> {
 #[derive(Default)]
 struct Contents<'a> {
     animated: bool,
+    narration_ms: u32,
     clips: Vec<&'a ImagePaint>,
 }
 
 impl<'a> Contents<'a> {
     fn of(doc: &'a Document, frame: NodeId) -> Self {
         let mut contents = Self::default();
+        // A page soundtrack belongs to its slides, not loose shapes on the canvas.
+        if doc.node(frame).is_some_and(|n| matches!(n.kind, NodeKind::Frame) && visible(n, true)) {
+            contents.narration_ms = video_audio::tracks(doc, frame).map(|t| t.end_ms()).max().unwrap_or_default();
+        }
         contents.visit(doc, frame, false);
         contents
     }
@@ -104,9 +109,8 @@ fn has_audio(doc: &Document, hash: &str) -> bool {
     doc.images.get(hash).and_then(|data| data.bytes()).is_some_and(|bytes| video_audio::has_track(&bytes))
 }
 
-/// How long `frame` plays, or `None` for a still. A timeline the person
-/// set is the length, at its rate. Else it is the longest video filling one of the frame's layers, once through: a
-/// timeline nobody set is two seconds, and a video with a title fading in over it is not cut to that.
+/// Use the animation timeline or the longest video, extended through the last audible track.
+/// Choosing to export without sound keeps the same pictures and duration.
 fn plan(doc: &Document, frame: NodeId, contents: &Contents<'_>) -> Option<Length> {
     inherited_plan(doc, frame, contents).map(|base| crate::motion::timing(doc, frame, base))
 }
@@ -115,7 +119,7 @@ fn inherited_plan(doc: &Document, frame: NodeId, contents: &Contents<'_>) -> Opt
     let page = doc.page_of(frame)?;
     let animated = contents.animated;
     if let Some(timeline) = doc.timelines.get(&page).filter(|_| animated) {
-        return Some(Length { ms: timeline.duration_ms, fps: timeline.fps });
+        return Some(Length { ms: timeline.duration_ms.max(contents.narration_ms), fps: timeline.fps });
     }
     let longest = contents
         .clips
@@ -123,15 +127,17 @@ fn inherited_plan(doc: &Document, frame: NodeId, contents: &Contents<'_>) -> Opt
         .filter_map(|image| figcraft_render::images::video_timing(&image.image, doc.images.get(&image.image)))
         .max_by(|a, b| a.0.total_cmp(&b.0));
     let Some((secs, per_frame)) = longest else {
-        let timeline = motion::TimelineSettings::default();
-        return animated.then_some(Length { ms: timeline.duration_ms, fps: timeline.fps });
+        let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
+        let ms = if animated { timeline.duration_ms.max(contents.narration_ms) } else { contents.narration_ms };
+        return (ms > 0).then_some(Length { ms, fps: timeline.fps });
     };
     let mut fps = (1.0 / per_frame).round().clamp(1.0, 240.0) as u32;
     // a phone's 60 a second is twice the pictures to draw, for a video no feed plays smoother than 30
     while fps > 30 {
         fps /= 2;
     }
-    Some(Length { ms: (secs * 1000.0).round().max(1.0) as u32, fps })
+    let ms = (secs * 1000.0).round().max(1.0) as u32;
+    Some(Length { ms: ms.max(contents.narration_ms), fps })
 }
 
 /// How long `frame` plays; `None` for a still.
@@ -169,7 +175,7 @@ impl ExportSummary {
                 if ds.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Frame)) {
                     self.frames.insert(id);
                     let contents = Contents::of(&ds.doc, id);
-                    if contents.animated || !contents.clips.is_empty() {
+                    if contents.animated || !contents.clips.is_empty() || contents.narration_ms > 0 {
                         self.moving.insert(id);
                     }
                 }
@@ -220,15 +226,27 @@ impl ExportSummary {
 /// Only copy the document when a layer needs that change, once for the entire render.
 fn for_export(doc: &Document, frame: NodeId) -> Cow<'_, Document> {
     let mut copy = Cow::Borrowed(doc);
+    // A narration tail holds the video's last picture. A longer animation can still
+    // intentionally loop a video. Apply the same playback flags to the mixer below.
+    let narration = video_audio::tracks(doc, frame).map(|t| t.end_ms()).max().unwrap_or_default();
+    let hold = |image: &ImagePaint| {
+        narration > 0
+            && image.video.looping
+            && figcraft_render::images::video_timing(&image.image, doc.images.get(&image.image))
+                .is_some_and(|(seconds, _)| seconds * 1000.0 < f64::from(narration))
+    };
     for id in doc.subtree(frame) {
         let Some(node) = doc.node(id) else { continue };
-        if !node.fills.iter().chain(&node.strokes).any(|p| matches!(&p.kind, PaintKind::Image(i) if !i.video.autoplay)) {
+        if !node.fills.iter().chain(&node.strokes).any(|p| matches!(&p.kind, PaintKind::Image(i) if !i.video.autoplay || hold(i))) {
             continue;
         }
         if let Ok(node) = copy.to_mut().get_mut(id) {
             for paint in node.fills.iter_mut().chain(&mut node.strokes) {
                 if let PaintKind::Image(image) = &mut paint.kind {
                     image.video.autoplay = true;
+                    if hold(image) {
+                        image.video.looping = false;
+                    }
                 }
             }
         }
@@ -277,10 +295,10 @@ pub fn preview_audio(doc: &Document, frame: NodeId, ms: u32) -> Result<Vec<u8>, 
 /// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height, audio}`. `progress` hears
 /// (pictures drawn, pictures in all) after each one, and stops the work by answering `false`.
 pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Value), String> {
-    let contents = Contents::of(doc, frame);
-    let Length { ms, fps } = plan(doc, frame, &contents).ok_or("nothing in this frame moves")?;
     let source = doc;
     let doc = for_export(doc, frame);
+    let contents = Contents::of(&doc, frame);
+    let Length { ms, fps } = plan(&doc, frame, &contents).ok_or("nothing in this frame moves")?;
     let count = ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).max(1);
     let mut video: Option<Mp4Encoder> = None;
     for i in 0..count {
@@ -829,6 +847,74 @@ mod tests {
         assert!(audio(&session));
         session.execute("node.set", &json!({"id":video, "props":{"opacity":0}})).unwrap();
         assert!(!audio(&session));
+    }
+
+    #[test]
+    fn muting_the_last_voice_persists_across_save_and_reopen() {
+        let (mut session, video, other) = design();
+        let frame = figcraft_doc::NodeId(session.execute("node.create", &json!({"type":"frame","width":160,"height":32})).unwrap()["id"].as_u64().unwrap());
+        let fills = session.doc().unwrap().node(video).unwrap().fills.clone();
+        session.doc_mut().unwrap().get_mut(other).unwrap().fills = fills;
+        session.execute("node.reparent", &json!({"ids":[video,other],"parent":frame})).unwrap();
+        let status = |doc: &figcraft_doc::Document| super::Mix::new(doc, frame, 300, &super::Contents::of(doc, frame).clips, |_| true).status;
+        let change = |s: &mut Session, params| {
+            let before = s.journal.len();
+            s.execute("proto.videoPlayback", &params).unwrap();
+            super::video_audio::remember_mutes(s, before).unwrap();
+        };
+        change(&mut session, json!({"ids":[video], "loop":false}));
+        assert!(status(session.doc().unwrap()).included, "changing Loop does not adopt default mutes");
+        session.execute("proto.videoPlayback", &json!({"ids":[video], "mute":false})).unwrap();
+        assert_eq!(status(session.doc().unwrap()).mode, super::video_audio::Mode::Prototype);
+        change(&mut session, json!({"ids":[video], "mute":true}));
+        assert!(!status(session.doc().unwrap()).included);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("mixed.figcraft");
+        session.execute("file.save", &json!({"path":path})).unwrap();
+        let (reopened, _) = super::load(&path.to_string_lossy()).unwrap();
+        assert!(!status(&reopened).included);
+        session.execute("node.set", &json!({"id":frame, "props":{"pluginData":{(super::video_audio::SETTING):"all"}}})).unwrap();
+        change(&mut session, json!({"ids":[video], "mute":false}));
+        change(&mut session, json!({"ids":[video], "mute":true}));
+        assert!(status(session.doc().unwrap()).included, "a saved export choice wins");
+    }
+
+    #[test]
+    fn narration_makes_a_still_exportable_without_keyframes() {
+        let (mut session, _, loose) = design();
+        let frame = figcraft_doc::NodeId(session.execute("node.create", &json!({"type":"frame","width":32,"height":32})).unwrap()["id"].as_u64().unwrap());
+        let folder = tempfile::tempdir().unwrap();
+        let wav = folder.path().join("voice.wav");
+        std::fs::write(&wav, figcraft_format::audio::test_wav(1000, 8000)).unwrap();
+        let track = session.execute("motion.audio", &json!({"path":wav, "start":300})).unwrap()["id"].clone();
+        session.ds_mut().unwrap().path = Some("slides.figcraft".into());
+        let mut summary = super::ExportSummary::default();
+        assert_eq!(summary.for_design(session.ds().unwrap()).unwrap()["videos"], 1);
+        assert_eq!(length(session.doc().unwrap(), frame).unwrap().ms, 1300);
+        assert_eq!(length(session.doc().unwrap(), loose), None);
+        session.execute("motion.audioUpdate", &json!({"id":track,"trimIn":200,"trimOut":600})).unwrap();
+        assert_eq!(length(session.doc().unwrap(), frame).unwrap().ms, 700);
+        session.execute("motion.audioUpdate", &json!({"id":track,"volume":0})).unwrap();
+        assert_eq!(length(session.doc().unwrap(), frame), None);
+        assert_eq!(summary.for_design(session.ds().unwrap()).unwrap()["videos"], 0);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg on PATH"]
+    fn exported_sound_outlasts_the_video_on_its_last_picture() {
+        let (mut session, video, _) = design();
+        let frame =
+            figcraft_doc::NodeId(session.execute("node.create", &json!({"type":"frame","x":0,"y":0,"width":32,"height":32})).unwrap()["id"].as_u64().unwrap());
+        session.execute("node.reparent", &json!({"ids":[video],"parent":frame})).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let wav = folder.path().join("voice.wav");
+        std::fs::write(&wav, figcraft_format::audio::test_wav(1000, 8000)).unwrap();
+        session.execute("motion.audio", &json!({"path":wav})).unwrap();
+        let (bytes, info) = mp4(session.doc().unwrap(), frame, &|_, _| true).unwrap();
+        assert_eq!(info["ms"], 1000);
+        assert_eq!(info["audio"], true);
+        let seen = greys(bytes, 0.1, 10);
+        assert!(seen[0] < 60 && seen[1] > 180 && seen[2..].iter().all(|v| v.abs_diff(120) < 24), "{seen:?}");
     }
 
     #[test]

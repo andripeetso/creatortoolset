@@ -2058,7 +2058,8 @@ const nativeDir = (d: Design) => path.join(picturesOf(d.owner, d.id), "native", 
 const nativeDoc = (d: Design) => path.join(nativeDir(d), "document.figcraft");
 const nativeNodes = (d: Design) => path.join(nativeDir(d), "nodes.json");
 const nativeFrame = (d: Design, n: number) => path.join(nativeDir(d), `frame-${n}.png`);
-const nativeVideo = (d: Design, n: number) => path.join(nativeDir(d), `frame-${n}.mp4`);
+const nativeVideo = (d: Design, n: number) =>
+  path.join(nativeDir(d), `frame-${n}${d.native?.frames[n]?.videoVersion === 1 ? "-v1" : ""}.mp4`);
 
 async function whole(file: string, bytes: Buffer | string): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
@@ -2198,19 +2199,25 @@ designsApp.put("/:id/native/frames/:n/video", (c) =>
       if (!d.native?.revision || c.req.query("revision") !== d.native.revision) throw new Changed(d);
       const frame = d.native.frames[n];
       if (!Number.isInteger(n) || !frame) throw new DesignError("Choose a frame in this design");
-      if (frame.video) {
+      // Only an audio-aware render may replace a legacy MP4. Once published, that version is immutable too.
+      const upgrade = c.req.query("videoVersion") === "1" && !frame.videoVersion;
+      if (frame.video && !upgrade) {
         if (!(await readFile(nativeVideo(d, n))).equals(bytes)) throw new Changed(d);
         return d;
       }
       // with what its other frames keep: one design holds so much video and no more, however many frames it has
-      const kept = await Promise.all(d.native.frames.map((f, i) => (f.video ? stat(nativeVideo(d, i)).then((file) => file.size, () => 0) : 0)));
+      const kept = await Promise.all(d.native.frames.map((f, i) => (i !== n && f.video ? stat(nativeVideo(d, i)).then((file) => file.size, () => 0) : 0)));
       if (kept.reduce((sum, size) => sum + size, bytes.length) > DESIGN_LIMITS.videoBytes) {
         throw new DesignError(`A design's videos can be up to ${DESIGN_LIMITS.videoBytes / 1_000_000} MB together`);
       }
-      await whole(nativeVideo(d, n), bytes);
       const frames = d.native.frames.slice();
-      frames[n] = { ...frame, ms, video: true };
-      return save({ ...d, native: { ...d.native, frames }, updatedAt: stamp(d) });
+      frames[n] = { ...frame, ms, video: true, ...(upgrade ? { videoVersion: 1 as const } : {}) };
+      const next = { ...d, native: { ...d.native, frames }, updatedAt: stamp(d) };
+      // Publish the new path only after the file is complete. A failed save leaves the old video readable.
+      await whole(nativeVideo(next, n), bytes);
+      const saved = await save(next);
+      if (frame.video) await rm(nativeVideo(d, n), { force: true }).catch(() => {});
+      return saved;
     });
   }),
 );
