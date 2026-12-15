@@ -66,10 +66,10 @@ const DESIGNER_VIDEO = `Video: a video fills a layer as a picture does, so a fra
  */
 const DESIGNER_HOW = `This design is a document of the Designer, the design tool in the Creator Toolset Mac app. You change it yourself with the Designer's own engine: ct-designer, in the shell of the computer you run on (the Mac app puts it on your PATH; "command not found" means the Mac app there is older than the Designer: say that updating the app brings it, and stop).
 1. Get the document: run document.run in your working folder. Each download prints a new file path. Use that path as <file>.
-2. Read it: \`ct-designer info <file>\` lists its pages and top-level objects with their ids. Use designer.frames for the individual slides. Each section field identifies the containing Section by ID and name. When extending a row, put new slides in that Section with node.reparent and fit it with object.resizeToFit. Preview individual slides with the frame export below and look at them with your file-reading tool.
+2. Read it: \`ct-designer info <file>\` lists its pages and top-level objects with their ids. Work on designer.page when given, even if the file opens on another page. Use designer.frames for the individual slides. Each section field identifies the containing Section by ID and name. Preview individual slides with the frame export below and look at them with your file-reading tool.
 3. Change it: \`ct-designer run script.json --in <file> --out <file> --in-place\` runs a JSON array of steps, each {"command", "params", "as"?}; {"$ref": "<an earlier step's as>"} in a later step's params is the id that step made, so one script builds a whole frame. Every menu item and tool of the Designer is a command: \`ct-designer commands | grep -i <word>\` finds them with their parameters (node.create, node.set, node.get, image.place for a picture file, frame.create, and the text., layout., effect., component. and style. families). Nothing is out of reach: auto layout, components and variants, masks, gradients, effects, vector shapes, styles and variables.
-4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. For system fonts export normally. ${NATIVE_VIEWING}
-5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below). Include workshop_version when given, then run the command it answers with.
+4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. ${NATIVE_VIEWING}
+5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the updated Section and slide order) and based_on (designer.saved_at below). Include workshop_version when given, then run the command it answers with.
 A carousel is frames of one size side by side on one page (1080 × 1350 for Instagram), in their reading order from the left.
 A frame can hold video too, behind its words or in a box, and be handed in as one: design_get with video: true says how.`;
 
@@ -142,7 +142,7 @@ export const designTools: ToolModule = {
     {
       name: "design_file",
       description:
-        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, one full PNG path per slide in canvas order, including slides inside Sections. Keep the named Sections in the document and omit their backgrounds from the exports; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. Image layers named [Generated] or [Source] followed by a credit carry those notes into design_get. videos, when frames move: one entry for each frame in the same order, the full path of that frame's MP4 (ct-designer video) or \"\" for a still. It answers with one command to run in your shell.",
+        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, one full PNG path per slide in reading order (Sections top to bottom, slides left to right). Keep the named Sections in the document and omit their backgrounds from the exports; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. Image layers named [Generated] or [Source] followed by a credit carry those notes into design_get. videos, when frames move: one entry for each frame in the same order, the full path of that frame's MP4 (ct-designer video) or \"\" for a still. It answers with one command to run in your shell.",
       inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, videos: { type: "array", items: str }, based_on: { type: "number" }, workshop_version: str }, required: ["path", "frames"] },
     },
     {
@@ -199,6 +199,7 @@ export const designTools: ToolModule = {
           link: `${ctx.origin}/design/${kept.id}`,
           designer: {
             saved_at: kept.native.at,
+            page: kept.native.page,
             saved: when(kept.native.at),
             frames: kept.native.frames.map((f, n) => ({ n: n + 1, id: f.id, name: f.name, w: f.w, h: f.h, ...(f.section ? { section: f.section } : {}), ...(f.pictureSources ? { picture_sources: f.pictureSources } : {}) })),
             document: { run: download, good_for: "one hour" },
@@ -242,7 +243,7 @@ export const designTools: ToolModule = {
     design_file: async (a, ctx) => {
       const full = (p: unknown): p is string => typeof p === "string" && path.isAbsolute(p) && !/[\r\n\0]/.test(p);
       if (!full(a.path)) throw new ToolError("Give the document's full path on the computer you run on, such as /Users/you/designs/carousel.figcraft.");
-      if (!Array.isArray(a.frames) || !a.frames.every(full)) throw new ToolError("Give frames as the PNG paths of every slide from left to right. Use [] for an empty canvas.");
+      if (!Array.isArray(a.frames) || !a.frames.every(full)) throw new ToolError("Give frames as the PNG paths of every slide in reading order. Use [] for an empty canvas.");
       const frames = a.frames as string[];
       const videos = a.videos === undefined ? [] : a.videos;
       if (!Array.isArray(videos) || (videos.length > 0 && videos.length !== frames.length) || !videos.every((v) => v === "" || full(v))) {
@@ -261,7 +262,7 @@ export const designTools: ToolModule = {
       const to = { user: ctx.user.username, design: d.id, revision: randomUUID(), count: frames.length, turn: ctx.turn };
       const put = (file: string, link: string) => `curl -sS --fail-with-body -X POST -H 'Content-Type: application/octet-stream' --data-binary @${shellQuoted(file)} '${ctx.origin}/api/upload/picture/${link}'`;
       const run = [
-        put(a.path, pictureLink({ ...to, name: current ? name : d.name, native: "doc", create: !current, workspace,
+        put(a.path, pictureLink({ ...to, name: current ? name : d.name, native: "doc", create: !current, workspace, page: current?.native?.page,
           workshopVersion: linked ? String(a.workshop_version) : undefined,
           since: current?.native ? Number(a.based_on) : 0, source: current && !current.native ? Number(a.based_on) : undefined })),
         ...frames.map((f, n) => put(f, pictureLink({ ...to, name: "", native: n }))),

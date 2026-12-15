@@ -41,23 +41,35 @@ export async function designerDocument(bytes: Buffer, page?: number) {
   }
   // A section organizes slides, including nested sections. Stop at each slide so
   // frames used as artwork inside a slide never become extra exports.
-  const slides: { id: number; name?: string; x: number; y: number; section?: { id: number; name: string } }[] = [];
-  const containers = [{ id: current, x: 0, y: 0 }];
+  type Position = { id: number; x: number; y: number };
+  type Section = DesignNative["frames"][number]["section"];
+  const slides: (Position & { name?: string; section?: Section; row?: Position })[] = [];
+  const containers: (Position & { ancestors?: number[] })[] = [{ id: current, x: 0, y: 0 }];
   const visited = new Set<number>();
   for (const parent of containers) {
     if (visited.has(parent.id)) throw Error("Repeated section");
     visited.add(parent.id);
     const container = doc.nodes[parent.id]!;
-    const section = container.type === "section" ? { id: parent.id, name: container.name || "Section" } : undefined;
+    const section = container.type === "section" ? { id: parent.id, name: container.name || "Section", ancestors: parent.ancestors } : undefined;
     for (const id of container.children ?? []) {
       const node = doc.nodes[id]!;
       const x = parent.x + (node.transform?.[4] ?? 0);
       const y = parent.y + (node.transform?.[5] ?? 0);
-      if (node.type === "section") containers.push({ id, x, y });
-      if (node.type === "frame") slides.push({ id, name: node.name, x, y, section });
+      if (node.type === "section") containers.push({ id, x, y, ancestors: section ? [...(parent.ancestors ?? []), parent.id] : undefined });
+      if (node.type === "frame") slides.push({ id, name: node.name, x, y, section, row: section ? parent : undefined });
     }
   }
-  const frames = slides.sort((a, b) => a.x - b.x || a.y - b.y)
+  // Each Section is one row. Use its origin for every slide so adjacent versions
+  // never interleave. Preserve the original x-first order on unsectioned pages.
+  const byRow = slides.some((slide) => slide.row);
+  const frames = slides.sort((a, b) => {
+    if (byRow) {
+      const left = a.row ?? a, right = b.row ?? b;
+      const order = left.y - right.y || left.x - right.x || left.id - right.id;
+      if (order) return order;
+    }
+    return a.x - b.x || a.y - b.y;
+  })
     .map(({ id, name, section }, i) => {
       // Credits in layer names survive document downloads, layer moves and hand edits.
       // A file without these annotations has unknown provenance.

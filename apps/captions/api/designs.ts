@@ -1468,7 +1468,7 @@ export async function designerNote(user: SessionUser, workspace: string | undefi
   return inTurn(`design:${id}`, async () => {
     const d = await read(user.username, id);
     if (!d || (d.project && d.project !== workspace)) return;
-    return editNote(d, await editHistory(editsOf(d), d.updatedAt, since), since);
+    return { note: editNote(d, await editHistory(editsOf(d), d.updatedAt, since), since), through: d.updatedAt, id };
   });
 }
 
@@ -2075,7 +2075,7 @@ designsApp.put("/:id/native", (c) =>
     const revision = query.revision ?? randomUUID();
     if (!UUID.test(revision)) throw new DesignError("Invalid save");
     if (query.frames !== undefined && Number(query.frames) !== frames.length)
-      throw new DesignError(`The document has ${frames.length} frames. Send one PNG for each frame in left-to-right order.`);
+      throw new DesignError(`The document has ${frames.length} frames. Send one PNG for each frame in reading order.`);
     const user = c.get("user");
     const id = c.req.param("id");
     if (!UUID.test(id)) throw new DesignError("Invalid design");

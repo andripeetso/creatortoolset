@@ -52,10 +52,11 @@ async function downloadFrames(d: Design, only?: Set<number>, canRender = false):
   if (canRender && frames.some(({ frame }) => frame.ms && !frame.video)) throw new Error("A video could not be drawn. Try exporting again.");
   const early = only && !framesReady(d.native) ? "&selected=1" : "";
   const files: { name: string; data: Uint8Array }[] = [];
+  const digits = Math.max(2, String(frames.length).length);
   for (const { n, frame } of frames) {
     const r = await fetch(frame.video ? videoUrl(d, n) : frameUrl(d, n) + early);
     if (!r.ok) throw new Error(`Frame ${n + 1} has no ${frame.video ? "video" : "picture"} yet`);
-    files.push({ name: `${fileName(d.name)}-${String(n + 1).padStart(2, "0")}.${frame.video ? "mp4" : "png"}`, data: new Uint8Array(await r.arrayBuffer()) });
+    files.push({ name: `${fileName(d.name)}-${String(files.length + 1).padStart(digits, "0")}.${frame.video ? "mp4" : "png"}`, data: new Uint8Array(await r.arrayBuffer()) });
   }
   if (!files.length) throw new Error("This design has no frames to export");
   if (files.length === 1) downloadBlob(files[0]!.name, new Blob([files[0]!.data as BlobPart], { type: frames[0]!.frame.video ? "video/mp4" : "image/png" }));
@@ -69,10 +70,15 @@ function exportLabel(frames: number, videos = 0): string {
   if (!videos) return `Export ${some(frames, "PNG")}`;
   return videos >= frames ? `Export ${some(frames, "MP4")}` : `Export ${some(frames - videos, "PNG")} and ${some(videos, "MP4")}`;
 }
-/** Keep the original slide numbers, even when a marquee picked loose canvas artwork too. */
+/** Older Mac apps send the actual layer IDs. A Section includes its nested Sections. */
 function pickedFrames(native: DesignNative | undefined, selection: number[]) {
   const ids = new Set(selection);
-  return native?.frames.filter((f) => f.id !== undefined && ids.has(f.id)) ?? [];
+  return native?.frames.filter((f) => f.id !== undefined && (ids.has(f.id) ||
+    (f.section && (ids.has(f.section.id) || f.section.ancestors?.some((id) => ids.has(id)))))) ?? [];
+}
+
+function pickedText(ids: number[], saved: boolean) {
+  return `Picked: ${ids.length ? "Designer node IDs " + ids.join(", ") : "No Designer layers selected"}. ${saved ? "Saved" : "Local changes are not on the server yet."}`;
 }
 
 /**
@@ -284,7 +290,7 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
         queuedName.current = null;
         await saveName(name, key);
       }
-      return { at: r.at ?? knownAt.current, selected: r.selected };
+      return { ...r, at: r.at ?? knownAt.current };
     } finally {
       settled(key);
     }
@@ -408,8 +414,9 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
     if (phase !== "open") return;
     return designerForChat(first.id, async () => {
       // The bridge queues this request behind a save that was already in flight.
-      if (saving.current) return (await saveNativeForChat(scope.current, selectionExport)).ok;
-      return !!(await save("message"));
+      const result = saving.current ? await saveNativeForChat(scope.current, selectionExport) : await save("message");
+      if (!result?.ok) return { ok: false };
+      return { ok: !result.dirty, picked: result.picked && pickedText(result.picked, !result.dirty) };
     });
   }, [first.id, phase, save, selectionExport]);
 
@@ -484,11 +491,16 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
     } else void saveName(name, scope.current);
   };
 
-  // Older Mac apps report raw node IDs. Match only frames, ignoring loose canvas artwork.
+  // Legacy counts exclude every frame inside a Section, even with nothing selected.
   const selected = selectionExport ? liveExport?.selected : selection.length ? selection : undefined;
-  const fallback = selected && !selectionExport ? pickedFrames(design.native, selected) : undefined;
+  let fallback: DesignNative["frames"] | undefined;
+  if (!selectionExport) {
+    if (selected) fallback = pickedFrames(design.native, selected);
+    else if (design.native?.frames.some((f) => f.section)) fallback = design.native.frames;
+  }
   const frames = fallback?.length ?? selected?.length ?? liveExport?.frames ?? design.native?.frames.length ?? design.pages.filter((p) => !p.loose).length;
-  const videos = (selected ? liveExport?.selectedVideos : liveExport?.videos)
+  const liveVideos = selected ? liveExport?.selectedVideos : liveExport?.videos;
+  const videos = (fallback ? undefined : liveVideos)
     ?? (fallback ?? design.native?.frames ?? []).filter((f) => f.video || (canRender && f.ms)).length;
 
   const exportFrames = async () => {
@@ -560,7 +572,7 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
         </Button>
       </AppBar>
       <h3 className="sr-only" data-picked>
-        Picked: {selection.length ? "Designer node IDs " + selection.join(", ") : "No Designer layers selected"}. {saved === "saved" ? "Saved" : "Local changes are not on the server yet."}
+        {pickedText(selection, saved === "saved")}
       </h3>
       {other && phase === "open" && (
         <div className="flex items-center gap-3 border-b bg-background px-4 py-2 text-xs">

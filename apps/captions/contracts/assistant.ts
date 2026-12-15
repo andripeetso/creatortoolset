@@ -78,6 +78,8 @@ export interface AssistantMessage {
   text: string;
   inline?: InlineAttachment[];
   at: number;
+  /** Last Designer revision included with this question. A retry keeps the original message time. */
+  designRead?: { id: string; through: number };
   /** Input delivered to an existing reply, kept in history under its own user message. */
   steerOf?: string;
   canSteer?: boolean;

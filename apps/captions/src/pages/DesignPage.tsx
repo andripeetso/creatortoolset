@@ -487,7 +487,7 @@ function DesignPage({ initial, recheck, focus, onDone }: { initial: Design; rech
     return designerForChat(id, async () => {
       if (unsaved.current) send(unsaved.current);
       await saving.current;
-      return !unsaved.current;
+      return { ok: !unsaved.current };
     });
   }, [id, locked, send]);
   // Leaving sends what that moment had not sent yet. Another page of the app: a save after the ones under way (the

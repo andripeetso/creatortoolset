@@ -323,7 +323,13 @@ final class NativeDesignerBridge {
             guard let expected, expected > 0 else { return ["ok": false, "changed": true, "error": "Check the other version first."] }
             return await saveNow(frames: frames, replacing: (at: expected, source: nil))
         case .saveMessage:
-            return await saveNow(frames: false, forceSend: true)
+            // The final poll in saveNow reads the actual layers, including a whole
+            // Section or a text layer. The page may still be showing its previous poll.
+            var result = await saveNow(frames: false, currentPage: true, only: [], forceSend: true)
+            guard scope == activeScope else { return invalid }
+            result["picked"] = selection ?? []
+            result["dirty"] = isDirty
+            return result
         case .export:
             // The last painted selection at click time can be newer than the page's last poll.
             guard let scope, let summary = view?.designerExport, summary.path == activeDoc?.path else { return invalid }
@@ -1038,7 +1044,11 @@ final class NativeDesignerBridge {
     func pollOnce(tell: Bool = false) async {
         guard let designId = activeDesignId, let doc = activeDoc else { return }
         guard let docs = try? await run("doc.list", [:], timeout: 5) as? [[String: Any]] else {
-            if tell { emit(["type": "dirty", "designId": designId, "dirty": true]) }
+            if tell, activeDesignId == designId, activeDoc == doc {
+                selection = nil
+                isDirty = true
+                emit(["type": "dirty", "designId": designId, "dirty": true])
+            }
             return
         }
         let own = Self.entry(of: doc, in: docs)

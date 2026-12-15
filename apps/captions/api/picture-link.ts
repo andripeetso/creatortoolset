@@ -37,6 +37,7 @@ export type PictureTo = {
   /** with a frame's place in `native`: not its drawn picture but its video, an MP4 (PUT) */
   video?: true;
   count?: number;
+  page?: number;
   revision?: string;
   source?: number;
   workshopVersion?: string;
@@ -111,6 +112,7 @@ export function pictureLinkApp(call: Call) {
       query.set("revision", to.revision);
       if (to.native === "doc") {
         query.set("frames", String(to.count));
+        if (to.page !== undefined) query.set("page", String(to.page));
         query.set("since", String(to.since));
         if (to.create) query.set("create", "1");
         if (to.name) query.set("name", to.name);

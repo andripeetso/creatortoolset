@@ -51,7 +51,7 @@ const onScreen = (el: Element): boolean => {
   return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
 };
 
-export function pageContext(): AssistantContext {
+export function pageContext(designerPicked?: string): AssistantContext {
   const crumbEl = document.querySelector("[data-page-title]");
   const dialogEl = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter((d) => !d.closest(DOCK)).at(-1);
   let dialog: string | undefined;
@@ -61,7 +61,7 @@ export function pageContext(): AssistantContext {
     dialog = (titleEl ? textOf(titleEl) : dialogEl.getAttribute("aria-label")) || undefined;
   }
   const headings = [...document.querySelectorAll("h1,h2,h3")]
-    .filter((h) => !h.closest(DOCK) && !h.closest("[data-page-title]") && onScreen(h))
+    .filter((h) => !(designerPicked && h.hasAttribute("data-picked")) && !h.closest(DOCK) && !h.closest("[data-page-title]") && onScreen(h))
     .map(textOf)
     .filter(Boolean)
     .slice(0, 30);
@@ -70,6 +70,7 @@ export function pageContext(): AssistantContext {
   if (notes !== null) headings.unshift(`Feedback list: ${notes} timecoded comment${notes === 1 ? "" : "s"} on this Review video (get_review reads them)`);
   const note = usePageNote.getState().note;
   if (note) headings.unshift(note);
+  if (designerPicked) headings.unshift(designerPicked);
   // only chats (chat mode with the page not drawn): nothing of the page is what the person is looking at
   const visible = document.documentElement.dataset.chatMode === "full" ? "Only the chats are on screen: this page is not shown." : describePage({ crumb: crumbEl ? textOf(crumbEl) : undefined, dialog, headings });
   return { path: location.pathname + location.search, title: document.title, ...(visible ? { visible } : {}), ...(thisMacBridge() ? { mac: true } : {}), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, client: clientId };

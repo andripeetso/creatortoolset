@@ -7,6 +7,8 @@ import type { Design } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
 import { getDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
+import { indexZip } from "@contracts/zip-index";
+import { pageContext } from "@/lib/page-context";
 import { saveDesignerBeforeMessage } from "@/lib/native-designer";
 import { ShareThemeProvider } from "@/components/ShareTheme";
 import { SHARE_THEME_KEY } from "@/lib/share-theme";
@@ -473,11 +475,19 @@ describe("where a design opens", () => {
   });
 
   it("sends unsaved changes before chat without waiting for a dirty event or drawing previews", async () => {
-    macApp(true, true, (m) => m === "native-designer:status" ? { selectionExport: true } : undefined);
+    macApp(true, true, (m) => m === "native-designer:status" ? { selectionExport: true }
+      : m === "native-designer:save-message" ? { ok: true, picked: [42], dirty: false } : undefined);
     await show(kept);
+    await says({ type: "selection", designId: kept.id, scope: scoped[0]!.scope, ids: [3] });
     await saveDesignerBeforeMessage("/design/another");
     expect(asks).not.toContain("native-designer:save-message");
-    expect(await saveDesignerBeforeMessage("/design/" + kept.id + "?focus=3")).toBe(true);
+    await act(async () => {
+      const snapshot = await saveDesignerBeforeMessage("/design/" + kept.id + "?focus=3");
+      expect(snapshot.ok).toBe(true);
+      const visible = pageContext(snapshot.picked).visible;
+      expect(visible).toContain("Designer node IDs 42. Saved");
+      expect(visible).not.toContain("Designer node IDs 3");
+    });
     expect(asks.at(-1)).toBe("native-designer:save-message");
     expect(asks).not.toContain("native-designer:save");
   });
@@ -503,6 +513,10 @@ describe("where a design opens", () => {
         `/api/designs/${mixed.id}/native/frames/2/video?v=1700`,
       ]);
       expect(downloadBlob).toHaveBeenCalledWith("Tiny-Acrobatics-carousel.zip", expect.anything());
+      const zip = vi.mocked(downloadBlob).mock.calls.at(-1)![1];
+      expect([...indexZip(new Uint8Array(await zip.arrayBuffer())).keys()]).toEqual([
+        "Tiny-Acrobatics-carousel-01.png", "Tiny-Acrobatics-carousel-02.mp4",
+      ]);
       expect(asks).not.toContain("native-designer:videos");
       await says({ ...summary, selected: [], selectedVideos: 0 });
       await press("Select a frame");
@@ -512,7 +526,31 @@ describe("where a design opens", () => {
       selected = [12];
       await press("Export 1 PNG and 2 MP4s");
       expect(get).toHaveBeenCalledTimes(3);
-      expect(downloadBlob).toHaveBeenLastCalledWith("Tiny-Acrobatics-carousel-03.mp4", expect.anything());
+      expect(downloadBlob).toHaveBeenLastCalledWith("Tiny-Acrobatics-carousel-01.mp4", expect.anything());
+    } finally { get.mockRestore(); }
+  });
+
+  it("uses saved Sections when an older Mac counts zero frames or picks the Section itself", async () => {
+    macApp(true, true, (m) => m === "native-designer:status" ? { videos: true } : undefined);
+    const split = { ...kept, native: { ...kept.native!, frames: [
+      { id: 2, name: "First", section: { id: 4, name: "A" }, w: 30, h: 40 },
+      { id: 5, name: "Second", section: { id: 7, name: "B" }, w: 30, h: 40, video: true as const },
+      { id: 6, name: "Third", section: { id: 8, name: "Inner", ancestors: [7] }, w: 30, h: 40 },
+    ] } };
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));
+    try {
+      await show(split);
+      const scope = scoped[0]!.scope;
+      await says({ type: "export", designId: split.id, scope, frames: 0, videos: 0 });
+      await press("Export 2 PNGs and 1 MP4");
+      expect(get).toHaveBeenCalledTimes(3);
+      get.mockClear();
+      await says({ type: "selection", designId: split.id, scope, ids: [7] });
+      await press("Export 1 PNG and 1 MP4");
+      expect(get.mock.calls.map(([url]) => url)).toEqual([
+        `/api/designs/${split.id}/native/frames/1/video?v=1700`,
+        `/api/designs/${split.id}/native/frames/2?v=1700`,
+      ]);
     } finally { get.mockRestore(); }
   });
 

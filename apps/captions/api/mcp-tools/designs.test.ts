@@ -549,6 +549,35 @@ describe("the Designer's tools", () => {
     });
   });
 
+  it("keeps the chosen page during an assistant handoff when the opening page has the same slide count", async () => {
+    const { designerArchive, slidePng } = await import("../lib/designer-fixture");
+    const { id, saved_at } = (await tool(anaKey, "design_make", { format: "square" })).out;
+    const bytes = await designerArchive({ pages: [1, 3], current_page: 1, nodes: {
+      1: { id: 1, type: "page", children: [2] },
+      2: { id: 2, type: "frame", name: "Original" },
+      3: { id: 3, type: "page", children: [4] },
+      4: { id: 4, type: "section", name: "Blue", children: [5] },
+      5: { id: 5, type: "frame", name: "Alternate" },
+    } });
+    const saved = await app.request(`/api/designs/${id}/native?source=${saved_at}&page=3`, {
+      method: "PUT", headers: { authorization: anaKey, "content-type": "application/octet-stream" }, body: new Uint8Array(bytes),
+    });
+    expect(saved.status).toBe(200);
+    const read = async () => (await tool<{ designer: { saved_at: number; page: number } }>(anaKey, "design_get", { id })).out.designer;
+    const first = await read();
+    expect(first.page).toBe(3);
+    const { run } = (await tool<{ run: string }>(anaKey, "design_file", {
+      id, based_on: first.saved_at, path: "/work/slides.figcraft", frames: ["/work/alternate.png"],
+    })).out;
+    const paths = run.match(/\/api\/upload\/picture\/ctp_[^']+/g)!;
+    expect(paths).toHaveLength(2);
+    for (const [i, body] of [bytes, slidePng(30, 40)].entries()) {
+      const response = await app.request(paths[i]!, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(body) });
+      expect(response.status).toBe(200);
+    }
+    expect(await read()).toMatchObject({ page: 3, frames: [{ id: 5, w: 30, h: 40, section: { id: 4 } }] });
+  });
+
   it("phone previews use the selected saved frame and retain image credits in the document", async () => {
     const { designerFixture, slidePng } = await import("../lib/designer-fixture");
     const { loadImage } = await import("@napi-rs/canvas");

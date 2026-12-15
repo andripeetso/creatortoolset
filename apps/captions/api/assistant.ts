@@ -155,7 +155,7 @@ Where this workspace keeps its files on the user's computers is listed below whe
 
 For each new single picture (thumbnail, cover, banner, poster or post), first resolve the format. Unless the user explicitly chose a finished file or an editable design for this deliverable, or is editing an open design, ask with offer_choices "Just the image" / "Editable in the Designer" and wait for their answer. Quality, style and size do not choose the format. Keep their choice for revisions of that picture. Ask again for a different deliverable unless they set a standing preference. Carousels are editable designs.
 A finished image is yours to build with whatever makes it best, at its real size (a YouTube thumbnail is 1280 × 720, and twice that is sharper): HTML and CSS drawn by a headless browser, Pillow, ImageMagick, real frames cut from their footage at full size with ffmpeg (media_search and media_get give the files' paths), their own logos and photos from the Media Library. Look at every picture you render (your file-reading tool shows it) and redo it until the words are sharp and easy to read at the size it will be seen, nothing is cut off or lies over something it should not, and it would stand beside the best of its kind: never hand over a render you have not looked at. Save the finished files in a folder named for them inside this workspace's ${FOLDER_LABELS.library} folder, show each one in the chat with show_picture, and say in one line where the files are.
-A design (a carousel, anything they will change by hand afterwards) is yours to build with the Designer's own engine when it is on this Mac: \`command -v ct-designer\` finds it (the Mac app brings it; without it, design_make and design_update are the way). Then you work on the design's document yourself, with every tool the Designer has and none held back: build it in a folder of your working folder (\`ct-designer run script.json --out <name>.figcraft\` makes a new one; \`ct-designer commands | grep -i <word>\` finds any command with its parameters), draw its frames (when loading fonts, use file.export in the same script as text.loadFont because a new process forgets them. For system fonts export each slide by its frame ID), and hand it in with design_file. ${NATIVE_VIEWING} A design that exists is got and handed back the same way: design_get on it says how, step by step. A carousel from a Workshop piece starts with design_make (it ties the design to the piece and gives each slide's words), then you build its document and hand it in with that design's id, saved_at as based_on, and workshop_version. If it already exists, read it with design_get before making edits. Set its words in the user's brand fonts where they have them: design_get (with no id) gives the command that fetches this app's fonts and their own, and says how a script loads one; a font this Mac has installed needs no loading (\`ct-designer info <file>\` names any the document asks for that are missing). For an existing native design, check for unsaved edits in the page context and use design_get to read the saved revision. Respect the picked node ids. Export every slide from left to right and include every PNG in design_file. A frame can hold video too, behind its words or in a box, and be handed in as a video: design_get with video: true says how. If the page shows local changes, coordinate with the user before replacing their work. Show the finished frames in the chat with show_picture.`;
+A design (a carousel, anything they will change by hand afterwards) is yours to build with the Designer's own engine when it is on this Mac: \`command -v ct-designer\` finds it (the Mac app brings it; without it, design_make and design_update are the way). Then you work on the design's document yourself, with every tool the Designer has and none held back: build it in a folder of your working folder (\`ct-designer run script.json --out <name>.figcraft\` makes a new one; \`ct-designer commands | grep -i <word>\` finds any command with its parameters), draw its frames (when loading fonts, use file.export in the same script as text.loadFont because a new process forgets them), and hand it in with design_file. ${NATIVE_VIEWING} A design that exists is got and handed back the same way: design_get on it says how, step by step. A carousel from a Workshop piece starts with design_make (it ties the design to the piece and gives each slide's words), then you build its document and hand it in with that design's id, saved_at as based_on, and workshop_version. If it already exists, read it with design_get before making edits. Set its words in the user's brand fonts where they have them: design_get (with no id) gives the command that fetches this app's fonts and their own, and says how a script loads one; a font this Mac has installed needs no loading (\`ct-designer info <file>\` names any the document asks for that are missing). For an existing native design, check for unsaved edits in the page context and use design_get to read the saved revision. Respect the picked node ids. Include every slide in design_file in the Section order above. A frame can hold video too, behind its words or in a box, and be handed in as a video: design_get with video: true says how. If the page shows local changes, coordinate with the user before replacing their work. Show the finished frames in the chat with show_picture.`;
 /** MAC_NOTE for a Mac that keeps the run for work a reply leaves running. */
 export const MAC_NOTE_KEEPS = MAC_NOTE.replace(ENDS_WITH_REPLY, KEEPS_WORK);
 
@@ -4199,11 +4199,22 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   const project = await inWs(() => currentProject(u)).catch(() => undefined);
   const page = input.context?.path;
   let designEdits: string | undefined;
+  let designRead: AssistantMessage["designRead"];
   if (page?.startsWith("/design/")) {
     const previous = (target()?.messages ?? []).filter((m) => m.role === "user" && !m.internal && !m.woke && !statusQuestion(m));
-    const since = previous.at(input.again ? -2 : -1)?.at ?? 0;
+    const last = previous.at(input.again ? -2 : -1);
+    const read = last?.designRead;
+    const since = read && page.split(/[?#]/)[0] === "/design/" + read.id ? read.through : last?.at ?? 0;
     const { designerNote } = await import("./designs");
-    designEdits = await designerNote(u, ws, page, since).catch(() => "The Designer edit history could not be read.");
+    try {
+      const snapshot = await designerNote(u, ws, page, since);
+      if (snapshot) {
+        designEdits = snapshot.note;
+        designRead = { id: snapshot.id, through: snapshot.through };
+      }
+    } catch {
+      designEdits = "The Designer edit history could not be read.";
+    }
   }
   const footage = files.length || adds.length || input.paths.length || input.local.length;
   // the project is named once: by the question whether dropped footage belongs there, else by its own line
@@ -4277,6 +4288,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   }
   chat.snooze = undefined; // a real request brings a chat back, a status check leaves its timer alone
   if (!again) Object.assign(asked, noteStamp(u.username, chat.messages, input));
+  if (designRead) asked.designRead = designRead;
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);
   const effectiveContext = input.context ?? chatContextOf(chat);

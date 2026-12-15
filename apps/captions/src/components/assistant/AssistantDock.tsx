@@ -496,8 +496,12 @@ export function AssistantDock() {
       ...(action === true ? { again: true as const } : action),
     };
     // a message goes to the chat it was written in, even when another one is open by now
-    if (input.context.path.startsWith("/design/") && !(await saveDesignerBeforeMessage(input.context.path))) {
-      input.context.visible = "Recent changes in Designer may still be unsaved. " + (input.context.visible ?? "");
+    if (input.context.path.startsWith("/design/")) {
+      const snapshot = await saveDesignerBeforeMessage(input.context.path);
+      // Keep the original destination and quote if the user navigated while saving.
+      const fresh = pageContext(snapshot.picked);
+      if (fresh.path === input.context.path) input.context.visible = fresh.visible;
+      if (!snapshot.ok) input.context.visible = "Recent changes in Designer may still be unsaved. " + (input.context.visible ?? "");
     }
     const r = it.chat && (viewRef.current?.chats || it.chat !== viewRef.current?.id) ? await sendTurnTo(it.chat, input) : await sendTurn(input);
     // the server has the chat's AI now: its view says it from here on

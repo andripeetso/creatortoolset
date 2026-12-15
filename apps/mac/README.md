@@ -372,11 +372,11 @@ one at most once a minute). A crash of the app itself is macOS's report in
   copy under Application Support before uploading it. The receipt beside it (`sent.json`) records the last
   confirmed upload. Reopening a design recovers any unsent edits. During editing, large documents upload at
   most once a minute. Leaving the design also attempts a full save.
-  The server checks the starting version and archive, then lists the current page's frames from left to right.
+  The server checks the starting version and archive, then lists the current page's Sections top to bottom and the slides in each from left to right.
   To organize slides, select them and right-click **Wrap in new section**, or draw a Section with Shift-S.
   The top Export button saves each selected slide separately. A Section selects its slides, and a layer
   selects its containing slide. Loose backdrops and Section backgrounds stay on the canvas. Clear the
-  selection to export the whole page.
+  selection to export the whole page. Downloaded files are numbered from 01 in export order.
   The Mac draws missing PNGs after editing pauses, on export and on close. Each upload names a specific
   document revision. An export can download its selected slides as soon as they are ready. Galleries wait
   for the complete set.

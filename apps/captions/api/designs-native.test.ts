@@ -74,6 +74,25 @@ describe("native document revisions", () => {
     const result = await (await send("PUT", p + "?since=" + at, bytes)).json<Design>();
     expect(result.native?.frames.map((f) => f.id)).toEqual([4, 7, 6]);
     expect(result.native?.frames[1]?.pictureSources).toEqual(["[Source] A photo"]);
+    expect(result.native?.frames[1]?.section).toMatchObject({ id: 5, ancestors: [3] });
+  });
+
+  it("keeps all 91 slides in their own rows, independent of layer order or a nudged slide", async () => {
+    const { p, at } = await start();
+    const rows = Array.from({ length: 11 }, (_, i) => i + 2);
+    const nodes: Record<number, object> = { 1: { id: 1, type: "page", children: [...rows].reverse() } };
+    const expected: number[] = [];
+    for (const row of rows) {
+      const children = Array.from({ length: row === 12 ? 11 : 8 }, (_, i) => row * 100 + i);
+      nodes[row] = { id: row, type: "section", transform: [1, 0, 0, 1, 0, row * 1600], children: [...children].reverse() };
+      children.forEach((id, i) => {
+        nodes[id] = { id, type: "frame", transform: [1, 0, 0, 1, i * 1200, i === 0 ? 4 : 0] };
+        expected.push(id);
+      });
+    }
+    const bytes = await designerArchive({ pages: [1], nodes });
+    const result = await (await send("PUT", p + "?since=" + at, bytes)).json<Design>();
+    expect(result.native?.frames.map((f) => f.id)).toEqual(expected);
   });
 
   it("records only committed manual changes against the last handoff and keeps them across assistant saves", async () => {

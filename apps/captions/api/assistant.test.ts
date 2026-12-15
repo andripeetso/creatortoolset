@@ -157,7 +157,9 @@ describe("the dock's prompt", () => {
     const { MAC_NOTE } = await import("./assistant");
     expect(MAC_NOTE).toContain("including the first or only version");
     expect(MAC_NOTE).toContain("object.wrapInSection");
-    expect(MAC_NOTE).toContain("--node <frame id> --out <slide.png>");
+    expect(MAC_NOTE).toContain("Batch the slide exports in one ct-designer run");
+    expect(MAC_NOTE).toContain('"command":"file.export"');
+    expect(MAC_NOTE).toContain("Preserve all four margins");
   });
   it("asks about the format for each new picture and keeps the choice for edits", async () => {
     const { MAC_NOTE } = await import("./assistant");
@@ -482,20 +484,35 @@ describe("pictures, pastes and the page a message comes from", () => {
       expect(result.status).toBe(200);
       return (await result.json() as { native: { at: number } }).native.at;
     };
-    const ask = async () => {
+    const send = async (again = false) => {
       const context = { path: "/design/" + d.id + "?focus=2" };
-      expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Check the layout", context }, { cookie }) })).status).toBe(202);
-      const job = await claim();
+      expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Check the layout", context, again }, { cookie }) })).status).toBe(202);
+      return claim();
+    };
+    const ask = async (again = false) => {
+      const job = await send(again);
       await finish(job.id);
       return job.user;
     };
     const at = await save("source=" + d.updatedAt, 20);
     expect(await ask()).not.toContain("Manual Designer edits");
-    await save("since=" + at, 70);
+    const moved = await save("since=" + at, 70);
     const next = await ask();
     expect(next).toContain("Manual Designer edits since the previous user message");
     expect(next).toContain('"before":{"x":20},"after":{"x":70}');
     expect(await ask()).not.toContain("Manual Designer edits");
+
+    const failed = await send();
+    await app.request(`/api/devices/relay/${failed.id}/fail`, { method: "POST", ...json({ error: "Computer disconnected" }, { authorization: `Bearer ${mac.token}` }) });
+    await vi.waitFor(async () => {
+      const chat = await (await app.request("/api/assistant", { headers: { cookie } })).json() as { messages: { status?: string }[] };
+      expect(chat.messages.at(-1)?.status).toBe("error");
+    });
+    const retried = await save("since=" + moved, 120);
+    expect(await ask(true)).toContain('"before":{"x":70},"after":{"x":120}');
+    expect(await ask()).not.toContain("Manual Designer edits");
+    await save("since=" + retried, 150);
+    expect(await ask()).toContain('"before":{"x":120},"after":{"x":150}');
   });
 
   it("deleting an earlier conversation deletes its pictures", async () => {

@@ -299,6 +299,8 @@ final class NativeDesignerBridgeTests: XCTestCase {
         _ = try await bridge.rpc("ui.inspect")
         let message = try await ask("save-message")
         XCTAssertEqual(message["ok"] as? Bool, true, "\(message)")
+        XCTAssertEqual(message["picked"] as? [Int], [5]) // The Section itself, before expanding it for export.
+        XCTAssertEqual(message["dirty"] as? Bool, false)
         XCTAssertFalse(fake.requests.contains { $0.path.contains("/frames/") })
         let result = try await ask("export")
         XCTAssertEqual(result["ok"] as? Bool, true, "\(result)")
