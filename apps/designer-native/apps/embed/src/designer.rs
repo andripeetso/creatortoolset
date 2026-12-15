@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::control;
 use crate::host::Host;
 use crate::input::{HostEvent, Translator};
+use crate::video_controls::VideoControls;
 
 /// Cap each single `wait_timeout` slice so huge delays cannot overflow platform `timespec` limits.
 const MAX_TIMER_WAIT: Duration = Duration::from_secs(3600);
@@ -152,6 +153,7 @@ pub fn wgpu_config() -> WgpuConfiguration {
 pub struct Designer {
     ctx: egui::Context,
     fig: FigApp,
+    video_controls: VideoControls,
     render: RenderState,
     surface: wgpu::Surface<'static>,
     /// The view's size in points and its pixels per point, as the host last said.
@@ -262,6 +264,7 @@ impl Designer {
         let mut designer = Self {
             ctx,
             fig,
+            video_controls: VideoControls::default(),
             render,
             surface,
             size: vec2(config.width, config.height),
@@ -333,6 +336,9 @@ impl Designer {
             HostEvent::Visible { on } => {
                 self.visible = *on;
                 self.hidden.store(!on, Ordering::Relaxed);
+                if !on {
+                    self.video_controls.stop();
+                }
             }
             HostEvent::Focus { on } => {
                 self.focused = *on;
@@ -428,14 +434,18 @@ impl Designer {
         // what FigCraft's desktop app does around each frame (its `raw_input_hook`, `logic` and `ui`)
         self.fig.before_input(&self.ctx);
         raw.events.extend(windows::take_input(&mut self.fig, ViewportId::ROOT));
-        let (fig, requests) = (&mut self.fig, &self.requests);
+        let (fig, requests, videos) = (&mut self.fig, &self.requests, &mut self.video_controls);
         self.in_frame.store(true, Ordering::Relaxed);
         let mut output = self.ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx().clone();
             control::drain(requests, &mut fig.control_queue);
             windows::guard(fig, &ctx, |fig| fig.background_tick(&ctx));
             fig.close_path(&ctx);
-            windows::guard(fig, &ctx, |fig| fig.ui(ui));
+            windows::guard(fig, &ctx, |fig| {
+                videos.before_ui(&ctx);
+                fig.ui(ui);
+                videos.show(fig, ui);
+            });
         });
         self.in_frame.store(false, Ordering::Relaxed);
         self.platform(&mut output.platform_output);
