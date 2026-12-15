@@ -119,7 +119,7 @@ export default function DesignRoute() {
   // Clicking the same link again should bring the frames back after a pan.
   const focus = useMemo(() => designFocus(location.search), [location]);
   // in the Mac app the design opens in its own Designer; this page's designer is for everywhere else (NativeDesignPage.tsx)
-  return <DesignGate key={id} id={id} focus={focus} page={(design) => <DesignPage initial={design} focus={focus} />} />;
+  return <DesignGate key={id} id={id} focus={focus} page={(design, recheck) => <DesignPage initial={design} recheck={recheck} focus={focus} />} />;
 }
 
 /**
@@ -131,7 +131,7 @@ export default function DesignRoute() {
 export function DesignEditor({ id, onDone }: { id: string; onDone: () => void }) {
   return (
     <div role="dialog" aria-label="Design" className="fixed inset-0 z-50 bg-background">
-      <DesignGate key={id} id={id} onDone={onDone} page={(design) => <DesignPage initial={design} onDone={onDone} />} />
+      <DesignGate key={id} id={id} onDone={onDone} page={(design, recheck) => <DesignPage initial={design} recheck={recheck} onDone={onDone} />} />
     </div>
   );
 }
@@ -164,7 +164,7 @@ function DesignSide({ name, narrow, open, onOpenChange, children }: {
   );
 }
 
-function DesignPage({ initial, focus, onDone }: { initial: Design; focus?: DesignFocus; onDone?: () => void }) {
+function DesignPage({ initial, recheck, focus, onDone }: { initial: Design; recheck: boolean; focus?: DesignFocus; onDone?: () => void }) {
   const { id } = initial;
   // the layers, the canvas and what is picked side by side: beside the chats (chat mode) the page asks for that much
   usePageNeeds(920);
@@ -244,13 +244,31 @@ function DesignPage({ initial, focus, onDone }: { initial: Design; focus?: Desig
   useEffect(() => void (roomNow.current = room), [room]);
 
   useEffect(() => {
-    // Start from the same snapshot DesignGate just fetched. Measure it here so layout alone isn't an edit.
-    const pages = layoutPages(initial.pages, measureWords);
-    server.current = { pages, styles: initial.styles ?? {}, at: initial.updatedAt };
-    setDesign(initial);
-    setHist(freshHist({ pages, styles: initial.styles ?? {} }));
-    if (!pages.length) setTool("frame");
-  }, [initial]);
+    let gone = false;
+    let started = false;
+    const receive = (d: Design) => {
+      if (gone) return;
+      if (started) return remote.current(d);
+      started = true;
+      // Measure the first snapshot here so layout alone isn't an edit.
+      const pages = layoutPages(d.pages, measureWords);
+      server.current = { pages, styles: d.styles ?? {}, at: d.updatedAt };
+      latest.current = pages;
+      stylesNow.current = server.current.styles;
+      setDesign(d);
+      setHist(freshHist({ pages, styles: server.current.styles }));
+      if (!pages.length) setTool("frame");
+    };
+    const read = () => void getDesign(id).then(receive, () => {
+      if (gone || started) return;
+      receive(initial);
+      setError("Could not check the latest design. Try again.");
+    });
+    const off = onTopic("designs", read);
+    if (recheck) read();
+    else receive(initial);
+    return () => { gone = true; off(); };
+  }, [id, initial, recheck]);
 
   // the words measured again once their fonts are here: every auto layout laid out with them, as it is (no step to undo)
   const ready = hist !== null;
@@ -673,8 +691,7 @@ function DesignPage({ initial, focus, onDone }: { initial: Design; focus?: Desig
       }
       return true;
     };
-    return onTopic("designs", () => void getDesign(id).then((d) => remote.current(d), () => {}));
-  }, [id, changeDoc, view]);
+  }, [changeDoc, view]);
 
   /** The saved page with every picked layer through `fn`. */
   const through = (fn: (l: Layer) => Layer): Page | null => (base ? { ...base, layers: base.layers.map((l) => (selected.includes(l.id) ? fn(l) : l)) } : null);

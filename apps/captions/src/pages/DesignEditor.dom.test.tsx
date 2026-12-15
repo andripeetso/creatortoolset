@@ -21,7 +21,14 @@ vi.mock("@/components/AppBar", () => ({ AppBar: ({ children }: { children?: Reac
 const noFonts = vi.hoisted(() => [] as never[]);
 vi.mock("@/lib/design/own-fonts", async (real) => ({ ...(await real<typeof import("@/lib/design/own-fonts")>()), useOwnFonts: () => noFonts }));
 vi.mock("@/lib/local-cache", () => ({ useCachedLoad: () => ({ data: null, refresh: async () => {} }) }));
-vi.mock("@/lib/sync", async (real) => ({ ...(await real<typeof import("@/lib/sync")>()), onTopic: () => () => {} }));
+const listeners = new Set<() => void>();
+vi.mock("@/lib/sync", async (real) => ({
+  ...(await real<typeof import("@/lib/sync")>()),
+  onTopic: (topic: string, notify: () => void) => {
+    if (topic === "designs") listeners.add(notify);
+    return () => listeners.delete(notify);
+  },
+}));
 const { DesignEditor } = await import("./DesignPage");
 
 let root: Root | undefined;
@@ -42,6 +49,49 @@ afterEach(async () => {
 
 const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
 const button = (name: string) => [...document.querySelectorAll<HTMLElement>("button,[role=checkbox]")].find((b) => b.textContent?.trim() === name || b.getAttribute("aria-label") === name);
+
+it("opens the latest version when the assistant saves during the initial request", async () => {
+  let finish!: (d: Design) => void;
+  vi.mocked(getDesign).mockClear()
+    .mockImplementationOnce(() => new Promise<Design>((resolve) => { finish = resolve; }))
+    .mockResolvedValueOnce({ ...design, name: "Updated title", updatedAt: 2 });
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  await act(async () => root!.render(<MemoryRouter><DesignEditor id="d1" onDone={() => {}} /></MemoryRouter>));
+  expect(getDesign).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    for (const notify of listeners) { notify(); notify(); }
+    finish(design);
+  });
+  await settle();
+  expect(host.textContent).toContain("Updated title");
+  expect(getDesign).toHaveBeenCalledTimes(2);
+  expect(saveDesign).not.toHaveBeenCalled();
+});
+
+it("keeps a newer live update when the catch-up read finishes late", async () => {
+  let finish!: (d: Design) => void;
+  let catchUp!: (d: Design) => void;
+  vi.mocked(getDesign).mockClear()
+    .mockImplementationOnce(() => new Promise<Design>((resolve) => { finish = resolve; }))
+    .mockImplementationOnce(() => new Promise<Design>((resolve) => { catchUp = resolve; }))
+    .mockResolvedValueOnce({ ...design, name: "Latest title", updatedAt: 3 });
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  await act(async () => root!.render(<MemoryRouter><DesignEditor id="d1" onDone={() => {}} /></MemoryRouter>));
+  await act(async () => {
+    for (const notify of listeners) notify();
+    finish(design);
+  });
+  expect(host.textContent).toContain("Preparing canvas");
+  await act(async () => { for (const notify of listeners) notify(); });
+  expect(host.textContent).toContain("Latest title");
+  await act(async () => catchUp({ ...design, name: "Intermediate title", updatedAt: 2 }));
+  expect(host.textContent).toContain("Latest title");
+  expect(saveDesign).not.toHaveBeenCalled();
+});
 
 it("opens the one design full screen, and Done saves what was not saved yet before it hands back", async () => {
   vi.mocked(getDesign).mockClear();

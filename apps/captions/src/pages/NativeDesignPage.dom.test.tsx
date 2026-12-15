@@ -138,6 +138,10 @@ describe("where a design opens", () => {
     expect(host!.querySelector('[data-editor-slot="open"]')).toBeNull();
     const scope = scoped.find((ask) => ask.action.startsWith("open:"))!.scope;
     const event = { type: "opening", designId: kept.id, scope };
+    await says({ ...event, stage: "closing", scope: "previous" });
+    expect(status()?.textContent).toContain("Opening design");
+    await says({ ...event, stage: "closing" });
+    expect(status()?.textContent).toContain("Finishing previous design");
     await says({ ...event, stage: "fonts", n: 3, of: 5 });
     expect(status()?.textContent).toContain("Loading font 3 of 5");
     await says({ ...event, stage: "download", scope: "previous" });

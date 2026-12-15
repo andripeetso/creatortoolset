@@ -283,6 +283,10 @@ final class NativeDesignerBridge {
         case .open, .close, .reload: videoRun &+= 1
         default: break
         }
+        // A close can still be drawing previews. Tell the incoming page before waiting for it.
+        if busy, case .open(let designId, _, _, _) = ask {
+            openingProgress("closing", designId: designId, scope: scope)
+        }
         await acquire()
         defer { release() }
         if case .open(let designId, let rect, let script, let fonts) = ask {
@@ -467,13 +471,18 @@ final class NativeDesignerBridge {
         }
     }
 
+    // activeScope still belongs to the previous tab until this open succeeds.
+    private func openingProgress(_ stage: String, designId: String, scope: String?, n: Int = 0, of: Int = 0) {
+        guard let scope else { return }
+        dispatchEvent?(["type": "opening", "designId": designId, "scope": scope, "stage": stage, "n": n, "of": of])
+    }
+
     private func open(designId: String, script: DesignerScript?, fonts: [String], source: Double?, scope: String?) async -> [String: Any] {
         generation &+= 1
         let gen = generation
-        // activeScope still belongs to the previous tab until this open succeeds.
         func progress(_ stage: String, _ n: Int = 0, _ of: Int = 0) {
-            guard let scope, generation == gen else { return }
-            dispatchEvent?(["type": "opening", "designId": designId, "scope": scope, "stage": stage, "n": n, "of": of])
+            guard generation == gen else { return }
+            openingProgress(stage, designId: designId, scope: scope, n: n, of: of)
         }
         do {
             try ensureRunning()

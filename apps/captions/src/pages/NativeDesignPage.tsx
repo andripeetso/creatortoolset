@@ -27,7 +27,7 @@ const SAVE_AFTER_MS = 4000;
 
 function openingStatus(event: Extract<NativeDesignerEvent, { type: "opening" }>): string {
   switch (event.stage) {
-    case "closing": return "Closing previous design";
+    case "closing": return "Finishing previous design";
     case "fonts": return `Loading font ${event.n} of ${event.of}`;
     case "checking": return "Checking latest version";
     case "download": return "Downloading design";
@@ -80,7 +80,7 @@ function pickedFrames(native: DesignNative | undefined, selection: number[]) {
  * draws under the page. Anywhere else a design the Designer keeps shows as its frames' pictures, and one it never had
  * opens in `page`, the page's own designer.
  */
-export function DesignGate({ id, page, onDone, focus }: { id: string; page: (design: Design) => ReactNode; onDone?: () => void; focus?: DesignFocus }) {
+export function DesignGate({ id, page, onDone, focus }: { id: string; page: (design: Design, recheck: boolean) => ReactNode; onDone?: () => void; focus?: DesignFocus }) {
   const editable = canChange(useMe(), "design");
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -88,6 +88,15 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: (des
   const [canRender, setCanRender] = useState(false);
   const [selectionExport, setSelectionExport] = useState(false);
   const [where, setWhere] = useState<"asking" | "native" | "older" | "page">(() => (editable && hasNativeDesigner() ? "asking" : "page"));
+  const opening = !design || where === "asking";
+  const [recheck, setRecheck] = useState(false);
+  // Remember saves until the destination can listen for itself. A burst needs just
+  // one catch-up read, even if more preview files keep arriving while it opens.
+  useEffect(() => {
+    if (!opening) return;
+    setRecheck(false);
+    return onTopic("designs", () => setRecheck(true));
+  }, [id, opening, retry]);
   useEffect(() => {
     let gone = false;
     getDesign(id).then(
@@ -108,12 +117,14 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: (des
   useEffect(() => {
     if (!watching) return;
     let gone = false;
-    const off = onTopic("designs", () => void getDesign(id).then((d) => {
+    const read = () => void getDesign(id).then((d) => {
       if (!gone) setDesign((old) => !old || old.updatedAt <= d.updatedAt ? d : old);
-    }, () => undefined));
+    }, () => undefined);
+    const off = onTopic("designs", read);
+    if (recheck) read();
     return () => { gone = true; off(); };
-  }, [id, watching]);
-  if (!design || where === "asking") {
+  }, [id, watching, recheck]);
+  if (opening) {
     return (
       <div className="flex h-screen flex-col">
         <AppBar tool="Designer" to="/design">{onDone && <Button size="sm" onClick={onDone}>Done</Button>}</AppBar>
@@ -126,9 +137,9 @@ export function DesignGate({ id, page, onDone, focus }: { id: string; page: (des
       </div>
     );
   }
-  if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page(design);
+  if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page(design, recheck);
   if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} canRender={canRender} selectionExport={selectionExport} focus={focus} onDone={onDone} onReload={setDesign} />;
-  return design.native ? <NativeFrames design={design} focus={focus} onDone={onDone} older={where === "older"} /> : page(design);
+  return design.native ? <NativeFrames design={design} focus={focus} onDone={onDone} older={where === "older"} /> : page(design, recheck);
 }
 
 /** A design the Designer keeps, where there is no Designer (a plain browser, a phone): its frames as pictures. */

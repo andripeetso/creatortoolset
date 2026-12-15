@@ -721,6 +721,62 @@ final class NativeDesignerBridgeTests: XCTestCase {
     }
 
     @MainActor
+    func testOpeningReportsTheWaitWhileThePreviousDesignFinishesSaving() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let next = "00000000-0000-4000-8000-000000000002"
+        let fake = FakeSite()
+        fake.answer = { request in
+            let id = request.path.contains(next) ? next : self.design
+            return (200, #"{"id":"\#(id)","name":"Slides","native":{"at":1000,"revision":"00000000-0000-4000-8000-000000000001","frames":[{"id":2,"w":0}]}}"#)
+        }
+        fake.bytes = { $0.path.contains("/native?v=") ? Data("document".utf8) : nil }
+        let designer = Designer()
+        let control = MockControlServer(token: "test") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        defer { bridge.terminateSynchronously() }
+        bridge.workRoot = root
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        bridge.attachForTesting(port: control.port, token: "test")
+        func open(_ id: String, scope: String) async throws -> [String: Any] {
+            let action = #"open:{"designId":"\#(id)","rect":\#(rect)}"#
+            let data = try JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        let first = try await open(design, scope: "old")
+        XCTAssertEqual(first["ok"] as? Bool, true)
+
+        // The close still owes a frame picture. Stop it before the server answers.
+        let saving = expectation(description: "Saving the previous design")
+        var resume: CheckedContinuation<Void, Never>?
+        bridge.getSite = {
+            await withCheckedContinuation { resume = $0; saving.fulfill() }
+            return site
+        }
+        let close = Task { await bridge.close() }
+        await fulfillment(of: [saving], timeout: 3)
+        bridge.getSite = { site }
+        let waiting = expectation(description: "New page knows why it is waiting")
+        var stages: [String] = []
+        bridge.dispatchEvent = { event in
+            guard event["type"] as? String == "opening", let stage = event["stage"] as? String else { return }
+            XCTAssertEqual(event["designId"] as? String, next)
+            XCTAssertEqual(event["scope"] as? String, "new")
+            stages.append(stage)
+            if stage == "closing" { waiting.fulfill() }
+        }
+        let second = Task { try await open(next, scope: "new") }
+        await fulfillment(of: [waiting], timeout: 3)
+        XCTAssertEqual(stages, ["closing"])
+        resume?.resume()
+        await close.value
+        let opened = try await second.value
+        XCTAssertEqual(opened["ok"] as? Bool, true)
+        XCTAssertEqual(stages.last, "canvas")
+    }
+
+    @MainActor
     func testCloseAndReloadCheckTheLiveTabAndKeepItOnFailure() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
