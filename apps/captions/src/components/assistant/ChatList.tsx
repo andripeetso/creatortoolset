@@ -24,10 +24,17 @@ const TIMER_MOST = 24 * 3600_000;
 /** Every chat (GET /api/assistant/chats), read again whenever the server says the assistant changed. */
 export function useChats(on: boolean): [AssistantChat[] | null, () => void] {
   const [chats, setChats] = useState<AssistantChat[] | null>(null);
+  const lastApplied = useRef(0);
+  const nextRead = useRef(0);
   const load = useCallback(() => {
+    const read = ++nextRead.current;
     void fetch("/api/assistant/chats", { credentials: "same-origin" })
       .then((r) => (r.ok ? (r.json() as Promise<{ chats: AssistantChat[] }>) : null))
-      .then((d) => d && setChats(d.chats))
+      .then((d) => {
+        if (!d || read < lastApplied.current) return;
+        lastApplied.current = read;
+        setChats(d.chats);
+      })
       .catch(() => {});
   }, []);
   useEffect(() => {
@@ -53,6 +60,36 @@ export function useChats(on: boolean): [AssistantChat[] | null, () => void] {
     };
   }, [on, next, load]);
   return [chats, load];
+}
+
+type ChatRow = AssistantChat & { sending?: boolean };
+
+/** Keep the new row in Working until the server knows the message, then use the accepted
+ * conversation until the list catches up. Never show an empty row and its preview together. */
+export function withFirstChat(
+  listed: AssistantChat[] | null,
+  sending: { id: string; title: string; workspace?: string; at: number; open: boolean } | undefined,
+  sent: { id: string; title: string; at: number } | undefined,
+  view: AssistantView | null,
+  drafting: boolean,
+): ChatRow[] | null {
+  const first = sending ?? sent;
+  if (!first || listed?.some((c) => c.id === first.id && c.count)) return listed;
+  const confirmed = view?.id === first.id && view.messages.length ? view : null;
+  if (!confirmed && !sending) return listed;
+  const open = confirmed ? !drafting : sending?.open;
+  const row: ChatRow = {
+    id: first.id,
+    title: first.title,
+    at: confirmed?.messages[0]?.at ?? first.at,
+    workspace: confirmed?.workspace ?? sending?.workspace,
+    count: confirmed?.messages.length ?? 1,
+    last: confirmed?.messages.at(-1)?.text ?? "",
+    open: open || undefined,
+    working: !confirmed || confirmed.messages.some((m) => m.status === "thinking") || undefined,
+    sending: !confirmed,
+  };
+  return [row, ...(listed ?? []).filter((c) => c.id !== row.id).map((c) => open && c.open ? { ...c, open: undefined } : c)];
 }
 
 export const ago = (at: number) => {
@@ -252,11 +289,27 @@ export function ChatList({
 
   const snoozeItems = (c: AssistantChat, menu: "context" | "dropdown") => <SnoozeItems menu={menu} onPick={(until) => snooze(c, until)} onCustom={() => setCustom(c)} />;
 
-  const row = (c: AssistantChat) => {
+  const row = (c: ChatRow) => {
     const marked = rows[at]?.id === c.id;
     const title = chatTitle(c);
     const Made = c.on && WORK_ICONS[c.on.kind];
     const ws = c.workspace ? byId.get(c.workspace) : undefined;
+    // The local first message can be opened, but there is no saved chat to rename, pin or delete yet.
+    if (c.sending) return (
+      <li key={c.id}>
+        <button
+          type="button"
+          aria-label={title}
+          aria-current={c.open}
+          onClick={() => void onOpen(c.id)}
+          className={cn("flex w-full items-center gap-1.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium", c.open ? "bg-zinc-500/15" : "hover:bg-zinc-500/10")}
+        >
+          {many && ws && <WorkspaceBadge ws={ws} />}
+          <span className="min-w-0 flex-1 truncate">{title}</span>
+          <Loader2 className="size-3 shrink-0 text-[var(--tint)] motion-safe:animate-spin" aria-label="Sending" />
+        </button>
+      </li>
+    );
     // what the row's own buttons are: a settled chat comes back, one put away wakes, any other is put away or settled
     const buttons: ReactNode = c.settled ? (
       <button type="button" onClick={() => settle(c, false)} className={rowBtn} aria-label={`Un-settle "${title}"`} title="Un-settle">

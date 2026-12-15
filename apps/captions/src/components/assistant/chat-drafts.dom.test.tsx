@@ -43,8 +43,11 @@ const flush = () => act(async () => void (await new Promise((r) => setTimeout(r,
 
 type ApiOpts = {
   sendFails?: boolean;
+  createFails?: boolean;
   startEmpty?: boolean;
   waitDelete?: () => Promise<void>;
+  waitTurn?: () => Promise<void>;
+  waitList?: () => Promise<void>;
   extraChats?: Array<{ id: string; title: string; workspace: string }>;
   initialPath?: string;
 };
@@ -75,6 +78,10 @@ function setupApi(opts?: ApiOpts) {
 
   const chatsList = () =>
     [
+      ...(current.id !== "chat-a" && current.messages.length ? [{
+        id: current.id, title: "New project", at: 10, count: current.messages.length,
+        last: current.messages[0]!.text, open: true, workspace: current.workspace,
+      }] : []),
       {
         id: "chat-a",
         title: "Alpha launch",
@@ -106,6 +113,7 @@ function setupApi(opts?: ApiOpts) {
     if (url === "/api/assistant" && method === "GET") return Response.json(current);
     if (url === "/api/assistant" && method === "DELETE") {
       if (opts?.waitDelete) await opts.waitDelete();
+      if (opts?.createFails) return Response.json({ error: "Could not start chat" }, { status: 500 });
       clearedCount++;
       current = {
         ...chatA,
@@ -115,7 +123,11 @@ function setupApi(opts?: ApiOpts) {
       };
       return Response.json(current);
     }
-    if (url === "/api/assistant/chats" && method === "GET") return Response.json({ chats: chatsList() });
+    if (url === "/api/assistant/chats" && method === "GET") {
+      const chats = chatsList();
+      if (opts?.waitList) await opts.waitList();
+      return Response.json({ chats });
+    }
     if (url === "/api/assistant/past/chat-a/open" && method === "POST") {
       current = chatA;
       return Response.json(current);
@@ -152,6 +164,7 @@ function setupApi(opts?: ApiOpts) {
       });
     }
     if (/^\/api\/assistant\/chats\/[^/]+\/turn$/.test(url) && method === "POST") {
+      if (opts?.waitTurn) await opts.waitTurn();
       if (opts?.sendFails) return Response.json({ error: "Server busy" }, { status: 500 });
       const id = url.split("/")[4]!;
       const payload = body as { text?: string; workspace?: string };
@@ -418,7 +431,90 @@ describe("chat drafts in AssistantDock", () => {
     expect(useChatDrafts.getState().drafts[0]?.draft.text).toBe("Unfinished draft");
   });
 
-  it("keeps the draft visible while starting a chat and does not yank focus if the user switches mid-send", async () => {
+  it("opens the conversation and sidebar row before creation, then keeps them through the turn and list refresh", async () => {
+    let created!: () => void;
+    let accepted!: () => void;
+    let stale!: () => void;
+    let listed!: () => void;
+    const list = new Promise<void>((resolve) => { listed = resolve; });
+    let slowList = false;
+    const { calls } = await mountChatMode({
+      waitDelete: () => new Promise<void>((resolve) => { created = resolve; }),
+      waitTurn: () => new Promise<void>((resolve) => { accepted = resolve; }),
+      waitList: () => {
+        if (!stale) return new Promise<void>((resolve) => { stale = resolve; });
+        return slowList ? list : Promise.resolve();
+      },
+    });
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
+    const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
+    await act(async () => setMessage(box, "Start the project"));
+    slowList = true;
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
+
+    const expectOpen = () => {
+      expect(document.body.textContent).not.toContain("What should we make?");
+      expect(document.body.textContent).not.toContain("Launch plan");
+      expect(document.querySelectorAll('[data-chat-side] [aria-current="true"]')).toHaveLength(1);
+      expect(document.querySelector('[data-chat-side] [aria-current="true"]')?.getAttribute("aria-label")).toBe("Start the project");
+      expect(document.querySelector('[data-chat-draft]')).toBeNull();
+      expect(document.querySelectorAll('[data-chat-message="user"]')).toHaveLength(1);
+      expect(document.querySelector('[data-chat-message="user"]')?.textContent).toContain("Start the project");
+    };
+    expectOpen();
+    expect(box.textContent).toBe("");
+    expect(document.body.textContent).toContain("Sending…");
+    expect(document.querySelector('[aria-label="Stop the reply"]')).toBeNull();
+    await act(async () => setMessage(box, "Follow up"));
+    await act(async () => created());
+    expectOpen();
+    expect(box.textContent).toBe("Follow up");
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expectOpen();
+    await act(async () => accepted());
+    expectOpen();
+    expect(box.textContent).toBe("Follow up");
+    expect(document.body.textContent).not.toContain("Sending…");
+    await act(async () => listed());
+    // A list requested before Send must not wipe out the newer server title.
+    await act(async () => stale());
+    expect(document.querySelector('[data-chat-side] [aria-current="true"]')?.getAttribute("aria-label")).toBe("New project");
+    expect(document.querySelectorAll('[data-chat-message="user"]')).toHaveLength(1);
+    expect(calls.filter((c) => c.url.endsWith("/turn"))).toHaveLength(1);
+  });
+
+  it("shows a picture immediately in an existing empty chat and restores it after a refusal", async () => {
+    let refuse!: () => void;
+    const { calls } = await mountChatMode({
+      startEmpty: true, sendFails: true,
+      waitTurn: () => new Promise<void>((resolve) => { refuse = resolve; }),
+    });
+    const picture = { name: "Frame.png", data: "YQ==", type: "image/png" as const };
+    await act(async () => useAssistant.getState().addImage(picture));
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(document.querySelector('[data-chat-side] [aria-current="true"]')?.getAttribute("aria-label")).toBe("1 picture");
+    expect(document.querySelector('[data-chat-message="user"] img')?.getAttribute("src")).toBe("data:image/png;base64,YQ==");
+    await act(async () => refuse());
+    expect(document.querySelector('[data-chat-message="user"]')).toBeNull();
+    expect(document.querySelector('[data-chat-side] [aria-label="Sending"]')).toBeNull();
+    expect(useChatDrafts.getState().drafts[0]?.draft.images).toEqual([picture]);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Server busy");
+  });
+
+  it("returns to the original draft if starting the chat fails before sending", async () => {
+    const { calls } = await mountChatMode({ createFails: true });
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
+    const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
+    await act(async () => setMessage(box, "Keep these words"));
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
+    expect(calls.some((c) => c.url.endsWith("/turn"))).toBe(false);
+    expect(document.querySelector('[data-chat-message="user"]')).toBeNull();
+    expect(box.textContent).toBe("Keep these words");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not start chat");
+  });
+
+  it("does not yank focus if the user switches during chat creation", async () => {
     let releaseDelete!: () => void;
     const waitDelete = () => new Promise<void>((r) => (releaseDelete = r));
     await mountChatMode({ sendFails: true, waitDelete });
@@ -429,10 +525,10 @@ describe("chat drafts in AssistantDock", () => {
     await act(async () => setMessage(document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!, "Slow send draft"));
     await flush();
 
-    // Start sending while DELETE /api/assistant is still in flight -> draft stays on screen (old chat does not flash)
+    // The message is already on screen, with the draft still available for recovery.
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
     expect(useChatDrafts.getState().activeDraftId).toBe(draftId);
-    expect(document.body.textContent).toContain("What should we make?");
+    expect(document.body.textContent).toContain("Sending…");
     expect(document.body.textContent).not.toContain("Launch plan");
 
     // User switches to existing chat mid-send before DELETE /api/assistant resolves

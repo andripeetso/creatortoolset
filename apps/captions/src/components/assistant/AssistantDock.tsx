@@ -52,13 +52,13 @@ import { EMPTY_DRAFT, MAX_PASTED, MAX_PASTES, MAX_PICTURES, cancelUpload, draftE
 import { attachmentKey, insertAt, restoredInline, sentInline } from "./draft-inline";
 import { finishAttachments, readAttachments } from "./read-attachments";
 import { shortName, type FileInsertion } from "./MessageEditor";
-import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
+import { draftPreview, hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
 import { chooseFolderOnMac, droppedOnMac, importPrint, macImports, macMediaUrl, thisMacBridge } from "@/lib/thisMac";
 import type { MacFile } from "@/lib/onMac";
 import { chunkedUpload, macRangeSource, macReadError } from "@/lib/uploads";
 import { useThrow } from "./useThrow";
 import { WorkCards, WorkingFor, servedWork } from "./WorkCards";
-import { chatTitle, useChats, type NewChatOpts } from "./ChatList";
+import { chatTitle, useChats, withFirstChat, type NewChatOpts } from "./ChatList";
 import { ChatEdge, ChatHeader, ChatsAside } from "./ChatModeChrome";
 import { StartSuggestions, WorkPicker } from "./WorkPicker";
 import { openedFor, useWorkspace } from "@/lib/workspace";
@@ -183,7 +183,8 @@ export function AssistantDock() {
   const [seenId, setSeenId] = useState<string | null | undefined>(undefined);
   const chatMode = useChatMode((s) => s.on);
   const feedbackOn = useFeedback((s) => s.on && s.count !== null);
-  const [chats, reloadChats] = useChats(real && chatMode);
+  const [listed, reloadChats] = useChats(real && chatMode);
+  const [firstSend, setFirstSend] = useState<{ draftId: string; item: Queued; title: string; at: number } | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const bubbleRef = useRef<HTMLButtonElement>(null);
   const cardRef = useRef<HTMLElement>(null);
@@ -201,6 +202,10 @@ export function AssistantDock() {
   const activeDraftId = useChatDrafts((s) => (chatMode ? s.activeDraftId : null));
   const replyDrafts = useChatDrafts((s) => s.replyDrafts);
   const activeDraft = activeDraftId ? (chatDrafts.find((d) => d.id === activeDraftId) ?? null) : null;
+  // A draft owns the outgoing message until we have a chat id. From then on, only that empty
+  // chat shows the preview. A push with the real message can arrive before the POST response.
+  const creating = firstSend && activeDraftId === firstSend.draftId ? firstSend : null;
+  const preview = creating ?? (!activeDraft && view && !view.messages.length && firstSend?.item.chat === view.id ? firstSend : null);
   // the AI picked in a chat's message box (null: back to the default), by chat, until a message takes it to the server
   const [picks, setPicks] = useState<Record<string, Selection | null>>({});
   const picked = activeDraft ? activeDraft.ai : view && picks[view.id];
@@ -351,7 +356,7 @@ export function AssistantDock() {
   const currentKey = activeDraft ? `draft:${activeDraft.id}` : view?.id;
   // The newest message in view (useFollowEnd). After the chat-mode layout above, which gives the list its width, and so
   // its height
-  const { follow, away, toEnd } = useFollowEnd(() => bottom.current?.parentElement, collapsed && !chatMode ? null : `${chatMode} ${currentKey}`, [view?.messages.length, last?.text, last?.steps?.length, last?.progress?.result, view?.pending]);
+  const { follow, away, toEnd } = useFollowEnd(() => bottom.current?.parentElement, collapsed && !chatMode ? null : `${chatMode} ${currentKey}`, [view?.messages.length, last?.text, last?.steps?.length, last?.progress?.result, view?.pending, preview?.item.id]);
   // the list folded away opens over the chat from its button, until a chat is picked
   const [listOpen, setListOpen] = useState(false);
   // a finished edit whose draft card is in the chat shows as that one card
@@ -373,7 +378,7 @@ export function AssistantDock() {
   // chat mode turned on before the workspaces are known counts as coming on once they are
   if (wsLoaded) onWas.current = chatMode;
   const leaving = !activeDraft && !!view && view.id === elsewhere.current;
-  const openWs = activeDraft ? activeDraft.workspaceId : view?.workspace;
+  const openWs = activeDraft ? activeDraft.workspaceId : preview?.item.workspace ?? view?.workspace;
   const pageCard = activeDraft
     ? (activeDraft.pagePath ? { id: `draft:${activeDraft.pagePath}`, href: activeDraft.pagePath } : undefined)
     : newest && { id: newest.id, href: newest.href };
@@ -382,8 +387,8 @@ export function AssistantDock() {
   });
   // a new chat without a picked page has no page beside it (`bare`), until it picks one, makes something, or a link is followed
   // the chat a new chat's first message is on its way to is no new chat: it keeps the page it was written beside
-  const sentTo = useRef<string | undefined>(undefined);
-  const wantsBare = activeDraft ? !activeDraft.pagePath : !!view && (leaving || (view.id !== sentTo.current && !view.messages.length && !view.pending));
+  const sentTo = useRef<{ id: string; title: string; at: number } | undefined>(undefined);
+  const wantsBare = activeDraft ? !activeDraft.pagePath : !!view && (leaving || (view.id !== sentTo.current?.id && !view.messages.length && !view.pending));
   const chatWas = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!currentKey) return;
@@ -430,7 +435,7 @@ export function AssistantDock() {
     } else if (!cm.page || cm.bare) washTo({ page: true, bare: false });
   }, [route]);
   // the chat on screen is seen once its reply and any running work cards finish: what ended in it is not marked Done in the list
-  const visible = (showChatMode || !collapsed) && !activeDraft;
+  const visible = (showChatMode || !collapsed) && !activeDraft && !preview;
   useEffect(() => {
     if (!visible || !view?.id || !view.chats || busyDot) return;
     const look = () => document.visibilityState === "visible" && void seenChat(view.id);
@@ -465,8 +470,8 @@ export function AssistantDock() {
   }, [chatMode, currentKey, openWs, wsLoaded, leaving]);
   // a reply that starts, ends or asks changes the list's groups
   useEffect(() => {
-    if (chatMode) reloadChats();
-  }, [chatMode, reloadChats, view?.id, view?.messages.length, last?.status]);
+    if (chatMode && !preview) reloadChats();
+  }, [chatMode, reloadChats, view?.id, view?.messages.length, last?.status, !!preview]);
 
   // the current project's colour, like the home page's tools (violet when Settings → Appearance turns it off)
   const tint = { "--tint": "rgb(var(--violet-600))" } as React.CSSProperties; // the project's colour (data-tint on <html>)
@@ -499,7 +504,12 @@ export function AssistantDock() {
     if (r.ok) {
       // sent again on purpose, once: a message that failed and went back to the box keeps the tick
       if (it.comments === "all") useFeedback.setState({ resend: false });
-      if (r.data.id === openId.current && sentAt !== readNumber.current) void load();
+      if (r.data.id === openId.current && sentAt !== readNumber.current) {
+        // A refresh during the first send can still contain the empty chat. Show the accepted
+        // message immediately, without replacing a newer reply that already arrived.
+        if (sentTo.current?.id === r.data.id && (viewRef.current?.id !== r.data.id || !viewRef.current.messages.length)) setView(r.data);
+        void load();
+      }
       else if (r.data.id === openId.current) setView(r.data);
       else reloadChats();
     } else {
@@ -512,27 +522,29 @@ export function AssistantDock() {
 
   const picksRef = useRef(picks);
   picksRef.current = picks;
-  const draft = activeDraft ? activeDraft.draft : view?.id ? (replyDrafts[view.id] ?? EMPTY_DRAFT) : EMPTY_DRAFT;
+  const draft = creating ? replyDrafts[creating.draftId] ?? EMPTY_DRAFT
+    : activeDraft ? activeDraft.draft : view?.id ? (replyDrafts[view.id] ?? EMPTY_DRAFT) : EMPTY_DRAFT;
   const draftRef = useRef(draft);
   draftRef.current = draft;
-  const activeQuote = activeDraft ? activeDraft.quote : quote;
+  const activeQuote = activeDraft && !creating ? activeDraft.quote : quote;
   // an external quote ("Ask assistant") while a local draft is open attaches to that draft instead of leaking across chats
   useEffect(() => {
-    if (!quote || !activeDraftId) return;
+    if (!quote || !activeDraftId || creating) return;
     useChatDrafts.getState().updateDraft(activeDraftId, { quote });
     setQuote(null);
-  }, [quote, activeDraftId, setQuote]);
+  }, [quote, activeDraftId, creating, setQuote]);
   const setDraft = useCallback(
     (updater: Draft | ((cur: Draft) => Draft)) => {
       const store = useChatDrafts.getState();
       if (useChatMode.getState().on && store.activeDraftId) {
-        store.updateDraft(store.activeDraftId, { draft: updater });
+        if (store.activeDraftId === creating?.draftId) store.setReplyDraft(creating.draftId, updater);
+        else store.updateDraft(store.activeDraftId, { draft: updater });
         return;
       }
       const curView = viewRef.current;
       if (!curView) return;
       // in chat mode, typing or attaching into an empty server chat promotes it to a local draft so switching away keeps it parked
-      if (useChatMode.getState().on && !curView.messages.length && !curView.pending) {
+      if (useChatMode.getState().on && curView.id !== sentTo.current?.id && !curView.messages.length && !curView.pending) {
         const next = typeof updater === "function" ? updater(EMPTY_DRAFT) : updater;
         if (draftEmpty(next)) return;
         const cm = useChatMode.getState();
@@ -550,7 +562,7 @@ export function AssistantDock() {
       }
       store.setReplyDraft(curView.id, updater);
     },
-    [setQuote],
+    [creating, setQuote],
   );
   // `openId` is the server chat on screen now, for replies that come back after a switch
   const openId = useRef<string | undefined>(undefined);
@@ -651,6 +663,11 @@ export function AssistantDock() {
       const chatId = viewRef.current?.id;
       const update = (fn: (d: Draft) => Draft) => {
         const store = useChatDrafts.getState();
+        // A follow-up can move from the temporary id to the new chat while its file is being read.
+        if (preview) {
+          const reply = Object.keys(store.replyDrafts).find((id) => store.replyDrafts[id]?.inline?.some((m) => m.key === key));
+          if (reply) return store.setReplyDraft(reply, fn);
+        }
         if (draftId) store.updateDraft(draftId, { draft: fn });
         else if (chatId) store.setReplyDraft(chatId, fn);
       };
@@ -677,7 +694,7 @@ export function AssistantDock() {
         if (here()) setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [setDraft],
+    [preview, setDraft],
   );
   const handlePaste = useCallback(
     (data: DataTransfer): boolean => {
@@ -918,76 +935,77 @@ export function AssistantDock() {
     // the first thing sent ends the welcome and any notice a tool left
     set({ notice: null });
     welcome.end("sent");
-    if (rawDraft) {
+    if (rawDraft || (chatMode && view && !view.messages.length && !view.pending && !busy && !queue.length && !preview)) {
       if (busy) return;
-      if (keepDraft) {
-        // a chip clicked while a draft already has content keeps that draft parked instead of wiping it
-        const baseViewId = viewRef.current?.id;
-        store.leaveDraft();
-        void (async () => {
-          let targetId = viewRef.current && !viewRef.current.messages.length && !viewRef.current.pending ? viewRef.current.id : undefined;
-          setBusy(true);
-          if (!targetId) {
-            landing.current.on = true;
-            const fresh = await startOver();
-            landing.current.on = false;
-            const stillHere = !useChatDrafts.getState().activeDraftId && viewRef.current?.id === baseViewId;
-            if (!fresh.ok) {
-              setBusy(false);
-              if (stillHere) setError(fresh.error);
-              return;
-            }
-            targetId = fresh.data.id;
-            if (stillHere) {
-              openId.current = targetId;
-              chatWas.current = targetId;
-              keyWas.current = targetId;
-              setView(fresh.data);
-            }
-          }
-          const ok = await send({ ...it, chat: targetId });
-          if (!ok && !useChatDrafts.getState().activeDraftId && openId.current === targetId) putBack(it);
-        })();
-        return;
+      const content = { files, folders, clips, refs, ...d };
+      // A suggestion can start directly from an empty server chat or beside another draft.
+      // Give it its own draft so a refusal restores just the message that was sent.
+      let snap: NewChatDraft;
+      if (curDraft) snap = { ...curDraft, draft: content };
+      else {
+        const id = store.startDraft({
+          workspaceId: rawDraft?.workspaceId ?? wsNow, pagePath: keptPageForSwitch(), draft: content, quote: usedQuote, ai: it.ai,
+        });
+        snap = useChatDrafts.getState().drafts.find((entry) => entry.id === id)!;
       }
-      const snap: NewChatDraft = { ...rawDraft, draft: { files, folders, clips, refs, ...d } };
+      if (!rawDraft) setQuote(null);
+      const line = draftPreview(snap);
+      const first = {
+        draftId: snap.id,
+        item: { ...it, workspace: snap.workspaceId ?? undefined },
+        title: line.length > 70 ? line.slice(0, 69) + "…" : line,
+        at: Date.now(),
+      };
+      setFirstSend(first);
+      setBusy(true);
+      const restore = (chat?: string) => {
+        const current = useChatDrafts.getState();
+        const nextId = chat ?? snap.id;
+        const next = current.replyDrafts[nextId];
+        if (next) current.clearReplyDraft(nextId);
+        const here = current.activeDraftId === snap.id || (!!chat && !current.activeDraftId && openId.current === chat);
+        if (here) keyWas.current = `draft:${snap.id}`;
+        current.restoreDraft(next ? { ...snap, draft: withMessage(next, it) } : snap, here);
+        setFirstSend(null);
+      };
       void (async () => {
-        let targetId = viewRef.current && !viewRef.current.messages.length && !viewRef.current.pending ? viewRef.current.id : undefined;
-        setBusy(true);
-        if (!targetId) {
+        let target = viewRef.current;
+        if (!target || target.messages.length || target.pending) {
           landing.current.on = true;
           const fresh = await startOver();
           landing.current.on = false;
-          const focused = useChatDrafts.getState().activeDraftId === snap.id;
           if (!fresh.ok) {
             setBusy(false);
-            if (focused) setError(fresh.error);
+            if (useChatDrafts.getState().activeDraftId === snap.id) setError(fresh.error);
+            restore();
             return;
           }
-          targetId = fresh.data.id;
-          useChatDrafts.getState().removeDraft(snap.id);
-          if (focused) {
-            openId.current = targetId;
-            chatWas.current = targetId;
-            keyWas.current = targetId;
-            setView(fresh.data);
-          }
-        } else {
-          useChatDrafts.getState().removeDraft(snap.id);
+          target = fresh.data;
+        }
+        const targetId = target.id;
+        const current = useChatDrafts.getState();
+        // Words typed while the chat was being created belong to its next message.
+        const followUp = current.replyDrafts[snap.id];
+        if (followUp) {
+          current.setReplyDraft(targetId, followUp);
+          current.clearReplyDraft(snap.id);
+        }
+        if (snap.pagePath) rememberChatPage(targetId, { path: snap.pagePath, ws: snap.workspaceId ?? useWorkspace.getState().currentProjectId });
+        sentTo.current = { id: targetId, title: first.title, at: first.at };
+        const item = { ...first.item, chat: targetId };
+        setFirstSend({ ...first, item });
+        if (current.activeDraftId === snap.id) {
           openId.current = targetId;
           chatWas.current = targetId;
           keyWas.current = targetId;
+          setView(target);
         }
-        if (snap.pagePath) {
-          rememberChatPage(targetId, { path: snap.pagePath, ws: snap.workspaceId ?? useWorkspace.getState().currentProjectId });
-        }
-        sentTo.current = targetId;
-        const ok = await send({ ...it, chat: targetId });
-        if (!ok) {
+        current.removeDraft(snap.id);
+        const ok = await send(item);
+        if (ok) setFirstSend(null);
+        else {
           sentTo.current = undefined;
-          const stillHere = !useChatDrafts.getState().activeDraftId && openId.current === targetId;
-          if (stillHere) keyWas.current = `draft:${snap.id}`;
-          useChatDrafts.getState().restoreDraft(snap, stillHere);
+          restore(targetId);
         }
       })();
       return;
@@ -1173,6 +1191,7 @@ export function AssistantDock() {
     if (!keepPage && !cm.bare) washTo({ bare: true });
   };
   const openChat = async (id: string) => {
+    if (id === firstSend?.draftId) return openDraft(id);
     setError(null);
     sendWhenUp.current = null;
     const hadDraft = !!useChatDrafts.getState().activeDraftId;
@@ -1279,9 +1298,17 @@ export function AssistantDock() {
   };
   /** The queued messages written in the chat on screen (one from before chats were told apart shows everywhere). */
   const shownQueue = activeDraft ? [] : queue.filter((q) => !q.chat || q.chat === view?.id);
-  const empty = chatting && (!!activeDraft || leaving || !view.messages.length);
+  const sidebarDrafts = firstSend ? chatDrafts.filter((d) => d.id !== firstSend.draftId) : chatDrafts;
+  const chats = withFirstChat(listed, firstSend ? {
+    id: firstSend.item.chat ?? firstSend.draftId, title: firstSend.title, workspace: firstSend.item.workspace,
+    at: firstSend.at, open: !!preview,
+  } : undefined, sentTo.current, view, !!activeDraft);
+  const headerTitle = preview?.title ?? (!activeDraft && view?.messages.length && !leaving
+    ? chats?.find((c) => c.id === view.id)?.title ?? "Assistant"
+    : chatTitle({ title: "", count: 0 }));
+  const empty = chatting && !preview && (!!activeDraft || leaving || !view.messages.length);
   const pending = !activeDraft && !leaving && view?.pending;
-  const canNew = activeDraft ? hasDraftContent(activeDraft) : !!view?.messages.length && !leaving;
+  const canNew = !!preview || (activeDraft ? hasDraftContent(activeDraft) : !!view?.messages.length && !leaving);
   const headBtn = "flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40";
   // a new chat in chat mode: the question and the message box in the middle of the column, the suggestions under the box
   const centred = chatMode && empty && !pending;
@@ -1373,13 +1400,13 @@ export function AssistantDock() {
           {dropping === "clips" ? "Drop clips to add them to the message" : dropping === "refs" ? "Drop to tag in the message" : "Drop files or a folder"}
         </div>
       )}
-      {chatMode && layout.list && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} onView={syncView} onScopeWorkspace={scopeWorkspace} canNew={canNew} reload={reloadChats} layout={layout} />}
-      {chatMode && !layout.list && listOpen && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} onView={syncView} onScopeWorkspace={scopeWorkspace} canNew={canNew} reload={reloadChats} onClose={() => setListOpen(false)} />}
+      {chatMode && layout.list && <ChatsAside chats={chats} drafts={sidebarDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} onView={syncView} onScopeWorkspace={scopeWorkspace} canNew={canNew} reload={reloadChats} layout={layout} />}
+      {chatMode && !layout.list && listOpen && <ChatsAside chats={chats} drafts={sidebarDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} onView={syncView} onScopeWorkspace={scopeWorkspace} canNew={canNew} reload={reloadChats} onClose={() => setListOpen(false)} />}
       <div className={cn("flex min-w-0 flex-1 flex-col", !chatMode && "contents")}>
       {chatMode ? (
         <ChatHeader
           layout={layout}
-          title={!view ? "" : !activeDraft && view.messages.length && !leaving ? (chats?.find((c) => c.open)?.title ?? "Assistant") : chatTitle({ title: "", count: 0 })}
+          title={view ? headerTitle : ""}
           dot={!activeDraft && !!view?.messages.length && !leaving && (
             processing ? (
               <Loader2 className="size-3.5 shrink-0 text-[var(--tint)] motion-safe:animate-spin" aria-label="Processing" />
@@ -1533,7 +1560,8 @@ export function AssistantDock() {
           </div>
         )}
 
-        {chatting && !empty && (() => {
+        {preview && <Message m={outgoingMessage(preview.item, preview.at)} onView={setView} waiting={{ text: "Sending…" }} />}
+        {chatting && !empty && !preview && (() => {
           const { swaps, lastAi } = modelSwapsOf(view.messages);
           return (
             <div className="flex flex-col gap-3">
@@ -1684,8 +1712,9 @@ export function AssistantDock() {
               if (routeRef.current !== path) navigate(path);
             }}
             quote={activeQuote}
-            onDropQuote={() => (activeDraftId ? useChatDrafts.getState().updateDraft(activeDraftId, { quote: null }) : setQuote(null))}
+            onDropQuote={() => (activeDraftId && !creating ? useChatDrafts.getState().updateDraft(activeDraftId, { quote: null }) : setQuote(null))}
             waiting={activeDraft ? busy : busy || thinking}
+            sending={!!creating || (!!preview && draftEmpty(draft))}
             autoFocus
             workspaceId={activeDraft ? (activeDraft.workspaceId ?? wsNow) : (view?.workspace ?? wsNow)}
             aiPicker={
@@ -1745,6 +1774,18 @@ export const turnOf = (it: Omit<Queued, "id">) => ({
 export const commentsOf = (n: AssistantView["openNotes"], fb: { withComments: boolean; resend: boolean }): Pick<Queued, "comments"> =>
   !n?.fresh.length && n?.told.length && fb.resend ? { comments: "all" } : fb.withComments ? {} : { comments: false };
 
+/** The same bubble as a saved message, with local pictures until their server ids arrive. */
+function outgoingMessage(it: Queued, at: number): AssistantMessage {
+  return {
+    id: it.id, at, role: "user", text: it.text, quote: it.quote, inline: it.inline,
+    files: it.files, localFiles: it.local, folders: it.folders, clips: it.clips, refs: it.refs,
+    pasted: it.pasted?.map((p) => p.name),
+    images: it.images?.map((im, i) => ({ id: String(i), name: im.name, src: `data:${im.type};base64,${im.data}` })),
+  };
+}
+
+const pictureSource = (image: { id: string; src?: string }) => image.src ?? `/api/assistant/images/${encodeURIComponent(image.id)}`;
+
 function SentAttachment({ message, mark }: { message: AssistantMessage; mark: InlineAttachment }) {
   const { kind, index } = mark;
   const file = message[kind]?.[index];
@@ -1754,7 +1795,7 @@ function SentAttachment({ message, mark }: { message: AssistantMessage; mark: In
   const Icon = kind === "folders" ? Folder : kind === "pasted" ? FileText : Film;
   return (
     <span className="mx-0.5 inline-flex max-w-[95%] items-center gap-1 rounded bg-white/15 px-1 align-[-3px] text-[13px] leading-5" title={name}>
-      {image ? <ChatPicture src={`/api/assistant/images/${encodeURIComponent(image.id)}`} name={name} className="size-4 rounded-sm" />
+      {image ? <ChatPicture src={pictureSource(image)} name={name} className="size-4 rounded-sm" />
         : <Icon className="size-3.5 shrink-0" aria-hidden />}
       <span className="truncate">{shortName(name)}</span>
     </span>
@@ -1867,7 +1908,7 @@ export function Message({
     );
   if (m.role === "user")
     return (
-      <div className={cn("ml-auto flex max-w-[85%] flex-col items-end gap-1", enter)}>
+      <div data-chat-message="user" className={cn("ml-auto flex max-w-[85%] flex-col items-end gap-1", enter)}>
         {m.task && (
           <Link to={`/settings/automations?task=${encodeURIComponent(m.task.id)}`} className="text-[11px] text-muted-foreground underline-offset-2 hover:underline" title="Open the scheduled task">
             Scheduled task · {m.task.name}
@@ -1881,7 +1922,7 @@ export function Message({
         {(!!m.images?.length || !!m.pasted?.length || !!m.files?.length || !!m.folders?.length || !!m.localFiles?.length || !!m.clips?.length || !!m.refs?.length) && (
           <div className="flex flex-wrap justify-end gap-1.5">
             {m.images?.map((im) => (
-              <ChatPicture key={im.id} src={`/api/assistant/images/${encodeURIComponent(im.id)}`} name={im.name} />
+              <ChatPicture key={im.id} src={pictureSource(im)} name={im.name} />
             ))}
             {m.refs?.map((r) => {
               const Icon = refIcon(r);

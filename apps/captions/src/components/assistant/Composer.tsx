@@ -35,6 +35,7 @@ export function Composer({
   quote,
   onDropQuote,
   waiting,
+  sending,
   autoFocus,
   workspaceId,
   aiPicker,
@@ -55,6 +56,7 @@ export function Composer({
   quote: string | null;
   onDropQuote: () => void;
   waiting: boolean;
+  sending?: boolean;
   autoFocus?: boolean;
   /** Workspace the chat/draft belongs to, used by the `@` and `/` quick-tag picker. */
   workspaceId?: string | null;
@@ -130,7 +132,7 @@ export function Composer({
   const empty = draftEmpty(draft);
   const blocked = readingFiles(draft) ? "Reading files" : filesPending(draft) ? "Uploading the video" : undefined;
   const send = () => {
-    if (empty || blocked) return;
+    if (empty || blocked || sending) return;
     onSend({ ...draft, ...trimMessage(text, draft.inline) });
     setOpenPaste(null);
   };
@@ -425,7 +427,7 @@ export function Composer({
             <MicButton v={v} />
             <span className="ml-auto flex min-w-0 items-center gap-1.5">
               {aiPicker}
-              <SendButton empty={empty} waiting={waiting} blocked={blocked} disabled={writing} onSend={send} onStop={onStop} />
+              <SendButton empty={empty} waiting={waiting} sending={sending} blocked={blocked} disabled={writing} onSend={send} onStop={onStop} />
             </span>
           </>
         )}
