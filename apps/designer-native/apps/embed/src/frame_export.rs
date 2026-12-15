@@ -46,7 +46,10 @@ impl FrameExport {
             (panel.with_max_x(add.rect.left() - 4.0), Layout::right_to_left(Align::Center))
         };
         let slot = slot.with_min_y(add.rect.top()).with_max_y(add.rect.bottom());
-        let mut row = ui.new_child(UiBuilder::new().id_salt(("frame_mp4", ds.uid, frame)).max_rect(slot).layout(layout));
+        // Pressing Export closes the preview and removes its slider before the release.
+        // Keep the button's identity independent of how many controls came before it.
+        let id = egui::Id::unique(("frame_mp4", ds.uid, frame));
+        let mut row = ui.new_child(UiBuilder::new().scope_id(id).max_rect(slot).layout(layout));
         let label = if self.saving.is_some() { "Exporting…" } else { "Frame as MP4" };
         let response = widgets::button(&mut row, label, false, self.saving.is_none()).on_hover_text(format!("Export {} as MP4", ds.doc.node(frame)?.name));
         if response.clicked() {
@@ -138,12 +141,14 @@ mod tests {
         let file = folder.path().join("Cover.mp4");
         let mut app = FigApp::new(session, Box::new(SaveTo(file.clone())));
         let ctx = framework::headless_context();
-        let render = |app: &mut FigApp, exports: &mut FrameExport, height, events| {
+        let mut controls = crate::video_controls::VideoControls::default();
+        let mut render = |app: &mut FigApp, exports: &mut FrameExport, height, events| {
             let mut button = None;
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, height))), events, ..Default::default() };
             app.before_input(&ctx);
             let mut out = ctx.run_ui(input, |ui| {
                 app.ui(ui);
+                controls.show(app, ui);
                 button = exports.show(app, ui).map(|response| response.rect);
             });
             out.textures_delta.clear();
@@ -168,12 +173,16 @@ mod tests {
         }
         let button = render(&mut app, &mut exports, 720.0, vec![]).expect("Frame as MP4 after scrolling to the Export section");
         assert!(app.ui.right_panel_rect.unwrap().contains_rect(button));
-        let pos = button.center();
-        for pressed in [true, false] {
-            let event = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            render(&mut app, &mut exports, 720.0, vec![Event::PointerMoved(pos), event]);
-        }
-        render(&mut app, &mut exports, 720.0, vec![]);
+        let mut click = |pos| {
+            for pressed in [true, false] {
+                let event = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                render(&mut app, &mut exports, 720.0, vec![Event::PointerMoved(pos), event]);
+            }
+            render(&mut app, &mut exports, 720.0, vec![]);
+        };
+        click(ctx.read_response(egui::Id::unique(("video", video))).unwrap().rect.center());
+        assert!(ctx.read_response(egui::Id::unique(("preview", video)).with("bar")).is_some());
+        click(button.center());
         if let Some(save) = exports.saving.take() {
             assert!(save.result.recv_timeout(Duration::from_secs(10)).unwrap());
         }
