@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import WebKit
 import XCTest
 @testable import CreatorToolsetMac
@@ -8,6 +9,7 @@ private enum Told {
     static var config: String?
     static var events: [String] = []
     static var frames = 0
+    static var draw: (() -> Void)?
     static var depth = 0, deepest = 0
     static weak var view: EmbeddedEditorView?
     static let reply = strdup(#"{"after":-1,"cursor":"text","ime":{"x":1,"y":2,"w":3,"h":18}}"#)
@@ -31,6 +33,7 @@ private enum Told {
         },
         frame: { _ in
             Told.frames += 1
+            Told.draw?()
             return UnsafePointer(Told.reply)
         },
         setWake: { _, _, _ in }
@@ -38,6 +41,140 @@ private enum Told {
 }
 
 final class EmbeddedEditorTests: XCTestCase {
+    /// A real WebKit snapshot over a Metal frame in a window that never goes on screen.
+    /// The editor shrinks into the right half with chat open, under a translucent red menu.
+    @MainActor func testChatWaveIncludesTheEditorBeforeAndAfterTheSplit() async throws {
+        let renderer = try XCTUnwrap(WaveRenderer.shared)
+        let page = AppWebView()
+        page.frame = NSRect(x: 0, y: 0, width: 320, height: 200)
+        let window = NSWindow(contentRect: page.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let host = try XCTUnwrap(window.contentView)
+        host.addSubview(page)
+        defer { page.configuration.userContentController.removeAllScriptMessageHandlers() }
+        let editor = EmbeddedEditorView(Told.embed)
+        page.editorView = editor
+        page.editorOpen = true
+        try editor.start(port: 51234, token: "test")
+        defer { Told.draw = nil; editor.destroy() }
+        let layer = try XCTUnwrap(editor.layer as? CAMetalLayer)
+        layer.device = renderer.device
+        layer.pixelFormat = .bgra8Unorm
+        layer.framebufferOnly = true
+        // Green on the left of the editor, blue on the right. Sampling at page
+        // coordinates instead of slot coordinates would turn the green check blue.
+        let colours: [UInt32] = [0xff00ff00, 0xff00ff00, 0xff0000ff, 0xff0000ff]
+        let strip = try XCTUnwrap(renderer.device.makeTexture(descriptor: .texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: 4, height: 1, mipmapped: false)))
+        strip.replace(region: MTLRegionMake2D(0, 0, 4, 1), mipmapLevel: 0, withBytes: colours, bytesPerRow: 16)
+        Told.draw = {
+            layer.drawableSize = CGSize(width: 4, height: 1)
+            guard let frame = layer.nextDrawable(), !frame.texture.isFramebufferOnly,
+                  let buffer = renderer.queue.makeCommandBuffer(), let blit = buffer.makeBlitCommandEncoder() else { return }
+            blit.copy(from: strip, to: frame.texture)
+            blit.endEncoding()
+            buffer.present(frame)
+            buffer.commit()
+        }
+        page.loadHTMLString("""
+            <body style="margin:0;background:transparent">
+            <div style="height:32px;background:white"></div>
+            <div id="chat" style="width:0;height:128px;background:white"></div>
+            <div style="position:absolute;top:48px;right:8px;width:32px;height:32px;background:rgba(255,0,0,0.5)"></div>
+            """, baseURL: nil)
+        for _ in 0 ..< 100 where page.isLoading { try await Task.sleep(for: .milliseconds(50)) }
+        page.pageZoom = 1.25
+        var before: MTLTexture?
+        for left in [0.0, 128.0] {
+            page.editorViewport = try XCTUnwrap(EditorViewport(["x": left, "y": 32.0, "width": 256 - left, "height": 128.0]))
+            _ = try await page.evaluateJavaScript("document.getElementById('chat').style.width = '\(left)px'")
+            let picture = await withCheckedContinuation { reply in
+                ChatWaveHost.snapshot(page) { reply.resume(returning: $0) }
+            }
+            let image = try XCTUnwrap(picture?.texture)
+            XCTAssertTrue(layer.framebufferOnly)
+            let read = try XCTUnwrap(renderer.device.makeTexture(descriptor: .texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: image.width, height: image.height, mipmapped: false)))
+            let buffer = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+            let blit = try XCTUnwrap(buffer.makeBlitCommandEncoder())
+            blit.copy(from: image, to: read)
+            blit.endEncoding()
+            await withCheckedContinuation { reply in
+                buffer.addCompletedHandler { _ in reply.resume() }
+                buffer.commit()
+            }
+            func pixel(_ x: Int, _ y: Int) -> UInt32 {
+                var value: UInt32 = 0
+                read.getBytes(&value, bytesPerRow: 4, from: MTLRegionMake2D(x * read.width / 320, y * read.height / 200, 1, 1), mipmapLevel: 0)
+                return value
+            }
+            XCTAssertEqual(pixel(240, 20), 0xffffffff, "toolbar")
+            XCTAssertEqual(pixel(80, 120), left == 0 ? 0xff00ff00 : 0xffffffff, "chat replaces the left side")
+            XCTAssertEqual(pixel(204, 120), left == 0 ? 0xff0000ff : 0xff00ff00, "editor resizes with the slot")
+            XCTAssertEqual(pixel(300, 120), 0xff0000ff, "editor right edge")
+            XCTAssertEqual(pixel(290, 80), 0xff80007f, "menu blends over the editor")
+            if let before {
+                try await checkWave(renderer, from: before, to: image)
+                try await checkWave(renderer, from: image, to: before)
+            }
+            before = image
+        }
+        Told.draw = nil
+        let missed = await editor.waveFrame()
+        XCTAssertNil(missed, "a frame that did not draw must release the waiting switch")
+    }
+
+    private func checkWave(_ renderer: WaveRenderer, from before: MTLTexture, to image: MTLTexture) async throws {
+        // Draw the wave while its front crosses the divider. Neither picture
+        // contains black, so a dark stretch here would be a missing layer.
+        let size = CGSize(width: image.width, height: image.height)
+        let scale = size.width / 320
+        let origin = CGPoint(x: 20 * scale, y: 20 * scale)
+        let moment = WaveClock.at(190, held: 0, release: 0, size: size, origin: origin, scale: scale)
+        let target = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: image.width,
+                                                              height: image.height, mipmapped: false)
+        target.usage = .renderTarget
+        let output = try XCTUnwrap(renderer.device.makeTexture(descriptor: target))
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = output
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        let wave = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+        renderer.encode(moment, size: size, origin: origin, tint: SIMD3(0.5, 0.2, 0.9), dark: false,
+                        into: pass, on: wave, was: before, now: image)
+        await withCheckedContinuation { reply in
+            wave.addCompletedHandler { _ in reply.resume() }
+            wave.commit()
+        }
+        var row = [UInt32](repeating: 0, count: output.width)
+        output.getBytes(&row, bytesPerRow: row.count * 4, from: MTLRegionMake2D(0, output.height / 2, output.width, 1), mipmapLevel: 0)
+        XCTAssertFalse(row.contains { $0 & 0x00e0e0e0 == 0 }, "black gap during the wipe")
+    }
+
+    @MainActor func testNativeEditorsProvideReadableFramesForTheWave() async throws {
+        guard ProcessInfo.processInfo.environment["CT_EDITOR_DYLIB"] != nil,
+              ProcessInfo.processInfo.environment["CT_DESIGNER_DYLIB"] != nil else {
+            throw XCTSkip("Needs the embedded Editor and Designer")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (name, embed) in [("editor", FilmcraftEmbed.shared), ("designer", FilmcraftEmbed.designer)] {
+            let editor = EmbeddedEditorView(try XCTUnwrap(embed))
+            editor.place(CGRect(x: 0, y: 0, width: 800, height: 600), shown: true)
+            try editor.start(port: NativeEditorRPC.pickFreePort(), token: NativeEditorRPC.generateToken(), dataDir: name, root: root)
+            defer { editor.destroy() }
+            editor.send(["t": "visible", "on": true])
+            let first = await editor.waveFrame()
+            let before = try XCTUnwrap(first?.texture, name)
+            XCTAssertFalse(before.isFramebufferOnly, name)
+            editor.place(CGRect(x: 400, y: 0, width: 400, height: 600), shown: true)
+            let second = await editor.waveFrame()
+            let after = try XCTUnwrap(second?.texture, name)
+            XCTAssertFalse(after.isFramebufferOnly, name)
+            XCTAssertEqual(after.width * 2, before.width, name)
+        }
+    }
+
     func testViewportAskAndWhoseThePointerIs() throws {
         let slot = #"{"visible":true,"x":10,"y":60,"width":800,"height":500,"interactive":true,"holes":[{"x":700,"y":60,"width":110,"height":200},{"x":0}]}"#
         XCTAssertTrue(isNativeEditorAsk("native-editor:viewport:\(slot)"))

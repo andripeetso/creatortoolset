@@ -80,9 +80,33 @@ private func editorWoke(_ user: UnsafeMutableRawPointer?) {
     DispatchQueue.main.async { MainActor.assumeIsolated { view.takeUnretainedValue().wantFrame() } }
 }
 
+/// Both editors acquire their drawable during embed.frame on the main thread. Only the frame
+/// requested for a chat wave needs to be readable. Wait for the editor's GPU work to finish
+/// before sampling it, and leave the normal display path alone between switches.
+private final class EditorMetalLayer: CAMetalLayer {
+    var nextFrame: ((CAMetalDrawable?) -> Void)?
+
+    override func nextDrawable() -> CAMetalDrawable? {
+        guard let nextFrame else { return super.nextDrawable() }
+        self.nextFrame = nil
+        let only = framebufferOnly
+        framebufferOnly = false
+        defer { framebufferOnly = only }
+        let frame = super.nextDrawable()
+        nextFrame(frame)
+        return frame
+    }
+
+    /// The editor stayed idle or closed without acquiring a drawable.
+    func cancelRequest() {
+        nextFrame?(nil)
+        nextFrame = nil
+    }
+}
+
 final class EmbeddedEditorView: NSView, NSTextInputClient {
     private let embed: FilmcraftEmbed
-    private let metal = CAMetalLayer()
+    private let metal = EditorMetalLayer()
     private var editor: UnsafeMutableRawPointer?
     /// Retained self-pointer handed to Rust's wake callback; released on the main queue after destroy.
     private var wakeBox: UnsafeMutableRawPointer?
@@ -107,6 +131,32 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     var isStarted: Bool { editor != nil }
+
+    /// Even an idle editor needs to draw once at the slot's current size. A hidden or closing
+    /// window may never present that frame, so a press must be able to carry on without it.
+    func waveFrame() async -> CAMetalDrawable? {
+        guard isStarted, !isHiddenOrHasHiddenAncestor else { return nil }
+        return await withCheckedContinuation { reply in
+            metal.cancelRequest()
+            metal.nextFrame = { frame in
+                guard let frame else { return reply.resume(returning: nil) }
+                var waiting = true
+                let finish: (CAMetalDrawable?) -> Void = { presented in
+                    guard waiting else { return }
+                    waiting = false
+                    reply.resume(returning: presented)
+                }
+                frame.addPresentedHandler { drawable in
+                    DispatchQueue.main.async { finish(drawable as? CAMetalDrawable) }
+                }
+                // Allow a slow first draw to finish before timing out its presentation.
+                DispatchQueue.main.async {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { finish(nil) }
+                }
+            }
+            wantFrame()
+        }
+    }
 
     /// Makes the editor in this view's layer, with its control server on `port`. `dataDir`: the folder in this app's
     /// own (Application Support) where what the person set in it is kept.
@@ -138,6 +188,7 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
     func destroy() -> Bool {
         guard let editor, !calling else { return false }
         self.editor = nil
+        metal.cancelRequest()
         themeWatch = nil
         watching.forEach(NotificationCenter.default.removeObserver)
         watching = []
@@ -239,6 +290,7 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
         calling = true
         while !held.isEmpty { embed.event(editor, held.removeFirst()) }
         let reply = EditorFrame(embed.frame(editor).map { String(cString: $0) } ?? "")
+        metal.cancelRequest()
         calling = false
         if let choice = reply.themeChoice { onThemeChoice?(choice) }
         if let summary = reply.designerExport, summary != last.designerExport { onDesignerExport?(summary) }

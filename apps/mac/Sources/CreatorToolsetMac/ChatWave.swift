@@ -28,7 +28,7 @@ private let waveLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Creator
 /// - `"stop"`: chat mode was switched again; the wave goes at once, and so does a press that has none up yet
 /// - `"ready"`: the pointer came onto the button; a picture of the screen is taken now, so a press shows the wave at
 ///   once (on a big window, a picture can take half a second: what a press would wait for)
-final class ChatWaveHost {
+@MainActor final class ChatWaveHost {
     private weak var view: WKWebView?
     private var wave: ChatWaveView?
     /// The answers to "drawn", given when the wave is over (or cut short): every one asked for meanwhile.
@@ -41,6 +41,7 @@ final class ChatWaveHost {
     /// none is).
     private var early: (picture: Picture, at: CFTimeInterval)?
     private var earlyWaiting: [(Picture?) -> Void]?
+    private var earlySlot: WaveSlot?
     /// A switch is on its way, from the press until its wave is over: a picture taken meanwhile could be of either
     /// screen, so none is taken or kept.
     private var switching = false
@@ -61,6 +62,8 @@ final class ChatWaveHost {
         case "drawn":
             guard let view, let wave else { return reply(true, nil) }
             drawn.append(reply)
+            // A repeated message waits for this same sweep. It must not reset either clock.
+            guard drawn.count == 1 else { return }
             waveLog.notice("new screen drawn at \(Int(wave.elapsed)) ms")
             // (a page from before holding still has its own entrances running: the wave waits for its picture)
             if !oldPage { wave.pageDrawn() }
@@ -69,12 +72,11 @@ final class ChatWaveHost {
             let wait = oldPage ? max(0, 420 - wave.elapsed) / 1000 : 0
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak view, weak wave] in
                 guard let view, let wave, wave.superview != nil else { return }
-                view.takeSnapshot(with: nil) { image, _ in
-                    WaveRenderer.shared?.picture(image?.cgImage(forProposedRect: nil, context: nil, hints: nil)) { [weak wave] picture in
-                        guard let wave, wave.superview != nil else { return }
-                        if let picture { wave.setNew(picture.texture) } else { wave.finish() }
-                        waveLog.notice("new screen's picture at \(Int(wave.elapsed)) ms")
-                    }
+                Self.snapshot(view) { [weak wave] picture in
+                    guard let wave, wave.superview != nil else { return }
+                    // Without a second picture, keep revealing the live page behind the front.
+                    if let picture { wave.setNew(picture.texture) } else { wave.pageDrawn() }
+                    waveLog.notice("new screen's picture at \(Int(wave.elapsed)) ms")
                 }
             }
         case "stop":
@@ -98,26 +100,24 @@ final class ChatWaveHost {
     /// A picture of the screen as it is now, kept for a press in the next few seconds. Taken after the screen's next
     /// update, so with the button's look under the pointer.
     private func prepare() {
-        guard !switching, wave == nil, earlyWaiting == nil, let view, let renderer = WaveRenderer.shared else { return }
+        guard !switching, wave == nil, earlyWaiting == nil, let view else { return }
         // (taking one holds the page still for as long: not again while the last is fresh)
-        if let e = early, CACurrentMediaTime() - e.at < 2 { return }
+        let slot = WaveSlot(view)
+        if let e = early, earlySlot == slot, CACurrentMediaTime() - e.at < 2 { return }
+        early = nil
+        earlySlot = slot
         waveLog.notice("ready: taking the picture early")
         earlyWaiting = []
-        view.takeSnapshot(with: nil) { image, _ in
-            renderer.picture(image?.cgImage(forProposedRect: nil, context: nil, hints: nil)) { [weak self] picture in
-                guard let self else { return }
-                let at = CACurrentMediaTime()
-                let waiting = self.earlyWaiting ?? []
-                self.earlyWaiting = nil
-                // kept only for a press still to come: one a press took is of the screen before its switch, and a
-                // second quick press showed it, the new screen there before its wave (owner, 11-14: "sometimes when
-                // fast clicking the image changes before the shockwave does")
-                if let picture, waiting.isEmpty, !self.switching { self.early = (picture, at) }
-                waiting.forEach { $0(picture) }
-                // (a picture of a big window is large: not kept past its use)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.1) { [weak self] in
-                    if self?.early?.at == at { self?.early = nil }
-                }
+        Self.snapshot(view) { [weak self] picture in
+            guard let self else { return }
+            let at = CACurrentMediaTime()
+            let waiting = self.earlyWaiting ?? []
+            self.earlyWaiting = nil
+            // A picture already used for a press must not be reused for the next one.
+            if let picture, waiting.isEmpty, !self.switching { self.early = (picture, at) }
+            waiting.forEach { $0(picture) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.1) { [weak self] in
+                if self?.early?.at == at { self?.early = nil }
             }
         }
     }
@@ -125,18 +125,33 @@ final class ChatWaveHost {
     /// The screen as it is on show now: the picture taken as the pointer came onto the button when it is recent (or
     /// still being taken: that comes sooner than a new one), else a new one.
     private func screenNow(_ done: @escaping (Picture?, Bool) -> Void) {
-        if let e = early, CACurrentMediaTime() - e.at < 3 {
+        guard let view else { return done(nil, false) }
+        let sameSlot = earlySlot == WaveSlot(view)
+        if let e = early, sameSlot, CACurrentMediaTime() - e.at < 3 {
             early = nil
             return done(e.picture, true)
         }
         early = nil
-        if earlyWaiting != nil { return earlyWaiting!.append { done($0, true) } }
+        if sameSlot, earlyWaiting != nil { return earlyWaiting!.append { done($0, true) } }
         // not after the next update: the page changes only once this is answered
+        Self.snapshot(view, afterUpdates: false) { done($0, false) }
+    }
+
+    /// WebKit leaves a transparent hole where the native editor or Designer draws. Take
+    /// both pictures together, at this layout, before the wave bends any of their pixels.
+    static func snapshot(_ view: WKWebView, afterUpdates: Bool = true, done: @escaping (Picture?) -> Void) {
+        guard let renderer = WaveRenderer.shared else { return done(nil) }
+        let slot = WaveSlot(view)
+        let editor = (view as? AppWebView)?.editorView
         let config = WKSnapshotConfiguration()
-        config.afterScreenUpdates = false
-        view?.takeSnapshot(with: config) { image, _ in
-            guard let renderer = WaveRenderer.shared else { return done(nil, false) }
-            renderer.picture(image?.cgImage(forProposedRect: nil, context: nil, hints: nil)) { done($0, false) }
+        config.afterScreenUpdates = afterUpdates
+        Task {
+            async let page = renderer.pagePicture(view, config)
+            let frame = slot == nil ? nil : await editor?.waveFrame()
+            guard let picture = await page, WaveSlot(view) == slot else { return done(nil) }
+            guard let slot else { return done(picture) }
+            guard let frame else { return done(nil) }
+            done(renderer.composite(picture, over: frame, in: slot.rect))
         }
     }
 
@@ -144,7 +159,7 @@ final class ChatWaveHost {
         // the press, as near as the app can tell: the page asks as the mouse goes down
         let pressed = CACurrentMediaTime()
         wave?.finish()
-        guard let view, let renderer = WaveRenderer.shared, let x = start["x"] as? Double, let y = start["y"] as? Double else { return reply(false, nil) }
+        guard view != nil, let renderer = WaveRenderer.shared, let x = start["x"] as? Double, let y = start["y"] as? Double else { return reply(false, nil) }
         // (a press still waiting for its picture gives way to this one, its sound too)
         if switching { sound.end() }
         switching = true
@@ -196,6 +211,23 @@ final class ChatWaveHost {
     }
 }
 
+/// The actual AppKit frame already includes page zoom. Use fractions of the view so
+/// the editor lines up with the page at any backing scale, including a partial slot.
+private struct WaveSlot: Equatable {
+    let id: ObjectIdentifier
+    let rect: CGRect
+
+    @MainActor init?(_ view: WKWebView) {
+        guard let editor = (view as? AppWebView)?.editorView, !editor.isHiddenOrHasHiddenAncestor,
+              editor.superview != nil, !editor.bounds.isEmpty, !view.bounds.isEmpty else { return nil }
+        let r = view.convert(editor.bounds, from: editor)
+        let b = view.bounds
+        id = ObjectIdentifier(editor)
+        rect = CGRect(x: (r.minX - b.minX) / b.width, y: (r.minY - b.minY) / b.height,
+                      width: r.width / b.width, height: r.height / b.height)
+    }
+}
+
 /// The shader, compiled when the app starts (a Swift package compiles no .metal files).
 private let waveShader = """
 #include <metal_stdlib>
@@ -209,6 +241,16 @@ vertex V waveVertex(uint id [[vertex_id]]) {
     v.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
     v.uv = float2(p.x, 1.0 - p.y);
     return v;
+}
+
+// WebKit supplies premultiplied colour. Keep its menus, floating chat and shadows
+// over the editor and give the wave one solid picture to sample across the divider.
+fragment float4 wavePage(V v [[stage_in]], constant float4 &slot [[buffer(0)]],
+                         texture2d<float> page [[texture(0)]], texture2d<float> editor [[texture(1)]]) {
+    constexpr sampler sm(address::clamp_to_edge, filter::linear);
+    float4 p = page.sample(sm, v.uv);
+    float3 under = editor.sample(sm, (v.uv - slot.xy) / slot.zw).rgb;
+    return float4(p.rgb + (1.0 - p.a) * under, 1.0);
 }
 
 struct U {
@@ -491,6 +533,7 @@ final class WaveRenderer {
     let device: MTLDevice
     let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let pagePipeline: MTLRenderPipelineState
     private let loader: MTKTextureLoader
     var was: MTLTexture?
     var now: MTLTexture?
@@ -515,6 +558,9 @@ final class WaveRenderer {
         c.destinationRGBBlendFactor = .oneMinusSourceAlpha
         c.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         pipeline = try device.makeRenderPipelineState(descriptor: d)
+        d.fragmentFunction = library.makeFunction(name: "wavePage")
+        c.isBlendingEnabled = false
+        pagePipeline = try device.makeRenderPipelineState(descriptor: d)
         loader = MTKTextureLoader(device: device)
     }
 
@@ -524,14 +570,38 @@ final class WaveRenderer {
         try loader.newTexture(cgImage: image, options: textureOptions)
     }
 
-    /// The same, made off the main thread, which draws the wave (copying a picture of a 6K window takes tens of
-    /// milliseconds: frames the wave would miss); `done` runs on the main thread, with nil when there is no picture.
-    func picture(_ image: CGImage?, _ done: @escaping (Picture?) -> Void) {
-        guard let image else { return done(nil) }
-        let space = image.colorSpace
-        loader.newTexture(cgImage: image, options: textureOptions) { texture, _ in
-            DispatchQueue.main.async { done(texture.map { Picture(texture: $0, space: space) }) }
-        }
+    @MainActor func pagePicture(_ view: WKWebView, _ config: WKSnapshotConfiguration) async -> Picture? {
+        guard let image = try? await view.takeSnapshot(configuration: config),
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let texture = try? await loader.newTexture(cgImage: cg, options: textureOptions) else { return nil }
+        return Picture(texture: texture, space: cg.colorSpace)
+    }
+
+    /// One pass per snapshot on the wave's own queue. Keep the drawable out of the
+    /// editor's reuse pool only until this pass has read it, never for the whole wave.
+    func composite(_ page: Picture, over frame: CAMetalDrawable, in rect: CGRect) -> Picture? {
+        let source = frame.texture
+        guard source.device.registryID == device.registryID, !source.isFramebufferOnly else { return nil }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: page.texture.width,
+                                                         height: page.texture.height, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        d.storageMode = .private
+        guard let result = device.makeTexture(descriptor: d), let buffer = queue.makeCommandBuffer() else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = result
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let enc = buffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        var slot = SIMD4(Float(rect.minX), Float(rect.minY), Float(rect.width), Float(rect.height))
+        enc.setRenderPipelineState(pagePipeline)
+        enc.setFragmentBytes(&slot, length: MemoryLayout.size(ofValue: slot), index: 0)
+        enc.setFragmentTexture(page.texture, index: 0)
+        enc.setFragmentTexture(source, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+        buffer.addCompletedHandler { [frame] _ in withExtendedLifetime(frame) {} }
+        buffer.commit()
+        return Picture(texture: result, space: page.space)
     }
 
     private let textureOptions: [MTKTextureLoader.Option: Any] = [
@@ -685,7 +755,9 @@ final class ChatWaveView: NSView, CAMetalDisplayLinkDelegate {
 
     /// The page has drawn the new screen (it is on show under the wave).
     func pageDrawn() {
-        shared.withLock { $0.drawnAt = (CACurrentMediaTime() - $0.started) * 1000 }
+        shared.withLock {
+            if $0.drawnAt == nil { $0.drawnAt = (CACurrentMediaTime() - $0.started) * 1000 }
+        }
     }
 
     func setNew(_ texture: MTLTexture) {
