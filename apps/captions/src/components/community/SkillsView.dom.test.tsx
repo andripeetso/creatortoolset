@@ -69,6 +69,46 @@ it("skills are one list, each tagged with where it is used, and a skill file dro
   expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Skill"]')!.value).toContain("The narration is the clock.");
 });
 
+it("fills a plain file's usage on drop and file selection, keeping a line the creator typed", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  act(() => root.render(<SkillsView />));
+  const file = new File(["# Online documentary\n\nCheck the sources."], "notes.md");
+  const drop = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(drop, "dataTransfer", { value: { types: ["Files"], files: [file], items: [] } });
+  await act(async () => { host.querySelector("h2")!.dispatchEvent(drop); });
+  const line = [...document.querySelectorAll<HTMLInputElement>('input[aria-label="When to use it"]')].at(-1)!;
+  expect(line.value).toBe(VIDEO_SKILLS.documentary.when);
+  const picker = line.closest("form")!.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const choose = async (next: File) => {
+    Object.defineProperty(picker, "files", { value: [next], configurable: true });
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+  };
+  await choose(new File(["# Editing interviews\n\nKeep the question."], "notes.md"));
+  expect(line.value).toBe("Use for requests about Editing interviews.");
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(line, "Only for interviews in the studio.");
+    line.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await choose(file);
+  expect(line.value).toBe("Only for interviews in the studio.");
+  act(() => root.unmount());
+  host.remove();
+});
+
+it("keeps a matching personal skill’s saved usage when the file has no description", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  act(() => root.render(<SkillsView />));
+  const file = new File(["# Hooks\n\nUse when writing a general introduction."], "notes.md");
+  const drop = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(drop, "dataTransfer", { value: { types: ["Files"], files: [file], items: [] } });
+  await act(async () => { host.querySelector("h2")!.dispatchEvent(drop); });
+  expect([...document.querySelectorAll<HTMLInputElement>('input[aria-label="When to use it"]')].at(-1)?.value).toBe("Use for hooks");
+  act(() => root.unmount());
+  host.remove();
+});
+
 it("opens the shipped instructions for editing and keeps video skills off unrelated tools", () => {
   useAuth.setState({ me: { username: "ada", role: "admin", cloud: false, off: [] } });
   const host = document.body.appendChild(document.createElement("div"));

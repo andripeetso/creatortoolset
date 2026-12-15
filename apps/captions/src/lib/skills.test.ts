@@ -1,6 +1,28 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseSkillFile, pickSkillFile } from "@contracts/skills";
-import { droppedSkillFile, removeSkill, updateSkill } from "./skills";
+import { parseSkillFile, pickSkillFile, SKILL_LIMITS } from "@contracts/skills";
+import { videoSkills } from "@contracts/video-skills";
+import { droppedSkillFile, removeSkill, suggestedSkillWhen, updateSkill } from "./skills";
+
+describe("usage suggestions for skill files without a description", () => {
+  it("prefers explicit usage over a matching built-in name", () => {
+    expect(suggestedSkillWhen("Online documentary", "# Online documentary\n\n## When to use it\n\nFor interviews only.\n\nKeep the full quote.")).toBe("For interviews only.");
+    expect(suggestedSkillWhen("Hooks", "When to use: For openings.")).toBe("For openings.");
+    expect(suggestedSkillWhen("Hooks", "# Hooks\nUse this skill when cutting a reel.\nShow the result.")).toBe("Use this skill when cutting a reel.");
+  });
+
+  it("uses the matching built-in line or a name-based suggestion without copying arbitrary instructions", () => {
+    for (const skill of videoSkills) expect(suggestedSkillWhen(skill.name.toLowerCase(), "# Title\nDo this first.")).toBe(skill.when);
+    expect(suggestedSkillWhen("Interview pacing", "Wait three seconds.")).toBe("Use for requests about Interview pacing.");
+    expect(suggestedSkillWhen("", "Wait three seconds.")).toBe("Use when this skill is requested by name.");
+  });
+
+  it("keeps the suggestion to one editable line within the field limit", () => {
+    const line = suggestedSkillWhen("Audio", "Use when " + "editing audio ".repeat(20) + "\nLeave a breath.");
+    expect(line.length).toBeLessThanOrEqual(SKILL_LIMITS.when);
+    expect(line).toMatch(/^Use when .*…$/);
+    expect(line).not.toContain("breath");
+  });
+});
 
 it("sends the version shown in Settings with both edits and deletes", async () => {
   const skill = { id: "s", name: "Hooks", when: "For openings", body: "Be brief", on: true, createdAt: 1, updatedAt: 4 };

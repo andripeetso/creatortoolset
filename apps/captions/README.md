@@ -46,6 +46,11 @@ everywhere. An update keeps the existing scope, which can include other workspac
 or open **Version history** from a personal skill's menu in **Settings → Skills** to restore earlier text.
 Personal skills supplement the built-in guidance. They stay separate from shared skills and Community.
 
+When importing a skill in **Settings → Skills**, the file’s `description` header fills **When to use it**.
+Describe the request that should open the skill, for example “Use when editing a recorded interview.”
+For files without a description, the form keeps an existing usage line or suggests one from the file’s
+usage notes, a matching built-in skill or the skill name. You can edit it before saving.
+
 **Skill suggestions** starts off in each workspace. Turn it on to let Assistant look for repeated feedback in
 your approved edits with an editing style during video work. You can exclude individual skills from suggestions.
 Each suggestion shows your words from two different edits and needs the same review. Dismissed suggestions

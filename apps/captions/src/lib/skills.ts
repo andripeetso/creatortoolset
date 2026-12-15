@@ -1,6 +1,6 @@
 import type { EditFormat } from "@contracts/editor-policy";
-import type { VideoOverrides, VideoSettings } from "@contracts/video-skills";
-import type { SharedSkill, Skill, SkillDraft, SkillLearning, SkillPlace, SkillRevision } from "@contracts/skills";
+import { videoSkills, type VideoOverrides, type VideoSettings } from "@contracts/video-skills";
+import { oneLine, SKILL_LIMITS, type SharedSkill, type Skill, type SkillDraft, type SkillLearning, type SkillPlace, type SkillRevision } from "@contracts/skills";
 import { bodyOf } from "@/lib/body";
 
 /** Settings → Skills: the page's calls to /api/skills (api/skills.ts). A refusal's own words are the error. */
@@ -30,6 +30,15 @@ export const restoreSkill = (id: string, revision: number, expected: number) => 
 export const setSkillLearning = (workspace: string, patch: { enabled: boolean } | { skill: string; excluded: boolean }) =>
   call<SkillLearning>(`/learning/${encodeURIComponent(workspace)}`, "PUT", patch);
 export const setSharedOn = (id: string, on: boolean) => call<SharedSkill>(`/shared/${encodeURIComponent(id)}`, "PATCH", { on });
+
+/** Suggest a usage line for an import only. Ordinary instructions belong in the body. */
+export function suggestedSkillWhen(name: string, body: string): string {
+  const usage = /^(?:#{1,6}[ \t]+)?when to use(?: it| this skill)?[ \t]*(?::[ \t]*|\n\s*)([^\n]+)/im.exec(body)?.[1]
+    ?? /^Use (?:this skill )?(?:when|for) .+$/im.exec(body)?.[0];
+  const builtIn = videoSkills.find(s => s.name.toLowerCase() === name.toLowerCase());
+  const line = oneLine(usage ?? "") || builtIn?.when || (name ? `Use for requests about ${name}.` : "Use when this skill is requested by name.");
+  return line.length <= SKILL_LIMITS.when ? line : line.slice(0, SKILL_LIMITS.when - 1).replace(/\s+\S*$/, "") + "…";
+}
 
 /** A dropped item as the browser hands it over: a file, or a folder to look through. */
 type Entry = { isFile: boolean; isDirectory: boolean; fullPath: string; file?: (ok: (f: File) => void, no: (e: unknown) => void) => void; createReader?: () => { readEntries: (ok: (list: Entry[]) => void, no: (e: unknown) => void) => void } };

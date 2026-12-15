@@ -27,7 +27,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useCachedLoad } from "@/lib/local-cache";
-import { addSkill, droppedSkillFile, listSkills, removeSkill, setSharedOn, updateSkill } from "@/lib/skills";
+import { addSkill, droppedSkillFile, listSkills, removeSkill, setSharedOn, suggestedSkillWhen, updateSkill } from "@/lib/skills";
 import { cn } from "@/lib/utils";
 import { Card, EmptyRow, ErrorRow, FormDialog, ListRow, LoadingRow, RowMenu, Section, SettingsSelect, markSave, saveFailed } from "@/components/settings/ui";
 import { msg } from "@/components/settings/helpers";
@@ -70,7 +70,7 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
           if ("error" in read) return void toast.error(read.error);
           const matches = own.filter(s => s.name.trim().toLowerCase() === read.name.trim().toLowerCase());
           const skill = matches.length === 1 ? matches[0] : undefined;
-          setEditing({ skill, draft: { ...read, when: read.when || skill?.when || "" } });
+          setEditing({ skill, draft: read });
         },
         () => void toast.error("Could not read the file"),
       );
@@ -209,9 +209,15 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+function importedDraft(read: SkillDraft, initial: Skill | null, typedWhen = ""): SkillDraft {
+  const when = typedWhen || read.when || initial?.when || suggestedSkillWhen(read.name, read.body);
+  return { ...read, when };
+}
+
 /** Add or edit one skill, and tag where it is used. A dropped or chosen file fills the fields; what is saved is what the fields show. */
 function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: readonly SkillPlace[]; initial: Skill | null; draft?: SkillDraft; onClose: () => void; onSaved: () => void }) {
-  const [d, setD] = useState<SkillDraft>(() => draft ?? { name: initial?.name ?? "", when: initial?.when ?? "", body: initial?.body ?? "" });
+  const [d, setD] = useState<SkillDraft>(() => draft ? importedDraft(draft, initial) : { name: initial?.name ?? "", when: initial?.when ?? "", body: initial?.body ?? "" });
+  const typedWhen = useRef("");
   const [place, setPlace] = useState<SkillPlace>(() => (initial ? placeOf(initial) : places[0]!));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -220,6 +226,7 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
   const byLine = opensByLine(place);
   const set = (patch: Partial<SkillDraft>) => {
     setError(null);
+    if (patch.when !== undefined) typedWhen.current = patch.when;
     setD((cur) => ({ ...cur, ...patch }));
   };
 
@@ -227,7 +234,8 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
     const read = await draftOf(file);
     if ("error" in read) return setError(read.error);
     setError(null);
-    setD((cur) => ({ name: read.name || cur.name, when: read.when || cur.when, body: read.body }));
+    const manual = typedWhen.current;
+    setD((cur) => importedDraft({ ...read, name: read.name || cur.name }, initial, manual));
   };
   const drop = (e: DragEvent) => {
     e.preventDefault();
