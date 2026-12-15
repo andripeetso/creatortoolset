@@ -1200,6 +1200,8 @@ export const sendTurn = (sessionId: string, input: TurnInput) =>
   fetch(`/api/workshop/sessions/${sessionId}/chat`, jsonInit(input)).then((r) => json<{ ask: ChatMessage; reply: ChatMessage }>(r));
 export const deleteChatMessage = (sessionId: string, messageId: string) =>
   fetch(`/api/workshop/sessions/${sessionId}/chat/${messageId}`, { method: "DELETE" }).then((r) => json<{ ok: true }>(r));
+export const steerTurn = (sessionId: string, messageId: string, text: string) =>
+  fetch(`/api/workshop/sessions/${sessionId}/chat/${messageId}/steer`, jsonInit({ text })).then((r) => json<{ accepted: boolean }>(r));
 /** Stops a running turn; its partial edits are undone and the message ends as "Stopped". */
 export const stopTurn = (sessionId: string, messageId: string) =>
   fetch(`/api/workshop/sessions/${sessionId}/chat/${messageId}/stop`, { method: "POST" }).then((r) => json<{ ok: true }>(r));

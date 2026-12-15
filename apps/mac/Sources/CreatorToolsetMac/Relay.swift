@@ -136,10 +136,15 @@ final class DeviceAPI {
         var value: T?
     }
 
+    // A long poll for every busy worker must not use up the connections that
+    // deliver their answers and heartbeats on servers using HTTP/1.1.
+    private static let inputPolls = URLSession(configuration: .ephemeral)
+
     private func synchronousData(_ request: URLRequest) -> (data: Data, status: Int?, error: Error?) {
         let done = DispatchSemaphore(value: 0)
         let box = Box<(Data?, HTTPURLResponse?, Error?)>()
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        let session = request.url?.lastPathComponent == "steer" ? Self.inputPolls : URLSession.shared
+        session.dataTask(with: request) { data, response, error in
             box.value = (data, response as? HTTPURLResponse, error)
             done.signal()
         }.resume()
@@ -708,6 +713,12 @@ final class RelayRunner {
         limitsOnFirstRun(driver: request.driver)   // connected: Settings → Usage shows how much of the plan is left
         var req = request
         let base = "/api/devices/relay/\(req.id)"
+        let input = req.canSteer ? LiveInput { [api] body in
+            let response = try api.call("POST", "\(base)/steer", body, tries: body.isEmpty ? 1 : 2, timeout: body.isEmpty ? 25 : 5)
+            guard response.status == 200 else { return nil }
+            return try JSONSerialization.jsonObject(with: response.data) as? [String: Any]
+        } : nil
+        req.liveInput = input
         // The reply's end goes to the server once, and frees its slot. A run kept for work its AI left running
         // (LiveRun) tells it when the reply ends, long before the run itself does.
         func deliver(_ route: String, _ body: [String: Any]) -> Bool {
@@ -728,6 +739,7 @@ final class RelayRunner {
             reported = true
             told.unlock()
             guard first else { return }
+            input?.finish()
             defer { slots.signal() }
             switch end {
             case .success(let answer):
@@ -780,7 +792,7 @@ final class RelayRunner {
                 req.user = jobs.instructions(script: script) + "\n\n" + req.user
             }
             let cli = binary(opts.driver, home: home) ?? opts.driver
-            let turn = LiveRun.Turn(send: { [self] text in
+            var turn = LiveRun.Turn(send: { [self] text in
                 // a blip is not a stop: the next post carries the whole text anyway
                 guard let reply = try? api.call("POST", "\(base)/text", ["text": text]) else { return true }
                 if reply.status == 404 { try? jobs.stop(); return false }
@@ -802,6 +814,7 @@ final class RelayRunner {
                 guard reply.status == 200, let obj = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any] else { return nil }
                 return obj["status"] as? String
             })
+            turn.input = input
             // the chat's run is still up, kept for work its AI left running: this reply goes to that same CLI
             if let kept = liveRuns.run(for: req, opts) {
                 _ = try prepareFolder(req, work: work, tmp: FileManager.default.temporaryDirectory)   // this message's files, into the run's folder

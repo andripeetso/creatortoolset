@@ -54,6 +54,23 @@ function openMenuItem(bubble: HTMLButtonElement, label: string) {
   return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((i) => i.textContent === label)!;
 }
 
+it("sends a queued message to the active reply without hitting Stop", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({ id: "active", role: "assistant", text: "Working", at: 2, status: "thinking" }, [
+    { id: "extra", role: "user", text: "Check the wording", at: 3 },
+    { id: "queued", role: "assistant", text: "", at: 4, status: "thinking", wait: { for: "reply", text: "Waiting" } },
+  ]);
+  const posts: unknown[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") posts.push([url, JSON.parse(String(init.body))]);
+    return url.endsWith("/steer") ? Response.json({ accepted: true }) : new Response(null, { status: 404 });
+  });
+  const button = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Steer");
+  expect(button).toBeDefined();
+  await act(async () => button!.click());
+  expect(posts).toEqual([["/api/assistant/steer", { target: "active", queued: "queued" }]]);
+});
+
 it("Hide until restart takes the bubble away, and Chat Mode brings it back", async () => {
   const bubble = await mountDock({ id: "r", role: "assistant", text: "Hello", at: 2, status: "done" });
   const hide = openMenuItem(bubble()!, "Hide until restart");

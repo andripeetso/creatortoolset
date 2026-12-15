@@ -48,6 +48,8 @@ export interface AssistantMessage {
   role: "user" | "assistant" | "note";
   text: string;
   at: number;
+  /** Input delivered to an existing reply, kept in history under its own user message. */
+  steerOf?: string;
   /** An assistant reply: thinking until it's done or fails. */
   status?: "thinking" | "done" | "error";
   /** A reply that failed after streaming partial text (status "error"): the failure line shown below `text` (when absent, `text` itself is the error). */

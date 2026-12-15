@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { Steering } from "./steering";
 import { track } from "./telemetry";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -59,6 +60,7 @@ export interface MacSession {
 }
 
 export interface MacOpts {
+  steer?: boolean;
   /** Claude may search and read the web (WebSearch, WebFetch). */
   web?: boolean;
   /** Long work nobody watches word by word: queued behind what a person waits on. */
@@ -305,6 +307,7 @@ export class MacClaudeError extends Error {
 
 
 interface Req {
+  steering?: Steering;
   id: string;
   /** the queue step it was asked for, whose spend it adds to (tallyInto); not kept across a restart */
   sink?: Tally;
@@ -347,6 +350,12 @@ interface Req {
 }
 
 const reqs = new Map<string, Req>();
+
+export function toolSteer(username: string, turn: string) {
+  for (const r of reqs.values()) {
+    if (r.keep?.kind === "assistant" && r.keep.username === username && r.keep.turn === turn) return r.steering?.takeForTool();
+  }
+}
 type ReplyDelivery = {
   begin: (keep: Kept, receipt: Receipt) => Promise<(() => void) | undefined>;
   received: (device: string, id: string) => Receipt["outcome"] | undefined;
@@ -631,7 +640,7 @@ export function streamMacClaude(
 }
 
 type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "permissionMode" | "keep" | "timeoutMs" | "skipFailOutcome">;
-type Hooks = Pick<MacOpts, "onStep" | "onHeartbeat" | "onAsk" | "onSession" | "onBackground" | "skipOutcome">;
+type Hooks = Pick<MacOpts, "steer" | "onStep" | "onHeartbeat" | "onAsk" | "onSession" | "onBackground" | "skipOutcome">;
 
 /** The promise of one request's answer: a new one waits for its Mac, one taken up after a restart (`claimed`) is already with it. */
 function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, onDelta: (text: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, hooks: Hooks): Promise<string> {
@@ -641,6 +650,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
     let receivedText = false;
     const r: Req = {
       ...asked,
+      steering: cancel && (hooks.steer || asked.keep?.kind === "assistant") ? new Steering(cancel) : undefined,
       onStep: hooks.onStep,
       onHeartbeat: hooks.onHeartbeat,
       onAsk: hooks.onAsk,
@@ -728,6 +738,7 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
     }, tickMs);
     function end() {
       clearInterval(check);
+      r.steering?.close();
       reqs.delete(r.id);
       waiting(r, false);
       if (r.keep && !finishing.has(r.id)) dropOpen(`${r.id}.json`);
@@ -848,6 +859,20 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const r = reqs.get(id);
     return r && r.device === c.get("device") ? r : undefined;
   };
+
+  // One long poll per active worker. The acknowledgement is separate so a lost
+  // HTTP response can be retried without writing the same input to stdin twice.
+  app.post("/:id/steer", async (c) => {
+    const r = mine(c);
+    if (!r?.claimed || !r.steering) return c.json({ error: "Not found" }, 404);
+    const b = await body(c);
+    if (typeof b.id === "string") {
+      r.steering.ack(b.id, b.accepted === true);
+      return c.json({ ok: true });
+    }
+    const input = await r.steering.listen();
+    return c.json(input.text ? { ...input, text: wellFormed(input.text) } : {});
+  });
 
   /** The text so far (or the same text: still thinking). 404 = nobody waits for it any more, stop. */
   app.post("/:id/text", async (c) => {
@@ -1157,6 +1182,7 @@ export const wellFormed = (s: string): string => s.replace(/[\uD800-\uDBFF](?![\
 // `model` (another Claude, e.g. Fable) only ever goes to a Claude provider: a Codex or Gemini run keeps its own model.
 const pack = (r: Req) => ({
   id: r.id,
+  ...(r.steering ? { steer: true } : {}),
   device: r.device,
   system: wellFormed(r.system),
   user: wellFormed(r.user),

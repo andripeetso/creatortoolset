@@ -41,6 +41,8 @@ func isSingleShotRequest(_ req: RelayRequest) -> Bool {
 
 /// One CLI's stream as a run follows it: the text of the message being written, the usage per message, and each line's updates.
 protocol RunStream {
+    var nativeTurn: String? { get }
+    var nativeThread: String? { get }
     var text: String { get }
     var seen: [String: [String: Any]] { get }
     mutating func feed(_ line: String) -> [StreamUpdate]
@@ -51,6 +53,8 @@ protocol RunStream {
 }
 
 extension RunStream {
+    var nativeTurn: String? { nil }
+    var nativeThread: String? { nil }
     var background: [String: String] { [:] }
     mutating func newTurn() {}
 }
@@ -125,7 +129,15 @@ func runAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL
     switch opts.driver {
     case "gemini": return try geminiAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "codex": return try codexAnswer(req, opts, cli: cli, work: work, send: send, step: step)
-    case "grok": return try grokAnswer(req, opts, cli: cli, work: work, send: send, step: step)
+    case "grok":
+        if req.liveInput != nil && allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode) && !req.fork {
+            var agent = opts
+            let args = req.permissionMode == "auto" ? ["--permission-mode", "auto", "agent", "stdio"] : ["agent", "--always-approve", "stdio"]
+            agent.acp = AcpLaunch(command: cli, args: args)
+            do { return try acpAnswer(req, agent, work: work, send: send, step: step, ask: ask) }
+            catch is NeedsPromptCommand { /* no prompt sent */ }
+        }
+        return try grokAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "musecode": return try museAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "cursor", "opencode", "antigravity", "pi", "acp": return try acpAnswer(req, opts, work: work, send: send, step: step, ask: ask)
     default: return try claudeAnswer(req, opts, cli: cli, work: work, send: send, step: step, ask: ask, live: live)
@@ -268,7 +280,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     }
     let answer: AcpAnswer
     do {
-        answer = try run.prompt(prompt, isSingleShot: isSingleShotRequest(req), watchdog: watchdogFor(req, base: watchdog), label: driverLabel(opts.driver))
+        answer = try run.prompt(prompt, isSingleShot: isSingleShotRequest(req), watchdog: watchdogFor(req, base: watchdog), label: driverLabel(opts.driver), input: req.liveInput, driver: opts.driver)
     } catch let error as AcpError {
         speech.lock.lock()
         let wasStopped = speech.stopped
@@ -329,9 +341,13 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     }
     let tools = [req.asks ? macTools : folder ? readTools : nil, req.web ? webTools : nil].compactMap { $0 }.joined(separator: ",")
     let resume = req.session.isEmpty ? "" : opts.resume
-    let args = claudeArguments(model: opts.model, effort: opts.effort, systemFile: systemFile.path,
+    var args = claudeArguments(model: opts.model, effort: opts.effort, systemFile: systemFile.path,
                                tools: tools, session: !req.session.isEmpty, resume: resume, fork: req.fork, mcpConfigFile: mcpFile,
                                asks: req.asks, permissionMode: req.permissionMode)
+    if req.liveInput != nil {
+        if !req.asks { args += ["--input-format", "stream-json"] }
+        args.append("--replay-user-messages")
+    }
     let home = claudeConfigDir(home: opts.home)
     let live = req.asks ? live : nil   // only a turn whose stdin stays open can take the chat's next message
     // One reply's answer, from the stream as its result line left it. A run kept past its reply (`live`) answers
@@ -385,7 +401,7 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
                                 prompt: requestText(req.user, folder: folder), folder: waitsForJSON, send: send, step: step, tmp: tmp,
                                 stream: ClaudeStream(cwd: cwd.path, narrates: !waitsForJSON), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver),
-                                live: live, turnAnswer: live == nil ? nil : { try answerOf($0) })
+                                inputChannel: req.liveInput, live: live, turnAnswer: live == nil ? nil : { try answerOf($0) })
     } catch {
         live?.close(.failure(error))
         throw error
@@ -396,6 +412,11 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     live?.close(end)
     return try end.get()
 }
+
+// Remember a CLI without live input until its executable changes. The probe
+// is its own initialize handshake, before a session or prompt is created.
+private let geminiInputLock = NSLock()
+private var geminiPromptOnly = Set<String>()
 
 /// the Mac relay answer() for Gemini: one `gemini` run in plan mode (its read tools only) in a fresh folder, or the
 /// Workshop session's; the last message is the answer. An assistant chat's turn keeps its session (chatSession) and reopens it.
@@ -427,6 +448,21 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
         try geminiPolicy(mcp: mcp != nil).write(to: file, atomically: true, encoding: .utf8)
         policy = file.path
     }
+    if req.liveInput != nil {
+        let modified = try? fm.attributesOfItem(atPath: realPath(cli))[.modificationDate]
+        let key = cli + "@" + String(describing: modified)
+        if !geminiInputLock.withLock({ geminiPromptOnly.contains(key) }) {
+            var agent = opts
+            agent.env.merge(geminiSignInEnv) { _, value in value }
+            var args = ["--acp", "--approval-mode", open ? "yolo" : "plan", "--skip-trust"]
+            if !policy.isEmpty { args += ["--policy", policy] }
+            if !opts.model.isEmpty { args += ["--model", opts.model] }
+            if !open && mcp != nil { args += ["--allowed-mcp-server-names", "creator-toolset"] }
+            agent.acp = AcpLaunch(command: cli, args: args)
+            do { return try acpAnswer(req, agent, work: work, send: send, step: step, watchdog: watchdog) }
+            catch is NeedsPromptCommand { _ = geminiInputLock.withLock { geminiPromptOnly.insert(key) } }
+        }
+    }
     let resume = chatSession(req) ? opts.resume : ""
     let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil, resume: resume, asks: req.asks, permissionMode: req.permissionMode), cwd: cwd,
                                 env: env, prompt: prompt, folder: waitsForStructuredAnswer(req, folder: folder),
@@ -445,9 +481,18 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     return ClaudeAnswer(text: result["result"] as? String ?? "", usage: usage, session: kept.session, state: kept.state)
 }
 
-/// the Mac relay answer() for Codex: one `codex exec --json` run, read-only, in a fresh folder or the Workshop session's; the
-/// last message is the answer. An assistant chat's turn keeps its thread (chatSession) and reopens it with `exec resume`;
-/// its home is CODEX_HOME.
+/// Codex keeps a chat's thread, with one writer for a whole reply, including its steering messages.
+/// Restricted work needs the ability to ignore the person's configuration. Some app-server
+/// versions don't have that option, so use exec when the profile would otherwise be merged.
+func codexChatTransport(open: Bool, env: [String: String], cli: String) -> [String]? {
+    if open { return [] }
+    let home = env["CODEX_HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+    if !FileManager.default.fileExists(atPath: home.appendingPathComponent("config.toml").path) { return [] }
+    if runQuick(cli, ["app-server", "--help"], seconds: 10)?.contains("--ignore-user-config") == true {
+        return ["--ignore-user-config"]
+    }
+    return nil
+}
 func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
                  watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
@@ -479,6 +524,25 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     var env = driverEnv(base: ProcessInfo.processInfo.environment, home: opts.home)
     if let mcp { env[codexTokenEnv] = mcp.token }
     let resume = chatSession(req) ? opts.resume : ""
+    let open = allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode)
+    if let input = req.liveInput, let flags = codexChatTransport(open: open, env: env, cli: cli) {
+        let stream = CodexTurn(cwd: cwd.path, model: opts.model, effort: opts.effort, resume: resume, prompt: prompt,
+                               pictures: pictures, ephemeral: !chatSession(req), open: open)
+        let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, mcpURL: mcp?.url ?? "",
+                                  asks: req.asks, permissionMode: req.permissionMode, appServer: true) + flags
+        let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: stream.opening,
+                                    folder: waitsForStructuredAnswer(req, folder: folder), send: send, step: step, tmp: tmp,
+                                    stream: stream, held: true, watchdog: watchdog, label: "Codex", inputChannel: input)
+        let result = outcome.stream
+        let usage = genericUsageRow(["usage": result.usage], model: opts.model)
+        if outcome.killed { throw ClaudeFailure(message: "the site stopped waiting", usage: usage, stopped: true) }
+        guard result.completed, !result.text.isEmpty else {
+            let reason = result.failure ?? "The reply ended before it was complete"
+            throw ClaudeFailure(message: "Codex: " + reason, usage: usage, gone: !resume.isEmpty && sessionGone(reason + outcome.err))
+        }
+        let kept = sessionState(req, opts, id: result.nativeThread ?? "")
+        return ClaudeAnswer(text: result.text, usage: usage, session: kept.session, state: kept.state)
+    }
     let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "", resume: resume, asks: req.asks, permissionMode: req.permissionMode)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: prompt, folder: waitsForStructuredAnswer(req, folder: folder),
                                 send: send, step: step, tmp: tmp, stream: CodexStream(),
@@ -567,7 +631,7 @@ func museAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     let stream = MuseStream(prompt: prompt, model: opts.model, effort: opts.effort, cwd: realPath(cwd.path))
     let outcome = try runStream(cli: cli, args: museArguments(tools: folder || req.web), cwd: cwd, env: driverEnv(base: ProcessInfo.processInfo.environment),
                                 prompt: stream.opening, folder: waitsForStructuredAnswer(req, folder: folder), send: send, step: step, tmp: tmp, stream: stream, held: true,
-                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
+                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver), inputChannel: req.liveInput)
     if outcome.killed {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(outcome.stream.seen), stopped: true)
     }
@@ -752,14 +816,14 @@ private func trackRawStreamLine(_ line: String, sawTool: inout Bool, inFlightToo
         switch method {
         case "item/started":
             let item = params["item"] as? [String: Any] ?? [:]
-            let kind = item["kind"] as? String ?? ""
+            let kind = (item["kind"] ?? item["type"]) as? String ?? ""
             if !kind.isEmpty && kind != "agentMessage" && kind != "reasoning" {
                 sawTool = true
-                if let id = item["itemId"] as? String, !id.isEmpty { inFlightTools.insert(id) }
+                if let id = (item["itemId"] ?? item["id"]) as? String, !id.isEmpty { inFlightTools.insert(id) }
             }
         case "item/completed":
             let item = params["item"] as? [String: Any] ?? [:]
-            if let id = item["itemId"] as? String, !id.isEmpty { inFlightTools.remove(id) }
+            if let id = (item["itemId"] ?? item["id"]) as? String, !id.isEmpty { inFlightTools.remove(id) }
         case "turn/completed":
             inFlightTools.removeAll()
         default:
@@ -777,7 +841,7 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                              stream: S, ask: AskSite? = nil, held: Bool = false,
                              isSingleShot: Bool = false, watchdog: RunWatchdog = RunWatchdog(),
                              label: String = "The AI CLI",
-                             live: LiveRun? = nil, turnAnswer: ((S) throws -> ClaudeAnswer)? = nil) throws -> StreamOutcome<S> {
+                             inputChannel: LiveInput? = nil, live: LiveRun? = nil, turnAnswer: ((S) throws -> ClaudeAnswer)? = nil) throws -> StreamOutcome<S> {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: cli)
     process.arguments = args
@@ -801,14 +865,21 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
     }
     // stdin: the prompt, then (asks) the answers; one writer at a time, nothing after it's closed
     let stdin = StdinWriter(input.fileHandleForWriting)
+    live?.steer = { stdin.write($0) }
     live?.write = { stdin.write($0) }   // the chat's next message, for a run kept past this reply
     // The prompt goes in on its own thread: a long one must not hold the reader back.
     DispatchQueue.global(qos: .utility).async {
-        if ask == nil {
+        if ask != nil || (inputChannel != nil && !held) {
+            if stdin.write(userMessageLine(prompt)) {
+                if let inputChannel {
+                    inputChannel.start { id, text in
+                        inputChannel.request(id) { stdin.write(claudeSteer(id, text)) }
+                    }
+                }
+            }
+        } else {
             stdin.write(Data(prompt.utf8))
             if !held { stdin.close() }
-        } else {
-            stdin.write(userMessageLine(prompt))
         }
     }
 
@@ -1017,6 +1088,23 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                     }
                     return out
                 }
+                let recipient = live == nil ? inputChannel : live?.current?.input
+                if !held { recipient?.claudeEvent(line) }
+                if held, let inputChannel, let turn = state.with({ $0.stream.nativeTurn }) {
+                    let thread = state.with { $0.stream.nativeThread }
+                    if let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                       let id = message["id"] as? String, message["method"] == nil {
+                        let result = message["result"] as? [String: Any]
+                        inputChannel.resolve(id, accepted: result?["turnId"] as? String == turn)
+                    }
+                    inputChannel.start { id, text in
+                        var params: [String: Any] = ["expectedTurnId": turn, "input": [["type": "text", "text": text]]]
+                        if let thread { params["threadId"] = thread }
+                        return inputChannel.request(id) {
+                            stdin.write(jsonLine(["jsonrpc": "2.0", "id": id, "method": "turn/steer", "params": params]))
+                        }
+                    }
+                }
                 if let changed, let live {
                     live.tasksChanged(changed)
                     state.with { $0.askedAlive = .distantPast }
@@ -1045,9 +1133,10 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                             $0.lastSend = Date()
                         }
                     case .result:
+                        if !held, recipient?.waitingForCommand == true { break }
                         state.with { $0.unsent = nil }   // the answer itself follows: no words of this reply go to the next
                         guard let live, let turnAnswer else {
-                            if ask != nil || held { stdin.close() }   // nothing more to answer: the CLI ends
+                            if ask != nil || held || inputChannel != nil { stdin.close() }   // nothing more to answer: the CLI ends
                             break
                         }
                         // work still running in the background keeps the run: the reply ends, the CLI does not
@@ -1130,10 +1219,15 @@ private final class StdinWriter {
 
     init(_ handle: FileHandle) { self.handle = handle }
 
-    func write(_ data: Data) {
+    @discardableResult
+    func write(_ data: Data) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if !closed { try? handle.write(contentsOf: data) }
+        guard !closed else { return false }
+        do {
+            try handle.write(contentsOf: data)
+            return true
+        } catch { return false }
     }
 
     func close() {

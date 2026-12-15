@@ -116,6 +116,36 @@ beforeEach(() => {
 });
 
 describe("a Workshop session's Claude session on the Mac", () => {
+  it("steers the piece's active writer and keeps both instructions with one reply", async () => {
+    const { Steering } = await import("./lib/steering");
+    const { id, docId } = seed(["Piece"]);
+    let ready!: (input: InstanceType<typeof Steering>) => void;
+    const started = new Promise<InstanceType<typeof Steering>>((resolve) => { ready = resolve; });
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    mocked.mockImplementationOnce((async (_s: string, _user: string, signal: AbortSignal, parse: (t: string) => unknown, _h: unknown, opts: { mac: { steer: boolean } }) => {
+      expect(opts.mac.steer).toBe(true);
+      const input = new Steering(signal);
+      ready(input);
+      await done;
+      input.close();
+      expect(signal.aborted).toBe(false);
+      return { result: parse(JSON.stringify({ reply: "Done" })), provider: "Claude (Mac)" };
+    }) as never);
+    const first = await send(id, docId, "Shorten this");
+    const input = await started;
+    const path = `/api/workshop/sessions/${id}/chat`;
+    const steer = call("POST", `${path}/${first.body.reply!.id}/steer`, { text: "Keep the title" });
+    const message = await input.listen();
+    expect(message.text).toBe("Keep the title");
+    input.ack(message.id!, true);
+    expect(await (await steer).json()).toEqual({ accepted: true });
+    finish();
+    await settled(id, first.body.reply!.id);
+    const chat = await (await call("GET", path)).json() as Array<{ text: string }>;
+    expect(chat.map((m) => m.text)).toEqual(["Shorten this\n\nKeep the title", "Done"]);
+  });
+
   it("the first folder turn keeps its session; the next one resumes it and carries only what is new", async () => {
     const { id, docId } = seed(["Piece"]);
     macReply("First.", "new", "c-1");

@@ -6,6 +6,13 @@ const ask: AssistantMessage = { id: "ask", role: "user", at: 1, text: "Edit the 
 const started: AssistantMessage = { id: "start", role: "assistant", status: "done", at: 2, text: "Started", steps: ["Command: private arguments"] };
 const check: AssistantMessage = { ...ask, id: "check", text: "status?" };
 
+it("keeps the original brief and job id after a steer", () => {
+  const steer = { ...ask, id: "extra", text: "Add a title", steerOf: started.id };
+  const job = latestJob([ask, steer, { ...started, status: "error" }]);
+  expect(job?.original.id).toBe(ask.id);
+  expect(job?.reply.id).toBe(started.id);
+});
+
 it("can recover a legacy job with no saved card after a failed status check, without assuming completion", () => {
   const messages = [ask, started, check, { ...started, id: "empty", status: "error" as const, text: "Empty answer", steps: undefined }];
   const job = latestJob(messages)!;

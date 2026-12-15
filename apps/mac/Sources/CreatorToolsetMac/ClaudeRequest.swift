@@ -69,6 +69,8 @@ struct AcpLaunch: Equatable {
 
 /// One job from POST /api/devices/relay/wait (contracts/providers.ts).
 struct RelayRequest {
+    let canSteer: Bool
+    var liveInput: LiveInput?
     let id: String
     let system: String
     var user: String
@@ -117,6 +119,7 @@ struct RelayRequest {
         guard let obj = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any],
               let id = obj["id"] as? String, !id.isEmpty else { return nil }
         self.id = id
+        canSteer = obj["steer"] as? Bool == true
         system = obj["system"] as? String ?? ""
         user = obj["user"] as? String ?? ""
         jobKey = obj["jobKey"] as? String ?? id
@@ -457,7 +460,7 @@ func userMessageLine(_ text: String) -> Data {
     jsonLine(["type": "user", "message": ["role": "user", "content": text]])
 }
 
-private func jsonLine(_ obj: [String: Any]) -> Data {
+func jsonLine(_ obj: [String: Any]) -> Data {
     ((try? JSONSerialization.data(withJSONObject: obj)) ?? Data()) + Data("\n".utf8)
 }
 
@@ -882,16 +885,17 @@ func codexRunFolder() -> URL {
 /// `mcpURL`: the app's own MCP server for this run only (the assistant), its token read from `codexTokenEnv`. Its calls
 /// need no approval (exec has no one to ask).
 func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "", resume: String = "",
-                    asks: Bool = false, permissionMode: String = "manual") -> [String] {
+                    asks: Bool = false, permissionMode: String = "manual", appServer: Bool = false) -> [String] {
     let open = allowsNonInteractiveTools(asks: asks, permissionMode: permissionMode)
     // `exec resume` takes the same flags except -C: the process starts in `cwd` either way (runStream).
     var args = resume.isEmpty ? ["exec", "--json", "--skip-git-repo-check"] : ["exec", "resume", "--json", "--skip-git-repo-check"]
-    if !open { args.append("--ignore-user-config") }
-    if resume.isEmpty { args += ["-C", cwd] }
+    if appServer { args = ["app-server"] }
+    if !open && !appServer { args.append("--ignore-user-config") }
+    if !appServer && resume.isEmpty { args += ["-C", cwd] }
     if let e = explicitEffort(effort) { args += ["-c", "model_reasoning_effort=" + e] }
     if open {
         // Owner interactive/agentic turn: let Codex read footage across drives and execute tools per macPermissions.
-        if permissionMode == "bypassPermissions" {
+        if !appServer && permissionMode == "bypassPermissions" {
             args.append("--dangerously-bypass-approvals-and-sandbox")
         } else {
             args += ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "approval_policy=\"never\""]
@@ -906,6 +910,7 @@ func codexArguments(cwd: String, model: String, effort: String, pictures: [Strin
         args += ["-c", server + "url=\"\(mcpURL)\"", "-c", server + "bearer_token_env_var=\"\(codexTokenEnv)\"",
                  "-c", server + "default_tools_approval_mode=\"approve\""]
     }
+    if appServer { return args }
     if !model.isEmpty { args += ["-m", model] }
     // one `--image=<file>` each: the list form would take the "-" (the prompt from stdin) as a picture
     args += pictures.map { "--image=" + $0 }
@@ -1377,6 +1382,7 @@ struct MuseStream: RunStream {
     private var tokens: [String: Int] = [:]
     private var models: [String] = []
     private var nextRpcId = 4
+    private(set) var nativeTurn: String?
     private var pendingPage: (rpcId: Int, itemId: String, buffer: String, pages: Int)?
     private var resultDeferred = false
     /// how the turn ended ("completed", "failed", "cancelled"; "" = it never did), Muse's own words, and a closed plan window
@@ -1422,6 +1428,9 @@ struct MuseStream: RunStream {
                 return [.result]
             }
             switch id {
+            case 3:
+                nativeTurn = (obj["result"] as? [String: Any])?["turnId"] as? String
+                return []
             case 1:
                 var start: [String: Any] = ["commandId": uuidV7(), "sessionId": session, "workspaceRoot": cwd, "approvalMode": "denyUnmatched"]
                 if !model.isEmpty { start["modelId"] = model }
@@ -1437,6 +1446,8 @@ struct MuseStream: RunStream {
         let params = obj["params"] as? [String: Any] ?? [:]
         guard params["sessionId"] as? String == session else { return [] }   // a subagent's or a reminder's own session
         switch method {
+        case "turn/started":
+            nativeTurn = params["turnId"] as? String ?? nativeTurn
         case "item/started", "item/updated", "item/completed":
             let item = params["item"] as? [String: Any] ?? [:]
             guard item["kind"] as? String == "agentMessage", let id = item["itemId"] as? String else { return [] }
@@ -1468,6 +1479,7 @@ struct MuseStream: RunStream {
             for (key, value) in params["usage"] as? [String: Any] ?? [:] { tokens[key, default: 0] += Int(number(value)) }
             if let id = params["modelId"] as? String, !models.contains(id) { models.append(id) }
         case "turn/completed":
+            nativeTurn = nil
             terminal = params["terminal"] as? String ?? "failed"
             let err = params["error"] as? [String: Any]
             error = err?["message"] as? String ?? params["reason"] as? String ?? ""

@@ -28,6 +28,7 @@ import { readConnectors } from "./lib/connectors/store";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { myKeys } from "./my-keys";
 import { aiFor, aiScope } from "./ai-complete";
+import { toolSteer } from "./lib/mac-claude";
 import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteVideoStart, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
@@ -2144,6 +2145,8 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
     else if (said.no_pictures) finishStep?.("Waiting for a preview");
     else if (said.picture_added) finishStep?.("Picture added", true);
     else finishStep?.("Step answered", true);
+    const steer = turn && toolSteer(user.username, turn);
+    if (steer) content.push({ type: "text", text: `The user added this message while you were working:\n${steer}` });
     return card ? { content, _meta: { card } } : { content };
   } catch (e) {
     finishStep?.(e instanceof Asked ? "Waiting for confirmation" : "Could not complete this step");

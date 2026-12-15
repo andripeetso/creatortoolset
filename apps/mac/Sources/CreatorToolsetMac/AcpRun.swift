@@ -87,6 +87,9 @@ struct AcpAnswer {
     var session: String = ""
 }
 
+/// A CLI also has a one-shot command. Select it only before sending any user input.
+struct NeedsPromptCommand: Error {}
+
 /// A failed ACP step: the message the caller shows.
 struct AcpError: Error {
     let message: String
@@ -153,6 +156,12 @@ final class AcpConnection {
 
     /// Sends a request and waits for its response. `timeout` is how long the agent may take to answer.
     func request(_ method: String, _ params: [String: Any], timeout: TimeInterval) throws -> [String: Any] {
+        try begin(method, params, timeout: timeout)()
+    }
+
+    /// Write before returning. A prompt can keep streaming while the caller delivers more input.
+    typealias Response = () throws -> [String: Any]
+    func begin(_ method: String, _ params: [String: Any], timeout: TimeInterval) throws -> Response {
         let pending = AcpPending()
         let registration: (id: Int?, closedErr: Error?) = stateLock.withLock {
             if closed { return (nil, closeError) }
@@ -174,6 +183,10 @@ final class AcpConnection {
             throw reason ?? error
         }
         let deadline: DispatchTime = timeout.isInfinite ? .distantFuture : .now() + timeout
+        return { [self] in try response(pending, id: id, method: method, deadline: deadline) }
+    }
+
+    private func response(_ pending: AcpPending, id: Int, method: String, deadline: DispatchTime) throws -> [String: Any] {
         guard pending.done.wait(timeout: deadline) == .success else {
             stateLock.withLock { waiting[id] = nil }
             throw AcpError(message: "the agent did not answer \(method) in time", timedOut: true)
@@ -389,6 +402,8 @@ final class AcpRun {
     private var promptActive = false
     private var promptGeneration = 0
     private var initialized = false
+    private var steeringSupported = false
+    private var promptSteering = false
     private var activeModel = ""
     private var availableModels: [String] = []
     private var availableModelInfo: [[String: Any]] = []
@@ -450,7 +465,7 @@ final class AcpRun {
     /// MCP when advertised), and sets model / thinking level via session/set_config_option when supported. A prompt in
     /// progress keeps streaming through `onText` and `onStep` until it ends.
     func prompt(_ message: String, isSingleShot: Bool = false, watchdog: RunWatchdog = RunWatchdog(),
-                label: String = "The AI agent") throws -> AcpAnswer {
+                label: String = "The AI agent", input: LiveInput? = nil, driver: String = "") throws -> AcpAnswer {
         let session: String
         if let existing = stateLock.withLock({ sessionId }) {
             session = existing
@@ -459,9 +474,25 @@ final class AcpRun {
                 connection.close(force: true, reason: AcpError(message: "the agent run was cancelled"), wait: false)
                 throw AcpError(message: "the agent run was cancelled")
             }
-            let initResult = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: 60)
+            let initResult: [String: Any]
+            do {
+                initResult = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: 60)
+            } catch {
+                if driver == "gemini" || driver == "grok" { throw NeedsPromptCommand() }
+                throw error
+            }
             initialized = true
+            let meta = initResult["_meta"] as? [String: Any]
+            steeringSupported = (meta?["steering"] as? [String: Any])?["supported"] as? Bool == true
+            if driver == "antigravity", let version = (initResult["agentInfo"] as? [String: Any])?["version"] as? String {
+                let parts = version.split(separator: ".").prefix(2).compactMap { Int($0) }
+                promptSteering = parts.count == 2 && (parts[0], parts[1]) >= (1, 5)
+            }
             let mcpHttp = ((initResult["agentCapabilities"] as? [String: Any])?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true
+            if driver == "gemini" || driver == "grok" {
+                if driver == "gemini" && !steeringSupported { throw NeedsPromptCommand() }
+                if mcp != nil && !mcpHttp { throw NeedsPromptCommand() }
+            }
             var mcpServers: [[String: Any]] = []
             if mcpHttp, let mcp {
                 mcpServers.append([
@@ -543,17 +574,55 @@ final class AcpRun {
         timer.resume()
         defer { timer.cancel() }
 
-        let result: [String: Any]
+        var result: [String: Any] = [:]
+        var usage: [String: Any] = [:]
         do {
-            result = try connection.request("session/prompt",
-                                            ["sessionId": session, "prompt": [["type": "text", "text": message]]],
-                                            timeout: watchdog.promptTimeout)
+            func params(_ text: String) -> [String: Any] {
+                ["sessionId": session, "prompt": [["type": "text", "text": text]]]
+            }
+            let first = try connection.begin("session/prompt", params(message), timeout: watchdog.promptTimeout)
+            // Some agents accept another prompt on the same active session. Wait
+            // for its response too, even if the first prompt has finished by then.
+            var followups: [AcpConnection.Response] = []
+            if steeringSupported || driver == "grok" || promptSteering {
+                input?.start { [weak self] _, text in
+                    guard let self else { return false }
+                    let active = { self.promptActive && self.promptGeneration == gen && !self.closed && !self.cancelled }
+                    guard self.stateLock.withLock(active) else { return false }
+                    if self.steeringSupported {
+                        let reply = try? self.connection.request("_session/steering", params(text).merging([
+                            "_meta": ["steering": ["idleBehavior": "promptRequired"]]
+                        ]) { _, new in new }, timeout: 15)
+                        return reply?["outcome"] as? String == "injected"
+                    }
+                    if driver == "grok" {
+                        let reply = try? self.connection.request("_x.ai/interject", ["sessionId": session, "text": text], timeout: 15)
+                        return reply?["status"] as? String == "queued"
+                    }
+                    return self.stateLock.withLock {
+                        guard active(), let next = try? self.connection.begin("session/prompt", params(text), timeout: watchdog.promptTimeout) else { return false }
+                        followups.append(next)
+                        return true
+                    }
+                }
+            }
+            var next: AcpConnection.Response? = first
+            while let response = next {
+                result = try response()
+                if let raw = result["usage"] as? [String: Any] {
+                    for (key, n) in acpUsage(raw) { usage[key] = Int(number(usage[key]) + number(n)) }
+                }
+                next = stateLock.withLock {
+                    if !followups.isEmpty { return followups.removeFirst() }
+                    promptActive = false
+                    return nil
+                }
+            }
         } catch let error as AcpError where error.timedOut {
             let failure = ClaudeFailure(message: "\(label) timed out (exceeded \(watchdogDurationText(watchdog.promptTimeout)))", timedOut: true)
             connection.close(force: true, reason: failure, wait: false)
             throw failure
         }
-        let usage = (result["usage"] as? [String: Any]).map(acpUsage) ?? [:]
         return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel, availableModels: availableModels, availableModelInfo: availableModelInfo, session: session)
     }
 

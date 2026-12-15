@@ -1,10 +1,11 @@
+import { toast } from "sonner";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExternalLink, Eye, FileText, Globe, Loader2, Mic, Paperclip, Plus, Quote, RotateCcw, ShieldCheck, Telescope, X } from "lucide-react";
 import { ReplyText } from "@/components/ReplyText";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import type { InstagramPost } from "@/lib/instagram";
-import { CONTEXT_FIELD_LABELS, PART_LABELS, PASTE_AS_FILE, PDF_MAX_BYTES, STAGE_LABELS, TEXT_ATTACH_MAX, TURN_STOPPED, attachKind, fileBase64, imageUrl, inSlideOrder, shrinkImage, type PendingFile, type PendingImage, countUnits, docTabLabel, durationLabel, editSummary, pastedUrl, turnDocChange, type ChangeScope, type ChatMessage, type ContextSnippet, type LoadedSource, type PieceQuote, type WorkshopDocument } from "@/lib/workshop";
+import { CONTEXT_FIELD_LABELS, PART_LABELS, PASTE_AS_FILE, PDF_MAX_BYTES, STAGE_LABELS, TEXT_ATTACH_MAX, TURN_STOPPED, attachKind, fileBase64, imageUrl, inSlideOrder, shrinkImage, steerTurn, type PendingFile, type PendingImage, countUnits, docTabLabel, durationLabel, editSummary, pastedUrl, turnDocChange, type ChangeScope, type ChatMessage, type ContextSnippet, type LoadedSource, type PieceQuote, type WorkshopDocument } from "@/lib/workshop";
 import { AuditOpenRow } from "./AuditCard";
 import { CopyButton } from "./CopyButton";
 import { SourceResultCard } from "./SourceResultCard";
@@ -288,7 +289,7 @@ export function ChatPane({
   const dropQuotesNotIn = (value: string) => quotes.forEach((q) => q.id && !value.includes(`⟦${q.id}⟧`) && onUnquote?.(q.id));
 
   // The queue: Enter while a reply runs adds the message here; the first one
-  // sends when the reply is done. Steer stops the reply and sends that one now; Edit puts it back in the box.
+  // sends when the reply is done. Steer offers it to the running reply; Edit puts it back in the box.
   const [queue, setQueue] = useState<Queued[]>(() => {
     try {
       const q = JSON.parse(localStorage.getItem(`${draftKey}:queue`) ?? "[]") as Queued[];
@@ -326,7 +327,7 @@ export function ChatPane({
         next.images.forEach((im) => URL.revokeObjectURL(im.url));
         setQueue((q) => q.filter((x) => x.id !== next.id));
       });
-  }, [queue, thinking, held, activeDoc, aiAvailable]);
+  }, [queue, thinking, held, activeDoc, aiAvailable, sendingId]);
   const enqueue = () => {
     setQueue((q) => [...q, { id: `${Date.now()}-${q.length}`, text, pasted, images, files: pendingFiles, quotes: quotesIn(text) }]);
     setText("");
@@ -336,10 +337,24 @@ export function ChatPane({
     setPendingFiles([]);
     setOpenPaste(null);
   };
-  const steer = (id: string) => {
+  const steer = async (id: string) => {
+    const item = queue.find((x) => x.id === id);
+    if (!item || sending.current) return;
+    if (thinking && live && sessionId && !item.files?.length && !item.images.length && !item.quotes?.length) {
+      sending.current = true;
+      setSendingId(id);
+      const text = [item.text, ...item.pasted.map((p) => p.name + "\n" + p.text)].filter(Boolean).join("\n\n");
+      const result = await steerTurn(sessionId, live.id, text).catch(() => null);
+      sending.current = false;
+      setSendingId(null);
+      if (result?.accepted) {
+        setQueue((q) => q.filter((x) => x.id !== id));
+        return;
+      }
+    }
+    if (thinking) toast("Message still queued");
     setQueue((q) => [...q.filter((x) => x.id === id), ...q.filter((x) => x.id !== id)]);
     setHeld(false);
-    if (thinking) onStop();
   };
   const editQueued = (it: Queued) => {
     setQueue((q) => q.filter((x) => x.id !== it.id));
@@ -445,7 +460,7 @@ export function ChatPane({
           </p>
         )}
         <div className="flex flex-col gap-2">
-          {/* a reply you stopped (Stop, or Steer) leaves no trace once the chat goes on: your message stays, the empty reply
+          {/* a reply you stopped (Stop) leaves no trace once the chat goes on: your message stays, the empty reply
               goes. Only while it is the last one it says Stopped, so a message that got no answer never looks answered;
               the next message's reply answers it too (the server names it to the AI). */}
           {messages.filter((m, i) => !(m.role === "assistant" && m.status === "error" && m.error === TURN_STOPPED && i < messages.length - 1)).map((m) =>

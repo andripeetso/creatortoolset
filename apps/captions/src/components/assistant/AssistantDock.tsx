@@ -26,6 +26,7 @@ import {
   sendTurnTo,
   startOver,
   stopTurn,
+  steerTurn,
   sendAnswer,
   useAssistant,
 } from "@/lib/assistant";
@@ -92,7 +93,7 @@ const ORIGIN: Record<Corner, string> = { tl: "origin-top-left", tr: "origin-top-
 
 const QUEUE_KEY = "ct-assistant:queue";
 /** A message waiting its turn, with what goes with it (an older stored one is only { id, text }). */
-export type Queued = { id: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; comments?: false | "all" };
+export type Queued = { id: string; steer?: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; comments?: false | "all" };
 const storedQueue = (): Queued[] => {
   try {
     return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]") as Queued[];
@@ -496,6 +497,7 @@ export function AssistantDock() {
     const targetWs = it.workspace ?? useWorkspace.getState().currentProjectId;
     const input = {
       ...turnOf(it),
+      ...(it.steer ? { steer: it.steer } : {}),
       context: { ...pageContext(), ...(it.quote ? { selection: it.quote } : {}) },
       // a new chat is filed in the workspace picked for it (a chat that has one keeps it)
       ...(targetWs ? { workspace: targetWs } : {}),
@@ -1078,10 +1080,20 @@ export function AssistantDock() {
     if (u) cancelUpload(u);
     void stopTurn(reply).then((r) => r.ok && setView(r.data));
   };
+  const [steering, setSteering] = useState<string>();
+  const running = view?.messages.find((m) => m.role === "assistant" && m.status === "thinking" && !m.wait);
+  const steerWaiting = async (queued: string) => {
+    if (!running || steering) return;
+    setSteering(queued);
+    const result = await steerTurn(running.id, queued);
+    setSteering(undefined);
+    if (openId.current !== view?.id) return;
+    if (!result.ok || !result.data.accepted) toast("Message still queued");
+    void load();
+  };
   const steer = (id: string) => {
-    setQueue((q) => [...q.filter((x) => x.id === id), ...q.filter((x) => x.id !== id)]);
+    setQueue((q) => [...q.filter((x) => x.id === id).map((x) => ({ ...x, steer: running?.id })), ...q.filter((x) => x.id !== id)]);
     setHeld((h) => h.filter((x) => x !== id));
-    if (thinking) stop();
   };
   const editQueued = (it: Queued) => {
     setQueue((q) => q.filter((x) => x.id !== it.id));
@@ -1628,11 +1640,11 @@ export function AssistantDock() {
                 const branch = m.role === "assistant" && m.status !== "thinking" ? () => void branchFrom(m.id) : undefined;
                 // a reply that waits (for its videos, or for the reply before it) is said under the message it answers
                 // (owner, 2026-11-15: "it should be placed underneath my message"); the server starts the first one
-                // waiting for a reply next, and Steer ends the reply before it now
+                // waiting for a reply next. Steer targets the reply already in progress.
                 const next = all[i + 1];
                 const waiting =
                   m.role === "user" && next?.wait
-                    ? { text: next.wait.text, onSteer: next.wait.for === "reply" && all.find((x) => x.wait?.for === "reply") === next ? stop : undefined }
+                    ? { text: steering === next.id ? "Sending…" : next.wait.text, onSteer: !quiet && !me?.viewOnly && !steering && running && next.wait.for === "reply" ? () => void steerWaiting(next.id) : undefined }
                     : undefined;
                 const swap = swaps.get(i);
                 return (
@@ -1864,7 +1876,7 @@ export function Message({
   /** A new chat holding this one up to this reply, opened in its place. */
   onBranch?: () => void;
   /** The person's message whose reply waits (for its videos or the reply before it): the line under it, and Steer
-   * when it is the next one queued behind the reply being written (that reply stops and this one starts). */
+   * to add its instructions to the reply being written. */
   waiting?: { text: string; onSteer?: () => void };
   /** A reply a usage limit stopped, said only by the bar over the message box (it is not said twice in the chat). */
   quiet?: boolean;
@@ -1893,7 +1905,7 @@ export function Message({
                 type="button"
                 onClick={waiting.onSteer}
                 className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--tint)] hover:bg-[color-mix(in_srgb,var(--tint)_15%,transparent)]"
-                title="Steer: stop the reply and send this now"
+                title="Send to the running reply"
               >
                 <CornerDownLeft className="size-3" /> Steer
               </button>
@@ -1980,7 +1992,7 @@ export function Message({
                 type="button"
                 onClick={waiting.onSteer}
                 className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--tint)] hover:bg-[color-mix(in_srgb,var(--tint)_15%,transparent)]"
-                title="Steer: stop the reply and send this now"
+                title="Send to the running reply"
               >
                 <CornerDownLeft className="size-3" /> Steer
               </button>

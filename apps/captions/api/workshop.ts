@@ -14,6 +14,7 @@ import { AiProviderError, aiFor as route, aiScope, completeWithFallback, macCand
 import { DRIVERS, type Selection } from "../contracts/providers";
 import { CONTEXT_CAPACITY_CHARS } from "../contracts/knowledge";
 import { limitResetAt } from "../contracts/plans";
+import { steerReply } from "./lib/steering";
 import { MAC_MISS, MacClaudeError, streamMacClaude, type MacErrorKind, type MacOpts, type MacSession, type MacUsage } from "./lib/mac-claude";
 import { env } from "./lib/env";
 import { checkWork } from "./lib/work-checks";
@@ -1711,6 +1712,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
           const mac: MacOpts = {
             ...picked.mac,
             label: "Workshop",
+            steer: true,
             // no folder: the pictures still go as files the provider reads
             files: folder ?? (attachments.length ? Object.fromEntries(attachments.map((f) => [f.file, `base64:${f.data}`])) : undefined),
             web: !!folder && !!approvedWeb && onWebMac(user, session.ai),
@@ -4739,6 +4741,25 @@ workshopApp.post("/sessions/:id/chat", async (c) => {
   const runMeta = turnAi ? { ...meta, ai: turnAi } : meta;
   void inJob([meta.owner, user.username], () => runTurn(runMeta, user, ask, reply.id), meta.id);
   return c.json({ ask, reply }, 202);
+});
+
+workshopApp.post("/sessions/:id/chat/:messageId/steer", async (c) => {
+  const meta = await ownedSession(c.req.param("id"), c.get("user"));
+  if (!meta) return c.json({ error: "Not found" }, 404);
+  const id = c.req.param("messageId");
+  const b = await c.req.json().catch(() => null);
+  const text = typeof b?.text === "string" ? b.text.trim() : "";
+  const messages = (await readChat(meta.id)).messages;
+  const index = messages.findIndex((m) => m.id === id && turnRunning(m));
+  const ask = messages[index - 1];
+  const stop = stops.get(id);
+  if (!text || !stop || ask?.role !== "user" || !await steerReply(stop.signal, text)) return c.json({ accepted: false });
+  // Keep the piece's question and answer paired for undo and editing history.
+  await updateChat(meta.id, (chat) => {
+    const original = chat.messages.find((m) => m.id === ask.id);
+    if (original) original.text += "\n\n" + text;
+  });
+  return c.json({ accepted: true });
 });
 
 /** Stop a running reply: its turn ends as "Stopped" with partial edits undone, and nothing is re-run on the API key. */

@@ -30,6 +30,7 @@ final class LiveRun {
         let send: (String) -> Bool
         let step: (String) -> Void
         let ask: AskSite?
+        var input: LiveInput? = nil
     }
 
     /// How a kept run's work ended, as the server is told: it is over (the chat goes on by itself); over, and a reply
@@ -77,6 +78,7 @@ final class LiveRun {
     private var owed: [String: Any] = [:]
     /// a line to the CLI's stdin, and a note that a reply has just taken the run: set by the run once its process is up
     var write: (Data) -> Void = { _ in }
+    var steer: (Data) -> Bool = { _ in false }
     var taken: () -> Void = {}
 
     init(runs: LiveRuns, site: Site, first: Turn, report: @escaping (End) -> Void) {
@@ -230,6 +232,10 @@ final class LiveRun {
         cond.broadcast()
         cond.unlock()
         if !answering { write(prompt) }
+        next.input?.start { [weak self] id, text in
+            guard let self, self.current?.id == next.id else { return false }
+            return next.input?.request(id) { self.steer(claudeSteer(id, text)) } ?? false
+        }
         done.wait()
         return end
     }

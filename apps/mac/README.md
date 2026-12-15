@@ -430,9 +430,17 @@ it to `/api/devices/relay/<id>/ask` every 2 s until the person answers it in the
 10 min) and writes the answer to claude's stdin; a no tells Claude not to try another way. Only the web and the app's MCP
 tools are allowed up front. An older server never sends `asks`, so its turns run as before.
 The other drivers in `runnableDrivers` run here too (Gemini with `gemini -o stream-json` in plan mode, the prompt on stdin, API keys left out of its environment, its own `~/.gemini`); any other driver fails with `onlyRunnableMessage`.
-Codex runs as `codex exec --json`, the prompt on stdin, in a permission profile of its own that reads only its folder
-and the system's own files, writes nothing and has no network, and with `--ignore-user-config`, so none of the MCP
-servers in the person's `config.toml` are in an app run (`codexArguments`). A Codex without profiles is not run: it is
+Steer adds text to the running reply in Assistant and Content Workshop. Each worker listens on
+`POST /api/devices/relay/:id/steer` and acknowledges the message id after delivery. Stop is separate.
+Codex and Muse use `turn/steer`, Claude uses priority input on its open stream, and ACP clients use
+`_session/steering` when advertised. Grok accepts interjections and recent Antigravity versions accept
+another prompt on the same session. A worker with no native input can read the instruction on its next
+app tool result. Undelivered messages and attachments that need a new folder stay queued.
+
+Codex chats use `codex app-server` over stdin and stdout. Restricted runs use a permission profile that reads
+only the run folder and the system's own files, writes nothing and has no network. With a user configuration
+and an app server that cannot ignore it they keep `codex exec --json --ignore-user-config`, so the person's
+MCP servers stay outside the restricted run. A Codex without profiles is not run: it is
 answered with "too old to run here", which Connect your AI reads as outdated and updates. OpenCode and the other ACP
 kinds always run in a fresh folder of the run's own; OpenCode's rules leave it its read, search and listing tools
 inside that folder (`acpRules`). An assistant turn (`mcp`) gives Codex the app's MCP server for that run only:

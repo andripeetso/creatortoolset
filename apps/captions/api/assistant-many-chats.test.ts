@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 // Many chats at once: each chat by its id, replies in different chats written at the same time, up to MAX_RUNNING.
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "assistant-many-chats-"));
@@ -34,6 +34,8 @@ async function person(name: string) {
   const get = async <T>(url: string) => (await (await app.request(url, { headers: { cookie } })).json()) as T;
   return {
     cookie,
+    pollSteer: (id: string, body: Record<string, unknown> = {}) => app.request(`/api/devices/relay/${id}/steer`, { method: "POST", ...json(body, device) }),
+    steer: (target: string, queued: string) => app.request("/api/assistant/steer", { method: "POST", ...json({ target, queued }, { cookie }) }),
     claim: async () => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json()) as Job,
     ask: (id: string, body: Record<string, unknown>) => app.request(`/api/devices/relay/${id}/ask`, { method: "POST", ...json(body, device) }),
     answer: (id: string, text: string) => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, device) }),
@@ -81,6 +83,58 @@ const heard: Attention[] = [];
 onAttention((a) => void heard.push(a));
 
 describe("many chats", () => {
+  it("steers only the addressed running reply, with no cancellation, duplicate or replacement job", async () => {
+    const p = await person("steering");
+    await p.send({ text: "Keep writing" });
+    const job = await p.claim();
+    const other = await person("elsewhere");
+    expect((await other.pollSteer(job.id)).status).toBe(404);
+    await p.send({ text: "Check the wording too" });
+    const [, running, , queued] = (await p.view()).messages;
+    const pending = p.steer(running!.id, queued!.id);
+    const input = await (await p.pollSteer(job.id)).json() as { id: string; text: string };
+    expect(input.text).toBe("Check the wording too");
+    expect(await (await p.pollSteer(job.id)).json()).toEqual(input);
+    expect((await p.view()).messages.at(-1)?.wait?.for).toBe("reply");
+    await p.pollSteer(job.id, { id: input.id, accepted: true });
+    expect(await (await pending).json()).toEqual({ accepted: true });
+    expect((await p.view()).messages.map((m) => m.text)).toEqual(["Keep writing", "Check the wording too", ""]);
+    expect((await p.view()).messages.at(-1)?.id).toBe(running!.id);
+    await p.answer(job.id, "Checked");
+    expect((await p.view()).messages.at(-1)?.text).toBe("Checked");
+  });
+
+  it("a worker without native input can read the steer at its next tool call", async () => {
+    const p = await person("toolinput");
+    await p.send({ text: "Open Content Workshop" });
+    const job = await p.claim();
+    const target = (await p.view()).messages.at(-1)!.id;
+    const pending = p.send({ text: "Keep the title", steer: target });
+    await vi.waitFor(async () => expect((await p.view()).messages.at(-1)?.wait?.for).toBe("reply"));
+    const result = await tool(job.mcp.token, "navigate", { path: "/workshop" });
+    expect(JSON.stringify(result)).toContain("Keep the title");
+    expect((await pending).status).toBe(202);
+    expect((await p.view()).messages.at(-1)?.id).toBe(target);
+    await p.answer(job.id, "Done");
+  });
+
+  it("keeps a declined steer queued and lets the first answer finish", async () => {
+    const p = await person("declined");
+    await p.send({ text: "First" });
+    const job = await p.claim();
+    await p.send({ text: "Next" });
+    const [, running, , queued] = (await p.view()).messages;
+    const pending = p.steer(running!.id, queued!.id);
+    const { id } = await (await p.pollSteer(job.id)).json() as { id: string };
+    await p.pollSteer(job.id, { id, accepted: false });
+    expect(await (await pending).json()).toEqual({ accepted: false });
+    await p.answer(job.id, "First answer");
+    const follow = await p.claim();
+    expect(follow.user).toContain("Next");
+    await p.answer(follow.id, "Second answer");
+    expect((await p.view()).messages.map((m) => m.text)).toEqual(["First", "First answer", "Next", "Second answer"]);
+  });
+
   it("a new chat by id, a turn there without opening it; replies in two chats run at once, and in one chat the second waits for the first", async () => {
     const p = await person("amy");
     const open = (await p.view()).id;

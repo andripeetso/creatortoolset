@@ -17,6 +17,9 @@ export function stepLabel(step: string): string {
 
 /** Only the latest request can be continued. A status check doesn't replace it. */
 export function latestJob(messages: AssistantMessage[]) {
+  // Live additions have their own chat bubbles, but share the original brief's
+  // job records. Resume must still find its attachments and running work.
+  if (messages.some((m) => m.steerOf)) messages = messages.filter((m) => !m.steerOf);
   // A progress question can arrive during a pass. Exclude its local answer only.
   // Later automatic turns still belong to the same request.
   let failedCheck = false;

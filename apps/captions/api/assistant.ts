@@ -17,6 +17,7 @@ import { env, hasTeam, serverKind } from "./lib/env";
 import { instanceIn, limitFallbacks, MODE_RE, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
+import { steerReply } from "./lib/steering";
 import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, onRelayReady, onReplyDelivery, waitingForRelay, refusedDelivery, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
 import { dockSkills, skillLines } from "./lib/skills";
@@ -4051,8 +4052,9 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   const target = () => (chatId === undefined ? (load(u.username) as Chat) : chatOf(load(u.username), chatId));
   if (!target()) return c.json({ error: "Chat not found" }, 404);
   let input: TurnInput;
+  const body = await c.req.json().catch(() => null);
   try {
-    input = parseTurn(await c.req.json().catch(() => null));
+    input = parseTurn(body);
   } catch (e) {
     return c.json({ error: (e as Error).message }, 400);
   }
@@ -4194,6 +4196,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   };
   save(u.username);
   await pump(u.username);
+  if (typeof body?.steer === "string") await steerHeld(u.username, body.steer, reply.id);
   return c.json(view(u.username, u.role === "admin", chatId === undefined ? undefined : (chatOf(load(u.username), chatId) ?? undefined)), 202);
 }
 
@@ -4625,8 +4628,44 @@ assistantApp.get("/chats/:id/cleanup", async (c) => {
   return c.json(view);
 });
 
+// A steer is addressed to both messages. If either has moved on, never redirect
+// it to whatever is now running. Keep the queued reply until the worker accepts.
+async function steerHeld(username: string, target: string, queued: string) {
+  const conv = load(username);
+  const list = chatWith(conv, target)?.messages;
+  const h = conv.held?.[queued];
+  const active = runsOf(username).get(target);
+  const asked = h && list?.find((m) => m.id === h.ask);
+  const waiting = list?.find((m) => m.id === queued);
+  if (!active || !list || !h || !asked || !waiting || waiting.wait?.for !== "reply" ||
+      list.findIndex((m) => m.id === target) >= list.indexOf(asked) || list[list.indexOf(asked) + 1] !== waiting) return false;
+  // Keep uploads and context that need a fresh folder intact in the ordinary queue.
+  if (h.send || h.fromTurn || h.files.length || asked.images?.length || asked.adds?.length || asked.refs?.length ||
+      asked.folders?.length || asked.clips?.length || asked.localFiles?.length || asked.resumeOf || asked.task || asked.internal) return false;
+  const input = [asked.text, asked.quote, ...h.pasted.map((p) => p.name + "\n" + p.text)].filter(Boolean).join("\n\n");
+  if (h.pasted.length) keepPastes(username, asked.id, h.pasted);
+  if (!await steerReply(active.signal, input)) return false;
+  const current = chatWith(load(username), target)?.messages;
+  if (!current || runsOf(username).get(target) !== active || load(username).held?.[queued] !== h ||
+      !current.includes(waiting) || !current.includes(asked)) return false;
+  delete load(username).held![queued];
+  asked.steerOf = target;
+  current.splice(current.indexOf(waiting), 1);
+  current.splice(current.indexOf(asked), 1);
+  current.splice(current.findIndex((m) => m.id === target), 0, asked);
+  save(username);
+  return true;
+}
+
+assistantApp.post("/steer", async (c) => {
+  const { username } = c.get("user");
+  const b = await c.req.json().catch(() => null);
+  if (typeof b?.target !== "string" || typeof b?.queued !== "string") return c.json({ error: "Message not found" }, 400);
+  return c.json({ accepted: await steerHeld(username, b.target, b.queued) });
+});
+
 /**
- * Stop a reply (the dock's Stop, or Steer to send a queued message now). { reply: id } stops that one: being written,
+ * Stop a reply. { reply: id } stops that one: being written,
  * or waiting (for its videos, or its turn); without it, the one being written, else the first that waits. A waiting one
  * ends at once as stopped; the next waiting message carries on.
  */

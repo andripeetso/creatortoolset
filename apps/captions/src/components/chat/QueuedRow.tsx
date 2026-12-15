@@ -17,7 +17,7 @@ export function QueuedRow({ text, extra, held, thinking, sending, onSteer, onEdi
         type="button"
         onClick={onSteer}
         className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--tint)] hover:bg-[color-mix(in_srgb,var(--tint)_15%,transparent)]"
-        title={thinking ? "Steer: stop the reply and send this now" : "Send now"}
+        title={thinking ? "Send to the running reply" : "Send now"}
       >
         <CornerDownLeft className="size-3" /> {thinking ? "Steer" : "Send"}
       </button>
