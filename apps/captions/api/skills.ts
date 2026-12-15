@@ -32,8 +32,8 @@ skillsApp.post("/drafts/:kind", async c => {
   const user = c.get("user");
   const { username } = user;
   const turn = jobTurn(c.req.header("authorization"));
-  const request = turn && saidInChat(username, turn)?.[0];
-  if (!innerCall.getStore() || !turn || !request) return c.json({ error: "A personal skill needs a live chat." }, 403);
+  const requests = turn ? saidInChat(username, turn, "turn") : null;
+  if (!innerCall.getStore() || !turn || !requests?.length) return c.json({ error: "A personal skill needs a live chat." }, 403);
   const kind = c.req.param("kind");
   if (kind !== "create" && kind !== "update" && kind !== "propose") return c.json({ error: "Unknown draft" }, 400);
   const id = await workspaceOfTurn(username, turn);
@@ -41,7 +41,7 @@ skillsApp.post("/drafts/:kind", async c => {
   if (id && !project) return c.json({ error: "This workspace is unavailable." }, 409);
   const workspace = project ? { id: project.id, name: project.name } : undefined;
   const args = (await c.req.json().catch(() => null)) ?? {};
-  const result = await prepareSkillDraft(username, workspace, kind, args, request.text);
+  const result = await prepareSkillDraft(username, workspace, kind, args, requests.map(m => m.text));
   if (!result.proposal) return c.json(result);
   const { proposal, offered } = result;
   const { draft, before } = proposal;

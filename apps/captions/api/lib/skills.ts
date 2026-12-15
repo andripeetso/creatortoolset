@@ -1,12 +1,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as wait } from "node:timers/promises";
 import { PACK_LIMITS, PACK_SLOTS, isPackSkillSlot, skillNameKey, type InstalledPack, type PackSkillSlot } from "../../contracts/packs";
 import { EDIT_FORMATS, type EditFormat } from "../../contracts/editor-policy";
 import { cutGuidance, videoFields, videoFieldText, type VideoOverrides, type VideoSettings } from "../../contracts/video-skills";
 import { SKILL_LIMITS, plainText, checkSkill, everyProject, isSkillPlace, oneLine, pickedByStyle, placeLabel, placeOf, type SharedSkill, type Skill, type SkillPlace, type SkillDraft, type SkillLearning, type SkillProposal, type SkillRevision } from "../../contracts/skills";
 import type { ProviderOpts } from "../ai-complete";
 import { env } from "./env";
+import { isSqliteBusy } from "./clients";
 import { pluginSkills } from "./plugin";
 import { slug } from "./workshop/folder";
 import { INSTRUCTIONS_MAX } from "./workshop/prompt";
@@ -73,48 +76,52 @@ interface State {
   learning?: Record<string, Learning>;
 }
 
-async function readState(username: string): Promise<State> {
-  if (!USER.test(username)) return { skills: [], switched: {} };
+async function readSkillFile(file: string, editing: boolean): Promise<Partial<State>> {
   try {
-    const state = JSON.parse(await readFile(fileOf(username), "utf-8")) as Partial<State>;
-    const switched = state.switched && typeof state.switched === "object" && !Array.isArray(state.switched) ? Object.fromEntries(Object.entries(state.switched).filter(([, v]) => typeof v === "boolean")) : {};
-    const video: VideoSettings = {};
-    for (const format of EDIT_FORMATS) {
-      const saved = state.video?.[format];
-      if (!saved) continue;
-      const changes: VideoOverrides = saved.on === false ? { on: false } : {};
-      for (const field of videoFields) {
-        const value = saved[field];
-        if (typeof value === "string" && videoFieldText(format, field) !== undefined) changes[field] = value;
-      }
-      if (Object.keys(changes).length) video[format] = changes;
-    }
-    const skills = Array.isArray(state.skills) ? state.skills.filter(isSkill) : [];
-    const history: Record<string, SkillRevision[]> = Object.create(null);
-    if (state.history) for (const { id } of skills) {
-      const versions = state.history[id];
-      if (Array.isArray(versions)) history[id] = versions.filter(isRevision);
-    }
-    const learning: Record<string, Learning> = Object.create(null);
-    for (const [id, pref] of Object.entries(state.learning ?? {})) {
-      if (!isSafeWs(id) || typeof pref?.enabled !== "boolean") continue;
-      const excluded = Array.isArray(pref.excluded) ? pref.excluded.filter(x => typeof x === "string") : [];
-      learning[id] = { enabled: pref.enabled, excluded, offered: Number.isSafeInteger(pref.offered) ? pref.offered : undefined };
-    }
-    return { skills, switched, video, history, learning };
-  } catch {
-    return { skills: [], switched: {} };
+    const state = JSON.parse(await readFile(file, "utf8"));
+    if (!Array.isArray(state?.skills) || (editing && !state.skills.every(isSkill))) throw new Error("Invalid skills");
+    return state;
+  } catch (error) {
+    if (editing && (error as NodeJS.ErrnoException).code !== "ENOENT")
+      throw new SkillError("Could not read the saved skills. Check the file before trying again.", 409);
+    return {};
   }
 }
 
-async function readWorkspaceState(workspaceId: string): Promise<Skill[]> {
-  if (!isSafeWs(workspaceId)) return [];
-  try {
-    const state = JSON.parse(await readFile(workspaceSkillsFile(workspaceId), "utf-8")) as { skills?: unknown };
-    return Array.isArray(state.skills) ? state.skills.filter(isSkill) : [];
-  } catch {
-    return [];
+async function readState(username: string, editing = false): Promise<State> {
+  if (!USER.test(username)) return { skills: [], switched: {} };
+  const state = await readSkillFile(fileOf(username), editing);
+  const switched = state.switched && typeof state.switched === "object" && !Array.isArray(state.switched) ? Object.fromEntries(Object.entries(state.switched).filter(([, v]) => typeof v === "boolean")) : {};
+  const video: VideoSettings = {};
+  for (const format of EDIT_FORMATS) {
+    const saved = state.video?.[format];
+    if (!saved) continue;
+    const changes: VideoOverrides = saved.on === false ? { on: false } : {};
+    for (const field of videoFields) {
+      const value = saved[field];
+      if (typeof value === "string" && videoFieldText(format, field) !== undefined) changes[field] = value;
+    }
+    if (Object.keys(changes).length) video[format] = changes;
   }
+  const skills = Array.isArray(state.skills) ? state.skills.filter(isSkill) : [];
+  const history: Record<string, SkillRevision[]> = Object.create(null);
+  if (state.history) for (const { id } of skills) {
+    const versions = state.history[id];
+    if (Array.isArray(versions)) history[id] = versions.filter(isRevision);
+  }
+  const learning: Record<string, Learning> = Object.create(null);
+  for (const [id, pref] of Object.entries(state.learning ?? {})) {
+    if (!isSafeWs(id) || typeof pref?.enabled !== "boolean") continue;
+    const excluded = Array.isArray(pref.excluded) ? pref.excluded.filter(x => typeof x === "string") : [];
+    learning[id] = { enabled: pref.enabled, excluded, offered: Number.isSafeInteger(pref.offered) ? pref.offered : undefined };
+  }
+  return { skills, switched, video, history, learning };
+}
+
+async function readWorkspaceState(workspaceId: string, editing = false): Promise<Skill[]> {
+  if (!isSafeWs(workspaceId)) return [];
+  const state = await readSkillFile(workspaceSkillsFile(workspaceId), editing);
+  return state.skills?.filter(isSkill) ?? [];
 }
 
 /** Custom skills scoped to a workspace ($DATA_DIR/workspaces/<workspaceId>/skills.json), shared across all members of that workspace. */
@@ -135,16 +142,36 @@ async function withWorkspaceSkills(own: Skill[], workspaceId?: string | null): P
   return [...own, ...ws.filter((s) => !seen.has(s.id))];
 }
 
-// one writer per person or workspace: add, change and remove read-modify-write the same file
-const locks = new Map<string, Promise<unknown>>();
+// The old and new servers overlap during reloads. SQLite holds a file lock across
+// the whole change and releases it even on process exit. Never wait on the event
+// loop synchronously: another request here may be finishing its own rename.
+async function writeSkills<T>(file: string, change: () => Promise<T>): Promise<T> {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const lock = new DatabaseSync(file + ".lock");
+  try {
+    const until = Date.now() + 5000;
+    for (;;) {
+      try {
+        lock.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (error) {
+        if (!isSqliteBusy(error)) throw error;
+        if (Date.now() >= until) throw new SkillError("Skills are being saved. Try again.", 409);
+        await wait(10);
+      }
+    }
+    return await change();
+  } finally {
+    lock.close();
+  }
+}
+
 function change<T>(username: string, fn: (state: State) => T): Promise<T> {
   if (!USER.test(username)) return Promise.reject(new SkillError("Sign in to keep skills."));
-  const key = `u:${username}`;
-  const run = async () => {
-    const state = await readState(username);
+  const file = fileOf(username);
+  return writeSkills(file, async () => {
+    const state = await readState(username, true);
     const out = fn(state);
-    const file = fileOf(username);
-    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     // Keep history off the prompt read path. A leading newline isolates an interrupted append.
     const { history, ...active } = state;
     for (const [id, versions] of Object.entries(history ?? {})) {
@@ -158,12 +185,7 @@ function change<T>(username: string, fn: (state: State) => T): Promise<T> {
     await writeFile(tmp, JSON.stringify({ ...active, video: state.video && Object.keys(state.video).length ? state.video : undefined, switched: switched.length ? Object.fromEntries(switched) : undefined }), { mode: 0o600 });
     await rename(tmp, file);
     return out;
-  };
-  const next = (locks.get(key) ?? Promise.resolve()).then(run, run);
-  const settled = next.then(() => undefined, () => undefined);
-  locks.set(key, settled);
-  void settled.then(() => locks.get(key) === settled && locks.delete(key));
-  return next;
+  });
 }
 
 export async function videoSettings(username: string): Promise<VideoSettings> {
@@ -223,22 +245,15 @@ export async function videoCut(username: string, format: EditFormat): Promise<st
 
 function changeWorkspace<T>(workspaceId: string, fn: (skills: Skill[]) => T): Promise<T> {
   if (!isSafeWs(workspaceId)) return Promise.reject(new SkillError("Invalid workspace id."));
-  const key = `w:${workspaceId}`;
-  const run = async () => {
-    const skills = await readWorkspaceState(workspaceId);
+  const file = workspaceSkillsFile(workspaceId);
+  return writeSkills(file, async () => {
+    const skills = await readWorkspaceState(workspaceId, true);
     const out = fn(skills);
-    const file = workspaceSkillsFile(workspaceId);
-    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
     await writeFile(tmp, JSON.stringify({ skills }), { mode: 0o600 });
     await rename(tmp, file);
     return out;
-  };
-  const next = (locks.get(key) ?? Promise.resolve()).then(run, run);
-  const settled = next.then(() => undefined, () => undefined);
-  locks.set(key, settled);
-  void settled.then(() => locks.get(key) === settled && locks.delete(key));
-  return next;
+  });
 }
 
 /** Is the skill in use for a job in this project? One ticked for some projects is in none of the others. */

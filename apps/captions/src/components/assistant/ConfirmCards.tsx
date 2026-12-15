@@ -62,7 +62,7 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
               onOpenChange={setReview} submitLabel="Save skill" onSubmit={() => send(true)} busy={busy} error={error}>
               <p className="text-sm">{q.skill.reason}</p>
               <div className="space-y-1 text-sm text-muted-foreground">
-                <p>{q.skill.suggested ? "Your feedback on two approved edits" : "Your request"}</p>
+                <p>{q.skill.suggested ? "Your feedback on two approved edits" : "Your message"}</p>
                 {q.skill.quotes.map((quote, i) => <blockquote className="border-l-2 pl-3" key={i}>“{quote}”</blockquote>)}
               </div>
               {q.skill.before && (

@@ -22,7 +22,7 @@ import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptO
 import { announce, onLeave } from "./lib/sync";
 import { dockSkillContext, removeSkill, restoreSkill, saveSkillProposal, SkillError, skillLines } from "./lib/skills";
 import { explicitWorkspaceId } from "./lib/workspace-scope";
-import type { SkillDraft, SkillProposal } from "../contracts/skills";
+import { SKILL_DRAFT_CHOICE, type SkillDraft, type SkillProposal } from "../contracts/skills";
 import { slug } from "./lib/workshop/folder";
 import { myKeys } from "./my-keys";
 import { MY_KEYS, type MyKeyEnv } from "../contracts/service-keys";
@@ -99,7 +99,7 @@ Never give a cause for a job's or a computer's state that you did not read from 
 ${EDIT_START}
 
 You have Creator Toolset's MCP tools (the creator-toolset server) for the app's pre-work, Media Library, NLE timelines, Review, Finals, Workshop, Designer, Analyzer, and Animator. Use whatever combination of Creator Toolset tools and your own harness tools produces the best result for the user (never invent synthetic procedural WAV sound effects when real/library SFX exist, and never mutate original footage files):
-- When asked to save a reusable method, draft a personal skill (skill_create or skill_update in the assistant tools). Distill the goal and checks, leaving creative choices open. Use remember for a simple standing preference. A skill draft needs the person's Save, so leave it out of memory and don't claim it is saved.
+- Only use skill_create or skill_update for a direct request to keep a reusable method. For an ambiguous request to keep something, offer_choices can include "${SKILL_DRAFT_CHOICE}". Inferred lessons belong only in skill_propose when available. Distill the goal and checks, leaving creative choices open. Use remember for a simple standing preference. A draft needs the person's Save, so leave it out of memory and don't claim it is saved.
 - setup_status: what is set up (the AI, logins, which keys are saved, the workspace count). Call it before you walk someone through setup.
 - report_bug: when the user says something in the app doesn't work, is stuck or is missing, or asks for a feature, it is a report for the Creator Toolset team. Help if you can, and offer to report it; look into it first (setup_status, the page they are on) and put everything you found in the report. It puts a Send report card under your reply: say in two lines what the report says and end your reply. It goes only when they press Send report.
 - The workshop_* tools (workspaces (workshop_projects), projects (workshop_sessions), pieces, a project's sources, the workspace the app is in; the API calls a workspace a project and a project a session), list_reviews, get_review, resolve_comment, review_set_approval and review_share (a video's public share link) work on the user's own content. review_comment writes a comment or a reply on a video, review_update renames or files it, review_folders lists or makes folders, review_trash bins it.
@@ -3702,7 +3702,13 @@ function startHeld(
   let production = "";
   try {
     if (pasted.length) keepPastes(username, asked.id, pasted);
-    else if (asked.resumeOf || asked.woke) {
+    else if (asked.pasted?.length && UUID.test(asked.id)) {
+      // Retry reuses the question, including its inline file references.
+      const saved: AssistantPaste[] = JSON.parse(readFileSync(pasteFile(username, asked.id), "utf8"));
+      if (saved.length !== asked.pasted.length || saved.some((p, i) => p.name !== asked.pasted![i] || typeof p.text !== "string"))
+        throw new Error("Incomplete paste");
+      pasted = saved;
+    } else if (asked.resumeOf || asked.woke) {
       const original = latestJob(list.slice(0, i + 1))?.original;
       if (original?.pasted?.length && UUID.test(original.id)) {
         const file = pasteFile(username, original.id);
@@ -3720,7 +3726,7 @@ function startHeld(
   const input: TurnInput = { text: asked.text, images, pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], pasteSource, projectFiles, context: h.context, note: [sent, h.fit, h.designEdits, production].filter(Boolean).join("\n") || undefined };
   if (h.context?.mac) fromMac.add(reply.id);
   if (h.context) pages.set(reply.id, h.context);
-  if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
+  if (pasted.length && pasteSource === asked.id) pastedFor.set(reply.id, { ask: h.ask, texts: pasted.map((p) => p.text) });
   const knows = turnKnows(username, reply.id);
   // All drivers receive active & recent referenced image attachments cleanly; only Claude gets the Read tool hint.
   const keeps = true;
@@ -3865,12 +3871,20 @@ export function chatOfTurn(username: string, turn: string): string | null {
  * they pressed (offer_choices: the AI wrote those words). null for a reply that is not being written, or one of a
  * scheduled run.
  */
-export function saidInChat(username: string, turn: string): Array<{ id: string; text: string; at: number }> | null {
+export function saidInChat(username: string, turn: string, scope: "history" | "turn" = "history"): Array<{ id: string; text: string; at: number }> | null {
   const list = everyChat(load(username)).find((l) => l.some((m) => m.id === turn && m.status === "thinking"));
   if (!list || unattended(username, turn)) return null;
-  const sent = list.filter((m) => m.status !== "thinking");
-  const typed = (m: AssistantMessage, i: number) => m.role === "user" && !m.task && !m.internal && !m.woke && !sent[i - 1]?.choices?.includes(m.text);
-  return sent.map((m, i) => (typed(m, i) ? { id: m.id, text: m.text, at: m.at } : null)).slice(-HISTORY).filter((m) => !!m).reverse();
+  // Delivered steering is moved immediately before the reply by acceptHeld.
+  // Later status checks and queued requests have not been sent to this worker.
+  const sent = (scope === "turn" ? list.slice(0, list.findIndex(m => m.id === turn)) : list).filter(m => m.status !== "thinking");
+  let start = 0;
+  if (scope === "turn") {
+    start = sent.length - 1;
+    while (start > 0 && (sent[start]!.role !== "user" || sent[start]!.steerOf === turn)) start--;
+  }
+  const typed = (m: AssistantMessage, i: number) => m.role === "user" && !m.task && !m.internal && !m.woke &&
+    (!sent[i - 1]?.choices?.includes(m.text) || (scope === "turn" && m.text === SKILL_DRAFT_CHOICE));
+  return sent.map((m, i) => (i >= start && typed(m, i) ? { id: m.id, text: m.text, at: m.at } : null)).slice(-HISTORY).filter((m) => !!m).reverse();
 }
 /**
  * What the person gave the chat a reply is written in, for folder_list (POST /folder-list): the folders they

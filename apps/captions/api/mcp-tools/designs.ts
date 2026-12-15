@@ -127,7 +127,7 @@ export const designTools: ToolModule = {
       name: "design_get",
       description:
         "The Designer: the user's designs, each a canvas of frames (carousel slides, covers, thumbnails: pictures, and a frame can hold video too, a video behind its words or in a box, and be exported as one) made of layers they edit by hand. With no id it lists them. Recent manual changes appear in manual_edits with before and after values. For older saves, pass manual_edits.more_before as edits_before. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture (strings, including numeric ids). Optional preview_width in pixels shows the saved frames at viewing size, e.g. 360 for a phone feed. outline: true gives ids, kinds, names and words only, no pictures (a big design); video: true says only how a frame holds video.",
-      inputSchema: { type: "object", properties: { id: str, look: str, edits_before: { type: "integer" }, picture_request: str, preview_width: { type: "integer", minimum: 1 }, frames: { type: "array", items: str }, outline: { type: "boolean" }, video: { type: "boolean" } } },
+      inputSchema: { type: "object", properties: { id: str, look: str, edits_before: { type: "integer" }, edits_at: { type: "integer", description: "Pass a preview's at value to read that one manual save in full, without frames." }, picture_request: str, preview_width: { type: "integer", minimum: 1 }, frames: { type: "array", items: str }, outline: { type: "boolean" }, video: { type: "boolean" } } },
     },
     {
       name: "design_make",
@@ -169,6 +169,8 @@ export const designTools: ToolModule = {
         return result.id ? { id: a.id, picture_added: result.id } : { id: a.id, picture_pending: a.picture_request, wait: result.wait };
       }
       const at = `/api/designs/${enc(a.id)}`;
+      if (typeof a.edits_at === "number")
+        return { manual_edits: await ctx.json(`${at}/edits?at=${a.edits_at}`) };
       const width = a.preview_width;
       if (width !== undefined && (typeof width !== "number" || !Number.isSafeInteger(width) || width < 1))
         throw new ToolError("Give preview_width as a positive whole number of pixels.");

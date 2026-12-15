@@ -1458,7 +1458,8 @@ async function saveManual(previous: Design, d: Design, changes: ReturnType<typeo
 
 designsApp.get("/:id/edits", (c) => answer(c, () => designTurn(c)(async () => {
   const d = await mine(c);
-  return editHistory(editsOf(d), d.updatedAt, Number(c.req.query("after") ?? 0), Number(c.req.query("before") ?? Infinity));
+  const at = c.req.query("at");
+  return editHistory(editsOf(d), d.updatedAt, Number(c.req.query("after") ?? 0), Number(c.req.query("before") ?? Infinity), at === undefined ? undefined : Number(at));
 })));
 
 export async function designerNote(user: SessionUser, workspace: string | undefined, page: string, since: number) {

@@ -39,7 +39,8 @@ when choosing takes and shots, and the review criteria when checking a first cut
 ## Personal skills in Assistant
 
 Ask Assistant to save a reusable method, for example “Save this as a skill for how I open a film.”
-Open **Review skill** to see the request, reason, scope and full draft. Edit the text, then choose **Save skill**
+If your intent is unclear, Assistant can offer **Draft a personal skill**. Choosing it requests a draft.
+Open **Review skill** to see your message, the reason, scope and full draft. Edit the text, then choose **Save skill**
 or **Dismiss**. New skills belong to you and apply in the chat's workspace. With no workspace they apply
 everywhere. An update keeps the existing scope, which can include other workspaces. Use **Undo** after a save
 or open **Version history** from a personal skill's menu in **Settings → Skills** to restore earlier text.

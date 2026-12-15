@@ -68,6 +68,9 @@ export interface Skill {
 /** The three things a person types, pastes or drops. */
 export type SkillDraft = Pick<Skill, "name" | "when" | "body">;
 
+/** A person can explicitly request a draft with this chat choice in any conversation. */
+export const SKILL_DRAFT_CHOICE = "Draft a personal skill";
+
 /** A private Assistant draft is inert until its owner saves the card. */
 export interface SkillProposal {
   draft: SkillDraft;

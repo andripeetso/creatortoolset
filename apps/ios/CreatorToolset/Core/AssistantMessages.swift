@@ -394,6 +394,7 @@ struct AssistantConfirmCard: View {
     @State private var pressed: Bool?
     @State private var reviewing = false
     @State private var draft = AssistantConfirm.Skill.Instructions(when: "", body: "")
+    @State private var saveError: String?
 
     var body: some View {
         if confirm.status == "waiting" {
@@ -401,6 +402,7 @@ struct AssistantConfirmCard: View {
                 if let skill = confirm.skill {
                     WideButton(title: "Review skill", busy: pressed == true) {
                         draft = skill.draft
+                        saveError = nil
                         reviewing = true
                     }
                 } else {
@@ -417,7 +419,7 @@ struct AssistantConfirmCard: View {
                                 Text(confirm.question).bold()
                                 Text(skill.reason)
                             }
-                            Section(skill.suggested ? "Your feedback on two approved edits" : "Your request") {
+                            Section(skill.suggested ? "Your feedback on two approved edits" : "Your message") {
                                 ForEach(skill.quotes.indices, id: \.self) { Text(skill.quotes[$0]) }
                             }
                             if let before = skill.before {
@@ -426,16 +428,27 @@ struct AssistantConfirmCard: View {
                                     Text(before.body)
                                 }
                             }
-                            Section("When to use it") { TextField("When to use it", text: $draft.when, axis: .vertical) }
-                            Section("Proposed instructions") { TextField("Instructions", text: $draft.body, axis: .vertical) }
+                            Section("When to use it") {
+                                TextField("When to use it", text: $draft.when, axis: .vertical)
+                                if let error = draft.whenError { Text(error).foregroundStyle(.red) }
+                            }
+                            Section("Proposed instructions") {
+                                TextField("Instructions", text: $draft.body, axis: .vertical)
+                                if let error = draft.bodyError { Text(error).foregroundStyle(.red) }
+                            }
+                            if let saveError { Text(saveError).foregroundStyle(.red) }
                         }
+                        .disabled(pressed != nil)
+                        .interactiveDismissDisabled(pressed != nil)
                         .navigationTitle("Review skill")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
-                            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { reviewing = false } }
+                            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { reviewing = false }.disabled(pressed != nil) }
                             ToolbarItem(placement: .confirmationAction) {
-                                Button("Save skill") { reviewing = false; answer(true) }
-                                    .disabled(draft.when.isEmpty || draft.body.isEmpty || pressed != nil)
+                                Button("Save skill") {
+                                    guard draft.whenError == nil, draft.bodyError == nil else { return }
+                                    answer(true)
+                                }.disabled(pressed != nil)
                             }
                         }
                     }
@@ -474,8 +487,13 @@ struct AssistantConfirmCard: View {
 
     private func answer(_ yes: Bool) {
         pressed = yes
+        saveError = nil
         Task {
-            await AssistantModel.shared.answer(confirm: confirm.id, yes: yes, skill: yes && confirm.skill != nil ? draft : nil)
+            let error = await AssistantModel.shared.answer(confirm: confirm.id, yes: yes, skill: yes && confirm.skill != nil ? draft : nil)
+            if reviewing {
+                saveError = error
+                if error == nil { reviewing = false }
+            }
             pressed = nil
         }
     }

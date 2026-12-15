@@ -87,6 +87,33 @@ final class AssistantTests: XCTestCase {
         XCTAssertNil(card.skill?.saved)
     }
 
+    func testSkillEditCanBeRetriedAfterFailedSave() async {
+        var draft = AssistantConfirm.Skill.Instructions(when: String(repeating: "a", count: 160), body: String(repeating: "b", count: 20_000))
+        XCTAssertNil(draft.whenError)
+        XCTAssertNil(draft.bodyError)
+        draft.when += "a"
+        draft.body += "b"
+        XCTAssertNotNil(draft.whenError)
+        XCTAssertNotNil(draft.bodyError)
+        draft.when = "Opening"
+        draft.body = "Keep this rewrite"
+        var attempts = [String]()
+        let model = AssistantModel()
+        model.server = { AssistantServer(queue: nil, call: { @MainActor _, method, json in
+            if method == "POST" {
+                let skill = (json as? [String: Any])?["skill"] as? [String: String]
+                attempts.append(skill?["body"] ?? "")
+                if attempts.count == 1 { throw ToolsetAPI.Failure(status: 0, message: "Disconnected") }
+            }
+            return Data(AssistantTests.seeded.utf8)
+        }) }
+        let failure = await model.answer(confirm: "q1", yes: true, skill: draft)
+        XCTAssertNotNil(failure)
+        let retry = await model.answer(confirm: "q1", yes: true, skill: draft)
+        XCTAssertNil(retry)
+        XCTAssertEqual(attempts, [draft.body, draft.body])
+    }
+
     func testNoAIConnectedReads() throws {
         let view = try view(Self.none)
         XCTAssertFalse(view.connected)

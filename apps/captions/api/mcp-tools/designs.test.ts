@@ -69,6 +69,34 @@ beforeAll(async () => {
 const text = { type: "text", font: "Bebas Neue", size: 150, color: "#111111", align: "left", x: 90, y: 500, w: 900, h: 400 };
 
 describe("the Designer's tools", () => {
+  it("previews oversized saves without losing the full edit or the next page", async () => {
+    const { id } = (await tool(anaKey, "design_make", { format: "square" })).out;
+    const folder = path.join(dataDir, "designs", "ana", id, "edits");
+    mkdirSync(folder, { recursive: true });
+    const changes = [{ id: 1, type: "shape", after: { svg: "x".repeat(19_500) } }];
+    writeFileSync(path.join(folder, "1.json"), "[]");
+    writeFileSync(path.join(folder, "2.json"), JSON.stringify(changes));
+    type Page = { manual_edits: { saves: { at: number; preview?: string; changes: unknown[] }[]; more_before?: number } };
+    const { manual_edits: recent } = (await tool<Page>(anaKey, "design_get", { id, outline: true })).out;
+    expect(JSON.stringify(recent).length).toBeLessThanOrEqual(12_000);
+    expect(recent.saves[0]?.preview).toContain("svg");
+    expect(recent.more_before).toBe(2);
+    const earlier = await tool<Page>(anaKey, "design_get", { id, edits_before: recent.more_before, outline: true });
+    expect(earlier.out.manual_edits.saves.map(s => s.at)).toEqual([1]);
+    const full = await tool<Page>(anaKey, "design_get", { id, edits_at: 2 });
+    expect(full.out).toEqual({ manual_edits: { saves: [{ at: 2, changes }] } });
+    expect((await tool(nicoKey, "design_get", { id, edits_at: 2 })).error).toBe(true);
+    const save = { at: 3, changes: [{ id: 1, type: "text", after: { text: "" } }] };
+    const room = 12_000 - JSON.stringify({ saves: [save], more_before: save.at }).length;
+    for (const length of [room - 1, room, room + 1, 40_000]) {
+      save.changes[0]!.after.text = "a".repeat(length);
+      writeFileSync(path.join(folder, "3.json"), JSON.stringify(save.changes));
+      const page = (await tool<Page>(anaKey, "design_get", { id, outline: true })).out.manual_edits;
+      expect(JSON.stringify(page).length).toBeLessThanOrEqual(12_000);
+      expect(!!page.saves[0]!.preview).toBe(length > room);
+    }
+  });
+
   it("an AI starts a piece's design, reads how to design it, designs a frame, changes one layer, and finds the design again", async () => {
     const made = await tool(anaKey, "design_make", { session: SESSION, doc: DOC });
     expect(made.error).toBe(false);

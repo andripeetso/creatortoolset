@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { open, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Design, Layer } from "../../contracts/design";
@@ -7,7 +7,7 @@ import type { DesignerNode } from "./designer-document";
 type Fields = Record<string, unknown>;
 type Item = { id: string | number; name?: string; type: string; frame?: string; fields: Fields };
 type Edit = Omit<Item, "fields"> & { before?: Fields; after?: Fields };
-type Batch = { at: number; changes: Edit[] };
+type Batch = { at: number; changes: Edit[]; preview?: string; bytes?: number };
 
 const identity = [1, 0, 0, 1, 0, 0];
 
@@ -73,9 +73,11 @@ export function changedItems(was: Item[], now: Item[]): Edit[] {
   return changes;
 }
 
-/** One small file per manual save with actual changes. Only committed saves are visible.
- * Page by save time so even a very long history can be read without loading it all. */
-export async function editHistory(folder: string, through: number, after = 0, before = Infinity) {
+const HISTORY_CHARS = 12_000;
+
+/** Only committed saves are visible. A large save gets a preview and its own
+ * explicit read, so even the first save on a page fits the prompt. */
+export async function editHistory(folder: string, through: number, after = 0, before = Infinity, fullAt?: number) {
   const files = await readdir(folder).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -83,12 +85,35 @@ export async function editHistory(folder: string, through: number, after = 0, be
   const times = files.filter((f) => /^\d+\.json$/.test(f)).map((f) => Number(f.slice(0, -5)))
     .filter((t) => t > after && t < before && t <= through).sort((a, b) => b - a);
   const saves: Batch[] = [];
+  if (fullAt !== undefined) {
+    if (times.includes(fullAt)) {
+      const text = await readFile(path.join(folder, fullAt + ".json"), "utf8");
+      saves.push({ at: fullAt, changes: JSON.parse(text) });
+    }
+    return { saves };
+  }
   let size = 0;
   for (const at of times) {
-    const text = await readFile(path.join(folder, at + ".json"), "utf8");
-    if (saves.length && size + text.length > 12_000) break;
-    saves.push({ at, changes: JSON.parse(text) as Edit[] });
-    size += text.length;
+    const file = await open(path.join(folder, at + ".json"));
+    try {
+      const bytes = (await file.stat()).size;
+      // A UTF-16 unit takes at most three UTF-8 bytes. Avoid loading a large
+      // graphic simply to decide that it won't fit.
+      const text = bytes <= 3 * HISTORY_CHARS ? await file.readFile("utf8") : undefined;
+      const wrapper = JSON.stringify({ saves: [], more_before: saves.length + 1 < times.length ? at : undefined });
+      size += JSON.stringify({ at, changes: [] }).length - 2 + (saves.length ? 1 : 0);
+      if (text === undefined || wrapper.length + size + text.length > HISTORY_CHARS) {
+        if (!saves.length) {
+          const preview = text?.slice(0, 1024) ?? (await file.read(Buffer.alloc(1024))).buffer.toString("utf8");
+          saves.push({ at, changes: [], preview, bytes });
+        }
+        break;
+      }
+      saves.push({ at, changes: JSON.parse(text) });
+      size += text.length;
+    } finally {
+      await file.close();
+    }
   }
   return { saves, ...(saves.length < times.length ? { more_before: saves.at(-1)!.at } : {}) };
 }
@@ -98,7 +123,8 @@ export function editNote(d: Design, history: Awaited<ReturnType<typeof editHisto
   const lines: string[] = [];
   let remaining = 6000;
   let more = !!history.more_before;
-  for (const { at, changes } of history.saves) {
+  for (const { at, changes, preview, bytes } of history.saves) {
+    if (preview) lines.push(`Large save (${bytes} bytes). Read it with design_get and edits_at ${at}. Preview: ${JSON.stringify(preview)}`);
     for (const change of changes) {
       const line = JSON.stringify({ at, ...change });
       if (line.length > remaining) {

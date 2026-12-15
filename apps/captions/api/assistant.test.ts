@@ -417,6 +417,27 @@ describe("pictures, pastes and the page a message comes from", () => {
     await finish(next.id);
   });
 
+  it("resends the original inline paste on an ordinary retry", async () => {
+    const cookie = await cookieOf("ana");
+    const send = (body: object) => app.request("/api/assistant/turn", { method: "POST", ...json(body, { cookie }) });
+    const text = "Summarize ";
+    const brief = "Keep the heading.\nThen explain the ending.";
+    expect((await send({ text, inline: [{ at: 10, kind: "pasted", index: 0 }], pasted: [{ name: "Brief", text: brief }] })).status).toBe(202);
+    const first = await claim();
+    const file = Object.keys(first.files!).find(f => f.endsWith("/01-brief.txt"))!;
+    expect(first.files![file]).toBe(brief);
+    await app.request(`/api/devices/relay/${first.id}/fail`, { method: "POST", ...json({ error: "Computer disconnected" }, { authorization: `Bearer ${mac.token}` }) });
+    await vi.waitFor(async () => {
+      const chat = await (await app.request("/api/assistant", { headers: { cookie } })).json() as { messages: { status?: string }[] };
+      expect(chat.messages.at(-1)?.status).toBe("error");
+    });
+    expect((await send({ text, again: true })).status).toBe(202);
+    const retry = await claim();
+    expect(retry.user).toContain(`[File: ${file}]`);
+    expect(retry.files?.[file]).toBe(brief);
+    await finish(retry.id);
+  });
+
   it("a picture is served to its owner alone", async () => {
     const mine = await app.request(`/api/assistant/images/${imageId}`, { headers: { cookie: await cookieOf("ana") } });
     expect(mine.status).toBe(200);

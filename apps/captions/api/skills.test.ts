@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
 const dataDir = mkdtempSync(path.join(tmpdir(), "skills-"));
@@ -27,7 +28,7 @@ const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
 const { INSTRUCTIONS_MAX } = await import("./lib/workshop/prompt");
 const { listSkills, skillFiles, skillLines, skillText, videoCut, videoSettings } = await import("./lib/skills");
-import { SKILL_LIMITS, type Skill } from "../contracts/skills";
+import { SKILL_DRAFT_CHOICE, SKILL_LIMITS, type Skill } from "../contracts/skills";
 
 const ana = createUser("ana", "password1");
 createUser("nico", "password1");
@@ -392,6 +393,8 @@ describe("what a skill may hold", () => {
     const dock = await dockTurn();
     await dock.end();
     expect(dock.job.user.match(/\[Skill "/g)).toHaveLength(SKILL_LIMITS.perTurn);
+    // Leave the hand-edited file out of subsequent write tests.
+    writeFileSync(path.join(dataDir, "skills", "ana.json"), JSON.stringify({ skills: [] }));
   });
 
   it("an account keeps thirty", async () => {
@@ -456,6 +459,37 @@ describe("who may write a skill", () => {
 });
 
 describe("personal skill versions", () => {
+  it("never replaces unreadable settings with a fresh account", async () => {
+    const { setSkillLearning } = await import("./lib/skills");
+    const file = path.join(dataDir, "skills", "broken.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    for (const text of ['{"skills":[', '{"skills":[null]}', '{"skills":{}}']) {
+      writeFileSync(file, text);
+      await expect(setSkillLearning("broken", "tiny", { enabled: true })).rejects.toMatchObject({ status: 409 });
+      expect(readFileSync(file, "utf8")).toBe(text);
+    }
+  });
+
+  it("checks the revision after an independent writer finishes", async () => {
+    await clear();
+    const skill = await add(HOOKS);
+    const file = path.join(dataDir, "skills", "ana.json");
+    const other = new DatabaseSync(file + ".lock");
+    other.exec("BEGIN IMMEDIATE");
+    const save = call(me, "/api/skills/" + skill.id, "PATCH", { expected: skill.updatedAt, body: "Second" });
+    try {
+      const settings = JSON.parse(readFileSync(file, "utf8"));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(settings);
+      Object.assign(settings.skills[0], { updatedAt: skill.updatedAt + 1, body: "First" });
+      writeFileSync(file, JSON.stringify(settings));
+    } finally {
+      other.close();
+    }
+    expect((await save).status).toBe(409);
+    expect((await mine())[0]?.body).toBe("First");
+  });
+
   it("allows one concurrent Settings change and rejects subsequent stale edits and deletes", async () => {
     await clear();
     const skill = await add(HOOKS);
@@ -525,6 +559,7 @@ describe("personal skill drafts", () => {
     expect((await tool(fullKey, "skill_create", draft)).error).toBe(true);
     expect((await tool(chat.token, "skill_create", { ...draft, quote: "Something else" })).error).toBe(true);
     expect((await tool(chat.token, "skill_propose")).error).toBe(true);
+    expect((await call(me, "/api/assistant/turn", "POST", { text: "Status?" })).status).toBe(202);
     expect((await tool(chat.token, "skill_create", draft)).text).toContain("awaiting_review");
     await chat.end();
     expect(await mine()).toEqual([]);
@@ -544,6 +579,38 @@ describe("personal skill drafts", () => {
     expect((await call(me, path, "POST", { undo: true })).status).toBe(200);
     expect((await call(me, path, "POST", { undo: true })).status).toBe(409);
     expect(await mine()).toEqual([]);
+  });
+
+  it("keeps one-off edits out of direct drafts and accepts a deliberate chat choice", async () => {
+    await begin();
+    const old = await add(HOOKS);
+    const chat = await dockTurn("Work on my video. Edit it using my opening skill. Don't save a skill.");
+    for (const quote of ["Work on my video", "Edit it using my opening skill", "save a skill"]) {
+      expect((await tool(chat.token, "skill_create", { ...draft, quote, name: "New" })).error).toBe(true);
+      expect((await tool(chat.token, "skill_update", { ...draft, quote, revision: old.updatedAt })).error).toBe(true);
+    }
+    expect(await latest()).toBeUndefined();
+    await tool(chat.token, "offer_choices", { choices: [SKILL_DRAFT_CHOICE, "Only this video"] });
+    await chat.end();
+    await call(me, "/api/assistant/turn", "POST", { text: SKILL_DRAFT_CHOICE });
+    const next = await claim();
+    const result = await tool("Bearer " + next.mcp!.token, "skill_create", { ...draft, name: "New", quote: SKILL_DRAFT_CHOICE });
+    expect(result.text).toContain("awaiting_review");
+    expect((await latest()).skill?.quotes).toEqual([SKILL_DRAFT_CHOICE]);
+    await relay(next.id + "/done", { text: "Done." });
+  });
+
+  it("only uses the active request and shows the complete message even for a short quote", async () => {
+    await begin();
+    const text = "Save my opening method. Leave the rest alone.";
+    const chat = await dockTurn(text);
+    const later = "Create a separate skill for credits";
+    expect((await call(me, "/api/assistant/turn", "POST", { text: later })).status).toBe(202);
+    expect((await tool(chat.token, "skill_create", { ...draft, quote: later })).error).toBe(true);
+    expect((await tool(chat.token, "skill_create", draft)).text).toContain("awaiting_review");
+    expect((await latest()).skill?.quotes).toEqual([text]);
+    await chat.end();
+    await relay((await claim()).id + "/done", { text: "Done." });
   });
 
   it("preserves scope, lets the user dismiss and restore, and refuses stale revisions", async () => {
@@ -590,13 +657,15 @@ describe("personal skill drafts", () => {
     const learned = [...quotes, "Other person's note"].map((text, i) => {
       const editId = randomUUID();
       mkdirSync(editDir(editId), { recursive: true });
-      writeFileSync(path.join(editDir(editId), "edit.json"), JSON.stringify({ id: editId, createdBy: i === 2 ? "nico" : "ana", projectId: workspaceId }));
+      const createdBy = i === 2 ? "nico" : "ana";
+      writeFileSync(path.join(editDir(editId), "edit.json"), JSON.stringify({ id: editId, createdBy, projectId: workspaceId,
+        feedback: [{ text, by: createdBy, at: i + 1, from: "chat" }] }));
       return { editId, workspaceId, notes: [text], at: i + 1, cut: { seconds: 12 }, rounds: 0 };
     });
     const file = workspaceStylesFile(workspaceId);
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ editing: [{ id: "cuts", name: "Cuts", learned }] }));
-    const chat = await dockTurn("Work on my video");
+    const chat = await dockTurn("Work on my video. Save my opening method.");
     expect(chat.tools.map(t => t.name)).toContain("skill_propose");
     expect(chat.job.user).toContain("Skill suggestions are on");
     expect(chat.job.user).not.toContain(quotes[0]);
@@ -611,7 +680,7 @@ describe("personal skill drafts", () => {
     await set({ skill: old.id, excluded: false });
     // A full reply must not consume the feedback. Free one card and retry the same suggestion.
     for (let i = 0; i < 10; i++) {
-      const extra = { ...draft, quote: "Work on my video", name: "Extra " + i };
+      const extra = { ...draft, name: "Extra " + i };
       expect((await tool(chat.token, "skill_create", extra)).error).toBe(false);
     }
     expect((await propose(suggestion)).text).toContain("No room");
@@ -619,6 +688,19 @@ describe("personal skill drafts", () => {
     await call(me, "/api/assistant/confirms/" + (await latest()).id, "POST", { yes: false });
     expect((await propose(suggestion)).text).toContain("awaiting_review");
     expect(JSON.parse((await propose()).text).feedback).toEqual([]);
+    // The identical cut going to Finals refreshes its approval time only.
+    learned[0]!.at = 10;
+    writeFileSync(file, JSON.stringify({ editing: [{ id: "cuts", name: "Cuts", learned }] }));
+    expect(JSON.parse((await propose()).text).feedback).toEqual([]);
+    const editFile = path.join(editDir(learned[0]!.editId), "edit.json");
+    const edit = JSON.parse(readFileSync(editFile, "utf8"));
+    const text = "Leave room for the title";
+    edit.feedback.push({ by: "ana", at: 9, text, from: "chat" });
+    learned[0]!.notes.push(text);
+    writeFileSync(editFile, JSON.stringify(edit));
+    writeFileSync(file, JSON.stringify({ editing: [{ id: "cuts", name: "Cuts", learned }] }));
+    expect(JSON.parse((await propose()).text).feedback[0].fresh).toBe(true);
+    expect((await propose(suggestion)).error).toBe(true); // neither quote is new
     await chat.end();
     const card = await latest();
     expect(card.skill).toMatchObject({ suggested: true, quotes });

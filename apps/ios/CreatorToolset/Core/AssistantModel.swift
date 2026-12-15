@@ -173,6 +173,19 @@ struct AssistantConfirm: Decodable, Equatable, Identifiable {
         struct Instructions: Decodable, Equatable {
             var when: String
             var body: String
+
+            // Match the normalized text and UTF-16 lengths in contracts/skills.ts.
+            var whenError: String? {
+                let line = when.components(separatedBy: .whitespacesAndNewlines.union(.controlCharacters))
+                    .filter { !$0.isEmpty }.joined(separator: " ")
+                if line.isEmpty { return "Describe when to use this skill." }
+                return line.utf16.count > 160 ? "Use up to 160 characters." : nil
+            }
+            var bodyError: String? {
+                let text = body.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty { return "Enter instructions for this skill." }
+                return text.utf16.count > 20_000 ? "Use up to 20,000 characters." : nil
+            }
         }
         struct Saved: Decodable, Equatable { var id: String }
         var scope: String
@@ -370,14 +383,16 @@ final class AssistantModel: ObservableObject {
     }
 
     /// The server's answer, however it was got: every route of the assistant answers with the whole view.
-    func take(_ data: Data) {
-        guard let fresh = try? JSONDecoder().decode(AssistantView.self, from: data) else { return }
+    @discardableResult
+    func take(_ data: Data) -> Bool {
+        guard let fresh = try? JSONDecoder().decode(AssistantView.self, from: data) else { return false }
         if fresh != view { view = fresh }
         outbox.serverWaits = fresh.sendNow
         error = nil
         offline = false
         askRoad()
         carryOn()
+        return true
     }
 
     func load() async {
@@ -551,10 +566,11 @@ final class AssistantModel: ObservableObject {
     }
 
     /// Yes or No to a question the reply put before deleting, publishing or sending something.
-    func answer(confirm id: String, yes: Bool, skill: AssistantConfirm.Skill.Instructions? = nil) async {
+    @discardableResult
+    func answer(confirm id: String, yes: Bool, skill: AssistantConfirm.Skill.Instructions? = nil) async -> String? {
         var fields: [String: Any] = ["yes": yes]
         if let skill { fields["skill"] = ["when": skill.when, "body": skill.body] }
-        await write("/api/assistant/confirms/\(id)", json: fields)
+        return await write("/api/assistant/confirms/\(id)", json: fields)
     }
 
     func undoSkillSave(_ id: String) async {
@@ -566,17 +582,21 @@ final class AssistantModel: ObservableObject {
 
     /// One write; its answer is the whole view. A refusal leaves the view as the server has it
     /// and says why (a 404 is something already gone or finished: nothing to say).
-    private func write(_ path: String, method: String = "POST", json: Any? = nil) async {
-        guard !Self.pretend, let server = server() else { return }
+    @discardableResult
+    private func write(_ path: String, method: String = "POST", json: Any? = nil) async -> String? {
+        let unconfirmed = "Could not confirm the change. Check your connection and try again."
+        guard !Self.pretend, let server = server() else { return unconfirmed }
         let asked = resets
         do {
             let answer = try await server.call(path, method, json)
-            if asked == resets { take(answer) }
+            return asked == resets && take(answer) ? nil : unconfirmed
         } catch {
-            guard asked == resets else { return }
+            guard asked == resets else { return unconfirmed }
             await load()
+            guard asked == resets else { return unconfirmed }
             let status = (error as? ToolsetAPI.Failure)?.status ?? 0
             if status != 404, status != 0 { self.error = error.localizedDescription }
+            return error.localizedDescription
         }
     }
 
