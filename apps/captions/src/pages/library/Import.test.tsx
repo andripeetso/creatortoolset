@@ -526,6 +526,23 @@ describe("an edit's footage from this Mac (importPlace)", () => {
     m.chooseCopyFolderOnMac.mockResolvedValueOnce(null);
     await expect(importPlace("lib", file, "Summer reel")).rejects.toBeInstanceOf(ImportCancelledError);
   });
+
+  it("still copies camera card footage even if the card was previously allowed for in-place reading", async () => {
+    m.pathOnMac.mockResolvedValueOnce("/Volumes/SD_CARD/DCIM/100MEDIA/a.mp4");
+    m.macReadFolders.mockResolvedValueOnce({ folders: ["/Volumes/SD_CARD"], reads: ["/Volumes/SD_CARD"], readGiven: true });
+    m.importCopy.mockImplementationOnce(async (_id, pairs) => ({ copied: pairs, failed: [] }));
+    expect(await importPlace("lib", file, "Summer")).toBe("/Volumes/Tiny/Footage/Imports/Summer/a.mp4");
+    expect(m.importCopy).toHaveBeenCalledWith(expect.any(String), [{ from: "/Volumes/SD_CARD/DCIM/100MEDIA/a.mp4", to: "/Volumes/Tiny/Footage/Imports/Summer/a.mp4" }], undefined);
+  });
+
+  it("refuses to copy into an excluded folder before starting the copy", async () => {
+    m.importCopy.mockClear();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+      folders: [{ id: "saved", role: "footage", origin: { host: "mac_1", path: "/Volumes/Tiny/Footage" }, leaveOut: ["Private"] }],
+    }));
+    await expect(importPlace("lib", file, "Private")).rejects.toThrow("excluded by your Source media settings");
+    expect(m.importCopy).not.toHaveBeenCalled();
+  });
 });
 
 describe("Scan recovery", () => {

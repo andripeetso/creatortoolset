@@ -1,15 +1,15 @@
 import { useEffect, useState } from "react";
 import { uploadSent, type LibrarySummary } from "@contracts/library";
 import { folderName } from "@/components/LibraryProcessing";
-import { EVERY_WORKSPACE, finalsDirName, IMPORTS_DIR, importDestination, importTarget, leftOutBy, selectedImportFolder, underFolder, type AddFolderBody, type StorageFolder, type StorageView } from "@contracts/storage";
+import { EVERY_WORKSPACE, finalsDirName, IMPORTS_DIR, importDestination, importTarget, leftOutBy, notFootage, selectedImportFolder, underFolder, type AddFolderBody, type StorageFolder, type StorageView } from "@contracts/storage";
 import { PLACES_MAX } from "@contracts/places";
 import { Button } from "@/components/ui/button";
 import { useAuth, type ServerKind } from "@/lib/auth";
 import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } from "@/lib/library";
-import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, placesState, readWhereTheyAre, unchooseCopyFolder } from "@/lib/local-files";
+import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, readWhereTheyAre, unchooseCopyFolder } from "@/lib/local-files";
 import { addFromMac, indexOnMac, quickPrint, type MacFile } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
-import { chooseCopyFolderOnMac, copiedPath, importCopy, importMake, importPrint, importScan, macImports, macMediaUrl, pairThisMac, pathOnMac, pathsOnMac, thisMacBridge } from "@/lib/thisMac";
+import { chooseCopyFolderOnMac, copiedPath, importCopy, importPrint, importScan, macImports, macMediaUrl, pairThisMac, pathOnMac, pathsOnMac, thisMacBridge } from "@/lib/thisMac";
 import { onTopic } from "@/lib/sync";
 import { WORDS } from "@/lib/wording";
 
@@ -24,6 +24,26 @@ export class ImportCancelledError extends Error {
 const CAMERA_CARD_PATH = /^\/Volumes\/[^/]+\/(?:DCIM|MP_ROOT|XDROOT|PRIVATE\/(?:AVCHD|M4ROOT|CLIP))(?:\/|$)/i;
 /** Whether a path lives on a mounted volume under a standard camera card layout (SD/CFexpress card). */
 export const isCameraCardPath = (path: string): boolean => CAMERA_CARD_PATH.test(path);
+
+/** Camera cards are always copied (never reused from a previous read grant), as are files outside every read folder. */
+const needsCopy = (at: string, inPlace: string[]): boolean => isCameraCardPath(at) || !inPlace.some((r) => underFolder(at, r));
+
+/** Earlier Mac apps (<= 0.84.0) only guarantee writes under `<media>/Imports/`; native mirroring requires `macLibraryCopy`. */
+const canMirrorLibraryFolder = (workspace?: string): boolean =>
+  !!workspace && typeof document !== "undefined" && document.documentElement.dataset.macLibraryCopy === "1";
+
+function excludedDestination(root: string, targets: string[], location: CopyLocation): string | null {
+  const media = (location.localFolders ?? []).filter((f) => f.role === "footage");
+  const prefix = `${root.normalize("NFC").replace(/\/+$/, "")}/`;
+  for (const to of targets) {
+    const nfc = to.normalize("NFC");
+    const rel = nfc.startsWith(prefix) ? nfc.slice(prefix.length) : "";
+    if (leftOutBy(media, to, location.host) || (rel && notFootage(rel))) {
+      return "Destination folder is excluded by your Source media settings. Rename the folder or update Folders left out in Settings → Folders.";
+    }
+  }
+  return null;
+}
 
 /**
  * How files come into the Media Library: the one import rule (contracts/storage.ts importTarget). A file this computer
@@ -258,14 +278,17 @@ export async function importPlace(libraryId: string, file: File | MacFile, name?
   const at = knownAt ?? (file instanceof File && macImports() ? await pathOnMac(file) : undefined);
   if (!at) return undefined;
   const { location, inPlace } = await foldersForImport(workspace, copyImports);
-  if (inPlace.some((r) => underFolder(at, r))) return at;
+  if (!needsCopy(at, inPlace)) return at;
   const quick = file instanceof File ? await quickPrint(file) : file.quick;
   if ((await checkUpload(libraryId, file.size, `mac:${quick}`, undefined, location.workspace).catch(() => null))?.duplicateOf) return undefined;
   const root = await copyRoot(location, [at]);
   if (root === null) throw new ImportCancelledError();
   if (!root) throw new Error(NO_MEDIA_FOLDER);
   const dir = importTarget([root], name)!;
-  const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }], location.workspace);
+  const to = copyInto(dir, file);
+  const excluded = excludedDestination(root, [to], location);
+  if (excluded) throw new Error(excluded);
+  const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to }], location.workspace);
   return copiedPath(r);
 }
 
@@ -533,7 +556,7 @@ export function useImportQuestion({ serverHere, workspace, copyImports = false, 
       const at = look.paths!.get(f);
       // a camera card is asked every time, on the reading list or not: it is ejected and wiped, so an earlier
       // Use where they are must never index the next card's clips there unasked
-      return at && (isCameraCardPath(at) || !inPlace.some((r) => underFolder(at, r)));
+      return !!at && needsCopy(at, inPlace);
     });
     // shortcut: an older Mac app can't copy, so a file from outside is indexed where it is, as before; gone once every Mac has 0.19
     return { files: copyAvailable(look.from) ? outside : [], location, readGiven };
@@ -543,7 +566,10 @@ export function useImportQuestion({ serverHere, workspace, copyImports = false, 
   const outside = async (look: ImportLook, files: File[]) => {
     const o = await outsideOf(look, files);
     const outsidePaths = o.files.map((f) => look.paths!.get(f)!);
-    const subfolder = folderNames?.length ? folderNames.map(finalsDirName).join("/") : `${IMPORTS_DIR}/${new Date().toISOString().slice(0, 10)}`;
+    const trail = folderNames?.length ? folderNames.map(finalsDirName).join("/") : undefined;
+    const subfolder = trail
+      ? (canMirrorLibraryFolder(o.location.workspace) ? trail : `${IMPORTS_DIR}/${trail}`)
+      : `${IMPORTS_DIR}/${new Date().toISOString().slice(0, 10)}`;
     return {
       files: o.files,
       readGiven: o.readGiven,
@@ -574,19 +600,13 @@ export function useImportQuestion({ serverHere, workspace, copyImports = false, 
       return null;
     }
     const dir = o.subfolder ? copyInto(root, { name: o.subfolder }) : importTarget([root])!;
-    // Earlier Mac apps can write to a new folder made by their folder picker bridge. Check
-    // that the actual source is mounted before asking it to create any directories.
-    if (folderNames?.length && o.rows.length && (!o.workspace || !document.documentElement.dataset.macLibraryCopy)) {
-      const state = await placesState([root]);
-      if (state?.states[root] === "disk_away") throw new Error(`${state.disks[root] || root} isn't connected.`);
-      if (state?.states[root] === "not_here") throw new Error(`Source media folder not found at ${root}`);
-      if (state?.states[root] === "here") {
-        const slash = dir.lastIndexOf("/");
-        const result = await importMake(dir.slice(0, slash), [dir.slice(slash + 1)]);
-        if (result.failed.length) throw new Error(result.failed[0]!.error);
-      }
+    const copies = new Map(want.map((f) => [f, copyInto(dir, f)]));
+    const excluded = excludedDestination(root, [...copies.values()], o);
+    if (excluded) {
+      onError(excluded);
+      return null;
     }
-    return new Map(want.map((f) => [f, copyInto(dir, f)]));
+    return copies;
   };
 
   return { prepare, outside, answer };

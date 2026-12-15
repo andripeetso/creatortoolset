@@ -214,7 +214,13 @@ struct FolderImportJob {
                     if let s = ((try? FileManager.default.attributesOfItem(atPath: p))?[.size] as? NSNumber)?.int64Value { return s }
                     return FileManager.default.fileExists(atPath: Imports.partPath(p)) ? -1 : nil
                 }
-                let picked = Imports.freeName(targetPath, size: m.size, sizeAt: sizeAt)
+                let picked = Imports.freeName(targetPath, size: m.size, sizeAt: sizeAt) {
+                    Imports.sameContents(m.path, $0, cancelled: stopped)
+                }
+                if stopped() {
+                    working = ready.count - idx
+                    break
+                }
                 if !picked.copied {
                     do {
                         try FileManager.default.createDirectory(atPath: (picked.path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)

@@ -108,14 +108,35 @@ final class ImportTests: XCTestCase {
 
     func testNeverOverwrites() {
         let sizes = ["/L/A001.mov": Int64(10), "/L/A001 2.mov": 20, "/L/B": 5]
-        let free = { (to: String, size: Int64) in Imports.freeName(to, size: size) { sizes[$0] } }
-        XCTAssertEqual(free("/L/New.mov", 10).path, "/L/New.mov")
-        XCTAssertTrue(free("/L/A001.mov", 10).copied)   // the same name and size: copied before
-        XCTAssertEqual(free("/L/A001.mov", 20).path, "/L/A001 2.mov")   // copied before under its numbered name
-        XCTAssertTrue(free("/L/A001.mov", 20).copied)
-        XCTAssertEqual(free("/L/A001.mov", 30).path, "/L/A001 3.mov")
-        XCTAssertFalse(free("/L/A001.mov", 30).copied)
-        XCTAssertEqual(free("/L/B", 6).path, "/L/B 2")
+        let matching: Set<String> = ["/L/A001.mov", "/L/A001 2.mov"]
+        let free = { (to: String, size: Int64, match: Set<String>) in
+            Imports.freeName(to, size: size, sizeAt: { sizes[$0] }) { match.contains($0) }
+        }
+        XCTAssertEqual(free("/L/New.mov", 10, matching).path, "/L/New.mov")
+        XCTAssertTrue(free("/L/A001.mov", 10, matching).copied)   // the same name, size and contents: copied before
+        XCTAssertEqual(free("/L/A001.mov", 10, []).path, "/L/A001 3.mov")   // same name and size, different contents: numbered
+        XCTAssertFalse(free("/L/A001.mov", 10, []).copied)
+        XCTAssertEqual(free("/L/A001.mov", 20, matching).path, "/L/A001 2.mov")   // copied before under its numbered name
+        XCTAssertTrue(free("/L/A001.mov", 20, matching).copied)
+        XCTAssertEqual(free("/L/A001.mov", 30, matching).path, "/L/A001 3.mov")
+        XCTAssertFalse(free("/L/A001.mov", 30, matching).copied)
+        XCTAssertEqual(free("/L/B", 6, matching).path, "/L/B 2")
+    }
+
+    func testSameNameAndSizeDifferentContentsCopiesUnderNumberedName() throws {
+        let existing = Data("AAAAAAAAAA".utf8)
+        let incoming = Data("BBBBBBBBBB".utf8)
+        let src = try write("Card/C0001.mp4", incoming)
+        let lib = at("Lib")
+        try write("Lib/Imports/C0001.mp4", existing)
+        let reply = Imports().copy(id: "diff-same-size", [ImportPair(from: src, to: at("Lib/Imports/C0001.mp4"))], sources: [at("Card")], destinations: [lib]) { _ in }
+        XCTAssertEqual((reply["copied"] as? [[String: String]])?.map { $0["to"] }, [at("Lib/Imports/C0001 2.mp4")])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: at("Lib/Imports/C0001.mp4"))), existing)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: at("Lib/Imports/C0001 2.mp4"))), incoming)
+        // Re-importing the exact same clip reuses the numbered copy without creating " 3"
+        let again = Imports().copy(id: "same-again", [ImportPair(from: src, to: at("Lib/Imports/C0001.mp4"))], sources: [at("Card")], destinations: [lib]) { _ in }
+        XCTAssertEqual((again["copied"] as? [[String: String]])?.map { $0["to"] }, [at("Lib/Imports/C0001 2.mp4")])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: at("Lib/Imports/C0001 3.mp4")))
     }
 
     func testCopiesMakesFoldersAndKeepsWhatIsThere() throws {

@@ -91,10 +91,12 @@ async function mountAddFiles(onError = vi.fn(), folderNames?: string[]) {
 describe("useAddFiles inline copy folder flow", () => {
   it("reads the saved source before asking when the Mac id arrives with the first drop", async () => {
     delete document.documentElement.dataset.macDevice;
+    document.documentElement.dataset.macLibraryCopy = "1";
     (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: {
       postMessage: vi.fn(async () => ({ pairs: true, paired: true, device: "mac_1" })),
     } } };
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+      importWorkspace: "tiny",
       folders: [{ role: "footage", origin: { host: "mac_1", path: "/Volumes/SSD/Media" } }],
     }));
     const file = new File(["x"], "clip.mov");
@@ -130,34 +132,77 @@ describe("useAddFiles inline copy folder flow", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it("creates the same nested destination on an earlier Mac app after confirming the source is mounted", async () => {
+  it("uses Imports/ for named folders on earlier Mac apps so existing folders never fail write checks", async () => {
     const file = new File(["x"], "clip.mov");
     const path = "/Volumes/SSD/Media";
-    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ folders: [{ role: "footage", origin: { host: "mac_1", path } }] }));
-    m.placesState.mockResolvedValueOnce({ states: { [path]: "here" } });
-    m.importMake.mockResolvedValueOnce({ failed: [] });
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+      importWorkspace: "tiny",
+      folders: [{ role: "footage", origin: { host: "mac_1", path } }],
+    }));
     const { getApi } = await mountAddFiles(vi.fn(), ["B-roll", "Summer"]);
     await act(async () => { void getApi().add([file], new Map([[file, "/Volumes/Card/DCIM/clip.mov"]])); });
-    expect(m.importMake).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(path + "/Imports/B-roll/Summer");
     await act(async () => buttonByText("Add")!.click());
-    expect(m.importMake).toHaveBeenCalledWith(path + "/B-roll", ["Summer"]);
-    expect(m.addImports.mock.calls[0]![1].copies.get(file)).toBe(path + "/B-roll/Summer/clip.mov");
+    expect(m.importMake).not.toHaveBeenCalled();
+    expect(m.addImports.mock.calls[0]![1].copies.get(file)).toBe(path + "/Imports/B-roll/Summer/clip.mov");
   });
 
-  it("names a disconnected drive without creating folders or indexing the card", async () => {
+  it("refuses to copy into a folder excluded by Source media leaveOut settings", async () => {
+    document.documentElement.dataset.macLibraryCopy = "1";
     const file = new File(["x"], "clip.mov");
     const path = "/Volumes/SSD/Media";
-    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ folders: [{ role: "footage", origin: { host: "mac_1", path } }] }));
-    m.placesState.mockResolvedValueOnce({ states: { [path]: "disk_away" }, disks: { [path]: "SSD" } });
-    const { getApi, onError } = await mountAddFiles(vi.fn(), ["A-roll"]);
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+      importWorkspace: "tiny",
+      folders: [{ role: "footage", origin: { host: "mac_1", path }, leaveOut: ["Private"] }],
+    }));
+    const { getApi, onError } = await mountAddFiles(vi.fn(), ["A-roll", "Private"]);
     await act(async () => { void getApi().add([file], new Map([[file, "/Volumes/Card/DCIM/clip.mov"]])); });
     await act(async () => buttonByText("Add")!.click());
-    expect(onError).toHaveBeenCalledWith("SSD isn't connected.");
-    expect(m.importMake).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("excluded by your Source media settings"));
     expect(m.addImports).not.toHaveBeenCalled();
   });
 
+  it("refreshes the saved destination for a waiting drop after the first overlapping drop saves a folder", async () => {
+    document.documentElement.dataset.macLibraryCopy = "1";
+    const one = new File(["x"], "one.mov");
+    const two = new File(["y"], "two.mov");
+    let saved = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_u: unknown, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          saved = true;
+          return Response.json({ ok: true });
+        }
+        return Response.json({
+          importWorkspace: "tiny",
+          folders: saved ? [{ id: "f1", role: "footage", origin: { host: "mac_1", path: "/Volumes/SSD/Media" } }] : [],
+        });
+      }),
+    );
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce("/Volumes/SSD/Media");
+    const { getApi } = await mountAddFiles(vi.fn(), ["A-roll"]);
+    let both!: Promise<number[][]>;
+    await act(async () => {
+      both = Promise.all([
+        getApi().add([one], new Map([[one, "/Volumes/Card/DCIM/one.mov"]])),
+        getApi().add([two], new Map([[two, "/Volumes/Card/DCIM/two.mov"]])),
+      ]);
+    });
+    expect(buttonByText("Choose folder")).toBeDefined();
+    await act(async () => buttonByText("Choose folder")!.click());
+    await act(async () => buttonByText("Add")!.click());
+    // Second dialog now opens with the newly saved /Volumes/SSD/Media and no Choose folder button
+    expect(document.body.textContent).toContain("/Volumes/SSD/Media/A-roll");
+    expect(buttonByText("Choose folder")).toBeUndefined();
+    await act(async () => buttonByText("Add")!.click());
+    await both;
+    expect(m.addImports).toHaveBeenCalledTimes(2);
+    expect(m.addImports.mock.calls[1]![1].copies.get(two)).toBe("/Volumes/SSD/Media/A-roll/two.mov");
+  });
+
   it("keeps the sheet open for an Exports pick and saves a valid replacement as the new preference", async () => {
+    document.documentElement.dataset.macLibraryCopy = "1";
     const file = new File(["x"], "clip.mov");
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({
       revision: "v1", importWorkspace: "tiny",

@@ -234,6 +234,51 @@ export function finalsFolderOf(folders: StorageFolder[]): StorageFolder | undefi
 export const finalsDirName = (title: string): string =>
   title.replace(/[\/\\:*?"<>|\p{Cc}]+/gu, " ").replace(/\s+/g, " ").trim().replace(/^\.+|[. ]+$/g, "").slice(0, 100).trim() || "Untitled";
 
+const diskNameKey = (name: string) => name.normalize("NFC").toLowerCase();
+
+/**
+ * Distinct, stable disk folder names for a Media Library folder trail.
+ * Siblings whose sanitized names collide (including case-insensitively on macOS) get a stable id tag
+ * so separate folders never merge into one physical folder on disk.
+ */
+export function libraryDirTrail(
+  trail: ReadonlyArray<{ id: string; name: string; parentId?: string | null }>,
+  siblings: ReadonlyArray<{ id: string; name: string; parentId?: string | null }>,
+): string[] {
+  const byId = new Map(siblings.map((s) => [s.id, s]));
+  return trail.map((folder) => {
+    const base = finalsDirName(folder.name);
+    const key = diskNameKey(base);
+    const parent = folder.parentId !== undefined ? folder.parentId : (byId.get(folder.id)?.parentId ?? null);
+    const peers = siblings.filter((s) => (s.parentId ?? null) === parent);
+    const group = peers.filter((s) => diskNameKey(finalsDirName(s.name)) === key);
+    if (group.length <= 1) return base;
+    const exact = group.filter((s) => s.name.trim().normalize("NFC") === finalsDirName(s.name).normalize("NFC"));
+    const sorted = [...group].sort((a, b) => a.id.localeCompare(b.id));
+    const taken = new Set(peers.map((s) => diskNameKey(finalsDirName(s.name))));
+    for (const s of sorted) {
+      if (exact.length === 1 && exact[0]!.id === s.id) {
+        if (s.id === folder.id) return base;
+        continue;
+      }
+      const tag = s.id.replace(/^col_/, "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "2";
+      let chosen = "";
+      for (let n = 1; ; n++) {
+        const suffix = n === 1 ? ` (${tag})` : ` (${tag}-${n})`;
+        const head = base.slice(0, Math.max(1, 100 - suffix.length)).replace(/[. ]+$/, "") || "Untitled";
+        const candidate = `${head}${suffix}`;
+        if (!taken.has(diskNameKey(candidate))) {
+          chosen = candidate;
+          taken.add(diskNameKey(candidate));
+          break;
+        }
+      }
+      if (s.id === folder.id) return chosen;
+    }
+    return base;
+  });
+}
+
 /** The folder inside a workspace's first Media folder that files from outside the Media folders are copied into, one
  *  subfolder per edit or chat. Scans read it as any other footage. */
 export const IMPORTS_DIR = "Imports";

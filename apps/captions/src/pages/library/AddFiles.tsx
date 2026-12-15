@@ -26,15 +26,15 @@ export function useAddFiles({ library, watch, folder, folderNames, folderBlur, f
   const libId = library?.id;
   const [checking, setChecking] = useState(0);
   const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
-  const questions = useRef<ImportAsk[]>([]);
+  const activeAsk = useRef<ImportAsk | null>(null);
+  const turn = useRef(Promise.resolve());
   const nextId = useRef(0);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
-    const pending = questions.current;
     return () => {
       mounted.current = false;
-      for (const ask of pending.splice(0)) ask.done(null);
+      activeAsk.current?.done(null);
     };
   }, []);
   const serverHere = isServerHere(useAuth((s) => s.kind), watch);
@@ -71,14 +71,26 @@ export function useAddFiles({ library, watch, folder, folderNames, folderBlur, f
     // picked or dropped in the Mac app on its own server: they are added where they are (lib/library.ts uploadFile)
     // indexed on this Mac: nothing uploads either
     const here = onMacNow() || (look.paths ? look.paths.size === all.length : false);
-    // the one sheet of an add (owner, 2026-11-24): processing, and copy or use in place for files from outside, asked
-    // before anything is saved ("Use where they are" adds folders to Folder access only once Add is pressed)
-    const outside = await importQ.outside(look, all);
-    if (!mounted.current) return [];
-    const c = await chooseImport(all, outside);
-    if (!c) return [];
-    const copies = await importQ.answer(look, outside, c.copy, c.copyFolder);
-    return copies ? queue(all, here, look.paths, copies, c, outside.workspace) : [];
+    // Serialize folder check + sheet + save so an overlapping drop sees the destination or reading-list choice the earlier drop just saved.
+    const wait = turn.current;
+    let release!: () => void;
+    turn.current = new Promise<void>((r) => {
+      release = r;
+    });
+    try {
+      await wait;
+      if (!mounted.current) return [];
+      // the one sheet of an add (owner, 2026-11-24): processing, and copy or use in place for files from outside, asked
+      // before anything is saved ("Use where they are" adds folders to Folder access only once Add is pressed)
+      const outside = await importQ.outside(look, all);
+      if (!mounted.current) return [];
+      const c = await chooseImport(all, outside);
+      if (!c || !mounted.current) return [];
+      const copies = await importQ.answer(look, outside, c.copy, c.copyFolder);
+      return copies ? queue(all, here, look.paths, copies, c, outside.workspace) : [];
+    } finally {
+      release();
+    }
   };
 
   // Processing: two ticks, Blur faces and Generate proxies, each from the library's and the folder's settings. Blur faces
@@ -100,9 +112,7 @@ export function useAddFiles({ library, watch, folder, folderNames, folderBlur, f
     const canPickFolder = !outside.copyFolder && !!thisMacBridge();
     const onPickCopyFolder = canPickFolder ? () => pickCopyFolder(outside.outsidePaths, outside.localFolders) : undefined;
     const onReleaseCopyFolder = canPickFolder ? releaseCopyFolder : undefined;
-    // Two drops can finish their folder checks in the same render. Each must get its own answer.
     return new Promise((done) => {
-      const pending = questions.current;
       const ask: ImportAsk = {
         id: ++nextId.current,
         count: files.length,
@@ -117,14 +127,14 @@ export function useAddFiles({ library, watch, folder, folderNames, folderBlur, f
         onPickCopyFolder,
         onReleaseCopyFolder,
         done: (c) => {
-          if (pending[0] === ask) {
-            pending.shift();
-            setImportAsk(pending[0] ?? null);
-          }
+          if (activeAsk.current !== ask) return;
+          activeAsk.current = null;
+          setImportAsk(null);
           done(c && { ...c, start });
         },
       };
-      if (pending.push(ask) === 1) setImportAsk(ask);
+      activeAsk.current = ask;
+      setImportAsk(ask);
     });
   };
 

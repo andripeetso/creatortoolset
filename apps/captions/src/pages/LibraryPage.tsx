@@ -5,6 +5,7 @@ import { Activity, Folder, FolderCog, Instagram, MoreHorizontal, Music, RefreshC
 import type { AssetCard, AssetKind, AssetPage, Collection, LibrarySort, LibrarySummary, SearchHit, WatchStatus } from "@contracts/library";
 import { ScanStatus } from "./library/ScanStatus";
 import { LIBRARY_SETUP_DONE, hostsNone, hostsOriginals, hostsProxies, kindOf, LIBRARY_WORDS, uploadSent } from "@contracts/library";
+import { libraryDirTrail } from "@contracts/storage";
 import { AppBar } from "@/components/AppBar";
 import { CtMark } from "@/components/CtMark";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
@@ -538,7 +539,7 @@ export default function LibraryPage() {
   const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
   // the add of files: the sheet, then the import queue (./library/AddFiles.tsx), the same in the AI Editor's Media Pool
   const { add: addFilesRaw, checking, dialog: importDialog } = useAddFiles({
-    library, watch, folder: nestHere, folderNames: nestHere ? trail.map((f) => f.name) : undefined,
+    library, watch, folder: nestHere, folderNames: nestHere ? libraryDirTrail(trail, collections) : undefined,
     folderBlur: openFolder?.blur, faceBlur, onError: setError,
   });
   const addFiles = (files: FileList | File[] | null, paths?: Map<File, string>) => {

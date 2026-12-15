@@ -1,6 +1,6 @@
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { connectFor, finalsDirName, finalsFolderOf, sourcesOf, type Disk, type StorageFolder } from "../../contracts/storage";
+import { connectFor, finalsDirName, finalsFolderOf, libraryDirTrail, sourcesOf, type Disk, type StorageFolder } from "../../contracts/storage";
 import { canReach, folderFor, hostPath, isInside, migrateStorage, mountOf, withMounts, localDisks, parseStorageFile, parseStorageReport, storageFilePath, uploadRelayView } from "./storage";
 
 // Two fake volumes: "/" (100 GB free of 200) and an external drive at /Volumes/EXT (5 of 20). Other paths do not exist.
@@ -171,6 +171,28 @@ describe("the Finals folder", () => {
     expect(finalsDirName("Tiny Acrobatics: rolls / v2?")).toBe("Tiny Acrobatics rolls v2");
     expect(finalsDirName("..hidden. ")).toBe("hidden");
     expect(finalsDirName("  ")).toBe("Untitled");
+  });
+  it("gives colliding sibling library folders distinct, stable disk names", () => {
+    const aroll = { id: "col_aroll", name: "A-roll", parentId: null };
+    const plain = { id: "col_1111aaaa", name: "Summer Day", parentId: "col_aroll" };
+    const slash = { id: "col_2222bbbb", name: "Summer/Day", parentId: "col_aroll" };
+    const colon = { id: "col_3333cccc", name: "Summer:Day", parentId: "col_aroll" };
+    const lower = { id: "col_4444dddd", name: "summer", parentId: null };
+    const upper = { id: "col_5555eeee", name: "Summer", parentId: null };
+    const otherParent = { id: "col_other", name: "B-roll", parentId: null };
+    const sameUnderOther = { id: "col_6666ffff", name: "Summer/Day", parentId: "col_other" };
+    const all = [aroll, plain, slash, colon, lower, upper, otherParent, sameUnderOther];
+
+    expect(libraryDirTrail([aroll, plain], all)).toEqual(["A-roll", "Summer Day"]);
+    expect(libraryDirTrail([aroll, slash], all)).toEqual(["A-roll", "Summer Day (2222bbbb)"]);
+    expect(libraryDirTrail([aroll, colon], all)).toEqual(["A-roll", "Summer Day (3333cccc)"]);
+    // Order-independent stability
+    expect(libraryDirTrail([aroll, slash], [...all].reverse())).toEqual(["A-roll", "Summer Day (2222bbbb)"]);
+    // Case-insensitive collision on macOS APFS
+    expect(libraryDirTrail([upper], all)).toEqual(["Summer (5555eeee)"]);
+    expect(libraryDirTrail([lower], all)).toEqual(["summer (4444dddd)"]);
+    // Standalone folder under another parent stays clean
+    expect(libraryDirTrail([otherParent, sameUnderOther], all)).toEqual(["B-roll", "Summer Day"]);
   });
 });
 

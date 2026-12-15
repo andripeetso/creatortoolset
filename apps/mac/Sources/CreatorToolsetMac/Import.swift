@@ -14,7 +14,7 @@ import UniformTypeIdentifiers
 //   page offers Retry. A Media folder this Mac isn't allowed to read yet says so ("Allow … on this Mac"). A `from` inside
 //   any Media folder of any server this Mac is signed in to (any workspace's; real paths) is never copied: it is that
 //   library's footage.
-//   A file is never overwritten: the same name and size there is taken as copied already, another file gets " 2", " 3"…
+//   A file is never overwritten: the same name, size and contents there is taken as copied already, another file gets " 2", " 3"…
 //   A cancelled or failed copy removes its partial file. The destination joins the folders whose media the page may
 //   play and scan (MediaFiles).
 // - import:progress:<id> → { bytes, of, file? }, import:cancel:<id> → { ok }.
@@ -291,7 +291,10 @@ final class Imports: @unchecked Sendable {
                 failed.append(["from": f.from, "error": err]); continue
             }
             // a name another copy is still writing (its part file there) is taken: this copy gets " 2"
-            let name = Self.freeName(f.to, size: src.bytes) { size($0) ?? (FileManager.default.fileExists(atPath: Self.partPath($0)) ? -1 : nil) }
+            let name = Self.freeName(f.to, size: src.bytes, sizeAt: { size($0) ?? (FileManager.default.fileExists(atPath: Self.partPath($0)) ? -1 : nil) }) {
+                Self.sameContents(src.path, $0) { self.with(id) { $0.cancelled } == true }
+            }
+            if with(id, { $0.cancelled }) == true { stopped = true; break }
             _ = with(id) { $0.file = f.from }
             if !name.copied {
                 do {
@@ -407,18 +410,52 @@ final class Imports: @unchecked Sendable {
         guard rename(from, to) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
-    /// Where a file of `size` bytes meant for `to` goes: `to` when nothing is there; `copied` when a file of that size is
-    /// there already (under `to` or a numbered name, a copy made before); else the first free "name 2.ext", "name 3.ext"…
-    static func freeName(_ to: String, size: Int64, sizeAt: (String) -> Int64?) -> (path: String, copied: Bool) {
+    /// Where a file of `size` bytes meant for `to` goes: `to` when nothing is there; `copied` when a file of that size and
+    /// matching contents (`same`) is there already (under `to` or a numbered name, a copy made before); else the first free
+    /// "name 2.ext", "name 3.ext"…
+    static func freeName(_ to: String, size: Int64, sizeAt: (String) -> Int64?, same: (String) -> Bool) -> (path: String, copied: Bool) {
         let url = URL(fileURLWithPath: to)
         let ext = url.pathExtension
         let base = url.deletingPathExtension().path
         for n in 1... {
             let p = n == 1 ? to : "\(base) \(n)" + (ext.isEmpty ? "" : ".\(ext)")
             guard let there = sizeAt(p) else { return (p, false) }
-            if there == size { return (p, true) }
+            if there == size, same(p) { return (p, true) }
         }
         return (to, false)
+    }
+
+    /// Whether `a` and existing destination `b` (never following a link at `b`) are regular files with identical bytes.
+    static func sameContents(_ a: String, _ b: String, cancelled: () -> Bool = { false }) -> Bool {
+        var lb = stat()
+        guard lstat(b, &lb) == 0, (lb.st_mode & S_IFMT) == S_IFREG else { return false }
+        let fdB = open(b, O_RDONLY | O_NOFOLLOW)
+        guard fdB >= 0 else { return false }
+        let fb = FileHandle(fileDescriptor: fdB, closeOnDealloc: true)
+        guard let fa = FileHandle(forReadingAtPath: a) else { return false }
+        defer { try? fa.close(); try? fb.close() }
+        var sa = stat(), sb = stat()
+        guard fstat(fa.fileDescriptor, &sa) == 0, fstat(fb.fileDescriptor, &sb) == 0,
+              (sa.st_mode & S_IFMT) == S_IFREG, (sb.st_mode & S_IFMT) == S_IFREG,
+              sa.st_size == sb.st_size else { return false }
+        if sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino { return true }
+        do {
+            while true {
+                if cancelled() { return false }
+                let ca = try fa.read(upToCount: 1 << 20) ?? Data()
+                if ca.isEmpty { return (try fb.read(upToCount: 1) ?? Data()).isEmpty }
+                var cb = Data()
+                while cb.count < ca.count {
+                    if cancelled() { return false }
+                    let piece = try fb.read(upToCount: ca.count - cb.count) ?? Data()
+                    if piece.isEmpty { return false }
+                    cb.append(piece)
+                }
+                if ca != cb { return false }
+            }
+        } catch {
+            return false
+        }
     }
 
     /// "import:index": what the server lists a video or a sound by (MacIndex.read: length, size, card picture, strip,
