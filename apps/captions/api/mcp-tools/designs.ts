@@ -5,7 +5,7 @@ import { DESIGN_FORMATS, designName, type Design, type DesignAnswer, type Design
 import type { AnimationStylesView } from "../../contracts/editor-styles";
 import { pictureIds } from "../../src/lib/design/paint";
 import { everyLayer, findLayer } from "../../src/lib/design/tree";
-import { inDesignWorkspace, LOOK_LISTED, NATIVE_VIEWING } from "../lib/design-guidance";
+import { CAROUSEL_SECTIONS, inDesignWorkspace, LOOK_LISTED, NATIVE_VIEWING } from "../lib/design-guidance";
 import { resolveFontsDir } from "../export";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { pictureAt, pictureBody, pictureLink, shellQuoted } from "../picture-link";
@@ -66,7 +66,7 @@ const DESIGNER_VIDEO = `Video: a video fills a layer as a picture does, so a fra
  */
 const DESIGNER_HOW = `This design is a document of the Designer, the design tool in the Creator Toolset Mac app. You change it yourself with the Designer's own engine: ct-designer, in the shell of the computer you run on (the Mac app puts it on your PATH; "command not found" means the Mac app there is older than the Designer: say that updating the app brings it, and stop).
 1. Get the document: run document.run in your working folder. Each download prints a new file path. Use that path as <file>.
-2. Read it: \`ct-designer info <file>\` lists its pages and top-level objects with their ids. Use designer.frames for the individual slides inside sections. \`ct-designer export <file> --out <folder>\` draws the direct frames of the page as PNGs (--node <id>: one layer; --scale 2: twice the size). Look at them with your file-reading tool.
+2. Read it: \`ct-designer info <file>\` lists its pages and top-level objects with their ids. Use designer.frames for the individual slides. Each section field identifies the containing Section by ID and name. When extending a row, put new slides in that Section with node.reparent and fit it with object.resizeToFit. Preview individual slides with the frame export below and look at them with your file-reading tool.
 3. Change it: \`ct-designer run script.json --in <file> --out <file> --in-place\` runs a JSON array of steps, each {"command", "params", "as"?}; {"$ref": "<an earlier step's as>"} in a later step's params is the id that step made, so one script builds a whole frame. Every menu item and tool of the Designer is a command: \`ct-designer commands | grep -i <word>\` finds them with their parameters (node.create, node.set, node.get, image.place for a picture file, frame.create, and the text., layout., effect., component. and style. families). Nothing is out of reach: auto layout, components and variants, masks, gradients, effects, vector shapes, styles and variables.
 4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. For system fonts export normally. ${NATIVE_VIEWING}
 5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below). Include workshop_version when given, then run the command it answers with.
@@ -142,7 +142,7 @@ export const designTools: ToolModule = {
     {
       name: "design_file",
       description:
-        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. Image layers named [Generated] or [Source] followed by a credit carry those notes into design_get. videos, when frames move: one entry for each frame in the same order, the full path of that frame's MP4 (ct-designer video) or \"\" for a still. It answers with one command to run in your shell.",
+        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, one full PNG path per slide in canvas order, including slides inside Sections. Keep the named Sections in the document and omit their backgrounds from the exports; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. Image layers named [Generated] or [Source] followed by a credit carry those notes into design_get. videos, when frames move: one entry for each frame in the same order, the full path of that frame's MP4 (ct-designer video) or \"\" for a still. It answers with one command to run in your shell.",
       inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, videos: { type: "array", items: str }, based_on: { type: "number" }, workshop_version: str }, required: ["path", "frames"] },
     },
     {
@@ -162,7 +162,7 @@ export const designTools: ToolModule = {
           !d.from ? "" : `${"session" in d.from ? "a Workshop piece" : d.from.t === undefined ? "a library photo" : "a video"}${d.madeFrom ? `: ${d.madeFrom}` : ""}`;
         // for a design built with ct-designer from nothing: the fonts it may be set in
         const fonts = await designerFonts(ctx);
-        return { ...await carouselBriefs(ctx), designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })), ...(fonts ? { designer_fonts: fonts } : {}) };
+        return { carousel_layout: CAROUSEL_SECTIONS, ...await carouselBriefs(ctx), designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })), ...(fonts ? { designer_fonts: fonts } : {}) };
       }
       if (typeof a.picture_request === "string") {
         const result = await ctx.json<{ id?: string; wait?: string }>(`/api/designs/${enc(a.id)}/pictures/requests/${enc(a.picture_request)}`);
@@ -198,7 +198,7 @@ export const designTools: ToolModule = {
           designer: {
             saved_at: kept.native.at,
             saved: when(kept.native.at),
-            frames: kept.native.frames.map((f, n) => ({ n: n + 1, id: f.id, name: f.name, w: f.w, h: f.h, ...(f.pictureSources ? { picture_sources: f.pictureSources } : {}) })),
+            frames: kept.native.frames.map((f, n) => ({ n: n + 1, id: f.id, name: f.name, w: f.w, h: f.h, ...(f.section ? { section: f.section } : {}), ...(f.pictureSources ? { picture_sources: f.pictureSources } : {}) })),
             document: { run: download, good_for: "one hour" },
             ...(fonts ? { fonts } : {}),
           },

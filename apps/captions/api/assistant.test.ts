@@ -153,6 +153,12 @@ describe("before an AI is connected", () => {
 });
 
 describe("the dock's prompt", () => {
+  it("organizes even a single carousel in a named Section and exports its slides individually", async () => {
+    const { MAC_NOTE } = await import("./assistant");
+    expect(MAC_NOTE).toContain("including the first or only version");
+    expect(MAC_NOTE).toContain("object.wrapInSection");
+    expect(MAC_NOTE).toContain("--node <frame id> --out <slide.png>");
+  });
   it("asks about the format for each new picture and keeps the choice for edits", async () => {
     const { MAC_NOTE } = await import("./assistant");
     expect(MAC_NOTE).toContain('offer_choices "Just the image" / "Editable in the Designer"');

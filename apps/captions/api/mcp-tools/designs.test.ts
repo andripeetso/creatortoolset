@@ -497,6 +497,30 @@ describe("the Designer's tools", () => {
     expect(moved.out).toMatchObject({ looks: summaries, look: { name: "Ink", brief: "Ink " + brief } });
   });
 
+  it("guides the assistant to create one named Section per carousel version and reuse it when adding slides", async () => {
+    const { designerArchive } = await import("../lib/designer-fixture");
+    const listed = await tool(anaKey, "design_get");
+    const made = await tool(anaKey, "design_make", { name: "Carousel", format: "portrait", pages: 2 });
+    expect(listed.out).toMatchObject({ carousel_layout: expect.stringContaining("object.wrapInSection") });
+    expect(made.out).toMatchObject({ how: expect.stringContaining("including the first or only version") });
+    const bytes = await designerArchive({ pages: [1], nodes: {
+      1: { id: 1, type: "page", children: [4] },
+      2: { id: 2, type: "frame", name: "Cover" },
+      3: { id: 3, type: "frame", name: "Detail", transform: [1, 0, 0, 1, 1200, 0] },
+      4: { id: 4, type: "section", name: "Paper", children: [2, 3] },
+    } });
+    const saved = await app.request(`/api/designs/${made.out.id}/native?source=${made.out.saved_at}&frames=2`, {
+      method: "PUT", headers: { authorization: anaKey, "content-type": "application/octet-stream" }, body: new Uint8Array(bytes),
+    });
+    expect(saved.status).toBe(200);
+    const read = await tool(anaKey, "design_get", { id: made.out.id });
+    const section = { id: 4, name: "Paper" };
+    expect(read.out).toMatchObject({
+      designer: { frames: [{ id: 2, section }, { id: 3, section }] },
+      how: expect.stringContaining("reuse the existing Section"),
+    });
+  });
+
   it("phone previews use the selected saved frame and retain image credits in the document", async () => {
     const { designerFixture, slidePng } = await import("../lib/designer-fixture");
     const { loadImage } = await import("@napi-rs/canvas");

@@ -669,7 +669,7 @@ export interface DesignNative {
    * /api/designs/:id/native/frames/<n>/video), drawn and sent by the Mac app at an export, or by the account's AI
    * with the document it hands in.
    */
-  frames: { id?: number; name: string; w: number; h: number; ms?: number; video?: true; pictureSources?: string[] }[];
+  frames: { id?: number; name: string; w: number; h: number; ms?: number; video?: true; pictureSources?: string[]; section?: { id: number; name: string } }[];
 }
 
 export const framesReady = (native: DesignNative) => native.frames.every((frame) => frame.w > 0 && frame.h > 0);

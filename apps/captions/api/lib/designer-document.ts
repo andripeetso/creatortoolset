@@ -41,22 +41,24 @@ export async function designerDocument(bytes: Buffer, page?: number) {
   }
   // A section organizes slides, including nested sections. Stop at each slide so
   // frames used as artwork inside a slide never become extra exports.
-  const slides: { id: number; name?: string; x: number; y: number }[] = [];
+  const slides: { id: number; name?: string; x: number; y: number; section?: { id: number; name: string } }[] = [];
   const containers = [{ id: current, x: 0, y: 0 }];
   const visited = new Set<number>();
   for (const parent of containers) {
     if (visited.has(parent.id)) throw Error("Repeated section");
     visited.add(parent.id);
-    for (const id of doc.nodes[parent.id]!.children ?? []) {
+    const container = doc.nodes[parent.id]!;
+    const section = container.type === "section" ? { id: parent.id, name: container.name || "Section" } : undefined;
+    for (const id of container.children ?? []) {
       const node = doc.nodes[id]!;
       const x = parent.x + (node.transform?.[4] ?? 0);
       const y = parent.y + (node.transform?.[5] ?? 0);
       if (node.type === "section") containers.push({ id, x, y });
-      if (node.type === "frame") slides.push({ id, name: node.name, x, y });
+      if (node.type === "frame") slides.push({ id, name: node.name, x, y, section });
     }
   }
   const frames = slides.sort((a, b) => a.x - b.x || a.y - b.y)
-    .map(({ id, name }, i) => {
+    .map(({ id, name, section }, i) => {
       // Credits in layer names survive document downloads, layer moves and hand edits.
       // A file without these annotations has unknown provenance.
       const sources = new Set<string>();
@@ -70,7 +72,7 @@ export async function designerDocument(bytes: Buffer, page?: number) {
         if (typeof node.name === "string" && /^\[(Generated|AI-edited|Source)\]/i.test(node.name)) sources.add(node.name);
         for (const inner of node.children ?? []) pending.push(inner);
       }
-      return { id, name: name || `Frame ${i + 1}`, w: 0, h: 0, ...(sources.size ? { pictureSources: [...sources] } : {}) };
+      return { id, name: name || `Frame ${i + 1}`, w: 0, h: 0, ...(section ? { section } : {}), ...(sources.size ? { pictureSources: [...sources] } : {}) };
     });
   return { frames, nodes: doc.nodes };
 }
