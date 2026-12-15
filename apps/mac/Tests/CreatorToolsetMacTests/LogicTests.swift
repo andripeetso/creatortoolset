@@ -154,6 +154,34 @@ final class LogicTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: store.close(id: id).url, encoding: .utf8), "video")
     }
 
+    func testDesignExportUsesOnlyThePickedFolderAndKeepsExistingFiles() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let folder = DesignExportFolder(url: dir)
+        let store = ExportFileStore()
+        XCTAssertNil(folder.place(for: "01.png", in: "previous"))
+        for bad in ["../01.png", "/01.mp4", "sub/01.png", ".hidden.png", "01.command", "01\0.png"] {
+            XCTAssertNil(folder.place(for: bad, in: folder.id))
+        }
+        for name in ["01.png", "02.mp4", "Slides.otio", "Slides.zip"] {
+            let place = try XCTUnwrap(folder.place(for: name, in: folder.id))
+            let id = try store.open(place: place, design: true)
+            try store.write(id: id, data: Data("new".utf8))
+            store.abortAll(screenOnly: true)
+            try Data("old".utf8).write(to: place.url)
+            let output = try store.close(id: id)
+            XCTAssertEqual(output.url.deletingLastPathComponent(), dir)
+            XCTAssertEqual(try Data(contentsOf: place.url), Data("old".utf8))
+            XCTAssertEqual(try Data(contentsOf: output.url), Data("new".utf8))
+        }
+        try fm.removeItem(at: dir)
+        let missing = try XCTUnwrap(folder.place(for: "01.png", in: folder.id))
+        XCTAssertThrowsError(try store.open(place: missing, design: true))
+        XCTAssertFalse(fm.fileExists(atPath: dir.path))
+    }
+
     func testExportFileStoreWritesAtomicallyReplacesAndCleansUpOnAbort() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ct-export-store-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -376,9 +376,13 @@ one at most once a minute). A crash of the app itself is macOS's report in
   To organize slides, select them and right-click **Wrap in new section**, or draw a Section with Shift-S.
   The top Export button saves each selected slide separately. A Section selects its slides, and a layer
   selects its containing slide. Loose backdrops and Section backgrounds stay on the canvas. Clear the
-  selection to export the whole page. Downloaded files are numbered from 01 in export order.
+  selection to export the whole page. The default gives you one PNG or MP4 per slide, numbered from 01 in
+  export order. **Still images only** saves a PNG for every slide, including videos. **Timeline and media**
+  adds an OTIO timeline with links to the numbered files. For a single archive, select **Save as one ZIP file**.
+  Click **Choose folder…**, then **Export** in the folder picker to begin. Existing files keep their names.
+  The dialog shows progress, the destination and **Open in Finder**. Stopping keeps any completed files.
   The Mac draws missing PNGs after editing pauses, on export and on close. Each upload names a specific
-  document revision. An export can download its selected slides as soon as they are ready. Galleries wait
+  document revision. An export can save its selected slides as soon as they are ready. Galleries wait
   for the complete set. The server records the renderer version with each MP4. Exporting a selection
   upgrades older videos one at a time without replacing the document or the other slides. Closing
   the design leaves those videos ready for the next export.

@@ -113,6 +113,8 @@ final class Shell: NSObject, ObservableObject {
     private var plainDownloads: [WKDownload: URL] = [:]
     /// The screen editor's queued export destinations (screen, plus companion camera when Separate file is on).
     private var exportPlaces: [ExportPlace] = []
+    private var designPanel: NSOpenPanel?
+    private var designFolder: DesignExportFolder?
     /// Active chunked native export writers (macExportSave), serialized onto `exportWriteQueue`.
     private let exportFiles = ExportFileStore()
     private let exportWriteQueue = DispatchQueue(label: "com.creatortoolset.export-save", qos: .userInitiated)
@@ -988,7 +990,7 @@ final class Shell: NSObject, ObservableObject {
             } else {
                 webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: {ok: false}}))")
             }
-        case "save-drop": dropExports()   // that export stopped or failed before its download
+        case "save-drop": dropExports(screenOnly: true)
         default: break   // "state": only the answer
         }
         pushRecorderState()
@@ -1033,22 +1035,54 @@ final class Shell: NSObject, ObservableObject {
         return true
     }
 
-    /// Streams an export directly to its queued destination: one confirmed in `NSSavePanel`, or this server's own
-    /// Imports/ folder (saveExportInFolder) (`exportSave` handler, macExportSave),
+    /// Confirm the destination before the Designer starts drawing. No Media Library access is added.
+    private func chooseDesignFolder(done: @escaping @MainActor @Sendable ([String: Any]) -> Void) {
+        guard let window = webView.window, designPanel == nil else { return done(["error": "Could not open the folder picker"]) }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Export"
+        panel.message = "Choose a folder for the exported slides."
+        designPanel = panel
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, self.designPanel === panel else { return done(["cancelled": true]) }
+            self.designPanel = nil
+            guard response == .OK, let url = panel.url else { return done(["cancelled": true]) }
+            let folder = DesignExportFolder(url: url)
+            self.designFolder = folder
+            done(["folder": folder.id, "path": url.path])
+        }
+    }
+
+    /// Stream to a confirmed file, a Designer folder or this server's Imports/ folder,
     /// bypassing WKDownload's >4 GiB blob URL limit and 60s URL revocation timeout.
     private func handleExportSave(_ body: [String: Any], done: @escaping @MainActor @Sendable ([String: Any]) -> Void) {
         let store = exportFiles
         let op = body["op"] as? String ?? ""
         switch op {
+        case "choose-folder":
+            chooseDesignFolder(done: done)
+        case "show-folder", "release-folder":
+            guard let folder = designFolder, folder.id == body["folder"] as? String else {
+                return done(["error": "Choose a folder again"])
+            }
+            if op == "release-folder" { designFolder = nil }
+            else if !NSWorkspace.shared.open(folder.url) { return done(["error": "Could not open the folder"]) }
+            done(["ok": true])
         case "open":
             let name = body["name"] as? String ?? ""
-            guard let place = takeExportPlace(named: name, from: &exportPlaces) else {
+            let folder = body["folder"] as? String
+            let target: ExportPlace?
+            if let folder { target = designFolder?.place(for: name, in: folder) }
+            else { target = takeExportPlace(named: name, from: &exportPlaces) }
+            guard let place = target else {
                 return done(["error": "No save destination was chosen"])
             }
             exportWriteQueue.async {
                 let reply: [String: Any]
                 do {
-                    reply = ["id": try store.open(place: place)]
+                    reply = ["id": try store.open(place: place, design: folder != nil)]
                 } catch {
                     reply = ["error": error.localizedDescription]
                 }
@@ -1631,10 +1665,15 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     }
 
     /// The page's export is gone (stopped, failed, or its page left): no place waits for it and no half-written file stays.
-    private func dropExports() {
+    private func dropExports(screenOnly: Bool = false) {
         exportPlaces = []
+        if !screenOnly {
+            designFolder = nil
+            designPanel?.cancel(nil)
+            designPanel = nil
+        }
         let store = exportFiles
-        exportWriteQueue.async { store.abortAll() }
+        exportWriteQueue.async { store.abortAll(screenOnly: screenOnly) }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

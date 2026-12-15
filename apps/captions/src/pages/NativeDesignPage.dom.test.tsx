@@ -84,10 +84,32 @@ function macApp(designer: boolean, supportsScope = true, answer?: (action: strin
     },
   };
 }
+function exportFolder(answer?: (op: string, name: string) => object | undefined) {
+  document.documentElement.dataset.macExportFolder = "1";
+  const calls: { op: string; name: string; folder?: string; data?: string }[] = [];
+  const handlers = (window as unknown as { webkit: { messageHandlers: Record<string, unknown> } }).webkit.messageHandlers;
+  let file = "";
+  handlers.exportSave = { postMessage: async (body: typeof calls[number]) => {
+    calls.push(body);
+    if (body.op === "open") file = body.name;
+    return answer?.(body.op, file) ?? (body.op === "choose-folder" ? { folder: "chosen", path: "/Volumes/Exports" }
+      : body.op === "open" ? { id: "writer" } : body.op === "close" ? { path: "/Volumes/Exports/" + file } : { ok: true });
+  } };
+  return calls;
+}
+const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
 const press = async (label: string) => {
-  await act(async () => void [...host!.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+  await act(async () => void [...(dialog() ?? host!).querySelectorAll("button")].find((b) => b.textContent === label)!.click());
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+};
+const choose = async (format: string) => {
+  await act(async () => dialog()!.querySelector<HTMLInputElement>(`input[value="${format}"]`)!.click());
+};
+const download = async (label: string) => {
+  await press(label);
+  await press(dialog()!.textContent!.includes("Download ZIP") ? "Download ZIP" : "Download");
+  if (dialog()?.textContent?.includes("Download started")) await press("Done");
 };
 const says = (detail: object) => act(async () => void window.dispatchEvent(new CustomEvent("mac-native-designer", { detail })));
 
@@ -116,6 +138,7 @@ afterEach(async () => {
   host?.remove();
   root = host = undefined;
   delete document.documentElement.dataset.macNativeDesigner;
+  delete document.documentElement.dataset.macExportFolder;
   delete (window as unknown as { webkit?: unknown }).webkit;
   vi.useRealTimers();
 });
@@ -468,8 +491,8 @@ describe("where a design opens", () => {
     handler.postMessage = async (m) => unpack(m) === "native-designer:save" ? { ok: true, skipped: 1 } : real(m);
     const get = vi.spyOn(globalThis, "fetch");
     try {
-      await press("Export 2 PNGs");
-      expect(host!.textContent).toContain("could not be drawn");
+      await download("Export 2 PNGs");
+      expect(dialog()!.textContent).toContain("could not be drawn");
       expect(get).not.toHaveBeenCalled();
     } finally { get.mockRestore(); }
   });
@@ -492,6 +515,100 @@ describe("where a design opens", () => {
     expect(asks).not.toContain("native-designer:save");
   });
 
+  it("explains the formats, asks before drawing and stops the live video export", async () => {
+    let finish!: (answer: object) => void;
+    macApp(true, true, (m) => m === "native-designer:status" ? { videos: true, selectionExport: true }
+      : m === "native-designer:export" ? new Promise((resolve) => { finish = resolve; }) : undefined);
+    let cancel = true;
+    const calls = exportFolder((op) => op === "choose-folder" && cancel ? { cancelled: true } : undefined);
+    await show(kept);
+    const scope = scoped[0]!.scope;
+    const selected = Array.from({ length: 11 }, (_, i) => i + 1);
+    await says({ type: "export", designId: kept.id, scope, frames: 91, videos: 19, selected, selectedVideos: 4 });
+    expect(host!.textContent).not.toContain("More exports");
+    await press("Export 7 PNGs and 4 MP4s");
+    expect(dialog()!.textContent).toContain("11 selected slides");
+    expect(dialog()!.textContent).toContain("7 PNGs and 4 MP4s");
+    expect(dialog()!.textContent).toContain("11 PNGs");
+    await choose("timeline");
+    expect(dialog()!.textContent).toContain("12 files");
+    await choose("slides");
+    expect(calls).toHaveLength(0);
+    await press("Choose folder…");
+    expect(asks).not.toContain("native-designer:export");
+    expect(calls.map((c) => c.op)).toEqual(["choose-folder"]);
+    cancel = false;
+    await press("Choose folder…");
+    expect(dialog()!.textContent).toContain("/Volumes/Exports");
+    expect(dialog()!.textContent).toContain("Preparing slides");
+    await says({ type: "video", designId: kept.id, scope, n: 4, of: 4, drawn: 42, frames: 100 });
+    expect(dialog()!.textContent).toContain("Drawing video 4 of 4");
+    expect(dialog()!.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("42");
+    await press("Stop");
+    expect(asks).toContain("native-designer:stop-export");
+    await act(async () => finish({ ok: true, at: 1700, selected }));
+    expect(dialog()!.textContent).toContain("Export stopped");
+    await press("Done");
+    expect(calls.map((c) => c.op)).toEqual(["choose-folder", "choose-folder", "release-folder"]);
+  });
+
+  it("writes individual files to the chosen folder and links the names actually saved in the timeline", async () => {
+    const mixed = { ...kept, native: { ...kept.native!, frames: [
+      { id: 10, name: "Still", w: 30, h: 40 },
+      { id: 11, name: "Movie", w: 30, h: 40, ms: 500, video: true as const },
+    ] } };
+    macApp(true, true, (m) => m === "native-designer:status" ? { videos: true, selectionExport: true }
+      : m === "native-designer:export" ? { ok: true, at: 1700 } : undefined);
+    const calls = exportFolder((op, name) => op === "close" && name.endsWith(".png") ? { path: "/Volumes/Exports/Still (2).png" } : undefined);
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));
+    vi.mocked(downloadBlob).mockClear();
+    try {
+      await show(mixed);
+      await press("Export 1 PNG and 1 MP4");
+      await choose("timeline");
+      expect(get).not.toHaveBeenCalled();
+      await press("Choose folder…");
+      expect(calls.filter((c) => c.op === "open").map((c) => [c.name, c.folder])).toEqual([
+        ["Tiny-Acrobatics-carousel-01.png", "chosen"], ["Tiny-Acrobatics-carousel-02.mp4", "chosen"],
+        ["Tiny-Acrobatics-carousel.otio", "chosen"],
+      ]);
+      const timeline = atob(calls.filter((c) => c.op === "write").at(-1)!.data!);
+      expect(timeline).toContain("Still (2).png");
+      expect(timeline).toContain("Tiny-Acrobatics-carousel-02.mp4");
+      expect(downloadBlob).not.toHaveBeenCalled();
+      expect(dialog()!.textContent).toContain("Saved 3 files");
+      await press("Open in Finder");
+      expect(calls.at(-1)).toEqual({ op: "show-folder", folder: "chosen" });
+    } finally { get.mockRestore(); }
+  });
+
+  it("keeps a folder write failure visible and lets the user retry the posters as a ZIP", async () => {
+    const slide = { ...kept, native: { ...kept.native!, frames: [
+      { id: 10, name: "Still", w: 30, h: 40 },
+      { id: 11, name: "Movie", w: 30, h: 40, ms: 500, video: true as const },
+    ] } };
+    macApp(true, true, (m) => m === "native-designer:status" ? { videos: true, selectionExport: true }
+      : m === "native-designer:export-posters" ? { ok: true, at: 1700, selected: [10, 11] } : undefined);
+    const calls = exportFolder((op, name) => op === "write" && name.endsWith("02.png") ? { error: "Disk full" } : undefined);
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));
+    try {
+      await show(slide);
+      await press("Export 1 PNG and 1 MP4");
+      await choose("posters");
+      await press("Choose folder…");
+      expect(dialog()!.querySelector('[role="alert"]')?.textContent).toContain("02.png");
+      expect(dialog()!.textContent).toContain("01.png");
+      expect(calls.at(-1)?.op).toBe("abort");
+      await press("Retry");
+      await act(async () => dialog()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+      await press("Choose folder…");
+      expect(asks).not.toContain("native-designer:export");
+      expect(asks).toContain("native-designer:export-posters");
+      expect(calls.filter((c) => c.op === "open").at(-1)?.name).toBe("Tiny-Acrobatics-carousel.zip");
+      expect(dialog()!.textContent).toContain("Saved 1 file");
+    } finally { get.mockRestore(); }
+  });
+
   it("exports a mixed selection in saved order while unrelated frames are still pending", async () => {
     const mixed = { ...kept, native: { ...kept.native!, frames: [
       { id: 10, name: "Other", w: 0, h: 0, ms: 500 },
@@ -507,7 +624,7 @@ describe("where a design opens", () => {
       await show(mixed);
       const summary = { type: "export", designId: mixed.id, scope: scoped[0]!.scope, frames: 3, videos: 2 };
       await says({ ...summary, selected, selectedVideos: 1 });
-      await press("Export 1 PNG and 1 MP4");
+      await download("Export 1 PNG and 1 MP4");
       expect(get.mock.calls.map(([url]) => url)).toEqual([
         `/api/designs/${mixed.id}/native/frames/1?v=1700&selected=1`,
         `/api/designs/${mixed.id}/native/frames/2/video?v=1700`,
@@ -524,7 +641,7 @@ describe("where a design opens", () => {
       await says(summary);
       // The click landed before the next poll. The Mac's actual selection wins.
       selected = [12];
-      await press("Export 1 PNG and 2 MP4s");
+      await download("Export 1 PNG and 2 MP4s");
       expect(get).toHaveBeenCalledTimes(3);
       expect(downloadBlob).toHaveBeenLastCalledWith("Tiny-Acrobatics-carousel-01.mp4", expect.anything());
     } finally { get.mockRestore(); }
@@ -542,11 +659,11 @@ describe("where a design opens", () => {
       await show(split);
       const scope = scoped[0]!.scope;
       await says({ type: "export", designId: split.id, scope, frames: 0, videos: 0 });
-      await press("Export 2 PNGs and 1 MP4");
+      await download("Export 2 PNGs and 1 MP4");
       expect(get).toHaveBeenCalledTimes(3);
       get.mockClear();
       await says({ type: "selection", designId: split.id, scope, ids: [7] });
-      await press("Export 1 PNG and 1 MP4");
+      await download("Export 1 PNG and 1 MP4");
       expect(get.mock.calls.map(([url]) => url)).toEqual([
         `/api/designs/${split.id}/native/frames/1/video?v=1700`,
         `/api/designs/${split.id}/native/frames/2?v=1700`,
@@ -560,7 +677,7 @@ describe("where a design opens", () => {
     try {
       await show({ ...kept, native: { ...kept.native!, frames: kept.native!.frames.map((f, n) => ({ ...f, id: n + 2 })) } });
       await says({ type: "selection", designId: kept.id, scope: scoped[0]!.scope, ids: [3, 42] });
-      await press("Export PNG");
+      await download("Export PNG");
       expect(get.mock.calls.map(([url]) => url)).toEqual([`/api/designs/${kept.id}/native/frames/1?v=1700`]);
       await says({ type: "selection", designId: kept.id, scope: scoped[0]!.scope, ids: [] });
       expect(host!.textContent).toContain("Export 2 PNGs");
@@ -585,11 +702,12 @@ describe("where a design opens", () => {
       await says(summary);
       const clip = { ...slide.native.frames[0]!, ms: 4000 };
       served = { ...slide, native: { ...slide.native, frames: [clip] } };
-      await press("Export MP4");
-      expect(host!.textContent).toContain("video could not be drawn");
+      await download("Export MP4");
+      expect(dialog()!.textContent).toContain("video could not be drawn");
+      await press("Done");
       expect(get).not.toHaveBeenCalled();
       served = { ...slide, native: { ...slide.native, frames: [{ ...clip, video: true }] } };
-      await press("Export MP4");
+      await download("Export MP4");
       expect(get.mock.calls.map(([url]) => url)).toEqual([`/api/designs/${slide.id}/native/frames/0/video?v=1700`]);
       expect(downloadBlob).toHaveBeenCalledWith("Tiny-Acrobatics-carousel-01.mp4", expect.objectContaining({ type: "video/mp4", size: 3 }));
     } finally { get.mockRestore(); }
@@ -602,11 +720,9 @@ describe("where a design opens", () => {
       macApp(true, true, (m) => m === "native-designer:status" ? { videos: true, selectionExport: true }
         : m === "native-designer:save" ? { ok: true, at: 1700 } : undefined);
       await show(slide);
-      const picker = host!.querySelector<HTMLSelectElement>('select[aria-label="More export options"]')!;
-      await act(async () => {
-        picker.value = "posters";
-        picker.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      await press("Export MP4");
+      await choose("posters");
+      await press("Download");
       expect(get.mock.calls.map(([url]) => url)).toEqual([`/api/designs/${slide.id}/native/frames/0?v=1700`]);
       expect(asks).not.toContain("native-designer:export");
       expect(asks).not.toContain("native-designer:videos");
@@ -621,7 +737,7 @@ describe("where a design opens", () => {
       macApp(true, true, (action) => action === "native-designer:status" ? { videos: true } : undefined);
       await show(slide);
       await says({ type: "export", designId: slide.id, scope: scoped[0]!.scope, frames: 1, videos: 1 });
-      await press("Export MP4");
+      await download("Export MP4");
       expect(downloadBlob).toHaveBeenCalledWith("Tiny-Acrobatics-carousel-01.png", expect.objectContaining({ type: "image/png" }));
     } finally { get.mockRestore(); }
   });
@@ -635,7 +751,7 @@ describe("where a design opens", () => {
       // a Mac app from before videos is never asked for one: its export is the pictures
       macApp(true);
       await show(clip);
-      await press("Export 2 PNGs");
+      await download("Export 2 PNGs");
       expect(asks).not.toContain("native-designer:videos");
       expect(get.mock.calls.map(([url]) => url)).toEqual([picture, `/api/designs/${clip.id}/native/frames/1?v=1700`]);
       await act(async () => root!.unmount());
@@ -651,11 +767,12 @@ describe("where a design opens", () => {
         return new Promise<object>((answer) => void (finish = answer));
       };
       await show(clip);
-      await press("Export 1 PNG and 1 MP4");
+      await download("Export 1 PNG and 1 MP4");
       expect(asks.at(-1)).toBe("native-designer:videos");
       expect(get).not.toHaveBeenCalled();
       await says({ type: "video", designId: clip.id, n: 1, of: 1, drawn: 30, frames: 120 });
-      expect(host!.textContent).toContain("Drawing video 25%");
+      expect(dialog()!.textContent).toContain("Drawing video 1 of 1");
+      expect(dialog()!.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("25");
       served = drawn;
       await act(async () => {
         finish({ ok: true });
@@ -663,7 +780,7 @@ describe("where a design opens", () => {
       });
       await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
       expect(get.mock.calls.map(([url]) => url)).toEqual([picture, `/api/designs/${clip.id}/native/frames/1/video?v=1700`]);
-      expect(host!.textContent).not.toContain("Drawing video");
+      expect(dialog()!.textContent).not.toContain("Drawing video");
       await act(async () => root!.unmount());
     } finally { get.mockRestore(); }
 

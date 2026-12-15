@@ -101,17 +101,44 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** Open the destination picked in the Mac app. Each write waits for the previous chunk to reach disk. */
-export async function openMacExport(fileName: string, signal: AbortSignal) {
+function exportHandler() {
   const handler = (
     window as unknown as {
       webkit?: { messageHandlers?: { exportSave?: { postMessage: (body: Record<string, unknown>) => Promise<Record<string, unknown>> } } };
     }
   ).webkit?.messageHandlers?.exportSave;
   if (!handler) throw new Error("The Mac app save bridge is unavailable");
+  return handler;
+}
+
+/** The native panel confirms a folder before the first slide is drawn. Only its ID is used for writes. */
+export const canChooseExportFolder = () => document.documentElement.dataset.macExportFolder === "1";
+export type MacExportFolder = { id: string; path: string };
+
+export async function chooseExportFolder(): Promise<MacExportFolder | null> {
+  const reply = await exportHandler().postMessage({ op: "choose-folder" });
+  if (reply?.cancelled) return null;
+  if (typeof reply?.folder !== "string" || typeof reply.path !== "string") throw new Error("Could not choose a folder");
+  return { id: reply.folder, path: reply.path };
+}
+
+export async function showExportFolder(folder: string) {
+  const reply = await exportHandler().postMessage({ op: "show-folder", folder });
+  if (!reply?.ok) throw new Error("Could not open the folder in Finder");
+}
+
+export async function releaseExportFolder(folder: string) {
+  await exportHandler().postMessage({ op: "release-folder", folder });
+}
+
+type ExportTarget = string | { name: string; folder: string };
+
+/** Open the destination picked in the Mac app. Each write waits for the previous chunk to reach disk. */
+export async function openMacExport(fileName: ExportTarget, signal: AbortSignal) {
+  const handler = exportHandler();
   if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
 
-  const opened = await handler.postMessage({ op: "open", name: fileName });
+  const opened = await handler.postMessage({ op: "open", ...(typeof fileName === "string" ? { name: fileName } : fileName) });
   const id = typeof opened?.id === "string" ? opened.id : "";
   if (!id) throw new Error(typeof opened?.error === "string" ? opened.error : "The video could not be saved");
 
@@ -141,7 +168,7 @@ export async function openMacExport(fileName: string, signal: AbortSignal) {
  */
 export async function saveExportOnMac(
   blob: Blob,
-  fileName: string,
+  fileName: ExportTarget,
   signal: AbortSignal,
   onProgress?: (pct: number) => void,
   chunkBytes = EXPORT_SAVE_CHUNK_BYTES,

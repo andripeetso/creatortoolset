@@ -140,7 +140,20 @@ struct ExportSaveRequest: Decodable {
     let dir: String?
 }
 
-/// One queued export destination waiting for the page's next blob MP4 download.
+/// A Designer export uses only the folder picked in the native panel. The page gets an ID
+/// for this batch and asks for one file at a time, independently of queued screen recordings.
+struct DesignExportFolder {
+    let id = UUID().uuidString
+    let url: URL
+
+    func place(for name: String, in folder: String) -> ExportPlace? {
+        guard folder == id, !name.hasPrefix("."), !name.contains("/"), !name.contains(":"),
+              !name.contains("\0"), ["png", "mp4", "otio", "zip"].contains((name as NSString).pathExtension) else { return nil }
+        return ExportPlace(name: name, url: url.appendingPathComponent(name), reveal: false, revealURLs: [], replace: false)
+    }
+}
+
+/// One export destination.
 struct ExportPlace: Equatable {
     let name: String
     let url: URL
@@ -169,7 +182,7 @@ func takeExportPlace(named name: String, from queue: inout [ExportPlace]) -> Exp
     return queue.remove(at: i)
 }
 
-/// Chunked writer for screen recorder exports (`exportSave` handler, macExportSave): writes into a `.part` sibling on
+/// Chunked writer for exports (`exportSave` handler, macExportSave): writes into a `.part` sibling on
 /// the same volume and atomically moves it into place on `close`, supporting >4 GiB files without WKDownload.
 final class ExportFileStore: @unchecked Sendable {
     enum WriteError: LocalizedError {
@@ -190,15 +203,16 @@ final class ExportFileStore: @unchecked Sendable {
         let place: ExportPlace
         let tempURL: URL
         let handle: FileHandle
+        let design: Bool
     }
 
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
 
-    func open(place: ExportPlace) throws -> String {
+    func open(place: ExportPlace, design: Bool = false) throws -> String {
         let fm = FileManager.default
         // a place no panel showed (Imports.exportFolder) may be in a folder not made yet: made now, so a stopped export leaves none
-        try fm.createDirectory(at: place.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !design { try fm.createDirectory(at: place.url.deletingLastPathComponent(), withIntermediateDirectories: true) }
         let tempURL = alphaWorkFile(beside: place.url, ext: "part")
         guard fm.createFile(atPath: tempURL.path, contents: nil) else {
             throw WriteError.createFailed(tempURL.path)
@@ -206,7 +220,7 @@ final class ExportFileStore: @unchecked Sendable {
         do {
             let handle = try FileHandle(forWritingTo: tempURL)
             let id = UUID().uuidString
-            lock.withLock { entries[id] = Entry(place: place, tempURL: tempURL, handle: handle) }
+            lock.withLock { entries[id] = Entry(place: place, tempURL: tempURL, handle: handle, design: design) }
             return id
         } catch {
             try? fm.removeItem(at: tempURL)
@@ -257,11 +271,10 @@ final class ExportFileStore: @unchecked Sendable {
         try? FileManager.default.removeItem(at: entry.tempURL)
     }
 
-    func abortAll() {
+    func abortAll(screenOnly: Bool = false) {
         let all = lock.withLock {
-            let copy = Array(entries.values)
-            entries.removeAll()
-            return copy
+            let ids = entries.keys.filter { !screenOnly || entries[$0]?.design == false }
+            return ids.compactMap { entries.removeValue(forKey: $0) }
         }
         for entry in all {
             try? entry.handle.close()

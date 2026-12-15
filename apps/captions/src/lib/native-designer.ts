@@ -29,6 +29,7 @@ export type NativeDesignerEvent = { scope?: string } & (
   | { type: "theme"; designId: string; choice: ThemeChoice }
   | { type: "selection"; designId: string; ids: number[] }
   | { type: "export"; designId: string; frames: number; videos: number; selected?: number[]; selectedVideos?: number }
+  | { type: "export-progress"; designId: string; stage: "slides" | "upload"; n: number; of: number }
   | { type: "dirty"; designId: string; dirty: boolean }
   | { type: "saved"; designId: string; frames: number; pending?: boolean; /** the save's Design.native.at */ at?: number }
   | { type: "save_error"; designId: string; error?: string; /** someone else saved the design since it was opened here */ changed?: boolean }
@@ -85,7 +86,8 @@ export const setNativeDesignerSystemTheme = (scope: string, system: boolean) => 
 export const saveNativeDesigner = (scope: string, frames: boolean | "over" | "original", expected?: number) =>
   scoped(scope, typeof frames === "string" ? "save-" + frames : frames ? "save" : "save-quick", expected);
 
-export const exportNativeDesigner = (scope: string) => scoped(scope, "export");
+export const exportNativeDesigner = (scope: string, posters = false) => scoped(scope, posters ? "export-posters" : "export");
+export const stopNativeDesignerExport = (scope: string) => scoped(scope, "stop-export");
 
 // A message can arrive before the first dirty event, or while a large save is being deferred.
 // The Mac serializes this check with any save already in flight.
@@ -134,7 +136,7 @@ export function designerFonts(own: readonly { id: string }[]): string[] {
   return [...app, ...own.map((f) => `/api/designs/fonts/${f.id}`)];
 }
 
-const EVENTS = new Set<NativeDesignerEvent["type"]>(["opening", "dirty", "saved", "save_error", "closed", "selection", "theme", "video", "export"]);
+const EVENTS = new Set<NativeDesignerEvent["type"]>(["opening", "dirty", "saved", "save_error", "closed", "selection", "theme", "video", "export", "export-progress"]);
 
 /** What the Designer says by itself: the open design changed, was saved, or was closed. Returns the unsubscribe. */
 export function onNativeDesignerEvent(handler: (e: NativeDesignerEvent) => void): () => void {

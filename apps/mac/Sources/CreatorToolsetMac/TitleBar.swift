@@ -535,6 +535,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macSaveAs = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // "record-save-place:<json>" (the camera's file beside the chosen one) and `exportSave` chunked writes (mac-record.ts)
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macExportSave = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macExportFolder = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // ctlocal:// takes several requests at once from '2' on (ProjectScheme.swift); in an older app the page reads a
         // recording's files one after another instead. '3': it also serves ctlocal://media/ (an edit's originals from
         // the granted folders, MediaFiles.swift). src/lib/local-files.ts

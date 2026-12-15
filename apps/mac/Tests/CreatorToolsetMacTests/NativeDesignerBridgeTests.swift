@@ -5,6 +5,13 @@ import XCTest
 @testable import CreatorToolsetMac
 
 final class NativeDesignerBridgeTests: XCTestCase {
+    func testOnlyThePosterExportSkipsVideos() {
+        guard case .export(false)? = nativeDesignerAsk("native-designer:export"),
+              case .export(true)? = nativeDesignerAsk("native-designer:export-posters") else {
+            return XCTFail("Expected distinct slide and poster exports")
+        }
+    }
+
     func testMotionNeedsAScopedDesign() {
         let request = #"native-designer:motion:{"design":"\#(design)","frame":2,"times":[0,250]}"#
         XCTAssertFalse(isNativeDesignerAsk(request))
@@ -352,14 +359,34 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertEqual(message["picked"] as? [Int], [5]) // The Section itself, before expanding it for export.
         XCTAssertEqual(message["dirty"] as? Bool, false)
         XCTAssertFalse(fake.requests.contains { $0.path.contains("/frames/") })
+        var progress: [[String: Any]] = []
+        bridge.dispatchEvent = { if $0["type"] as? String == "export-progress" { progress.append($0) } }
         let result = try await ask("export")
         XCTAssertEqual(result["ok"] as? Bool, true, "\(result)")
         XCTAssertEqual(result["selected"] as? [Int], [3, 4])
+        XCTAssertEqual(progress.compactMap { $0["stage"] as? String }, ["slides", "slides", "upload"])
+        XCTAssertEqual(progress.compactMap { $0["n"] as? Int }, [1, 2, 1])
         let puts = fake.requests.filter { $0.method == "PUT" && $0.path.contains("/frames/") }
         XCTAssertEqual(puts.count, 3)
         XCTAssertFalse(puts.contains { $0.path.contains("/frames/0") })
         XCTAssertTrue(puts.contains { $0.path.contains("/frames/1?") })
         XCTAssertTrue(puts.contains { $0.path.contains("/frames/2/video?") })
+        let posters = try await ask("export-posters")
+        XCTAssertEqual(posters["selected"] as? [Int], [3, 4])
+        XCTAssertEqual(fake.requests.filter { $0.method == "PUT" && $0.path.contains("/video?") }.count, 1)
+
+        var started = 0
+        bridge.dispatchEvent = { event in
+            guard event["stage"] as? String == "slides" else { return }
+            started += 1
+            Task { @MainActor in
+                _ = await bridge.handleAsk(#"native-designer:session:{"scope":"test","action":"stop-export"}"#)
+            }
+        }
+        let stopped = try await ask("export")
+        XCTAssertEqual(stopped["ok"] as? Bool, false)
+        XCTAssertEqual(started, 1)
+        XCTAssertEqual(bridge.statusReply()["open"] as? Bool, true)
     }
 
     @MainActor

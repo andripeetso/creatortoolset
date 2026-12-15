@@ -27,7 +27,7 @@ enum NativeDesignerAsk {
     /// `over`: also over a document saved on the server by someone else since this one was opened ("Keep mine").
     case save(frames: Bool, over: Bool)
     case saveMessage
-    case export
+    case export(posters: Bool)
     /// Keep a recovered working copy over the original pages the person just reviewed.
     case saveOriginal
     /// Takes the server's document in place of the one open here, whose unsaved changes go.
@@ -82,7 +82,8 @@ func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
     case "native-designer:save": return .save(frames: true, over: false)
     case "native-designer:save-quick": return .save(frames: false, over: false)
     case "native-designer:save-message": return .saveMessage
-    case "native-designer:export": return .export
+    case "native-designer:export": return .export(posters: false)
+    case "native-designer:export-posters": return .export(posters: true)
     case "native-designer:save-over": return .save(frames: true, over: true)
     case "native-designer:save-original": return .saveOriginal
     case "native-designer:reload": return .reload
@@ -276,6 +277,13 @@ final class NativeDesignerBridge {
                 view.followAppearance(of: webView, system: action == "theme-system")
                 return ["ok": true]
             }
+            // Interrupt a long export without queuing behind it or closing the design.
+            if action == "stop-export" {
+                guard key == activeScope else { return invalid }
+                stoppedExports &+= 1
+                if exporting { videoRun &+= 1 }
+                return ["ok": true]
+            }
             scope = key
             command = "native-designer:" + action
             discard = body["discard"] as? Bool == true
@@ -301,6 +309,8 @@ final class NativeDesignerBridge {
         if busy, case .open(let designId, _, _, _) = ask {
             openingProgress("closing", designId: designId, scope: scope)
         }
+        // Stop also applies while waiting for a previous save to finish.
+        let stopped = stoppedExports
         await acquire()
         defer { release() }
         if case .open(let designId, let rect, let script, let fonts) = ask {
@@ -398,19 +408,23 @@ final class NativeDesignerBridge {
             result["picked"] = selection ?? []
             result["dirty"] = isDirty
             return result
-        case .export:
+        case .export(let posters):
             // The last painted selection at click time can be newer than the page's last poll.
-            guard let scope, let summary = view?.designerExport, summary.path == activeDoc?.path else { return invalid }
+            guard stopped == stoppedExports, let scope, let summary = view?.designerExport, summary.path == activeDoc?.path else { return invalid }
             if summary.selected?.isEmpty == true { return ["ok": false, "error": "Select a frame to export."] }
             let only = summary.selected.map { Set($0) }
             // Older saves indexed only direct children of the page, missing frames in sections.
             if summary.frames != savedFrameCount { needsRevision = true }
+            exporting = true
+            defer { exporting = false }
             let run = videoRun
-            var result = await saveNow(frames: true, currentPage: true, only: only)
+            var result = await saveNow(frames: true, currentPage: true, only: only, exportRun: run)
             guard result["ok"] as? Bool == true else { return result }
             guard scope == activeScope, run == videoRun else { return invalid }
-            let drawn = await drawVideos(only: only)
-            guard drawn["ok"] as? Bool == true else { return drawn }
+            if !posters {
+                let drawn = await drawVideos(only: only)
+                guard drawn["ok"] as? Bool == true else { return drawn }
+            }
             if let ids = summary.selected { result["selected"] = ids }
             return result
         case .saveOriginal:
@@ -679,7 +693,7 @@ final class NativeDesignerBridge {
     }
 
     private func saveNow(frames: Bool, currentPage: Bool = false, replacing: (at: Double, source: Double?)? = nil,
-                         only: Set<Int>? = nil, forceSend: Bool = false) async -> [String: Any] {
+                         only: Set<Int>? = nil, forceSend: Bool = false, exportRun: UInt64? = nil) async -> [String: Any] {
         guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
             return ["ok": false, "error": "No design is open in the Designer."]
         }
@@ -759,7 +773,12 @@ final class NativeDesignerBridge {
                 let missing = slides.enumerated().filter { ($0.element["w"] as? Int ?? 0) == 0 }
                 let wanted = missing.filter { item in only.map { $0.contains(item.element["id"] as? Int ?? -1) } ?? true }
                 let (moves, posters) = (try? await moving(doc, ids: wanted.compactMap { $0.element["id"] as? Int })) ?? ([:], [])
-                for (n, slide) in wanted {
+                for (index, item) in wanted.enumerated() {
+                    if let exportRun {
+                        guard exportRun == videoRun else { return ["ok": false, "error": "Export stopped"] }
+                        emit(["type": "export-progress", "designId": designId, "stage": "slides", "n": index + 1, "of": wanted.count])
+                    }
+                    let (n, slide) = item
                     guard let id = slide["id"] as? Int else { throw NativeEditorRPCError.remoteError("Reopen the document to update its slides.") }
                     let file = folder.appendingPathComponent("\(revision)-\(n).png")
                     let poster = !posters.contains(id) ? nil : try await rpc("designer.poster", [
@@ -795,6 +814,8 @@ final class NativeDesignerBridge {
 
     /// Moves when the page leaves, reloads or opens another design: a video still being drawn is no longer wanted.
     private var videoRun: UInt64 = 0
+    private var exporting = false
+    private var stoppedExports: UInt64 = 0
 
     /// Which of these frames of the saved working copy move (video, animation or narration), and how
     /// many milliseconds each plays.
@@ -880,7 +901,10 @@ final class NativeDesignerBridge {
                 _ = try? await rpc("designer.video", ["folder": folder.path, "stop": true])
                 throw error
             }
-            for video in drawn {
+            for (index, video) in drawn.enumerated() {
+                if exporting {
+                    emit(["type": "export-progress", "designId": designId, "stage": "upload", "n": index + 1, "of": drawn.count])
+                }
                 guard let id = video["id"] as? Int, let path = video["path"] as? String,
                       let n = slides.firstIndex(where: { $0["id"] as? Int == id }) else { continue }
                 let mp4 = try await Task.detached { try Data(contentsOf: URL(fileURLWithPath: path)) }.value

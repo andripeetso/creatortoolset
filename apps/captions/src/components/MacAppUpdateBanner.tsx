@@ -19,7 +19,8 @@ import { hasThisMac, tell, type ThisMacState } from "@/components/settings/ThisM
 // 0.71.0 ties Designer commands to an open view and uploads pictures for a specific save.
 // 0.73.0 lets Providers update the programs on this Mac while the window is on another server.
 // 0.83.0 lets a chat link select frames and zoom to them in the Designer.
-export const MIN_MAC_APP: string = "0.83.0";
+// 0.85.0 lets Designer pick an export folder before drawing and write the slides there individually.
+export const MIN_MAC_APP: string = "0.85.0";
 
 /** a < b for dotted versions ("0.9.1" < "0.15.0"). A Mac app from before it reported its version counts as "0"; "dev" builds are never old. */
 export function olderThan(a: string | undefined, b: string): boolean {
