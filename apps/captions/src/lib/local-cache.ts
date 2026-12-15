@@ -250,9 +250,14 @@ export function putCached(user: string | null | undefined, url: string, value: u
 
 /** Fetches a list now and keeps it for the signed-in account (warm-up). Throws when the request fails. */
 export async function warmCached<T>(url: string, load: () => Promise<T>): Promise<void> {
+  await refreshCached(url, load);
+}
+
+/** Share a fresh request with any open list. Actions must use its response, never a saved snapshot. */
+export async function refreshCached<T>(url: string, load: () => Promise<T>): Promise<T | undefined> {
   const user = useAuth.getState().me?.username;
   if (!user) return;
-  await fetchInto(keyOf(user, url), load);
+  return fetchInto(keyOf(user, url), load);
 }
 
 /**

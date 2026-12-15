@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AuthVars } from "./auth";
 
 // Packs: the checks, install/update/remove keeping the person's edits, and the
@@ -372,6 +372,40 @@ describe("Storytelling frameworks as a default", () => {
   });
 });
 
+it("restores the previous pack, frameworks and presets when the final update write fails", async () => {
+  const { packPresetStore } = await import("./presets");
+  const { ownFrameworks } = await import("./lib/packs");
+  const writer = await import("./lib/write-json");
+  const mixed = (version: string) => checkPack(pack(version, {
+    skills: [{ slot: "editor.script", name: "Intro", text: "Version " + version }],
+  })).pack!;
+  const owner = "rollback";
+  await installPack(owner, mixed("1.0.0"), 0);
+  const snapshot = async () => ({
+    installed: await listInstalled(owner),
+    frameworks: (await ownFrameworks(owner)).map(f => f.id).sort(),
+    files: readdirSync(fwDir).sort(),
+    presets: packPresetStore.all().filter(p => p.owner === owner),
+    disk: JSON.parse(readFileSync(path.join(dataDir, "presets.json"), "utf-8")),
+  });
+  const before = await snapshot();
+  expect(before.frameworks).toHaveLength(2);
+  expect(before.presets).toHaveLength(1);
+  const write = writer.writeJsonAtomic;
+  const fail = vi.spyOn(writer, "writeJsonAtomic").mockImplementation(async (file, data, indent) => {
+    if (file.endsWith(path.join("packs", "installed", owner + ".json"))) throw new Error("Failed to save pack");
+    return write(file, data, indent);
+  });
+  try {
+    await expect(installPack(owner, mixed("1.1.0"), 0)).rejects.toThrow("Failed to save pack");
+    expect(await snapshot()).toEqual(before);
+  } finally {
+    fail.mockRestore();
+  }
+  await installPack(owner, mixed("1.1.0"), 0);
+  expect((await listInstalled(owner))[0].version).toBe("1.1.0");
+});
+
 describe("design systems in a pack", () => {
   const ds = { name: "tiny-cards", title: "Tiny cards", tokens: { color: "#ffffff" }, guide: "Soft, round, lots of air." };
   const dsPack = (version: string) => checkPack({ ...pack(version), id: "design-pack", designSystems: [ds] }).pack!;
@@ -386,6 +420,32 @@ describe("design systems in a pack", () => {
         remove: async (name: string) => { installs.push(`remove ${name}`); return true; },
       }],
     }]);
+
+  it("restores changed designs and removes additions if the installer fails partway through", async () => {
+    const designs = new Map<string, string>();
+    mountPlugins(new Hono(), [{
+      id: "fake-design",
+      packItems: [{
+        kind: "designSystems", adminOnly: false,
+        install: async (d: { name: string }, origin: { version: string }) => {
+          if (d.name === "failed") throw new Error("Failed to install");
+          designs.set(d.name, origin.version);
+          return d.name;
+        },
+        remove: async (name: string) => designs.delete(name),
+      }],
+    }]);
+    try {
+      const original = dsPack("1.0.0");
+      await installPack("designs", original, 0);
+      const next = { ...dsPack("1.1.0"), designSystems: [ds, { ...ds, name: "extra" }, { ...ds, name: "failed" }] };
+      await expect(installPack("designs", next, 0)).rejects.toThrow("Failed to install");
+      expect([...designs]).toEqual([[ds.name, "1.0.0"]]);
+      expect((await listInstalled("designs"))[0].version).toBe("1.0.0");
+    } finally {
+      mountPlugins(new Hono(), []);
+    }
+  });
 
   it("without a plug-in the design systems are kept on the install as held, not dropped", async () => {
     withInstaller(true);
@@ -659,12 +719,10 @@ describe("a run with files or tools", () => {
       expect(cleanMatches).toHaveLength(1);
       expect(cleanMatches[0].scope).toBe("global");
     } finally {
-      const store = packPresetStore.all();
-      const idx = store.findIndex((p) => p.id === globalPreset.id);
-      if (idx >= 0) {
-        store.splice(idx, 1);
-        packPresetStore.save();
-      }
+      await packPresetStore.edit(store => {
+        const idx = store.findIndex(p => p.id === globalPreset.id);
+        if (idx >= 0) store.splice(idx, 1);
+      });
     }
 
     // 3. Issue #11b: 404 DELETE/PATCH on a previously removed default pack does not materialize unrelated defaults or write orphan presets
@@ -828,12 +886,10 @@ describe("a run with files or tools", () => {
       const customMatches = customList.filter((p) => p.name.toLowerCase() === "clean subtitle");
       expect(customMatches.map((p) => p.scope).sort()).toEqual(["global", "user"]);
     } finally {
-      const store = packPresetStore.all();
-      const idx = store.findIndex((p) => p.id === globalPreset.id);
-      if (idx >= 0) {
-        store.splice(idx, 1);
-        packPresetStore.save();
-      }
+      await packPresetStore.edit(store => {
+        const idx = store.findIndex(p => p.id === globalPreset.id);
+        if (idx >= 0) store.splice(idx, 1);
+      });
     }
   });
 });

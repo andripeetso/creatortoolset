@@ -1,4 +1,4 @@
-import { useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { FileText, Globe, History, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -43,6 +43,28 @@ async function draftOf(file: File | null): Promise<SkillDraft | { error: string 
   if (file.size > SKILL_LIMITS.file * 4) return { error: "That file is too long to be a skill." };
   return parseSkillFile(await file.text(), file.name);
 }
+/** The most recent choice wins, including the time spent finding a file in a dropped folder. */
+function useSkillImport(accept: (draft: SkillDraft) => void, fail: (message: string) => void) {
+  const request = useRef(0);
+  const [reading, setReading] = useState(false);
+  useEffect(() => () => { request.current++; }, []);
+  const take = async (file: File | null | Promise<File | null>) => {
+    const ticket = ++request.current;
+    setReading(true);
+    try {
+      const result = await draftOf(await file);
+      if (request.current !== ticket) return;
+      if ("error" in result) fail(result.error);
+      else accept(result);
+    } catch {
+      if (request.current === ticket) fail("Could not read the file.");
+    } finally {
+      if (request.current === ticket) setReading(false);
+    }
+  };
+  return { take, reading };
+}
+
 const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
 
 /**
@@ -61,26 +83,19 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
   const [publishing, setPublishing] = useState<Skill | null>(null);
   const [over, setOver] = useState(false);
   const reload = () => data.refreshAfterWrite().catch(() => {});
-  /** Match only one personal skill in view. Keep its tool and settings and always show a draft first. */
+  const own = (data.data?.skills ?? []).filter(s => places.includes(placeOf(s)));
+  const incoming = useSkillImport(read => {
+    const matches = own.filter(s => s.name.trim().toLowerCase() === read.name.trim().toLowerCase());
+    setEditing({ skill: matches.length === 1 ? matches[0] : undefined, draft: read });
+  }, message => toast.error(message));
   const drop = (e: DragEvent) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
     setOver(false);
-    void droppedSkillFile(e.dataTransfer, pickSkillFile)
-      .then(draftOf)
-      .then(
-        (read) => {
-          if ("error" in read) return void toast.error(read.error);
-          const matches = own.filter(s => s.name.trim().toLowerCase() === read.name.trim().toLowerCase());
-          const skill = matches.length === 1 ? matches[0] : undefined;
-          setEditing({ skill, draft: read });
-        },
-        () => void toast.error("Could not read the file"),
-      );
+    void incoming.take(droppedSkillFile(e.dataTransfer, pickSkillFile));
   };
   if (!data.data)
     return <Card>{data.error ? <ErrorRow title="Could not load skills" detail={data.error} retry={() => void reload()} /> : <LoadingRow />}</Card>;
-  const own = data.data.skills.filter((s) => places.includes(placeOf(s)));
   const shared = (data.data.shared ?? []).filter((s) => places.includes(s.place));
   const reloadDownloads = async () => {
     await Promise.all([reload(), downloads.refreshAfterWrite().catch(() => {})]);
@@ -120,8 +135,8 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
               // A pack's skills are consecutive. Offer one update control per download in this view.
               const id = s.source === "community" ? s.id.split(":")[1] : undefined;
               const first = id && !shared[i - 1]?.id.startsWith(`pack:${id}:`);
-              const pack = first ? downloads.data?.installed.find(p => p.id === id) : undefined;
-              const latest = pack && downloads.data?.updates.find(u => u.id === id)?.latest;
+              const pack = first ? downloads.installed?.find(p => p.id === id) : undefined;
+              const latest = pack && downloads.updates.find(u => u.id === id)?.latest;
               return <SharedRow key={s.id} skill={s} tag={tagOf(s.place)} onChanged={reload} pack={pack} latest={latest} reload={reloadDownloads} />;
             })}
           </Card>
@@ -247,18 +262,16 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
     setD((cur) => ({ ...cur, ...patch }));
   };
 
-  const take = async (file: File | null) => {
-    const read = await draftOf(file);
-    if ("error" in read) return setError(read.error);
+  const { take, reading } = useSkillImport(read => {
     setError(null);
     const manual = typedWhen.current;
-    setD((cur) => importedDraft({ ...read, name: read.name || cur.name }, initial, manual));
-  };
+    setD(cur => importedDraft({ ...read, name: read.name || cur.name }, initial, manual));
+  }, setError);
   const drop = (e: DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
     setOver(false);
-    void droppedSkillFile(e.dataTransfer, pickSkillFile).then(take, () => setError("Could not read the file."));
+    if (!busy) void take(droppedSkillFile(e.dataTransfer, pickSkillFile));
   };
 
   const submit = async () => {
@@ -277,7 +290,7 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
   };
 
   return (
-    <FormDialog open onOpenChange={(open) => !open && onClose()} title={initial?.name ?? "New skill"} submitLabel={initial ? "Save" : "Add skill"} onSubmit={submit} busy={busy} error={error} wide>
+    <FormDialog open onOpenChange={(open) => !open && onClose()} title={initial?.name ?? "New skill"} submitLabel={initial ? "Save" : "Add skill"} onSubmit={submit} busy={busy || reading} error={error} wide>
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -323,7 +336,7 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
             e.target.value = "";
           }}
         />
-        <Button type="button" size="sm" variant="outline" onClick={() => picker.current?.click()}>
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => picker.current?.click()}>
           Choose file
         </Button>
       </div>

@@ -33,11 +33,13 @@ export const setSharedOn = (id: string, on: boolean) => call<SharedSkill>(`/shar
 
 /** Suggest a usage line for an import only. Ordinary instructions belong in the body. */
 export function suggestedSkillWhen(name: string, body: string): string {
-  const usage = /^(?:#{1,6}[ \t]+)?when to use(?: it| this skill)?[ \t]*(?::[ \t]*|\n\s*)([^\n]+)/im.exec(body)?.[1]
-    ?? /^Use (?:this skill )?(?:when|for) .+$/im.exec(body)?.[0];
+  const section = /^(?:#{1,6}[ \t]+)?when to use(?: it| this skill)?[ \t]*(?::[ \t]*(?:\r?\n\s*)?|\r?\n\s*)([^\r\n]+)/im.exec(body)?.[1]?.trim();
+  const usage = section && !/^#{1,6}(?:\s|$)/.test(section) ? section : /^Use (?:this skill )?(?:when|for) .+$/im.exec(body)?.[0];
   const builtIn = videoSkills.find(s => s.name.toLowerCase() === name.toLowerCase());
-  const line = oneLine(usage ?? "") || builtIn?.when || (name ? `Use for requests about ${name}.` : "Use when this skill is requested by name.");
-  return line.length <= SKILL_LIMITS.when ? line : line.slice(0, SKILL_LIMITS.when - 1).replace(/\s+\S*$/, "") + "…";
+  const line = oneLine(usage ?? "").replace(/^[-*]\s+/, "");
+  const short = line.length <= SKILL_LIMITS.when ? line : line.slice(0, SKILL_LIMITS.when - 1).replace(/\s+\S*$/, "") + "…";
+  if (short && !/^use (?:this skill )?(when|for)[ …]*$/i.test(short)) return short;
+  return builtIn?.when || (name ? `Use for requests about ${name}.` : "Use when this skill is requested by name.");
 }
 
 /** A dropped item as the browser hands it over: a file, or a folder to look through. */

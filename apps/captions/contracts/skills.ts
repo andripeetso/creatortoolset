@@ -95,7 +95,7 @@ export interface SkillLearning {
 
 /** A skill from an installed Community pack or a plug-in (api/lib/skills.ts sharedSkills): read only, never the assistant's. */
 export interface SharedSkill extends Omit<PackSkill, "slot"> {
-  /** `pack:<pack id>:<name key>` or `plugin:<plug-in id>:<name key>`: what its switch and an editing style keep. */
+  /** `pack:<pack id>:<local key>` or `plugin:<plug-in id>:<name key>`: what its switch and an editing style keep. */
   id: string;
   place: PackSkillSlot;
   source: "community" | "plugin";

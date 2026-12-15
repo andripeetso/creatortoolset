@@ -55,6 +55,8 @@ export const isPackSkillSlot = (s: unknown): s is PackSkillSlot => (PACK_SKILL_S
 
 /** A skill a pack or a plug-in carries: named reference text for one place. Read as data, never run. */
 export interface PackSkill {
+  /** Opaque publisher-assigned identifier, stable when the author edits the name. */
+  id?: string;
   slot: PackSkillSlot;
   name: string;
   /** One line on what it is for, shown to the person. */
@@ -229,6 +231,8 @@ export interface InstalledPack extends PackManifest, PackEditorItems {
   level: PackLevel;
   /** Older installs predate source tracking. File imports never subscribe to a catalog listing. */
   source?: "catalog" | "file";
+  /** Fingerprints of the catalog and publisher this download came from. */
+  catalog?: { site: string; publisher: string };
   /** The account opted in for this download. Never read from the published pack. */
   autoUpdate?: boolean;
   /** Only these projects get the pack's instructions; missing or empty = every project. */
@@ -238,8 +242,8 @@ export interface InstalledPack extends PackManifest, PackEditorItems {
   /** Projects that switched the pack's instructions off. */
   off: string[];
   instructions: Partial<Record<PackSlot, string>>;
-  /** The pack's skills, switched on and off with it (and one by one in Settings → Skills). */
-  skills?: PackSkill[];
+  /** localKey preserves existing switches and editing styles, including older name-based references. */
+  skills?: (PackSkill & { localKey?: string })[];
   /** The pack's Home layout, kept so Use on Home can apply it (never applied by install or update). */
   home?: PackHome;
   /** What install copied into the account, so update and remove find it again. */
@@ -349,6 +353,8 @@ const ONE_LINE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 export function checkPackSkill(raw: unknown, at: string): { skill: PackSkill } | { problems: string[] } {
   if (!isObj(raw)) return { problems: [`${at}: an object`] };
   const problems: string[] = [];
+  const id = raw.id;
+  if (id !== undefined && (typeof id !== "string" || !/^[a-z0-9-]{1,40}$/.test(id))) problems.push(`${at}.id: use up to 40 lowercase letters, digits or dashes`);
   const slot = raw.slot;
   if (slot === "assistant") problems.push(`${at}.slot: a shared skill never goes to the assistant`);
   else if (slot === "workshop.write") problems.push(`${at}.slot: a shared skill never goes to the Content Workshop's writing (only your own skills go there)`);
@@ -361,7 +367,7 @@ export function checkPackSkill(raw: unknown, at: string): { skill: PackSkill } |
   if (!text) problems.push(`${at}.text: required`);
   for (const t of [name, when, text]) for (const p of t ? instructionProblems(t, PACK_LIMITS.skillChars) : []) problems.push(`${at}: ${p}`);
   if (problems.length) return { problems: [...new Set(problems)] };
-  return { skill: { slot: slot as PackSkillSlot, name: name!, ...(when ? { when } : {}), text } };
+  return { skill: { ...(typeof id === "string" && { id }), slot: slot as PackSkillSlot, name: name!, ...(when ? { when } : {}), text } };
 }
 
 export interface PackCheck {
@@ -417,6 +423,7 @@ export function checkPack(raw: unknown): PackCheck {
       raw.skills.forEach((s, i) => {
         const r = checkPackSkill(s, `skills[${i}]`);
         if ("problems" in r) return problems.push(...r.problems);
+        if (r.skill.id && skills.some(x => x.id === r.skill.id)) return problems.push(`skills[${i}].id: another skill in this pack has that id`);
         if (skills.some((x) => skillNameKey(x.name) === skillNameKey(r.skill.name))) return problems.push(`skills[${i}].name: another skill in this pack has that name`);
         skills.push(r.skill);
       });

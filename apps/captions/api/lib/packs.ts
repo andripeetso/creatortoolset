@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { PACK_SLOTS, compareVersions, isPackSkillSlot, type InstalledPack, type Pack, type PackEditorItems, type PackLevel, type PackOrigin, type PackSlot } from "../../contracts/packs";
+import { PACK_SLOTS, compareVersions, isPackSkillSlot, skillNameKey, type InstalledPack, type Pack, type PackEditorItems, type PackLevel, type PackOrigin, type PackSlot } from "../../contracts/packs";
 import { readOfficialPacks } from "../official-packs";
 import { packPresetStore, type PresetRecord } from "../presets";
 import { findUser } from "../users";
@@ -14,7 +14,7 @@ import { INSTRUCTIONS_MAX } from "./workshop/prompt";
 import type { Framework } from "./workshop/types";
 import type { ProviderOpts } from "../ai-complete";
 import { ask, onComputer } from "../work/on-computer";
-import { writeJsonAtomic } from "./write-json";
+import { renameAtomic, writeJsonAtomic } from "./write-json";
 
 /**
  * Installed packs. Install copies a pack's frameworks and caption styles into the person's account with
@@ -53,7 +53,6 @@ async function readJson<T>(file: string): Promise<T | null> {
   }
 }
 
-
 // one writer per person: install, update, toggle and remove read-modify-write the same file
 const locks = new Map<string, Promise<unknown>>();
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -67,8 +66,15 @@ function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 interface State {
   packs: InstalledPack[];
   defaultsSeen?: string[];
+  /** Previous plug-in inputs for recovery if a replacement fails. Never sent to clients. */
+  designs?: Record<string, { name: string; item: NonNullable<Pack["designSystems"]>[number] }[]>;
 }
-const readState = async (username: string): Promise<State> => (await readJson<State>(installedFile(username))) ?? { packs: [] };
+async function readState(username: string): Promise<State> {
+  const state = await readJson<State>(installedFile(username)) ?? { packs: [] };
+  // Older consent did not name a catalog. Show the switch as off until the source is verified.
+  for (const p of state.packs) if (!p.catalog && p.autoUpdate) delete p.autoUpdate;
+  return state;
+}
 const saveState = (username: string, state: State) => writeJsonAtomic(installedFile(username), state);
 
 function defaultPackView(pack: Pack, level: PackLevel, on: boolean): InstalledPack {
@@ -175,9 +181,7 @@ async function applyDefaultsInto(state: State, username: string, ids: readonly s
     if (!o) continue;
     done.add(id);
     if (state.packs.some((p) => p.id === id)) continue;
-    const { installed } = await installInto(state, username, o.pack, o.level, { adopt: ADOPT_ONLY.has(id) });
-    installed.default = true;
-    if (!on && (Object.keys(installed.instructions).length || installed.skills?.length)) installed.off = ["*"];
+    await installInto(state, username, o.pack, o.level, { adopt: ADOPT_ONLY.has(id) }, on);
   }
   state.defaultsSeen = [...done];
 }
@@ -461,6 +465,7 @@ export interface InstallResult {
 
 export interface InstallOptions {
   source?: InstalledPack["source"];
+  catalog?: InstalledPack["catalog"];
   /** Only these projects; missing or empty = every project. */
   projectIds?: string[];
   /** Link the person's frameworks of the same names instead of copying the pack's (ADOPT_ONLY). */
@@ -485,58 +490,105 @@ export function installPack(username: string, pack: Pack, level: PackLevel, o: I
   return withLock(username, async () => {
     const state = await readState(username);
     await ensureDefaultIfTarget(state, username, pack.id);
-    const out = await installInto(state, username, pack, level, o);
-    await saveState(username, state);
-    return out;
+    return installInto(state, username, pack, level, o);
   });
 }
 
-/** A catalog response can arrive after removal, a different update, or a change of mind. Check inside the writer lock. */
-export function updateCatalogPack(username: string, pack: Pack, from: string, automatic: boolean, admin: boolean) {
+type Catalog = NonNullable<InstalledPack["catalog"]>;
+
+export function sameListing(prev: InstalledPack, pack: Pack, catalog: Catalog) {
+  if (prev.source === "file" || prev.id !== pack.id) return false;
+  if (prev.catalog) return prev.catalog.site === catalog.site && prev.catalog.publisher === catalog.publisher;
+  return prev.author === pack.author || (!!prev.default && !prev.skills?.length);
+}
+
+/** Recheck the version and consent inside the writer lock after waiting for the catalog. */
+export function installCatalogPack(username: string, pack: Pack, catalog: Catalog, admin: boolean,
+  request: { from: string; automatic: boolean } | { projectIds?: string[] }) {
   return withLock(username, async () => {
     const state = await readState(username);
     await ensureDefaultIfTarget(state, username, pack.id);
     const prev = state.packs.find(p => p.id === pack.id);
-    if (!prev || prev.source === "file" || prev.version !== from || compareVersions(pack.version, from) <= 0) return null;
-    if (prev.skills?.length && prev.source !== "catalog" && prev.author !== pack.author) return null;
-    if (automatic && (!prev.autoUpdate || prev.delisted || !prev.skills?.length)) return null;
-    const out = await installInto(state, username, pack, 0, { source: "catalog", admin });
-    await saveState(username, state);
-    return out;
+    const options = { source: "catalog" as const, admin, catalog };
+    if (!("from" in request)) {
+      if (prev) return null;
+      return installInto(state, username, pack, 0, { ...options, projectIds: request.projectIds });
+    }
+    if (!prev || !sameListing(prev, pack, catalog) || prev.version !== request.from || compareVersions(pack.version, prev.version) <= 0) return null;
+    if (request.automatic && (!prev.catalog || !prev.autoUpdate || prev.delisted || !prev.skills?.length)) return null;
+    return installInto(state, username, pack, 0, options);
   });
 }
 
-export function setPackAutoUpdate(username: string, id: string, from: string, on: boolean) {
+export function setPackAutoUpdate(username: string, id: string, from: string, on: boolean, verified?: { pack: Pack; catalog: Catalog }) {
   return withLock(username, async () => {
     const state = await readState(username);
     const pack = state.packs.find(p => p.id === id);
     if (!pack?.skills?.length || pack.source === "file" || pack.version !== from || (on && pack.delisted)) return null;
+    if (on) {
+      if (!verified || !sameListing(pack, verified.pack, verified.catalog)) return null;
+      pack.catalog = verified.catalog;
+      pack.source = "catalog";
+    }
     pack.autoUpdate = on;
     await saveState(username, state);
     return pack;
   });
 }
 
+/** Preserve references from saved styles and switches. Older packs had only names, so match exact
+ * names first and infer a rename only for a single unmatched pair within the same tool. */
+function installedSkills(next: NonNullable<Pack["skills"]>, previous: InstalledPack["skills"] = []) {
+  const left = new Set(previous);
+  const matches = new Map<typeof next[number], typeof previous[number]>();
+  for (const by of ["id", "name", "rename"] as const) {
+    for (const s of next) {
+      if (matches.has(s)) continue;
+      const candidates = [...left].filter(old => old.slot === s.slot);
+      const old = candidates.find(old => {
+        if (by === "id") return s.id && old.id === s.id;
+        if (old.id && s.id) return false;
+        if (by === "name") return skillNameKey(old.name) === skillNameKey(s.name);
+        return candidates.length === 1 && next.filter(n => n.slot === s.slot && !matches.has(n)).length === 1;
+      });
+      if (old) {
+        matches.set(s, old);
+        left.delete(old);
+      }
+    }
+  }
+  const used = new Set(previous.map(old => old.localKey ?? skillNameKey(old.name)));
+  return next.map(s => {
+    const old = matches.get(s);
+    let localKey = old ? old.localKey ?? skillNameKey(old.name) : s.id ?? skillNameKey(s.name);
+    if (!old && used.has(localKey)) localKey = randomUUID();
+    used.add(localKey);
+    return { ...s, localKey };
+  });
+}
+
 /** The install itself, inside the person's lock: copies the items and puts the record into `state.packs`. */
-async function installInto(state: State, username: string, pack: Pack, level: PackLevel, o: InstallOptions): Promise<InstallResult> {
-  {
+async function installInto(state: State, username: string, pack: Pack, level: PackLevel, o: InstallOptions, defaultOn?: boolean): Promise<InstallResult> {
+  const undo: (() => Promise<unknown>)[] = [];
+  const backups: string[] = [];
+  try {
     const all = state.packs;
     const prev = all.find((p) => p.id === pack.id);
     const origin: PackOrigin = { pack: pack.id, version: pack.version };
     const now = Date.now();
     let kept = 0;
 
-    // frameworks: drop untouched old copies, write the new ones, keep edited ones
+    // Prepare the new copies before moving any untouched framework out of the way.
     const frameworks: string[] = [];
+    const replacing = new Set<string>();
     for (const id of prev?.items.frameworks ?? []) {
       const f = await readJson<Framework>(frameworkFile(id));
-      if (untouched(f, pack.id)) {
-        await rm(frameworkFile(id), { force: true });
-        indexFrameworkDelete(id);
-      } else if (f && f.owner === username) { frameworks.push(id); kept++; }
+      if (f?.owner !== username) continue;
+      if (untouched(f, pack.id)) replacing.add(id);
+      else { frameworks.push(id); kept++; }
     }
-    // a framework the person already has by that name (their own, a starter one, an edited pack copy) stays theirs
-    const own = await ownFrameworks(username);
+    const additions: Framework[] = [];
+    const own = pack.frameworks?.length ? (await ownFrameworks(username)).filter(f => !replacing.has(f.id)) : [];
     const have = new Set(own.map((f) => f.name.toLowerCase()));
     for (const [i, f] of (pack.frameworks ?? []).entries()) {
       if (o.adopt) {
@@ -546,76 +598,129 @@ async function installInto(state: State, username: string, pack: Pack, level: Pa
       }
       if (have.has(f.name.toLowerCase())) continue;
       const fw: Framework = { id: randomUUID(), owner: username, ...f, from: origin, createdAt: now - i, updatedAt: now - i };
-      await writeJsonAtomic(frameworkFile(fw.id), fw);
-      await indexFrameworkWrite(fw.id, fw.owner);
+      additions.push(fw);
       frameworks.push(fw.id);
     }
 
     // caption and text styles: same rule; a preset saved over drops its `from` (api/presets.ts), so it counts as edited
-    const store = packPresetStore.all();
     const presets: string[] = [];
-    for (const id of prev?.items.presets ?? []) {
-      const i = store.findIndex((p) => p.id === id);
-      if (i < 0) continue;
-      if (presetMatches(store[i], pack.id)) store.splice(i, 1);
-      else { presets.push(id); kept++; }
-    }
-    const taken = new Set(
-      store
-        .filter((p) => p.owner === username || (DEFAULT_PACKS.includes(pack.id) && p.scope === "global"))
-        .map((p) => `${p.kind}:${p.name.toLowerCase()}`),
-    );
-    for (const s of pack.captionStyles ?? []) {
-      if (taken.has(`${s.kind}:${s.name.toLowerCase()}`)) continue;
-      const defaultId = DEFAULT_PACKS.includes(pack.id) ? defaultPresetId(username, pack.id, s.kind, s.name) : null;
-      const id = defaultId && !store.some((p) => p.id === defaultId) ? defaultId : randomBytes(8).toString("hex");
-      const rec: PresetRecord = { id, name: s.name, kind: s.kind, scope: "user", owner: username, style: s.style, createdAt: now, from: origin };
-      store.push(rec);
-      presets.push(rec.id);
-    }
-    packPresetStore.save();
+    const applyStyles = (store: PresetRecord[]) => {
+      for (const id of prev?.items.presets ?? []) {
+        const i = store.findIndex((p) => p.id === id);
+        if (i < 0) continue;
+        if (presetMatches(store[i], pack.id)) store.splice(i, 1);
+        else { presets.push(id); kept++; }
+      }
+      const taken = new Set(
+        store
+          .filter((p) => p.owner === username || (DEFAULT_PACKS.includes(pack.id) && p.scope === "global"))
+          .map((p) => `${p.kind}:${p.name.toLowerCase()}`),
+      );
+      for (const s of pack.captionStyles ?? []) {
+        if (taken.has(`${s.kind}:${s.name.toLowerCase()}`)) continue;
+        const defaultId = DEFAULT_PACKS.includes(pack.id) ? defaultPresetId(username, pack.id, s.kind, s.name) : null;
+        const id = defaultId && !store.some((p) => p.id === defaultId) ? defaultId : randomBytes(8).toString("hex");
+        const rec: PresetRecord = { id, name: s.name, kind: s.kind, scope: "user", owner: username, style: s.style, createdAt: now, from: origin };
+        store.push(rec);
+        presets.push(rec.id);
+      }
+    };
 
-    // design systems: a plug-in puts them in place (an admin's install only, where it says so). Without one, or for a
-    // install that may not run it, the pack's copies stay on the record as held, so nothing the pack carries is dropped.
+    // Retain the original inputs privately so a failed update can undo plug-in writes.
+    // If there is no eligible installer, keep the new items on the record as held.
     const ds = packItemInstaller("designSystems");
     const dsItems = pack.designSystems ?? [];
     const designSystems: string[] = [];
+    const prior = state.designs && Object.hasOwn(state.designs, pack.id) ? state.designs[pack.id] : [];
+    const copies: typeof prior = [];
+    const restoreDesign = async (name: string) => {
+      const old = prior.find(d => d.name === name);
+      if (old && prev) await ds!.install(old.item, { pack: pack.id, version: prev.version });
+      else if (!prev?.items.designSystems?.includes(name)) await ds!.remove(name, pack.id);
+    };
     let held: InstalledPack["held"];
     if (dsItems.length) {
       if (ds && (o.admin || !ds.adminOnly)) {
-        for (const d of dsItems) designSystems.push(await ds.install(d, origin));
+        for (const item of dsItems) {
+          const name = await ds.install(item, origin);
+          undo.push(() => restoreDesign(name));
+          designSystems.push(name);
+          copies.push({ name, item });
+        }
       } else {
         held = { designSystems: { needs: ds ? "admin" : "plug-in", items: dsItems } };
       }
     }
     for (const name of prev?.items.designSystems ?? []) {
       if (designSystems.includes(name)) continue;
-      if (ds && (await ds.remove(name, pack.id))) continue;
+      if (ds && (await ds.remove(name, pack.id))) {
+        undo.push(() => restoreDesign(name));
+        continue;
+      }
+      const copy = prior.find(d => d.name === name);
+      if (copy) copies.push(copy);
       designSystems.push(name);
       kept++;
     }
 
+    if (copies.length) (state.designs ??= {})[pack.id] = copies;
+    else if (state.designs) delete state.designs[pack.id];
     const installed: InstalledPack = {
       id: pack.id, name: pack.name, version: pack.version, author: pack.author, license: pack.license, description: pack.description,
       ...(pack.niche ? { niche: pack.niche } : {}), ...(pack.homepage ? { homepage: pack.homepage } : {}),
       ...(pack.permissions ? { permissions: pack.permissions } : {}), ...editorItemsOf(pack),
       installedAt: prev?.installedAt ?? now, updatedAt: now, level,
       ...(o.source && { source: o.source }),
-      ...(o.source === "catalog" && prev?.autoUpdate && pack.skills?.length ? { autoUpdate: true } : {}),
+      ...(o.catalog && { catalog: o.catalog }),
+      ...(o.catalog && prev?.catalog && sameListing(prev, pack, o.catalog) && prev.autoUpdate && pack.skills?.length ? { autoUpdate: true } : {}),
       ...(() => {
         const ids = o.projectIds ?? (prev ? projectsOf(prev) : undefined);
         return ids?.length ? { projectIds: ids } : {};
       })(),
       off: prev?.off ?? [],
       instructions: pack.instructions ?? {},
-      ...(pack.skills?.length ? { skills: pack.skills } : {}),
+      ...(pack.skills?.length ? { skills: installedSkills(pack.skills, prev?.skills) } : {}),
       ...(pack.home ? { home: pack.home } : {}),
       items: { frameworks, presets, designSystems },
       ...(held ? { held } : {}),
-      ...(prev?.default ? { default: true } : {}),
+      ...(prev?.default || defaultOn !== undefined ? { default: true } : {}),
     };
-    state.packs = [...all.filter((p) => p.id !== pack.id), installed];
+    if (defaultOn === false && (Object.keys(installed.instructions).length || installed.skills?.length)) installed.off = ["*"];
+    if (prev) all[all.indexOf(prev)] = installed;
+    else all.push(installed);
+    for (const fw of additions) {
+      await writeJsonAtomic(frameworkFile(fw.id), fw);
+      undo.push(async () => {
+        await rm(frameworkFile(fw.id), { force: true });
+        indexFrameworkDelete(fw.id);
+      });
+      await indexFrameworkWrite(fw.id, fw.owner);
+    }
+    // Renaming a backup back into place needs no new copy, even on a full disk.
+    for (const id of replacing) {
+      const file = frameworkFile(id);
+      const backup = file + ".previous-" + randomUUID();
+      await renameAtomic(file, backup);
+      undo.push(async () => {
+        await renameAtomic(backup, file);
+        await indexFrameworkWrite(id, username);
+      });
+      if (!untouched(await readJson<Framework>(backup), pack.id)) throw new Error("A framework changed during the update. Try again.");
+      indexFrameworkDelete(id);
+      backups.push(backup);
+    }
+    const commit = () => saveState(username, state);
+    if (prev?.items.presets.length || pack.captionStyles?.length) await packPresetStore.edit(applyStyles, commit);
+    else await commit();
+    for (const backup of backups) await rm(backup, { force: true }).catch(e => console.warn("Framework backup cleanup failed", e));
     return { installed, kept };
+  } catch (error) {
+    const failures = [error];
+    for (const restore of undo.reverse()) {
+      try { await restore(); } catch (e) { failures.push(e); }
+    }
+    if (failures.length > 1) throw new AggregateError(failures, "Could not fully restore the previous pack");
+    throw error;
   }
 }
 
@@ -635,20 +740,21 @@ export function removePack(username: string, id: string): Promise<{ removed: boo
         indexFrameworkDelete(fid);
       } else if (f) kept++;
     }
-    const store = packPresetStore.all();
-    for (const pid of pack.items.presets) {
-      const i = store.findIndex((p) => p.id === pid);
-      if (i < 0) continue;
-      if (presetMatches(store[i], id)) store.splice(i, 1);
-      else kept++;
-    }
-    packPresetStore.save();
+    if (pack.items.presets.length) await packPresetStore.edit(store => {
+      for (const pid of pack.items.presets) {
+        const i = store.findIndex(p => p.id === pid);
+        if (i < 0) continue;
+        if (presetMatches(store[i], id)) store.splice(i, 1);
+        else kept++;
+      }
+    });
     const ds = packItemInstaller("designSystems");
     for (const name of pack.items.designSystems ?? []) {
       if (ds && (await ds.remove(name, id))) continue;
       kept++;
     }
     state.packs = all.filter((p) => p.id !== id);
+    if (state.designs) delete state.designs[id];
     await saveState(username, state);
     return { removed: true, kept };
   });
@@ -670,14 +776,17 @@ export function setPackOn(username: string, id: string, on: boolean, projectId?:
 }
 
 /** The catalog pulled a pack: this account stops using its instructions until it's updated or removed. */
-export async function markDelisted(username: string, id: string, reason: string, version?: string): Promise<void> {
-  await withLock(username, async () => {
+export function markDelisted(username: string, id: string, reason: string, expected?: InstalledPack) {
+  return withLock(username, async () => {
     const state = await readState(username);
     await ensureDefaultIfTarget(state, username, id);
     const pack = state.packs.find((p) => p.id === id);
-    if (!pack || (version !== undefined && (pack.version !== version || pack.source === "file"))) return;
+    if (!pack || pack.delisted) return false;
+    if (expected && (pack.version !== expected.version || pack.installedAt !== expected.installedAt ||
+      !pack.catalog || pack.catalog.site !== expected.catalog?.site || pack.catalog.publisher !== expected.catalog.publisher)) return false;
     pack.delisted = reason;
     await saveState(username, state);
+    return true;
   });
 }
 

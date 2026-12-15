@@ -12,12 +12,14 @@ const { Hono } = await import("hono");
 // a job on the API key: an AI with no tools
 const API = { only: ["anthropic" as const] };
 const { env } = await import("./lib/env");
+const { announceWrites, currentSeq } = await import("./lib/sync");
 const { packCatalogApp } = await import("./pack-catalog");
 const { installPack, listInstalled, packInstructions, removePack, setPackOn, setPackProjects } = await import("./lib/packs");
 
 let me: Record<string, unknown> = { username: "tinyacrobatics", role: "user", cloud: true, off: [] };
 const app = new Hono<{ Variables: { user: unknown } }>();
 app.use("*", async (c, next) => { c.set("user", me); await next(); });
+app.use("/api/*", announceWrites as never);
 app.route("/api/pack-catalog", packCatalogApp as never);
 const call = (method: string, url: string, body?: unknown) =>
   app.request(url, { method, headers: { "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -74,7 +76,13 @@ describe("community catalog", () => {
     const rows = (await (await call("GET", "/api/pack-catalog/updates")).json()) as Array<{ delisted?: string }>;
     expect(rows[0].delisted).toBe("Copied text");
     expect((await listInstalled("tinyacrobatics"))[0].delisted).toBeUndefined();
-    expect((await call("POST", "/api/pack-catalog/punchy-hooks/delist", { from: "1.0.0" })).status).toBe(200);
+    const before = seen.length;
+    const seq = currentSeq();
+    expect((await call("POST", "/api/pack-catalog/updates")).status).toBe(200);
+    expect(seen.length - before).toBe(1);
+    expect(currentSeq()).toBe(seq + 1);
+    await call("POST", "/api/pack-catalog/updates");
+    expect(currentSeq()).toBe(seq + 1);
     expect((await listInstalled("tinyacrobatics"))[0].delisted).toBe("Copied text");
     expect(await packInstructions("tinyacrobatics", "workshop.write", null, { ai: API })).toBe("");
     expect((await call("POST", "/api/pack-catalog/punchy-hooks/install")).status).toBe(410);
@@ -138,6 +146,58 @@ describe("community catalog", () => {
     expect((await listInstalled("tinyacrobatics"))[0].autoUpdate).toBeUndefined();
   });
 
+  it("checks only downloaded skills alongside the default packs", async () => {
+    me.username = "local";
+    offer("1.0.0");
+    await call("POST", path + "/install");
+    expect((await listInstalled("local")).length).toBeGreaterThan(1);
+    offer("1.1.0");
+    seen.length = 0;
+    expect(await (await call("POST", "/api/pack-catalog/updates?skills=1")).json()).toMatchObject([{ latest: "1.1.0" }]);
+    expect(seen).toEqual(["https://catalog.example" + listing]);
+  });
+
+  it("leaves a replacement file alone if a removal arrives after the download was replaced", async () => {
+    me.username = "replaced";
+    offer("1.0.0");
+    await call("POST", path + "/install");
+    const { checkPack } = await import("../contracts/packs");
+    const replacement = checkPack(download("1.0.0").pack).pack!;
+    hosted[listing] = async () => {
+      await installPack("replaced", replacement, 0, { source: "file" });
+      return Response.json({ reason: "Removed" }, { status: 410 });
+    };
+    expect(await (await call("POST", "/api/pack-catalog/updates?skills=1")).json()).toEqual([]);
+    const [installed] = await listInstalled("replaced");
+    expect(installed.source).toBe("file");
+    expect(installed.delisted).toBeUndefined();
+  });
+
+  it("ties consent to the original catalog and publisher even if the display name stays the same", async () => {
+    me.username = "origin";
+    const publish = (version: string, publisherId: string) => {
+      const d = download(version);
+      hosted = { [listing]: () => Response.json({ ...d, entry: { ...d.entry, publisherId } }) };
+    };
+    publish("1.0.0", "original");
+    expect((await call("POST", path + "/install")).status).toBe(201);
+    expect((await toggle("1.0.0", true)).status).toBe(200);
+    publish("1.1.0", "other");
+    expect(await pending()).toEqual([]);
+    expect((await update("1.0.0", "1.1.0", true)).status).toBe(409);
+    expect((await call("POST", path + "/install")).status).toBe(409);
+    publish("1.1.0", "original");
+    env.packCatalogUrl = "https://other.example";
+    seen.length = 0;
+    expect(await pending()).toEqual([]);
+    expect(seen).toEqual([]);
+    expect((await update("1.0.0", "1.1.0", true)).status).toBe(409);
+    expect((await toggle("1.0.0", true)).status).toBe(409);
+    expect((await listInstalled("origin"))[0].version).toBe("1.0.0");
+    env.packCatalogUrl = "";
+    expect((await toggle("1.0.0", false)).status).toBe(200);
+  });
+
   it("rechecks consent, the installed version and the published data before applying a download", async () => {
     me.username = "two";
     offer("2.0.0");
@@ -174,6 +234,10 @@ describe("community catalog", () => {
     const local = checkPack(download("1.0.0").pack).pack!;
     me.username = "older";
     await installPack("older", local, 0);
+    const d = download("1.1.0");
+    hosted[listing] = () => Response.json({ ...d, pack: { ...d.pack, author: "Other" } });
+    expect(await pending()).toEqual([]);
+    expect((await toggle("1.0.0", true)).status).toBe(409);
     offer("1.1.0");
     expect(await pending()).toMatchObject([{ latest: "1.1.0" }]);
     expect((await toggle("1.0.0", true)).status).toBe(200);

@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { Hono } from "hono";
 import type { AuthVars } from "./auth";
 import type { PackOrigin } from "../contracts/packs";
 import { env } from "./lib/env";
+import { renameAtomic, writeJsonAtomic } from "./lib/write-json";
 import { DEFAULT_PACKS, ensureDefaults, unseenDefaultPresets } from "./lib/packs";
 
 /**
@@ -41,27 +42,33 @@ function load(): PresetRecord[] {
   }
 }
 
-const presets: PresetRecord[] = load();
+let presets: PresetRecord[] = load();
 
-// serialize writes so concurrent saves can't interleave the tmp file
+// Serialize edits to the shared file, including a pack's final save. Readers keep the last committed list.
 let writeChain: Promise<void> = Promise.resolve();
 
-function persist(): void {
-  const snapshot = JSON.stringify({ presets }, null, 2);
-  writeChain = writeChain.then(async () => {
+function editPresets<T>(change: (draft: PresetRecord[]) => T, commit?: () => Promise<void>): Promise<T> {
+  const result = writeChain.then(async () => {
+    const draft = presets.slice();
+    const value = change(draft);
+    const backup = PRESETS_FILE + ".previous";
+    if (commit) await writeJsonAtomic(backup, { presets }, 2);
     try {
-      await mkdir(env.dataDir, { recursive: true });
-      const tmp = PRESETS_FILE + ".tmp";
-      await writeFile(tmp, snapshot);
-      await rename(tmp, PRESETS_FILE);
+      await writeJsonAtomic(PRESETS_FILE, { presets: draft }, 2);
+      await commit?.();
     } catch (e) {
-      console.error("[presets] failed to persist presets.json:", e);
+      if (commit) await renameAtomic(backup, PRESETS_FILE);
+      throw e;
     }
+    presets = draft;
+    if (commit) await rm(backup, { force: true }).catch(e => console.warn("Preset backup cleanup failed", e));
+    return value;
   });
+  writeChain = result.then(() => {}, () => {});
+  return result;
 }
 
-/** For api/lib/packs.ts: the live list (install adds to it, remove takes from it) and the writer. */
-export const packPresetStore = { all: () => presets, save: persist };
+export const packPresetStore = { all: () => presets, edit: editPresets };
 
 export const presetsApp = new Hono<{ Variables: AuthVars }>();
 
@@ -126,36 +133,24 @@ presetsApp.post("/", async (c) => {
     );
 
   // same name + kind within the caller's write scope → overwrite
-  let existing = findExisting();
-  if (!existing && scope !== "global") {
+  if (!findExisting() && scope !== "global") {
     const matchDefault = (await unseenDefaultPresets(user.username)).find(
       (p) => p.kind === kind && p.name.toLowerCase() === name.toLowerCase()
     );
     if (matchDefault?.from?.pack) {
       await ensureDefaults(user.username, [matchDefault.from.pack]);
-      existing = findExisting();
     }
   }
-  if (existing) {
-    existing.style = style;
-    existing.scope = scope;
-    existing.owner = user.username;
-    delete existing.from;
-    persist();
-    return c.json(existing);
-  }
-  const rec: PresetRecord = {
-    id: randomBytes(8).toString("hex"),
-    name,
-    kind,
-    scope,
-    owner: user.username,
-    style,
-    createdAt: Date.now(),
-  };
-  presets.push(rec);
-  persist();
-  return c.json(rec, 201);
+  const { rec, created } = await editPresets(draft => {
+    const existing = findExisting();
+    const rec: PresetRecord = existing
+      ? { ...existing, style, scope, owner: user.username, from: undefined }
+      : { id: randomBytes(8).toString("hex"), name, kind, scope, owner: user.username, style, createdAt: Date.now() };
+    if (existing) draft[draft.indexOf(existing)] = rec;
+    else draft.push(rec);
+    return { rec, created: !existing };
+  });
+  return c.json(rec, created ? 201 : 200);
 });
 
 /** Delete a preset — admins any, users their own. */
@@ -182,7 +177,9 @@ presetsApp.delete("/:id", async (c) => {
   if (user.role !== "admin" && p.owner !== user.username) {
     return c.json({ error: "Forbidden" }, 403);
   }
-  presets.splice(i, 1);
-  persist();
+  await editPresets(draft => {
+    const at = draft.findIndex(row => row.id === p.id);
+    if (at !== -1) draft.splice(at, 1);
+  });
   return c.json({ ok: true });
 });

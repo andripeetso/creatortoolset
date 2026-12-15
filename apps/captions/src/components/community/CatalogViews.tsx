@@ -43,20 +43,26 @@ export function ExploreView({ entries, installed, updates, q, reload }: CatalogP
 
 /** Keep pending updates at the top, and keep the switch in reach immediately after installing. */
 export function SkillCatalog({ entries, installed, updates, q, reload }: CatalogProps) {
-  const shown = matching(entries, q);
-  const mine = shown.filter(e => installed.some(p => p.id === e.id));
-  const pending = (e: CatalogEntry) => updates.some(u => u.id === e.id && u.latest);
+  const mine = new Set(installed.map(p => p.id));
+  const pending = new Set(updates.filter(u => u.latest).map(u => u.id));
+  const waiting: CatalogEntry[] = [], available: CatalogEntry[] = [], current: CatalogEntry[] = [];
+  for (const e of matching(entries, q)) {
+    if (!mine.has(e.id)) available.push(e);
+    else if (pending.has(e.id)) waiting.push(e);
+    else current.push(e);
+  }
   const props = { installed, updates, reload };
+  const manage = <Link className="text-sm underline-offset-2 hover:underline" to="/settings/skills">Manage skills</Link>;
   return (
     <>
-      {mine.some(pending) && <Section title="Skill updates">
-        <PackList entries={mine.filter(pending)} {...props} empty="" />
+      {waiting.length > 0 && <Section title="Skill updates" action={manage}>
+        <PackList entries={waiting} {...props} empty="" />
       </Section>}
-      <Section title="Available skills" action={<Link className="text-sm underline-offset-2 hover:underline" to="/settings/skills">Manage skills</Link>}>
-        <PackList entries={shown.filter(e => !mine.includes(e))} {...props} empty={q ? "No skills found" : "No new skills"} />
-      </Section>
-      {mine.some(e => !pending(e)) && <Section title="Installed skills">
-        <PackList entries={mine.filter(e => !pending(e))} {...props} empty="" />
+      {(available.length > 0 || (!waiting.length && !current.length)) && <Section title="Available skills" action={!waiting.length && manage}>
+        <PackList entries={available} {...props} empty={q.trim() ? "No skills found" : "No new skills"} />
+      </Section>}
+      {current.length > 0 && <Section title="Installed skills" action={!waiting.length && !available.length && manage}>
+        <PackList entries={current} {...props} empty="" />
       </Section>}
     </>
   );

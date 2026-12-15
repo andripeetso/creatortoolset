@@ -12,7 +12,7 @@ import { SkillsView } from "./SkillsView";
 
 const skill = (id: string, name: string, place?: string) => ({ id, name, when: place ? "" : "Use for hooks", body: "x", on: true, createdAt: 1, updatedAt: 1, ...(place ? { place } : {}) });
 vi.mock("@/lib/local-cache", () => ({
-  useCachedLoad: () => ({ data: { skills: [skill("a", "Hooks"), skill("b", "Pacing", "editor.script"), skill("c", "Fact check", "workshop.review")], shared: [] }, error: null, refresh: async () => {} }),
+  useCachedLoad: (url: string | null) => ({ data: url === "/api/skills" ? { skills: [skill("a", "Hooks"), skill("b", "Pacing", "editor.script"), skill("c", "Fact check", "workshop.review")], shared: [] } : null, error: null, refresh: async () => {} }),
 }));
 
 it("offers suggestions only after opting in and can exclude an active personal skill without turning the skill off", async () => {
@@ -84,8 +84,14 @@ it("fills a plain file's usage on drop and file selection, keeping a line the cr
     Object.defineProperty(picker, "files", { value: [next], configurable: true });
     await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
   };
+  let finish!: (value: string) => void;
+  const slow = new File(["# Older"], "older.md");
+  Object.defineProperty(slow, "text", { value: () => new Promise<string>(resolve => { finish = resolve; }) });
+  await choose(slow);
   await choose(new File(["# Editing interviews\n\nKeep the question."], "notes.md"));
+  await act(async () => { finish("# Older\nUse when editing an earlier draft."); });
   expect(line.value).toBe("Use for requests about Editing interviews.");
+  expect(line.closest("form")!.querySelector("textarea")?.value).toContain("Keep the question.");
   act(() => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(line, "Only for interviews in the studio.");
     line.dispatchEvent(new Event("input", { bubbles: true }));

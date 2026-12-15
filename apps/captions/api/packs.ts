@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono } from "hono";
@@ -94,7 +95,10 @@ packsApp.post("/export", async (c) => {
     .filter((p) => wantPresets.has(p.id))
     .map((p) => ({ name: p.name, kind: p.kind, style: p.style }));
   const want = new Set(ids(b.skills));
-  const skills = (await listSkills(user.username)).filter((s) => want.has(s.id)).map((s) => ({ slot: placeOf(s), name: s.name, ...(s.when ? { when: s.when } : {}), text: s.body }));
+  const skills = (await listSkills(user.username)).filter(s => want.has(s.id)).map(s => ({
+    id: createHash("sha256").update(`${b.id}:${s.id}`).digest("hex").slice(0, 32),
+    slot: placeOf(s), name: s.name, ...(s.when ? { when: s.when } : {}), text: s.body,
+  }));
   const instructions: Partial<Record<PackSlot, string>> = {};
   if (b.instructions && typeof b.instructions === "object")
     for (const [slot, text] of Object.entries(b.instructions as Record<string, unknown>))

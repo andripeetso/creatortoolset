@@ -85,10 +85,14 @@ They go after the app's own prompt and before the person's own rules and notes, 
 Where they disagree, the person wins. Each slot takes up to 2,000 characters. Safety checks and access are never
 slots, and a pack can't give the AI a tool, a key or a permission.
 
-A pack can also carry up to 8 `skills`, each `{ "slot", "name", "when"?, "text" }` with up to 4,000 characters of
+A pack can also carry up to 8 `skills`, each `{ "id"?, "slot", "name", "when"?, "text" }` with up to 4,000 characters of
 text, for `workshop.review`, `analyzer.ideas`, `captions.lines` or `editor.script`. Never the assistant and never
 `workshop.write`: those take only the person's own skills. Each shows on its tool's page (Settings → <tool>) and in Settings → Skills, tagged with where it is used, with its
 own switch; an `editor.script` skill reaches an edit only when the edit's editing style names it.
+
+CT exports a stable skill `id` for each pack. Keep it across renames so switches and editing styles still refer to
+the same skill. For older files without IDs, CT matches names within each tool and recognizes a rename when
+only one old and one new skill remain unmatched there.
 
 The checks refuse instruction and skill text with links, or text that tries to replace the app's instructions or asks for
 keys and passwords. Nobody reviews a pack file: install packs only from people you trust. Packs in the community
@@ -113,6 +117,9 @@ When a download includes several skills, **Update pack** updates them together.
 
 **Automatic updates** starts off for each download. Turning it on installs a waiting version and future updates
 without prompting. It applies to the whole pack and keeps workspace choices, switches and edited copies.
+Updates keep the original pack order and check both the catalog and the publisher. CT uses the catalog's
+`publisherId` when supplied, otherwise it compares the listed and packaged author names. Older downloads
+without a recorded catalog need a manual update or an explicit opt-in before automatic updates can start.
 An unavailable catalog leaves the installed version in place. Personal skills and file imports stay separate.
 
 Built-in video skills update with the app for every account. Edited fields and on/off choices stay in place.

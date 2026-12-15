@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { useAuth, type Me } from "./auth";
-import { cachedUsage, clearAccountCache, clearLocalCache, putCached, readCached, warmCached } from "./local-cache";
+import { cachedUsage, clearAccountCache, clearLocalCache, putCached, readCached, refreshCached, warmCached } from "./local-cache";
 import { setCurrentWorkspace } from "./current-workspace";
 
 // a stand-in for the browser's localStorage (the test runs in node)
@@ -52,6 +52,15 @@ describe("local-cache", () => {
     expect(readCached("tinyacrobatics", "/api/clips")).toEqual(["old"]);
     await warmCached("/api/clips", async () => ["new"]);
     expect(readCached("tinyacrobatics", "/api/clips")).toEqual(["new"]);
+  });
+
+  it("shares a pending refresh with another caller without returning the saved snapshot", async () => {
+    const url = "/api/pack-catalog/updates?skills=1";
+    putCached("tinyacrobatics", url, ["old"]);
+    const request = warmCached(url, async () => ["fresh"]);
+    expect(await refreshCached(url, async () => ["duplicate"])).toEqual(["fresh"]);
+    await request;
+    expect(readCached("tinyacrobatics", url)).toEqual(["fresh"]);
   });
 
   it("Settings → General counts only this account's saved lists", () => {

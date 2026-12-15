@@ -1,34 +1,26 @@
-import type { InstalledPack } from "@contracts/packs";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CatalogEntry, UpdateRow } from "@contracts/pack-catalog";
+import type { CatalogEntry } from "@contracts/pack-catalog";
 import { useCachedLoad } from "@/lib/local-cache";
-import { browseCatalog, catalogUpdates, json, reconcileRemovals } from "@/lib/pack-catalog";
-import { useAuth, useMe } from "@/lib/auth";
+import { browseCatalog, catalogUpdates, json, OTHER_UPDATES, SKILL_UPDATES } from "@/lib/pack-catalog";
+import { useMe } from "@/lib/auth";
 import type { ServerPluginInfo } from "@/lib/plugin";
 import type { FolderPlugins } from "@/lib/folder-plugins";
 import { listInstalled } from "./packs-api";
 
-/** Community and Settings share a snapshot so an update replaces the controls and skill text together. */
-export function useInstalledPacks(active = true) {
+/** The installed list is local. Only Community needs catalog checks for packs without skills. */
+export function useInstalledPacks(active = true, includeOther = false) {
   const me = useMe();
-  const mine = useCachedLoad<{ updates: UpdateRow[]; installed: InstalledPack[] }>(
-    active ? "community/mine" : null,
-    async () => {
-      const updates = await catalogUpdates().catch(() => [] as UpdateRow[]);
-      if (me && !me.viewOnly && me === useAuth.getState().me) await reconcileRemovals(updates);
-      return { updates, installed: await listInstalled() };
-    },
-    { topic: ["packs", "pack-catalog"], own: true },
-  );
-  const refresh = mine.refresh;
-  useEffect(() => {
-    if (!active) return;
-    const published = () => void refresh().catch(() => {});
-    window.addEventListener("ct-skill-updates", published);
-    return () => window.removeEventListener("ct-skill-updates", published);
-  }, [active, refresh]);
-  return mine;
+  const writable = !!me && !me.viewOnly;
+  const live = { topic: ["packs", "pack-catalog"], own: true };
+  const mine = useCachedLoad(active ? "/api/packs" : null, listInstalled, live);
+  const skills = useCachedLoad(active ? SKILL_UPDATES : null, () => catalogUpdates(SKILL_UPDATES, writable), live);
+  const other = useCachedLoad(includeOther ? OTHER_UPDATES : null, () => catalogUpdates(OTHER_UPDATES, writable), live);
+  const installed = mine.data;
+  const updates = [...(skills.data ?? []), ...(other.data ?? [])].filter(u =>
+    installed?.some(p => p.id === u.id && p.version === u.installed && p.source !== "file"));
+  return { installed, updates, error: mine.error, refreshAfterWrite: mine.refreshAfterWrite };
 }
+
 /**
  * The catalog, the account's installed packs and the waiting updates, for the whole window: each is its saved copy at
  * once, read again when the window opens and when a pack is installed, updated or removed (here or in another window).
@@ -36,7 +28,7 @@ export function useInstalledPacks(active = true) {
 export function useCommunityData() {
   // Separately from the account's packs, so a server with the catalog off still lists what's installed.
   const catalog = useCachedLoad<CatalogEntry[]>("/api/pack-catalog/public", () => browseCatalog(), { own: true });
-  const mine = useInstalledPacks();
+  const mine = useInstalledPacks(true, true);
   // The server's plug-ins (api/lib/plugin.ts describeServerPlugins). Best effort: without it the web half still lists.
   const plugins = useCachedLoad<ServerPluginInfo[]>("/api/plugins", () =>
     fetch("/api/plugins")
@@ -65,15 +57,19 @@ export function useCommunityData() {
   const refreshCatalog = catalog.refresh;
   const refreshMine = mine.refreshAfterWrite;
   const reload = useCallback(
-    () => Promise.all([refreshCatalog().catch(() => {}), refreshMine().catch(() => {}), refreshFolder()]).then(() => undefined),
+    () => {
+      void refreshCatalog().catch(() => {});
+      void refreshFolder();
+      return refreshMine().catch(() => {});
+    },
     [refreshCatalog, refreshMine, refreshFolder],
   );
   return {
     catalog: catalog.data,
     catalogError: catalog.data ? null : catalog.error || null,
-    installed: mine.data?.installed ?? null,
-    updates: mine.data?.updates ?? [],
-    error: mine.data ? null : mine.error || null,
+    installed: mine.installed,
+    updates: mine.updates,
+    error: mine.installed ? null : mine.error || null,
     reload,
     serverPlugins: plugins.data ?? [],
     folderPlugins,

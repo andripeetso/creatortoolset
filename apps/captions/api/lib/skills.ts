@@ -482,7 +482,6 @@ export function addWorkspaceSkill(workspaceId: string, raw: { name?: unknown; wh
 
 /* ---- skills from Community packs and plug-ins ---- */
 
-const packSkillId = (packId: string, name: string) => `pack:${packId}:${skillNameKey(name)}`;
 const pluginSkillId = (pluginId: string, name: string) => `plugin:${pluginId}:${skillNameKey(name)}`;
 
 /**
@@ -501,7 +500,9 @@ export function sharedSkills(packs: InstalledPack[], switched: Record<string, bo
   for (const p of packs) {
     if (p.delisted || p.off.includes("*")) continue;
     const someProjects = !!p.projectIds?.length || !!p.projectId;
-    for (const s of p.skills ?? []) if (!(someProjects && everyProject(s.slot))) add(packSkillId(p.id, s.name), "community", p.name, s, true);
+    for (const s of p.skills ?? []) if (!(someProjects && everyProject(s.slot))) {
+      add(`pack:${p.id}:${s.localKey ?? skillNameKey(s.name)}`, "community", p.name, s, true);
+    }
   }
   for (const { plugin, skill } of pluginSkills()) add(pluginSkillId(plugin.id, skill.name), "plugin", plugin.name, skill, false);
   return out;
@@ -625,7 +626,7 @@ export async function skillText(username: string, ids: string[], projectId?: str
     const { listInstalled, packOn, runsWithoutTools } = await import("./packs");
     if (!runsWithoutTools(run.ai)) return skillText(username, ids, projectId);
     const packs = (await listInstalled(username)).filter((p) => packOn(p, projectId));
-    shared = sharedSkills(packs, await sharedSwitches(username)).filter((s) => ids.includes(s.id) && s.on);
+    shared = sharedSkills(packs, await sharedSwitches(username)).filter(s => s.place === "editor.script" && ids.includes(s.id) && s.on);
   }
   if (!picked.length && !shared.length) return "";
   const text = [

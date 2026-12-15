@@ -23,13 +23,14 @@ const entry: CatalogEntry = { ...pack, version: offer.latest, official: false, i
   contains: { instructions: [], skills: 1, frameworks: 0, captionStyles: 0, designSystems: 0 } };
 const refresh = vi.fn(async () => {});
 vi.mock("@/lib/local-cache", () => ({
-  useCachedLoad: (url: string) => ({
-    data: url === "community/mine" ? { installed: [pack], updates: [offer] } : {
+  refreshCached: (_key: string, load: () => Promise<unknown>) => load(),
+  useCachedLoad: (url: string | null) => ({
+    data: url === "/api/packs" ? [pack] : url?.includes("pack-catalog/updates") ? [offer] : url === "/api/skills" ? {
       skills: [], shared: [
         { id: "pack:openings:openings", name: "Openings", source: "community", from: pack.name, place: "editor.script" },
         { id: "plugin:other:openings", name: "Openings", source: "plugin", from: "Other", place: "editor.script" },
       ],
-    }, refreshAfterWrite: refresh, refresh,
+    } : null, refreshAfterWrite: refresh, refresh,
   }),
 }));
 const me = { username: "ada", role: "user" as const, cloud: false, off: [] };
@@ -49,6 +50,17 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("shows the empty search message only when no skill group has a match", async () => {
+  const search = (q: string) => act(async () => root.render(<MemoryRouter>
+    <SkillCatalog entries={[entry]} installed={[pack]} updates={[]} q={q} reload={refresh} />
+  </MemoryRouter>));
+  await search("Opening");
+  expect(host.textContent).toContain("Installed skills");
+  expect(host.textContent).not.toContain("No skills found");
+  await search("Unrelated");
+  expect(host.textContent).toContain("No skills found");
+});
+
 it("offers one-click updates in Settings for the Community download only, including Editor skills", async () => {
   const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ installed: pack, kept: 0 }));
   await act(async () => root.render(<SkillsView places={["editor.script"]} />));
@@ -56,9 +68,6 @@ it("offers one-click updates in Settings for the Community download only, includ
   expect(buttons).toHaveLength(1);
   expect(host.textContent).toContain("v1.0.0 → v1.1.0");
   expect(host.querySelectorAll('[aria-label="Automatic updates for Openings"]')).toHaveLength(1);
-  window.dispatchEvent(new Event("ct-skill-updates"));
-  expect(refresh).toHaveBeenCalledOnce();
-  refresh.mockClear();
   await act(async () => buttons[0].click());
   expect(fetch).toHaveBeenCalledWith("/api/pack-catalog/openings/update", expect.objectContaining({
     body: JSON.stringify({ from: "1.0.0", latest: "1.1.0", automatic: false }),
@@ -69,10 +78,11 @@ it("offers one-click updates in Settings for the Community download only, includ
 it("puts waiting downloads first in Community and applies a waiting version as soon as automatic updates are on", async () => {
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ installed: pack }));
   await act(async () => root.render(<MemoryRouter>
-    <SkillCatalog entries={[entry]} installed={[pack]} updates={[offer]} q="" reload={refresh} />
+    <SkillCatalog entries={[entry]} installed={[pack]} updates={[offer]} q="Opening" reload={refresh} />
   </MemoryRouter>));
   expect(host.querySelector("h2")?.textContent).toBe("Skill updates");
   expect(host.textContent).toContain("Update skill");
+  expect(host.textContent).not.toContain("No skills found");
   const toggle = host.querySelector<HTMLButtonElement>('[aria-label="Automatic updates for Openings"]')!;
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   await act(async () => toggle.click());
@@ -93,6 +103,21 @@ it("notifies once per version and silently installs opted-in downloads without o
   fetch.mockClear();
   await act(async () => { window.dispatchEvent(new Event("online")); });
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("shows manual notices before a slow automatic update and only then records them", async () => {
+  const automatic = { ...offer, id: "slow", skill: { ...offer.skill, autoUpdate: true } };
+  const key = "ct:skill-update:ada:openings";
+  const seen: (string | null)[] = [];
+  toast.mockImplementationOnce(() => { seen.push(localStorage.getItem(key)); });
+  let finish!: (response: Response) => void;
+  vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json([automatic, offer]))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<MemoryRouter><SkillUpdateNotices /></MemoryRouter>));
+  expect(seen).toEqual([null]);
+  expect(localStorage.getItem(key)).toBe(offer.latest);
+  await act(async () => { finish(Response.json({ installed: pack })); });
 });
 
 it("retries a failed automatic update on the next hourly check without asking for confirmation", async () => {

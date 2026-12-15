@@ -10,6 +10,15 @@ describe("usage suggestions for skill files without a description", () => {
     expect(suggestedSkillWhen("Hooks", "# Hooks\nUse this skill when cutting a reel.\nShow the result.")).toBe("Use this skill when cutting a reel.");
   });
 
+  it("ignores empty usage headings and avoids shortening away the entire subject", () => {
+    const fallback = "Use for requests about Audio.";
+    expect(suggestedSkillWhen("Audio", "## When to use it\n\n## How to edit")).toBe(fallback);
+    expect(suggestedSkillWhen("Audio", "## When to use it")).toBe(fallback);
+    const limit = "Use when " + "x".repeat(SKILL_LIMITS.when - "Use when ".length);
+    expect(suggestedSkillWhen("Audio", limit)).toBe(limit);
+    expect(suggestedSkillWhen("Audio", limit + ".")).toBe(fallback);
+  });
+
   it("uses the matching built-in line or a name-based suggestion without copying arbitrary instructions", () => {
     for (const skill of videoSkills) expect(suggestedSkillWhen(skill.name.toLowerCase(), "# Title\nDo this first.")).toBe(skill.when);
     expect(suggestedSkillWhen("Interview pacing", "Wait three seconds.")).toBe("Use for requests about Interview pacing.");

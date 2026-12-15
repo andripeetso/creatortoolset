@@ -10,6 +10,8 @@ export interface CatalogEntry {
   name: string;
   version: string;
   author: string;
+  /** Catalog account identifier, if supplied by the catalog. */
+  publisherId?: string;
   license: string;
   description: string;
   niche?: string;
@@ -41,7 +43,6 @@ export interface UpdateRow {
   installed: string;
   latest: string | null;
   delisted?: string;
-  needsDelisting?: boolean;
   /** Included for a download carrying skills, so checking in the background needs no pack text. */
   skill?: { name: string; slots: PackSkillSlot[]; autoUpdate: boolean };
 }

@@ -2,8 +2,9 @@ import { useEffect, useEffectEvent } from "react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { SLOT_TOOL } from "@contracts/packs";
-import { canChange, useMe } from "@/lib/auth";
-import { catalogUpdates, reconcileRemovals, updateCatalogPack } from "@/lib/pack-catalog";
+import { canChange, useAuth, useMe } from "@/lib/auth";
+import { refreshCached } from "@/lib/local-cache";
+import { catalogUpdates, SKILL_UPDATES, updateCatalogPack } from "@/lib/pack-catalog";
 
 const HOUR = 60 * 60 * 1000;
 
@@ -13,34 +14,41 @@ export function SkillUpdateNotices() {
   const username = me && !me.viewOnly ? me.username : null;
   const navigate = useNavigate();
   const check = useEffectEvent(async (account: string, signal: AbortSignal) => {
-    const rows = await catalogUpdates(true, signal);
-    if (signal.aborted) return;
-    await reconcileRemovals(rows);
-    const waiting: string[] = [];
+    const rows = await refreshCached(SKILL_UPDATES, () => {
+      const current = useAuth.getState().me;
+      if (current?.username !== account || current.viewOnly) throw new Error("Account changed");
+      return catalogUpdates(SKILL_UPDATES, true);
+    });
+    if (!rows || signal.aborted) return;
+    const waiting: { key: string; latest: string; name: string }[] = [];
+    const automatic: { id: string; installed: string; latest: string }[] = [];
     for (const { id, installed, latest, skill } of rows) {
-      if (signal.aborted) return;
       if (!latest || !skill || !skill.slots.every(slot => canChange(me, SLOT_TOOL[slot]))) continue;
       if (skill.autoUpdate) {
-        // A failed download leaves the installed version intact. Retry on the next check without prompting.
-        await updateCatalogPack(id, installed, latest, true).catch(() => {});
+        automatic.push({ id, installed, latest });
         continue;
       }
-      if (signal.aborted) return;
       const key = `ct:skill-update:${account}:${id}`;
       try {
         if (localStorage.getItem(key) === latest) continue;
-        localStorage.setItem(key, latest);
       } catch { /* The notice still works with local storage off. */ }
-      waiting.push(skill.name);
+      waiting.push({ key, latest, name: skill.name });
     }
-    if (!waiting.length || signal.aborted) return;
-    // A catalog publication has no local write to wake up an already open Settings or Community list.
-    window.dispatchEvent(new Event("ct-skill-updates"));
-    toast(waiting.length === 1 ? "Community skill update available" : `${waiting.length} Community updates available`, {
-      id: "community-skill-updates",
-      description: waiting.join(", "),
-      action: { label: "View updates", onClick: () => navigate("/community/skills") },
-    });
+    if (waiting.length) {
+      toast(waiting.length === 1 ? "Community skill update available" : `${waiting.length} Community updates available`, {
+        id: "community-skill-updates",
+        description: waiting.map(item => item.name).join(", "),
+        action: { label: "View updates", onClick: () => navigate("/community/skills") },
+      });
+      for (const { key, latest } of waiting) {
+        try { localStorage.setItem(key, latest); } catch { /* Storage is optional. */ }
+      }
+    }
+    for (const { id, installed, latest } of automatic) {
+      if (signal.aborted) return;
+      // Retry failed downloads on the next check without prompting.
+      await updateCatalogPack(id, installed, latest, true).catch(() => {});
+    }
   });
 
   useEffect(() => {

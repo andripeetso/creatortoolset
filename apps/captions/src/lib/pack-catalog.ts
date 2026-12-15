@@ -66,15 +66,12 @@ export async function setPackAutoUpdate(id: string, from: string, on: boolean): 
   return json(await fetch(`/api/pack-catalog/${encodeURIComponent(id)}/auto-update`, jsonInit({ from, on }, "PUT")));
 }
 
-/** The app checks only skill downloads in the background. Community also checks other kinds of packs. */
-export async function catalogUpdates(skillsOnly = false, signal?: AbortSignal): Promise<UpdateRow[]> {
-  return json(await fetch("/api/pack-catalog/updates" + (skillsOnly ? "?skills=1" : ""), { signal }));
-}
+export const SKILL_UPDATES = "/api/pack-catalog/updates?skills=1";
+export const OTHER_UPDATES = "/api/pack-catalog/updates?skills=0";
 
-export async function reconcileRemovals(rows: UpdateRow[]) {
-  await Promise.allSettled(rows.filter(r => r.needsDelisting).map(({ id, installed }) =>
-    fetch(`/api/pack-catalog/${encodeURIComponent(id)}/delist`, jsonInit({ from: installed })),
-  ));
+/** POST also reconciles removals in one trip. A read-only screen can only preview updates. */
+export async function catalogUpdates(url: typeof SKILL_UPDATES | typeof OTHER_UPDATES, writable: boolean): Promise<UpdateRow[]> {
+  return json(await fetch(url, { method: writable ? "POST" : "GET" }));
 }
 
 /** This server only reads the catalog: it answers 409 with `publishAt`, the catalog's site, where packs are sent. */
