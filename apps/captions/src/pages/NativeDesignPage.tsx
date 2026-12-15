@@ -7,11 +7,12 @@ import { useShareTheme } from "@/components/ShareTheme";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
 import { nativeScript, type NativeScript } from "@/lib/design/native-script";
+import { matchesFocus, type DesignFocus } from "@/lib/design/focus";
 import { everyLayer } from "@/lib/design/tree";
 import { getDesign, saveDesign } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { loadOwnFonts, ownFonts } from "@/lib/design/own-fonts";
-import { closeNativeDesigner, designerFonts, drawNativeDesignerVideos, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
+import { closeNativeDesigner, designerFonts, drawNativeDesignerVideos, focusNativeDesigner, hasNativeDesigner, nativeDesignerStatus, onNativeDesignerEvent, openNativeDesigner, reloadNativeDesigner, saveNativeDesigner, setNativeDesignerSystemTheme, setNativeDesignerViewport } from "@/lib/native-designer";
 import type { NativeViewport } from "@/lib/native-editor";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
 import { zipStored } from "@/lib/story-split";
@@ -57,7 +58,7 @@ const moving = (native: DesignNative | undefined, canRender: boolean) => native?
  * draws under the page. Anywhere else a design the Designer keeps shows as its frames' pictures, and one it never had
  * opens in `page`, the page's own designer.
  */
-export function DesignGate({ id, page, onDone }: { id: string; page: () => ReactNode; onDone?: () => void }) {
+export function DesignGate({ id, page, onDone, focus }: { id: string; page: () => ReactNode; onDone?: () => void; focus?: DesignFocus }) {
   const editable = canChange(useMe(), "design");
   const [design, setDesign] = useState<Design | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -96,15 +97,19 @@ export function DesignGate({ id, page, onDone }: { id: string; page: () => React
     );
   }
   if (onDone && !design.native && design.pages.some((p) => everyLayer(p.layers).some((l) => l.reference))) return page();
-  if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} canRender={canRender} onDone={onDone} onReload={setDesign} />;
-  return design.native ? <NativeFrames design={design} onDone={onDone} older={where === "older"} /> : page();
+  if (where === "native") return <NativeDesignPage key={design.updatedAt} design={design} canRender={canRender} focus={focus} onDone={onDone} onReload={setDesign} />;
+  return design.native ? <NativeFrames design={design} focus={focus} onDone={onDone} older={where === "older"} /> : page();
 }
 
 /** A design the Designer keeps, where there is no Designer (a plain browser, a phone): its frames as pictures. */
-function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () => void; older: boolean }) {
+function NativeFrames({ design, focus, onDone, older }: { design: Design; focus?: DesignFocus; onDone?: () => void; older: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const ready = !!design.native && framesReady(design.native);
   const frames = ready ? design.native!.frames : [];
+  const gallery = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (ready && focus) gallery.current?.querySelector("figure[data-focused]")?.scrollIntoView({ block: "center" });
+  }, [focus, ready]);
   return (
     <div className="flex min-h-screen flex-col">
       <AppBar tool="Designer" to="/design" trail={<span className="truncate px-2 py-1 text-sm text-zinc-500">{design.name}</span>}>
@@ -115,9 +120,9 @@ function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () =
         </Button>
       </AppBar>
       <p className="px-6 pt-4 text-sm text-zinc-500">{error ?? (older ? "Update the Mac app to edit this design or finish drawing its slides." : ready ? "This design is edited in the Designer of the Creator Toolset Mac app. Here are its frames as they were last saved." : "The latest slides are still being drawn. Open this design in the Mac app to finish the export.")}</p>
-      <div className="flex flex-wrap gap-6 p-6">
+      <div ref={gallery} className="flex flex-wrap gap-6 p-6">
         {frames.map((f, n) => (
-          <figure key={n} className="flex flex-col gap-2">
+          <figure key={n} data-focused={focus && matchesFocus(f.name, focus) ? "" : undefined} className="flex flex-col gap-2 rounded-md data-[focused]:ring-2 data-[focused]:ring-[var(--tint)] data-[focused]:ring-offset-4">
             {f.video
               ? <video src={videoUrl(design, n)} poster={frameUrl(design, n)} aria-label={f.name} width={f.w} height={f.h} controls loop muted playsInline preload="none" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />
               : <img src={frameUrl(design, n)} alt={f.name} width={f.w} height={f.h} loading="lazy" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />}
@@ -133,9 +138,10 @@ function NativeFrames({ design, onDone, older }: { design: Design; onDone?: () =
  * A design in the Mac app's Designer: the page is the bar over it, and leaves the rest of the window to the Designer.
  * A design made before the Designer had a document for it is rebuilt there from its frames the first time it opens.
  */
-function NativeDesignPage({ design: first, canRender, onDone, onReload }: {
+function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }: {
   design: Design;
   canRender: boolean;
+  focus?: DesignFocus;
   onDone?: () => void;
   onReload: (latest: Design) => void;
 }) {
@@ -348,6 +354,17 @@ function NativeDesignPage({ design: first, canRender, onDone, onReload }: {
   }, [first, retry, send, ready, script]);
 
   useSlotSync(slot, phase === "open", send);
+
+  useEffect(() => {
+    if (!focus || phase !== "open" || !first.native) return;
+    const ids = first.native.frames.flatMap((f) => f.id !== undefined && matchesFocus(f.name, focus) ? [f.id] : []);
+    if (!ids.length) return void toast("Those frames are no longer in the design.");
+    let current = true;
+    void focusNativeDesigner(scope.current, ids).then((result) => {
+      if (current && !result.ok) toast.error(result.error === "Invalid Designer request." ? "Update the Mac app to zoom to these frames." : result.error);
+    });
+    return () => { current = false; };
+  }, [first, focus, phase]);
 
   // A quick save protects the working copy first. Finish previews once editing goes quiet,
   // and retain any render error until a successful retry.

@@ -1,13 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Design } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
 import { downloadBlob } from "@/lib/download";
 import { ShareThemeProvider } from "@/components/ShareTheme";
 import { SHARE_THEME_KEY } from "@/lib/share-theme";
+import { ReplyText } from "@/components/ReplyText";
+import { ShownPictures } from "@/components/assistant/ShownPictures";
+import DesignRoute from "./DesignPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -114,6 +117,44 @@ afterEach(async () => {
 });
 
 describe("where a design opens", () => {
+  it("fits linked styles together and a preview's slide alone without reopening the design", async () => {
+    macApp(true);
+    const href = "/design/" + kept.id;
+    const frames = [1, 2].flatMap((slide) => [7, 8, 17].map((style) => ({
+      id: style * 10 + slide, name: `Style ${style} — Slide ${slide}`, w: 1080, h: 1350,
+    })));
+    served = { ...kept, native: { ...kept.native!, frames } };
+    const images = [7, 8].flatMap((style) => [1, 2].map((slide) => ({
+      id: style + "-" + slide, name: `Style ${style} · ${slide} of 2${slide === 2 ? " · Video preview" : ""}.png`,
+    })));
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root!.render(
+      <MemoryRouter initialEntries={[href]}>
+        <ShownPictures images={images} work={[{ id: "d", kind: "link", title: "Design", href, status: "done" }]} />
+        <ReplyText text={`Added [Styles 7 and 8](${href})`} />
+        <Routes><Route path="/design/:id" element={<DesignRoute />} /></Routes>
+      </MemoryRouter>,
+    ));
+    const click = async (selector: string) => act(async () => host!.querySelector<HTMLElement>(selector)!.click());
+    expect(host.querySelectorAll("figure img")).toHaveLength(1);
+    const both = 'a[href$="?styles=7,8"]';
+    await click(both);
+    await click(both);
+    await click('a[href$="?styles=8"]');
+    await click('[aria-label="Next slide"]');
+    expect(host.querySelector("figure img")?.getAttribute("src")).toBe("/api/assistant/images/8-2");
+    expect(host.querySelector("a[download]")?.getAttribute("download")).toBe(images[3]!.name);
+    await click("figure img");
+    await click('[aria-label="Previous slide"]');
+    expect(host.querySelector("figure img")?.getAttribute("src")).toBe("/api/assistant/images/8-1");
+    const opens = scoped.filter((a) => a.action.startsWith("open:"));
+    expect(opens).toHaveLength(1);
+    expect(scoped.filter((a) => a.action.startsWith("focus:"))).toEqual(
+      [[71, 81, 72, 82], [71, 81, 72, 82], [81, 82], [82]].map((ids) => ({ scope: opens[0]!.scope, action: "focus:" + JSON.stringify({ ids }) })),
+    );
+  });
+
   it("only the open Designer can change the app's appearance and the choice persists", async () => {
     macApp(true);
     served = kept;

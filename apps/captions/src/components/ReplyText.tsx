@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import { useInRouterContext, useNavigate } from "react-router";
 import remarkGfm from "remark-gfm";
 import { CopyButton } from "@/components/workshop/CopyButton";
+import { styleLink } from "@/lib/design/focus";
 import { cn } from "@/lib/utils";
 
 /** A path of this app ("/review/…"), not another site's address. */
@@ -23,7 +24,7 @@ function ReplyLink({ href, children }: { href?: string; children?: ReactNode }) 
     );
   }
   return inApp(href) && routed ? (
-    <AppLink href={href!} className={look}>
+    <AppLink href={typeof children === "string" ? styleLink(href!, children) : href!} className={look}>
       {children}
     </AppLink>
   ) : (

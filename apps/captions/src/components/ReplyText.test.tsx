@@ -5,6 +5,18 @@ import { linkParts, ReplyText } from "./ReplyText";
 
 const text = "Open [Tiny tumbles](/editor/e1/V1A_D1) or read [the guide](https://example.com/guide).";
 
+it("targets named styles only on design links without an existing destination within the design", () => {
+  const html = renderToStaticMarkup(
+    <MemoryRouter>
+      <ReplyText text="[Style 7](/design/d) [Style 8](/design/d?slide=4) [Styles 7 and 8](/review/r) [View all 8 slides](/design/d)" />
+    </MemoryRouter>,
+  );
+  expect(html).toContain('href="/design/d?styles=7"');
+  expect(html).toContain('href="/design/d?slide=4"');
+  expect(html).toContain('href="/review/r"');
+  expect(html).toContain('href="/design/d"');
+});
+
 it("a link to a page of this app opens here, and a link to another site opens in a new tab", () => {
   const html = renderToStaticMarkup(
     <MemoryRouter>

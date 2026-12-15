@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ArrowRight, Brush, Circle, Download, Frame, Hand, ImagePlus, MousePointer2, PenTool, Redo2, Square, Star, Triangle, Type, Undo2, X } from "lucide-react";
 import { DESIGN_BOOLEANS, DESIGN_LIMITS, type Design, type DesignBoolean, type DesignStyles, type DesignPage as Page, type GroupLayer, type Layer, type Nb3UpscaleSize, type PictureGenerateAnswer, type SplitAnswer, type TextLayer } from "@contracts/design";
@@ -12,6 +12,7 @@ import { FramePresets } from "@/components/design/FramePresets";
 import { Inspector, type ExportAs } from "@/components/design/Inspector";
 import { PictureStudioDialog, type PictureStudioMode } from "@/components/design/PictureStudioDialog";
 import { usePageNeeds } from "@/lib/chat-mode";
+import { designFocus, matchesFocus, type DesignFocus } from "@/lib/design/focus";
 import { canChange, useMe } from "@/lib/auth";
 import { LayersPanel } from "@/components/design/LayersPanel";
 import { Stage, type Tool } from "@/components/design/Stage";
@@ -112,8 +113,11 @@ const NO_STYLES: DesignStyles = {};
 /** One designer a design: another design's address starts it afresh (what is picked, the view, the steps to undo). */
 export default function DesignRoute() {
   const { id = "" } = useParams();
+  const location = useLocation();
+  // Clicking the same link again should bring the frames back after a pan.
+  const focus = useMemo(() => designFocus(location.search), [location]);
   // in the Mac app the design opens in its own Designer; this page's designer is for everywhere else (NativeDesignPage.tsx)
-  return <DesignGate key={id} id={id} page={() => <DesignPage id={id} />} />;
+  return <DesignGate key={id} id={id} focus={focus} page={() => <DesignPage id={id} focus={focus} />} />;
 }
 
 /**
@@ -158,7 +162,7 @@ function DesignSide({ name, narrow, open, onOpenChange, children }: {
   );
 }
 
-function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
+function DesignPage({ id, focus, onDone }: { id: string; focus?: DesignFocus; onDone?: () => void }) {
   // the layers, the canvas and what is picked side by side: beside the chats (chat mode) the page asks for that much
   usePageNeeds(920);
   const narrow = usePhoneClipLayout();
@@ -583,6 +587,15 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     setShaping((s) => (s && ids.length === 1 && ids[0] === s.id ? s : null));
     setError(null);
   }, []);
+  const focused = useRef<DesignFocus | undefined>(undefined);
+  useEffect(() => {
+    if (!focus || focused.current === focus || !room || !frames.length) return;
+    focused.current = focus;
+    const indices = pages.flatMap((p, i) => !p.loose && matchesFocus(p.name, focus) ? [i] : []);
+    if (!indices.length) return;
+    pick(indices[0]!, [], true, indices.slice(1).map((i) => pages[i]!.id));
+    view.glide(fitView(boundsOf(indices.map((i) => frames[i]!)), room, FIT_PAD));
+  }, [focus, room, frames, pages, pick, view]);
   // the words being typed taken away (by the assistant, another window, ⌘Z): the typing ends, so its keys are the canvas's again
   useEffect(() => {
     if (editing && !base?.layers.some((l) => l.id === editing)) setEditing(null);

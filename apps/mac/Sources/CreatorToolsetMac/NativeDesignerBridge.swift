@@ -21,6 +21,7 @@ enum NativeDesignerAsk {
     /// `fonts`: the font files the design may be set in (the app's own and the person's), by their address on the server.
     case open(designId: String, rect: EditorViewport, script: DesignerScript?, fonts: [String])
     case viewport(EditorViewport)
+    case focus([Int])
     /// `frames`: each frame is also drawn and sent as a picture (slower: when the page leaves, and before an export).
     /// `over`: also over a document saved on the server by someone else since this one was opened ("Keep mine").
     case save(frames: Bool, over: Bool)
@@ -89,6 +90,8 @@ func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
         return (try? JSONSerialization.jsonObject(with: Data(ask.dropFirst(prefix.count).utf8))) as? [String: Any]
     }
     if let body = json("native-designer:viewport:") { return EditorViewport(body).map(NativeDesignerAsk.viewport) }
+    if let body = json("native-designer:focus:"), let ids = body["ids"] as? [Int],
+       !ids.isEmpty, ids.allSatisfy({ $0 > 0 }) { return .focus(ids) }
     if let body = json("native-designer:open:") {
         guard let id = body["designId"] as? String, isValidDesignID(id),
               let rect = (body["rect"] as? [String: Any]).flatMap(EditorViewport.init) else { return nil }
@@ -287,6 +290,22 @@ final class NativeDesignerBridge {
         }
         guard scope == activeScope else { return invalid }
         switch ask {
+        case .focus(let ids):
+            guard scope != nil, let doc = activeDoc else { return invalid }
+            do {
+                // A link may point back to the design while a different tab is in front.
+                guard let docs = try await run("doc.list") as? [[String: Any]],
+                      let tab = Self.entry(of: doc, in: docs), let index = tab["index"] as? Int else { return invalid }
+                if tab["active"] as? Bool != true { _ = try await run("doc.switch", ["index": index]) }
+                let picked = try await onDesign("select.set", ["ids": ids]) as? [String: Any]
+                guard let selection = picked?["selection"] as? [Int], !selection.isEmpty else {
+                    return ["ok": false, "error": "Those frames are no longer in the design."]
+                }
+                _ = try await onDesign("view.zoomSelection")
+                return ["ok": true]
+            } catch {
+                return ["ok": false, "error": "Could not show those frames in the Designer."]
+            }
         case .save(let frames, let over):
             guard over else { return await saveNow(frames: frames) }
             guard let expected, expected > 0 else { return ["ok": false, "changed": true, "error": "Check the other version first."] }

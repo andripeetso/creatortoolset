@@ -153,6 +153,39 @@ final class NativeDesignerBridgeTests: XCTestCase {
     }
 
     @MainActor
+    func testFocusingFramesSelectsOnlyThoseFramesAndFitsThemInTheOpenDesign() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, _, bridge, stop) = try windowlessDesigner(in: root)
+        defer { stop() }
+        let fake = FakeSite()
+        fake.answer = { _ in (200, #"{"id":"\#(self.design)","name":"Slides","updatedAt":1}"#) }
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        func ask(_ action: String, scope: String = "current") async throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        let opened = try await ask(#"""
+        open:{"designId":"\#(design)","rect":\#(rect),"script":{"pictures":[],"steps":[
+            {"command":"node.create","params":{"type":"frame","name":"Other","x":0,"y":0,"width":120,"height":160}},
+            {"command":"node.create","params":{"type":"frame","name":"Style 7","x":3000,"y":0,"width":120,"height":160}},
+            {"command":"node.create","params":{"type":"frame","name":"Style 8","x":3000,"y":200,"width":120,"height":160}}
+        ]}}
+        """#)
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        let before = try await bridge.rpc("engine.execute", ["command": "view.get"]) as? [String: Any]
+        let focused = try await ask(#"focus:{"ids":[3,4]}"#)
+        XCTAssertEqual(focused["ok"] as? Bool, true, "\(focused)")
+        let stale = try await ask(#"focus:{"ids":[2]}"#, scope: "previous")
+        XCTAssertEqual(stale["ok"] as? Bool, false)
+        let info = try await bridge.rpc("document.inspect", ["depth": 0]) as? [String: Any]
+        XCTAssertEqual(info?["selection"] as? [Int], [3, 4])
+        let after = try await bridge.rpc("engine.execute", ["command": "view.get"]) as? [String: Any]
+        XCTAssertGreaterThan(try XCTUnwrap(after?["zoom"] as? Double), try XCTUnwrap(before?["zoom"] as? Double))
+        XCTAssertEqual(try XCTUnwrap(after?["cx"] as? Double), 3060, accuracy: 1)
+    }
+
+    @MainActor
     func testEngineSavesTheDocumentAndExportsInTheServersSlideOrder() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

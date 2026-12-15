@@ -73,6 +73,8 @@ export const openNativeDesigner = (scope: string, opts: { designId: string; rect
 
 export const setNativeDesignerViewport = (scope: string, viewport: NativeViewport) => scoped(scope, "viewport:" + JSON.stringify(viewport));
 
+export const focusNativeDesigner = (scope: string, ids: number[]) => scoped(scope, "focus:" + JSON.stringify({ ids }));
+
 export const setNativeDesignerSystemTheme = (scope: string, system: boolean) => scoped(scope, system ? "theme-system" : "theme-fixed");
 
 export const saveNativeDesigner = (scope: string, frames: boolean | "over" | "original", expected?: number) =>
