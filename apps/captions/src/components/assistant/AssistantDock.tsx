@@ -368,7 +368,7 @@ export function AssistantDock() {
   const currentKey = activeDraft ? `draft:${activeDraft.id}` : view?.id;
   // The newest message in view (useFollowEnd). After the chat-mode layout above, which gives the list its width, and so
   // its height
-  const { follow, away, toEnd } = useFollowEnd(() => bottom.current?.parentElement, collapsed && !chatMode ? null : `${chatMode} ${currentKey}`, [view?.messages.length, last?.text, last?.steps?.length, view?.pending]);
+  const { follow, away, toEnd } = useFollowEnd(() => bottom.current?.parentElement, collapsed && !chatMode ? null : `${chatMode} ${currentKey}`, [view?.messages.length, last?.text, last?.steps?.length, last?.progress?.result, view?.pending]);
   // the list folded away opens over the chat from its button, until a chat is picked
   const [listOpen, setListOpen] = useState(false);
   // a finished edit whose draft card is in the chat shows as that one card
@@ -1992,7 +1992,7 @@ export function Message({
   const steps = m.steps ?? [];
   const working = m.status === "thinking";
   const clock = (
-    <p className={cn("w-fit text-xs text-muted-foreground tabular-nums", !steps.length && !m.text && "ct-shimmer")}>
+    <p className={cn("w-fit text-xs text-muted-foreground tabular-nums", m.text && "mt-2", !steps.length && !m.text && "ct-shimmer")}>
       Working for <WorkingFor since={m.started ?? m.at} changed={m.progress?.changed ?? (!m.text ? m.started ?? m.at : undefined)} />
       {!!m.progress?.count && <> · Step {m.progress.count}</>}
     </p>
@@ -2067,11 +2067,17 @@ export function Message({
         {again}
       </div>
     );
+  // Live progress follows the latest text. Keep the step list open when it moves above the finished answer.
+  const progress = (
+    <Fragment key="progress">
+      {working && clock}
+      <Steps steps={steps.map((label) => ({ label }))} working={working} took={m.took} />
+      {outcome}
+    </Fragment>
+  );
   return (
     <div className={cn("group/msg max-w-[94%] leading-relaxed", enter, "motion-safe:slide-in-from-bottom-1")}>
-      {working && clock}
-      <Steps steps={steps.map((label) => ({ label }))} working={working && !!steps.length} took={m.took} />
-      {outcome}
+      {!working && progress}
       <WorkCards work={m.work} hidden={served} />
       <VideoCards media={m.media} />
       <ShownPictures images={m.images} />
@@ -2115,6 +2121,7 @@ export function Message({
         </>
       )}
       <ActionCard action={m.action} />
+      {working && progress}
       {m.text.endsWith("*Stopped.*") && !!steps.length && !m.work?.length && (
         <p className="mt-1 text-xs text-muted-foreground">The reply stopped. Work started separately may still be running.</p>
       )}

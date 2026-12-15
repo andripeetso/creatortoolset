@@ -266,7 +266,7 @@ export function duration(ms: number) {
   return parts.flatMap((n, i) => (n ? [`${n}${"hms"[i]}`] : [])).join(" ");
 }
 
-/** How long it has been working, ticking: "1m 3s" at the top of a reply, `compact` "57s", "4m", "1h 5m" in Earlier chats. */
+/** How long it has been working, ticking: "1m 3s" under a reply, `compact` "57s", "4m", "1h 5m" in Earlier chats. */
 export function WorkingFor({ since, compact = false, changed }: { since: number; compact?: boolean; changed?: number }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
