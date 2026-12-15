@@ -188,11 +188,13 @@ export const editorTools: ToolModule = {
     },
     {
       name: "voice_list",
-      description: "List voices from the user's ElevenLabs account (with audio preview URLs and ElevenLabs links), or search the ElevenLabs Voice Library by keyword, accent, or gender. Free read-only lookup; never picks a voice automatically.",
+      description: "List voices from the user's ElevenLabs account (with audio preview URLs and ElevenLabs links), or search the ElevenLabs Voice Library by keyword, language, accent, or gender. Repeat the filters with page set to next_page for more results. Free read-only lookup; never picks a voice automatically.",
       inputSchema: {
         type: "object",
         properties: {
-          search: { type: "string", description: "Optional keyword search in ElevenLabs' shared Voice Library (omit to list the account's saved voices)." },
+          search: { type: "string", description: "Keyword for the shared Voice Library. Call with no arguments to list saved voices." },
+          language: { type: "string", description: "Language code for the shared library, e.g. es or en. Omit for all languages." },
+          page: { type: "integer", minimum: 0, description: "Shared library page, starting at 0. Page 0 alone browses all voices." },
           accent: { type: "string", description: "Optional accent filter in ElevenLabs' shared Voice Library (e.g. british, australian, irish, polish, swedish)." },
           gender: { type: "string", enum: ["male", "female"], description: "Optional gender filter when searching ElevenLabs' shared Voice Library." },
         },
@@ -480,14 +482,19 @@ export const editorTools: ToolModule = {
     },
     voice_list: async (a, ctx) => {
       const q = new URLSearchParams();
-      for (const k of ["search", "accent", "gender"] as const) {
+      for (const k of ["search", "accent", "gender", "language"] as const) {
         if (typeof a[k] === "string" && a[k].trim()) q.set(k, a[k].trim());
+      }
+      if (a.page !== undefined) {
+        if (typeof a.page !== "number" || !Number.isSafeInteger(a.page) || a.page < 0) throw new ToolError("Give a whole page number starting at 0.");
+        q.set("page", String(a.page));
       }
       const v = await ctx.json(`/api/editor/voice${q.size ? `?${q}` : ""}`);
       return {
         voices: v.voices,
         last: v.last ?? null,
         library_url: v.libraryUrl,
+        ...(v.nextPage !== undefined ? { next_page: v.nextPage } : {}),
         ...(v.notice ? { notice: v.notice } : {}),
         next: "Present the voice options with their preview audio and ElevenLabs links so the user can pick one before calling voice_make.",
       };

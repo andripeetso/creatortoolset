@@ -747,6 +747,8 @@ export interface VoicesView {
   voices: Voice[];
   last: string | null;
   libraryUrl?: string;
+  /** Next zero-based Voice Library page, absent on the last page. */
+  nextPage?: number;
 }
 
 /** `voice`: a voice's id or name; left out, the one used last. `name`: the recording's title in the library. */

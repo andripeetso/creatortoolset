@@ -40,6 +40,7 @@ const read = async <T = { error: string }>(r: Response | Promise<Response>): Pro
 /** ElevenLabs as the docs describe it: the voice list (v2) and text to speech (v1, audio bytes back). Every call is kept. */
 const calls: { url: string; key: string; body?: unknown }[] = [];
 let speech: () => Response = () => new Response(new Uint8Array([0x49, 0x44, 0x33, calls.length]), { headers: { "content-type": "audio/mpeg" } });
+let lookupStatus = 200;
 const elevenLabs = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
   const url = String(input);
   if (!url.startsWith("https://api.elevenlabs.io/")) throw new Error(`unexpected fetch ${url}`);
@@ -55,12 +56,14 @@ const elevenLabs = vi.fn(async (input: string | URL | Request, init?: RequestIni
   }
   if (url.includes("/v1/shared-voices")) {
     return Response.json({
+      has_more: new URL(url).searchParams.get("page") === "0",
       voices: [
         { voice_id: "vTXE4HycltDRUu5VX8bb", public_owner_id: "owner_mateo", name: "Mateo", preview_url: "https://example.com/mateo.mp3", accent: "polish" },
       ],
     });
   }
   if (url.includes("/v1/voices/vTXE4HycltDRUu5VX8bb")) {
+    if (lookupStatus !== 200) return Response.json({ detail: { message: "refused" } }, { status: lookupStatus });
     return Response.json({ voice_id: "vTXE4HycltDRUu5VX8bb", name: "Mateo", category: "professional", labels: { accent: "polish" } });
   }
   if (url.includes("/v1/voices/")) {
@@ -81,6 +84,7 @@ beforeAll(async () => {
   vi.stubGlobal("fetch", elevenLabs);
 });
 afterEach(() => {
+  lookupStatus = 200;
   calls.length = 0;
   speech = () => new Response(new Uint8Array([0x49, 0x44, 0x33, Math.floor(Math.random() * 255), Math.floor(Math.random() * 255)]), { headers: { "content-type": "audio/mpeg" } });
 });
@@ -151,6 +155,18 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(long.status).toBe(400);
     expect(long.body.error).toMatch(/^The text is 5,001 characters, and one voice recording takes up to 5,000/);
     expect(calls).toEqual([]);
+  });
+
+  it.each([
+    [401, "refused the key"],
+    [403, "refused the key"],
+    [429, "ElevenLabs is busy"],
+    [404, "No voice called"],
+  ] as const)("reports a voice lookup failure (%i) before recording", async (status, message) => {
+    lookupStatus = status;
+    const result = await read(call("jordan", "POST", "/api/editor/voice", { text: "Try this", voice: "vTXE4HycltDRUu5VX8bb" }));
+    expect(result.body.error).toContain(message);
+    expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
   });
 
   it("says in words when ElevenLabs refuses the key, is out of credits, or is busy", async () => {
@@ -329,9 +345,17 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     const shared = await tool("voice_list", { accent: "polish", gender: "male" });
     expect(shared.error).toBe(false);
     expect(shared.value).toMatchObject({
+      next_page: 1,
       voices: [{ id: "vTXE4HycltDRUu5VX8bb", name: "Mateo", accent: "polish", preview: "https://example.com/mateo.mp3", link: "https://elevenlabs.io/app/voice-lab/share/owner_mateo/vTXE4HycltDRUu5VX8bb" }],
     });
     expect(calls.some((c) => c.url.includes("/v1/shared-voices?") && c.url.includes("accent=polish") && c.url.includes("gender=male"))).toBe(true);
+    expect(calls.at(-1)!.url).not.toContain("language=");
+    const second = await tool("voice_list", { language: "es", page: 1 });
+    expect(second.error).toBe(false);
+    expect(second.value).not.toHaveProperty("next_page");
+    expect(Object.fromEntries(new URL(calls.at(-1)!.url).searchParams)).toMatchObject({ language: "es", page: "1" });
+    expect((await tool("voice_list", { page: 0 })).value).toHaveProperty("next_page", 1);
+    expect((await tool("voice_list", { page: -1 })).error).toBe(true);
     expect(await tool("voice_make")).toMatchObject({ error: true, text: "Give text: what the voice says." });
     expect(await tool("voice_make", { text: "Roll the mat out." })).toMatchObject({ error: true, text: "Which voice? Give voice: Jordan (your own), Sam." });
     expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
@@ -355,6 +379,17 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(fromLibrary.error).toBe(false);
     expect(fromLibrary.value).toMatchObject({ voice: "Mateo", voice_id: "vTXE4HycltDRUu5VX8bb" });
     expect(calls.find((c) => c.url.includes("text-to-speech"))).toMatchObject({ url: "https://api.elevenlabs.io/v1/text-to-speech/vTXE4HycltDRUu5VX8bb" });
+    const repeat = await tool("voice_make", { text: "One more line." });
+    expect(repeat.value).toMatchObject({ voice: "Mateo", voice_id: "vTXE4HycltDRUu5VX8bb" });
+    const picker = await read<VoicesView>(call("robin", "GET", "/api/editor/voice"));
+    expect(picker.body.last).toBe("vTXE4HycltDRUu5VX8bb");
+    expect(picker.body.voices).toContainEqual(expect.objectContaining({ id: picker.body.last, name: "Mateo" }));
+    lookupStatus = 429;
+    const unavailable = await read<VoicesView>(call("robin", "GET", "/api/editor/voice"));
+    expect(unavailable.body.notice).toContain("ElevenLabs is busy");
+    expect(unavailable.body.voices.map((v) => v.id)).toEqual(["v_mine", "v_stock", picker.body.last]);
+    lookupStatus = 404;
+    expect((await read<VoicesView>(call("robin", "GET", "/api/editor/voice"))).body.last).toBeNull();
     // the take it answered is what editor_create takes as the only source
     const edit = await tool("editor_create", { sources: [made.value!.version_id], script: "Roll the mat out.", start: false });
     expect(edit.error).toBe(false);
