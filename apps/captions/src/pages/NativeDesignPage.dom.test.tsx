@@ -228,6 +228,49 @@ describe("where a design opens", () => {
     );
   });
 
+  it("focuses a newly added style slide or version link after a live refresh without re-zooming on later saves", async () => {
+    macApp(true);
+    const href = "/design/" + kept.id;
+    served = { ...kept, native: { ...kept.native!, at: 1700, frames: [{ id: 10, name: "Style 1 — Slide 1", w: 1080, h: 1350 }] } };
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root!.render(
+      <MemoryRouter initialEntries={[href]}>
+        <ReplyText text={`Updated [version 11](${href}) and rewrote [Style 11, slide 10](${href}), [Style 11 (slide 8)](${href}), and [Version 12, slide 3](${href}).`} />
+        <Routes><Route path="/design/:id" element={<DesignRoute />} /></Routes>
+      </MemoryRouter>,
+    ));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    served = {
+      ...kept,
+      native: {
+        ...kept.native!,
+        at: 2000,
+        frames: [
+          { id: 10, name: "Style 1 — Slide 1", w: 1080, h: 1350 },
+          { id: 118, name: "Style 11 (Slide 8)", w: 1080, h: 1350 },
+          { id: 110, name: "Style 11 — Slide 10", w: 1080, h: 1350 },
+          { id: 123, name: "Slide 3", section: { id: 120, name: "Version 12" }, w: 1080, h: 1350 },
+        ],
+      },
+    };
+    await act(async () => designsChanged());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    const click = async (selector: string) => act(async () => host!.querySelector<HTMLElement>(selector)!.click());
+    await click('a[href$="?styles=11&slide=10"]');
+    await click('a[href$="?styles=11&slide=8"]');
+    await click('a[href$="?styles=11"]');
+    await click('a[href$="?styles=12&slide=3"]');
+    served = { ...served, native: { ...served.native!, at: 2100 } };
+    await act(async () => designsChanged());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    const opens = scoped.filter((a) => a.action.startsWith("open:"));
+    expect(opens).toHaveLength(1);
+    expect(scoped.filter((a) => a.action.startsWith("focus:"))).toEqual(
+      [[110], [118], [118, 110], [123]].map((ids) => ({ scope: opens[0]!.scope, action: "focus:" + JSON.stringify({ ids }) })),
+    );
+  });
+
   it("only the open Designer can change the app's appearance and the choice persists", async () => {
     macApp(true);
     served = kept;

@@ -5,16 +5,41 @@ import { linkParts, ReplyText } from "./ReplyText";
 
 const text = "Open [Tiny tumbles](/editor/e1/V1A_D1) or read [the guide](https://example.com/guide).";
 
-it("targets named styles only on design links without an existing destination within the design", () => {
+it("targets named styles, versions, and slides only on design links without an existing destination within the design", () => {
   const html = renderToStaticMarkup(
     <MemoryRouter>
-      <ReplyText text="[Style 7](/design/d) [Style 8](/design/d?slide=4) [Styles 7 and 8](/review/r) [View all 8 slides](/design/d)" />
+      <ReplyText text="[Style 7](/design/d) [Style 11, slide 10](/design/d) [Style 11 — Slide 8](/design/d) [Style 11 (slide 2)](/design/d) [Slide 6 of Style 11](/design/d) [version 11](/design/d) [Slide 5](/design/d) [**Style 11, slide 9**](/design/d) [Style 8](/design/d?slide=4) [Styles 7 and 8](/review/r) [View all 8 slides](/design/d)" />
     </MemoryRouter>,
   );
   expect(html).toContain('href="/design/d?styles=7"');
+  expect(html).toContain('href="/design/d?styles=11&amp;slide=10"');
+  expect(html).toContain('href="/design/d?styles=11&amp;slide=8"');
+  expect(html).toContain('href="/design/d?styles=11&amp;slide=2"');
+  expect(html).toContain('href="/design/d?styles=11&amp;slide=6"');
+  expect(html).toContain('href="/design/d?styles=11"');
+  expect(html).toContain('href="/design/d?slide=5"');
+  expect(html).toContain('href="/design/d?styles=11&amp;slide=9"');
   expect(html).toContain('href="/design/d?slide=4"');
   expect(html).toContain('href="/review/r"');
   expect(html).toContain('href="/design/d"');
+});
+
+it("treats safe same-origin URLs as in-app links and rejects protocol-relative paths and other origins", () => {
+  const prev = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = { location: { origin: "https://app.example.com" } };
+  try {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ReplyText text="[Style 11, slide 10](https://app.example.com/design/d) [Sneaky](https://app.example.com//evil.com/x) [Outside](https://other.example.com/design/d)" />
+      </MemoryRouter>,
+    );
+    expect(html).toMatch(/<a href="\/design\/d\?styles=11&amp;slide=10" class="[^"]*">Style 11, slide 10<\/a>/);
+    expect(html).toMatch(/<a href="https:\/\/app\.example\.com\/\/evil\.com\/x" target="_blank" rel="noreferrer"/);
+    expect(html).toMatch(/<a href="https:\/\/other\.example\.com\/design\/d" target="_blank" rel="noreferrer"/);
+  } finally {
+    if (prev === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prev;
+  }
 });
 
 it("a link to a page of this app opens here, and a link to another site opens in a new tab", () => {

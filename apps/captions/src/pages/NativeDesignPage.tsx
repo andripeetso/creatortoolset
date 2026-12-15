@@ -144,7 +144,7 @@ function NativeFrames({ design, focus, onDone, older }: { design: Design; focus?
       <p className="px-6 pt-4 text-sm text-zinc-500">{error ?? (older ? "Update the Mac app to edit this design or finish drawing its slides." : ready ? "This design is edited in the Designer of the Creator Toolset Mac app. Here are its frames as they were last saved." : "The latest slides are still being drawn. Open this design in the Mac app to finish the export.")}</p>
       <div ref={gallery} className="flex flex-wrap gap-6 p-6">
         {frames.map((f, n) => (
-          <figure key={n} data-focused={focus && matchesFocus(f.name, focus, f.id) ? "" : undefined} className="flex flex-col gap-2 rounded-md data-[focused]:ring-2 data-[focused]:ring-[var(--tint)] data-[focused]:ring-offset-4">
+          <figure key={n} data-focused={focus && matchesFocus(f.name, focus, f.id, f.section?.name) ? "" : undefined} className="flex flex-col gap-2 rounded-md data-[focused]:ring-2 data-[focused]:ring-[var(--tint)] data-[focused]:ring-offset-4">
             {f.video
               ? <video src={videoUrl(design, n)} poster={frameUrl(design, n)} aria-label={f.name} width={f.w} height={f.h} controls loop muted playsInline preload="none" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />
               : <img src={frameUrl(design, n)} alt={f.name} width={f.w} height={f.h} loading="lazy" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />}
@@ -409,16 +409,19 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
     });
   }, [first.id, phase, save, selectionExport]);
 
+  const focused = useRef<DesignFocus | undefined>(undefined);
   useEffect(() => {
-    if (!focus || phase !== "open" || !first.native) return;
-    const ids = first.native.frames.flatMap((f) => f.id !== undefined && matchesFocus(f.name, focus, f.id) ? [f.id] : []);
+    const frames = design.native?.frames;
+    if (!focus || phase !== "open" || focused.current === focus || !frames) return;
+    focused.current = focus;
+    const ids = frames.flatMap((f) => f.id !== undefined && matchesFocus(f.name, focus, f.id, f.section?.name) ? [f.id] : []);
     if (!ids.length) return void toast("Those frames are no longer in the design.");
     let current = true;
     void focusNativeDesigner(scope.current, ids).then((result) => {
       if (current && !result.ok) toast.error(result.error === "Invalid Designer request." ? "Update the Mac app to zoom to these frames." : result.error);
     });
     return () => { current = false; };
-  }, [first, focus, phase]);
+  }, [design.native?.frames, focus, phase]);
 
   // A quick save protects the working copy first. Finish previews once editing goes quiet,
   // and retain any render error until a successful retry.

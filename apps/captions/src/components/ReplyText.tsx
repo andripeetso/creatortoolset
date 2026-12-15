@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { isValidElement, useRef, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { useInRouterContext, useNavigate } from "react-router";
 import remarkGfm from "remark-gfm";
@@ -9,6 +9,24 @@ import { cn } from "@/lib/utils";
 /** A path of this app ("/review/…"), not another site's address. */
 const inApp = (href?: string) => !!href && /^\/(?!\/)/.test(href);
 
+function inAppPath(href?: string): string | null {
+  if (!href) return null;
+  if (inApp(href)) return href;
+  if (typeof window === "undefined") return null;
+  try {
+    const url = new URL(href);
+    return url.origin !== "null" && url.origin === window.location.origin && inApp(url.pathname) ? url.pathname + url.search + url.hash : null;
+  } catch {
+    return null;
+  }
+}
+
+function plainText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(plainText).join("");
+  return isValidElement<{ children?: ReactNode }>(node) ? plainText(node.props.children) : "";
+}
+
 /** A file this server hands out ("/api/exports/…/file"): it is saved, not a page to move to. */
 const isFile = (href?: string) => !!href && href.startsWith("/api/");
 
@@ -16,15 +34,16 @@ const isFile = (href?: string) => !!href && href.startsWith("/api/");
 function ReplyLink({ href, children }: { href?: string; children?: ReactNode }) {
   const look = "select-text text-violet-300 underline decoration-violet-500/40 underline-offset-2 hover:text-violet-200";
   const routed = useInRouterContext();
-  if (isFile(href)) {
+  const path = inAppPath(href);
+  if (isFile(path ?? undefined)) {
     return (
-      <a href={href} download className={look}>
+      <a href={path!} download className={look}>
         {children}
       </a>
     );
   }
-  return inApp(href) && routed ? (
-    <AppLink href={typeof children === "string" ? styleLink(href!, children) : href!} className={look}>
+  return path && routed ? (
+    <AppLink href={styleLink(path, plainText(children))} className={look}>
       {children}
     </AppLink>
   ) : (
