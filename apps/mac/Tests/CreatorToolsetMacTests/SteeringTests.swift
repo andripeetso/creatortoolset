@@ -5,7 +5,7 @@ import XCTest
 final class SteeringTests: XCTestCase {
     // Send an instruction while the worker is running. Replay the poll once to
     // simulate a dropped acknowledgement and verify there's only one write.
-    private func channel(_ ack: XCTestExpectation, duplicate: Bool = false) -> LiveInput {
+    private func channel(_ ack: XCTestExpectation, duplicate: Bool = false, accepted: Bool = true) -> LiveInput {
         var count = 0
         return LiveInput { body in
             if body.isEmpty {
@@ -14,7 +14,7 @@ final class SteeringTests: XCTestCase {
                 return ["id": "message", "text": "Use the shorter version"]
             }
             XCTAssertEqual(body["id"] as? String, "message")
-            XCTAssertEqual(body["accepted"] as? Bool, true)
+            XCTAssertEqual(body["accepted"] as? Bool, accepted)
             ack.fulfill()
             return [:]
         }
@@ -133,6 +133,8 @@ final class SteeringTests: XCTestCase {
             reply(get(), dict(agentInfo=dict(version="1.5.0")))
             reply(get(), dict(sessionId="same"))
             prompt = get()
+            if sys.argv[1] == "grok":
+                event("session/update",sessionId="same",update=dict(sessionUpdate="user_message_chunk",content=dict(type="text",text="Write")))
             steer = get()
             assert prompt["params"]["sessionId"] == steer["params"]["sessionId"] == "same"
             if sys.argv[1] == "grok":
@@ -164,13 +166,127 @@ final class SteeringTests: XCTestCase {
         XCTAssertThrowsError(try agent.prompt("Write", driver: "gemini")) { XCTAssertTrue($0 is NeedsPromptCommand) }
     }
 
+    func testGeminiRetriesLiveInputAfterAnInitializationFailure() throws {
+        let dir = try folder()
+        let cli = dir.appendingPathComponent("gemini")
+        let script = "#!/usr/bin/python3 -B\n" + prelude + "\n" + """
+        import pathlib
+        marker = pathlib.Path(__file__).with_suffix(".retry")
+        if "--help" in sys.argv:
+            print("--policy")
+        elif "--acp" not in sys.argv:
+            sys.stdin.read()
+            emit(dict(type="message", role="assistant", content="First", delta=True))
+            emit(dict(type="result", status="success"))
+        elif not marker.exists():
+            marker.touch()
+            emit(dict(id=get()["id"],error=dict(code=-32603,message="Temporary error")))
+        else:
+            reply(get(),dict(_meta=dict(steering=dict(supported=True))))
+            reply(get(),dict(sessionId="second"))
+            prompt = get()
+            steer = get()
+            assert steer["method"] == "_session/steering"
+            reply(steer,dict(outcome="injected"))
+            event("session/update",sessionId="second",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text="Second")))
+            reply(prompt,dict(stopReason="end_turn"))
+        """
+        try script.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        var request = try XCTUnwrap(RelayRequest(json: Data(#"{"id":"check","driver":"gemini","user":"Write","steer":true}"#.utf8)))
+        let opts = try requestOptions(request)
+        func run() throws -> String {
+            defer { request.liveInput?.finish() }
+            return try geminiAnswer(request, opts, cli: cli.path, work: dir, send: { _ in true }, step: { _ in },
+                                    watchdog: RunWatchdog(promptTimeout: 5)).text
+        }
+        request.liveInput = LiveInput { body in
+            XCTAssertEqual(body["supported"] as? Bool, false)
+            return nil
+        }
+        XCTAssertEqual(try run(), "First")
+        let ack = expectation(description: "Next run received the steer")
+        request.liveInput = channel(ack)
+        XCTAssertEqual(try run(), "Second")
+        wait(for: [ack], timeout: 1)
+    }
+
     func testRestrictedCodexDoesNotMergeUserConfiguration() throws {
         let dir = try folder()
-        let env = ["CODEX_HOME": dir.path]
-        XCTAssertNotNil(codexChatTransport(open: false, env: env, cli: "/usr/bin/false"))
         try Data().write(to: dir.appendingPathComponent("config.toml"))
-        XCTAssertNil(codexChatTransport(open: false, env: env, cli: "/usr/bin/false"))
-        XCTAssertNotNil(codexChatTransport(open: true, env: env, cli: "/usr/bin/false"))
+        try Data().write(to: dir.appendingPathComponent("auth.json"))
+        var env = ["CODEX_HOME": dir.path]
+        try isolateCodexHome(env: &env, tmp: dir, persistent: true)
+        let root = URL(fileURLWithPath: try XCTUnwrap(env["CODEX_HOME"]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("config.toml").path))
+        for name in ["auth.json", "sessions"] {
+            XCTAssertEqual(realPath(root.appendingPathComponent(name).path), realPath(dir.appendingPathComponent(name).path))
+        }
+        let args = codexArguments(cwd: dir.path, model: "tiny", effort: "low", appServer: true)
+        XCTAssertEqual(args.first, "app-server")
+        XCTAssertTrue(args.contains("default_permissions=\"\(codexProfile)\""))
+        XCTAssertFalse(args.contains("--ignore-user-config"))
+    }
+
+    func testClaudeRefusalReleasesTheOriginalResultAndLeavesTheMessageQueued() throws {
+        let dir = try folder()
+        let ack = expectation(description: "Declined delivery")
+        let input = channel(ack, accepted: false)
+        let script = prelude + "\n" + """
+        get()
+        steer = get()
+        emit(dict(type="command_lifecycle", state="queued", command_uuid=steer["uuid"]))
+        emit(dict(type="result", result="Original"))
+        emit(dict(type="command_lifecycle", state="refused", command_uuid=steer["uuid"]))
+        assert not sys.stdin.readline()
+        """
+        let result = try runStream(cli: "/usr/bin/python3", args: ["-B", "-c", script], cwd: dir, env: [:], prompt: "Write", folder: false,
+                                   send: { _ in true }, step: { _ in }, tmp: dir, stream: ClaudeStream(cwd: dir.path),
+                                   watchdog: RunWatchdog(silenceTimeout: 3, checkInterval: 0.1), inputChannel: input)
+        XCTAssertEqual(input.finish(), [])
+        wait(for: [ack], timeout: 1)
+        XCTAssertEqual(result.stream.result?["result"] as? String, "Original")
+    }
+
+    func testWorkshopReturnsJustTheRevisedJSON() throws {
+        var stream = ClaudeStream(cwd: "", narrates: false)
+        for reply in ["Original", "Revised"] {
+            let plan = #"{"reply":"\#(reply)","edits":[]}"#
+            _ = stream.feed(String(decoding: jsonLine(["type": "result", "result": plan]), as: UTF8.self))
+            XCTAssertEqual(stream.result?["result"] as? String, plan)
+        }
+    }
+
+    func testAnUnconfirmedPostStillTravelsWithTheFinalReport() {
+        let posted = expectation(description: "Acknowledgement lost")
+        let input = LiveInput { body in
+            if body.isEmpty { return ["id": "one", "text": "Shorter"] }
+            posted.fulfill()
+            return nil
+        }
+        input.start { _, _ in true }
+        wait(for: [posted], timeout: 2)
+        XCTAssertEqual(input.finish(), ["one"])
+    }
+
+    func testAntigravityRejectsTheSecondPromptWithoutFailingTheFirst() throws {
+        let dir = try folder()
+        let ack = expectation(description: "Second prompt rejected")
+        let input = channel(ack, accepted: false)
+        let script = prelude + "\n" + """
+        reply(get(), dict(agentInfo=dict(version="1.5.0")))
+        reply(get(), dict(sessionId="same"))
+        first = get()
+        follow = get()
+        emit(dict(id=follow["id"],error=dict(code=-32600,message="Busy")))
+        reply(first, dict(stopReason="end_turn"))
+        """
+        let agent = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: ["-B", "-c", script], cwd: dir, environment: [:]))
+        defer { agent.close() }
+        let answer = try agent.prompt("Write", watchdog: RunWatchdog(promptTimeout: 5), input: input, driver: "antigravity")
+        XCTAssertEqual(input.finish(), [])
+        wait(for: [ack], timeout: 1)
+        XCTAssertEqual(answer.stopReason, "end_turn")
     }
 
     func testAgentSteersOnlyAfterThePromptIsInFlight() throws {

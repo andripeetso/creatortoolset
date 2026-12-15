@@ -1622,7 +1622,7 @@ export function AssistantDock() {
                 const next = all[i + 1];
                 const waiting =
                   m.role === "user" && next?.wait
-                    ? { text: steering === next.id ? "Sending…" : next.wait.text, onSteer: !quiet && !me?.viewOnly && !steering && running && next.wait.for === "reply" ? () => void steerWaiting(next.id) : undefined }
+                    ? { text: steering === next.id ? "Sending…" : next.wait.text, onSteer: !quiet && !me?.viewOnly && !steering && running && running.canSteer !== false && next.wait.for === "reply" ? () => void steerWaiting(next.id) : undefined }
                     : undefined;
                 const swap = swaps.get(i);
                 return (
@@ -1686,7 +1686,7 @@ export function AssistantDock() {
           {shownQueue.length > 0 && (
             <ul className="mb-1.5 flex flex-col gap-1">
               {shownQueue.map((it) => (
-                <QueuedRow key={it.id} text={it.text} extra={attachmentsLabel(it)} held={held.includes(it.id)} thinking={thinking} sending={sendingId === it.id} onSteer={() => steer(it.id)} onEdit={() => editQueued(it)} onRemove={() => unqueue(it)} />
+                <QueuedRow key={it.id} text={it.text} extra={attachmentsLabel(it)} held={held.includes(it.id)} thinking={thinking} canSteer={running?.canSteer} sending={sendingId === it.id} onSteer={() => steer(it.id)} onEdit={() => editQueued(it)} onRemove={() => unqueue(it)} />
               ))}
             </ul>
           )}

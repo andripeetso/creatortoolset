@@ -351,12 +351,8 @@ interface Req {
 
 const reqs = new Map<string, Req>();
 
-export function toolSteer(username: string, turn: string) {
-  for (const r of reqs.values()) {
-    if (r.keep?.kind === "assistant" && r.keep.username === username && r.keep.turn === turn) return r.steering?.takeForTool();
-  }
-}
 type ReplyDelivery = {
+  steered: (keep: Kept, id: string) => void;
   begin: (keep: Kept, receipt: Receipt) => Promise<(() => void) | undefined>;
   received: (device: string, id: string) => Receipt["outcome"] | undefined;
   changed: (keep: Kept) => void;
@@ -860,6 +856,12 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     return r && r.device === c.get("device") ? r : undefined;
   };
 
+  // On reconnect the original HTTP caller can be gone. Reconcile the saved
+  // Assistant queue too, before the final reply releases the next job.
+  function acceptedInput(r: Req, id: string) {
+    if (!r.steering?.ack(id, true) && r.keep?.kind === "assistant") delivery?.steered(r.keep, id);
+  }
+
   // One long poll per active worker. The acknowledgement is separate so a lost
   // HTTP response can be retried without writing the same input to stdin twice.
   app.post("/:id/steer", async (c) => {
@@ -867,7 +869,13 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     if (!r?.claimed || !r.steering) return c.json({ error: "Not found" }, 404);
     const b = await body(c);
     if (typeof b.id === "string") {
-      r.steering.ack(b.id, b.accepted === true);
+      if (b.accepted === true) acceptedInput(r, b.id);
+      else r.steering.ack(b.id, false);
+      return c.json({ ok: true });
+    }
+    if (b.supported === false) {
+      r.steering.unavailable();
+      if (r.keep) delivery?.changed(r.keep);
       return c.json({ ok: true });
     }
     const input = await r.steering.listen();
@@ -971,6 +979,9 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
       const usage = usageOf(b.usage, "");
       if (usage) void recordUsage("Stopped", usage, undefined, undefined, null);
       return c.json({ error: "Not found" }, 404);
+    }
+    if (Array.isArray(b.acceptedSteers)) {
+      for (const steer of b.acceptedSteers) if (typeof steer === "string") acceptedInput(r, steer);
     }
     const terminal = { id, device: r.device, outcome };
     const saved = r.durable && r.keep && delivery ? delivery.begin(r.keep, terminal) : undefined;

@@ -59,6 +59,7 @@ struct AcpPermissionRequest {
     /// the options as the agent sent them; kind is "allow_once", "allow_always", "reject_once" or "reject_always"
     let options: [(id: String, kind: String)]
     let mcpServer: String?
+    var grokTool: String?
 
     init(sessionId: String, title: String, options: [(id: String, kind: String)], mcpServer: String? = nil) {
         self.sessionId = sessionId
@@ -364,7 +365,13 @@ final class AcpConnection {
         let toolCall = params["toolCall"] as? [String: Any]
         let title = toolCall?["title"] as? String ?? ""
         let mcpServer = ((toolCall?["_meta"] as? [String: Any])?["mcp"] as? [String: Any])?["server"] as? String
-        let request = AcpPermissionRequest(sessionId: params["sessionId"] as? String ?? "", title: title, options: options, mcpServer: mcpServer)
+        var request = AcpPermissionRequest(sessionId: params["sessionId"] as? String ?? "", title: title, options: options, mcpServer: mcpServer)
+        // Grok supplies the qualified MCP name in UseTool, without _meta.mcp.
+        if let metadata = (toolCall?["_meta"] as? [String: Any])?["x.ai/tool"] as? [String: Any],
+           metadata["name"] as? String == "use_tool",
+           let input = toolCall?["rawInput"] as? [String: Any], input["variant"] as? String == "UseTool" {
+            request.grokTool = input["tool_name"] as? String
+        }
         // the agent's own option for the answer: the first of the kinds wanted, in that order; none offered = cancelled
         let wanted = onPermission(request) == .allow ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"]
         let chosen = wanted.lazy.compactMap { kind in options.first { $0.kind == kind } }.first
@@ -431,6 +438,11 @@ final class AcpRun {
             if box.replaying {
                 box.touchActivity()
                 return
+            }
+            switch update["sessionUpdate"] as? String {
+            case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call":
+                box.promptStarted()
+            default: break
             }
             switch update["sessionUpdate"] as? String {
             case "agent_message_chunk":
@@ -538,7 +550,12 @@ final class AcpRun {
             connection.close(force: true, reason: AcpError(message: "the agent run was cancelled"), wait: false)
             throw AcpError(message: "the agent run was cancelled")
         }
-        box.reset()
+        // An interjection before Grok echoes the first message starts a second
+        // independent prompt. Wait for evidence that this prompt is running.
+        let ready = DispatchGroup()
+        ready.enter()
+        box.reset { ready.leave() }
+        defer { box.promptStarted() }
         let gen = stateLock.withLock { () -> Int in
             promptActive = true
             promptGeneration += 1
@@ -583,37 +600,57 @@ final class AcpRun {
             let first = try connection.begin("session/prompt", params(message), timeout: watchdog.promptTimeout)
             // Some agents accept another prompt on the same active session. Wait
             // for its response too, even if the first prompt has finished by then.
-            var followups: [AcpConnection.Response] = []
+            var followup: (id: String, read: AcpConnection.Response)?
             if steeringSupported || driver == "grok" || promptSteering {
-                input?.start { [weak self] _, text in
-                    guard let self else { return false }
+                input?.start { [weak self, weak input] id, text in
+                    guard let self, let input else { return false }
                     let active = { self.promptActive && self.promptGeneration == gen && !self.closed && !self.cancelled }
+                    if driver == "grok" && !self.steeringSupported { ready.wait() }
                     guard self.stateLock.withLock(active) else { return false }
                     if self.steeringSupported {
                         let reply = try? self.connection.request("_session/steering", params(text).merging([
                             "_meta": ["steering": ["idleBehavior": "promptRequired"]]
-                        ]) { _, new in new }, timeout: 15)
+                        ]) { _, new in new }, timeout: watchdog.promptTimeout)
                         return reply?["outcome"] as? String == "injected"
                     }
                     if driver == "grok" {
-                        let reply = try? self.connection.request("_x.ai/interject", ["sessionId": session, "text": text], timeout: 15)
-                        return reply?["status"] as? String == "queued"
+                        let reply = try? self.connection.request("_x.ai/interject", ["sessionId": session, "text": text], timeout: watchdog.promptTimeout)
+                        let outcome = reply?["result"] as? [String: Any] ?? reply
+                        return outcome?["status"] as? String == "queued"
                     }
-                    return self.stateLock.withLock {
-                        guard active(), let next = try? self.connection.begin("session/prompt", params(text), timeout: watchdog.promptTimeout) else { return false }
-                        followups.append(next)
-                        return true
+                    // A successful write says nothing about whether the agent
+                    // accepted this prompt. Its own response settles delivery.
+                    return input.request(id) {
+                        self.stateLock.withLock {
+                            guard active(), let read = try? self.connection.begin("session/prompt", params(text), timeout: watchdog.promptTimeout) else { return false }
+                            followup = (id, read)
+                            return true
+                        }
                     }
                 }
+            } else {
+                input?.unavailable()
             }
-            var next: AcpConnection.Response? = first
+            var next: (id: String?, read: AcpConnection.Response)? = (nil, first)
             while let response = next {
-                result = try response()
-                if let raw = result["usage"] as? [String: Any] {
-                    for (key, n) in acpUsage(raw) { usage[key] = Int(number(usage[key]) + number(n)) }
+                do {
+                    let answer = try response.read()
+                    let reason = answer["stopReason"] as? String
+                    let accepted = reason == "end_turn" || reason == "max_tokens" || reason == "max_turn_requests"
+                    if let id = response.id { input?.resolve(id, accepted: accepted) }
+                    if response.id == nil || accepted { result = answer }
+                    if let raw = answer["usage"] as? [String: Any] {
+                        for (key, n) in acpUsage(raw) { usage[key] = Int(number(usage[key]) + number(n)) }
+                    }
+                } catch {
+                    guard let id = response.id else { throw error }
+                    input?.resolve(id, accepted: false)
                 }
                 next = stateLock.withLock {
-                    if !followups.isEmpty { return followups.removeFirst() }
+                    if let pending = followup {
+                        followup = nil
+                        return (pending.id, pending.read)
+                    }
                     promptActive = false
                     return nil
                 }
@@ -1013,8 +1050,17 @@ private final class TurnBox {
         lock.withLock { (lastActivityAt, sawText, sawTool, inFlightTools, waitingForPermission) }
     }
 
-    func reset() {
+    private var signalStart: (() -> Void)?
+    func promptStarted() {
         lock.withLock {
+            signalStart?()
+            signalStart = nil
+        }
+    }
+
+    func reset(_ signal: @escaping () -> Void) {
+        lock.withLock {
+            signalStart = signal
             text = ""
             seenSteps = []
             lastActivityAt = Date()

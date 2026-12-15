@@ -130,12 +130,27 @@ func runAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL
     case "gemini": return try geminiAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "codex": return try codexAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "grok":
-        if req.liveInput != nil && allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode) && !req.fork {
-            var agent = opts
-            let args = req.permissionMode == "auto" ? ["--permission-mode", "auto", "agent", "stdio"] : ["agent", "--always-approve", "stdio"]
-            agent.acp = AcpLaunch(command: cli, args: args)
-            do { return try acpAnswer(req, agent, work: work, send: send, step: step, ask: ask) }
-            catch is NeedsPromptCommand { /* no prompt sent */ }
+        if let input = req.liveInput {
+            if !req.fork {
+                var agent = opts
+                var request = req
+                let args: [String]
+                if allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode) {
+                    args = req.permissionMode == "auto" ? ["--permission-mode", "auto", "agent", "stdio"] : ["agent", "--always-approve", "stdio"]
+                } else {
+                    try checkGrokRules(cli)
+                    guard let inline = grokInline(req.user, files: req.files) else { throw ClaudeFailure(message: grokNoFiles) }
+                    request.user = inline
+                    request.files = [:]
+                    request.workdir = nil
+                    agent.env["GROK_SUBAGENTS"] = "0"
+                    args = restrictedGrokTools(web: req.web, mcp: req.mcp != nil) + ["agent", "--no-leader", "stdio"]
+                }
+                agent.acp = AcpLaunch(command: cli, args: args)
+                do { return try acpAnswer(request, agent, work: work, send: send, step: step, ask: ask) }
+                catch is NeedsPromptCommand { /* no prompt sent */ }
+            }
+            input.unavailable()
         }
         return try grokAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "musecode": return try museAnswer(req, opts, cli: cli, work: work, send: send, step: step)
@@ -179,7 +194,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
 
     // Owner asking turns run in the persistent assistant folder (req.workdir) with native permissions honored;
     // single-shot and non-asking turns stay isolated in a fresh temp folder (or chat session folder).
-    let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: !req.asks && !chatSession(req))
+    let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: (!req.asks && !chatSession(req)) || (opts.driver == "grok" && req.workdir == nil))
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let environment = withBinaryOnPath(
         driverEnv(base: ProcessInfo.processInfo.environment).merging(opts.env) { _, value in value }
@@ -187,12 +202,22 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
         binary: program,
         helpers: helpers
     )
+    var arguments = launch.args
+    if opts.driver == "grok" && !allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode) {
+        // --tools only applies to a single prompt. In stdio mode the agent
+        // profile defines which tools are available for the entire session.
+        let profile = tmp.appendingPathComponent("agent.md")
+        let tools = (req.web ? grokWebTools : "todo_write") + (req.mcp == nil ? "" : ",search_tool,use_tool")
+        let body = "---\nname: creator-toolset\ndescription: Creator Toolset\ntools: \(tools)\n---\n\(system)\n"
+        try body.write(to: profile, atomically: true, encoding: .utf8)
+        arguments.insert(contentsOf: ["--agent-profile", profile.path], at: arguments.count - 1)
+    }
     let mcp = req.mcp.map { AcpMcpServer(name: "creator-toolset", url: $0.url, token: $0.token) }
     let speech = AcpSpeech()
     let run: AcpRun
     do {
         run = try AcpRun(
-            command: AcpCommand(executable: program, arguments: launch.args, cwd: cwd, environment: environment),
+            command: AcpCommand(executable: program, arguments: arguments, cwd: cwd, environment: environment),
             mcp: mcp,
             model: opts.model,
             effort: opts.effort,
@@ -216,7 +241,10 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
             },
             onStep: step,
             onPermission: { perm in
-                if mcp != nil && perm.mcpServer == "creator-toolset" { return .allow }
+                if mcp != nil {
+                    if perm.mcpServer == "creator-toolset" { return .allow }
+                    if opts.driver == "grok" && perm.grokTool?.hasPrefix("creator-toolset__") == true { return .allow }
+                }
                 guard req.asks else { return .deny }
                 if req.permissionMode == "bypassPermissions" || req.permissionMode == "auto" { return .allow }
                 guard let ask else { return .deny }
@@ -394,7 +422,7 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
         }
     }
     // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
-    let waitsForJSON = waitsForStructuredAnswer(req, folder: folder)
+    let waitsForJSON = waitsForStructuredAnswer(req, folder: folder || req.liveInput != nil)
     let outcome: StreamOutcome<ClaudeStream>
     do {
         outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env, asks: req.asks),
@@ -412,11 +440,6 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     live?.close(end)
     return try end.get()
 }
-
-// Remember a CLI without live input until its executable changes. The probe
-// is its own initialize handshake, before a session or prompt is created.
-private let geminiInputLock = NSLock()
-private var geminiPromptOnly = Set<String>()
 
 /// the Mac relay answer() for Gemini: one `gemini` run in plan mode (its read tools only) in a fresh folder, or the
 /// Workshop session's; the last message is the answer. An assistant chat's turn keeps its session (chatSession) and reopens it.
@@ -449,19 +472,15 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
         policy = file.path
     }
     if req.liveInput != nil {
-        let modified = try? fm.attributesOfItem(atPath: realPath(cli))[.modificationDate]
-        let key = cli + "@" + String(describing: modified)
-        if !geminiInputLock.withLock({ geminiPromptOnly.contains(key) }) {
-            var agent = opts
-            agent.env.merge(geminiSignInEnv) { _, value in value }
-            var args = ["--acp", "--approval-mode", open ? "yolo" : "plan", "--skip-trust"]
-            if !policy.isEmpty { args += ["--policy", policy] }
-            if !opts.model.isEmpty { args += ["--model", opts.model] }
-            if !open && mcp != nil { args += ["--allowed-mcp-server-names", "creator-toolset"] }
-            agent.acp = AcpLaunch(command: cli, args: args)
-            do { return try acpAnswer(req, agent, work: work, send: send, step: step, watchdog: watchdog) }
-            catch is NeedsPromptCommand { _ = geminiInputLock.withLock { geminiPromptOnly.insert(key) } }
-        }
+        var agent = opts
+        agent.env.merge(geminiSignInEnv) { _, value in value }
+        var args = ["--acp", "--approval-mode", open ? "yolo" : "plan", "--skip-trust"]
+        if !policy.isEmpty { args += ["--policy", policy] }
+        if !opts.model.isEmpty { args += ["--model", opts.model] }
+        if !open && mcp != nil { args += ["--allowed-mcp-server-names", "creator-toolset"] }
+        agent.acp = AcpLaunch(command: cli, args: args)
+        do { return try acpAnswer(req, agent, work: work, send: send, step: step, watchdog: watchdog) }
+        catch is NeedsPromptCommand { req.liveInput?.unavailable() }
     }
     let resume = chatSession(req) ? opts.resume : ""
     let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil, resume: resume, asks: req.asks, permissionMode: req.permissionMode), cwd: cwd,
@@ -482,17 +501,26 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
 }
 
 /// Codex keeps a chat's thread, with one writer for a whole reply, including its steering messages.
-/// Restricted work needs the ability to ignore the person's configuration. Some app-server
-/// versions don't have that option, so use exec when the profile would otherwise be merged.
-func codexChatTransport(open: Bool, env: [String: String], cli: String) -> [String]? {
-    if open { return [] }
-    let home = env["CODEX_HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
-    if !FileManager.default.fileExists(atPath: home.appendingPathComponent("config.toml").path) { return [] }
-    if runQuick(cli, ["app-server", "--help"], seconds: 10)?.contains("--ignore-user-config") == true {
-        return ["--ignore-user-config"]
+/// The app server has no --ignore-user-config on some versions. Give restricted
+/// runs an empty home under the run's private scratch directory. Link the same
+/// sign-in and, for resumable chats, transcripts, never the user's settings or tools.
+func isolateCodexHome(env: inout [String: String], tmp: URL, persistent: Bool) throws {
+    let fm = FileManager.default
+    let home = env["CODEX_HOME"].map { URL(fileURLWithPath: $0) } ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+    let isolated = tmp.appendingPathComponent("codex-home")
+    try fm.createDirectory(at: isolated, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let auth = home.appendingPathComponent("auth.json")
+    if fm.fileExists(atPath: auth.path) {
+        try fm.createSymbolicLink(at: isolated.appendingPathComponent("auth.json"), withDestinationURL: auth)
     }
-    return nil
+    if persistent {
+        let sessions = home.appendingPathComponent("sessions")
+        try fm.createDirectory(at: sessions, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: isolated.appendingPathComponent("sessions"), withDestinationURL: sessions)
+    }
+    env["CODEX_HOME"] = isolated.path
 }
+
 func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
                  watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
@@ -525,11 +553,12 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     if let mcp { env[codexTokenEnv] = mcp.token }
     let resume = chatSession(req) ? opts.resume : ""
     let open = allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode)
-    if let input = req.liveInput, let flags = codexChatTransport(open: open, env: env, cli: cli) {
+    if let input = req.liveInput {
+        if !open { try isolateCodexHome(env: &env, tmp: tmp, persistent: chatSession(req)) }
         let stream = CodexTurn(cwd: cwd.path, model: opts.model, effort: opts.effort, resume: resume, prompt: prompt,
                                pictures: pictures, ephemeral: !chatSession(req), open: open)
         let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, mcpURL: mcp?.url ?? "",
-                                  asks: req.asks, permissionMode: req.permissionMode, appServer: true) + flags
+                                  asks: req.asks, permissionMode: req.permissionMode, appServer: true)
         let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: stream.opening,
                                     folder: waitsForStructuredAnswer(req, folder: folder), send: send, step: step, tmp: tmp,
                                     stream: stream, held: true, watchdog: watchdog, label: "Codex", inputChannel: input)
@@ -581,11 +610,7 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     // the assistant: the app's MCP server for this run, in that folder
     var env = driverEnv(base: ProcessInfo.processInfo.environment)
     if !allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode) {
-        switch grokSupportsRules(cli) {
-        case .some(false): throw ClaudeFailure(message: grokTooOld)
-        case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Grok didn't start in time. Try again.")
-        default: break
-        }
+        try checkGrokRules(cli)
     }
     if let mcp = req.mcp {
         try runMcpFiles(driver: "grok", url: mcp.url, cwd: cwd)
@@ -1070,7 +1095,7 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                 let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
                 buffer.removeSubrange(buffer.startIndex...newline)
                 var changed: [String: String]?
-                let updates = state.with { s -> [StreamUpdate] in
+                var updates = state.with { s -> [StreamUpdate] in
                     s.lastActivityAt = Date()
                     trackRawStreamLine(line, sawTool: &s.sawTool, inFlightTools: &s.inFlightTools)
                     let before = s.stream.background
@@ -1089,7 +1114,7 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                     return out
                 }
                 let recipient = live == nil ? inputChannel : live?.current?.input
-                if !held { recipient?.claudeEvent(line) }
+                if !held, recipient?.claudeEvent(line) == true { updates.append(.result) }
                 if held, let inputChannel, let turn = state.with({ $0.stream.nativeTurn }) {
                     let thread = state.with { $0.stream.nativeThread }
                     if let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
@@ -1133,7 +1158,7 @@ func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String
                             $0.lastSend = Date()
                         }
                     case .result:
-                        if !held, recipient?.waitingForCommand == true { break }
+                        if !held, recipient?.holdResultIfQueued() == true { break }
                         state.with { $0.unsent = nil }   // the answer itself follows: no words of this reply go to the next
                         guard let live, let turnAnswer else {
                             if ask != nil || held || inputChannel != nil { stdin.close() }   // nothing more to answer: the CLI ends

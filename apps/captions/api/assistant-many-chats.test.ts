@@ -38,8 +38,8 @@ async function person(name: string) {
     steer: (target: string, queued: string) => app.request("/api/assistant/steer", { method: "POST", ...json({ target, queued }, { cookie }) }),
     claim: async () => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json()) as Job,
     ask: (id: string, body: Record<string, unknown>) => app.request(`/api/devices/relay/${id}/ask`, { method: "POST", ...json(body, device) }),
-    answer: (id: string, text: string) => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, device) }),
-    fail: (id: string, error: string) => app.request(`/api/devices/relay/${id}/fail`, { method: "POST", ...json({ error }, device) }),
+    answer: (id: string, text: string, acceptedSteers?: string[]) => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text, acceptedSteers }, device) }),
+    fail: (id: string, error: string, acceptedSteers?: string[]) => app.request(`/api/devices/relay/${id}/fail`, { method: "POST", ...json({ error, acceptedSteers }, device) }),
     view: () => get<View>("/api/assistant"),
     chats: async () => (await get<{ chats: Chat[] }>("/api/assistant/chats")).chats,
     chat: (id: string) => get<View>(`/api/assistant/chats/${id}`),
@@ -104,7 +104,7 @@ describe("many chats", () => {
     expect((await p.view()).messages.at(-1)?.text).toBe("Checked");
   });
 
-  it("a worker without native input can read the steer at its next tool call", async () => {
+  it("never consumes a steer through a tool result, even before a native worker polls", async () => {
     const p = await person("toolinput");
     await p.send({ text: "Open Content Workshop" });
     const job = await p.claim();
@@ -112,10 +112,29 @@ describe("many chats", () => {
     const pending = p.send({ text: "Keep the title", steer: target });
     await vi.waitFor(async () => expect((await p.view()).messages.at(-1)?.wait?.for).toBe("reply"));
     const result = await tool(job.mcp.token, "navigate", { path: "/workshop" });
-    expect(JSON.stringify(result)).toContain("Keep the title");
+    expect(JSON.stringify(result)).not.toContain("Keep the title");
+    const input = await (await p.pollSteer(job.id)).json() as { id: string; text: string };
+    expect(input.text).toBe("Keep the title");
+    await p.pollSteer(job.id, { id: input.id, accepted: true });
     expect((await pending).status).toBe(202);
     expect((await p.view()).messages.at(-1)?.id).toBe(target);
     await p.answer(job.id, "Done");
+  });
+
+  it.each(["answer", "fail"] as const)("uses the final %s receipt when a steer acknowledgement never arrived", async (end) => {
+    const p = await person("receipt" + end);
+    await p.send({ text: "First" });
+    const job = await p.claim();
+    await p.send({ text: "Add a slide" });
+    const [, running, , queued] = (await p.view()).messages;
+    const pending = p.steer(running!.id, queued!.id);
+    const { id } = await (await p.pollSteer(job.id)).json() as { id: string };
+    await p[end](job.id, "Finished", [id]);
+    expect(await (await pending).json()).toEqual({ accepted: true });
+    const messages = (await p.view()).messages;
+    expect(messages.map((m) => m.id)).not.toContain(queued!.id);
+    expect(messages.at(-1)?.id).toBe(running!.id);
+    expect(messages[1]?.steerOf).toBe(running!.id);
   });
 
   it("keeps a declined steer queued and lets the first answer finish", async () => {

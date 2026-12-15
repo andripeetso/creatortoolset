@@ -314,7 +314,35 @@ export function ChatPane({
   }, [draftKey, queue]);
   useEffect(() => {
     const next = queue[0];
-    if (!next || thinking || held || !activeDoc || !aiAvailable || sending.current) return;
+    if (!next || sending.current) return;
+    // Persist the target before sending. A reload or lost response retries the same
+    // operation, even when the original reply has already finished.
+    if (next.steering && sessionId) {
+      if (messages.some((m) => m.steerIds?.includes(next.id))) {
+        setQueue((q) => q.filter((x) => x.id !== next.id));
+        setHeld(false);
+        return;
+      }
+      if (held) return;
+      sending.current = true;
+      setSendingId(next.id);
+      const input = [next.text, ...next.pasted.map((p) => p.name + "\n" + p.text)].filter(Boolean).join("\n\n");
+      void steerTurn(sessionId, next.steering, input, next.id)
+        .then(({ accepted }) => {
+          if (!accepted) toast("Message still queued");
+          setQueue((q) => accepted ? q.filter((x) => x.id !== next.id) : q.map((x) => x.id === next.id ? { ...x, steering: undefined } : x));
+        })
+        .catch(() => {
+          setHeld(true);
+          toast("Delivery unconfirmed. Retry to check.");
+        })
+        .finally(() => {
+          sending.current = false;
+          setSendingId(null);
+        });
+      return;
+    }
+    if (next.steering || thinking || held || !activeDoc || !aiAvailable) return;
     sending.current = true;
     setSendingId(next.id);
     follow();
@@ -327,9 +355,9 @@ export function ChatPane({
         next.images.forEach((im) => URL.revokeObjectURL(im.url));
         setQueue((q) => q.filter((x) => x.id !== next.id));
       });
-  }, [queue, thinking, held, activeDoc, aiAvailable, sendingId]);
+  }, [queue, thinking, held, activeDoc, aiAvailable, sendingId, sessionId, messages]);
   const enqueue = () => {
-    setQueue((q) => [...q, { id: `${Date.now()}-${q.length}`, text, pasted, images, files: pendingFiles, quotes: quotesIn(text) }]);
+    setQueue((q) => [...q, { id: crypto.randomUUID(), text, pasted, images, files: pendingFiles, quotes: quotesIn(text) }]);
     setText("");
     dropQuotesNotIn("");
     setPasted([]);
@@ -337,23 +365,12 @@ export function ChatPane({
     setPendingFiles([]);
     setOpenPaste(null);
   };
-  const steer = async (id: string) => {
+  const steer = (id: string) => {
     const item = queue.find((x) => x.id === id);
     if (!item || sending.current) return;
-    if (thinking && live && sessionId && !item.files?.length && !item.images.length && !item.quotes?.length) {
-      sending.current = true;
-      setSendingId(id);
-      const text = [item.text, ...item.pasted.map((p) => p.name + "\n" + p.text)].filter(Boolean).join("\n\n");
-      const result = await steerTurn(sessionId, live.id, text).catch(() => null);
-      sending.current = false;
-      setSendingId(null);
-      if (result?.accepted) {
-        setQueue((q) => q.filter((x) => x.id !== id));
-        return;
-      }
-    }
-    if (thinking) toast("Message still queued");
-    setQueue((q) => [...q.filter((x) => x.id === id), ...q.filter((x) => x.id !== id)]);
+    const target = item.steering ?? (thinking && live && sessionId && !item.files?.length && !item.images.length && !item.quotes?.length ? live.id : undefined);
+    if (thinking && !target) toast("Message still queued");
+    setQueue((q) => [{ ...item, steering: target }, ...q.filter((x) => x.id !== id)]);
     setHeld(false);
   };
   const editQueued = (it: Queued) => {
@@ -665,7 +682,7 @@ export function ChatPane({
             {queue.map((it, i) => {
               const words = readable(it.text, it.quotes ?? []);
               const extra = [it.images.length ? `${it.images.length} picture${it.images.length === 1 ? "" : "s"}` : "", ...it.pasted.map((p) => p.name), ...(it.files ?? []).map((f) => f.name)].filter(Boolean).join(", ");
-              return <QueuedRow key={it.id} text={words} extra={extra} held={i === 0 && held} thinking={thinking} sending={sendingId === it.id} onSteer={() => steer(it.id)} onEdit={() => editQueued(it)} onRemove={() => unqueue(it)} />;
+              return <QueuedRow key={it.id} text={words} extra={extra} held={i === 0 && held} thinking={thinking} canSteer={it.steering ? true : live?.canSteer} checking={!!it.steering && held} sending={sendingId === it.id} onSteer={() => steer(it.id)} onEdit={() => editQueued(it)} onRemove={() => unqueue(it)} />;
             })}
           </ul>
         )}
@@ -945,7 +962,7 @@ function quoteWhere(q: PieceQuote, kind?: WorkshopDocument["kind"]): string {
 }
 
 /** A message waiting in the queue: the box's words, pastes and pictures as they were. */
-type Queued = { id: string; text: string; pasted: Array<{ id: string; name: string; text: string }>; images: PendingImage[]; files?: PendingFile[]; quotes?: PieceQuote[] };
+type Queued = { id: string; steering?: string; text: string; pasted: Array<{ id: string; name: string; text: string }>; images: PendingImage[]; files?: PendingFile[]; quotes?: PieceQuote[] };
 
 /** The conversation as plain text, to paste into another AI. */
 function chatText(messages: ChatMessage[]): string {

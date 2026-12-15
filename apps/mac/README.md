@@ -430,17 +430,22 @@ it to `/api/devices/relay/<id>/ask` every 2 s until the person answers it in the
 10 min) and writes the answer to claude's stdin; a no tells Claude not to try another way. Only the web and the app's MCP
 tools are allowed up front. An older server never sends `asks`, so its turns run as before.
 The other drivers in `runnableDrivers` run here too (Gemini with `gemini -o stream-json` in plan mode, the prompt on stdin, API keys left out of its environment, its own `~/.gemini`); any other driver fails with `onlyRunnableMessage`.
-Steer adds text to the running reply in Assistant and Content Workshop. Each worker listens on
-`POST /api/devices/relay/:id/steer` and acknowledges the message id after delivery. Stop is separate.
-Codex and Muse use `turn/steer`, Claude uses priority input on its open stream, and ACP clients use
-`_session/steering` when advertised. Grok accepts interjections and recent Antigravity versions accept
-another prompt on the same session. A worker with no native input can read the instruction on its next
-app tool result. Undelivered messages and attachments that need a new folder stay queued.
+Steer delivers text to a running Assistant or Content Workshop reply. Stop is separate.
+Each worker polls `POST /api/devices/relay/:id/steer`. The worker confirms receipt by message ID
+and includes accepted IDs in its final report so the server can recover a lost confirmation.
+Workshop keeps the same ID when checking delivery after a reload and applies the revised edit plan.
+
+Codex and Muse use `turn/steer`. Claude waits for the queued command to start. ACP clients use
+`_session/steering` when advertised. Grok accepts interjections once the prompt starts, and
+Antigravity can accept a second prompt on the same session. Workers without live input leave the
+message queued. So do attachments that need a new folder. Tool results never carry chat input.
 
 Codex chats use `codex app-server` over stdin and stdout. Restricted runs use a permission profile that reads
-only the run folder and the system's own files, writes nothing and has no network. With a user configuration
-and an app server that cannot ignore it they keep `codex exec --json --ignore-user-config`, so the person's
-MCP servers stay outside the restricted run. A Codex without profiles is not run: it is
+only the run folder and the system's own files, writes nothing and has no network. Restricted chat runs
+use a temporary Codex home with links to the sign-in and, for saved conversations, the sessions folder.
+The user's configuration and MCP servers stay outside the run. Single prompts use
+`codex exec --json --ignore-user-config`. A restricted Grok session uses an agent profile to limit the
+available tools and gets the text of attached files in the prompt. A Codex without profiles is not run: it is
 answered with "too old to run here", which Connect your AI reads as outdated and updates. OpenCode and the other ACP
 kinds always run in a fresh folder of the run's own; OpenCode's rules leave it its read, search and listing tools
 inside that folder (`acpRules`). An assistant turn (`mcp`) gives Codex the app's MCP server for that run only:

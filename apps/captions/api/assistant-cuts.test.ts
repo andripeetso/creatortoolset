@@ -9,7 +9,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "assistant-cuts-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "assistant-cuts-test-secret";
 
-const { enrichMessages, ledgerBlock, noteStamp, openNotes, promptFor, updateLedgerChecklists } = await import("./assistant");
+const { enrichMessages, ledgerBlock, noteStamp, openNotes, promptFor, steerText, updateLedgerChecklists } = await import("./assistant");
 const { readMetaSync, setApproval } = await import("./review");
 const { libraryDb } = await import("./library/db");
 const { enqueueJob } = await import("./library/jobs");
@@ -324,6 +324,20 @@ describe("enrichMessages and promptFor live cut state", () => {
     const goOn = { id: "u6", role: "user" as const, text: "Continue where you left off.", at: 6000 };
     expect(promptFor("ana", [...msgs, goOn])).toContain(`- n2, "colour still off"`);
     expect(promptFor("ana", [...plain, goOn])).toContain("without their open Review comments");
+  });
+
+  it("carries selected Review comments into the running reply", () => {
+    const asset = seedAsset({ name: "Opening", editId: "edit_steer" });
+    writeFileSync(path.join(dir, "review", asset, "comments.json"), JSON.stringify([
+      { id: "fresh", version: 1, text: "Shorten the opening", user: "ana", author: "ana", createdAt: 100 },
+      { id: "earlier", version: 1, text: "Already sent", user: "ana", author: "ana", createdAt: 100 },
+    ]));
+    const messages = [cutMsg("first", asset, 1)];
+    const asked = { id: "second", role: "user" as const, at: 101, text: "Fix these", notes: ["fresh"] };
+    const input = steerText("ana", messages, asked, []);
+    expect(input).toContain("Shorten the opening");
+    expect(input).not.toContain("Already sent");
+    expect(steerText("ana", messages, { ...asked, notes: [], noComments: true }, [])).toBe("Fix these");
   });
 
   it("stamps each typed message with the comments it takes: new ones once, the sent ones again only on purpose or after a failed reply", () => {

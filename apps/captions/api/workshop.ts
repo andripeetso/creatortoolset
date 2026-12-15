@@ -14,7 +14,7 @@ import { AiProviderError, aiFor as route, aiScope, completeWithFallback, macCand
 import { DRIVERS, type Selection } from "../contracts/providers";
 import { CONTEXT_CAPACITY_CHARS } from "../contracts/knowledge";
 import { limitResetAt } from "../contracts/plans";
-import { steerReply } from "./lib/steering";
+import { canSteer, steerReply } from "./lib/steering";
 import { MAC_MISS, MacClaudeError, streamMacClaude, type MacErrorKind, type MacOpts, type MacSession, type MacUsage } from "./lib/mac-claude";
 import { env } from "./lib/env";
 import { checkWork } from "./lib/work-checks";
@@ -1005,6 +1005,9 @@ const chatting = new Set<string>();
 const turnRunning = (m: ChatMessage) => m.status === "thinking" && chatting.has(m.id);
 /** Each running reply's stop: aborting it ends that turn as "Stopped", and nothing is re-run on the API key. */
 const stops = new Map<string, AbortController>();
+// The same object runTurn reads for later prompts and when applying the final edit plan.
+const liveAsks = new WeakMap<AbortSignal, ChatMessage>();
+const steeringTurns = new Map<string, Promise<boolean>>();
 /** The signal a running reply's Stop aborts; released where the reply ends (stops.delete). */
 function stopSignal(messageId: string): AbortSignal {
   const stop = new AbortController();
@@ -1347,6 +1350,7 @@ checkWork("workshop", async (id) => {
 async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage, assistantId: string): Promise<void> {
   const progress = progressWriter(session.id, assistantId);
   const signal = stopSignal(assistantId);
+  liveAsks.set(signal, ask);
   let outcome = "Reply ready";
   /** Why the reply did not finish (a Stop, or the error), for the assistant's card. */
   let failed: string | undefined;
@@ -1449,9 +1453,9 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       await transcribeMissing(tagged);
       await pull(tagged.map((postId) => ({ postId, parts: ["transcript", "caption"] as SourcePart[] })));
     }
-    const captionOnly = !!ask.captionFor || askedOnlyForCaption(ask.text);
+    const captionOnly = () => !!ask.captionFor || askedOnlyForCaption(ask.text);
     // Asked about the audience (or comments switched on): the comments come in without a round trip.
-    if (!captionOnly && (ask.comments === true || wantsComments(ask.text))) {
+    if (!captionOnly() && (ask.comments === true || wantsComments(ask.text))) {
       await pull(ids.map((postId) => ({ postId, parts: ["comments"] as SourcePart[] })));
     }
 
@@ -1529,7 +1533,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     const driver = macAi.mac?.provider?.driver;
     const grok = driver === "grok";
     const keepsPictures = !driver || driver === "claude";
-    if (onMac(user, session.ai) && !(captionOnly && !approvedWeb)) {
+    if (onMac(user, session.ai) && !(captionOnly() && !approvedWeb)) {
       // the folder is all it reads (no pulls): a source video nobody transcribed yet is transcribed first
       const untranscribed = index.filter((e) => e.kind !== "carousel" && !e.has.transcript).map((e) => e.id);
       if (untranscribed.length) {
@@ -1560,7 +1564,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     // Only compute inline voice samples / rewrites when there is no folder (folder turns already have my-posts/ and my-edits/INDEX.md,
     // and buildTurnPrompt gates both blocks behind !folder).
     const near = !folder ? [...doc.blocks, ...(doc.hooks ?? [])].map((b) => b.text).concat(history.filter((m) => m.role === "user").map((m) => m.text), ask.text).join("\n") : "";
-    const nearPosts = !folder && own && !captionOnly ? splitPosts(near, own.posts, 5).voiceSamples : [];
+    const nearPosts = !folder && own && !captionOnly() ? splitPosts(near, own.posts, 5).voiceSamples : [];
     const editLog = !folder ? await readEditLog(session.owner) : [];
     const rewrites = !folder
       ? {
@@ -1578,7 +1582,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     const context = contextKey(project, frameworks, rules) + skills.map((s) => `:${s.id}@${s.updatedAt}`).join("");
     const claude = folder ? resumableClaude(session, askAt > 0 ? chat.messages[askAt - 1]!.id : undefined, ids, context, providerKey(user, session.ai)) : undefined;
     // Only announce inline posts/rewrites when they are actually attached (non-folder turns)
-    if (!folder && !captionOnly && (nearPosts.length || rewrites.pieces.length)) {
+    if (!folder && !captionOnly() && (nearPosts.length || rewrites.pieces.length)) {
       step(`Next to this piece: ${nearPosts.length} voice-sample posts${nearPosts.length ? ` (${nearPosts.map((p) => new Date(p.item.takenAt).toISOString().slice(0, 10)).join(", ")})` : ""} and ${rewrites.pieces.length} of your rewrites`);
     }
     let macSeconds = 0;
@@ -1588,7 +1592,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       const views = [];
       for (const e of index) {
         const extra = loaded.find((l) => l.postId === e.id)?.parts ?? [];
-        const parts = captionOnly ? [...new Set(extra)] : [...new Set<SourcePart>(["slides", ...extra])];
+        const parts = captionOnly() ? [...new Set(extra)] : [...new Set<SourcePart>(["slides", ...extra])];
         const pack = parts.length
           ? (await packPostsForUser([e.id], user, { perPost: 12_000, total: 12_000, parts })).packs[0]
           : undefined;
@@ -1675,12 +1679,12 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         const part = partialTurn(text);
         liveText(assistantId, part.reply);
         const patch: Partial<ChatMessage> = { text: part.reply, stage: part.editsReady && part.edits.length ? "writing" : "thinking" };
-        if (part.editsReady && part.newDocument === null && !part.revertTo && part.edits.length > applied) {
+        if (!ask.steerIds?.length && part.editsReady && part.newDocument === null && !part.revertTo && part.edits.length > applied) {
           if (!applied && steps[steps.length - 1]?.label !== "Writing the piece") step("Writing the piece");
           const fresh = part.edits.slice(applied);
           await updateDoc(session.id, doc.id, (d) => {
             if (!versionBefore) versionBefore = d.headVersion ?? snapshot(d, `${d.dirty ? "your edits " : ""}before: ${ask.text.slice(0, 80)}`).id;
-            const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(fresh, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "", captionOnly }), { since, read: doc.blocks }));
+            const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(fresh, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "", captionOnly: captionOnly() }), { since, read: doc.blocks }));
             blockIds.push(...r.blockIds);
             noteSkipped(r.skipped);
           });
@@ -1811,6 +1815,12 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     if (lastStep && !lastStep.end) lastStep.end = Date.now();
     await progress({}, true);
 
+    // A revised plan replaces the first draft, even if both have the same number of edits.
+    if (ask.steerIds?.length && applied) {
+      await undoPartial();
+      refused.clear();
+      theirs.clear();
+    }
     let target = doc;
     let created = false;
     // An empty piece of the same kind is the one to fill, not a second one beside it
@@ -1842,7 +1852,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       await progress({ stage: "applying" }, true);
       await updateDoc(session.id, target.id, (d) => {
         if (!created && !versionBefore) versionBefore = d.headVersion ?? snapshot(d, `${d.dirty ? "your edits " : ""}before: ${ask.text.slice(0, 80)}`).id;
-        const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(rest, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "", captionOnly }), { since, read: doc.blocks }));
+        const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(rest, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "", captionOnly: captionOnly() }), { since, read: doc.blocks }));
         blockIds.push(...r.blockIds);
         noteSkipped(r.skipped);
       });
@@ -4573,7 +4583,9 @@ workshopApp.get("/sessions/:id/chat", async (c) => {
   const meta = await ownedSession(c.req.param("id"), c.get("user"));
   if (!meta) return c.json({ error: "Not found" }, 404);
   c.header("Cache-Control", "no-store");
-  return c.json((await readChat(meta.id)).messages);
+  const { messages } = await readChat(meta.id);
+  for (const m of messages) if (turnRunning(m) && canSteer(stops.get(m.id)?.signal) === false) m.canSteer = false;
+  return c.json(messages);
 });
 
 /** The running reply's words as they arrive (server-sent events); 204 when it isn't running here. */
@@ -4749,17 +4761,42 @@ workshopApp.post("/sessions/:id/chat/:messageId/steer", async (c) => {
   const id = c.req.param("messageId");
   const b = await c.req.json().catch(() => null);
   const text = typeof b?.text === "string" ? b.text.trim() : "";
-  const messages = (await readChat(meta.id)).messages;
-  const index = messages.findIndex((m) => m.id === id && turnRunning(m));
-  const ask = messages[index - 1];
-  const stop = stops.get(id);
-  if (!text || !stop || ask?.role !== "user" || !await steerReply(stop.signal, text)) return c.json({ accepted: false });
-  // Keep the piece's question and answer paired for undo and editing history.
-  await updateChat(meta.id, (chat) => {
-    const original = chat.messages.find((m) => m.id === ask.id);
-    if (original) original.text += "\n\n" + text;
-  });
-  return c.json({ accepted: true });
+  // A page may retry after losing the response, including after the reply ended.
+  const key = typeof b?.queueId === "string" && b.queueId ? b.queueId : randomUUID();
+  const request = JSON.stringify([meta.id, id, key]);
+  const pending = steeringTurns.get(request);
+  if (pending) return c.json({ accepted: await pending });
+  const deliver = async () => {
+    const { messages } = await readChat(meta.id);
+    const index = messages.findIndex((m) => m.id === id);
+    const original = messages[index - 1];
+    if (original?.role !== "user") return false;
+    if (original.steerIds?.includes(key)) return true;
+    const signal = stops.get(id)?.signal;
+    const ask = signal && liveAsks.get(signal);
+    if (!text || !signal || !ask || ask.id !== original.id || !turnRunning(messages[index]!)) return false;
+    let saving: Promise<Chat> | undefined;
+    const accepted = await steerReply(signal, text, () => {
+      ask.text += "\n\n" + text;
+      (ask.steerIds ??= []).push(key);
+      saving = updateChat(meta.id, (chat) => {
+        const stored = chat.messages.find((m) => m.id === ask.id);
+        if (stored) {
+          stored.text = ask.text;
+          stored.steerIds = ask.steerIds;
+        }
+      });
+    });
+    await saving;
+    return accepted;
+  };
+  const result = deliver();
+  steeringTurns.set(request, result);
+  try {
+    return c.json({ accepted: await result });
+  } finally {
+    steeringTurns.delete(request);
+  }
 });
 
 /** Stop a running reply: its turn ends as "Stopped" with partial edits undone, and nothing is re-run on the API key. */

@@ -135,15 +135,44 @@ describe("a Workshop session's Claude session on the Mac", () => {
     const first = await send(id, docId, "Shorten this");
     const input = await started;
     const path = `/api/workshop/sessions/${id}/chat`;
-    const steer = call("POST", `${path}/${first.body.reply!.id}/steer`, { text: "Keep the title" });
+    const retry = () => call("POST", path + "/" + first.body.reply!.id + "/steer", { text: "Keep the title", queueId: "one" });
+    const steer = retry();
+    const repeated = retry();
     const message = await input.listen();
     expect(message.text).toBe("Keep the title");
     input.ack(message.id!, true);
     expect(await (await steer).json()).toEqual({ accepted: true });
+    expect(await (await repeated).json()).toEqual({ accepted: true });
     finish();
     await settled(id, first.body.reply!.id);
+    expect(await (await retry()).json()).toEqual({ accepted: true });
     const chat = await (await call("GET", path)).json() as Array<{ text: string }>;
     expect(chat.map((m) => m.text)).toEqual(["Shorten this\n\nKeep the title", "Done"]);
+  });
+
+  it("applies the revised slide edit, replacing the streamed caption-only plan", async () => {
+    const { Steering } = await import("./lib/steering");
+    const { id, docId } = seed(["Intro", "Long slide"]);
+    let ready!: (input: InstanceType<typeof Steering>) => void;
+    const started = new Promise<InstanceType<typeof Steering>>((resolve) => { ready = resolve; });
+    mocked.mockImplementationOnce((async (_s: string, _user: string, signal: AbortSignal, parse: (t: string) => unknown, hooks: { onDelta: (t: string) => Promise<void> }) => {
+      const input = new Steering(signal);
+      await hooks.onDelta(JSON.stringify({ reply: "Caption", edits: [{ op: "set_caption", text: "First draft" }] }));
+      ready(input);
+      const message = await input.listen();
+      input.ack(message.id!, true);
+      input.close();
+      return { result: parse(JSON.stringify({ reply: "Done", edits: [{ op: "replace", id: "b2", text: "Short" }] })), provider: "Claude (Mac)" };
+    }) as never);
+    const first = await send(id, docId, "Write a caption");
+    await started;
+    const path = "/api/workshop/sessions/" + id;
+    const steer = await call("POST", path + "/chat/" + first.body.reply!.id + "/steer", { text: "Also shorten slide 2", queueId: "two" });
+    expect(await steer.json()).toEqual({ accepted: true });
+    expect((await settled(id, first.body.reply!.id)).status).toBe("done");
+    const doc = JSON.parse(readFileSync(metaPath(id).replace("meta.json", "docs/" + docId + ".json"), "utf8"));
+    expect(doc.blocks[1].text).toBe("Short");
+    expect(doc.caption?.text).not.toBe("First draft");
   });
 
   it("the first folder turn keeps its session; the next one resumes it and carries only what is new", async () => {

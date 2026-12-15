@@ -739,12 +739,13 @@ final class RelayRunner {
             reported = true
             told.unlock()
             guard first else { return }
-            input?.finish()
+            let acceptedSteers = input?.finish() ?? []
             defer { slots.signal() }
             switch end {
             case .success(let answer):
                 var body: [String: Any] = ["text": answer.text, "usage": answer.usage, "session_id": answer.session, "session_state": answer.state]
                 if let work = answer.background { body["background"] = work.body }
+                if !acceptedSteers.isEmpty { body["acceptedSteers"] = acceptedSteers }
                 let accepted = deliver("done", body)
                 publish {
                     $0.running -= 1
@@ -765,6 +766,7 @@ final class RelayRunner {
                 ]
                 if failure?.timedOut == true { body["timeout"] = true }
                 if let usage = failure?.usage { body["usage"] = usage }
+                if !acceptedSteers.isEmpty { body["acceptedSteers"] = acceptedSteers }
                 _ = deliver("fail", body)
                 publish { $0.running -= 1; $0.lastError = message }
             }

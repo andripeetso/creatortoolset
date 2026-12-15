@@ -17,7 +17,7 @@ import { env, hasTeam, serverKind } from "./lib/env";
 import { instanceIn, limitFallbacks, MODE_RE, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
-import { steerReply } from "./lib/steering";
+import { canSteer, steerReply } from "./lib/steering";
 import { adoptKept, adoptMacClaude, dropUnowned, keepsSessions, keepsWork, keptOpen, onBackgroundWork, type MacBackground, MacClaudeError, onAdopt, onRelayReady, onReplyDelivery, waitingForRelay, refusedDelivery, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
 import { dockSkills, skillLines } from "./lib/skills";
@@ -444,6 +444,7 @@ export const CONTINUE = "Continue where you left off.";
 
 /** A turn sent before its videos were in, while the reply before it in its chat was being written, or past MAX_RUNNING: started by pump(). */
 interface Held {
+  steering?: { target: string; id: string };
   /** A lost run waits for the same computer before checking its local files. */
   reconnect?: { computer: string; turn: string };
   /** The user message it answers. */
@@ -2055,13 +2056,17 @@ function view(username: string, admin: boolean, chat?: Chat): AssistantView {
   const fallback = routeOf(username, admin);
   const route = own || fallback;
   const notes = noteSplit(username, c.messages);
+  const messages = enrichMessages(c.messages.slice(-80));
+  for (const m of messages) {
+    if (m.status === "thinking" && canSteer(runsOf(username).get(m.id)?.signal) === false) m.canSteer = false;
+  }
   const job = latestJob(c.messages);
   return {
     id: chat?.id ?? conv.id!,
     provider: providerOf(route),
     aiName: route?.instance.name ?? "",
     tools: hasTools(route),
-    messages: enrichMessages(c.messages.slice(-80)).map((m) => m.steps?.some((s) => s !== stepLabel(s)) ? { ...m, steps: m.steps.map(stepLabel) } : m),
+    messages: messages.map((m) => m.steps?.some((s) => s !== stepLabel(s)) ? { ...m, steps: m.steps.map(stepLabel) } : m),
     ...(job?.resumable && !replyWorking(c) ? { resumable: job.reply.id } : {}),
     ...(notes.fresh.length || notes.told.length ? { openNotes: notes } : {}),
     // a chat made by POST /chats shows here once it has a message
@@ -2870,6 +2875,12 @@ function restartedText(): string {
 type RetrySave = () => void;
 const savingAnswers = new Map<string, { receipt: AssistantReceipt; resolve: (retry?: RetrySave) => void }>();
 onReplyDelivery({
+  steered(keep, id) {
+    const username = String(keep.username);
+    const target = String(keep.turn);
+    const entry = Object.entries(load(username).held ?? {}).find(([, h]) => h.steering?.target === target && h.steering.id === id);
+    if (entry) acceptHeld(username, target, entry[0], entry[1]);
+  },
   begin(keep, receipt) {
     const turn = String(keep.turn);
     return new Promise<RetrySave | undefined>((resolve) => savingAnswers.set(turn, { receipt, resolve }));
@@ -4628,6 +4639,11 @@ assistantApp.get("/chats/:id/cleanup", async (c) => {
   return c.json(view);
 });
 
+export function steerText(username: string, messages: AssistantMessage[], asked: AssistantMessage, pasted: AssistantPaste[]) {
+  const comments = asked.notes?.length ? openNotes(username, messages, new Set(asked.notes)) : "";
+  return [asked.text, asked.quote, ...pasted.map((p) => p.name + "\n" + p.text), comments].filter(Boolean).join("\n\n");
+}
+
 // A steer is addressed to both messages. If either has moved on, never redirect
 // it to whatever is now running. Keep the queued reply until the worker accepts.
 async function steerHeld(username: string, target: string, queued: string) {
@@ -4642,19 +4658,32 @@ async function steerHeld(username: string, target: string, queued: string) {
   // Keep uploads and context that need a fresh folder intact in the ordinary queue.
   if (h.send || h.fromTurn || h.files.length || asked.images?.length || asked.adds?.length || asked.refs?.length ||
       asked.folders?.length || asked.clips?.length || asked.localFiles?.length || asked.resumeOf || asked.task || asked.internal) return false;
-  const input = [asked.text, asked.quote, ...h.pasted.map((p) => p.name + "\n" + p.text)].filter(Boolean).join("\n\n");
+  const input = steerText(username, list, asked, h.pasted);
   if (h.pasted.length) keepPastes(username, asked.id, h.pasted);
-  if (!await steerReply(active.signal, input)) return false;
+  if (h.steering?.target === target) return false;
+  const id = randomUUID();
+  h.steering = { target, id };
+  save(username);
+  const accepted = await steerReply(active.signal, input, () => acceptHeld(username, target, queued, h), id);
+  if (!accepted && h.steering?.id === id) {
+    delete h.steering;
+    save(username);
+  }
+  return accepted;
+}
+
+function acceptHeld(username: string, target: string, queued: string, h: Held) {
   const current = chatWith(load(username), target)?.messages;
-  if (!current || runsOf(username).get(target) !== active || load(username).held?.[queued] !== h ||
-      !current.includes(waiting) || !current.includes(asked)) return false;
+  const asked = current?.find((m) => m.id === h.ask);
+  const waiting = current?.find((m) => m.id === queued);
+  if (!current || !asked || !waiting || waiting.wait?.for !== "reply" ||
+      load(username).held?.[queued] !== h || !current.some((m) => m.id === target && m.status === "thinking")) return;
   delete load(username).held![queued];
   asked.steerOf = target;
   current.splice(current.indexOf(waiting), 1);
   current.splice(current.indexOf(asked), 1);
   current.splice(current.findIndex((m) => m.id === target), 0, asked);
   save(username);
-  return true;
 }
 
 assistantApp.post("/steer", async (c) => {

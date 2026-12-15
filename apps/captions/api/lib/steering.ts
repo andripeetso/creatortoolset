@@ -4,35 +4,45 @@ import { randomUUID } from "node:crypto";
 // Only the current relay request may collect input for it. A rejected or undelivered
 // message stays in the chat's ordinary queue.
 const active = new WeakMap<AbortSignal, Steering>();
-export function steerReply(signal: AbortSignal, text: string): Promise<boolean> {
-  return active.get(signal)?.offer(text) ?? Promise.resolve(false);
+export function steerReply(signal: AbortSignal, text: string, accepted?: () => void, id?: string): Promise<boolean> {
+  return active.get(signal)?.offer(text, accepted, id) ?? Promise.resolve(false);
+}
+
+export function canSteer(signal?: AbortSignal): boolean | undefined {
+  return signal && active.get(signal)?.supported;
 }
 
 export class Steering {
   private input?: { id: string; text: string; finish: (accepted: boolean) => void; sent: boolean };
   private wake?: () => void;
-  private native = false;
+  supported?: boolean;
   private closed = false;
 
   constructor(private readonly signal: AbortSignal) {
     active.set(signal, this);
   }
 
-  offer(text: string): Promise<boolean> {
-    if (this.closed || this.input || this.signal.aborted || !text.trim()) return Promise.resolve(false);
+  offer(text: string, accepted?: () => void, id: string = randomUUID()): Promise<boolean> {
+    if (this.supported === false || this.closed || this.input || this.signal.aborted || !text.trim()) return Promise.resolve(false);
     return new Promise((resolve) => {
-      const id = randomUUID();
       // A previous Mac app may have no input channel. Don't hold the sender open for it.
       const timer = setTimeout(() => {
         if (!this.input?.sent) this.ack(id, false);
       }, 15_000);
-      this.input = { id, text, sent: false, finish: (ok) => { clearTimeout(timer); resolve(ok); } };
+      this.input = {
+        id, text, sent: false,
+        finish: (ok) => {
+          clearTimeout(timer);
+          resolve(ok);
+          if (ok) accepted?.();
+        },
+      };
       this.wake?.();
     });
   }
 
   async listen(): Promise<{ id?: string; text?: string }> {
-    this.native = true;
+    this.supported = true;
     if (!this.input && !this.closed) {
       this.wake?.();
       await new Promise<void>((resolve) => {
@@ -51,20 +61,17 @@ export class Steering {
     return { id: input.id, text: input.text };
   }
 
-  // A worker with only a one-shot command can still read new instructions on
-  // its next tool result. Never send the same input over both paths.
-  takeForTool() {
-    if (this.native || !this.input) return;
-    const { id, text } = this.input;
-    this.ack(id, true);
-    return text;
+  unavailable() {
+    this.supported = false;
+    if (this.input && !this.input.sent) this.ack(this.input.id, false);
   }
 
   ack(id: string, accepted: boolean) {
-    if (this.input?.id !== id) return;
+    if (this.input?.id !== id) return false;
     const input = this.input;
     this.input = undefined;
     input.finish(accepted);
+    return true;
   }
 
   close() {

@@ -1407,11 +1407,25 @@ final class RelayTests: XCTestCase {
             if let tmp = old.1 { setenv("TMPDIR", tmp, 1) } else { unsetenv("TMPDIR") }
         }
         let mcp = #","mcp":{"url":"http://127.0.0.1:\#(server.port)/api/mcp","token":"\#(token)"}"#
-        for (name, extra) in [("plain", #","web":false"#), ("pasted", #","web":true,"files":{"notes.md":"Tiny Acrobatics notes"}"#)] {
+        for (name, extra) in [("plain", #","web":false"#), ("pasted", #","web":true,"files":{"notes.md":"Tiny Acrobatics notes"}"#),
+                              ("live", #","web":false,"files":{"notes.md":"Tiny Acrobatics notes"}"#)] {
             server.reset()
-            let req = request(#"{"id":"standin","system":"S","user":"Do the task.","driver":"grok","effort":"low""# + extra + mcp + "}")
+            var req = request(#"{"id":"standin","system":"S","user":"Do the task.","driver":"grok","effort":"low""# + extra + mcp + "}")
+            if name == "live" {
+                var sent = false
+                req.liveInput = LiveInput { body in
+                    if !body.isEmpty { return [:] }
+                    guard !sent else { return nil }
+                    sent = true
+                    return ["id": "one", "text": "Keep the answer short"]
+                }
+            }
             let answer = try runAnswer(req, try requestOptions(req), cli: cli, work: root, send: { _ in true }, step: { _ in })
             let seen = server.bodies
+            if let input = req.liveInput {
+                XCTAssertEqual(input.finish(), ["one"])
+                XCTAssertTrue(seen.contains("Keep the answer short"))
+            }
             print("GROK STAND-IN \(cliVersion(cli) ?? cli) \(name): offered \(server.offered.sorted()), outside file read: \(seen.contains(canary))")
             XCTAssertEqual(answer.text, "DONE", name)
             // the app's tool is still found and runs

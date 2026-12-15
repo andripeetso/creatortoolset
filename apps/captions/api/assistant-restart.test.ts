@@ -47,6 +47,7 @@ async function person(s: Server, name: string, driver: "claude" | "codex" = "cla
     send: (text: string, pasted?: { name: string; text: string }[]) => on.app.request("/api/assistant/turn", json({ text, pasted }, { cookie })),
     poll: (body: unknown, signal?: AbortSignal) => on.app.request("/api/devices/relay/wait", { ...json(body, device), signal }),
     stop: () => on.app.request("/api/assistant/stop", json({}, { cookie })),
+    steer: (target: string, queued: string) => on.app.request("/api/assistant/steer", json({ target, queued }, { cookie })),
     claim: async (background = false, activeReplies?: string[]) => (await (await on.app.request("/api/devices/relay/wait", json({ background, activeReplies }, device))).json()) as Job,
     relay: (id: string, what: string, body: unknown) => on.app.request(`/api/devices/relay/${id}/${what}`, json(body, device)),
     checkpoint: async (token: string, handoff = false) => {
@@ -98,6 +99,28 @@ describe("a restart of the server while the Mac writes a reply", () => {
     expect(readdirSync(path.join(DATA, "mac-claude-open"))).toEqual([]);
     expect((await ana(after).tools(job.mcp.token)).status).toBe(401);
     expect(Object.values(await after.macUsageSince(Date.now() - 3_600_000))).toMatchObject([{ Assistant: { calls: 1, tokens: 15 } }]);
+  });
+
+  it("matches a lost steer acknowledgement to the saved queue after a restart", async () => {
+    const before = await boot();
+    const user = await person(before, "resuming");
+    await user(before).send("Write a draft");
+    const job = await user(before).claim();
+    const first = await user(before).reply();
+    await user(before).send("Shorten it");
+    const queued = await user(before).reply();
+    const pending = user(before).steer(first.id, queued.id);
+    const input = await (await user(before).relay(job.id, "steer", {})).json() as { id: string; text: string };
+    expect(input.text).toBe("Shorten it");
+
+    const after = await boot();
+    const result = await user(after).relay(job.id, "done", { text: "Short version", acceptedSteers: [input.id] });
+    expect(result.status).toBe(200);
+    await tick();
+    expect(await user(after).reply()).toMatchObject({ id: first.id, status: "done", text: "Short version" });
+    // Release the old process's simulated HTTP caller too.
+    await user(before).relay(job.id, "steer", { id: input.id, accepted: true });
+    await pending;
   });
 
   it("Stop still stops it, and a permission question still reaches the person", async () => {

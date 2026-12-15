@@ -574,7 +574,7 @@ struct ClaudeStream: RunStream {
                 text += delta["text"] as? String ?? ""
                 // under what it already said: the site takes only a text longer than the one it has, so a sentence
                 // alone, shorter than one before it, never showed
-                updates.append(.text(((narrates ? said : answers) + [text]).joined(separator: "\n\n")))
+                updates.append(.text(narrates ? (said + [text]).joined(separator: "\n\n") : text))
             }
         case "assistant":
             let msg = obj["message"] as? [String: Any] ?? [:]
@@ -600,7 +600,7 @@ struct ClaudeStream: RunStream {
                (obj["origin"] as? [String: Any])?["kind"] as? String == "task-notification" { break }
             var res = obj
             if lastContextTokens > 0 { res["_context"] = lastContextTokens }
-            if res["is_error"] as? Bool != true, let said = res["result"] as? String, !said.isEmpty {
+            if narrates, res["is_error"] as? Bool != true, let said = res["result"] as? String, !said.isEmpty {
                 answers.append(said)
                 res["result"] = answers.joined(separator: "\n\n")
             }
@@ -1045,7 +1045,6 @@ func grokArguments(cwd: String, model: String, effort: String, system: String, w
     let open = allowsNonInteractiveTools(asks: asks, permissionMode: permissionMode)
     var args = ["--prompt-file", promptFile, "--verbatim",
                 "--output-format", "streaming-messages-json", "--include-partial-messages"]
-    if !open { args += ["--no-memory", "--no-subagents"] }
     args += ["--cwd", cwd]
     if let e = explicitEffort(effort) { args += ["--reasoning-effort", e] }
     if open {
@@ -1054,16 +1053,29 @@ func grokArguments(cwd: String, model: String, effort: String, system: String, w
         if !model.isEmpty { args += ["-m", model] }
         if !web { args.append("--disable-web-search") }
     } else {
-        args += ["--permission-mode", "dontAsk",
-                 "--system-prompt-override", system, "--disallowed-tools", "run_terminal_cmd,search_replace,Agent"]
+        args += ["--system-prompt-override", system] + restrictedGrokTools(web: web, mcp: mcp)
         if !model.isEmpty { args += ["-m", model] }
-        args += ["--tools", web ? grokWebTools : "todo_write"]
-        for rule in ["Read(**)", "Edit", "Write", "Bash"] { args += ["--deny", rule] }
-        if !web { args.append("--disable-web-search") }
     }
-    if mcp { args += ["--allow", "MCPTool(creator-toolset__*)"] }
+    if open && mcp { args += ["--allow", "MCPTool(creator-toolset__*)"] }
     if !resume.isEmpty { args += ["--resume", resume] + (fork ? ["--fork-session"] : []) }
     return args
+}
+
+func restrictedGrokTools(web: Bool, mcp: Bool) -> [String] {
+    var args = ["--no-memory", "--no-subagents", "--permission-mode", "dontAsk",
+                "--disallowed-tools", "run_terminal_cmd,search_replace,Agent", "--tools", web ? grokWebTools : "todo_write"]
+    for rule in ["Read(**)", "Edit", "Write", "Bash"] { args += ["--deny", rule] }
+    if !web { args.append("--disable-web-search") }
+    if mcp { args += ["--allow", "MCPTool(creator-toolset__*)"] }
+    return args
+}
+
+func checkGrokRules(_ cli: String) throws {
+    switch grokSupportsRules(cli) {
+    case .some(false): throw ClaudeFailure(message: grokTooOld)
+    case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Grok didn't start in time. Try again.")
+    default: break
+    }
 }
 
 /// Oldest Grok CLI version measured with `--deny` and `--tools` (1.0.4 and 1.0.77).

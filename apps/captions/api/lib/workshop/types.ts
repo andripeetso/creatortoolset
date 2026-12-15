@@ -441,6 +441,8 @@ export interface FileRef {
 
 export interface ChatMessage {
   id: string;
+  steerIds?: string[];
+  canSteer?: boolean;
   role: "user" | "assistant";
   text: string;
   at: number;
