@@ -6,9 +6,8 @@ import { indexZip } from "../../contracts/zip-index";
 const inflate = promisify(inflateRaw);
 type Node = { id: number; type: string; name?: string; children?: number[]; transform?: number[] };
 
-/** Check the archive before replacing a good copy. Read the slide order from the actual saved page,
- * independent of the tab, selection or edits made on the Mac while the upload was travelling. */
-export async function designerSlides(bytes: Buffer): Promise<DesignNative["frames"]> {
+/** Read the slides from the chosen page in the archive. The file's opening page can be different. */
+export async function designerSlides(bytes: Buffer, page?: number): Promise<DesignNative["frames"]> {
   const entries = indexZip(bytes);
   let document: Buffer | undefined;
   for (const [name, entry] of entries) {
@@ -28,8 +27,9 @@ export async function designerSlides(bytes: Buffer): Promise<DesignNative["frame
   };
   if (doc.format !== "figcraft" || doc.version !== 1 || !Array.isArray(doc.pages) || !doc.pages.length) throw Error("Missing pages");
   for (const image of doc.imageIndex ?? []) if (!entries.has(`images/${image.hash}`)) throw Error("Missing picture");
-  const current = doc.current_page ?? doc.pages[0]!;
-  if (!doc.pages.includes(current)) throw Error("Missing current page");
+  const opening = doc.current_page ?? doc.pages[0]!;
+  const current = page ?? opening;
+  if (!doc.pages.includes(opening) || !Number.isSafeInteger(current) || !doc.pages.includes(current)) throw Error("Missing page");
   for (const id of doc.pages) if (doc.nodes[id]?.type !== "page") throw Error("Missing page");
   for (const node of Object.values(doc.nodes)) {
     if (!Number.isSafeInteger(node.id) || !node.type || doc.nodes[node.id] !== node) throw Error("Damaged layer");

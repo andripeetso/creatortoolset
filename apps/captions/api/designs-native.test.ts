@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { DESIGN_LIMITS, type Design, type DesignListed } from "../contracts/design";
-import { designerFixture as doc, slidePng as png } from "./lib/designer-fixture";
+import { designerArchive, designerFixture as doc, slidePng as png } from "./lib/designer-fixture";
 
 const dataDir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "designs-native-"));
 process.env.DATA_DIR = dataDir;
@@ -41,6 +41,23 @@ describe("native document revisions", () => {
     expect(saved.pages).toEqual(d.pages);
     return { d, p, original, initial, saved, rev: saved.native!.revision!, at: saved.native!.at };
   }
+
+  it("exports the selected page without changing the file's opening page", async () => {
+    const { p, at } = await start();
+    const bytes = await designerArchive({ pages: [1, 3], current_page: 1, nodes: {
+      1: { id: 1, type: "page", children: [2] }, 2: { id: 2, type: "frame", name: "Cover" },
+      3: { id: 3, type: "page", children: [4] }, 4: { id: 4, type: "frame", name: "Video" },
+    } });
+    const revision = randomUUID();
+    const url = p + "?since=" + at + "&revision=" + revision;
+    expect((await send("PUT", url + "&page=4", bytes)).status).toBe(400);
+    const selected = await (await send("PUT", url + "&page=3", bytes)).json<Design>();
+    expect(selected.native).toMatchObject({ page: 3, frames: [{ id: 4, name: "Video" }] });
+    expect((await send("PUT", url + "&page=1", bytes)).status).toBe(409);
+    expect(await (await send("GET", p)).bytes()).toEqual(bytes);
+    const opening = await (await send("PUT", p + "?since=" + selected.native!.at, bytes)).json<Design>();
+    expect(opening.native?.frames.map((f) => f.id)).toEqual([2]);
+  });
 
   it("keeps emoji whole at the title boundary", async () => {
     for (const n of [111, 112, 113, 119]) {

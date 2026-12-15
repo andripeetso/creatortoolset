@@ -1,6 +1,7 @@
 //! In-place video previews. Only the canvas gets the buttons and the preview pixels. The design,
 //! including the playhead the presenter or an export sees, never changes.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -9,10 +10,12 @@ use egui::{Align2, Color32, CursorIcon, Id, Rect, Sense, TextureHandle, Ui, Vec2
 use figcraft_doc::color::{PaintKind, Playhead};
 use figcraft_doc::{Document, NodeId, NodeKind, geom};
 use figcraft_engine::{DocState, ToolId};
-use figcraft_render::{View, images};
+use figcraft_render::View;
 use figcraft_ui_egui::canvas::render_worker::{Job, Pixels, Worker};
 use figcraft_ui_egui::icons::{self, Icon};
 use figcraft_ui_egui::{FigApp, a11y, theme};
+
+use crate::video;
 
 struct Clip {
     id: NodeId,
@@ -24,33 +27,12 @@ struct Clip {
     looping: bool,
 }
 
-/// One control per layer, for the topmost visible video. A movie waiting for a click can be previewed too.
-fn collect(doc: &Document, id: NodeId, clips: &mut Vec<Clip>) {
-    let Some(node) = doc.node(id).filter(|n| n.visible && n.opacity > 0.0) else { return };
-    for (paint, p) in node.fills.iter().chain(&node.strokes).rev().enumerate() {
-        let PaintKind::Image(image) = &p.kind else { continue };
-        let data = doc.images.get(&image.image);
-        if !p.visible || p.opacity <= 0.0 || !images::is_video(&image.image, data) {
-            continue;
-        }
-        if let Some((duration, frame)) = images::video_timing(&image.image, data)
-            && let Some(mut bounds) = doc.world_bounds(id)
-        {
-            for parent in doc.ancestors(id) {
-                if doc.node(parent).is_some_and(|n| n.clip && !n.is_page())
-                    && let Some(area) = doc.world_bounds(parent)
-                {
-                    bounds = bounds.intersect(area);
-                }
-            }
-            if bounds.area() > 0.0 {
-                clips.push(Clip { id, paint, bounds, duration, frame, looping: image.video.looping });
-            }
-            break;
-        }
-    }
-    for &child in &node.children {
-        collect(doc, child, clips);
+impl Clip {
+    fn frame_at(&self, seconds: f64) -> u64 {
+        // The mean frame length is duration / sample count. Recover the integer count
+        // before clamping, or the last seek of a looping clip can wrap to its first frame.
+        let count = (self.duration / self.frame).round() as u64;
+        ((seconds / self.frame).floor() as u64).min(count.saturating_sub(1))
     }
 }
 
@@ -58,11 +40,32 @@ fn collect(doc: &Document, id: NodeId, clips: &mut Vec<Clip>) {
 pub struct VideoControls {
     source: Option<(u64, NodeId, Weak<Document>)>,
     clips: Vec<Clip>,
+    timings: HashMap<String, Option<(f64, f64)>>,
     active: Option<Preview>,
     saving: Option<Save>,
 }
 
 impl VideoControls {
+    /// One control per layer. Keep timing by content hash so edits never churn the renderer's player cache.
+    fn collect(&mut self, doc: &Document, id: NodeId) {
+        let Some(node) = doc.node(id).filter(|node| video::visible(node, false)) else { return };
+        if let Some((paint, image)) = video::videos(doc, node).next()
+            && let Some(bounds) = video::bounds(doc, id)
+        {
+            let timing = self.timings.entry(image.image.clone()).or_insert_with(|| {
+                let bytes = doc.images.get(&image.image)?.bytes()?;
+                let (duration, frame) = figcraft_format::video::Clip::open(bytes)?.timing();
+                (duration > 0.0 && frame > 0.0).then_some((duration, frame))
+            });
+            if let Some((duration, frame)) = *timing {
+                self.clips.push(Clip { id, paint, bounds, duration, frame, looping: image.video.looping });
+            }
+        }
+        for &child in &node.children {
+            self.collect(doc, child);
+        }
+    }
+
     pub fn stop(&mut self) {
         self.active = None;
     }
@@ -84,6 +87,7 @@ impl VideoControls {
             self.stop();
             self.source = None;
             self.clips.clear();
+            self.timings.clear();
             return;
         };
         let state = &app.ui;
@@ -112,17 +116,18 @@ impl VideoControls {
         if !self.source.as_ref().is_some_and(|(uid, page, doc)| *uid == key.0 && *page == root && doc.ptr_eq(&key.2)) {
             self.stop();
             self.clips.clear();
-            collect(&ds.doc, root, &mut self.clips);
+            self.timings.retain(|hash, _| ds.doc.images.contains_key(hash));
+            self.collect(&ds.doc, root);
             self.source = Some(key);
         }
         if self.clips.is_empty() {
             return;
         }
         let mut canvas = app.canvas.rect.intersect(ui.clip_rect());
-        canvas.max.y -= ds.view.bottom_inset as f32;
         if ds.view.rulers {
             canvas.min += Vec2::splat(20.0);
         }
+        let controls = canvas.with_max_y(canvas.bottom() - ds.view.bottom_inset as f32);
         let visible = |clip: &Clip| {
             let b = clip.bounds;
             let rect = Rect::from_min_max(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).intersect(canvas);
@@ -137,7 +142,7 @@ impl VideoControls {
             && let Some(rect) = visible(clip)
         {
             current = Some(clip.id);
-            bar = control_bar(rect, canvas);
+            bar = control_bar(rect, controls);
             preview.advance(clip, now);
             preview.draw(app, ui, ds, clip, rect);
             let action = preview.controls(ui, clip, bar, now, self.saving.is_some());
@@ -152,7 +157,7 @@ impl VideoControls {
         for clip in &self.clips {
             if current != Some(clip.id)
                 && let Some(rect) = visible(clip)
-                && badge(ui, clip, rect, bar)
+                && badge(ui, clip, rect.intersect(controls), bar)
             {
                 self.active = Some(Preview::new(ui.ctx(), clip.id, now));
                 ui.ctx().request_repaint();
@@ -160,6 +165,18 @@ impl VideoControls {
         }
         if let Some(id) = export {
             self.saving = Some(Save::start(app, ui.ctx().clone(), ds.doc.clone(), id));
+        }
+    }
+
+    /// Put the playing pixels directly over the page texture, underneath selection handles
+    /// and the floating toolbar. The full canvas remains visible on both sides of the toolbar.
+    pub fn composite(&self, ctx: &egui::Context, shapes: &mut [egui::epaint::ClippedShape]) {
+        let Some((preview, _)) = self.active.as_ref().and_then(|p| p.picture.as_ref()) else { return };
+        let Some(at) = shapes.iter().rposition(|s| s.shape.texture_id() == preview.id()) else { return };
+        let textures = ctx.tex_manager();
+        let textures = textures.read();
+        if let Some(page) = shapes[..at].iter().rposition(|s| textures.meta(s.shape.texture_id()).is_some_and(|t| t.name == "figcraft-canvas")) {
+            shapes[page + 1..=at].rotate_right(1);
         }
     }
 }
@@ -221,6 +238,9 @@ fn pill(ui: &Ui, rect: Rect, hover: bool) {
 }
 
 fn badge(ui: &Ui, clip: &Clip, rect: Rect, bar: Rect) -> bool {
+    if rect.height() < 16.0 {
+        return false;
+    }
     let duration = clock(clip.duration, clip.duration);
     let text = ui.painter().layout_no_wrap(duration, theme::semibold(12.0), Color32::WHITE);
     let size = 28.0_f32.min(rect.width()).min(rect.height());
@@ -283,7 +303,7 @@ impl Preview {
     /// Render just this patch of the page on the Designer's render thread. Rendering the layer
     /// alone would lose its crop mask and paint over any text or graphics in front of it.
     fn draw(&mut self, app: &FigApp, ui: &Ui, ds: &DocState, clip: &Clip, rect: Rect) {
-        let frame = (self.at / clip.frame).floor().min((clip.duration / clip.frame).ceil() - 1.0) as u64;
+        let frame = clip.frame_at(self.at);
         let origin = app.to_page(rect.min);
         let scale = ds.view.zoom * f64::from(ui.ctx().pixels_per_point());
         let key = (frame, origin, rect.size(), scale);
@@ -346,7 +366,7 @@ impl Preview {
             }
         }
         let save = Rect::from_center_size(bar.right_center() - vec2(55.0, 0.0), vec2(46.0, 26.0));
-        let mp4 = button(ui, save, id.with("mp4"), if saving { "Exporting MP4…" } else { "Export MP4" });
+        let mp4 = button(ui, save, id.with("mp4"), if saving { "Exporting MP4…" } else { "Export MP4 · For sound turn off Mute in Prototype" });
         if mp4.hovered() || mp4.has_focus() {
             ui.painter().rect_filled(save, 6.0, Color32::from_white_alpha(48));
         }
@@ -457,6 +477,77 @@ mod tests {
     }
 
     #[test]
+    fn seeking_to_the_end_of_a_loop_stays_on_its_last_picture() {
+        let clip = Clip { id: NodeId(1), paint: 0, bounds: geom::Rect::ZERO, duration: 1.12, frame: 0.04, looping: true };
+        assert_eq!(clip.frame_at(0.0), 0);
+        assert_eq!(clip.frame_at(1.079), 26);
+        for seconds in [1.08, 1.119, 1.12, 1.121] {
+            assert_eq!(clip.frame_at(seconds), 27);
+        }
+    }
+
+    #[test]
+    fn more_than_eight_clips_keep_their_timing_across_edits() {
+        let (mut session, _, _) = design();
+        for grey in 1..=8 {
+            let made = session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 32, "height": 32})).unwrap();
+            let id = NodeId(made["id"].as_u64().unwrap());
+            let doc = session.doc_mut().unwrap();
+            let bytes = figcraft_format::video::test_clip(&[grey * 24, 120]).unwrap();
+            let (hash, ..) = figcraft_format::add_image(doc, bytes).unwrap();
+            doc.get_mut(id).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+        }
+        let mut controls = VideoControls::default();
+        for x in [0, 10] {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 1, "height": 1})).unwrap();
+            let ds = session.ds().unwrap();
+            controls.clips.clear();
+            controls.collect(&ds.doc, ds.page);
+            assert_eq!(controls.timings.len(), 9);
+            assert_eq!(controls.clips.len(), 9);
+            assert_eq!(controls.clips.iter().filter(|c| c.duration == 0.2).count(), 8);
+        }
+    }
+
+    #[test]
+    fn preview_extends_to_the_bottom_of_the_canvas_behind_the_toolbar() {
+        let (session, video, _) = design();
+        let mut app = FigApp::new(session, Box::new(figcraft_ui_egui::NoServices));
+        let ctx = framework::headless_context();
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        app.canvas.rect = canvas;
+        let view = &mut app.session.ds_mut().unwrap().view;
+        view.vw = 800.0;
+        view.vh = 400.0;
+        view.cx = 0.0;
+        view.cy = -170.0;
+        view.zoom = 1.0;
+        view.bottom_inset = 60.0;
+        let mut controls = VideoControls::default();
+        let input = egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
+        ctx.run_ui(input.clone(), |ui| controls.show(&mut app, ui)).textures_delta.clear();
+        let texture = |name| ctx.load_texture(name, egui::ColorImage::filled([1, 1], Color32::WHITE), Default::default());
+        let page = texture("figcraft-canvas");
+        let picture = texture("Video preview");
+        let mut preview = Preview::new(&ctx, video, 0.0);
+        preview.picture = Some((picture.clone(), View { origin: (-310.0, -90.0), scale: 1.0, width: 300, height: 180 }));
+        controls.active = Some(preview);
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.painter().image(page.id(), canvas, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            ui.painter().rect_filled(Rect::from_min_max(pos2(200.0, 340.0), pos2(600.0, 388.0)), 8.0, Color32::BLACK);
+            controls.show(&mut app, ui);
+        });
+        controls.composite(&ctx, &mut out.shapes);
+        out.textures_delta.clear();
+        let page = out.shapes.iter().position(|s| s.shape.texture_id() == page.id()).unwrap();
+        let movie = &out.shapes[page + 1];
+        assert_eq!(movie.shape.texture_id(), picture.id(), "toolbar paints after the movie");
+        assert_eq!(movie.clip_rect.bottom(), canvas.bottom());
+        let bar = ctx.read_response(Id::unique(("preview", video)).with("bar")).unwrap();
+        assert!(bar.rect.bottom() <= 340.0);
+    }
+
+    #[test]
     fn small_clips_keep_their_picture_clear_and_controls_inside_the_canvas() {
         let canvas = Rect::from_min_size(pos2(260.0, 40.0), vec2(500.0, 400.0));
         for y in [60.0, 370.0] {
@@ -477,8 +568,9 @@ mod tests {
         image.video.looping = false;
         image.video.autoplay = false;
         let ds = session.ds().unwrap();
-        let mut clips = Vec::new();
-        collect(&ds.doc, ds.page, &mut clips);
+        let mut controls = VideoControls::default();
+        controls.collect(&ds.doc, ds.page);
+        let clips = &controls.clips;
         assert_eq!(clips.len(), 1);
         let clip = &clips[0];
         assert_eq!(clip.id, video);
@@ -494,8 +586,9 @@ mod tests {
         let doc = session.doc_mut().unwrap();
         doc.get_mut(other).unwrap().fills = doc.node(video).unwrap().fills.clone();
         let ds = session.ds().unwrap();
-        let mut clips = Vec::new();
-        collect(&ds.doc, ds.page, &mut clips);
+        let mut controls = VideoControls::default();
+        controls.collect(&ds.doc, ds.page);
+        let clips = &controls.clips;
         assert_eq!(clips.len(), 2);
         let clip = clips.iter().find(|c| c.id == video).unwrap();
         let view = View { origin: (-320.0, -100.0), scale: 1.0, width: 640, height: 200 };

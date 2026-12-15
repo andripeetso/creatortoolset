@@ -660,6 +660,8 @@ export interface DesignNative {
   size: number;
   /** Immutable picture set of this save. Older documents predate revision folders. */
   revision?: string;
+  /** On multi-page designs the slides may come from a different page than the one the file opens on. */
+  page?: number;
   /**
    * The current page's top-level frames, ordered from left to right. A zero width means the render is pending. `ms`: the
    * frame moves (a video fills one of its layers, or it has keyframes) and plays that long, as the Mac app's Designer

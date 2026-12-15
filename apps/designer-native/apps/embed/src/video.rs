@@ -12,7 +12,7 @@
 //! a video, and a frame at one moment of it to look at.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,8 +23,8 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use figcraft_doc::anim::motion;
-use figcraft_doc::color::PaintKind;
-use figcraft_doc::{Document, ExportSetting, NodeId, NodeKind};
+use figcraft_doc::color::{ImagePaint, PaintKind};
+use figcraft_doc::{Document, ExportSetting, Node, NodeId, NodeKind, geom};
 use figcraft_engine::DocState;
 use figcraft_engine::cmd::animation::LaidOutText;
 use figcraft_engine::cmd::file::{drawn_layers, export_area, load};
@@ -39,55 +39,91 @@ pub struct Length {
     pub fps: u32,
 }
 
-/// `id` and the layers in it that show: a hidden group hides what is in it.
-fn shown(doc: &Document, id: NodeId, out: &mut HashSet<NodeId>) {
-    let Some(node) = doc.node(id).filter(|node| node.visible) else { return };
-    out.insert(id);
-    for child in &node.children {
-        shown(doc, *child, out);
+/// A hidden group hides its children too. A movie can reveal a layer that starts transparent.
+pub(super) fn visible(node: &Node, animated: bool) -> bool {
+    node.visible && (node.opacity > 0.0 || (animated && node.motion.animates(motion::AnimProperty::Opacity)))
+}
+
+/// Position in the paint stack, counted from the top, and the playable fill or stroke.
+pub(super) fn videos<'a>(doc: &'a Document, node: &'a Node) -> impl Iterator<Item = (usize, &'a ImagePaint)> {
+    node.fills.iter().chain(&node.strokes).rev().enumerate().filter_map(|(index, paint)| {
+        let PaintKind::Image(image) = &paint.kind else { return None };
+        (paint.visible && paint.opacity > 0.0 && figcraft_render::images::is_video(&image.image, doc.images.get(&image.image))).then_some((index, image))
+    })
+}
+
+pub(super) fn bounds(doc: &Document, id: NodeId) -> Option<geom::Rect> {
+    let mut area = doc.world_bounds(id)?;
+    for parent in doc.ancestors(id) {
+        if doc.node(parent).is_some_and(|n| n.clip && n.kind.is_frame_like()) {
+            area = area.intersect(doc.world_bounds(parent)?);
+        }
+    }
+    (area.area() > 0.0).then_some(area)
+}
+
+/// One walk of this slide, even on a page with many slides. Counting movies needs no video players.
+#[derive(Default)]
+struct Contents<'a> {
+    animated: bool,
+    clips: Vec<&'a ImagePaint>,
+}
+
+impl<'a> Contents<'a> {
+    fn of(doc: &'a Document, frame: NodeId) -> Self {
+        let mut contents = Self::default();
+        contents.visit(doc, frame, false);
+        contents
+    }
+
+    fn visit(&mut self, doc: &'a Document, id: NodeId, moving_parent: bool) {
+        let Some(node) = doc.node(id).filter(|node| visible(node, true)) else { return };
+        self.animated |= !node.motion.is_empty();
+        // A layer moving into its frame can start completely outside it.
+        let moves = moving_parent || !node.motion.is_empty();
+        let mut fills = videos(doc, node).peekable();
+        if fills.peek().is_some() && (moves || bounds(doc, id).is_some()) {
+            self.clips.extend(fills.map(|(_, image)| image));
+        }
+        for &child in &node.children {
+            self.visit(doc, child, moves);
+        }
+    }
+
+    fn sounds(&self, doc: &Document) -> impl Iterator<Item = (Option<Arc<Vec<u8>>>, bool)> {
+        self.clips.iter().filter(|image| !image.video.muted).map(move |image| (doc.images.get(&image.image).and_then(|data| data.bytes()), image.video.looping))
     }
 }
 
-/// How long `frame` plays, and whether keyframes or clips move its layers; `None` for a still. A timeline the person
+/// How long `frame` plays, or `None` for a still. A timeline the person
 /// set is the length, at its rate. Else it is the longest video filling one of the frame's layers, once through: a
 /// timeline nobody set is two seconds, and a video with a title fading in over it is not cut to that.
-fn plan(doc: &Document, frame: NodeId) -> Option<(Length, bool)> {
+fn plan(doc: &Document, frame: NodeId, contents: &Contents<'_>) -> Option<Length> {
     let page = doc.page_of(frame)?;
-    let mut inside = HashSet::new();
-    shown(doc, frame, &mut inside);
-    let animated = motion::animated_nodes(doc, page).iter().any(|id| inside.contains(id));
+    let animated = contents.animated;
     if let Some(timeline) = doc.timelines.get(&page).filter(|_| animated) {
-        return Some((Length { ms: timeline.duration_ms, fps: timeline.fps }, true));
+        return Some(Length { ms: timeline.duration_ms, fps: timeline.fps });
     }
-    let mut longest: Option<(f64, f64)> = None;
-    for node in inside.iter().filter_map(|id| doc.node(*id)) {
-        for paint in node.fills.iter().chain(&node.strokes).filter(|paint| paint.visible && paint.opacity > 0.0) {
-            let PaintKind::Image(image) = &paint.kind else { continue };
-            let data = doc.images.get(&image.image);
-            if !figcraft_render::images::is_video(&image.image, data) {
-                continue;
-            }
-            let timing = figcraft_render::images::video_timing(&image.image, data);
-            if let Some(timing) = timing.filter(|timing| longest.is_none_or(|(secs, _)| timing.0 > secs)) {
-                longest = Some(timing);
-            }
-        }
-    }
+    let longest = contents
+        .clips
+        .iter()
+        .filter_map(|image| figcraft_render::images::video_timing(&image.image, doc.images.get(&image.image)))
+        .max_by(|a, b| a.0.total_cmp(&b.0));
     let Some((secs, per_frame)) = longest else {
         let timeline = motion::TimelineSettings::default();
-        return animated.then_some((Length { ms: timeline.duration_ms, fps: timeline.fps }, true));
+        return animated.then_some(Length { ms: timeline.duration_ms, fps: timeline.fps });
     };
     let mut fps = (1.0 / per_frame).round().clamp(1.0, 240.0) as u32;
     // a phone's 60 a second is twice the pictures to draw, for a video no feed plays smoother than 30
     while fps > 30 {
         fps /= 2;
     }
-    Some((Length { ms: (secs * 1000.0).round().max(1.0) as u32, fps }, animated))
+    Some(Length { ms: (secs * 1000.0).round().max(1.0) as u32, fps })
 }
 
 /// How long `frame` plays; `None` for a still.
 pub fn length(doc: &Document, frame: NodeId) -> Option<Length> {
-    plan(doc, frame).map(|(length, _)| length)
+    plan(doc, frame, &Contents::of(doc, frame))
 }
 
 /// Name the files on the Export button before a save or a render. Count the same top-level
@@ -110,7 +146,8 @@ impl ExportSummary {
             for &id in &ds.doc.node(ds.page)?.children {
                 if ds.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Frame)) {
                     counts.0 += 1;
-                    counts.1 += usize::from(length(&ds.doc, id).is_some());
+                    let contents = Contents::of(&ds.doc, id);
+                    counts.1 += usize::from(contents.animated || !contents.clips.is_empty());
                 }
             }
             self.counts = counts;
@@ -123,10 +160,8 @@ impl ExportSummary {
 /// A presentation can wait for a click. A movie has no click, so its clips play from the start.
 /// Only copy the document when a layer needs that change, once for the entire render.
 fn for_export(doc: &Document, frame: NodeId) -> Cow<'_, Document> {
-    let mut inside = HashSet::new();
-    shown(doc, frame, &mut inside);
     let mut copy = Cow::Borrowed(doc);
-    for id in inside {
+    for id in doc.subtree(frame) {
         let Some(node) = doc.node(id) else { continue };
         if !node.fills.iter().chain(&node.strokes).any(|p| matches!(&p.kind, PaintKind::Image(i) if !i.video.autoplay)) {
             continue;
@@ -159,19 +194,20 @@ fn picture(doc: &Document, frame: NodeId, animated: bool, secs: f64) -> Result<f
 
 /// `frame` as a PNG of the moment `secs` into its video: what one picture of [`mp4`] shows, to look at.
 pub fn still(doc: &Document, frame: NodeId, secs: f64) -> Result<Vec<u8>, String> {
-    let animated = plan(doc, frame).is_some_and(|(_, animated)| animated);
+    let animated = Contents::of(doc, frame).animated;
     figcraft_render::encode_png(&picture(&for_export(doc, frame), frame, animated, secs.max(0.0))?)
 }
 
 /// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height}`. `progress` hears
 /// (pictures drawn, pictures in all) after each one, and stops the work by answering `false`.
 pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Value), String> {
-    let (Length { ms, fps }, animated) = plan(doc, frame).ok_or("nothing in this frame moves")?;
+    let contents = Contents::of(doc, frame);
+    let Length { ms, fps } = plan(doc, frame, &contents).ok_or("nothing in this frame moves")?;
     let doc = for_export(doc, frame);
     let count = ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).max(1);
     let mut video: Option<Mp4Encoder> = None;
     for i in 0..count {
-        let picture = picture(&doc, frame, animated, f64::from(i) / f64::from(fps))?;
+        let picture = picture(&doc, frame, contents.animated, f64::from(i) / f64::from(fps))?;
         let encoder = match &mut video {
             Some(encoder) => encoder,
             None => video.insert(Mp4Encoder::new(picture.width(), picture.height(), fps)?),
@@ -184,6 +220,7 @@ pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -
     let video = video.ok_or("the video has no pictures")?;
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(ms))?;
+    let bytes = crate::video_audio::with_sound(bytes, ms, contents.sounds(&doc))?;
     Ok((bytes, json!({"ms": ms, "fps": fps, "frames": count, "width": width, "height": height})))
 }
 
@@ -302,12 +339,12 @@ fn copies() -> PathBuf {
     std::env::temp_dir().join("creator-toolset-designer-movies")
 }
 
-/// Takes away the copies older than `age`: all of them at zero, when a Designer starts.
-pub fn sweep(age: Duration) {
+/// A new Designer can start while another host is still importing a converted movie.
+pub fn sweep() {
     let Ok(entries) = std::fs::read_dir(copies()) else { return };
     for entry in entries.flatten() {
         let since = entry.metadata().and_then(|about| about.modified()).ok().and_then(|at| at.elapsed().ok());
-        if since.is_none_or(|since| since >= age) {
+        if since.is_some_and(|since| since >= COPY_KEPT) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -375,7 +412,7 @@ pub fn playable(path: &Path) -> PathBuf {
     if !is_movie(path) {
         return path.to_path_buf();
     }
-    sweep(COPY_KEPT);
+    sweep();
     let folder = copies().join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let copy = folder.join(format!("{}.mp4", path.file_stem().unwrap_or_default().to_string_lossy()));
     let converted = std::fs::create_dir_all(&folder).is_ok() && convert(path, &copy, &[]);
@@ -592,6 +629,51 @@ mod tests {
     }
 
     #[test]
+    fn transparent_and_clipped_video_does_not_turn_a_still_into_a_movie() {
+        let (mut session, video, _) = design();
+        let slide = session.execute("node.create", &json!({"type":"frame","width":32,"height":32,"x":0,"y":0})).unwrap();
+        let frame = figcraft_doc::NodeId(slide["id"].as_u64().unwrap());
+        session.execute("node.reparent", &json!({"ids":[video], "parent":frame})).unwrap();
+        session.ds_mut().unwrap().path = Some("slides.figcraft".into());
+        let mut summary = super::ExportSummary::default();
+        let mut check = |session: &Session, moves: bool| {
+            let ds = session.ds().unwrap();
+            assert_eq!(summary.for_design(ds).unwrap()["videos"], usize::from(moves));
+            assert_eq!(length(&ds.doc, frame).is_some(), moves);
+        };
+        for id in [video, frame] {
+            session.execute("node.set", &json!({"id":id,"props":{"opacity":0}})).unwrap();
+            check(&session, false);
+            session.execute("node.set", &json!({"id":id,"props":{"opacity":1}})).unwrap();
+            check(&session, true);
+        }
+        session.doc_mut().unwrap().get_mut(frame).unwrap().clip = true;
+        session.execute("node.set", &json!({"id":video,"props":{"x":32}})).unwrap();
+        check(&session, false);
+        session.execute("node.set", &json!({"id":video,"props":{"x":31}})).unwrap();
+        check(&session, true);
+        session.execute("node.set", &json!({"id":video,"props":{"opacity":0}})).unwrap();
+        session.execute("motion.keyframe", &json!({"ids":[video], "property":"Opacity", "time":100, "value":{"Scalar":1.0}})).unwrap();
+        check(&session, true);
+    }
+
+    #[test]
+    fn only_unmuted_visible_video_contributes_sound() {
+        let (mut session, video, _) = design();
+        let audio = |session: &Session| {
+            let doc = session.doc().unwrap();
+            super::Contents::of(doc, video).sounds(doc).map(|(data, loops)| (data.is_some(), loops)).collect::<Vec<_>>()
+        };
+        assert!(audio(&session).is_empty());
+        session.execute("proto.videoPlayback", &json!({"ids":[video], "mute":false, "loop":false})).unwrap();
+        assert_eq!(audio(&session), [(true, false)]);
+        session.execute("proto.videoPlayback", &json!({"ids":[video], "loop":true})).unwrap();
+        assert_eq!(audio(&session), [(true, true)]);
+        session.execute("node.set", &json!({"id":video, "props":{"opacity":0}})).unwrap();
+        assert!(audio(&session).is_empty());
+    }
+
+    #[test]
     fn a_video_fill_plays_through_the_exported_video() {
         let (session, video, plain) = design();
         let doc = session.doc().expect("a document");
@@ -656,6 +738,7 @@ mod tests {
             assert_eq!(copies[0], picture);
             assert_ne!(copies[1], movie);
             assert_eq!(copies[1].file_name().and_then(|name| name.to_str()), Some("First steps.mp4"), "the layer keeps the movie's name");
+            super::sweep(); // another Designer starting before the drop has reached the canvas
             // let go on the canvas, as a drop is: a layer whose video plays
             let mut session = Session::new();
             session.execute("file.import", &json!({"path": copies[1], "x": 0, "y": 0})).expect("the copy on the canvas");

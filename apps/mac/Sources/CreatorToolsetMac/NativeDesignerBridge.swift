@@ -145,6 +145,8 @@ final class NativeDesignerBridge {
     /// When the server's document was saved, as this Mac last knew it (Design.native.at): a save here names it, so a
     /// document someone else saved since (the assistant, another Mac) is never written over unasked.
     private var activeAt: Double?
+    /// The page behind the server's slides. Switching pages does not mark the file dirty.
+    private var savedPage: Int?
     /// When the working copy was last written, as of the document last sent to the server (or fetched from it): one
     /// written since holds a save the server does not have (⌘S in the Designer saves there). nil: nothing sent yet.
     private var sentModified: Date?
@@ -307,7 +309,7 @@ final class NativeDesignerBridge {
                 return ["ok": false, "error": "Could not show those frames in the Designer."]
             }
         case .save(let frames, let over):
-            guard over else { return await saveNow(frames: frames) }
+            guard over else { return await saveNow(frames: frames, currentPage: frames) }
             guard let expected, expected > 0 else { return ["ok": false, "changed": true, "error": "Check the other version first."] }
             return await saveNow(frames: frames, replacing: (at: expected, source: nil))
         case .saveOriginal:
@@ -497,6 +499,7 @@ final class NativeDesignerBridge {
             // the server's save this document started from. A copy left here says its own; one that never said, while
             // the server has a document, started from none of them: its save is refused, and the person picks
             activeAt = left == nil ? kept : (left?.sent?.at ?? (kept == nil ? nil : 0))
+            savedPage = (info["native"] as? [String: Any])?["page"] as? Int
             // a copy left here or a design just rebuilt is not on the server yet; one just fetched is
             sentModified = left != nil ? left?.sent.map { Date(timeIntervalSince1970: $0.modified) } : (kept == nil ? nil : Self.modified(doc))
             sourceAt = left == nil ? original : left?.sent?.source
@@ -528,7 +531,7 @@ final class NativeDesignerBridge {
     func save(frames: Bool) async -> [String: Any] {
         await acquire()
         defer { release() }
-        return await saveNow(frames: frames)
+        return await saveNow(frames: frames, currentPage: frames)
     }
 
     /// When the document was last sent, or tried: a large one is not sent at every change.
@@ -544,7 +547,7 @@ final class NativeDesignerBridge {
         return bytes <= 5_000_000 || sinceLast >= 60
     }
 
-    private func saveNow(frames: Bool, replacing: (at: Double, source: Double?)? = nil) async -> [String: Any] {
+    private func saveNow(frames: Bool, currentPage: Bool = false, replacing: (at: Double, source: Double?)? = nil) async -> [String: Any] {
         guard isRunning, let designId = activeDesignId, let base = activeBase, let doc = activeDoc else {
             return ["ok": false, "error": "No design is open in the Designer."]
         }
@@ -557,8 +560,19 @@ final class NativeDesignerBridge {
             }
             guard let written = Self.modified(doc) else { throw NativeEditorRPCError.remoteError("The working copy could not be read.") }
             let changed = Self.unsent(copyModified: written, sentModified: sentModified)
+            // Preserve "Set as opening page" in the file. Ask for the visible page's slides
+            // separately, even when the only action since the last export was a page switch.
+            var page: Int?
+            if currentPage || changed {
+                guard let pages = try await onDesign("page.list") as? [[String: Any]],
+                      let selected = pages.first(where: { $0["current"] as? Bool == true })?["id"] as? Int else {
+                    throw NativeEditorRPCError.remoteError("Could not read the current Designer page.")
+                }
+                if pages.count > 1 { page = selected }
+            }
+            let sendDocument = changed || replacing != nil || needsRevision || (currentPage && page != savedPage)
             if changed { needsPictures = true }
-            if !changed && replacing == nil && !(frames && needsPictures) {
+            if !sendDocument && !(frames && needsPictures) {
                 await pollOnce(tell: true)
                 return ["ok": true, "at": activeAt ?? 0]
             }
@@ -571,14 +585,15 @@ final class NativeDesignerBridge {
                 throw NativeEditorRPCError.remoteError("The server changed. Open the design again before saving.")
             }
             var native: [String: Any]
-            if changed || replacing != nil || needsRevision {
+            if sendDocument {
                 lastSend = Date()
                 lastSendFailed = true
                 let bytes = try await Task.detached { try Data(contentsOf: doc) }.value
                 guard Self.modified(doc) == written else { throw NativeEditorRPCError.remoteError("The design changed while saving. Trying again.") }
                 let since = Int64(replacing?.at ?? activeAt ?? 0)
                 let source = since == 0 ? "&source=\(Int64(replacing?.source ?? sourceAt ?? 0))" : ""
-                let saved = try await site.putBytes("/api/designs/\(designId)/native?since=\(since)\(source)", bytes)
+                let selected = page.map { "&page=\($0)" } ?? ""
+                let saved = try await site.putBytes("/api/designs/\(designId)/native?since=\(since)\(source)\(selected)", bytes)
                 guard let info = try JSONSerialization.jsonObject(with: saved) as? [String: Any],
                       let kept = info["native"] as? [String: Any], let at = kept["at"] as? Double, generation == gen else {
                     throw NativeEditorRPCError.remoteError("The save was not confirmed.")
@@ -586,8 +601,12 @@ final class NativeDesignerBridge {
                 native = kept
                 lastSendFailed = false
                 activeAt = at
+                savedPage = kept["page"] as? Int
                 sentModified = written
                 Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: at), in: doc.deletingLastPathComponent())
+                if currentPage && savedPage != page {
+                    throw NativeEditorRPCError.remoteError("Update the server to export the selected Designer page.")
+                }
             } else {
                 let bytes = try await site.getData("/api/designs/\(designId)")
                 guard let info = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
@@ -755,6 +774,7 @@ final class NativeDesignerBridge {
         activeBase = nil
         activeDoc = nil
         activeAt = nil
+        savedPage = nil
         sentModified = nil
         isDirty = false
         needsPictures = false
@@ -789,6 +809,7 @@ final class NativeDesignerBridge {
             try await closeTab(old, discard: discard)
             activeDoc = next
             activeAt = at
+            savedPage = native["page"] as? Int
             sentModified = written
             isDirty = false
             selection = nil

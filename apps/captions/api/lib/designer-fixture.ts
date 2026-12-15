@@ -16,7 +16,11 @@ export async function designerFixture(name: string, xs = [0], credits: string[] 
     1: { id: 1, type: "page", name: "Page 1", children },
     ...Object.fromEntries(xs.map((x, i) => [i + 2, { id: i + 2, parent: 1, type: "frame", ...(i === 0 && credits.length ? { children: credits.map((_, n) => n + xs.length + 2) } : {}), name: i ? `Slide ${i + 1}` : "Cover", width: 1080, height: 1350, transform: [1, 0, 0, 1, x, 0] }])),
   };
-  const data = Buffer.from(JSON.stringify({ format: "figcraft", version: 1, imageIndex: [], name, pages: [1], nodes, next_id: children.length + credits.length + 2, current_page: 1 }));
+  return designerArchive({ name, pages: [1], nodes, next_id: children.length + credits.length + 2, current_page: 1 });
+}
+
+export async function designerArchive(document: object) {
+  const data = Buffer.from(JSON.stringify({ format: "figcraft", version: 1, imageIndex: [], ...document }));
   const folder = await mkdtemp(path.join(tmpdir(), "designer-fixture-"));
   try {
     const file = path.join(folder, "document.json");

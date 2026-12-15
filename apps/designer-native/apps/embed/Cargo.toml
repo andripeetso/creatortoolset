@@ -45,6 +45,7 @@ rfd = { workspace = true }
 arboard = { workspace = true, features = ["image-data"] }
 open = "5"
 pollster = "1"
+tempfile = "3"
 
 [dev-dependencies]
 # `video::test_clip`: a clip small enough for a test

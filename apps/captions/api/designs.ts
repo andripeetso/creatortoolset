@@ -2030,10 +2030,11 @@ designsApp.put("/:id/native", (c) =>
   answer(c, async () => {
     const bytes = Buffer.from(await c.req.arrayBuffer());
     if (bytes.length > DESIGN_LIMITS.nativeBytes) throw new DesignError(`A design's document can be up to ${DESIGN_LIMITS.nativeBytes / 1_000_000} MB`);
-    const frames = await designerSlides(bytes).catch(() => {
+    const query = c.req.query();
+    const page = query.page === undefined ? undefined : Number(query.page);
+    const frames = await designerSlides(bytes, page).catch(() => {
       throw new DesignError("The Designer document is incomplete or damaged. Export it again and retry.");
     });
-    const query = c.req.query();
     const revision = query.revision ?? randomUUID();
     if (!UUID.test(revision)) throw new DesignError("Invalid save");
     if (query.frames !== undefined && Number(query.frames) !== frames.length)
@@ -2045,7 +2046,7 @@ designsApp.put("/:id/native", (c) =>
       let d = await read(user.username, id);
       if (d?.native?.revision === revision) {
         // A retry may resume an interrupted handoff, never change the bytes under an existing revision.
-        if (!(await readFile(nativeDoc(d))).equals(bytes)) throw new Changed(d);
+        if (page !== d.native.page || !(await readFile(nativeDoc(d))).equals(bytes)) throw new Changed(d);
         return d;
       }
       const creating = !d;
@@ -2062,7 +2063,7 @@ designsApp.put("/:id/native", (c) =>
       }
       const at = stamp(d);
       const next: Design = { ...d, name: designName(query.name ?? "") || d.name,
-        native: { revision, at, size: bytes.length, frames }, updatedAt: at };
+        native: { revision, at, size: bytes.length, page, frames }, updatedAt: at };
       try {
         await whole(nativeDoc(next), bytes);
         const piece = pieceOf(next);

@@ -452,6 +452,19 @@ describe("where a design opens", () => {
     } finally { get.mockRestore(); }
   });
 
+  it("exports a still when the last video was removed just before the next poll", async () => {
+    const slide = { ...kept, native: { ...kept.native!, frames: [kept.native!.frames[0]!] } };
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));
+    vi.mocked(downloadBlob).mockClear();
+    try {
+      macApp(true, true, (action) => action === "native-designer:status" ? { videos: true } : undefined);
+      await show(slide);
+      await says({ type: "export", designId: slide.id, scope: scoped[0]!.scope, frames: 1, videos: 1 });
+      await press("Export MP4");
+      expect(downloadBlob).toHaveBeenCalledWith("Tiny-Acrobatics-carousel-01.png", expect.objectContaining({ type: "image/png" }));
+    } finally { get.mockRestore(); }
+  });
+
   it("draws a frame that moves as a video for an export, and plays it where there is no Designer", async () => {
     const clip: Design = { ...kept, native: { ...kept.native!, frames: [kept.native!.frames[0]!, { name: "Clip", w: 1080, h: 1350, ms: 4000 }] } };
     const drawn: Design = { ...clip, native: { ...clip.native!, frames: [clip.native!.frames[0]!, { ...clip.native!.frames[1]!, video: true }] } };

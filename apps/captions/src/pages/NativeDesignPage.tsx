@@ -440,7 +440,8 @@ function NativeDesignPage({ design: first, canRender, focus, onDone, onReload }:
       const latest = await getDesign(design.id);
       if (key !== scope.current) return;
       if (latest.native?.at !== at) throw new Error("The design changed. Export again to get the new slides.");
-      if (canRender && (latest.native.frames.some((f) => f.ms && !f.video) || (liveExport?.videos ?? 0) > moving(latest.native, false))) {
+      // The button's estimate can be one poll behind a deletion. Only this save knows which slides moved.
+      if (canRender && latest.native.frames.some((f) => f.ms && !f.video)) {
         throw new Error("A video could not be drawn. Try exporting again.");
       }
       setDesign(latest);

@@ -233,8 +233,7 @@ impl Designer {
             figcraft_text::scan_system_fonts();
             fonts_ready();
         });
-        // copies of movies an earlier run made and was done with
-        crate::video::sweep(Duration::ZERO);
+        crate::video::sweep();
         let mut host = Host::new(config.data_dir.clone());
         host.set_egui_context(&ctx);
         let mut session = Session::empty();
@@ -450,6 +449,7 @@ impl Designer {
             });
         });
         self.in_frame.store(false, Ordering::Relaxed);
+        videos.composite(&self.ctx, &mut output.shapes);
         self.platform(&mut output.platform_output);
         let screenshots = self.viewport_commands(&mut output);
         // a screenshot is drawn whether the view shows or not

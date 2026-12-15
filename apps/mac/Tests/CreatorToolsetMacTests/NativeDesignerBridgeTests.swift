@@ -244,6 +244,44 @@ final class NativeDesignerBridgeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testExportUsesTheSelectedPageEvenAfterASwitchWithoutEdits() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (embed, engine, bridge, stop) = try windowlessDesigner(in: root)
+        defer { stop() }
+        let fake = FakeSite()
+        fake.answer = { request in
+            if request.method == "GET" { return (200, #"{"id":"\#(self.design)","name":"Slides","updatedAt":1}"#) }
+            let page = request.path.hasSuffix("&page=3") ? 3 : 1
+            return (200, #"{"native":{"at":2,"revision":"00000000-0000-4000-8000-000000000001","page":\#(page),"frames":[{"id":\#(page + 1),"w":0}]}}"#)
+        }
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        let opened = await bridge.handleAsk(#"""
+        native-designer:open:{"designId":"\#(design)","rect":\#(rect),"script":{"pictures":[],"steps":[
+            {"command":"node.create","params":{"type":"frame","width":100,"height":160}}
+        ]}}
+        """#)
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        func run(_ command: String, _ params: [String: Any]) async throws {
+            _ = try await bridge.rpc("engine.execute", ["command": command, "params": params])
+        }
+        try await run("page.setOpening", ["id": 1])
+        try await run("page.add", ["name": "Movies"])
+        try await run("node.create", ["type": "frame", "width": 100, "height": 160])
+        try await run("motion.keyframe", ["ids": [4], "property": "Opacity", "time": 0])
+        for page in [3, 1, 1] {
+            try await run("page.select", ["id": page])
+            let summary = try XCTUnwrap(EditorFrame(String(cString: XCTUnwrap(embed.frame(engine)))).designerExport)
+            XCTAssertEqual(summary.videos, page == 3 ? 1 : 0)
+            let result = await bridge.handleAsk("native-designer:save")
+            XCTAssertEqual(result["ok"] as? Bool, true, "\(result)")
+        }
+        await bridge.close()
+        let puts = fake.requests.filter { $0.method == "PUT" && $0.path.contains("native?") }
+        XCTAssertEqual(puts.map { $0.path.suffix(7) }, ["&page=3", "&page=1"])
+    }
+
     func testACopyLeftHereIsKeptUnlessTheServerHasAllOfIt() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("designer-work-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -328,6 +366,8 @@ final class NativeDesignerBridgeTests: XCTestCase {
             switch command {
             case "doc.list":
                 return ["ok": true, "result": docs.enumerated().map { $1.merging(["index": $0]) { $1 } }]
+            case "page.list":
+                return ["ok": true, "result": [["id": 1, "current": true]]]
             case "file.open":
                 for n in docs.indices { docs[n]["active"] = false }
                 docs.append(["path": params["path"] as? String ?? "", "dirty": false, "active": true])
