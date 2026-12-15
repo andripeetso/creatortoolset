@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, LayoutGrid, RectangleHorizontal, X } from "l
 import { CtMark } from "@/components/CtMark";
 import { backdropClose } from "@/components/ui/dialog";
 import { CarouselSlideCard, slideChrome } from "./carousel-cards";
+import { MockupBadge } from "./MockupBadge";
 import { layoutSourceHash, liveCompose, type CarouselLayoutSet } from "@/lib/carousel-layout";
 import { askUsageText } from "@/lib/workshop";
 import {
@@ -33,6 +34,7 @@ const pickOff = "rounded-md border border-border bg-background/70 px-2 py-0.5 te
 
 export function CarouselVisualizeModal({
   start,
+  styleTools,
   previewCard,
   blocks,
   caption,
@@ -46,6 +48,7 @@ export function CarouselVisualizeModal({
   onLayouts,
 }: {
   start: "all" | number;
+  styleTools: ReactNode;
   previewCard: PreviewCard;
   blocks: VisualizeBlock[];
   caption: string;
@@ -106,6 +109,7 @@ export function CarouselVisualizeModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.("form")) return;
       if (e.key === "Escape") {
         e.stopPropagation();
         onClose();
@@ -141,8 +145,8 @@ export function CarouselVisualizeModal({
       >
         <div className="flex shrink-0 flex-wrap items-start gap-3 border-b border-border px-4 py-3">
           <div className="min-w-0 flex-1">
-            <h2 id="carousel-visualize-title" className="text-base font-semibold">
-              Visualize carousel
+            <h2 id="carousel-visualize-title" className="flex flex-wrap items-center gap-2 text-base font-semibold">
+              Visualize carousel <MockupBadge />
             </h2>
             <div className="mt-1 flex flex-wrap gap-1">
               <button type="button" aria-pressed={!planning} className={planning ? pickOff : pickOn} onClick={() => setPlanning(false)}>Live layouts</button>
@@ -220,6 +224,7 @@ export function CarouselVisualizeModal({
           </div>
         </div>
 
+        {!planning && <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">{styleTools}</div>}
         {planning && model.gaps.length ? (
           <ul className="shrink-0 border-b border-border bg-muted/30 px-4 py-2 text-[12px] text-amber-800 dark:text-amber-200/90">
             {model.gaps.map((g) => (

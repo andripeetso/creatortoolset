@@ -10,30 +10,6 @@
   .live-row > div:first-of-type { flex-basis: calc(100% - 24px); }
 }
 
-.live-slide, .live-swatch {
-  --ink: #103934;
-  --paper: #fff9eb;
-  --accent: #ffc849;
-  --spot: #ffd365;
-  --display: "Inter ExtraBold", sans-serif;
-  --weight: 800;
-}
-:is(.live-slide, .live-swatch)[data-theme="Punch"] {
-  --ink: #23183e;
-  --paper: #f5f1ff;
-  --accent: #c5fa67;
-  --spot: #c3a8ff;
-  --display: "Archivo Black", sans-serif;
-  --weight: 400;
-}
-:is(.live-slide, .live-swatch)[data-theme="Serif"] {
-  --ink: #451e27;
-  --paper: #fff2ee;
-  --accent: #ffaba0;
-  --spot: #ffa197;
-  --display: "DM Serif Display", Georgia, serif;
-  --weight: 400;
-}
 .live-swatch {
   font: var(--weight) 13px/1 var(--display);
   color: var(--ink);
@@ -52,8 +28,16 @@
   background: var(--paper);
   user-select: none;
 }
-.live-slide[data-tone="dark"] { color: var(--paper); background: var(--ink); --spot: var(--accent); }
-.live-slide[data-tone="accent"] { background: var(--accent); --spot: var(--paper); }
+.live-slide[data-tone="dark"] { color: var(--paper); background: var(--ink); }
+.live-slide[data-tone="accent"] { background: var(--accent); color: var(--on-accent); }
+.live-slide[data-tone="accent"] .live-copy { --spot: color-mix(in srgb, var(--on-accent) 16%, var(--accent)); }
+.live-slide[data-motif="stripe"] .live-sheet { box-shadow: inset 3.5cqw 0 0 var(--spot); }
+.live-slide[data-motif="frame"] .live-sheet { outline: .75cqw solid; outline-offset: -3.5cqw; }
+.live-slide[data-motif="grid"] .live-sheet {
+  --rule: color-mix(in srgb, currentColor 8%, transparent);
+  background-image: linear-gradient(var(--rule) 1px, transparent 1px), linear-gradient(90deg, var(--rule) 1px, transparent 1px);
+  background-size: 9cqw 9cqw;
+}
 .live-sheet {
   display: grid;
   height: 100%;
@@ -64,7 +48,6 @@
 }
 .live-folio, .live-progress { display: flex; justify-content: space-between; align-items: center; }
 .live-folio { letter-spacing: .04em; font-variant-numeric: tabular-nums; }
-.live-slide[data-tone="dark"] .live-folio svg { color: var(--accent); }
 .live-progress { height: 1.9em; gap: 6cqw; }
 .live-progress > div { flex: 1; background: color-mix(in srgb, currentColor 15%, transparent); }
 .live-progress > div > div { height: .85cqw; background: currentColor; }
@@ -89,7 +72,7 @@
   font-family: var(--display);
   font-weight: var(--weight);
   line-height: 1.075;
-  letter-spacing: -.05em;
+  letter-spacing: var(--tracking);
   text-wrap: balance;
   /* The display face's descenders extend past the last line box. Keep that
      overhang inside the measured area even on a bottom-aligned headline. */
@@ -97,14 +80,15 @@
 }
 .live-copy mark {
   color: inherit;
-  background: linear-gradient(transparent 69%, var(--spot) 69% 94%, transparent 94%);
+  background: linear-gradient(transparent 69%, color-mix(in srgb, var(--spot) 70%, transparent) 69% 94%, transparent 94%);
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
-.live-slide[data-tone="dark"] mark { color: var(--spot); background: none; }
+.live-slide[data-tone="dark"] mark { color: var(--on-dark); background: none; }
 .live-copy img { width: 100%; height: 8em; object-fit: cover; border-radius: 1.6cqw; }
 .live-copy img.solo { height: 100%; }
-.live-copy[data-layout="center"] { text-align: center; text-wrap: balance; }
+.live-slide[data-align="auto"] .live-copy[data-layout="center"],
+.live-slide[data-align="center"] .live-copy { text-align: center; text-wrap: balance; }
 .live-copy[data-layout="split"] > p:last-child {
   margin-top: auto;
   margin-bottom: .1em;
@@ -114,6 +98,6 @@
 .live-copy[data-layout="split"] > :first-child { margin-bottom: auto; }
 .live-copy[data-layout="steps"] p {
   font: var(--weight) 1.23em/1.15 var(--display);
-  letter-spacing: -.035em;
+  letter-spacing: var(--tracking);
 }
 .live-copy[data-layout="steps"] p + p { border-top: .45cqw solid; padding-top: .75em; }

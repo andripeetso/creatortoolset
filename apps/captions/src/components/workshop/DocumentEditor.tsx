@@ -858,7 +858,7 @@ function PieceEditor({
       {writing || (locked && !quiet) || saving ? (
         <span className={`pointer-events-none absolute right-4 z-10 rounded-full border border-border bg-background/90 px-2 py-0.5 text-[10px] text-muted-foreground ${carousel ? "bottom-2" : "top-2"}`}>{writing || (locked && !quiet) ? "Writing…" : "Saving…"}</span>
       ) : null}
-      {carousel?.toolbar(() => setOverview("all"), onCloseVisualize)}
+      {carousel?.toolbar(() => setOverview("all"), overview !== null, onCloseVisualize)}
       {/* the bar's 8px at all times, out of the right padding (index.css): the text does not move when the piece outgrows its card */}
       <div className="min-h-0 flex-1 overflow-y-scroll px-5 pb-10 pt-8 bars:pr-3">
         {preview ? (
@@ -1259,6 +1259,7 @@ function PieceEditor({
       {carousel && overview !== null && (
         <CarouselVisualizeModal
           start={overview}
+          styleTools={carousel.styleTools}
           previewCard={carousel.card}
           blocks={blocks}
           caption={caption}

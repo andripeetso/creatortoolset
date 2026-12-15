@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
 import { cn } from "@/lib/utils";
+import { MockupBadge } from "./MockupBadge";
 import { parseInlineMarkdown, stripInlineMarkdown } from "@/lib/inline-markdown";
 import { ROLE_LABEL, type CardLayout, type ImageWellSize, type VisualSlide } from "@/lib/carousel-visualize";
 
@@ -306,12 +307,16 @@ export function CarouselSlideCard({
   const scale = width / NATIVE_W;
   return (
     <div
-      className={cn("relative overflow-hidden rounded-[4px] shadow-[0_18px_40px_-24px_rgba(0,0,0,0.7)]", slide.ghost && "opacity-70", className)}
-      style={{ width, height: width * (NATIVE_H / NATIVE_W) }}
+      className={cn("relative pt-3", className)}
+      style={{ width }}
     >
-      <div className="origin-top-left" style={{ width: NATIVE_W, height: NATIVE_H, transform: `scale(${scale})` }}>
-        <CarouselSlideFace slide={slide} />
+      <div className={cn("overflow-hidden rounded-[4px] shadow-[0_18px_40px_-24px_rgba(0,0,0,0.7)]", slide.ghost && "opacity-70")}
+        style={{ height: width * (NATIVE_H / NATIVE_W) }}>
+        <div className="origin-top-left" style={{ width: NATIVE_W, height: NATIVE_H, transform: `scale(${scale})` }}>
+          <CarouselSlideFace slide={slide} />
+        </div>
       </div>
+      <span className="absolute left-1.5 top-0 flex"><MockupBadge /></span>
     </div>
   );
 }

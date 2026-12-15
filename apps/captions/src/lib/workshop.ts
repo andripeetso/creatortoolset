@@ -12,6 +12,7 @@ import { SESSION_STATUSES as STAGE_IDS, TURN_STOPPED, type DraftStatus, type Pro
 import type { InstagramPost } from "./instagram";
 import type { CarouselLayoutSet } from "./carousel-layout";
 import type { LayoutHint } from "./carousel-preview";
+import type { MockupStyle } from "./carousel-style";
 import { pieceMarkdown } from "./workshop-markdown";
 import { pdfText } from "./pdf-text";
 import { forgetCached, putCached, readCached } from "./local-cache";
@@ -1174,6 +1175,9 @@ export const patchDocument = (
 export const suggestCarouselLayouts = (sessionId: string, docId: string, texts: string[], ai: Selection | undefined, signal: AbortSignal) =>
   fetch(`/api/workshop/sessions/${sessionId}/docs/${docId}/layout-hints`, { ...jsonInit({ texts, ai }), signal })
     .then((r) => json<{ hints: LayoutHint[] }>(r));
+export const describeCarouselStyle = (sessionId: string, docId: string, description: string, ai: Selection | undefined, signal: AbortSignal) =>
+  fetch(`/api/workshop/sessions/${sessionId}/docs/${docId}/layout-hints`, { ...jsonInit({ description, ai }), signal })
+    .then((r) => json<{ style: MockupStyle }>(r));
 export const generateCarouselLayouts = (
   sessionId: string,
   docId: string,

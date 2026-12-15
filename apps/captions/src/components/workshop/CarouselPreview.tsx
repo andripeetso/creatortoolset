@@ -3,30 +3,28 @@ import { LayoutGrid, Loader2, X } from "lucide-react";
 import { AiPicker } from "@/components/assistant/AiPicker";
 import { CtMark } from "@/components/CtMark";
 import { previewCopy, type LayoutHint } from "@/lib/carousel-preview";
+import { savedStyle, type SlideStyle } from "@/lib/carousel-style";
 import { resolveCarouselType, rolesForCarousel } from "@/lib/carousel-visualize";
 import { suggestCarouselLayouts, type WorkshopDocument } from "@/lib/workshop";
 import { useAuth } from "@/lib/auth";
 import type { Selection } from "@contracts/providers";
-import { LiveSlide, styles, type SlideStyle } from "./LiveSlide";
+import { LiveSlide } from "./LiveSlide";
+import { MockupBadge } from "./MockupBadge";
+import { MockupStyleTools } from "./MockupStyleTools";
 import type { VisualizeBlock } from "./CarouselVisualizeModal";
 
 type Hints = Map<string, LayoutHint>;
 
 // Let one batch finish while the author keeps typing. The results are looked
 // up by exact copy, so a late answer cannot style a different draft.
-function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints }: {
+function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints, ai }: {
+  ai?: Selection;
   sessionId: string;
   docId: string;
   blocks: VisualizeBlock[];
   hints: Hints;
   onHints: (hints: Hints) => void;
 }) {
-  const account = useAuth((s) => s.me?.username);
-  const modelKey = `workshop.layoutModel.${account}`;
-  const [ai, setAi] = useState<Selection | undefined>(() => {
-    try { return JSON.parse(localStorage.getItem(modelKey) ?? "null") ?? undefined; }
-    catch { return undefined; }
-  });
   const [batch, setBatch] = useState<string[] | null>(null);
   const [failed, setFailed] = useState(false);
   const texts = useMemo(() => new Set(blocks.map((b) => previewCopy(b.text).text).filter(Boolean)), [blocks]);
@@ -62,14 +60,6 @@ function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints }: {
 
   return (
     <>
-      <AiPicker forLayouts ai={ai} onChange={(next) => {
-        setBatch(null);
-        setFailed(false);
-        setAi(next ?? undefined);
-        if (next) localStorage.setItem(modelKey, JSON.stringify(next));
-        else localStorage.removeItem(modelKey);
-        onHints(new Map());
-      }} />
       {batch && <Loader2 aria-label="Choosing layouts" className="size-3 animate-spin" />}
       {failed && <span role="status">Could not suggest layouts <button type="button" className="underline" onClick={() => setFailed(false)}>Retry</button></span>}
     </>
@@ -77,12 +67,30 @@ function LayoutSuggestions({ sessionId, docId, blocks, hints, onHints }: {
 }
 
 export function useCarouselPreview(doc: WorkshopDocument, blocks: VisualizeBlock[], active: boolean, canSuggest: boolean) {
-  const [theme, setTheme] = useState<SlideStyle>(() => styles.find((s) => s === localStorage.getItem("workshop.slideStyle")) ?? styles[0]);
+  const account = useAuth((s) => s.me?.username);
+  const modelKey = `workshop.layoutModel.${account}`;
+  const [ai, setAi] = useState<Selection | undefined>(() => {
+    try { return JSON.parse(localStorage.getItem(modelKey) ?? "null") ?? undefined; }
+    catch { return undefined; }
+  });
+  const [history, setHistory] = useState<SlideStyle[]>(() => [savedStyle(localStorage.getItem("workshop.slideStyle"))]);
   const [auto, setAuto] = useState(() => localStorage.getItem("workshop.autoLayout") !== "0");
   const [hints, setHints] = useState<Hints>(() => new Map());
   if (!active) return null;
+  const theme = history.at(-1)!;
+  const show = (next: SlideStyle[]) => {
+    const style = next.at(-1)!;
+    setHistory(next);
+    localStorage.setItem("workshop.slideStyle", typeof style === "string" ? style : JSON.stringify(style));
+  };
+  const styleTools = (
+    <MockupStyleTools theme={theme} sessionId={doc.sessionId} docId={doc.id} canSuggest={canSuggest} ai={ai}
+      apply={(next) => { if (next !== theme) show([...history, next]); }}
+      undo={history.length > 1 ? () => show(history.slice(0, -1)) : undefined} />
+  );
   const roles = rolesForCarousel(resolveCarouselType(doc.carouselType).id, blocks.length);
   return {
+    styleTools,
     card: (index: number, width?: number) => {
       const block = blocks[index];
       return block ? (
@@ -90,22 +98,25 @@ export function useCarouselPreview(doc: WorkshopDocument, blocks: VisualizeBlock
           theme={theme} hints={auto ? hints : undefined} width={width} />
       ) : null;
     },
-    toolbar: (overview: () => void, close?: () => void) => (
+    toolbar: (overview: () => void, inOverview: boolean, close?: () => void) => (
       <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
-        <div className="flex items-center gap-1.5" role="group" aria-label="Slide style">
-          {styles.map((style) => (
-            <button key={style} type="button" title={style} aria-label={style} aria-pressed={theme === style}
-              className="live-swatch h-6 w-8 rounded-md ring-1 ring-foreground/10 aria-pressed:ring-2 aria-pressed:ring-violet-500 aria-pressed:ring-offset-1 ring-offset-background"
-              data-theme={style} onClick={() => { setTheme(style); localStorage.setItem("workshop.slideStyle", style); }}>Aa</button>
-          ))}
-        </div>
+        <MockupBadge />
+        {!inOverview && styleTools}
         {canSuggest && <>
           <button type="button" aria-pressed={auto} title="Ask the layout model to refine slides after you pause typing"
             className="flex items-center gap-1 rounded-md px-2 py-1 hover:bg-muted aria-pressed:bg-violet-500/10 aria-pressed:text-violet-700 dark:aria-pressed:text-violet-200"
             onClick={() => { setAuto(!auto); localStorage.setItem("workshop.autoLayout", auto ? "0" : "1"); }}>
             <CtMark className="size-3.5" /> Auto layout
           </button>
-          {auto && <LayoutSuggestions sessionId={doc.sessionId} docId={doc.id} blocks={blocks} hints={hints} onHints={setHints} />}
+          {auto && <>
+            <AiPicker forLayouts ai={ai} onChange={(next) => {
+              setAi(next ?? undefined);
+              if (next) localStorage.setItem(modelKey, JSON.stringify(next));
+              else localStorage.removeItem(modelKey);
+              setHints(new Map());
+            }} />
+            <LayoutSuggestions key={JSON.stringify(ai)} sessionId={doc.sessionId} docId={doc.id} blocks={blocks} hints={hints} onHints={setHints} ai={ai} />
+          </>}
         </>}
         <button type="button" onClick={overview} className="ml-auto flex items-center gap-1 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
           <LayoutGrid className="size-3.5" /> All slides

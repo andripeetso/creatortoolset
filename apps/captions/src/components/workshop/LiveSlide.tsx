@@ -1,12 +1,35 @@
-import { memo, useLayoutEffect, useMemo, useRef } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, type CSSProperties } from "react";
 import { ArrowRight } from "lucide-react";
 import { previewCopy, previewLayout, type LayoutHint, type PreviewCopy } from "@/lib/carousel-preview";
+import { contrast, resolveStyle, type MockupStyle, type SlideStyle } from "@/lib/carousel-style";
 import type { SlideRole } from "@/lib/carousel-visualize";
 import { pictureUrl } from "@/lib/workshop-markdown";
+import { MockupBadge } from "./MockupBadge";
 import "./live-slide.css";
 
-export const styles = ["Paper", "Punch", "Serif"] as const;
-export type SlideStyle = (typeof styles)[number];
+const fonts: Record<MockupStyle["face"], [string, number]> = {
+  sans: ['"Inter ExtraBold", sans-serif', 800],
+  heavy: ['"Archivo Black", sans-serif', 400],
+  serif: ['"DM Serif Display", Georgia, serif', 400],
+  condensed: ['"Anton", sans-serif', 400],
+  rounded: ['"Poppins", sans-serif', 700],
+  mono: ['ui-monospace, monospace', 700],
+  slab: ['"Bevan", serif', 400],
+  handwritten: ['"Caveat", cursive', 700],
+};
+
+export function styleVars(style: SlideStyle) {
+  const { paper, ink, accent, face } = resolveStyle(style);
+  const [display, weight] = fonts[face];
+  const onAccent = contrast(accent, ink) >= contrast(paper, accent) ? ink : paper;
+  return {
+    "--paper": paper, "--ink": ink, "--accent": accent, "--on-accent": onAccent,
+    "--on-dark": contrast(accent, ink) >= 4.5 ? accent : "color-mix(in srgb, var(--paper) 65%, var(--accent))",
+    "--spot": style === "Punch" ? "#c3a8ff" : accent,
+    "--tracking": face === "sans" || face === "heavy" ? "-.045em" : face === "serif" ? "-.025em" : "0",
+    "--display": display, "--weight": weight,
+  } as CSSProperties;
+}
 
 // Measure the typeset result, including line breaks, fallback glyphs and pictures.
 // The frame stays still while the writer edits. Only overflowing copy needs a search.
@@ -64,7 +87,9 @@ export const LiveSlide = memo(function LiveSlide({ source, sessionId, role, numb
   const hint = hints?.get(copy.text);
   const { layout, lead, phrase, bookend } = previewLayout(copy, role, hint);
   const single = copy.areas.length === 1;
-  const dark = role === "cover" || (role !== "close" && number % 4 === 0);
+  const { motif, pages, align } = resolveStyle(theme);
+  const dark = pages === "dark" || (pages === "mixed" && (role === "cover" || (role !== "close" && number % 4 === 0)));
+  const tone = dark ? "dark" : pages === "mixed" && role === "close" ? "accent" : "paper";
   useLayoutEffect(() => {
     const el = body.current!;
     const refit = () => fit(el);
@@ -78,14 +103,12 @@ export const LiveSlide = memo(function LiveSlide({ source, sessionId, role, numb
     };
   }, [copy, role, hint, theme, dark]);
   return (
-    <div className="live-slide" data-theme={theme} data-tone={dark ? "dark" : role === "close" ? "accent" : "paper"}
-      style={{ width }} role="group" aria-label={`Slide ${number} of ${count}`}>
+    <div className="live-slide" data-motif={motif} data-tone={tone} data-align={align}
+      style={{ ...styleVars(theme), width }} role="group" aria-label={`Slide ${number} of ${count}`}>
       <div className="live-sheet">
-        <div className="live-folio" aria-hidden>
-          <svg viewBox="0 0 32 32" width="1.95em" height="1.95em" fill="none" stroke="currentColor" strokeWidth="4.5">
-            {[0, 36, 72, 108, 144].map((r) => <path key={r} transform={`rotate(${r} 16 16)`} d="M16 0v32" />)}
-          </svg>
-          <span>{String(number).padStart(2, "0")} <span className="opacity-50">/ {String(count).padStart(2, "0")}</span></span>
+        <div className="live-folio">
+          <MockupBadge />
+          <span aria-hidden>{String(number).padStart(2, "0")} <span className="opacity-50">/ {String(count).padStart(2, "0")}</span></span>
         </div>
         <div ref={body} className="live-copy" data-layout={layout}>
           {copy.areas.map((area, i) => {

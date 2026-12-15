@@ -156,6 +156,23 @@ it("live layouts use only the draft copy and an independent low-effort backgroun
   expect((await call("POST", path, { texts: [] })).status).toBe(400);
 });
 
+it("describes a mockup using the style direction alone and leaves the document as it was", async () => {
+  const { id, docId } = seed(["My first slide"]);
+  const path = `/api/workshop/sessions/${id}/docs/${docId}/layout-hints`;
+  const { completeWithFallback } = await import("./ai-complete");
+  const complete = vi.mocked(completeWithFallback);
+  const style = { paper: "#fffcee", ink: "#072046", accent: "#ffe387", face: "serif", motif: "frame", pages: "dark", align: "left" };
+  complete.mockImplementationOnce(async (_system, _user, _signal, parse) => parse(JSON.stringify({ ...style, text: "Other words" })));
+  const before = await docOf(id, docId);
+  const description = "Navy, butter yellow and editorial type";
+  const result = await call("POST", path, { description });
+  expect(await result.json()).toEqual({ style });
+  expect(complete.mock.calls.at(-1)?.[1]).toEqual(description);
+  expect(complete.mock.calls.at(-1)?.[4]).toMatchObject({ only: ["mac"], maxEffort: "low", mac: { background: true } });
+  expect(await docOf(id, docId)).toEqual(before);
+  expect((await call("POST", path, { description: "  " })).status).toBe(400);
+});
+
 describe("a turn's saves reach open windows", () => {
   it("while the reply is written (its progress arrives on the Mac's own request) and when it ends", async () => {
     const { id, docId } = seed(["Slide"]);
