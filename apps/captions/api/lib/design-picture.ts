@@ -28,6 +28,8 @@ const DRAW_WAIT_MS = 30_000;
 
 export interface PagePicture {
   page: number;
+  /** Actual width of a viewing-size preview. */
+  width?: number;
   /** base64: a JPEG, or (asked for with `png`) a PNG that keeps what is see-through */
   jpeg?: string;
   png?: string;
@@ -36,6 +38,21 @@ export interface PagePicture {
   /** what the drawing worked out for each text that shrinks: the size it is drawn at and its lines (left out by an older drawing) */
   drawn?: string[];
 }
+/** Make a viewing copy from the actual rendered pixels. Never reflow text or change a cached drawing. */
+export async function viewingCopy(bytes: Buffer, requested: number): Promise<{ jpeg: string; width: number }> {
+  const { createCanvas, loadImage } = await import("@napi-rs/canvas");
+  const image = await loadImage(bytes);
+  const width = Math.min(image.width, requested);
+  const height = Math.max(1, Math.round(image.height * width / image.width));
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "white";
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(image, 0, 0, width, height);
+  return { jpeg: (await canvas.encode("jpeg", 92)).toString("base64"), width };
+}
+
 export interface Look {
   pictures: PagePicture[];
   /** A request still waiting for its drawing. A failed drawing has a reason alone. */

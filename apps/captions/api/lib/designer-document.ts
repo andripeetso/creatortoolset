@@ -39,7 +39,22 @@ export async function designerSlides(bytes: Buffer): Promise<DesignNative["frame
     .map((id) => doc.nodes[id]!)
     .filter((node) => node.type === "frame")
     .sort((a, b) => (a.transform?.[4] ?? 0) - (b.transform?.[4] ?? 0) || (a.transform?.[5] ?? 0) - (b.transform?.[5] ?? 0))
-    .map(({ id, name }, i) => ({ id, name: name || `Frame ${i + 1}`, w: 0, h: 0 }));
+    .map(({ id, name, children }, i) => {
+      // Credits in layer names survive document downloads, layer moves and hand edits.
+      // A file without these annotations has unknown provenance.
+      const sources = new Set<string>();
+      const seen = new Set<number>();
+      const pending = [...(children ?? [])];
+      while (pending.length) {
+        const child = pending.pop()!;
+        if (seen.has(child)) continue;
+        seen.add(child);
+        const node = doc.nodes[child]!;
+        if (typeof node.name === "string" && /^\[(Generated|Source)\]/i.test(node.name)) sources.add(node.name);
+        for (const inner of node.children ?? []) pending.push(inner);
+      }
+      return { id, name: name || `Frame ${i + 1}`, w: 0, h: 0, ...(sources.size ? { pictureSources: [...sources] } : {}) };
+    });
 }
 
 /** The dimensions alone are already present in a truncated upload. Validate the chunks

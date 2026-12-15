@@ -28,6 +28,7 @@ export type PictureTo = {
   name: string;
   turn?: string;
   design?: string;
+  generated?: boolean;
   /**
    * Not a picture for the design but the design's own Designer document (read with GET, replaced with PUT; `since`: the
    * save it was made from), or the drawn picture of its frame at this place among `count` (PUT).
@@ -144,7 +145,7 @@ export function pictureLinkApp(call: Call) {
     try {
       if (!to.design) return c.json({ shown: notePicture(to.user, to.turn ?? "", to.name, bytes).name });
       const r = await innerCall.run(sessionOf(owner), () =>
-        call(`/api/designs/${encodeURIComponent(to.design!)}/pictures`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(pictureBody(bytes)) }),
+        call(`/api/designs/${encodeURIComponent(to.design!)}/pictures`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...pictureBody(bytes), generated: to.generated }) }),
       );
       const said = (await r.json().catch(() => ({}))) as { id?: string; error?: string };
       return r.ok && said.id ? c.json({ picture_added: said.id }) : c.json({ error: said.error ?? "The design did not take the picture" }, 400);

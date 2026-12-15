@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Design, DesignAnswer, DesignListed, DesignSummary, GroupLayer, Layer, SplitAnswer } from "../contracts/design";
 import { everyLayer } from "../src/lib/design/tree";
 
@@ -954,9 +954,11 @@ describe("designs: an AI that designs", () => {
     expect(got.looks).toContainEqual({ name: "Paper cut", kind: "carousel style", brief: "Torn paper edges, one loud colour.", pictures: 2 });
     // the person's one carousel style comes with its pictures unasked: an AI that never asks for a look still designs from it
     expect(typeof got.look === "object" && [got.look.name, got.look.pictures.map((p) => p.what)]).toEqual(["Paper cut", ["a picture the user made and liked in this look", "an inspiration for this look"]]);
-    expect(got.how).toContain('A "carousel style" is made for these frames: design in one of them.');
+    expect(got.how).toContain('A "carousel style" describes their slides');
     expect(typeof got.look === "object" && got.look.brief).toBe("Torn paper edges, one loud colour.");
-    expect(got.how).toContain("design in rounds, never in one pass");
+    expect(got.how).toContain("phone feed");
+    expect(got.how).toContain("preview_width");
+    expect(got.how).not.toMatch(/never in one pass|name at least three/);
     expect(got.how).toContain("make that change alone");
     const withLook = await read(d.id, "?look=paper%20cut");
     expect(typeof withLook.look === "object" && withLook.look.pictures.map((p) => p.what)).toEqual(["a picture the user made and liked in this look", "an inspiration for this look"]);
@@ -966,7 +968,7 @@ describe("designs: an AI that designs", () => {
     expect(out.notes).toEqual(["frames[0].layers[2], frame p1 (Frame 1): a picture that is not in this design: left out"]);
   });
 
-  it("with several carousel styles the AI is told to pick one and read it first; animation styles and a plug-in's own looks are listed after, read when named, their pictures made small", async () => {
+  it("with several carousel styles the AI can read one by name; animation styles and a plug-in's own looks are listed after, read when named, their pictures made small", async () => {
     styleWith("jordan", "Soft clay", "Rounded shapes, pastel.", ["33333333-0000-4000-8000-000000000003"]);
     // an animation style with pictures is never the one picked unasked here
     styleWith("jordan", "Big reveal", "Numbers count up.", ["44444444-0000-4000-8000-000000000004"], "animation");
@@ -1005,7 +1007,7 @@ describe("designs: an AI that designs", () => {
         { name: "Tiny Mobile", kind: "animation style", brief: TINY.slice(0, 600), pictures: 2 },
       ]);
       // two carousel styles with pictures: none is shown unasked, and the answer says to pick one of those
-      expect(got.look).toBe('Pick the carousel style this design is in ("Paper cut", "Soft clay"; ask the user when it is not clear) and read its pictures before you design: design_get with "look": its name.');
+      expect(got.look).toContain('"Paper cut", "Soft clay"');
       // the plug-in's look by name: the picture it made first, as a small JPEG; the file that is gone is left out
       const tiny = (await read(d.id, "?look=tiny%20mobile")).look;
       if (typeof tiny !== "object") throw new Error(String(tiny));
@@ -1031,12 +1033,12 @@ describe("designs: an AI that designs", () => {
     // nothing at all: the Analyzer, and where carousel styles are kept
     const bare = await lookOf();
     expect(bare.looks).toEqual([]);
-    expect(bare.look).toBe('The user has no carousel style yet. Before you design, look at carousels they saved in the Content Analyzer: instagram_search with "kind":"carousel" (with words of this design\'s subject, or none for the most watched), then instagram_post with "pictures":true for two or three that fit what they asked; carry their finish into the frames, never their words or one of them copied. The user keeps carousel styles in the Designer (Carousel styles).');
+    expect(bare.look).toContain('instagram_search with "kind":"carousel"');
     // an animation style with pictures, and a carousel style with neither words nor pictures: the animation style is the one after the Analyzer
     styleWith("robin", "Night card", "White on deep blue.", ["55555555-0000-4000-8000-000000000005"], "animation");
     const empty = styleWith("robin", "Empty yet", "", []);
     const after = await lookOf();
-    expect(after.look).toContain('With none saved, design in one of their animation styles ("Night card": design_get with "look": its name)');
+    expect(after.look).toContain('animation styles ("Night card")');
     expect(after.looks.map((l) => [l.name, l.kind])).toEqual([["Empty yet", "carousel style"], ["Night card", "animation style"]]);
     // a carousel style of words alone is the one: all its words, and the Analyzer for pictures
     const GUIDE = `Cream paper and one loud word. ${"Lots of empty space, nothing glossy. ".repeat(30)}What they hate: drop shadows.`;
@@ -1044,11 +1046,32 @@ describe("designs: an AI that designs", () => {
     const words = (await lookOf()).look;
     if (typeof words !== "object") throw new Error(String(words));
     expect([words.name, words.brief, words.pictures]).toEqual(["Empty yet", GUIDE, []]);
-    expect((words as { more?: string }).more).toMatch(/^It has no pictures yet\. Before you design, look at carousels they saved in the Content Analyzer/);
+    expect((words as { more?: string }).more).toContain("instagram_search");
     // the carousel style is not among the animation styles, nor the other way round
     expect((await call<{ styles: Array<{ name: string }> }>("GET", "/api/designs/styles", undefined, "robin")).body.styles.map((s) => s.name)).toEqual(["Empty yet"]);
     const { animationStyles } = await import("./editor/animation-styles");
     expect(animationStyles("robin").map((s) => s.name)).toEqual(["Night card"]);
+  });
+
+  it("a phone preview preserves fit feedback and leaves the cached drawing at its original size", async () => {
+    const { createCanvas, loadImage } = await import("@napi-rs/canvas");
+    const drawing = await import("./lib/design-picture");
+    const jpeg = (await createCanvas(720, 900).encode("jpeg", 90)).toString("base64");
+    const saved = { page: 1, jpeg, spills: ["title"], drawn: ["label at 40"] };
+    const d = await fromPiece();
+    const render = vi.spyOn(drawing, "pagePictures").mockResolvedValue({ pictures: [saved] });
+    try {
+      const at = `/api/designs/${d.id}/look?frames=p1`;
+      const result = await call<{ pictures: (typeof saved)[] }>("GET", at + "&width=320");
+      expect(result.body.pictures).toMatchObject([{ width: 320, spills: saved.spills, drawn: saved.drawn }]);
+      const image = await loadImage(Buffer.from(result.body.pictures[0]!.jpeg, "base64"));
+      expect([image.width, image.height]).toEqual([320, 400]);
+      expect((await call("GET", at)).body.pictures).toEqual([saved]);
+      expect(saved.jpeg).toBe(jpeg);
+      expect((await call("GET", at + "&width=0")).status).toBe(400);
+    } finally {
+      render.mockRestore();
+    }
   });
 
   it("a look at the frames: with no browser to draw them, no pictures and a line saying why; another account's is not found", async () => {

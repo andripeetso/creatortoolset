@@ -32,10 +32,10 @@ type Read = { id: string; link: string; how: string; fonts: string[]; no_picture
 /** One tool call through POST /api/mcp: as an AI key from outside the app makes it, or with any other authorization. */
 const tool = async <T = Made>(authorization: string, name: string, args: Record<string, unknown> = {}) => {
   const r = (await (await app.request("/api/mcp", { method: "POST", headers: { "content-type": "application/json", authorization }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) })).json()) as {
-    result: { content: Array<{ type: string; text: string }>; isError?: boolean };
+    result: { content: Array<{ type: string; text: string; data?: string }>; isError?: boolean };
   };
   const text = r.result.content[0]!.text;
-  return { error: !!r.result.isError, text, out: (text.startsWith("{") ? JSON.parse(text) : {}) as T };
+  return { images: r.result.content.flatMap((part) => part.data ? [part.data] : []), error: !!r.result.isError, text, out: (text.startsWith("{") ? JSON.parse(text) : {}) as T };
 };
 
 const SESSION = "eeeeeeee-0000-4000-8000-0000000000b1";
@@ -171,7 +171,7 @@ describe("the Designer's tools", () => {
 
   it("a picture file the AI made on its own computer goes into the design by a link, as the account, and only a picture", async () => {
     const made = await tool(anaKey, "design_make", { format: "thumbnail", name: "Tiny Acrobatics thumbnail" });
-    const asked = await tool<{ run: string; then: string }>(anaKey, "design_update", { id: made.out.id, picture: { path: "/Users/ana/Final exports/crop.png" } });
+    const asked = await tool<{ run: string; then: string }>(anaKey, "design_update", { id: made.out.id, picture: { path: "/Users/ana/Final exports/crop.png", generated: true } });
     expect(asked.error).toBe(false);
     expect(asked.out.run).toContain("--data-binary @'/Users/ana/Final exports/crop.png'");
     const link = /'https?:\/\/[^/]+(\/api\/upload\/picture\/ctp_[^']+)'$/.exec(asked.out.run)![1]!;
@@ -179,7 +179,7 @@ describe("the Designer's tools", () => {
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
     const sent = (await (await send(png)).json()) as { picture_added: string };
     expect(sent.picture_added).toMatch(/^[0-9a-f]{8}\.png$/);
-    expect((await tool<Read>(anaKey, "design_get", { id: made.out.id })).out.pictures.map((x) => x.id)).toEqual([sent.picture_added]);
+    expect((await tool<Read>(anaKey, "design_get", { id: made.out.id })).out.pictures).toEqual([{ id: sent.picture_added, what: "AI-generated artwork" }]);
     const bad = await send(Buffer.from("not a picture"));
     expect([bad.status, await bad.json()]).toEqual([400, { error: "That file isn't a PNG, JPEG or WebP picture." }]);
     // the design's own route takes it as the account: an account whose Designer is switched off adds nothing by an old link
@@ -427,6 +427,43 @@ describe("the Designer's tools", () => {
     expect(both.out).toMatchObject({ name: "Sunset over the sea" });
     expect(both.out).not.toHaveProperty("unnamed");
     expect((await tool<{ designs: Array<{ id: string; name: string }> }>(anaKey, "design_get")).out.designs).toContainEqual(expect.objectContaining({ id, name: "Sunset over the sea" }));
+  });
+
+  it("a new carousel and a blank native canvas get this workspace's style, with no mandatory critique", async () => {
+    const brief = "Leave the photos uncluttered";
+    const saved = await tool(anaKey, "carousel_style_save", { name: "Paper", brief });
+    expect(saved.error).toBe(false);
+    for (const result of [await tool(anaKey, "design_get"), await tool(anaKey, "design_make", { format: "portrait" })]) {
+      expect(result.out).toMatchObject({ carousel_styles: [{ name: "Paper", brief, pictures: 0 }] });
+    }
+    expect((await tool(nicoKey, "design_get")).text).not.toContain(brief);
+  });
+
+  it("phone previews use the selected saved frame and retain image credits in the document", async () => {
+    const { designerFixture, slidePng } = await import("../lib/designer-fixture");
+    const { loadImage } = await import("@napi-rs/canvas");
+    const made = (await tool(anaKey, "design_make", { name: "Proof", format: "portrait" })).out;
+    const at = "/api/designs/" + made.id;
+    const put = (route: string, bytes: Buffer) => app.request(at + route, {
+      method: "PUT", headers: { authorization: anaKey, "content-type": "application/octet-stream" }, body: new Uint8Array(bytes),
+    });
+    const doc = await designerFixture("Proof", [1100, 0], ["[Generated] Reconstruction", "[Source] Field notes", "Background"]);
+    const saved = await (await put("/native?frames=2&source=" + made.saved_at, doc)).json() as Design;
+    const args = { id: made.id, frames: ["2"], preview_width: 360 };
+    const preview = () => tool(anaKey, "design_get", args);
+    expect((await preview()).text).toContain("still saving");
+    for (const i of [0, 1]) expect((await put(`/native/frames/${i}?revision=${saved.native!.revision}`, slidePng(i ? 1080 : 500, 1350))).status).toBe(200);
+    const got = await preview();
+    expect(got.text).toContain("[Generated] Reconstruction");
+    expect(got.text).toContain("[Source] Field notes");
+    expect(got.text).not.toContain("Background");
+    expect(got.images).toHaveLength(1);
+    expect((await tool(anaKey, "design_get", { ...args, frames: ["999"] })).images).toHaveLength(0);
+    const image = await loadImage(Buffer.from(got.images[0]!, "base64"));
+    expect([image.width, image.height]).toEqual([360, 450]);
+    expect((await tool(anaKey, "design_get", { id: made.id })).images).toHaveLength(0);
+    expect((await tool(anaKey, "design_get", { ...args, preview_width: -1 })).error).toBe(true);
+    expect((await tool(nicoKey, "design_get", args)).images).toHaveLength(0);
   });
 
   it("the assistant in the app has the same three tools, and they are refused for an account whose Designer is switched off", async () => {

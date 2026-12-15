@@ -13,7 +13,7 @@
  *   DELETE /api/designs/:id
  *   GET    /api/designs/:id/pages       ?look=<name> → what an AI designs from: the fonts, pictures, looks' briefs (one look's pictures when named), each frame with its id, size, words and layers, and how frames and changes are written
  *   POST   /api/designs/:id/pages       { frames?: [{ id? | as?, name?, x?, y?, w?, h?, background?, layers }], changes?: [{ frame, layer?, set? | remove? | order? | add? + as? }] } → DesignAnswer & { touched: frame ids, wrote, named: { name: id } } (an AI's work: whole frames replaced or added, or single layers changed; checked as above; each note led by where it was given, "changes[2]"; a later change names a new frame or layer by its "as")
- *   GET    /api/designs/:id/look        ?frames=<id>,<id> → { pictures: [{ page, jpeg (base64), spills }], why? }: the frames as small pictures, for the AI to look at
+ *   GET    /api/designs/:id/look        ?frames=<id>,<id>&width=<px> → { pictures: [{ page, jpeg (base64), spills, width? }], why? }. Optional width downsizes saved native frames or page previews
  *   POST   /api/designs/:id/pictures    { name, type, data (base64), id? } → { id, updatedAt, was }   (JPEG, PNG or WebP; `id`: the one the window gave it, so it is shown before it is here; `was`: the design's updatedAt before it); or { version, t }: that moment of a library video, copied in
  *   POST   /api/designs/:id/pictures/:pid/cutout   → { id }: that picture with its background taken away, as a new picture of the design (cut by a Mac of the person's own)
  *   POST   /api/designs/:id/pictures/:pid/split    → SplitAnswer: that picture split into its words, its pieces and what is behind them (by a Mac of the person's own)
@@ -667,7 +667,7 @@ export interface DesignNative {
    * /api/designs/:id/native/frames/<n>/video), drawn and sent by the Mac app at an export, or by the account's AI
    * with the document it hands in.
    */
-  frames: { id?: number; name: string; w: number; h: number; ms?: number; video?: true }[];
+  frames: { id?: number; name: string; w: number; h: number; ms?: number; video?: true; pictureSources?: string[] }[];
 }
 
 export const framesReady = (native: DesignNative) => native.frames.every((frame) => frame.w > 0 && frame.h > 0);
@@ -706,6 +706,8 @@ export interface Design extends Omit<DesignSummary, "pages"> {
   styles?: DesignStyles;
   /** the ids of the pictures in its folder */
   pictures: string[];
+  /** Origin when known. An imported file alone is no evidence of authenticity. */
+  pictureOrigins?: Record<string, "generated" | "ai-edited" | "library" | "video">;
   /** A library picture can arrive after the call that asked for it. Request digest → its one attached picture. */
   pictureRequests?: Record<string, string>;
   /** the animation style whose brief and pictures the AI last designed it from (contracts/editor-styles.ts) */

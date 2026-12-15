@@ -410,6 +410,10 @@ describe("Designer Nano Banana 3 HTTP routes", () => {
     expect(draft.status).toBe(200);
     const delUnused = await req<{ removed: boolean }>("DELETE", `/api/designs/${id}/pictures/${draft.body.id}`);
     expect(delUnused).toEqual({ status: 200, body: { removed: true } });
+    const sources = await req<{ pictures: { id: string; what: string }[] }>("GET", `/api/designs/${id}/pages`);
+    for (const picture of [gen.body.id, ed.body.id, up.body.id, cut.body.id, sp.body.background, sp.body.pieces[0]!.picture])
+      expect(sources.body.pictures).toContainEqual({ id: picture, what: "AI-generated artwork" });
+    expect(sources.body.pictures.some((p) => p.id === draft.body.id)).toBe(false);
 
     // Place gen.body.id on a frame, then confirm DELETE refuses to remove it
     const placed = await req("POST", `/api/designs/${id}/pages`, {

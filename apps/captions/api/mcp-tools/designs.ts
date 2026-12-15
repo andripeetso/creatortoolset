@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { DESIGN_FORMATS, designName, type Design, type DesignAnswer, type DesignFont, type DesignListed } from "../../contracts/design";
+import type { AnimationStylesView } from "../../contracts/editor-styles";
 import { findLayer } from "../../src/lib/design/tree";
+import { NATIVE_VIEWING } from "../lib/design-guidance";
 import { resolveFontsDir } from "../export";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { pictureAt, pictureBody, pictureLink, shellQuoted } from "../picture-link";
@@ -19,7 +21,7 @@ import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, whe
 type Frame = Args & { id: string; n: number };
 type WorkshopSource = { slides?: Array<{ id: string; words: string }>; workshop_version?: string };
 type ForAi = Args & WorkshopSource & { id: string; name: string; updatedAt: number; frames: Frame[]; look?: { name: string; brief?: string; pictures: Array<{ what: string; jpeg: string }>; more?: string } | string };
-type Look = { pending?: string; pictures: Array<{ page: number; jpeg: string; spills: string[]; drawn?: string[] }>; why?: string };
+type Look = { pending?: string; pictures: Array<{ page: number; width?: number; jpeg: string; spills: string[]; drawn?: string[] }>; why?: string };
 type Image = { text: string; jpeg: string };
 
 const enc = (v: unknown) => encodeURIComponent(String(v));
@@ -28,9 +30,10 @@ const about = (origin: string, d: { id: string; name: string }, frames: number) 
 const unnamed = (d: { name: string }) => (/^untitled\b/i.test(d.name.trim()) ? { unnamed: `The design is still called "${d.name}": give it a short name for what is on it (design_update with id and name).` } : {});
 
 /** The frames as they are drawn: each as a picture the AI is shown (six at a time), and the words that do not fit their box. Where no picture can be made, the answer says why. */
-async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], since: number, only?: readonly string[]): Promise<{ said: Args; images: Image[] }> {
+async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], since: number, only?: readonly string[], width?: number): Promise<{ said: Args; images: Image[] }> {
   const ask = only?.length ? frames.filter((f) => only.includes(f.id)) : frames;
-  const look = await ctx.json<Look>(`${at}/look?since=${since}&frames=${ask.map((f) => enc(f.id)).join(",")}`).catch((): Look => ({ pictures: [], why: "No pictures of the frames could be made" }));
+  if (only?.length && !ask.length) return { said: { no_pictures: "No matching frames." }, images: [] };
+  const look = await ctx.json<Look>(`${at}/look?since=${since}${width ? `&width=${width}` : ""}&frames=${ask.map((f) => enc(f.id)).join(",")}`).catch((): Look => ({ pictures: [], why: "No pictures of the frames could be made" }));
   const named = (n: number) => {
     const f = frames.find((x) => x.n === n);
     return `Frame ${n}${f ? ` (id ${f.id})` : ""}`;
@@ -45,9 +48,9 @@ async function seen(ctx: ToolContext, at: string, frames: readonly Frame[], sinc
       ...(drawn.length ? { as_drawn: drawn } : {}),
       ...(look.pending ? { preview_pending: look.pending } : {}),
       ...(look.pictures.length ? {} : { no_pictures: look.why ?? "No pictures of the frames could be made" }),
-      ...(missed.length ? { not_pictured: `Six frames are pictured at a time. To see the others, call design_get with this id and frames: ${JSON.stringify(missed)}` } : {}),
+      ...(missed.length ? { not_pictured: `Six frames are pictured at a time. To see the others, call design_get with this id${width ? `, preview_width ${width}` : ""} and frames: ${JSON.stringify(missed)}` } : {}),
     },
-    images: look.pictures.map((p) => ({ text: `${named(p.page)} as it is drawn:`, jpeg: p.jpeg })),
+    images: look.pictures.map((p) => ({ text: `${named(p.page)}${p.width ? ` at ${p.width} px wide` : " as it is drawn"}:`, jpeg: p.jpeg })),
   };
 }
 
@@ -63,7 +66,7 @@ const DESIGNER_HOW = `This design is a document of the Designer, the design tool
 1. Get the document: run document.run in your working folder. Each download prints a new file path. Use that path as <file>.
 2. Read it: \`ct-designer info <file>\` lists its pages and frames with their ids. \`ct-designer export <file> --out <folder>\` draws every frame of the page as a PNG (--node <id>: one layer; --scale 2: twice the size). Look at them with your file-reading tool.
 3. Change it: \`ct-designer run script.json --in <file> --out <file> --in-place\` runs a JSON array of steps, each {"command", "params", "as"?}; {"$ref": "<an earlier step's as>"} in a later step's params is the id that step made, so one script builds a whole frame. Every menu item and tool of the Designer is a command: \`ct-designer commands | grep -i <word>\` finds them with their parameters (node.create, node.set, node.get, image.place for a picture file, frame.create, and the text., layout., effect., component. and style. families). Nothing is out of reach: auto layout, components and variants, masks, gradients, effects, vector shapes, styles and variables.
-4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. For system fonts export normally. In either case, look at every frame at full size, and fix what is off (words cut off or too small to read, things lying over each other, a picture not filling its box, a slide unlike the others) until it would stand beside the best of its kind. Never hand over a frame you have not looked at.
+4. For custom fonts, run text.loadFont, edits and file.export together in one script. A separate export process forgets these fonts. For system fonts export normally. ${NATIVE_VIEWING}
 5. Hand it back: design_file with id, path (the document), frames (the PNG of each frame, in the frames' order) and based_on (designer.saved_at below). Include workshop_version when given, then run the command it answers with.
 A carousel is frames of one size side by side on one page (1080 × 1350 for Instagram), in their reading order from the left.
 A frame can hold video too, behind its words or in a box, and be handed in as one: design_get with video: true says how.`;
@@ -101,13 +104,22 @@ const outlineLayers = (layers: unknown): Args[] =>
   }));
 const outlined = (f: Frame) => ({ ...pick(f, ["id", "n", "name", "w", "h", "words"]), layers: outlineLayers(f.layers) });
 
+// A new native carousel can go straight from design_make to design_file without reading pages.
+// Return the workspace's brief even on that path. Reference pictures remain available by name.
+async function carouselBriefs(ctx: ToolContext) {
+  const list = await ctx.json<AnimationStylesView>("/api/designs/styles").catch(() => null);
+  const styles = list?.styles.filter((s) => s.brief.trim() || s.pictures.length)
+    .map((s) => ({ name: s.name, brief: s.brief, pictures: s.pictures.length }));
+  return styles?.length ? { carousel_styles: styles } : {};
+}
+
 export const designTools: ToolModule = {
   defs: [
     {
       name: "design_get",
       description:
-        "The Designer: the user's designs, each a canvas of frames (carousel slides, covers, thumbnails: pictures, and a frame can hold video too, a video behind its words or in a box, and be exported as one) made of layers they edit by hand. With no id it lists them. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture; outline: true gives ids, kinds, names and words only, no pictures (a big design); video: true says only how a frame holds video.",
-      inputSchema: { type: "object", properties: { id: str, look: str, picture_request: str, frames: { type: "array", items: str }, outline: { type: "boolean" }, video: { type: "boolean" } } },
+        "The Designer: the user's designs, each a canvas of frames (carousel slides, covers, thumbnails: pictures, and a frame can hold video too, a video behind its words or in a box, and be exported as one) made of layers they edit by hand. With no id it lists them. With an id (as in /design/<id>) it gives every frame with its layers and a picture of it, and how to design and change them; look: a look's name adds that look's pictures; frames: the ids to picture (strings, including numeric ids). Optional preview_width in pixels shows the saved frames at viewing size, e.g. 360 for a phone feed. outline: true gives ids, kinds, names and words only, no pictures (a big design); video: true says only how a frame holds video.",
+      inputSchema: { type: "object", properties: { id: str, look: str, picture_request: str, preview_width: { type: "integer", minimum: 1 }, frames: { type: "array", items: str }, outline: { type: "boolean" }, video: { type: "boolean" } } },
     },
     {
       name: "design_make",
@@ -122,7 +134,7 @@ export const designTools: ToolModule = {
     {
       name: "design_file",
       description:
-        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. videos, when frames move: one entry for each frame in the same order, the full path of that frame's MP4 (ct-designer video) or \"\" for a still. It answers with one command to run in your shell.",
+        "Hand in a Designer document you made or changed on the computer you run on (with ct-designer, as design_get says for a design the Designer keeps): path, the document's full path; frames, the full path of each frame's PNG in the frames' order; id, the design it replaces, with based_on (designer.saved_at for a native document, saved_at from design_make or design_get for original pages) and workshop_version when given; no id starts a new design called name. Image layers named [Generated] or [Source] followed by a credit carry those notes into design_get. videos, when frames move: one entry for each frame in the same order, the full path of that frame's MP4 (ct-designer video) or \"\" for a still. It answers with one command to run in your shell.",
       inputSchema: { type: "object", properties: { id: str, name: str, path: str, frames: { type: "array", items: str }, videos: { type: "array", items: str }, based_on: { type: "number" }, workshop_version: str }, required: ["path", "frames"] },
     },
     {
@@ -142,13 +154,17 @@ export const designTools: ToolModule = {
           !d.from ? "" : `${"session" in d.from ? "a Workshop piece" : d.from.t === undefined ? "a library photo" : "a video"}${d.madeFrom ? `: ${d.madeFrom}` : ""}`;
         // for a design built with ct-designer from nothing: the fonts it may be set in
         const fonts = await designerFonts(ctx);
-        return { designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })), ...(fonts ? { designer_fonts: fonts } : {}) };
+        return { ...await carouselBriefs(ctx), designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })), ...(fonts ? { designer_fonts: fonts } : {}) };
       }
       if (typeof a.picture_request === "string") {
         const result = await ctx.json<{ id?: string; wait?: string }>(`/api/designs/${enc(a.id)}/pictures/requests/${enc(a.picture_request)}`);
         return result.id ? { id: a.id, picture_added: result.id } : { id: a.id, picture_pending: a.picture_request, wait: result.wait };
       }
       const at = `/api/designs/${enc(a.id)}`;
+      const width = a.preview_width;
+      if (width !== undefined && (typeof width !== "number" || !Number.isSafeInteger(width) || width < 1))
+        throw new ToolError("Give preview_width as a positive whole number of pixels.");
+      const asked = Array.isArray(a.frames) ? a.frames.map(String) : [];
       // one the Mac app's Designer keeps: its document is the design, and the AI works on that (DESIGNER_HOW)
       const kept = await ctx.json<Design>(at);
       if (kept.native) {
@@ -159,6 +175,9 @@ export const designTools: ToolModule = {
         const fonts = await designerFonts(ctx);
         // the look it is designed in still counts: its words and pictures, as for any design
         const source = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`).catch(() => null);
+        const drawn = width && !a.outline
+          ? await seen(ctx, at, kept.native.frames.map((f, i) => ({ id: String(f.id ?? i + 1), n: i + 1 })), kept.updatedAt, asked, width)
+          : { said: {}, images: [] };
         const styled = typeof source?.look === "object" ? source.look : null;
         return {
           id: kept.id,
@@ -167,26 +186,27 @@ export const designTools: ToolModule = {
           designer: {
             saved_at: kept.native.at,
             saved: when(kept.native.at),
-            frames: kept.native.frames.map((f, n) => ({ n: n + 1, id: f.id, name: f.name, w: f.w, h: f.h })),
+            frames: kept.native.frames.map((f, n) => ({ n: n + 1, id: f.id, name: f.name, w: f.w, h: f.h, ...(f.pictureSources ? { picture_sources: f.pictureSources } : {}) })),
             document: { run: download, good_for: "one hour" },
             ...(fonts ? { fonts } : {}),
           },
           how: DESIGNER_HOW,
+          ...(typeof source?.look === "string" ? { look: source.look } : {}),
           ...(kept.from && "session" in kept.from ? {
             workshop_version: source?.workshop_version ?? "unavailable",
             workshop: { ...kept.from, slides: source?.slides?.map(({ words }, i) => ({ n: i + 1, words })) },
           } : {}),
           ...(styled ? { look: { name: styled.name, ...(styled.brief ? { brief: styled.brief } : {}), pictures: styled.pictures.length, ...(styled.more ? { more: styled.more } : {}) } } : {}),
-          _images: (styled?.pictures ?? []).map((p, n) => ({ text: `The look "${styled!.name}", picture ${n + 1}: ${p.what}.`, jpeg: p.jpeg })),
+          ...drawn.said,
+          _images: [...(styled?.pictures ?? []).map((p, n) => ({ text: `The look "${styled!.name}", picture ${n + 1}: ${p.what}.`, jpeg: p.jpeg })), ...drawn.images],
         };
       }
       const read = await ctx.json<ForAi>(`${at}/pages${a.look ? `?look=${enc(a.look)}` : ""}`);
       const look = typeof read.look === "object" ? read.look : null;
-      const asked = Array.isArray(a.frames) ? a.frames.map(String) : [];
       const snapshot = { id: read.id, name: read.name, saved_at: read.updatedAt, slides: read.slides, workshop_version: read.workshop_version };
       if (a.outline === true)
         return { ...snapshot, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
-      const drawn = await seen(ctx, at, read.frames, read.updatedAt, asked);
+      const drawn = await seen(ctx, at, read.frames, read.updatedAt, asked, width);
       // asked for some frames: those alone, as they are and as they are drawn (the rest was read before)
       if (asked.length) return { ...snapshot, frames: read.frames.filter((f) => asked.includes(f.id)), ...drawn.said, _images: drawn.images };
       return {
@@ -259,7 +279,7 @@ export const designTools: ToolModule = {
             ? { format: a.format ?? (hasCustomSize ? "custom" : "cover"), ...size, version: a.version, wait: true, ...(hasT ? { t: a.t } : {}), ...(a.title ? { title: a.title } : {}), ...(a.name ? { name: a.name } : {}) }
             : { format: a.format ?? "custom", ...size, blank: true, name: a.name, pages: a.pages },
       );
-      return { ...about(ctx.origin, d, d.slides?.length ?? d.pages.length), saved_at: d.updatedAt, slides: d.slides, workshop_version: d.workshop_version };
+      return { ...about(ctx.origin, d, d.slides?.length ?? d.pages.length), ...await carouselBriefs(ctx), how: NATIVE_VIEWING, saved_at: d.updatedAt, slides: d.slides, workshop_version: d.workshop_version };
     },
     design_update: async (a, ctx) => {
       if (!a.id) throw new ToolError("Give the design's id: design_get lists the designs.");
@@ -283,11 +303,11 @@ export const designTools: ToolModule = {
         } else if (picArg.path !== undefined) {
           // a file on the computer the AI runs on (one it made, or a library photo read where it is): read here when this
           // server is on that computer, else sent by the AI's own shell, which answers the picture's id
-          const from = await pictureAt(picArg.path, ctx.origin, { user: ctx.user.username, name: "", design: String(a.id) }).catch((e: unknown) => {
+          const from = await pictureAt(picArg.path, ctx.origin, { user: ctx.user.username, name: "", design: String(a.id), generated: picArg.generated === true }).catch((e: unknown) => {
             throw new ToolError(e instanceof Error ? e.message : String(e));
           });
           if ("command" in from) return { id: a.id, run: from.command, then: "Run this command as it is in your shell: it answers picture_added, the picture's id in this design, for an image layer in your next change. Nothing else of this call was done. The link works for an hour." };
-          picture = (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", pictureBody(from.bytes))).id;
+          picture = (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", { ...pictureBody(from.bytes), generated: picArg.generated === true })).id;
         } else {
           const result = await ctx.json<{ id: string; request?: string; wait?: string }>(`${at}/pictures`, "POST", { ...picArg, wait: true });
           if (result.wait) return {

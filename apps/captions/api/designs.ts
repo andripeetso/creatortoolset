@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "no
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import { completeFrame, designerSlides, mp4Length } from "./lib/designer-document";
+import { DESIGN_SOURCES, DESIGN_VIEWING } from "./lib/design-guidance";
 import { sendFile } from "./lib/send-file";
 import { designName, framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
 import { CUTOUT_KIND, SPLIT_KIND } from "../contracts/devices";
@@ -22,7 +23,7 @@ import { canTakeTask, dropQueuedTasks, localInput, taskFor, taskWaitLine } from 
 import { cutOut, cutoutMissing, NoMac, splitPicture } from "./lib/cutouts";
 import { cleanPages, cleanStyles, coverPage, inWords, isDecorativeChrome, plainPages, slideWords, withFrames } from "./lib/design-check";
 import { STYLE_KINDS, styled } from "../src/lib/design/styles";
-import { pagePictures, type DesignPagesInput, type Look as PageLook } from "./lib/design-picture";
+import { pagePictures, viewingCopy, type DesignPagesInput, type Look as PageLook } from "./lib/design-picture";
 import { cutOutWithGemini, decomposeWithGemini, editPicture, GeminiKeyError, generateLayeredSvgPicture, generatePicture, hasGeminiKey, imageMime, NanoBananaError, upscaleWithGemini, type RawImage } from "./lib/nano-banana";
 import { smallJpeg } from "./lib/small-jpeg";
 import { FontError, fontFaces } from "./lib/font-file";
@@ -267,13 +268,23 @@ async function listed(user: AuthVars["user"], all: readonly Design[]): Promise<D
   );
 }
 
-async function addPicture(d: Design, bytes: Buffer, ext: string, given?: unknown): Promise<string> {
+type PictureOrigin = NonNullable<Design["pictureOrigins"]>[string];
+const editedOrigin = (d: Design, id: string) => d.pictureOrigins?.[id] === "generated" ? "generated" : "ai-edited";
+const originWords: Record<PictureOrigin, string> = {
+  generated: "AI-generated artwork",
+  "ai-edited": "AI-edited picture",
+  library: "a picture from the Media Library",
+  video: "the video's own frame",
+};
+
+async function addPicture(d: Design, bytes: Buffer, ext: string, origin?: PictureOrigin, given?: unknown): Promise<string> {
   // the id the window gave it (it shows the picture before it is here), when it is one and not taken
   const id = typeof given === "string" && PICTURE.test(given) && given.endsWith(`.${ext}`) && !d.pictures.includes(given) ? given : `${randomBytes(4).toString("hex")}.${ext}`;
   if (given !== undefined && id !== given) throw new DesignError("That picture id cannot be used");
   await mkdir(picturesOf(d.owner, d.id), { recursive: true });
   await writeFile(path.join(picturesOf(d.owner, d.id), id), bytes);
   d.pictures.push(id);
+  if (origin) (d.pictureOrigins ??= {})[id] = origin;
   return id;
 }
 
@@ -285,7 +296,7 @@ type PictureTarget = { owner: string; design: string; version: string; request: 
 const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 // Concurrent picture additions are compatible. Changing the canvas while the computer draws invalidates late results.
 function canvasRevision(d: Design): string {
-  const { updatedAt, pictures, pictureRequests, writer, writerFrom, writerN, ...canvas } = d;
+  const { updatedAt, pictures, pictureRequests, pictureOrigins, writer, writerFrom, writerN, ...canvas } = d;
   return digest(canvas);
 }
 const pictureRef = (design: string, request: string) => `design-picture:${design}:${request}`;
@@ -300,7 +311,7 @@ async function attachPicture(target: PictureTarget, bytes: Buffer, ext: string) 
     if (id) return { id, was: d.updatedAt, updatedAt: d.updatedAt };
     if (canvasRevision(d) !== target.revision) return;
     if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-    const picture = await addPicture(d, bytes, ext);
+    const picture = await addPicture(d, bytes, ext, "library");
     const updatedAt = stamp(d);
     await save({ ...d, pictureRequests: { ...d.pictureRequests, [target.request]: picture }, updatedAt });
     return { id: picture, was: d.updatedAt, updatedAt };
@@ -491,7 +502,7 @@ const HOW = `A design is a canvas of frames. A frame is one still picture (a car
 
 ${DESIGN_LAYERS}
 
-"looks" are the user's looks: each a collection of pictures they made and liked, and inspirations, with a few words of their own. A "carousel style" is made for these frames: design in one of them. An "animation style" is how the cards in the user's videos look: design in one when the user names it, or as "look" says. A look's pictures and all its words ("brief": what the user likes and hates in it) come with this answer when the user has one carousel style, and with "look": its name otherwise: study them before your first change, and carry their finish into the frames (the ground and how it is lit, the type, the materials, the shadows, how much is left empty), never their words or one of them copied. A look's words may also say how its videos move: take from them what a still picture can carry. A design made without a look's pictures comes out generic.
+"looks" are the user's preferences and reference pictures. A "carousel style" describes their slides. An "animation style" describes their video cards. Use the brief and references that fit the request. With one carousel style its brief and examples come with this answer. Get another with design_get and "look" set to its name.
 
 A frame that has "words" draws a slide of the user's carousel: those words are the author's. Place every one of them on that frame, as written: you choose where they go, how big they are and how they are split across text layers, and you never add, drop or change one (to change them, change the piece's slide first). A frame without "words" may say whatever the user asked for or agreed to. ${KEEP_PRIVATE}
 
@@ -506,13 +517,13 @@ To change a design, give either or both of:
 - A change {"frame":"<id>","layer":"<a picture layer's id>","edit":{"prompt":"…","hexColors":["#ff5500"],"transparent":false,"references":["<picture id>"]}} edits that picture in place with Nano Banana 3, and {"upscale":"2K|4K|8K"} upscales it.
 - "sizes": {"frames":["<frame id>",…],"to":["square","cover",{"name":"Feed","w":1080,"h":1350}]}: a copy of each frame (all of them without "frames") in each size, its layers placed by their pins and words set again to fit (a text with "fit":"shrink" fits itself). "to" takes ${DESIGN_FORMATS.map((f) => `"${f.id}" (${f.w} × ${f.h})`).join(", ")} or any {"w","h"}. The copies go under the frames, a row a size. One call turns a carousel into its feed, story and square sizes.
 - "fill": {"frame":"<frame id>","rows":[{"name":"02 Proof","Headline":"…","Badge":{"visible":false}},…],"sizes":[…as in "sizes"…]}: one copy of that frame a row, in a row to its right (with "sizes": one a size, under each other). Each key of a row names layers by their "name" and gives a text's words, or {"text":"…","visible":true|false,"color":"#rrggbb"}; "name" names the copy. Name the layers to fill first.
-- "picture": {"version":"<a library asset's version id, as media_search gives it>"} for a library photo, {"version":"<id>","t":<seconds>} for a video moment, {"path":"<a JPEG, PNG or WebP file on the computer you run on>"} for a picture you made, cut or cropped yourself there (a frame at its full size, a crop, a composite, a library photo by its local_path), or {"generate":{"prompt":"…","transparent":true,"aspectRatio":"4:5","size":"2K","references":["<picture id>"],"hexColors":["#ff5500"],"svg":false}} to generate a new picture (or transparent cutout / layered graphic) with Nano Banana 3: saved into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
+- "picture": {"version":"<a library asset's version id, as media_search gives it>"} for a library photo, {"version":"<id>","t":<seconds>} for a video moment, {"path":"<a JPEG, PNG or WebP file on the computer you run on>"} (include "generated":true for generated artwork) for a picture you made, cut or cropped yourself there (a frame at its full size, a crop, a composite, a library photo by its local_path), or {"generate":{"prompt":"…","transparent":true,"aspectRatio":"4:5","size":"2K","references":["<picture id>"],"hexColors":["#ff5500"],"svg":false}} to generate a new picture (or transparent cutout / layered graphic) with Nano Banana 3: saved into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
 
 Changes are made in the order given: "frames", then "changes", then "sizes" and "fill" (which may name a frame made in the same call by its "as"). One that cannot be made is left out and the rest are made: "notes" names each by where it was given ("changes[3]", "frames[0].layers[2]", "sizes.to[1]", "fill.rows"), its frame and layer, and why, so send that one again fixed, never the whole call.
 
 After a read or a change you are shown the frames as they are drawn, and told when words do not fit their box or are cut off at the frame's edge (nothing said: they fit), and the size a text that shrinks is drawn at ("as_drawn"): its own "size" stays the most it may be, so leave it.
 
-A frame you are designing or redesigning, design in rounds, never in one pass. After each change, set every frame you changed beside the look's pictures (without a look: beside what the user asked for) and name at least three things that make yours look more generic than theirs: type too small or too timid, a flat ground with no light on it, pieces with no weight or shadow, a crowded frame, a highlight on a word that does not carry the point, something there for no reason (a line or a shape that holds or means nothing). Fix them and look again. One slide takes several rounds: stop when you can no longer name a difference that matters. Before you say it is done, look at every frame once more as someone who did not make it would, and fix what gives it away. When the user asks for one change to a frame (a colour, a word, a size, a place), make that change alone with "changes": no rounds, and everything they placed by hand stays where it is.`;
+${DESIGN_VIEWING} Compare with the user's brief and any references. Watch for clipping, unintended overlaps, weak contrast and awkward crops. ${DESIGN_SOURCES} When the user asks for one change to a frame (a colour, a word, a size, a place), make that change alone with "changes" and keep everything they placed by hand.`;
 
 /**
  * The frames as an AI works on them, and each frame's own words (undefined: it is no slide, and may say anything).
@@ -591,13 +602,13 @@ async function looksOf(user: AuthVars["user"], owner: string): Promise<Look[]> {
 
 /** Where an AI finds pictures to design from when the person's carousel styles give none, in order. */
 const toAnalyzer = (animated: string[]) =>
-  `Before you design, look at carousels they saved in the Content Analyzer: instagram_search with "kind":"carousel" (with words of this design's subject, or none for the most watched), then instagram_post with "pictures":true for two or three that fit what they asked; carry their finish into the frames, never their words or one of them copied.${animated.length ? ` With none saved, design in one of their animation styles (${animated.slice(0, 12).map((n) => `"${n}"`).join(", ")}: design_get with "look": its name); it was made for a video's cards, so take what a still slide can carry.` : ""} The user keeps carousel styles in the Designer (Carousel styles).`;
+  `For visual references, instagram_search with "kind":"carousel" finds saved posts and instagram_post with "pictures":true shows them.${animated.length ? ` Their animation styles (${animated.slice(0, 12).map((n) => `"${n}"`).join(", ")}) are also available via design_get with "look" set to a name.` : ""} The user keeps carousel styles in the Designer (Carousel styles).`;
 
 /**
  * What an AI is given to design from: each frame with its size, its words and its layers, the fonts, the pictures,
  * the person's looks in their own words, one look's pictures, and how a design is changed. The look whose pictures it
  * gets: the one it asked for by name; unasked, the person's one carousel style when they have exactly one with
- * pictures or words (an AI that never asks still designs from it; one with words alone is sent for pictures too). With several, it is told to pick one and read it first.
+ * pictures or words (an AI that never asks still designs from it; one with words alone is sent for pictures too). With several, it can read each by name.
  * With none, it is sent to the carousels they saved in the Content Analyzer, and then to an animation style: a look
  * made for a video's cards is what it designed in before carousel styles were there, and better than none.
  */
@@ -622,11 +633,14 @@ async function forAi(user: AuthVars["user"], d: Design, lookNamed: string | unde
     })()),
     // the brand's colours, type and effects, named once: a layer naming one has its value
     styles: d.styles ?? {},
-    pictures: d.pictures.map((id) => ({ id, what: d.from && "version" in d.from && id === d.pictures[0] ? "the video's own frame" : "a picture added to this design" })),
+    pictures: d.pictures.map((id) => {
+      const origin = d.pictureOrigins?.[id];
+      return { id, what: origin ? originWords[origin] : "a picture added to this design" };
+    }),
     // a look is its pictures first: its name and brief are what words carry, and its pictures come when it is asked for
     looks: looks.slice(0, 12).map((s) => ({ name: s.name, kind: s.kind, ...(s.brief.trim() ? { brief: s.brief.trim().slice(0, LOOK_LISTED) } : {}), pictures: s.pictures })),
     ...(lookNamed && !style ? { look: `There is no look called ${lookNamed}` } : {}),
-    ...(!lookNamed && carousels.length > 1 ? { look: `Pick the carousel style this design is in (${carousels.slice(0, 12).map((l) => `"${l.name}"`).join(", ")}; ask the user when it is not clear) and read its pictures before you design: design_get with "look": its name.` } : {}),
+    ...(!lookNamed && carousels.length > 1 ? { look: `Carousel styles available via design_get with "look" set to a name: ${carousels.slice(0, 12).map((l) => `"${l.name}"`).join(", ")}.` } : {}),
     ...(!lookNamed && !carousels.length ? { look: `The user has no carousel style yet. ${toAnalyzer(animated.map((l) => l.name))}` } : {}),
     ...(style && shown ? { look: { name: style.name, ...(style.brief.trim() ? { brief: style.brief.trim().slice(0, LOOK_BRIEF) } : {}), pictures: shown.map((i) => ({ what: i.made ? "a picture the user made and liked in this look" : "an inspiration for this look", jpeg: i.jpeg })), ...(shown.length ? {} : { more: `It has no pictures yet. ${toAnalyzer([])}` }) } } : {}),
     // layers lying loose beside the frames are no frame: they are the canvas's, in its own pixels
@@ -1377,13 +1391,13 @@ designsApp.post("/", (c) =>
       const title = typeof b.title === "string" ? b.title : "";
       d.name = named || designName(title.trim() || videoTitle);
       d.from = { version: b.version, t: b.t };
-      d.pages = [coverPage(await addPicture(d, frame, "jpg"), title, d.width, d.height)];
+      d.pages = [coverPage(await addPicture(d, frame, "jpg", "video"), title, d.width, d.height)];
     } else if (typeof b.version === "string" && b.t === undefined) {
       const photo = await libraryPhoto(user.username, b.version, b.wait === true ? FRAME_WAIT_MS : 0);
       const title = typeof b.title === "string" ? b.title : "";
       d.name = named || designName(title.trim() || photo.title);
       d.from = { version: b.version };
-      d.pages = [coverPage(await addPicture(d, photo.bytes, photo.ext), title, d.width, d.height)];
+      d.pages = [coverPage(await addPicture(d, photo.bytes, photo.ext, "library"), title, d.width, d.height)];
     } else if (b.blank === true) {
       // a design of its own: empty frames to draw on (one when it does not say; `pages: 0` is an empty canvas, its frames made on it)
       const count = Number.isInteger(b.pages) ? Math.min(DESIGN_LIMITS.pages, Math.max(0, b.pages as number)) : 1;
@@ -1503,12 +1517,35 @@ designsApp.get("/:id/look", (c) =>
     const d = await mine(c);
     const since = c.req.query("since");
     if (since && Number(since) !== d.updatedAt) return { pictures: [], why: "The design changed. Read it again for the current frames." };
-    const { pages } = await framesForAi(c.get("user"), d);
-    const asked = (c.req.query("frames") ?? "").split(",").map((id) => pages.findIndex((p) => p.id === id && !p.loose) + 1).filter((n) => n > 0);
-    const which = [...new Set(asked.length ? asked : pages.flatMap((p, k) => (p.loose ? [] : [k + 1])))].slice(0, LOOK_FRAMES);
-    const fonts = Object.fromEntries((await fontsOf(d.owner)).map((f) => [f.family, fontFile(d.owner, f)]));
-    const dir = picturesOf(d.owner, d.id);
-    const result = await pagePictures(d, pages, which, dir, fonts);
+    const width = c.req.query("width") === undefined ? undefined : Number(c.req.query("width"));
+    if (width !== undefined && (!Number.isSafeInteger(width) || width < 1)) throw new DesignError("Invalid preview width");
+    const ids = new Set((c.req.query("frames") ?? "").split(",").filter(Boolean));
+    let result: PageLook;
+    if (d.native && width) {
+      if (!framesReady(d.native)) return { pictures: [], why: "The Designer is still saving the frames." };
+      result = { pictures: [] };
+      // Keep one full-size PNG in memory at a time. Use the saved revision, including its custom fonts.
+      for (const [i, frame] of d.native.frames.entries()) {
+        if (ids.size && !ids.has(String(frame.id ?? i + 1))) continue;
+        const preview = await viewingCopy(await readFile(nativeFrame(d, i)), width);
+        result.pictures.push({ page: i + 1, spills: [], ...preview });
+        if (result.pictures.length === LOOK_FRAMES) break;
+      }
+    } else {
+      const { pages } = await framesForAi(c.get("user"), d);
+      const requested = [...ids].map((id) => pages.findIndex((p) => !p.loose && p.id === id) + 1).filter(Boolean);
+      const which = (ids.size ? requested : pages.flatMap((p, k) => p.loose ? [] : [k + 1])).slice(0, LOOK_FRAMES);
+      if (!which.length) return { pictures: [], why: "No matching frames." };
+      const fonts = Object.fromEntries((await fontsOf(d.owner)).map((f) => [f.family, fontFile(d.owner, f)]));
+      result = await pagePictures(d, pages, which, picturesOf(d.owner, d.id), fonts);
+      if (width) {
+        const pictures: PageLook["pictures"] = [];
+        for (const p of result.pictures) {
+          if (p.jpeg) pictures.push({ ...p, ...await viewingCopy(Buffer.from(p.jpeg, "base64"), width) });
+        }
+        result = { ...result, pictures };
+      }
+    }
     if ((await mine(c)).updatedAt !== d.updatedAt) return { pictures: [], why: "The design changed during drawing. Read it again for the current frames." };
     return result;
   }),
@@ -1590,7 +1627,7 @@ designsApp.post("/:id/pictures", (c) =>
     return designTurn(c)(async () => {
       const d = await mine(c);
       if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-      const id = await addPicture(d, picture.bytes, picture.ext, picture.asked);
+      const id = await addPicture(d, picture.bytes, picture.ext, b.generated === true ? "generated" : undefined, picture.asked);
       // `was`: the window that sent it knows the design is newer only by this picture when it knew `was`
       const was = d.updatedAt;
       const updatedAt = stamp(d);
@@ -1685,6 +1722,7 @@ const hexListOf = (v: unknown): string[] =>
 async function commitPictures<T>(
   c: C,
   d: Pick<Design, "owner" | "id">,
+  origin: PictureOrigin | undefined,
   write: (now: Design, add: (bytes: Buffer, ext?: "png" | "jpg" | "webp") => Promise<string>) => Promise<T>,
 ): Promise<{ value: T; updatedAt: number; was: number }> {
   return designTurn(c)(async () => {
@@ -1694,7 +1732,7 @@ async function commitPictures<T>(
     if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
     const had = now.pictures.length;
     try {
-      const value = await write(now, (bytes, ext) => addPicture(now, bytes, ext ?? extOf(bytes)));
+      const value = await write(now, (bytes, ext) => addPicture(now, bytes, ext ?? extOf(bytes), origin));
       const was = now.updatedAt;
       const updatedAt = stamp(now);
       await save({ ...now, updatedAt });
@@ -1728,7 +1766,7 @@ designsApp.post("/:id/pictures/generate", (c) =>
         const bgBytes = made.background ? await keepable(made.background, tmp, "The background") : undefined;
         const pieceBufs: Buffer[] = [];
         for (const p of made.pieces) pieceBufs.push(await keepable(p.png, tmp, "A layer"));
-        const { value, updatedAt, was } = await commitPictures(c, d, async (now, add) => {
+        const { value, updatedAt, was } = await commitPictures(c, d, "generated", async (now, add) => {
           const id = await add(preview);
           const background = bgBytes && now.pictures.length < DESIGN_LIMITS.pictures ? await add(bgBytes) : undefined;
           const pieces: LayeredSvgParts["pieces"] = [];
@@ -1755,7 +1793,7 @@ designsApp.post("/:id/pictures/generate", (c) =>
         }),
       );
       const kept = await keepable(made.png, tmp, "The generated picture");
-      const { value: id, updatedAt, was } = await commitPictures(c, d, (_now, add) => add(kept));
+      const { value: id, updatedAt, was } = await commitPictures(c, d, "generated", (_now, add) => add(kept));
       return { id, width: made.width, height: made.height, interactionId: made.interactionId, updatedAt, was };
     } finally {
       await rm(tmp, { force: true });
@@ -1798,7 +1836,7 @@ designsApp.post("/:id/pictures/:pid/edit", (c) =>
         }),
       );
       const kept = await keepable(made.png, tmp, "The edited picture");
-      const { value: id } = await commitPictures(c, d, (_now, add) => add(kept));
+      const { value: id } = await commitPictures(c, d, editedOrigin(d, pid), (_now, add) => add(kept));
       return { id, width: made.width, height: made.height, interactionId: made.interactionId };
     } finally {
       await rm(tmp, { force: true });
@@ -1818,7 +1856,7 @@ designsApp.post("/:id/pictures/:pid/upscale", (c) =>
     const made = await fromGemini(upscaleWithGemini(d.owner, base, size, c.req.raw.signal));
     // Preserve full upscaled detail up to 4x pictureBytes; only reject truly enormous files
     if (made.png.length > 4 * DESIGN_LIMITS.pictureBytes) throw new DesignError("The upscaled picture is too large to keep in a design");
-    const { value: id } = await commitPictures(c, d, (_now, add) => add(made.png));
+    const { value: id } = await commitPictures(c, d, editedOrigin(d, pid), (_now, add) => add(made.png));
     return { id, width: made.width, height: made.height };
   }),
 );
@@ -1842,7 +1880,7 @@ designsApp.post("/:id/pictures/:pid/cutout", (c) =>
         ? (await fromGemini(cutOutWithGemini(d.owner, await readDesignPicture(d, pid), { subject: subject || undefined, keepPosition, signal: c.req.raw.signal }))).png
         : await fromMac(cutOut(d.owner, await forMac(d, pid, tmp)));
       const cut = await keepable(raw, tmp, "The cut-out");
-      const { value: id } = await commitPictures(c, d, (_now, add) => add(cut));
+      const { value: id } = await commitPictures(c, d, useGemini ? editedOrigin(d, pid) : d.pictureOrigins?.[pid], (_now, add) => add(cut));
       return { id };
     } finally {
       await rm(tmp, { force: true });
@@ -1875,7 +1913,7 @@ designsApp.post("/:id/pictures/:pid/split", (c) =>
       const behind = await keepable(made.background, tmp, "The picture behind");
       const kept: Buffer[] = [];
       for (const { n } of bySize.slice(0, Math.max(0, DESIGN_LIMITS.pictures - 1 - d.pictures.length))) kept[n] = await keepable(made.pieces[n]!, tmp, "A piece");
-      const { value } = await commitPictures(c, d, async (now, add) => {
+      const { value } = await commitPictures(c, d, useGemini ? editedOrigin(d, pid) : d.pictureOrigins?.[pid], async (now, add) => {
         const background = await add(behind);
         const room = DESIGN_LIMITS.pictures - now.pictures.length;
         const biggest = bySize.slice(0, room).sort((a, b2) => a.n - b2.n);
@@ -1901,6 +1939,7 @@ designsApp.delete("/:id/pictures/:pid", (c) =>
     return designTurn(c)(async () => {
       const now = await mine(c);
       if (!now.pictures.includes(pid) || JSON.stringify(now.pages).includes(pid)) return { removed: false };
+      if (now.pictureOrigins) delete now.pictureOrigins[pid];
       if (now.pictureRequests)
         for (const [key, id] of Object.entries(now.pictureRequests)) if (id === pid) delete now.pictureRequests[key];
       await save({ ...now, pictures: now.pictures.filter((p) => p !== pid), updatedAt: stamp(now) });
