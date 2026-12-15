@@ -29,7 +29,7 @@ import { readConnectors } from "./lib/connectors/store";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { myKeys } from "./my-keys";
 import { aiFor, aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteVideoStart, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, askConfirm, askFolder, chatBefore, chatHistoryPage, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteVideoStart, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
@@ -1670,10 +1670,10 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     chat_history: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       if (!turn) throw new ToolError("Only a chat's reply can read its chat.");
-      const all = chatBefore(user.username, turn, true);
-      const end = Math.max(0, all.length - Math.max(0, Math.floor(Number(a.skip) || 0)));
-      const start = Math.max(0, end - Math.min(50, Math.max(1, Math.floor(Number(a.count) || 20))));
-      return { total: all.length, from: start, messages: all.slice(start, end).map((m) => ({ role: m.role, text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}… (cut: ${m.text.length} characters in all)` : m.text })) };
+      const skip = Math.max(0, Math.floor(Number(a.skip) || 0));
+      const count = Math.min(50, Math.max(1, Math.floor(Number(a.count) || 20)));
+      const { total, from, messages } = chatHistoryPage(user.username, turn, skip, count);
+      return { total, from, messages: messages.map((m) => ({ role: m.role, text: m.text.length > 4000 ? `${m.text.slice(0, 4000)}… (cut: ${m.text.length} characters in all)` : m.text })) };
     },
     work_checkpoint: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);

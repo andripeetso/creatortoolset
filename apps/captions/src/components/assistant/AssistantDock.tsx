@@ -49,6 +49,7 @@ import { AiPicker } from "./AiPicker";
 import { CLIP_CARDS, LIBRARY_REFS, readClips, readRefs, refKey, withClips, withRefs, type DraggedClip } from "@/lib/chat-clips";
 import { refIcon } from "./mention-data";
 import { EMPTY_DRAFT, MAX_PASTED, MAX_PASTES, MAX_PICTURES, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPicture, readingFiles, removeUpload, startUploads, uploadVideo, type Draft, type Upload } from "./draft";
+import { fitsDraft, useAssistantQueue } from "./assistant-queue";
 import { attachmentKey, insertAt, restoredInline, sentInline } from "./draft-inline";
 import { finishAttachments, readAttachments } from "./read-attachments";
 import { shortName, type FileInsertion } from "./MessageEditor";
@@ -96,17 +97,8 @@ const AT: Record<Corner, string> = { tl: "left-4 top-16", tr: `${RIGHT} top-16`,
 const BUBBLE_AT: Record<Corner, string> = { ...AT, br: `${RIGHT} bottom-[calc(1rem+var(--corner-taken,0px))] motion-safe:transition-[bottom]` };
 const ORIGIN: Record<Corner, string> = { tl: "origin-top-left", tr: "origin-top-right", bl: "origin-bottom-left", br: "origin-bottom-right" };
 
-const QUEUE_KEY = "ct-assistant:queue";
 /** A message waiting its turn, with what goes with it (an older stored one is only { id, text }). */
-export type Queued = { id: string; steer?: string; chat?: string; workspace?: string; text: string; inline?: InlineAttachment[]; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; comments?: false | "all" };
-const storedQueue = (): Queued[] => {
-  try {
-    return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]") as Queued[];
-  } catch {
-    return [];
-  }
-};
-
+export type Queued = { id: string; steer?: string; chat?: string; workspace?: string; text: string; inline?: InlineAttachment[]; images?: AssistantImage[]; missingImages?: string[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; comments?: false | "all" };
 /** A few things to ask, for the page you're on; a tap sends it. */
 /** Between one suggestion arriving and the next. */
 const POP_MS = 190;
@@ -496,7 +488,7 @@ export function AssistantDock() {
     if (input.context.path.startsWith("/design/") && !(await saveDesignerBeforeMessage(input.context.path))) {
       input.context.visible = "Recent changes in Designer may still be unsaved. " + (input.context.visible ?? "");
     }
-    const r = it.chat && viewRef.current?.chats ? await sendTurnTo(it.chat, input) : await sendTurn(input);
+    const r = it.chat && (viewRef.current?.chats || it.chat !== viewRef.current?.id) ? await sendTurnTo(it.chat, input) : await sendTurn(input);
     setBusy(false);
     // the server has the chat's AI now: its view says it from here on
     const chat = it.chat;
@@ -580,27 +572,13 @@ export function AssistantDock() {
       setError(null);
     }
   }, [currentKey]);
-  const [queue, setQueue] = useState<Queued[]>(storedQueue);
+  const { queue, setQueue, ready: queueReady, saved: queueSaved } = useAssistantQueue();
   // a queued message the server refused waits for a click (no retry loop), and holds back the ones after it in its own
   // chat only: another chat's messages still go
   const [held, setHeld] = useState<string[]>([]);
   const sending = useRef(false);
   // the queued message on its way to the server: its row can't be edited or removed meanwhile
   const [sendingId, setSendingId] = useState<string | null>(null);
-  useEffect(() => {
-    const save = (q: Queued[]) => (q.length ? localStorage.setItem(QUEUE_KEY, JSON.stringify(q)) : localStorage.removeItem(QUEUE_KEY));
-    try {
-      save(queue);
-    } catch {
-      // pictures too big for this browser's storage: keep the words, the pictures stay until reload
-      try {
-        save(queue.map((it) => ({ ...it, images: undefined, inline: it.inline?.filter((m) => m.kind !== "images") })));
-      } catch {
-        /* the queue stays until reload */
-      }
-    }
-  }, [queue]);
-
   // Pictures and long pastes: dropped on the card, pasted, picked with the paperclip, or handed over from
   // elsewhere in the app (a screenshot of this screen). Each one is shrunk here to stay well under the server's cap.
   const [dropping, setDropping] = useState<false | "files" | "clips" | "refs">(false);
@@ -738,7 +716,8 @@ export function AssistantDock() {
   }, [handed, addPictures]);
   const chatting = !!view && view.provider !== "none";
   useEffect(() => {
-    const stuck = new Set(queue.filter((q) => held.includes(q.id)).map((q) => q.chat ?? ""));
+    if (!queueReady || !view) return;
+    const stuck = new Set(queue.filter((q) => held.includes(q.id) || q.missingImages?.length).map((q) => q.chat ?? ""));
     const next = queue.find((q) => !stuck.has(q.chat ?? ""));
     // the server queues a message sent while a reply is being written: only a send in flight or a refused one holds this
     if (!next || busy || sending.current) return;
@@ -752,7 +731,7 @@ export function AssistantDock() {
     });
     // send is a fresh function each render; the queue, the reply and the hold decide when to go
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queue, held, busy]);
+  }, [queue, held, busy, queueReady, view?.id]);
   // a reply that needs a file on this Mac on the server (a tool's send, api/assistant.ts askSend): dropped files upload
   // or index directly, and granted-folder files (or post-reload files) probe ctlocal://media/ with Range requests so
   // multi-GB files never buffer in JS memory and failures always settle conv.held instead of stalling
@@ -881,14 +860,27 @@ export function AssistantDock() {
     }
   }, [view?.messages, view?.workspace]);
   /** A message (and the highlighted text it asks about) back in the box, after what's there. */
-  const putBack = (it: Queued) => {
-    // a message written in another chat goes back to that chat's box
-    if (it.chat && (useChatDrafts.getState().activeDraftId || (openId.current && it.chat !== openId.current))) {
-      useChatDrafts.getState().setReplyDraft(it.chat, (cur) => withMessage(cur, it));
-      return;
+  const putBack = (it: Queued, editing = false) => {
+    const store = useChatDrafts.getState();
+    const other = it.chat && (store.activeDraftId || (openId.current && it.chat !== openId.current)) ? it.chat : null;
+    const current = other ? store.replyDrafts[other] : store.activeDraftId
+      ? store.drafts.find((entry) => entry.id === store.activeDraftId)?.draft
+      : store.replyDrafts[openId.current ?? ""];
+    if (!fitsDraft(current ?? EMPTY_DRAFT, it)) {
+      if (!editing) {
+        setHeld((h) => [...h, it.id]);
+        setQueue((q) => [it, ...q]);
+      }
+      setError("The attachments won’t fit together. Send the current draft or remove some files first.");
+      return false;
     }
-    setDraft((cur) => withMessage(cur, it));
-    if (it.quote) setQuote(it.quote);
+    if (other) store.setReplyDraft(other, (cur) => withMessage(cur, it));
+    else {
+      setDraft((cur) => withMessage(cur, it));
+      if (it.quote) setQuote(it.quote);
+    }
+    if (it.missingImages?.length) setError(`Add the missing pictures again: ${it.missingImages.join(", ")}`);
+    return true;
   };
   /** The box with a message added back after what's there. */
   const withMessage = (cur: Draft, it: Queued): Draft => {
@@ -896,7 +888,7 @@ export function AssistantDock() {
     return {
       text: prefix + it.text,
       ...restoredInline(cur, it, prefix),
-      images: [...cur.images, ...(it.images ?? [])].slice(0, MAX_PICTURES),
+      images: [...cur.images, ...(it.images ?? [])],
       pasted: [...cur.pasted, ...(it.pasted ?? [])],
       files: [
         ...cur.files,
@@ -1012,7 +1004,7 @@ export function AssistantDock() {
     }
     setQuote(null);
     // a reply being written doesn't hold it: the server queues it behind that reply
-    if (busy || queue.length) setQueue((q) => [...q, it]);
+    if (!queueReady || busy || queue.length) setQueue((q) => [...q, it]);
     // refused or failed: it comes back to the box rather than being lost
     else void send(it).then((ok) => !ok && putBack(it));
   };
@@ -1055,9 +1047,9 @@ export function AssistantDock() {
     setHeld((h) => h.filter((x) => x !== id));
   };
   const editQueued = (it: Queued) => {
+    if (!putBack(it, true)) return;
     setQueue((q) => q.filter((x) => x.id !== it.id));
     setHeld((h) => h.filter((x) => x !== it.id));
-    putBack(it);
   };
   const unqueue = (it: Queued) => {
     setQueue((q) => q.filter((x) => x.id !== it.id));
@@ -1646,6 +1638,7 @@ export function AssistantDock() {
           </form>
         )}
 
+        {!queueSaved && !!queue.length && <p role="alert" className="text-xs text-destructive">Could not save the queue. Keep the app open until the messages are sent.</p>}
         {error && <ErrorBox text={error} onDismiss={() => setError(null)} className="mt-3 motion-safe:animate-in motion-safe:fade-in" />}
         <div ref={bottom} />
         <ScrollToEnd show={away} onClick={toEnd} />
@@ -1669,7 +1662,7 @@ export function AssistantDock() {
           {shownQueue.length > 0 && (
             <ul className="mb-1.5 flex flex-col gap-1">
               {shownQueue.map((it) => (
-                <QueuedRow key={it.id} text={it.text} extra={attachmentsLabel(it)} held={held.includes(it.id)} thinking={thinking} canSteer={running?.canSteer} sending={sendingId === it.id} onSteer={() => steer(it.id)} onEdit={() => editQueued(it)} onRemove={() => unqueue(it)} />
+                <QueuedRow key={it.id} text={it.text} extra={attachmentsLabel(it)} missing={!!it.missingImages?.length} held={held.includes(it.id)} thinking={thinking} canSteer={running?.canSteer} sending={sendingId === it.id} onSteer={() => steer(it.id)} onEdit={() => editQueued(it)} onRemove={() => unqueue(it)} />
               ))}
             </ul>
           )}
@@ -1702,6 +1695,7 @@ export function AssistantDock() {
             onStop={stop}
             onFiles={(fs) => void addFiles(fs)}
             onRemoveFile={removeFile}
+            onAttachmentError={setError}
             onPaste={handlePaste}
             onPickRef={(ref) => {
               if (!centred || forcedFull.current || ref.kind !== "workshop") return;
@@ -1805,6 +1799,7 @@ function SentAttachment({ message, mark }: { message: AssistantMessage; mark: In
 /** "2 pictures, Pasted text": what a queued message carries besides its words. */
 const attachmentsLabel = (it: Queued) =>
   [
+    ...(it.missingImages ?? []),
     it.images?.length ? `${it.images.length} picture${it.images.length === 1 ? "" : "s"}` : "",
     ...(it.pasted ?? []).map((p) => p.name),
     ...(it.files ?? []).map((f) => f.name),

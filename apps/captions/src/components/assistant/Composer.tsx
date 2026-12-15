@@ -13,7 +13,7 @@ import { MentionMenu, type MentionMenuHandle } from "./MentionMenu";
 import { parseTrigger, refIcon, refSubtitle, stripTrigger } from "./mention-data";
 import { cn } from "@/lib/utils";
 import { MessageEditor, type EditorHandle, type FileInsertion } from "./MessageEditor";
-import { removeAttachment, type InsertionPoint } from "./draft-inline";
+import { removeAttachment, type AttachmentKind, type InsertionPoint } from "./draft-inline";
 
 /**
  * The assistant's message box: one rounded bar with the paperclip, mic and send inside, and above it what goes
@@ -30,6 +30,7 @@ export function Composer({
   insertion,
   onFiles,
   onRemoveFile,
+  onAttachmentError,
   onPaste,
   onPickRef,
   quote,
@@ -49,6 +50,7 @@ export function Composer({
   onFiles: (files: File[]) => void;
   /** A video chip's X: the dock stops its upload and deletes what reached the server (one not sent yet sent nothing). */
   onRemoveFile?: (file: Draft["files"][number]) => void;
+  onAttachmentError?: (message: string) => void;
   /** A paste the dock takes as pictures or a file chip; true = taken, so it doesn't go in the box. */
   onPaste: (data: DataTransfer) => boolean;
   /** Called after an `@` / `/` ref is picked from the mention menu. */
@@ -129,10 +131,17 @@ export function Composer({
     if (autoFocus || quote) box.current?.focus();
   }, [autoFocus, quote]);
 
+  const remove = (kind: AttachmentKind, index: number) => {
+    const mark = draft.inline?.find((m) => m.kind === kind && m.index === index);
+    if (mark && box.current?.remove(mark.key)) return;
+    if (kind === "files") onRemoveFile?.(draft.files[index]!);
+    setDraft((d) => removeAttachment(d, kind, index));
+  };
   const empty = draftEmpty(draft);
   const blocked = readingFiles(draft) ? "Reading files" : filesPending(draft) ? "Uploading the video" : undefined;
   const send = () => {
     if (empty || blocked || sending) return;
+    box.current?.commit();
     onSend({ ...draft, ...trimMessage(text, draft.inline) });
     setOpenPaste(null);
   };
@@ -231,7 +240,7 @@ export function Composer({
                   <span className="block text-muted-foreground">Folder</span>
                 </span>
               </div>
-              <button type="button" onClick={() => setDraft((d) => removeAttachment(d, "folders", d.folders.indexOf(p)))} className={chipX} aria-label={`Remove ${folderName(p)}`}>
+              <button type="button" onClick={() => remove("folders", draft.folders.indexOf(p))} className={chipX} aria-label={`Remove ${folderName(p)}`}>
                 <X className="size-3" />
               </button>
             </div>
@@ -249,10 +258,7 @@ export function Composer({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  onRemoveFile?.(f);
-                  setDraft((d) => removeAttachment(d, "files", i));
-                }}
+                onClick={() => remove("files", i)}
                 className={chipX}
                 aria-label={`Remove ${f.name}`}
               >
@@ -265,7 +271,7 @@ export function Composer({
               <button type="button" onClick={() => setBigPicture(`data:${im.type};base64,${im.data}`)} aria-label={`Show ${im.name}`}>
                 <img src={`data:${im.type};base64,${im.data}`} alt={im.name} className="size-14 rounded-lg border object-cover" />
               </button>
-              <button type="button" onClick={() => setDraft((d) => removeAttachment(d, "images", i))} className={chipX} aria-label={`Remove ${im.name}`}>
+              <button type="button" onClick={() => remove("images", i)} className={chipX} aria-label={`Remove ${im.name}`}>
                 <X className="size-3" />
               </button>
             </div>
@@ -295,7 +301,7 @@ export function Composer({
               <button
                 type="button"
                 onClick={() => {
-                  setDraft((d) => removeAttachment(d, "pasted", i));
+                  remove("pasted", i);
                   setOpenPaste(null);
                 }}
                 className={chipX}
@@ -349,6 +355,7 @@ export function Composer({
             draft={draft}
             setDraft={setDraft}
             onRemoveFile={onRemoveFile}
+            onAttachmentError={onAttachmentError}
             onOpen={(mark) => {
               if (mark.kind === "images") {
                 const im = draft.images[mark.index]!;

@@ -1147,10 +1147,24 @@ export function noteChoices(username: string, turn: string, choices: string[]): 
   saveSoon(username, turn);
 }
 
-/** Include attachment paths only when the assistant reads its history, never in a bug report. */
-export function chatBefore(username: string, turn: string, withFiles = false): Array<{ role: string; text: string }> {
+function beforeTurn(username: string, turn: string) {
   const list = everyChat(load(username)).find((l) => l.some((m) => m.id === turn)) ?? [];
-  return list.slice(0, list.findIndex((m) => m.id === turn)).map((m) => ({ role: m.role, text: withFiles ? promptWords(username, m, true) : m.text ?? "" }));
+  return { list, total: Math.max(0, list.findIndex((m) => m.id === turn)) };
+}
+
+/** Bug reports carry the words alone, without private file paths. */
+export function chatBefore(username: string, turn: string) {
+  const { list, total } = beforeTurn(username, turn);
+  return list.slice(0, total).map((m) => ({ role: m.role, text: m.text ?? "" }));
+}
+
+/** Resolve files only for the requested page of this chat. */
+export function chatHistoryPage(username: string, turn: string, skip: number, count: number) {
+  const { list, total } = beforeTurn(username, turn);
+  const end = Math.max(0, total - skip);
+  const from = Math.max(0, end - count);
+  const messages = list.slice(from, end).map((m) => ({ role: m.role, text: promptWords(username, m, true) }));
+  return { total, from, messages };
 }
 
 /* ---- a tool asks before it deletes, publishes or sends (mcp.ts sure) ---- */

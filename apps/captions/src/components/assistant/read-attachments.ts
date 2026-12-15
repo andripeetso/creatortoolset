@@ -70,7 +70,9 @@ export function finishAttachments(d: Draft, key: string, batch: Awaited<ReturnTy
   const mark = (kind: AttachmentKind, length: number) =>
     added.push({ kind, at, key: attachmentKey(), index: length - 1 });
   for (const path of folders) {
-    if (next.folders.length < MAX_FOLDERS && !next.folders.includes(path)) mark("folders", next.folders.push(path));
+    if (next.folders.includes(path)) continue;
+    if (next.folders.length >= MAX_FOLDERS) problems.add(`Send up to ${MAX_FOLDERS} folders at a time`);
+    else mark("folders", next.folders.push(path));
   }
   let chars = d.pasted.reduce((n, p) => n + p.text.length, 0);
   for (const item of items) {

@@ -1,3 +1,4 @@
+import { dropRange } from "@/lib/drop-range";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import type { PieceQuote } from "@/lib/workshop";
 import { thumbUrl } from "@/lib/instagram";
@@ -107,16 +108,6 @@ function caretAtEnd(el: HTMLElement) {
   const s = window.getSelection();
   s?.removeAllRanges();
   s?.addRange(r);
-}
-
-function rangeAt(x: number, y: number): Range | null {
-  const d = document as Document & { caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null };
-  if (document.caretRangeFromPoint) return document.caretRangeFromPoint(x, y);
-  const p = d.caretPositionFromPoint?.(x, y);
-  if (!p) return null;
-  const r = document.createRange();
-  r.setStart(p.offsetNode, p.offset);
-  return r;
 }
 
 export const ChipComposer = forwardRef<
@@ -294,7 +285,7 @@ export const ChipComposer = forwardRef<
             // a video: an inline chip where it was dropped (the pencil adds a comment)
             e.preventDefault();
             e.stopPropagation();
-            const r = rangeAt(e.clientX, e.clientY);
+            const r = dropRange(e.clientX, e.clientY);
             if (!r || !el.current?.contains(r.startContainer)) return;
             const q = { ...(JSON.parse(source) as PieceQuote), id: newId() };
             const frag = document.createDocumentFragment();
@@ -306,7 +297,7 @@ export const ChipComposer = forwardRef<
           if (!chip) return; // files and outside text: the parent and the browser handle them
           e.preventDefault();
           e.stopPropagation();
-          const r = rangeAt(e.clientX, e.clientY);
+          const r = dropRange(e.clientX, e.clientY);
           if (!r || !el.current?.contains(r.startContainer)) return;
           chip.remove();
           const frag = document.createDocumentFragment();

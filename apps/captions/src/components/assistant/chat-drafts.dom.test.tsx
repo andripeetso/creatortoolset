@@ -237,6 +237,70 @@ async function mountChatMode(opts?: ApiOpts) {
 }
 
 describe("chat drafts in AssistantDock", () => {
+  const queueKey = "ct-assistant:queue";
+  const picture = (name: string) => ({ name, type: "image/png" as const, data: "AAAA" });
+  const queued = (chat = "chat-a") => ({
+    id: "queued", chat, text: "Check  please", images: [picture("held.png")],
+    inline: [{ kind: "images" as const, index: 0, at: 6 }],
+  });
+
+  it("restores a queued picture in its original chat even when a different one opens first", async () => {
+    const message = queued("chat-b");
+    localStorage.setItem(queueKey, JSON.stringify([message]));
+    const { calls } = await mountChatMode();
+    await flush();
+    const turns = calls.filter((c) => c.url.endsWith("/turn"));
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.url).toBe("/api/assistant/chats/chat-b/turn");
+    expect(turns[0]?.body).toMatchObject({ images: message.images, inline: message.inline });
+  });
+
+  it("holds an incomplete message if neither store can save the picture", async () => {
+    const { saveQueue } = await import("./assistant-queue");
+    const storage = localStorage;
+    vi.stubGlobal("indexedDB", undefined);
+    vi.stubGlobal("localStorage", {
+      setItem: (key: string, value: string) => {
+        if (value.includes("AAAA")) throw Error("Quota exceeded");
+        storage.setItem(key, value);
+      },
+    });
+    try {
+      expect(await saveQueue([queued()])).toBe(false);
+    } finally {
+      vi.stubGlobal("localStorage", storage);
+    }
+    const { calls } = await mountChatMode();
+    await flush();
+    expect(calls.some((c) => c.url.endsWith("/turn"))).toBe(false);
+    expect(document.body.textContent).toContain("Missing pictures");
+    const edit = document.querySelector<HTMLButtonElement>('button[aria-label="Edit queued message"]')!;
+    await act(async () => edit.click());
+    expect(document.body.textContent).toContain("held.png");
+    expect(useChatDrafts.getState().replyDrafts["chat-a"]?.inline).toEqual([]);
+  });
+
+  it("keeps a queued picture until the existing draft has room for it", async () => {
+    localStorage.setItem(queueKey, JSON.stringify([queued()]));
+    await mountChatMode({ sendFails: true });
+    const images = Array.from({ length: 6 }, (_, i) => picture(`cur${i}.png`));
+    await act(async () => useChatDrafts.getState().setReplyDraft("chat-a", {
+      text: "current", images, pasted: [], folders: [], files: [], refs: [], clips: [],
+      inline: images.map((_, i) => ({ at: 7, key: `image${i}`, index: i, kind: "images" as const })),
+    }));
+    const edit = () => document.querySelector<HTMLButtonElement>('button[aria-label="Edit queued message"]');
+    const draft = () => useChatDrafts.getState().replyDrafts["chat-a"]!;
+    await act(async () => edit()!.click());
+    expect(draft().text).toBe("current");
+    expect(draft().images).toEqual(images);
+    expect(JSON.parse(localStorage.getItem(queueKey)!)).toEqual([queued()]);
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Remove cur0.png"]')!.click());
+    await act(async () => edit()!.click());
+    expect(edit()).toBeNull();
+    expect(draft().images).toEqual([...images.slice(1), picture("held.png")]);
+    expect(draft().inline?.at(-1)).toMatchObject({ index: 5, at: draft().text.indexOf("Check") + 6 });
+  });
+
   it("keeps the drop point through typing while a file loads and sends it beside those words", async () => {
     const { calls } = await mountChatMode({ startEmpty: true });
     const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;

@@ -158,6 +158,11 @@ describe("a chat's Claude session", () => {
     // the reply's own tool reads what came before it in its chat
     const read = await bo.app.request("/api/mcp", json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "chat_history", arguments: {} } }, { authorization: `Bearer ${forked.mcp!.token}` }));
     expect(JSON.stringify(await read.json())).toContain("Plan the reel");
+    const page = await bo.app.request("/api/mcp", json({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "chat_history", arguments: { skip: 1, count: 1 } } }, { authorization: `Bearer ${forked.mcp!.token}` }));
+    const history = JSON.stringify(await page.json());
+    expect(history).toContain("Planned");
+    expect(history).not.toContain("Plan the reel");
+    expect(history).not.toContain("Another way");
     await bo.relay(forked.id, "done", { text: "Other plan", usage, session_id: "s-fork" });
     for (let i = 0; i < 100 && (await bo.replyIn(branch.id)).status === "thinking"; i++) await tick(20);
     await bo.sendTo(branch.id, "More");
