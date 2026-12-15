@@ -23,14 +23,14 @@ export const PACK_SLOTS = {
 export type PackSlot = keyof typeof PACK_SLOTS;
 export const isPackSlot = (s: string): s is PackSlot => Object.hasOwn(PACK_SLOTS, s);
 /** The Home tool each slot belongs to: its pack items and skills are listed on that tool's page (Settings → Tools). */
-export const SLOT_TOOL: Record<PackSlot, HomeTile> = {
+export const SLOT_TOOL = {
   "workshop.write": "workshop",
   "workshop.review": "workshop",
   "analyzer.ideas": "instagram",
   "captions.lines": "captions",
   "editor.script": "editor",
   "editor.cards": "editor",
-};
+} satisfies Record<PackSlot, HomeTile>;
 /** A slot's name on screen after its tool's: one noun, so the title stays within three words. */
 const SLOT_SPOT: Record<PackSlot, string> = {
   "workshop.write": "writing",
@@ -227,6 +227,10 @@ export interface InstalledPack extends PackManifest, PackEditorItems {
   installedAt: number;
   updatedAt: number;
   level: PackLevel;
+  /** Older installs predate source tracking. File imports never subscribe to a catalog listing. */
+  source?: "catalog" | "file";
+  /** The account opted in for this download. Never read from the published pack. */
+  autoUpdate?: boolean;
   /** Only these projects get the pack's instructions; missing or empty = every project. */
   projectIds?: string[];
   /** @deprecated read as `projectIds: [projectId]` (installs from before several projects could be picked). */

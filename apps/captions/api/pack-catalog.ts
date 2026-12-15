@@ -1,9 +1,10 @@
 import { Hono } from "hono";
-import { checkPack, compareVersions, isPackSlot } from "../contracts/packs";
+import { checkPack, compareVersions, isPackSlot, SLOT_TOOL } from "../contracts/packs";
 import type { CatalogDetail, CatalogInstallResult, UpdateRow } from "../contracts/pack-catalog";
 import type { AuthVars } from "./auth";
 import { env } from "./lib/env";
-import { installPack, listInstalled, markDelisted, parseProjectIds } from "./lib/packs";
+import { installPack, listInstalled, markDelisted, parseProjectIds, setPackAutoUpdate, updateCatalogPack } from "./lib/packs";
+import { mayChange } from "./users";
 
 /**
  * The community catalog, read side: browse, install and update notices from the shared catalog at PACK_CATALOG_URL
@@ -32,11 +33,14 @@ async function resolve(id: string): Promise<Resolved | null> {
     return { delisted: body?.reason ?? "Delisted" };
   }
   if (!r.ok) throw new Error(`The community catalog answered ${r.status}`);
-  return { listed: (await r.json()) as CatalogDetail };
+  const listed = (await r.json()) as CatalogDetail;
+  if (listed?.entry?.id !== id || listed.pack?.id !== id || typeof listed.entry.version !== "string" || listed.entry.version !== listed.pack.version)
+    throw new Error("The catalog returned a different pack or version");
+  return { listed };
 }
 
 // a share-link visitor reads what was shared with them and keeps nothing
-const cantSave = (u: AuthVars["user"]) => u.role === "visitor";
+const cantSave = (u: AuthVars["user"]) => u.role === "visitor" || u.viewOnly;
 
 /** Mounted behind the account gate at /api/pack-catalog (api/boot.ts). */
 export const packCatalogApp = new Hono<{ Variables: AuthVars }>()
@@ -62,23 +66,56 @@ export const packCatalogApp = new Hono<{ Variables: AuthVars }>()
     const rows: UpdateRow[] = [];
     if (!env.packCatalogUrl) return c.json(rows);
     const username = c.get("user").username;
-    const installed = await listInstalled(username);
+    const skillsOnly = c.req.query("skills") === "1";
+    const installed = (await listInstalled(username)).filter(p => p.source !== "file" && (!skillsOnly || p.skills?.length));
     // in parallel, so a slow catalog costs one timeout, not one per pack
     const found = await Promise.all(installed.map((p) => resolve(p.id).catch(() => null)));
     for (const [i, p] of installed.entries()) {
       const r = found[i];
       if (!r) continue;
       if ("delisted" in r) {
-        rows.push({ id: p.id, installed: p.version, latest: null, delisted: r.delisted });
-        if (!p.delisted) await markDelisted(username, p.id, r.delisted);
+        rows.push({ id: p.id, installed: p.version, latest: null, delisted: r.delisted, ...(!p.delisted && { needsDelisting: true }) });
       } else if (compareVersions(r.listed.entry.version, p.version) > 0) {
-        rows.push({ id: p.id, installed: p.version, latest: r.listed.entry.version });
+        // Older installs have no source field. Don't match an unrelated publisher's pack by id alone.
+        if (p.skills?.length && p.source !== "catalog" && r.listed.pack.author !== p.author) continue;
+        const skill = p.skills?.length ? {
+          name: p.skills.length === 1 ? p.skills[0].name : p.name,
+          slots: p.skills.map(s => s.slot), autoUpdate: !!p.autoUpdate && !p.delisted,
+        } : undefined;
+        rows.push({ id: p.id, installed: p.version, latest: r.listed.entry.version, skill });
       }
     }
     return c.json(rows);
   })
-  /** Install (or update to) the latest listed version, checked here again before anything is copied. */
-  .post("/:id/install", async (c) => {
+  .put("/:id/auto-update", async (c) => {
+    const user = c.get("user");
+    if (cantSave(user)) return c.json({ error: "Sign in to change packs" }, 403);
+    const { on, from } = (await c.req.json().catch(() => null)) ?? {};
+    if (typeof on !== "boolean" || typeof from !== "string") return c.json({ error: "Choose automatic updates for an installed version" }, 400);
+    const id = c.req.param("id");
+    const pack = (await listInstalled(user.username)).find(p => p.id === id);
+    if (pack?.skills?.some(s => !mayChange(user, SLOT_TOOL[s.slot]))) return c.json({ error: "Read-only skill" }, 403);
+    if (on && pack && !pack.source) {
+      const r = await resolve(id).catch(() => null);
+      if (!r || !("listed" in r) || r.listed.pack.author !== pack.author) return c.json({ error: "Could not verify this Community download" }, 409);
+    }
+    const saved = await setPackAutoUpdate(user.username, id, from, on);
+    return saved ? c.json(saved) : c.json({ error: "The installed skill has changed. Refresh and try again." }, 409);
+  })
+  /** Recheck a removal before switching off the installed version. A read never changes an account. */
+  .post("/:id/delist", async (c) => {
+    const user = c.get("user");
+    if (cantSave(user)) return c.json({ error: "Sign in to change packs" }, 403);
+    const { from } = (await c.req.json().catch(() => null)) ?? {};
+    if (typeof from !== "string") return c.json({ error: "Missing installed version" }, 400);
+    const id = c.req.param("id");
+    const r = await resolve(id).catch(() => null);
+    if (!r || !("delisted" in r)) return c.json({ error: "Removal unconfirmed" }, 409);
+    await markDelisted(user.username, id, r.delisted, from);
+    return c.json({ delisted: true });
+  })
+  /** Install or update from an approved listing. Both paths run exactly the same checks. */
+  .on("POST", ["/:id/install", "/:id/update"], async (c) => {
     const user = c.get("user");
     if (cantSave(user)) return c.json({ error: "Sign in to install packs" }, 403);
     if (!env.packCatalogUrl) return c.json(OFF, 404);
@@ -91,10 +128,16 @@ export const packCatalogApp = new Hono<{ Variables: AuthVars }>()
     // what the community shares is text and settings, never code: whatever the catalog lists, a pack with drawing
     // code (level 1) is not installed from it
     if (check.level) return c.json({ error: "This pack carries code, and packs from the community never do" }, 400);
-    const out = await installPack(user.username, check.pack, check.level ?? 0, {
-      projectIds: parseProjectIds(await c.req.json().catch(() => null)),
-      admin: user.role === "admin",
-    });
+    const body = await c.req.json().catch(() => null);
+    const admin = user.role === "admin";
+    const updating = c.req.path.endsWith("/update");
+    if (updating && (typeof body?.from !== "string" || body.latest !== check.pack.version))
+      return c.json({ error: "The Community version has changed. Refresh and try again." }, 409);
+    if (updating && check.pack.skills?.some(s => !mayChange(user, SLOT_TOOL[s.slot]))) return c.json({ error: "Read-only skill" }, 403);
+    const out = updating
+      ? await updateCatalogPack(user.username, check.pack, body.from, body.automatic === true, admin)
+      : await installPack(user.username, check.pack, 0, { projectIds: parseProjectIds(body), admin, source: "catalog" });
+    if (!out) return c.json({ error: "The installed version or update setting has changed." }, 409);
     const result: CatalogInstallResult = { installed: out.installed, kept: out.kept };
     return c.json(result, 201);
   })

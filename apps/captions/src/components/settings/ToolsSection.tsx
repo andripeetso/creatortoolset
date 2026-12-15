@@ -180,7 +180,7 @@ function ToolsList() {
 function ToolPage({ tile, steps, recorder }: { tile: HomeTile; steps: Steps; recorder: boolean }) {
   const me = useMe();
   const cloud = useAuth((s) => s.kind === "cloud");
-  const packs = useCachedLoad<InstalledPack[]>("/api/packs", listInstalled, { topic: ["packs"], own: true });
+  const packs = useCachedLoad<InstalledPack[]>("/api/packs", listInstalled, { topic: ["packs", "pack-catalog"], own: true });
   const mine = (packs.data ?? []).filter((p) => reachesTool(containsOf(p), tile));
   const places = skillPlacesOf(tile);
   return (

@@ -2,10 +2,33 @@ import type { InstalledPack } from "@contracts/packs";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CatalogEntry, UpdateRow } from "@contracts/pack-catalog";
 import { useCachedLoad } from "@/lib/local-cache";
-import { browseCatalog, catalogUpdates, json } from "@/lib/pack-catalog";
+import { browseCatalog, catalogUpdates, json, reconcileRemovals } from "@/lib/pack-catalog";
+import { useAuth, useMe } from "@/lib/auth";
 import type { ServerPluginInfo } from "@/lib/plugin";
 import type { FolderPlugins } from "@/lib/folder-plugins";
 import { listInstalled } from "./packs-api";
+
+/** Community and Settings share a snapshot so an update replaces the controls and skill text together. */
+export function useInstalledPacks(active = true) {
+  const me = useMe();
+  const mine = useCachedLoad<{ updates: UpdateRow[]; installed: InstalledPack[] }>(
+    active ? "community/mine" : null,
+    async () => {
+      const updates = await catalogUpdates().catch(() => [] as UpdateRow[]);
+      if (me && !me.viewOnly && me === useAuth.getState().me) await reconcileRemovals(updates);
+      return { updates, installed: await listInstalled() };
+    },
+    { topic: ["packs", "pack-catalog"], own: true },
+  );
+  const refresh = mine.refresh;
+  useEffect(() => {
+    if (!active) return;
+    const published = () => void refresh().catch(() => {});
+    window.addEventListener("ct-skill-updates", published);
+    return () => window.removeEventListener("ct-skill-updates", published);
+  }, [active, refresh]);
+  return mine;
+}
 /**
  * The catalog, the account's installed packs and the waiting updates, for the whole window: each is its saved copy at
  * once, read again when the window opens and when a pack is installed, updated or removed (here or in another window).
@@ -13,17 +36,7 @@ import { listInstalled } from "./packs-api";
 export function useCommunityData() {
   // Separately from the account's packs, so a server with the catalog off still lists what's installed.
   const catalog = useCachedLoad<CatalogEntry[]>("/api/pack-catalog/public", () => browseCatalog(), { own: true });
-  // The updates check is best effort (without it there are simply no update marks); it also marks delisted packs on this
-  // account, so the installed list is read after it: the two are one saved value.
-  const mine = useCachedLoad<{ updates: UpdateRow[]; installed: InstalledPack[] }>(
-    "community/mine",
-    async () => {
-      const updates = await catalogUpdates().catch(() => [] as UpdateRow[]);
-      return { updates, installed: await listInstalled() };
-    },
-    // own: a switch flipped while the list is still being read is read again after it, not answered by that older read
-    { topic: ["packs", "pack-catalog"], own: true },
-  );
+  const mine = useInstalledPacks();
   // The server's plug-ins (api/lib/plugin.ts describeServerPlugins). Best effort: without it the web half still lists.
   const plugins = useCachedLoad<ServerPluginInfo[]>("/api/plugins", () =>
     fetch("/api/plugins")
@@ -50,7 +63,7 @@ export function useCommunityData() {
     };
   }, [refreshFolder]);
   const refreshCatalog = catalog.refresh;
-  const refreshMine = mine.refresh;
+  const refreshMine = mine.refreshAfterWrite;
   const reload = useCallback(
     () => Promise.all([refreshCatalog().catch(() => {}), refreshMine().catch(() => {}), refreshFolder()]).then(() => undefined),
     [refreshCatalog, refreshMine, refreshFolder],

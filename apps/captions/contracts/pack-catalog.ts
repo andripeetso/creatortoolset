@@ -2,7 +2,7 @@
  * The community catalog's shapes (api/pack-catalog.ts), as the shared catalog at PACK_CATALOG_URL answers them.
  * Shared by the API and the browser. A pack's own format is contracts/packs.ts.
  */
-import type { InstalledPack, Pack, PackLevel, PackSlot } from "./packs";
+import type { InstalledPack, Pack, PackLevel, PackSkillSlot, PackSlot } from "./packs";
 
 /** One listed pack: the latest approved version (GET /api/pack-catalog/public). */
 export interface CatalogEntry {
@@ -41,6 +41,9 @@ export interface UpdateRow {
   installed: string;
   latest: string | null;
   delisted?: string;
+  needsDelisting?: boolean;
+  /** Included for a download carrying skills, so checking in the background needs no pack text. */
+  skill?: { name: string; slots: PackSkillSlot[]; autoUpdate: boolean };
 }
 
 /** POST /api/pack-catalog/:id/install. */

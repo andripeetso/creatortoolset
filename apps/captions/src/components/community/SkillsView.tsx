@@ -17,7 +17,7 @@ import {
   type SkillDraft,
   type SkillPlace,
 } from "@contracts/skills";
-import { isPackSkillSlot } from "@contracts/packs";
+import { isPackSkillSlot, type InstalledPack } from "@contracts/packs";
 import { Link } from "react-router";
 import { VideoSkillsSection } from "@/components/settings/VideoSkillsSection";
 import { PageAction } from "@/components/settings/page-action";
@@ -34,6 +34,8 @@ import { msg } from "@/components/settings/helpers";
 import { SkillHistory, SkillSuggestions } from "./PersonalSkills";
 import { ProjectsPicker } from "./ProjectsPicker";
 import { PublishDialog } from "./PublishDialog";
+import { AutomaticUpdates, PackUpdateButton } from "./PackActions";
+import { useInstalledPacks } from "./useCommunityData";
 
 /** A dropped or chosen file as a draft. Only its text is read: its name, the line that says when to use it, and its body (parseSkillFile). */
 async function draftOf(file: File | null): Promise<SkillDraft | { error: string }> {
@@ -52,7 +54,8 @@ const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes("Files");
  */
 export function SkillsView({ places = SKILL_PLACES, className }: { places?: readonly SkillPlace[]; className?: string } = {}) {
   // own: this window's saves read the list again too, and a pack installed here brings its skills
-  const data = useCachedLoad("/api/skills", listSkills, { topic: ["skills", "packs"], own: true });
+  const data = useCachedLoad("/api/skills", listSkills, { topic: ["skills", "packs", "pack-catalog"], own: true });
+  const downloads = useInstalledPacks(data.data?.shared?.some(s => s.source === "community") ?? false);
   const [editing, setEditing] = useState<{ skill?: Skill; draft?: SkillDraft } | null>(null);
   const [history, setHistory] = useState<Skill | null>(null);
   const [publishing, setPublishing] = useState<Skill | null>(null);
@@ -79,6 +82,9 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
     return <Card>{data.error ? <ErrorRow title="Could not load skills" detail={data.error} retry={() => void reload()} /> : <LoadingRow />}</Card>;
   const own = data.data.skills.filter((s) => places.includes(placeOf(s)));
   const shared = (data.data.shared ?? []).filter((s) => places.includes(s.place));
+  const reloadDownloads = async () => {
+    await Promise.all([reload(), downloads.refreshAfterWrite().catch(() => {})]);
+  };
   const showVideo = places.includes("editor.script");
   // on a tool's own page with one place the tag would only say the page's name again
   const tagOf = (p: SkillPlace) => (places.length > 1 ? placeLabel(p) : undefined);
@@ -110,9 +116,14 @@ export function SkillsView({ places = SKILL_PLACES, className }: { places?: read
             {own.map((s) => (
               <OwnRow key={s.id} skill={s} tag={tagOf(placeOf(s))} onEdit={() => setEditing({ skill: s })} onHistory={() => setHistory(s)} onPublish={() => setPublishing(s)} onChanged={reload} />
             ))}
-            {shared.map((s) => (
-              <SharedRow key={s.id} skill={s} tag={tagOf(s.place)} onChanged={reload} />
-            ))}
+            {shared.map((s, i) => {
+              // A pack's skills are consecutive. Offer one update control per download in this view.
+              const id = s.source === "community" ? s.id.split(":")[1] : undefined;
+              const first = id && !shared[i - 1]?.id.startsWith(`pack:${id}:`);
+              const pack = first ? downloads.data?.installed.find(p => p.id === id) : undefined;
+              const latest = pack && downloads.data?.updates.find(u => u.id === id)?.latest;
+              return <SharedRow key={s.id} skill={s} tag={tagOf(s.place)} onChanged={reload} pack={pack} latest={latest} reload={reloadDownloads} />;
+            })}
           </Card>
         </Section>
         {places.includes("assistant") && <SkillSuggestions skills={own} learning={data.data.learning} onChanged={reload} />}
@@ -185,17 +196,23 @@ function OwnRow({ skill: s, tag, onEdit, onHistory, onPublish, onChanged }: { sk
   );
 }
 
-function SharedRow({ skill: s, tag, onChanged }: { skill: SharedSkill; tag?: string; onChanged: () => Promise<void> }) {
+function SharedRow({ skill: s, tag, onChanged, pack, latest, reload }: {
+  skill: SharedSkill; tag?: string; onChanged: () => Promise<void>;
+  pack?: InstalledPack; latest?: string | null; reload: () => Promise<void>;
+}) {
   return (
     <ListRow
       icon={<FileText />}
       title={named(s.name, tag)}
-      subtitle={`${s.source === "community" ? "Community" : "Plug-in"}: ${s.from}`}
-      actions={
-        pickedByStyle(s.place) ? undefined : (
+      subtitle={`${s.source === "community" ? "Community" : "Plug-in"}: ${s.from}${pack ? ` · v${pack.version}${latest ? ` → v${latest}` : ""}` : ""}`}
+      wrap={!!pack}
+      status={pack && <AutomaticUpdates installed={pack} latest={latest} reload={reload} />}
+      actions={<>
+        {pack && <PackUpdateButton id={pack.id} installed={pack} latest={latest} reload={reload} />}
+        {!pickedByStyle(s.place) && (
           <Switch checked={s.on} onCheckedChange={(on) => void markSave(setSharedOn(s.id, on)).then(onChanged).catch((e) => saveFailed(msg(e)))} aria-label={`Turn ${s.name} on or off`} />
-        )
-      }
+        )}
+      </>}
     />
   );
 }

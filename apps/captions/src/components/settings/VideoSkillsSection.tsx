@@ -49,7 +49,7 @@ export function VideoSkillsSection({ settings, onSaved }: { settings: VideoSetti
         </Button>
       )
     }>
-      <p className="text-sm text-muted-foreground">The Editor chooses by video format, or you can select a skill with / in Assistant.</p>
+      <p className="text-sm text-muted-foreground">The Editor chooses by video format, or you can select a skill with / in Assistant. Built-in skills update automatically with the app and keep your edits.</p>
       <Card>
         {videoSkills.map(({ id, format, name, when }) => {
           const changes = settings[format];

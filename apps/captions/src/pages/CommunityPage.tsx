@@ -63,7 +63,8 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
   const tools = HOME_TILES.filter((t) => PACK_TOOLS.includes(t) || stepsFor(steps.view, t).length > 0);
   const others = stepsFor(steps.view, null).length;
   const installed = data.installed ?? [];
-  const availableSkills = data.catalog?.filter(e => e.contains.skills && !installed.some(p => p.id === e.id));
+  const catalogSkills = data.catalog?.filter(e => e.contains.skills || installed.some(p => p.id === e.id && p.skills?.length));
+  const skillUpdates = data.updates.some(u => u.latest && u.skill);
   const plugins = mergePluginInfo(webPlugins, data.serverPlugins, { me, team });
   const waiting = data.updates.length;
   const title =
@@ -82,7 +83,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
   const catalogWaiting = data.catalog === null;
   const waitingCard = (
     <Card>
-      {data.catalogError ? <ErrorRow title="Could not load the Community catalog" detail={data.catalogError} retry={data.reload} /> : <LoadingRow />}
+      {data.catalogError || data.error ? <ErrorRow title="Could not load Community" detail={data.catalogError || data.error || undefined} retry={data.reload} /> : <LoadingRow />}
     </Card>
   );
   const body =
@@ -91,7 +92,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
     ) : section === "other" ? (
       <ToolPlugins steps={steps} tool={null} q={q} />
     ) : section === "skills" ? (
-      catalogWaiting ? waitingCard : <SkillCatalog entries={availableSkills ?? []} q={q} reload={data.reload} />
+      catalogWaiting || !data.installed ? waitingCard : <SkillCatalog entries={catalogSkills ?? []} installed={installed} updates={data.updates} q={q} reload={data.reload} />
     ) : section === "installed" ? (
       <InstalledView plugins={plugins} folderPlugins={data.folderPlugins} installed={data.installed} updates={data.updates} reload={data.reload} error={data.error} />
     ) : section === "tool" && !PACK_TOOLS.includes(sub as HomeTile) ? (
@@ -167,7 +168,7 @@ export default function CommunityPage({ onClose }: { onClose: () => void }) {
             <nav aria-label="Community sections" className={desktop ? "mac-settings-list flex flex-col gap-0.5" : "flex gap-1 overflow-x-auto md:flex-col md:overflow-visible"}>
               <span className="hidden px-2.5 pb-1 text-xs font-medium text-sidebar-foreground/60 md:block">Discover</span>
               {nav("explore", "Explore", Compass, data.catalog ? data.catalog.length + stepsFor(steps.view, "all").length : undefined)}
-              {nav("skills", "Skills", BookOpenText, availableSkills?.length)}
+              {nav("skills", "Skills", BookOpenText, catalogSkills?.length, skillUpdates)}
               {tools.map((t) =>
                 nav(`tool/${t}`, HOME_TILE_NAMES[t], TILE_ICONS[t], data.catalog ? data.catalog.filter((e) => reachesTool(e.contains, t)).length + stepsFor(steps.view, t).length : undefined),
               )}

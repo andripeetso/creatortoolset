@@ -105,6 +105,19 @@ catalog were reviewed before they were listed.
 - Instructions can be switched off everywhere, or for one workspace.
 - A pack reaches every workspace, or only the workspaces you tick (Community → Installed, or when installing).
 
+## Skill updates
+
+For skills installed from Community, the app checks for newer approved versions on open, hourly while in use,
+and on reconnect. **View updates** opens Community → Skills. Choose **Update skill** there or in Settings → Skills.
+When a download includes several skills, **Update pack** updates them together.
+
+**Automatic updates** starts off for each download. Turning it on installs a waiting version and future updates
+without prompting. It applies to the whole pack and keeps workspace choices, switches and edited copies.
+An unavailable catalog leaves the installed version in place. Personal skills and file imports stay separate.
+
+Built-in video skills update with the app for every account. Edited fields and on/off choices stay in place.
+Resetting a built-in skill restores the current defaults.
+
 ## Default packs
 
 Five of the team's packs are installed for every account: Writing basics, Editing basics, Analyzer basics,

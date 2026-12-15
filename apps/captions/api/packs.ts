@@ -36,7 +36,7 @@ packsApp.post("/install", async (c) => {
   const r = checkPack(b?.pack);
   if (!r.ok) return c.json({ error: "This pack didn't pass the checks", problems: r.problems }, 400);
   const user = c.get("user");
-  const out = await installPack(user.username, r.pack!, r.level!, { projectIds: parseProjectIds(b), admin: user.role === "admin" });
+  const out = await installPack(user.username, r.pack!, r.level!, { projectIds: parseProjectIds(b), admin: user.role === "admin", source: "file" });
   return c.json(out, 201);
 });
 

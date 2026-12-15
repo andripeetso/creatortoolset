@@ -5,7 +5,7 @@ import { Advanced, Card, EmptyRow, ErrorRow, ListRow, LoadingRow, Row, Section, 
 import type { PluginInfo } from "@/lib/plugin";
 import { ContentsView } from "./PacksShared";
 import { firstSentence, packContents } from "./packs-helpers";
-import { InstalledPackActions, PackHereSwitch, PackHomeRow, PackUsedIn } from "./PackActions";
+import { AutomaticUpdates, InstalledPackActions, PackHereSwitch, PackHomeRow, PackUsedIn } from "./PackActions";
 import type { FolderPlugins } from "@/lib/folder-plugins";
 import { FolderPluginRows, PluginRows } from "./PluginsInstalled";
 
@@ -76,7 +76,10 @@ export function PackRow({ pack: p, latest, reload }: { pack: InstalledPack; late
         }
         subtitle={`by ${p.author}`}
         status={
-          p.delisted ? <Status tone="broken">Off · removed from Community: {p.delisted}</Status> : firstSentence(p.description)
+          p.delisted ? <Status tone="broken">Off · removed from Community: {p.delisted}</Status> : <>
+            {firstSentence(p.description)}
+            <AutomaticUpdates installed={p} latest={latest} reload={reload} />
+          </>
         }
         actions={<InstalledPackActions id={p.id} name={p.name} installed={p} latest={latest} reload={reload} />}
       />

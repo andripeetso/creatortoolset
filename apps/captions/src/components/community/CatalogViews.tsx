@@ -5,7 +5,7 @@ import { Card, EmptyRow, ListRow, Section } from "@/components/settings/ui";
 import type { HomeTile } from "@contracts/tools";
 import { PACK_KINDS, firstSentence, kindsFor, packKinds, reachesTool, type KindId } from "./packs-helpers";
 import { OfficialBadge } from "./PacksShared";
-import { InstallButton, InstalledPackActions } from "./PackActions";
+import { AutomaticUpdates, InstallButton, InstalledPackActions } from "./PackActions";
 
 export interface CatalogProps {
   entries: CatalogEntry[];
@@ -41,12 +41,24 @@ export function ExploreView({ entries, installed, updates, q, reload }: CatalogP
   );
 }
 
-/** Community offers downloads. The account’s skill settings live in Settings. */
-export function SkillCatalog({ entries, q, reload }: Pick<CatalogProps, "entries" | "q" | "reload">) {
+/** Keep pending updates at the top, and keep the switch in reach immediately after installing. */
+export function SkillCatalog({ entries, installed, updates, q, reload }: CatalogProps) {
+  const shown = matching(entries, q);
+  const mine = shown.filter(e => installed.some(p => p.id === e.id));
+  const pending = (e: CatalogEntry) => updates.some(u => u.id === e.id && u.latest);
+  const props = { installed, updates, reload };
   return (
-    <Section title="Available skills" action={<Link className="text-sm underline-offset-2 hover:underline" to="/settings/skills">Manage skills</Link>}>
-      <PackList entries={matching(entries, q)} installed={[]} updates={[]} reload={reload} empty={q ? "No skills found" : "No new skills"} />
-    </Section>
+    <>
+      {mine.some(pending) && <Section title="Skill updates">
+        <PackList entries={mine.filter(pending)} {...props} empty="" />
+      </Section>}
+      <Section title="Available skills" action={<Link className="text-sm underline-offset-2 hover:underline" to="/settings/skills">Manage skills</Link>}>
+        <PackList entries={shown.filter(e => !mine.includes(e))} {...props} empty={q ? "No skills found" : "No new skills"} />
+      </Section>
+      {mine.some(e => !pending(e)) && <Section title="Installed skills">
+        <PackList entries={mine.filter(e => !pending(e))} {...props} empty="" />
+      </Section>}
+    </>
   );
 }
 
@@ -97,7 +109,10 @@ function CatalogRow({ entry, installed, latest, reload, tool }: { entry: Catalog
         </span>
       }
       subtitle={kinds ? `${kinds} · by ${entry.author}` : `by ${entry.author}`}
-      status={firstSentence(entry.description)}
+      status={<>
+        {firstSentence(entry.description)}
+        {installed && <AutomaticUpdates installed={installed} latest={latest} reload={reload} />}
+      </>}
       actions={installed ? <InstalledPackActions id={entry.id} name={entry.name} installed={installed} latest={latest} reload={reload} /> : <InstallButton id={entry.id} reload={reload} />}
     />
   );

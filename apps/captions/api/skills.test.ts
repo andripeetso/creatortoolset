@@ -156,6 +156,23 @@ describe("built-in video skills", () => {
     await clear();
   });
 
+  it("takes new built-in guidance with the app for every video format while keeping edited fields", async () => {
+    const { videoSkills, VIDEO_SKILLS, configuredVideoSkill } = await import("../contracts/video-skills");
+    for (const { format } of videoSkills) {
+      const skill = VIDEO_SKILLS[format];
+      const original = skill.cut;
+      try {
+        await call(me, path + "/" + format, "PATCH", { start: "Use the interview.", cut: original });
+        skill.cut = "Updated editing guidance.";
+        expect(configuredVideoSkill(format, await videoSettings("ana"))).toMatchObject({ start: "Use the interview.", cut: skill.cut });
+        expect(await videoCut("nico", format)).toContain(skill.cut);
+      } finally {
+        skill.cut = original;
+        await call(me, path + "/" + format, "DELETE");
+      }
+    }
+  });
+
   it("accepts only supported fields from a signed-in person and preserves earlier choices on errors", async () => {
     expect((await call(me, doc, "PATCH", { on: false })).status).toBe(200);
     for (const patch of [{ on: "false" }, { cut: 4 }, { check: "  " }, { script: "new" }, { start: "x".repeat(SKILL_LIMITS.body + 1) }]) {

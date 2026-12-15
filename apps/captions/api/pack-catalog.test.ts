@@ -13,7 +13,7 @@ const { Hono } = await import("hono");
 const API = { only: ["anthropic" as const] };
 const { env } = await import("./lib/env");
 const { packCatalogApp } = await import("./pack-catalog");
-const { listInstalled, packInstructions } = await import("./lib/packs");
+const { installPack, listInstalled, packInstructions, removePack, setPackOn, setPackProjects } = await import("./lib/packs");
 
 let me: Record<string, unknown> = { username: "tinyacrobatics", role: "user", cloud: true, off: [] };
 const app = new Hono<{ Variables: { user: unknown } }>();
@@ -34,7 +34,7 @@ const detail = (version: string) => ({
 });
 
 /** The shared catalog: answers per path, everything else 404. */
-let hosted: Record<string, () => Response> = {};
+let hosted: Record<string, () => Response | Promise<Response>> = {};
 const seen: string[] = [];
 vi.stubGlobal("fetch", async (url: string) => {
   const u = new URL(url);
@@ -73,6 +73,8 @@ describe("community catalog", () => {
     hosted["/api/pack-catalog/public/punchy-hooks"] = () => Response.json({ error: "gone", reason: "Copied text" }, { status: 410 });
     const rows = (await (await call("GET", "/api/pack-catalog/updates")).json()) as Array<{ delisted?: string }>;
     expect(rows[0].delisted).toBe("Copied text");
+    expect((await listInstalled("tinyacrobatics"))[0].delisted).toBeUndefined();
+    expect((await call("POST", "/api/pack-catalog/punchy-hooks/delist", { from: "1.0.0" })).status).toBe(200);
     expect((await listInstalled("tinyacrobatics"))[0].delisted).toBe("Copied text");
     expect(await packInstructions("tinyacrobatics", "workshop.write", null, { ai: API })).toBe("");
     expect((await call("POST", "/api/pack-catalog/punchy-hooks/install")).status).toBe(410);
@@ -102,6 +104,83 @@ describe("community catalog", () => {
     me = { username: "visitor", role: "visitor", cloud: true, off: [] };
     expect((await call("POST", "/api/pack-catalog/punchy-hooks/install")).status).toBe(403);
     expect((await call("POST", "/api/pack-catalog/submit", { pack: pack("2.0.0") })).status).toBe(403);
+  });
+
+  const path = "/api/pack-catalog/punchy-hooks";
+  const listing = "/api/pack-catalog/public/punchy-hooks";
+  const download = (version: string) => ({
+    ...detail(version),
+    pack: { ...pack(version), skills: [{ slot: "editor.script" as const, name: "Openings", text: "Start here " + version }] },
+  });
+  const offer = (version: string) => { hosted = { [listing]: () => Response.json(download(version)) }; };
+  const toggle = (from: string, on: boolean) => call("PUT", path + "/auto-update", { from, on });
+  const update = (from: string, latest: string, automatic = false) => call("POST", path + "/update", { from, latest, automatic });
+  const pending = async () => (await call("GET", "/api/pack-catalog/updates?skills=1")).json();
+
+  it("offers a manual skill update by default, then keeps account choices across automatic updates", async () => {
+    me.username = "one";
+    offer("1.0.0");
+    expect((await call("POST", path + "/install")).status).toBe(201);
+    offer("1.1.0");
+    expect(await pending()).toEqual([{ id: "punchy-hooks", installed: "1.0.0", latest: "1.1.0",
+      skill: { name: "Openings", slots: ["editor.script"], autoUpdate: false } }]);
+    expect((await update("1.0.0", "1.1.0", true)).status).toBe(409);
+    expect((await update("1.0.0", "1.1.0")).status).toBe(201);
+    expect(await pending()).toEqual([]);
+    expect((await toggle("1.1.0", true)).status).toBe(200);
+    offer("1.2.0");
+    expect(await pending()).toMatchObject([{ skill: { autoUpdate: true } }]);
+    await setPackProjects("one", "punchy-hooks", ["studio"]);
+    await setPackOn("one", "punchy-hooks", false);
+    expect((await update("1.1.0", "1.2.0", true)).status).toBe(201);
+    expect(await listInstalled("one")).toMatchObject([{ version: "1.2.0", autoUpdate: true, projectIds: ["studio"], off: ["*"],
+      skills: [{ text: "Start here 1.2.0" }] }]);
+    expect((await listInstalled("tinyacrobatics"))[0].autoUpdate).toBeUndefined();
+  });
+
+  it("rechecks consent, the installed version and the published data before applying a download", async () => {
+    me.username = "two";
+    offer("2.0.0");
+    await call("POST", path + "/install");
+    me.viewOnly = true;
+    expect((await toggle("2.0.0", true)).status).toBe(403);
+    delete me.viewOnly;
+    await toggle("2.0.0", true);
+    const apply = () => update("2.0.0", "2.1.0", true);
+    const d = download("2.1.0");
+    for (const change of [{ id: "another-pack" }, { version: "2.0.0" }, { skills: [{ ...d.pack.skills[0], slot: "assistant" }] }]) {
+      hosted[listing] = () => Response.json({ ...d, pack: { ...d.pack, ...change } });
+      expect((await apply()).ok).toBe(false);
+    }
+    offer("1.4.0");
+    expect((await update("2.0.0", "1.4.0", true)).status).toBe(409);
+    offer("2.1.0");
+    expect((await update("1.9.0", "2.1.0")).status).toBe(409);
+    // The opt-out happens while the catalog is still sending the update.
+    hosted[listing] = async () => {
+      await toggle("2.0.0", false);
+      return Response.json(d);
+    };
+    expect((await apply()).status).toBe(409);
+    offer("2.1.0");
+    expect((await listInstalled("two"))[0].version).toBe("2.0.0");
+    await removePack("two", "punchy-hooks");
+    expect((await update("2.0.0", "2.1.0")).status).toBe(409);
+    expect(await listInstalled("two")).toEqual([]);
+  });
+
+  it("keeps older downloads eligible but skips file imports even with an identical catalog id", async () => {
+    const { checkPack } = await import("../contracts/packs");
+    const local = checkPack(download("1.0.0").pack).pack!;
+    me.username = "older";
+    await installPack("older", local, 0);
+    offer("1.1.0");
+    expect(await pending()).toMatchObject([{ latest: "1.1.0" }]);
+    expect((await toggle("1.0.0", true)).status).toBe(200);
+    await installPack("older", local, 0, { source: "file" });
+    expect(await pending()).toEqual([]);
+    expect((await toggle("1.0.0", true)).status).toBe(409);
+    expect((await update("1.0.0", "1.1.0", true)).status).toBe(409);
   });
 
   it("the author's own submissions are on the catalog's site, with its address", async () => {

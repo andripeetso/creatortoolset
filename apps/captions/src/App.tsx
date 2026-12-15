@@ -3,6 +3,7 @@ import "@/lib/undo";
 import "@/lib/one-player";
 import { CornerNav } from "@/components/CornerNav";
 import { MacAppUpdateBanner } from "@/components/MacAppUpdateBanner";
+import { SkillUpdateNotices } from "@/components/community/SkillUpdateNotices";
 import { Routes, Route, Navigate, useLocation, useNavigate, useParams, type Location } from "react-router";
 import { useTelemetry } from "@/lib/telemetry";
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
@@ -391,6 +392,7 @@ export default function App() {
       <SettingsShortcut />
       <AppDialogs />
       <AppToaster />
+      {!publicPage && !viewing && <SkillUpdateNotices />}
       <AppMenu />
       <ViewAsBanner />
       <MacAppUpdateBanner />

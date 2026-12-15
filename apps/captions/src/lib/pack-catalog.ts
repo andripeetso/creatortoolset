@@ -4,7 +4,7 @@
  * (publishing happens on the catalog's own site) or reason (a delisted pack).
  */
 import type { CatalogDetail, CatalogEntry, CatalogInstallResult, UpdateRow } from "@contracts/pack-catalog";
-import type { Pack, PackSlot } from "@contracts/packs";
+import type { InstalledPack, Pack, PackSlot } from "@contracts/packs";
 
 export class CatalogError extends Error {
   status: number;
@@ -58,9 +58,23 @@ export async function installCatalogPack(id: string, projectIds?: string[]): Pro
   return json<CatalogInstallResult>(await fetch(`/api/pack-catalog/${encodeURIComponent(id)}/install`, jsonInit({ projectIds })));
 }
 
-/** Installed packs with a newer approved version, and the ones the catalog delisted (marked on this account). */
-export async function catalogUpdates(): Promise<UpdateRow[]> {
-  return json<UpdateRow[]>(await fetch("/api/pack-catalog/updates"));
+export async function updateCatalogPack(id: string, from: string, latest: string, automatic = false): Promise<CatalogInstallResult> {
+  return json(await fetch(`/api/pack-catalog/${encodeURIComponent(id)}/update`, jsonInit({ from, latest, automatic })));
+}
+
+export async function setPackAutoUpdate(id: string, from: string, on: boolean): Promise<InstalledPack> {
+  return json(await fetch(`/api/pack-catalog/${encodeURIComponent(id)}/auto-update`, jsonInit({ from, on }, "PUT")));
+}
+
+/** The app checks only skill downloads in the background. Community also checks other kinds of packs. */
+export async function catalogUpdates(skillsOnly = false, signal?: AbortSignal): Promise<UpdateRow[]> {
+  return json(await fetch("/api/pack-catalog/updates" + (skillsOnly ? "?skills=1" : ""), { signal }));
+}
+
+export async function reconcileRemovals(rows: UpdateRow[]) {
+  await Promise.allSettled(rows.filter(r => r.needsDelisting).map(({ id, installed }) =>
+    fetch(`/api/pack-catalog/${encodeURIComponent(id)}/delist`, jsonInit({ from: installed })),
+  ));
 }
 
 /** This server only reads the catalog: it answers 409 with `publishAt`, the catalog's site, where packs are sent. */

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { PACK_SLOTS, isPackSkillSlot, type InstalledPack, type Pack, type PackEditorItems, type PackLevel, type PackOrigin, type PackSlot } from "../../contracts/packs";
+import { PACK_SLOTS, compareVersions, isPackSkillSlot, type InstalledPack, type Pack, type PackEditorItems, type PackLevel, type PackOrigin, type PackSlot } from "../../contracts/packs";
 import { readOfficialPacks } from "../official-packs";
 import { packPresetStore, type PresetRecord } from "../presets";
 import { findUser } from "../users";
@@ -460,6 +460,7 @@ export interface InstallResult {
 }
 
 export interface InstallOptions {
+  source?: InstalledPack["source"];
   /** Only these projects; missing or empty = every project. */
   projectIds?: string[];
   /** Link the person's frameworks of the same names instead of copying the pack's (ADOPT_ONLY). */
@@ -487,6 +488,32 @@ export function installPack(username: string, pack: Pack, level: PackLevel, o: I
     const out = await installInto(state, username, pack, level, o);
     await saveState(username, state);
     return out;
+  });
+}
+
+/** A catalog response can arrive after removal, a different update, or a change of mind. Check inside the writer lock. */
+export function updateCatalogPack(username: string, pack: Pack, from: string, automatic: boolean, admin: boolean) {
+  return withLock(username, async () => {
+    const state = await readState(username);
+    await ensureDefaultIfTarget(state, username, pack.id);
+    const prev = state.packs.find(p => p.id === pack.id);
+    if (!prev || prev.source === "file" || prev.version !== from || compareVersions(pack.version, from) <= 0) return null;
+    if (prev.skills?.length && prev.source !== "catalog" && prev.author !== pack.author) return null;
+    if (automatic && (!prev.autoUpdate || prev.delisted || !prev.skills?.length)) return null;
+    const out = await installInto(state, username, pack, 0, { source: "catalog", admin });
+    await saveState(username, state);
+    return out;
+  });
+}
+
+export function setPackAutoUpdate(username: string, id: string, from: string, on: boolean) {
+  return withLock(username, async () => {
+    const state = await readState(username);
+    const pack = state.packs.find(p => p.id === id);
+    if (!pack?.skills?.length || pack.source === "file" || pack.version !== from || (on && pack.delisted)) return null;
+    pack.autoUpdate = on;
+    await saveState(username, state);
+    return pack;
   });
 }
 
@@ -573,6 +600,8 @@ async function installInto(state: State, username: string, pack: Pack, level: Pa
       ...(pack.niche ? { niche: pack.niche } : {}), ...(pack.homepage ? { homepage: pack.homepage } : {}),
       ...(pack.permissions ? { permissions: pack.permissions } : {}), ...editorItemsOf(pack),
       installedAt: prev?.installedAt ?? now, updatedAt: now, level,
+      ...(o.source && { source: o.source }),
+      ...(o.source === "catalog" && prev?.autoUpdate && pack.skills?.length ? { autoUpdate: true } : {}),
       ...(() => {
         const ids = o.projectIds ?? (prev ? projectsOf(prev) : undefined);
         return ids?.length ? { projectIds: ids } : {};
@@ -641,12 +670,12 @@ export function setPackOn(username: string, id: string, on: boolean, projectId?:
 }
 
 /** The catalog pulled a pack: this account stops using its instructions until it's updated or removed. */
-export async function markDelisted(username: string, id: string, reason: string): Promise<void> {
+export async function markDelisted(username: string, id: string, reason: string, version?: string): Promise<void> {
   await withLock(username, async () => {
     const state = await readState(username);
     await ensureDefaultIfTarget(state, username, id);
     const pack = state.packs.find((p) => p.id === id);
-    if (!pack) return;
+    if (!pack || (version !== undefined && (pack.version !== version || pack.source === "file"))) return;
     pack.delisted = reason;
     await saveState(username, state);
   });

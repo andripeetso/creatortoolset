@@ -2,12 +2,13 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { installCatalogPack } from "@/lib/pack-catalog";
+import { installCatalogPack, setPackAutoUpdate, updateCatalogPack } from "@/lib/pack-catalog";
+import { canChange, useMe } from "@/lib/auth";
 import { useSetup } from "@/lib/setup";
 import { useWorkspace } from "@/lib/workspace";
-import { compareVersions, type InstalledPack } from "@contracts/packs";
+import { compareVersions, SLOT_TOOL, type InstalledPack } from "@contracts/packs";
 import { msg } from "../settings/helpers";
-import { Card, ListRow, Row, RowMenu, saveFailed } from "@/components/settings/ui";
+import { Card, ListRow, Row, RowMenu, markSave, saveFailed } from "@/components/settings/ui";
 import { removePack, setPackOn, setPackProjects } from "./packs-api";
 import { packProjects } from "./packs-helpers";
 import { ProjectsPicker } from "./ProjectsPicker";
@@ -29,8 +30,7 @@ export function usePackRun(reload: () => Promise<void>) {
     } catch (e) {
       saveFailed(msg(e));
     } finally {
-      setBusy(false);
-      await reload();
+      try { await reload(); } finally { setBusy(false); }
     }
   };
   return { busy, run };
@@ -55,23 +55,55 @@ export function InstallButton({ id, scope = [], reload, size = "xs" }: { id: str
   );
 }
 
-/** "Update to 1.0.1" when a newer version is listed for an installed pack, else nothing. */
+function useCanUpdate(pack: InstalledPack) {
+  const me = useMe();
+  return me && !me.viewOnly && pack.source !== "file" && !pack.skills?.some(s => !canChange(me, SLOT_TOOL[s.slot]));
+}
+
+type UpdateProps = { installed: InstalledPack; latest?: string | null; reload: () => Promise<void> };
+
+/** A published pack is one download even when the author included several skills. */
+export function AutomaticUpdates({ installed: p, latest, reload }: UpdateProps) {
+  const { busy, run } = usePackRun(reload);
+  const writable = useCanUpdate(p);
+  if (!writable || !p.skills?.length || p.delisted) return null;
+  return (
+    <span className="flex flex-wrap items-center gap-2 py-1 text-xs text-muted-foreground">
+      {p.skills.length > 1 ? "Automatic pack updates" : "Automatic updates"}
+      <Switch
+        aria-label={`Automatic updates for ${p.name}`}
+        checked={!!p.autoUpdate}
+        disabled={busy}
+        onCheckedChange={on => void run(async () => {
+          await markSave(setPackAutoUpdate(p.id, p.version, on));
+          if (on && latest && compareVersions(latest, p.version) > 0) {
+            await updateCatalogPack(p.id, p.version, latest, true);
+          }
+          return undefined;
+        })}
+      />
+    </span>
+  );
+}
+
 export function PackUpdateButton({ id, installed, latest, reload }: { id: string; installed: InstalledPack; latest?: string | null; reload: () => Promise<void> }) {
   const { busy, run } = usePackRun(reload);
-  if (!latest || compareVersions(latest, installed.version) <= 0) return null;
+  const writable = useCanUpdate(installed);
+  if (!writable || !latest || compareVersions(latest, installed.version) <= 0) return null;
   return (
     <Button
       size="xs"
       variant="outline"
+      title={`${installed.name} · v${installed.version} → v${latest}`}
       disabled={busy}
       onClick={() =>
         void run(async () => {
-          const r = await installCatalogPack(id, packProjects(installed));
+          const r = await updateCatalogPack(id, installed.version, latest);
           return `Updated to ${latest}${r.kept ? ` · ${r.kept} edited kept` : ""}`;
         })
       }
     >
-      Update to {latest}
+      {busy ? "Updating…" : installed.skills?.length === 1 ? "Update skill" : installed.skills?.length ? "Update pack" : `Update to ${latest}`}
     </Button>
   );
 }
@@ -224,6 +256,7 @@ export function PackActions({ id, name, installed, latest, reload }: { id: strin
       <ListRow
         title={name}
         subtitle={`v${installed.version}`}
+        status={installed.skills?.length ? <AutomaticUpdates installed={installed} latest={latest} reload={reload} /> : undefined}
         actions={<InstalledPackActions id={id} name={name} installed={installed} latest={latest} reload={reload} />}
       />
       <PackUsedIn id={id} installed={installed} reload={reload} />
