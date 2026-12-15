@@ -22,6 +22,7 @@ enum NativeDesignerAsk {
     case open(designId: String, rect: EditorViewport, script: DesignerScript?, fonts: [String])
     case viewport(EditorViewport)
     case focus([Int])
+    case motion([String: Any])
     /// `frames`: each frame is also drawn and sent as a picture (slower: when the page leaves, and before an export).
     /// `over`: also over a document saved on the server by someone else since this one was opened ("Keep mine").
     case save(frames: Bool, over: Bool)
@@ -94,6 +95,9 @@ func nativeDesignerAsk(_ ask: String) -> NativeDesignerAsk? {
         return (try? JSONSerialization.jsonObject(with: Data(ask.dropFirst(prefix.count).utf8))) as? [String: Any]
     }
     if let body = json("native-designer:viewport:") { return EditorViewport(body).map(NativeDesignerAsk.viewport) }
+    if let body = json("native-designer:motion:"), let design = body["design"] as? String, isValidDesignID(design) {
+        return .motion(body)
+    }
     if let body = json("native-designer:focus:"), let ids = body["ids"] as? [Int],
        !ids.isEmpty, ids.allSatisfy({ $0 > 0 }) { return .focus(ids) }
     if let body = json("native-designer:open:") {
@@ -238,6 +242,40 @@ final class NativeDesignerBridge {
     // would let all its waiters race each other on the next turn of the main actor.
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var busy = false
+    private func animatorInfo(_ id: String, site: Site) async throws -> (rev: Int, name: String, fps: Int, overlay: Bool) {
+        let data = try await site.getData("/api/animator/\(id)")
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let item = json["item"] as? [String: Any], item["hasClip"] as? Bool == true,
+              let rev = item["rev"] as? Int, let fps = item["fps"] as? Int, fps > 0 else {
+            throw NativeEditorRPCError.remoteError("Export the animation in Animator first.")
+        }
+        return (rev, item["name"] as? String ?? "Animation", fps, (item["clipMode"] ?? item["mode"]) as? String == "overlay")
+    }
+
+    nonisolated static func animationPictures(_ file: URL, overlay: Bool, folder: URL) async throws -> [String] {
+        if !overlay {
+            let movie = folder.appendingPathComponent(UUID().uuidString + ".mp4")
+            try FileManager.default.copyItem(at: file, to: movie)
+            return [movie.path]
+        }
+        guard let ffmpeg = HelperCheckJob.ffmpeg else { throw NativeEditorRPCError.remoteError("Needs FFmpeg") }
+        return try await Task.detached {
+            let frames = folder.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: frames, withIntermediateDirectories: true)
+            let process = Process()
+            process.executableURL = ffmpeg
+            process.arguments = ["-nostdin", "-v", "error", "-c:v", "libvpx-vp9", "-i", file.path,
+                                 "-an", "-pix_fmt", "rgba", "-fps_mode", "passthrough", frames.appendingPathComponent("%09d.png").path]
+            try process.run()
+            process.waitUntilExit()
+            let files = try FileManager.default.contentsOfDirectory(atPath: frames.path).sorted()
+            guard process.terminationStatus == 0, !files.isEmpty else {
+                throw NativeEditorRPCError.remoteError("Could not read the transparent animation.")
+            }
+            return files.map { frames.appendingPathComponent($0).path }
+        }.value
+    }
+
     private func acquire() async {
         if !busy { busy = true; return }
         await withCheckedContinuation { waiters.append($0) }
@@ -302,6 +340,58 @@ final class NativeDesignerBridge {
         }
         guard scope == activeScope else { return invalid }
         switch ask {
+        case .motion(var body):
+            guard let scope, let doc = activeDoc, let id = activeDesignId, body["design"] as? String == id else { return invalid }
+            body["document"] = doc.path
+            let gen = generation
+            do {
+                if body["export"] as? Bool == true {
+                    let only = (body["frames"] as? [Int]).map(Set.init)
+                    let run = videoRun
+                    let saved = await saveNow(frames: true, currentPage: true, only: only)
+                    guard saved["ok"] as? Bool == true else { return saved }
+                    guard activeScope == scope, generation == gen, run == videoRun else { return invalid }
+                    let drawn = await drawVideos(only: only)
+                    guard activeScope == scope, generation == gen, run == videoRun else { return invalid }
+                    return drawn["ok"] as? Bool == true ? saved : drawn
+                }
+                // Only this Mac chooses import paths. The page supplies an Animator ID,
+                // and the current account must be able to read that exact version.
+                var scratch: URL?
+                defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
+                if let edits = body["edits"] as? [Any], edits.contains(where: { ($0 as? [String: Any])?["op"] as? String == "link" }) {
+                    guard let site = await getSite?(), site.base == activeBase else { return invalid }
+                    let folder = doc.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    scratch = folder
+                    var checked: [[String: Any]] = []
+                    for case var entry as [String: Any] in edits {
+                        if entry["op"] as? String == "link" {
+                            guard let source = entry["animation"] as? String, isValidDesignID(source) else { return invalid }
+                            let metadata = try await animatorInfo(source, site: site)
+                            let (file, _) = try await site.download("/api/animator/\(source)/clip")
+                            defer { try? FileManager.default.removeItem(at: file) }
+                            let current = try await animatorInfo(source, site: site)
+                            guard current.rev == metadata.rev, activeScope == scope, generation == gen else { return invalid }
+                            let files = try await Self.animationPictures(file, overlay: metadata.overlay, folder: folder)
+                            entry["pictures"] = files
+                            entry["revision"] = metadata.rev
+                            entry["name"] = metadata.name
+                            entry["fps"] = metadata.fps
+                        }
+                        checked.append(entry)
+                    }
+                    guard checked.count == edits.count, activeScope == scope, generation == gen else { return invalid }
+                    body["edits"] = checked
+                }
+                let result = try await rpc("designer.motion", body, timeout: 75)
+                guard activeScope == scope, generation == gen, activeDoc == doc else { return invalid }
+                return ["ok": true, "result": result]
+            } catch NativeEditorRPCError.remoteError(let reason) {
+                return ["ok": false, "error": reason]
+            } catch {
+                return ["ok": false, "error": "Could not reach the open design."]
+            }
         case .focus(let ids):
             guard scope != nil, let doc = activeDoc else { return invalid }
             do {
@@ -362,7 +452,7 @@ final class NativeDesignerBridge {
     }
 
     func statusReply() -> [String: Any] {
-        ["scoped": true, "videos": true, "selectionExport": true, "available": FilmcraftEmbed.designer != nil, "running": isRunning, "open": activeDesignId != nil,
+        ["scoped": true, "motion": true, "videos": true, "selectionExport": true, "available": FilmcraftEmbed.designer != nil, "running": isRunning, "open": activeDesignId != nil,
          "designId": activeDesignId as Any? ?? NSNull(), "dirty": isDirty]
     }
 
@@ -702,11 +792,16 @@ final class NativeDesignerBridge {
                 // A frame that moves says so with its picture. A Designer that cannot tell still saves the pictures.
                 let missing = slides.enumerated().filter { ($0.element["w"] as? Int ?? 0) == 0 }
                 let wanted = missing.filter { item in only.map { $0.contains(item.element["id"] as? Int ?? -1) } ?? true }
-                let moves = (try? await moving(doc, ids: wanted.compactMap { $0.element["id"] as? Int })) ?? [:]
+                let (moves, posters) = (try? await moving(doc, ids: wanted.compactMap { $0.element["id"] as? Int })) ?? ([:], [])
                 for (n, slide) in wanted {
                     guard let id = slide["id"] as? Int else { throw NativeEditorRPCError.remoteError("Reopen the document to update its slides.") }
                     let file = folder.appendingPathComponent("\(revision)-\(n).png")
-                    _ = try await onDesign("file.export", ["ids": [id], "format": "png", "path": file.path], timeout: 120)
+                    let poster = !posters.contains(id) ? nil : try await rpc("designer.poster", [
+                        "document": doc.path, "frame": id, "path": file.path
+                    ], timeout: 120) as? [String: Any]
+                    if poster?["drawn"] as? Bool != true {
+                        _ = try await onDesign("file.export", ["ids": [id], "format": "png", "path": file.path], timeout: 120)
+                    }
                     // The user can edit during the network calls. Never attach such an edit to the older revision.
                     guard generation == gen, !(try await hasEdits(doc)) else {
                         throw NativeEditorRPCError.remoteError("The design changed while drawing its frames. Save again to finish the export.")
@@ -763,11 +858,12 @@ final class NativeDesignerBridge {
 
     /// Which of these frames of the saved working copy move (a video fills a layer, or it has keyframes), and how
     /// many milliseconds each plays.
-    private func moving(_ doc: URL, ids: [Int]) async throws -> [Int: Int] {
-        if ids.isEmpty { return [:] }
+    private func moving(_ doc: URL, ids: [Int]) async throws -> ([Int: Int], Set<Int>) {
+        if ids.isEmpty { return ([:], []) }
         let answer = try await rpc("designer.moving", ["document": doc.path, "ids": ids], timeout: 120) as? [String: Any]
         guard let frames = answer?["frames"] as? [[String: Any]] else { throw NativeEditorRPCError.invalidResponse("No frame list") }
-        return Self.lengths(frames)
+        let posters = Set(frames.compactMap { $0["poster"] is Int ? $0["id"] as? Int : nil })
+        return (Self.lengths(frames), posters)
     }
 
     /// The Designer's `designer.moving` answer by frame: its id to how long it plays. A row without both is left out.

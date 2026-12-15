@@ -102,6 +102,7 @@ import { createPieceSaveQueue, type PieceSaveQueue } from "@/lib/workshop-save-q
 import { useChatShown } from "@/lib/chat-mode";
 import { mineIndex } from "@/lib/mine";
 import { SharePopover } from "@/components/workshop/SharePopover";
+import { SavedSlides } from "@/components/workshop/SavedSlides";
 import { SessionFinals } from "@/components/workshop/SessionFinals";
 import { Notice } from "@/components/workshop/Notice";
 import { CitePopover } from "@/components/workshop/SelectionPill";
@@ -665,7 +666,7 @@ export default function WorkshopSessionPage() {
   const canViewDesign = canUse(me, "design");
   const [existingDesign, setExistingDesign] = useState<{ docId: string; id: string } | null>(null);
   useEffect(() => {
-    if (!sessionId || !activeDoc || activeDoc.kind !== "carousel" || !canViewDesign || canCreateDesign) {
+    if (!sessionId || !activeDoc || activeDoc.kind !== "carousel" || !canViewDesign || (canCreateDesign && !docPreview)) {
       setExistingDesign(null);
       return;
     }
@@ -677,7 +678,7 @@ export default function WorkshopSessionPage() {
     return () => {
       live = false;
     };
-  }, [sessionId, activeDoc?.id, activeDoc?.kind, canViewDesign, canCreateDesign]);
+  }, [sessionId, activeDoc?.id, activeDoc?.kind, canViewDesign, canCreateDesign, docPreview]);
   const existingDesignId = activeDoc && existingDesign?.docId === activeDoc.id ? existingDesign.id : null;
   /** The carousel's design: the one this piece has, or a new one (a page a slide, portrait) to start from. */
   const openDesign = async () => {
@@ -1544,6 +1545,7 @@ export default function WorkshopSessionPage() {
                 body: session && activeDoc ? (
                   <div className="flex min-h-0 flex-1 flex-col">
                     <SessionFinals sessionId={session.id} />
+                    {docPreview && existingDesignId && <SavedSlides key={existingDesignId} id={existingDesignId} />}
                     <DocumentEditor
                       key={activeDoc.id}
                       doc={activeDoc}

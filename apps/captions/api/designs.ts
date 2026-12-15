@@ -1,3 +1,4 @@
+import { listenForMotion, motionReply, motionRequest } from "./lib/designer-motion";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -1273,6 +1274,20 @@ const mine = async (c: C): Promise<Design> => {
   if (!d) throw new DesignError("Not found", 404);
   return d;
 };
+
+// Same owner and write permissions as other design operations. Keep native control local.
+designsApp.post("/:id/motion/:action", (c) => answer(c, async () => {
+  const d = await mine(c);
+  const b = await body(c);
+  const action = c.req.param("action");
+  if (action === "request") return motionRequest(d.owner, d.id, b);
+  if (typeof b.view !== "string" || !b.view) throw new DesignError("Missing design view");
+  if (action === "listen") return listenForMotion(d.owner, d.id, b.view, c.req.raw.signal);
+  if (action === "reply" && b.data && typeof b.data === "object") {
+    return { ok: motionReply(d.owner, d.id, b.view, String(b.id), b.data as Record<string, unknown>) };
+  }
+  throw new DesignError("Unknown motion request");
+}));
 
 // The person's carousel styles, kept as their animation styles are (before the routes of one design, as the fonts).
 // Legacy styles without projectId belong only to the oldest brand workspace (inCurrentWorkspace), never leaking into newer ones.

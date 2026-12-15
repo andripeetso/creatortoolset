@@ -595,6 +595,24 @@ describe("where a design opens", () => {
     } finally { get.mockRestore(); }
   });
 
+  it("downloads the saved poster of a moving slide without requesting a movie", async () => {
+    const slide = { ...kept, native: { ...kept.native!, frames: [{ ...kept.native!.frames[0]!, ms: 4000, video: true as const }] } };
+    const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1, 2, 3])));
+    try {
+      macApp(true, true, (m) => m === "native-designer:status" ? { videos: true, selectionExport: true }
+        : m === "native-designer:save" ? { ok: true, at: 1700 } : undefined);
+      await show(slide);
+      const picker = host!.querySelector<HTMLSelectElement>('select[aria-label="More export options"]')!;
+      await act(async () => {
+        picker.value = "posters";
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(get.mock.calls.map(([url]) => url)).toEqual([`/api/designs/${slide.id}/native/frames/0?v=1700`]);
+      expect(asks).not.toContain("native-designer:export");
+      expect(asks).not.toContain("native-designer:videos");
+    } finally { get.mockRestore(); }
+  });
+
   it("exports a still when the last video was removed just before the next poll", async () => {
     const slide = { ...kept, native: { ...kept.native!, frames: [kept.native!.frames[0]!] } };
     const get = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new Uint8Array([1])));

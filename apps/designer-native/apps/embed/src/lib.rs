@@ -8,6 +8,7 @@ mod frame_export;
 mod host;
 #[doc(hidden)]
 pub mod input;
+mod motion;
 mod video;
 mod video_audio;
 mod video_controls;

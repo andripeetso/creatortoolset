@@ -26,6 +26,7 @@ todo = "warn"
 undocumented_unsafe_blocks = "deny"
 
 [dependencies]
+base64 = "0.22"
 figcraft-engine = { workspace = true }
 figcraft-ui-egui = { workspace = true }
 figcraft-text = { workspace = true }

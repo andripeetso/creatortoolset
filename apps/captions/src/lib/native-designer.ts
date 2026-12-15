@@ -21,6 +21,7 @@ export interface NativeDesignerStatus {
   /** it draws a frame that moves as a video (an older Mac app exports pictures only) */
   videos?: boolean;
   selectionExport?: boolean;
+  motion?: boolean;
 }
 
 export type NativeDesignerEvent = { scope?: string } & (
@@ -55,7 +56,7 @@ async function ask(message: string): Promise<Reply> {
 export async function nativeDesignerStatus(): Promise<NativeDesignerStatus> {
   const r = await ask("status");
   if (!r) return { available: false };
-  return { available: r.available === true, scoped: r.scoped === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true, videos: r.videos === true, selectionExport: r.selectionExport === true };
+  return { available: r.available === true, scoped: r.scoped === true, open: r.open === true, designId: typeof r.designId === "string" ? r.designId : null, dirty: r.dirty === true, videos: r.videos === true, selectionExport: r.selectionExport === true, motion: r.motion === true };
 }
 
 type SaveResult = { ok: true; at?: number; dirty?: boolean; pending?: boolean; picked?: number[]; selected?: number[] } | { ok: false; error: string; changed?: boolean };

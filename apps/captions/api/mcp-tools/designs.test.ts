@@ -606,10 +606,10 @@ describe("the Designer's tools", () => {
     expect((await tool(nicoKey, "design_get", args)).images).toHaveLength(0);
   });
 
-  it("the assistant in the app has the same three tools, and they are refused for an account whose Designer is switched off", async () => {
+  it("the assistant in the app has the same design and motion tools, and they are refused for an account whose Designer is switched off", async () => {
     const dock = `Bearer ${mintJobToken("ana", "turn-design")}`;
     const listed = (await (await app.request("/api/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: dock }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) })).json()) as { result: { tools: Array<{ name: string }> } };
-    expect(listed.result.tools.map((t) => t.name).filter((n) => n.startsWith("design_"))).toEqual(["design_get", "design_make", "design_update", "design_file"]);
+    expect(listed.result.tools.map((t) => t.name).filter((n) => n.startsWith("design_"))).toEqual(["design_get", "design_make", "design_update", "design_file", "design_motion", "design_apply", "design_look", "design_export"]);
     const made = await tool(dock, "design_make", { format: "portrait", name: "From the dock" });
     expect(made.out).toMatchObject({ name: "From the dock", frames: 1 });
     expect((await tool(dock, "design_update", { id: made.out.id, frames: [{ id: "p1", layers: [{ ...text, text: "Hello" }] }] })).out.changed).toMatchObject([{ frame: "p1", layers: ["l1"] }]);

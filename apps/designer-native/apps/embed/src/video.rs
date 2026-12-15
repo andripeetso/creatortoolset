@@ -80,9 +80,9 @@ impl<'a> Contents<'a> {
 
     fn visit(&mut self, doc: &'a Document, id: NodeId, moving_parent: bool) {
         let Some(node) = doc.node(id).filter(|node| visible(node, true)) else { return };
-        self.animated |= !node.motion.is_empty();
+        self.animated |= !node.motion.is_empty() || crate::motion::moving(node);
         // A layer moving into its frame can start completely outside it.
-        let moves = moving_parent || !node.motion.is_empty();
+        let moves = moving_parent || !node.motion.is_empty() || crate::motion::moving(node);
         let mut fills = videos(doc, node).peekable();
         if fills.peek().is_some() && (moves || bounds(doc, id).is_some()) {
             self.clips.extend(fills.map(|(_, image)| image));
@@ -108,6 +108,10 @@ fn has_audio(doc: &Document, hash: &str) -> bool {
 /// set is the length, at its rate. Else it is the longest video filling one of the frame's layers, once through: a
 /// timeline nobody set is two seconds, and a video with a title fading in over it is not cut to that.
 fn plan(doc: &Document, frame: NodeId, contents: &Contents<'_>) -> Option<Length> {
+    inherited_plan(doc, frame, contents).map(|base| crate::motion::timing(doc, frame, base))
+}
+
+fn inherited_plan(doc: &Document, frame: NodeId, contents: &Contents<'_>) -> Option<Length> {
     let page = doc.page_of(frame)?;
     let animated = contents.animated;
     if let Some(timeline) = doc.timelines.get(&page).filter(|_| animated) {
@@ -235,13 +239,25 @@ fn for_export(doc: &Document, frame: NodeId) -> Cow<'_, Document> {
 /// `frame` as it shows `secs` into its video: the page's timeline at that moment when keyframes move its layers
 /// (`animated`), and the videos that fill its layers played that far. Its own area, as its PNG has it.
 fn picture(doc: &Document, frame: NodeId, animated: bool, secs: f64) -> Result<figcraft_render::Pixmap, String> {
+    scaled_picture(doc, frame, animated, secs, 1.0)
+}
+
+pub fn preview(doc: &Document, frame: NodeId, animated: bool, secs: f64, scale: f64) -> Result<figcraft_render::Pixmap, String> {
+    scaled_picture(&for_export(doc, frame), frame, animated, secs, scale)
+}
+
+fn scaled_picture(doc: &Document, frame: NodeId, animated: bool, secs: f64, scale: f64) -> Result<figcraft_render::Pixmap, String> {
     let page = doc.page_of(frame).ok_or("this frame is not in the document")?;
     let setting = ExportSetting::default();
     let area = export_area(doc, &[frame], &setting).ok_or("this frame has nothing to draw")?;
-    let moved = animated.then(|| motion::evaluate_measured(doc, page, secs * 1000.0, &LaidOutText));
+    let moved = animated.then(|| {
+        let mut at = motion::evaluate_measured(doc, page, secs * 1000.0, &LaidOutText);
+        crate::motion::evaluate(&mut at, frame, secs * 1000.0);
+        at
+    });
     let at = moved.as_ref().unwrap_or(doc);
     let live = Live { time: secs, pointer: None };
-    let mut picture = figcraft_render::render_area_at(at, &drawn_layers(at, &[frame], &setting), area, 1.0, live)
+    let mut picture = figcraft_render::render_area_at(at, &drawn_layers(at, &[frame], &setting), area, scale, live)
         .ok_or_else(|| format!("the frame could not be drawn {secs} seconds in"))?;
     figcraft_render::to_srgb(&mut picture, at.color_profile);
     Ok(picture)
@@ -253,11 +269,17 @@ pub fn still(doc: &Document, frame: NodeId, secs: f64) -> Result<Vec<u8>, String
     figcraft_render::encode_png(&picture(&for_export(doc, frame), frame, animated, secs.max(0.0))?)
 }
 
+pub fn preview_audio(doc: &Document, frame: NodeId, ms: u32) -> Result<Vec<u8>, String> {
+    let contents = Contents::of(doc, frame);
+    Mix::new(doc, frame, ms, &contents.clips, |hash| has_audio(doc, hash)).mix(doc, None, ms)
+}
+
 /// `frame` as an H.264 MP4 at its own size, with what it holds: `{ms, fps, frames, width, height, audio}`. `progress` hears
 /// (pictures drawn, pictures in all) after each one, and stops the work by answering `false`.
 pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Value), String> {
     let contents = Contents::of(doc, frame);
     let Length { ms, fps } = plan(doc, frame, &contents).ok_or("nothing in this frame moves")?;
+    let source = doc;
     let doc = for_export(doc, frame);
     let count = ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).max(1);
     let mut video: Option<Mp4Encoder> = None;
@@ -276,7 +298,7 @@ pub fn mp4(doc: &Document, frame: NodeId, progress: &dyn Fn(u32, u32) -> bool) -
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(ms))?;
     let mix = Mix::new(&doc, frame, ms, &contents.clips, |hash| has_audio(&doc, hash));
-    let bytes = mix.render(&doc, bytes, ms)?;
+    let bytes = mix.render(source, bytes, ms)?;
     Ok((bytes, json!({"ms": ms, "fps": fps, "frames": count, "width": width, "height": height, "audio": mix.status.included})))
 }
 
@@ -340,12 +362,23 @@ fn frames_of(params: &Value) -> Result<Vec<NodeId>, String> {
 ///   document once for all of them; `stop: true` ends it early.
 pub fn control(method: &str, params: &Value) -> Option<Result<Value, String>> {
     match method {
+        "designer.poster" => Some((|| {
+            let (doc, _) = load(&path_of(params, "document")?.to_string_lossy()).map_err(|e| e.to_string())?;
+            let frame = NodeId(params["frame"].as_u64().ok_or("Missing frame")?);
+            let Some(ms) = crate::motion::poster(&doc, frame) else { return Ok(json!({"drawn": false})) };
+            let bytes = still(&doc, frame, f64::from(ms) / 1000.0)?;
+            figcraft_format::write_file_atomic(&path_of(params, "path")?, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({"drawn": true, "ms": ms}))
+        })()),
         "designer.moving" => Some((|| {
             let (doc, _) = load(&path_of(params, "document")?.to_string_lossy()).map_err(|e| e.to_string())?;
             let mut tracks = HashMap::new();
             let moving = frames_of(params)?.into_iter().filter_map(|id| {
                 let Length { ms, fps } = length(&doc, id)?;
                 let mut frame = json!({"id": id.0, "ms": ms, "fps": fps});
+                if let Some(ms) = crate::motion::poster(&doc, id) {
+                    frame["poster"] = json!(ms);
+                }
                 if params["checkAudio"] == true {
                     frame["audio"] = json!(audio_status(&doc, id, &mut tracks)?.included);
                 }
@@ -639,6 +672,8 @@ fn video_command(args: &[OsString]) -> Result<Value, String> {
 /// `video` takes `--font <file>` any number of times: a font the document's words are set in, loaded first.
 pub fn cli(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Option<i32> {
     let run = match args.first().and_then(|subcommand| subcommand.to_str()) {
+        Some("sequence") => crate::motion::sequence::cli,
+        Some("animate") => crate::motion::cli,
         Some("movie") => movie_command,
         Some("video") => video_command,
         _ => return None,

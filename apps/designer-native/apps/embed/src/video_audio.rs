@@ -44,6 +44,7 @@ pub struct Status {
 }
 
 pub struct Mix<'a> {
+    frame: NodeId,
     pub status: Status,
     clips: Vec<&'a ImagePaint>,
     tracks: Vec<&'a AudioTrack>,
@@ -78,31 +79,53 @@ impl<'a> Mix<'a> {
             }
         }
         let included = !clips.is_empty() || !tracks.is_empty();
-        Self { status: Status { mode, available, included }, clips, tracks }
+        Self { frame, status: Status { mode, available, included }, clips, tracks }
     }
 
     pub fn render(&self, doc: &Document, pictures: Vec<u8>, ms: u32) -> Result<Vec<u8>, String> {
         if !self.status.included {
             return Ok(pictures);
         }
+        self.mix(doc, Some(pictures), ms)
+    }
+
+    pub fn mix(&self, doc: &Document, pictures: Option<Vec<u8>>, ms: u32) -> Result<Vec<u8>, String> {
+        if !self.status.included {
+            return Err("This slide has no enabled sound.".into());
+        }
         let io = |e| format!("Could not export the video's sound: {e}");
         let folder = tempfile::tempdir().map_err(io)?;
         let silent = folder.path().join("slide.mp4");
-        let result = folder.path().join("movie.mp4");
+        let film = pictures.is_some();
+        let result = folder.path().join(if film { "movie.mp4" } else { "preview.wav" });
         let mut mix = ffmpeg();
-        mix.args(["-nostdin", "-v", "error", "-i"]).arg(&silent);
+        mix.args(["-nostdin", "-v", "error"]);
+        if let Some(pictures) = pictures {
+            std::fs::write(&silent, pictures).map_err(io)?;
+            mix.arg("-i").arg(&silent);
+        } else {
+            // Keep input indices identical to the movie mix. No pictures need rendering.
+            mix.args(["-f", "lavfi", "-i", "anullsrc"]);
+        }
         let mut filters = String::new();
         let mut inputs = String::new();
         let mut count = 0;
-        let mut add = |hash: &str, looping: bool, track: Option<&AudioTrack>| -> Result<(), String> {
+        let mut add = |hash: &str, looping: bool, track: Option<&AudioTrack>, clip: Option<&ImagePaint>| -> Result<(), String> {
             count += 1;
             let path = folder.path().join(format!("source-{count}"));
             let bytes = doc.images.get(hash).and_then(|data| data.bytes()).ok_or("Could not read the sound for this slide.")?;
             std::fs::write(&path, bytes.as_slice()).map_err(io)?;
-            if looping {
-                mix.args(["-stream_loop", "-1"]);
+            let remapped = folder.path().join(format!("mapped-{count}.pcm"));
+            if let Some(clip) = clip
+                && crate::motion::sound::remap(doc, self.frame, clip, ms, &path, &remapped)?
+            {
+                mix.args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"]).arg(remapped);
+            } else {
+                if looping {
+                    mix.args(["-stream_loop", "-1"]);
+                }
+                mix.arg("-i").arg(path);
             }
-            mix.arg("-i").arg(path);
             if let Some(t) = track {
                 filters.push_str(&format!(
                     "[{count}:a:0]atrim=start={}ms:end={}ms,asetpts=PTS-STARTPTS,volume={},adelay={}:all=1[track{count}];",
@@ -115,25 +138,23 @@ impl<'a> Mix<'a> {
             Ok(())
         };
         for clip in &self.clips {
-            add(&clip.image, clip.video.looping, None)?;
+            add(&clip.image, clip.video.looping, None, Some(clip))?;
         }
         for t in &self.tracks {
-            add(&t.source, false, Some(t))?;
+            add(&t.source, false, Some(t), None)?;
         }
-        std::fs::write(&silent, pictures).map_err(io)?;
         // adelay supplies actual silent samples. Rebuild timestamps from the mixed samples so
         // a delayed first track cannot leave the AAC encoder with a missing or negative start.
-        let mixed = mix
-            .args(["-filter_complex", &format!("{filters}{inputs}amix=inputs={count},asetpts=N/SR/TB[sound]"), "-map", "0:v:0", "-map", "[sound]"])
-            .args(["-c:v", "copy", "-c:a", "aac", "-t", &format!("{ms}ms"), "-movflags", "+faststart"])
-            .arg(&result)
-            .output()
-            .map_err(io)?;
+        mix.args(["-filter_complex", &format!("{filters}{inputs}amix=inputs={count},asetpts=N/SR/TB[sound]")]);
+        if film {
+            mix.args(["-map", "0:v:0", "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]);
+        }
+        let mixed = mix.args(["-map", "[sound]", "-t", &format!("{ms}ms")]).arg(&result).output().map_err(io)?;
         if !mixed.status.success() {
             return Err(format!("Could not export the video's sound: {}", String::from_utf8_lossy(&mixed.stderr).trim()));
         }
         let bytes = std::fs::read(result).map_err(io)?;
-        if !has_track(&bytes) {
+        if film && !has_track(&bytes) {
             return Err("The MP4 did not contain the requested audio.".into());
         }
         Ok(bytes)

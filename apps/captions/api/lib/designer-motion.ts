@@ -1,0 +1,66 @@
+import { randomUUID } from "node:crypto";
+
+// Grant one request per connected view. Every response belongs to one owner,
+// design and opening of the document, including across network reconnects.
+type Data = Record<string, unknown>;
+type Work = { id: string; request: Data };
+type Window = { view: string; give: (work?: Work) => void };
+type Reply = { owner: string; design: string; view: string; finish: (reply: Data) => void };
+const windows = new Map<string, Map<string, Window>>();
+const replies = new Map<string, Reply>();
+const key = (owner: string, design: string) => JSON.stringify([owner, design]);
+
+export function listenForMotion(owner: string, design: string, view: string, signal: AbortSignal): Promise<{ work?: Work }> {
+  if (signal.aborted) return Promise.resolve({});
+  const k = key(owner, design);
+  windows.get(k)?.get(view)?.give();
+  const views = windows.get(k) ?? new Map<string, Window>();
+  windows.set(k, views);
+  return new Promise((resolve) => {
+    const abort = () => give();
+    const timer = setTimeout(abort, 22000);
+    function give(work?: Work) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      views.delete(view);
+      if (!views.size) windows.delete(k);
+      resolve(work ? { work } : {});
+    }
+    views.set(view, { view, give });
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+export function motionReply(owner: string, design: string, view: string, id: string, data: Data) {
+  const job = replies.get(id);
+  if (!job || job.owner !== owner || job.design !== design || job.view !== view) return false;
+  job.finish(data);
+  return true;
+}
+
+export async function motionRequest(owner: string, design: string, request: Data): Promise<Data> {
+  const k = key(owner, design);
+  // Give the page time to renew its listener after delivering a reply.
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const views = windows.get(k);
+    if (views) {
+      if (!request.view && views.size > 1) return { error: "Choose the open view to use.", views: [...views.keys()] };
+      const win = request.view ? views.get(String(request.view)) : views.values().next().value;
+      if (win) {
+        const id = randomUUID(); const view = win.view;
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => finish({ error: "The window did not answer. Inspect the current revision before retrying a change." }), request.export ? 600000 : 90000);
+          function finish(reply: Data) {
+            clearTimeout(timer);
+            replies.delete(id);
+            resolve({ ...reply, view });
+          }
+          replies.set(id, { owner, design, view: win.view, finish });
+          win.give({ id, request });
+        });
+      }
+    }
+    await new Promise((done) => setTimeout(done, 80));
+  }
+  return { error: "No matching Designer window answered. For a saved design use design_get, ct-designer and design_file." };
+}

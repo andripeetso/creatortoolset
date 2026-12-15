@@ -155,6 +155,7 @@ pub struct Designer {
     fig: FigApp,
     video_controls: VideoControls,
     exports: crate::frame_export::FrameExport,
+    motion: crate::motion::Panel,
     render: RenderState,
     surface: wgpu::Surface<'static>,
     /// The view's size in points and its pixels per point, as the host last said.
@@ -266,6 +267,7 @@ impl Designer {
             fig,
             video_controls: VideoControls::default(),
             exports: crate::frame_export::FrameExport::default(),
+            motion: crate::motion::Panel::default(),
             render,
             surface,
             size: vec2(config.width, config.height),
@@ -440,6 +442,7 @@ impl Designer {
         let mut output = self.ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx().clone();
             control::drain(requests, &mut fig.control_queue);
+            crate::motion::requests(&mut fig.session, &mut fig.control_queue);
             windows::guard(fig, &ctx, |fig| fig.background_tick(&ctx));
             fig.close_path(&ctx);
             windows::guard(fig, &ctx, |fig| {
@@ -447,6 +450,7 @@ impl Designer {
                 fig.ui(ui);
                 videos.show(fig, ui);
                 exports.show(fig, ui);
+                self.motion.show(fig, ui);
             });
         });
         self.in_frame.store(false, Ordering::Relaxed);

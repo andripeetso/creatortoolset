@@ -5,6 +5,15 @@ import XCTest
 @testable import CreatorToolsetMac
 
 final class NativeDesignerBridgeTests: XCTestCase {
+    func testMotionNeedsAScopedDesign() {
+        let request = #"native-designer:motion:{"design":"\#(design)","frame":2,"times":[0,250]}"#
+        XCTAssertFalse(isNativeDesignerAsk(request))
+        guard case .motion(let body)? = nativeDesignerAsk(request) else { return XCTFail("missing motion request") }
+        XCTAssertEqual(body["times"] as? [Int], [0, 250])
+        XCTAssertNil(nativeDesignerAsk(#"native-designer:motion:{"design":"../other"}"#))
+        XCTAssertNil(nativeDesignerAsk(#"native-designer:motion:{}"#))
+    }
+
     private let design = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
     func testCachedVideoNeedsAnAudioCheckUntilRenderedForThisRevision() throws {
@@ -117,6 +126,41 @@ final class NativeDesignerBridgeTests: XCTestCase {
         bridge.workRoot = root
         bridge.attachForTesting(port: port, token: token)
         return (embed, engine, bridge, { pump.cancel(); embed.destroy(engine); withExtendedLifetime(layer) {} })
+    }
+
+    @MainActor
+    func testLiveStrokeUsesTheUnsavedDocumentAndRejectsAnOldRevision() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, _, bridge, stop) = try windowlessDesigner(in: root)
+        defer { stop() }
+        let file = root.appendingPathComponent("Motion.figcraft")
+        func run(_ command: String, _ params: [String: Any]) async throws -> Any {
+            try await bridge.rpc("engine.execute", ["command": command, "params": params])
+        }
+        _ = try await run("file.new", ["name": "Motion"])
+        let made = try await run("node.create", ["type": "frame", "width": 160, "height": 200]) as? [String: Any]
+        let frame = try XCTUnwrap(made?["id"] as? Int)
+        _ = try await run("file.save", ["path": file.path])
+        let read = try await bridge.rpc("designer.motion", ["document": file.path]) as? [String: Any]
+        let edit: [String: Any] = ["document": file.path, "uid": try XCTUnwrap(read?["document"]),
+            "revision": try XCTUnwrap(read?["revision"]), "edits": [
+                ["op": "draw", "node": frame, "path": "M20 50 Q60 20 140 50", "duration": 500],
+                ["op": "set", "node": frame, "values": ["duration": 850, "poster": 400]]
+            ]]
+        _ = try await bridge.rpc("designer.motion", edit)
+        do {
+            _ = try await bridge.rpc("designer.motion", edit)
+            XCTFail("An old edit ran twice")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("changed"), error.localizedDescription) }
+        let look = try await bridge.rpc("designer.motion", ["document": file.path, "frame": frame, "times": [0, 250, 600]]) as? [String: Any]
+        let images = try XCTUnwrap(look?["images"] as? [[String: Any]])
+        XCTAssertEqual(Set(images.compactMap { $0["png"] as? String }).count, 3)
+        _ = try await run("file.save", ["path": file.path])
+        let poster = root.appendingPathComponent("Poster.png")
+        let reply = try await bridge.rpc("designer.poster", ["document": file.path, "frame": frame, "path": poster.path]) as? [String: Any]
+        XCTAssertEqual(reply?["ms"] as? Int, 400)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: poster.path))
     }
 
     /// A movie let go on the canvas is copied first as the Designer plays it, then added where it was dropped. One

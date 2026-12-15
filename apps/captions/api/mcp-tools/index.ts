@@ -5,6 +5,7 @@ import { captionsTools } from "./captions";
 import { channelsTools } from "./channels";
 import { chatsTools } from "./chats";
 import { designTools } from "./designs";
+import { motionTools } from "./motion";
 import { editorTools } from "./editor";
 import { editorAgentTools } from "./editor-agent";
 import { finalsTools } from "./finals";
@@ -21,7 +22,7 @@ import type { ToolDef, ToolModule } from "./types";
 import { workshopTools } from "./workshop";
 
 /** The tools kept in their own files, in the order the AI lists them (after api/mcp.ts's own). */
-export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, documentaryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
+export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, documentaryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, motionTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
 
 /**
  * Clean MCP tool domains:
@@ -166,6 +167,10 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
 
   // designs
   design_get: "designs",
+  design_motion: "designs",
+  design_apply: "designs",
+  design_look: "designs",
+  design_export: "designs",
   design_make: "designs",
   design_update: "designs",
   design_file: "designs",

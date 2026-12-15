@@ -17,7 +17,10 @@ import { closeNativeDesigner, designerFonts, designerForChat, drawNativeDesigner
 import type { NativeViewport } from "@/lib/native-editor";
 import type { NativeDesignerEvent } from "@/lib/native-designer";
 import { HIDDEN, readViewport, useSlotSync } from "@/lib/native-slot";
+import { slideSequence } from "@/lib/slide-sequence";
 import { zipStored } from "@/lib/story-split";
+import { SlideAnimation } from "@/components/SlideAnimation";
+import { serveSlideMotion } from "@/lib/slide-motion";
 import { onTopic } from "@/lib/sync";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -44,9 +47,9 @@ const frameUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/$
 const videoUrl = (d: Design, n: number) => `/api/designs/${d.id}/native/frames/${n}/video?v=${d.native?.at ?? 0}`;
 
 /** The frames as files, a PNG each and an MP4 for one whose video is drawn: one file, or a zip of them in their order. */
-async function downloadFrames(d: Design, only?: Set<number>, canRender = false): Promise<void> {
+async function downloadFrames(d: Design, only?: Set<number>, canRender = false, sequence = false, posters = false): Promise<void> {
   const frames = (d.native?.frames ?? []).flatMap((frame, n) =>
-    !only || (frame.id !== undefined && only.has(frame.id)) ? [{ frame, n }] : []);
+    !only || (frame.id !== undefined && only.has(frame.id)) ? [{ frame: posters ? { ...frame, video: undefined, ms: undefined } : frame, n }] : []);
   if (only && frames.length !== only.size) throw new Error("The selected frames changed. Select them again.");
   if (!d.native || frames.some(({ frame }) => !frame.w || !frame.h)) throw new Error("The latest slides are still being drawn. Try exporting again.");
   if (canRender && frames.some(({ frame }) => frame.ms && !frame.video)) throw new Error("A video could not be drawn. Try exporting again.");
@@ -59,6 +62,11 @@ async function downloadFrames(d: Design, only?: Set<number>, canRender = false):
     files.push({ name: `${fileName(d.name)}-${String(files.length + 1).padStart(digits, "0")}.${frame.video ? "mp4" : "png"}`, data: new Uint8Array(await r.arrayBuffer()) });
   }
   if (!files.length) throw new Error("This design has no frames to export");
+  if (sequence) {
+    const clips = frames.map(({ frame }, i) => ({ ...frame, file: files[i].name }));
+    const edit = slideSequence(d.id, d.name, d.native.revision, clips);
+    files.push({ name: fileName(d.name) + ".otio", data: new TextEncoder().encode(edit) });
+  }
   if (files.length === 1) downloadBlob(files[0]!.name, new Blob([files[0]!.data as BlobPart], { type: frames[0]!.frame.video ? "video/mp4" : "image/png" }));
   else downloadBlob(`${fileName(d.name)}.zip`, zipStored(files));
 }
@@ -169,7 +177,7 @@ function NativeFrames({ design, focus, onDone, older }: { design: Design; focus?
       <p className="px-6 pt-4 text-sm text-zinc-500">{error ?? (older ? "Update the Mac app to edit this design or finish drawing its slides." : ready ? "This design is edited in the Designer of the Creator Toolset Mac app. Here are its frames as they were last saved." : "The latest slides are still being drawn. Open this design in the Mac app to finish the export.")}</p>
       <div ref={gallery} className="flex flex-wrap gap-6 p-6">
         {frames.map((f, n) => (
-          <figure key={n} data-focused={focus && matchesFocus(f.name, focus) ? "" : undefined} className="flex flex-col gap-2 rounded-md data-[focused]:ring-2 data-[focused]:ring-[var(--tint)] data-[focused]:ring-offset-4">
+          <figure key={n} data-focused={focus && matchesFocus(f.name, focus, f.id) ? "" : undefined} className="flex flex-col gap-2 rounded-md data-[focused]:ring-2 data-[focused]:ring-[var(--tint)] data-[focused]:ring-offset-4">
             {f.video
               ? <video src={videoUrl(design, n)} poster={frameUrl(design, n)} aria-label={f.name} width={f.w} height={f.h} controls loop muted playsInline preload="none" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />
               : <img src={frameUrl(design, n)} alt={f.name} width={f.w} height={f.h} loading="lazy" className="h-auto max-h-[70vh] w-auto max-w-full rounded-md border" />}
@@ -235,6 +243,21 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
   const sentRef = useRef("");
   const dirty = useRef(false);
   const scope = useRef("");
+  const mayEdit = canChange(useMe(), "design");
+  const [withMotion, setWithMotion] = useState(false);
+  useEffect(() => {
+    if (phase !== "open" || !mayEdit) return;
+    const current = scope.current;
+    let stop: (() => void) | undefined;
+    let gone = false;
+    void nativeDesignerStatus().then((s) => {
+      if (!gone && s.motion && s.designId === first.id && current === scope.current) {
+        setWithMotion(true);
+        stop = serveSlideMotion(first.id, current);
+      }
+    });
+    return () => { gone = true; stop?.(); };
+  }, [phase, mayEdit, first.id]);
   const send = useCallback((v: NativeViewport) => {
     const now = JSON.stringify(v);
     if (!scope.current || now === sentRef.current) return;
@@ -422,7 +445,7 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
 
   useEffect(() => {
     if (!focus || phase !== "open" || !first.native) return;
-    const ids = first.native.frames.flatMap((f) => f.id !== undefined && matchesFocus(f.name, focus) ? [f.id] : []);
+    const ids = first.native.frames.flatMap((f) => f.id !== undefined && matchesFocus(f.name, focus, f.id) ? [f.id] : []);
     if (!ids.length) return void toast("Those frames are no longer in the design.");
     let current = true;
     void focusNativeDesigner(scope.current, ids).then((result) => {
@@ -503,15 +526,15 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
   const videos = (fallback ? undefined : liveVideos)
     ?? (fallback ?? design.native?.frames ?? []).filter((f) => f.video || (canRender && f.ms)).length;
 
-  const exportFrames = async () => {
+  const exportFrames = async (sequence = false, posters = false) => {
     setExporting(true);
     try {
       // the pictures are drawn now, from the design as it is
       const key = scope.current;
-      const result = await save(selectionExport ? "export" : true);
+      const result = await save(selectionExport && !posters ? "export" : true);
       if (!result?.at || key !== scope.current) return;
       // a frame that moves is drawn as a video now: too slow for every save, so only an export waits for it
-      if (canRender && !selectionExport) {
+      if (canRender && !selectionExport && !posters) {
         const drawn = await drawNativeDesignerVideos(key);
         if (key !== scope.current) return;
         if (!drawn.ok) throw new Error(drawn.error);
@@ -520,8 +543,8 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
       if (key !== scope.current) return;
       if (latest.native?.at !== result.at) throw new Error("The design changed. Export again to get the new slides.");
       setDesign(latest);
-      const ids = selectionExport ? result.selected : selected && pickedFrames(latest.native, selected).map((f) => f.id!);
-      await downloadFrames(latest, ids && new Set(ids), canRender);
+      const ids = selectionExport ? (posters ? selected : result.selected) : selected && pickedFrames(latest.native, selected).map((f) => f.id!);
+      await downloadFrames(latest, ids && new Set(ids), canRender, sequence, posters);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -564,6 +587,16 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
         <span className="text-xs text-zinc-500" aria-live="polite">
           {exporting && drawing ? drawing : renaming || saved === "saving" ? "Saving" : saved === "unsaved" ? "Not saved" : pending ? "Preparing previews…" : ""}
         </span>
+        {withMotion && mayEdit && phase === "open" && selected?.length === 1 &&
+          <SlideAnimation scope={scope.current} design={first.id} frame={selected[0]} selection={selection} onError={setError} />}
+        {canRender && frames > 0 && <select value="" aria-label="More export options"
+          className="h-8 rounded-md border bg-background px-2 text-xs"
+          disabled={phase !== "open" || busy || exporting || otherAt !== undefined}
+          onChange={(e) => void exportFrames(e.target.value === "timeline", e.target.value === "posters")}>
+          <option value="" disabled>More exports</option>
+          <option value="timeline">Timeline and media</option>
+          <option value="posters">PNG posters</option>
+        </select>}
         <Button size="sm" disabled={phase !== "open" || busy || exporting || otherAt !== undefined || (!frames && (!!selected || saved === "saved"))}
           title={selected ? frames ? "Export selected frames" : "Select a frame or clear the selection" : "Export all frames on this page"}
           onClick={() => void exportFrames()}>
