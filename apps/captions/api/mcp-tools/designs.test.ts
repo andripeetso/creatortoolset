@@ -44,10 +44,10 @@ const slides = ["Roll the mat out\n\nOn a soft floor, with you next to it.", "Tr
 const dir = path.join(dataDir, "workshop", "sessions", SESSION);
 mkdirSync(path.join(dir, "docs"), { recursive: true });
 writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ id: SESSION, owner: "ana", title: "Floor time", query: "", sources: [], drafts: [], createdAt: 1, updatedAt: 1 }));
-function writePiece(id: string, words: string[]) {
+function writePiece(id: string, words: string[], sessionId = SESSION) {
   const blocks = words.map((text, k) => ({ id: "b" + (k + 1), text, author: "user", at: 1 }));
-  writeFileSync(path.join(dir, "docs", id + ".json"), JSON.stringify({
-    id, sessionId: SESSION, kind: "carousel", title: "Tiny Acrobatics floor time", frameworkIds: [],
+  writeFileSync(path.join(dataDir, "workshop", "sessions", sessionId, "docs", id + ".json"), JSON.stringify({
+    id, sessionId, kind: "carousel", title: "Tiny Acrobatics floor time", frameworkIds: [],
     versions: [], nextBlock: blocks.length + 1, nextVersion: 1, createdAt: 1, updatedAt: 1, blocks,
   }));
   return blocks;
@@ -180,6 +180,18 @@ describe("the Designer's tools", () => {
     const sent = (await (await send(png)).json()) as { picture_added: string };
     expect(sent.picture_added).toMatch(/^[0-9a-f]{8}\.png$/);
     expect((await tool<Read>(anaKey, "design_get", { id: made.out.id })).out.pictures).toEqual([{ id: sent.picture_added, what: "AI-generated artwork" }]);
+    const id = made.out.id;
+    const other = (await tool(anaKey, "design_update", { id, picture: { version: "ver_t", t: 1 } })).out.picture_added!;
+    const box = { x: 0, y: 0, w: 200, h: 200 };
+    const nested = { type: "shape", shape: "rect", fill: "#ffffff", ...box, fills: [{ type: "image", picture: sent.picture_added, mode: "fill" }] };
+    const placed = await tool(anaKey, "design_update", { id, frames: [
+      { id: "p1", layers: [{ type: "group", ...box, layers: [nested] }] },
+      { name: "Still", layers: [{ type: "image", ...box, picture: other, fit: "cover" }] },
+    ] });
+    expect(placed.error).toBe(false);
+    const selected = async (frame: string) => (await tool<Read>(anaKey, "design_get", { id, frames: [frame] })).out.pictures;
+    expect(await selected("p1")).toEqual([{ id: sent.picture_added, what: "AI-generated artwork" }]);
+    expect(await selected(placed.out.changed![1]!.frame)).toEqual([{ id: other, what: "a picture from the Media Library" }]);
     const bad = await send(Buffer.from("not a picture"));
     expect([bad.status, await bad.json()]).toEqual([400, { error: "That file isn't a PNG, JPEG or WebP picture." }]);
     // the design's own route takes it as the account: an account whose Designer is switched off adds nothing by an old link
@@ -439,6 +451,49 @@ describe("the Designer's tools", () => {
     expect((await tool(nicoKey, "design_get")).text).not.toContain(brief);
   });
 
+  it("uses the piece's workspace for briefs, including after a move, and expands a chosen style", async () => {
+    const owner = "studio";
+    const key = "Bearer " + newApiKey(createUser(owner, "password1"), "full");
+    const active = randomUUID(), other = randomUUID(), session = randomUUID(), doc = randomUUID();
+    const file = (name: string, value: unknown) => {
+      const target = path.join(dataDir, name);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, JSON.stringify(value));
+    };
+    const brief = "Room for the words. ".repeat(55).trim();
+    for (const id of [active, other]) {
+      file(`workshop/projects/${id}.json`, { id, owner, name: id, createdAt: 1, updatedAt: 1 });
+      const names = id === active ? ["Paper", "Ink"] : ["Canvas"];
+      file(`workspaces/${id}/animation-styles.json`, {
+        carousel: names.map((name) => ({ id: randomUUID(), projectId: id, name, brief: name + " " + brief, pictures: [], createdAt: 1, updatedAt: 1 })),
+      });
+    }
+    file(`workshop/users/${owner}.json`, { currentProjectId: active });
+    const place = (projectId: string) => file(`workshop/sessions/${session}/meta.json`, {
+      id: session, owner, projectId, title: "Activity", query: "", sources: [], drafts: [], createdAt: 1, updatedAt: 1,
+    });
+    place(other);
+    mkdirSync(path.join(dataDir, "workshop", "sessions", session, "docs"), { recursive: true });
+    writePiece(doc, slides, session);
+    const made = await tool(key, "design_make", { session, doc });
+    expect(made.out).toMatchObject({ carousel_styles: [{ name: "Canvas", brief: "Canvas " + brief }] });
+    const id = made.out.id;
+    expect((await tool(key, "design_get", { id })).out).toMatchObject({ look: { name: "Canvas", brief: "Canvas " + brief } });
+    const { workspaceScope } = await import("../lib/workspace-scope");
+    const standalone = await workspaceScope.run({ id: other }, () => tool(key, "design_make", { format: "portrait" }));
+    expect(standalone.out).toMatchObject({ carousel_styles: [{ name: "Canvas" }] });
+    const fromChat = (design: string) => workspaceScope.run({ id: active, turn: "chat" }, () => tool(key, "design_get", { id: design }));
+    expect((await fromChat(id)).error).toBe(true); // Workshop limits a chat to its own pieces.
+    expect((await fromChat(standalone.out.id)).out).toMatchObject({ looks: [] });
+    const summaries = ["Paper", "Ink"].map((name) => ({ name, brief: (name + " " + brief).slice(0, 600) }));
+    for (const result of [await tool(key, "design_get"), await tool(key, "design_make", { format: "portrait" })]) {
+      expect(result.out).toMatchObject({ carousel_styles: summaries });
+    }
+    place(active);
+    const moved = await tool(key, "design_get", { id, look: "Ink" });
+    expect(moved.out).toMatchObject({ looks: summaries, look: { name: "Ink", brief: "Ink " + brief } });
+  });
+
   it("phone previews use the selected saved frame and retain image credits in the document", async () => {
     const { designerFixture, slidePng } = await import("../lib/designer-fixture");
     const { loadImage } = await import("@napi-rs/canvas");
@@ -447,7 +502,7 @@ describe("the Designer's tools", () => {
     const put = (route: string, bytes: Buffer) => app.request(at + route, {
       method: "PUT", headers: { authorization: anaKey, "content-type": "application/octet-stream" }, body: new Uint8Array(bytes),
     });
-    const doc = await designerFixture("Proof", [1100, 0], ["[Generated] Reconstruction", "[Source] Field notes", "Background"]);
+    const doc = await designerFixture("Proof", [1100, 0], ["[Generated] Reconstruction", "[Source] Field notes", "[AI-edited] Mat", "Background"]);
     const saved = await (await put("/native?frames=2&source=" + made.saved_at, doc)).json() as Design;
     const args = { id: made.id, frames: ["2"], preview_width: 360 };
     const preview = () => tool(anaKey, "design_get", args);
@@ -456,6 +511,7 @@ describe("the Designer's tools", () => {
     const got = await preview();
     expect(got.text).toContain("[Generated] Reconstruction");
     expect(got.text).toContain("[Source] Field notes");
+    expect(got.text).toContain("[AI-edited] Mat");
     expect(got.text).not.toContain("Background");
     expect(got.images).toHaveLength(1);
     expect((await tool(anaKey, "design_get", { ...args, frames: ["999"] })).images).toHaveLength(0);

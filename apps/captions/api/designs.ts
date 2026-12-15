@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "no
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import { completeFrame, designerSlides, mp4Length } from "./lib/designer-document";
-import { DESIGN_SOURCES, DESIGN_VIEWING } from "./lib/design-guidance";
+import { DESIGN_SOURCES, DESIGN_VIEWING, inDesignWorkspace, LOOK_LISTED } from "./lib/design-guidance";
 import { sendFile } from "./lib/send-file";
 import { designName, framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
 import { CUTOUT_KIND, SPLIT_KIND } from "../contracts/devices";
@@ -59,7 +59,6 @@ const LOOK_UNASKED = 4;
 /** The longest side of a look's picture as an AI is shown it, when it is not already a small still. */
 const LOOK_SIDE = 768;
 /** How much of a look's own words an AI is given: in the list of looks a start; of the look it designs in, all of them (a studio's guide runs to a few pages: what they like and hate is rarely in its first lines). */
-const LOOK_LISTED = 600;
 const LOOK_BRIEF = 6000;
 
 const dirOf = (owner: string) => path.join(env.dataDir, "designs", owner);
@@ -530,10 +529,10 @@ ${DESIGN_VIEWING} Compare with the user's brief and any references. Watch for cl
  * A carousel piece's design: its frames, a plain frame for each slide written since (so that slide can be designed
  * too), and for each slide's frame the slide's words as the piece has them now.
  */
-async function framesForAi(user: AuthVars["user"], d: Design): Promise<{ pages: DesignPage[]; words: (string | undefined)[]; source?: Slide[] }> {
+async function framesForAi(user: AuthVars["user"], d: Design): Promise<{ pages: DesignPage[]; words: (string | undefined)[]; source?: Slide[]; project?: string }> {
   const piece = pieceOf(d);
-  if (!piece) return { pages: d.pages, words: d.pages.map(() => undefined) };
-  const { slides: source } = await slidesOf(user, piece.session, piece.doc);
+  if (!piece) return { pages: d.pages, words: d.pages.map(() => undefined), project: d.project };
+  const { slides: source, project } = await slidesOf(user, piece.session, piece.doc);
   const slides = source.slice(0, DESIGN_LIMITS.pages);
   const mine = matched(d.pages, slides);
   const drawn = new Set(mine.map((p) => p.block));
@@ -544,7 +543,7 @@ async function framesForAi(user: AuthVars["user"], d: Design): Promise<{ pages: 
   // the layers lying loose beside the frames come after them, and are never cut off by the frames' limit
   const pages = [...withFrames([...mine.filter((p) => !p.loose), ...more], d.width, d.height).slice(0, DESIGN_LIMITS.pages), ...mine.filter((p) => p.loose)];
   const bySlide = new Map(slides.map((s) => [s.id, s.words]));
-  return { pages, words: pages.map((p) => (p.block ? bySlide.get(p.block) : undefined)), source };
+  return { pages, words: pages.map((p) => (p.block ? bySlide.get(p.block) : undefined)), source, project: project ?? d.project };
 }
 
 /** A look as an AI that designs meets it: its name, its brief, how many pictures it has, and those pictures as small JPEGs, the ones made and liked first. */
@@ -604,6 +603,23 @@ async function looksOf(user: AuthVars["user"], owner: string): Promise<Look[]> {
 const toAnalyzer = (animated: string[]) =>
   `For visual references, instagram_search with "kind":"carousel" finds saved posts and instagram_post with "pictures":true shows them.${animated.length ? ` Their animation styles (${animated.slice(0, 12).map((n) => `"${n}"`).join(", ")}) are also available via design_get with "look" set to a name.` : ""} The user keeps carousel styles in the Designer (Carousel styles).`;
 
+async function looksForAi(user: AuthVars["user"], owner: string, lookNamed: string | undefined) {
+  const looks = await looksOf(user, owner);
+  // a carousel style counts with pictures or with words of the person's: its words are read whole
+  const carousels = looks.filter((l) => l.kind === "carousel style" && (l.pictures > 0 || l.brief.trim()));
+  const animated = looks.filter((l) => l.kind === "animation style" && l.pictures > 0);
+  const style = lookNamed ? looks.find((s) => s.id === lookNamed || s.name.toLowerCase() === lookNamed.toLowerCase()) : carousels.length === 1 ? carousels[0] : undefined;
+  const shown = style ? await style.show(lookNamed ? LOOK_PICTURES : LOOK_UNASKED) : null;
+  return {
+    // a look is its pictures first: its name and brief are what words carry, and its pictures come when it is asked for
+    looks: looks.slice(0, 12).map((s) => ({ name: s.name, kind: s.kind, ...(s.brief.trim() ? { brief: s.brief.trim().slice(0, LOOK_LISTED) } : {}), pictures: s.pictures })),
+    ...(lookNamed && !style ? { look: `There is no look called ${lookNamed}` } : {}),
+    ...(!lookNamed && carousels.length > 1 ? { look: `Carousel styles available via design_get with "look" set to a name: ${carousels.slice(0, 12).map((l) => `"${l.name}"`).join(", ")}.` } : {}),
+    ...(!lookNamed && !carousels.length ? { look: `The user has no carousel style yet. ${toAnalyzer(animated.map((l) => l.name))}` } : {}),
+    ...(style && shown ? { look: { name: style.name, ...(style.brief.trim() ? { brief: style.brief.trim().slice(0, LOOK_BRIEF) } : {}), pictures: shown.map((i) => ({ what: i.made ? "a picture the user made and liked in this look" : "an inspiration for this look", jpeg: i.jpeg })), ...(shown.length ? {} : { more: `It has no pictures yet. ${toAnalyzer([])}` }) } } : {}),
+  };
+}
+
 /**
  * What an AI is given to design from: each frame with its size, its words and its layers, the fonts, the pictures,
  * the person's looks in their own words, one look's pictures, and how a design is changed. The look whose pictures it
@@ -613,13 +629,8 @@ const toAnalyzer = (animated: string[]) =>
  * made for a video's cards is what it designed in before carousel styles were there, and better than none.
  */
 async function forAi(user: AuthVars["user"], d: Design, lookNamed: string | undefined) {
-  const { pages, words, source } = await framesForAi(user, d);
-  const looks = await looksOf(user, d.owner);
-  // a carousel style counts with pictures or with words of the person's: its words are read whole
-  const carousels = looks.filter((l) => l.kind === "carousel style" && (l.pictures > 0 || l.brief.trim()));
-  const animated = looks.filter((l) => l.kind === "animation style" && l.pictures > 0);
-  const style = lookNamed ? looks.find((s) => s.id === lookNamed || s.name.toLowerCase() === lookNamed.toLowerCase()) : carousels.length === 1 ? carousels[0] : undefined;
-  const shown = style ? await style.show(lookNamed ? LOOK_PICTURES : LOOK_UNASKED) : null;
+  const { pages, words, source, project } = await framesForAi(user, d);
+  const guidance = await inDesignWorkspace(user, project, () => looksForAi(user, d.owner, lookNamed));
   return {
     id: d.id,
     name: d.name,
@@ -637,12 +648,7 @@ async function forAi(user: AuthVars["user"], d: Design, lookNamed: string | unde
       const origin = d.pictureOrigins?.[id];
       return { id, what: origin ? originWords[origin] : "a picture added to this design" };
     }),
-    // a look is its pictures first: its name and brief are what words carry, and its pictures come when it is asked for
-    looks: looks.slice(0, 12).map((s) => ({ name: s.name, kind: s.kind, ...(s.brief.trim() ? { brief: s.brief.trim().slice(0, LOOK_LISTED) } : {}), pictures: s.pictures })),
-    ...(lookNamed && !style ? { look: `There is no look called ${lookNamed}` } : {}),
-    ...(!lookNamed && carousels.length > 1 ? { look: `Carousel styles available via design_get with "look" set to a name: ${carousels.slice(0, 12).map((l) => `"${l.name}"`).join(", ")}.` } : {}),
-    ...(!lookNamed && !carousels.length ? { look: `The user has no carousel style yet. ${toAnalyzer(animated.map((l) => l.name))}` } : {}),
-    ...(style && shown ? { look: { name: style.name, ...(style.brief.trim() ? { brief: style.brief.trim().slice(0, LOOK_BRIEF) } : {}), pictures: shown.map((i) => ({ what: i.made ? "a picture the user made and liked in this look" : "an inspiration for this look", jpeg: i.jpeg })), ...(shown.length ? {} : { more: `It has no pictures yet. ${toAnalyzer([])}` }) } } : {}),
+    ...(guidance ?? { looks: [] }),
     // layers lying loose beside the frames are no frame: they are the canvas's, in its own pixels
     frames: pages.flatMap((p, k) => (p.loose ? [] : [{ id: p.id, n: k + 1, ...(p.name ? { name: p.name } : {}), x: p.x, y: p.y, w: p.w, h: p.h, ...(p.clip === false ? { clip: false } : {}), ...(words[k] !== undefined ? { words: words[k] } : {}), background: p.background, ...(p.colorStyle ? { colorStyle: p.colorStyle } : {}), ...(p.gradient ? { gradient: p.gradient } : {}), ...(p.fills ? { fills: p.fills } : {}), ...(p.strokes ? { strokes: p.strokes } : {}), ...(p.grain ? { grain: p.grain } : {}), ...(p.vignette ? { vignette: p.vignette } : {}), ...(p.guides ? { guides: p.guides } : {}), ...(p.grids ? { grids: p.grids } : {}), ...(p.safe ? { safe: p.safe } : {}), layers: p.layers }])),
     ...(pages.some((p) => p.loose) ? { canvas: canvasLayers(pages).map((c) => c.layer) } : {}),

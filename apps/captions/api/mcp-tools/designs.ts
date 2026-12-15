@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
-import { DESIGN_FORMATS, designName, type Design, type DesignAnswer, type DesignFont, type DesignListed } from "../../contracts/design";
+import { DESIGN_FORMATS, designName, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage } from "../../contracts/design";
 import type { AnimationStylesView } from "../../contracts/editor-styles";
-import { findLayer } from "../../src/lib/design/tree";
-import { NATIVE_VIEWING } from "../lib/design-guidance";
+import { pictureIds } from "../../src/lib/design/paint";
+import { everyLayer, findLayer } from "../../src/lib/design/tree";
+import { inDesignWorkspace, LOOK_LISTED, NATIVE_VIEWING } from "../lib/design-guidance";
 import { resolveFontsDir } from "../export";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { pictureAt, pictureBody, pictureLink, shellQuoted } from "../picture-link";
@@ -20,7 +21,7 @@ import { type Args, pick, str, ToolError, type ToolContext, type ToolModule, whe
 
 type Frame = Args & { id: string; n: number };
 type WorkshopSource = { slides?: Array<{ id: string; words: string }>; workshop_version?: string };
-type ForAi = Args & WorkshopSource & { id: string; name: string; updatedAt: number; frames: Frame[]; look?: { name: string; brief?: string; pictures: Array<{ what: string; jpeg: string }>; more?: string } | string };
+type ForAi = Args & WorkshopSource & { id: string; name: string; updatedAt: number; frames: (Frame & DesignPage)[]; pictures: { id: string; what: string }[]; look?: { name: string; brief?: string; pictures: Array<{ what: string; jpeg: string }>; more?: string } | string };
 type Look = { pending?: string; pictures: Array<{ page: number; width?: number; jpeg: string; spills: string[]; drawn?: string[] }>; why?: string };
 type Image = { text: string; jpeg: string };
 
@@ -106,11 +107,17 @@ const outlined = (f: Frame) => ({ ...pick(f, ["id", "n", "name", "w", "h", "word
 
 // A new native carousel can go straight from design_make to design_file without reading pages.
 // Return the workspace's brief even on that path. Reference pictures remain available by name.
-async function carouselBriefs(ctx: ToolContext) {
-  const list = await ctx.json<AnimationStylesView>("/api/designs/styles").catch(() => null);
-  const styles = list?.styles.filter((s) => s.brief.trim() || s.pictures.length)
-    .map((s) => ({ name: s.name, brief: s.brief, pictures: s.pictures.length }));
-  return styles?.length ? { carousel_styles: styles } : {};
+async function carouselBriefs(ctx: ToolContext, project?: string) {
+  const list = await inDesignWorkspace(ctx.user, project, () => ctx.json<AnimationStylesView>("/api/designs/styles")).catch(() => null);
+  const styles = list?.styles.filter((s) => s.brief.trim() || s.pictures.length);
+  if (!styles?.length) return {};
+  return {
+    carousel_styles: styles.map((s) => ({
+      name: s.name,
+      brief: styles.length === 1 ? s.brief : s.brief.trim().slice(0, LOOK_LISTED),
+      pictures: s.pictures.length,
+    })),
+  };
 }
 
 export const designTools: ToolModule = {
@@ -208,7 +215,12 @@ export const designTools: ToolModule = {
         return { ...snapshot, link: `${ctx.origin}/design/${read.id}`, styles: read.styles, frames: read.frames.filter((f) => !asked.length || asked.includes(f.id)).map(outlined), more: "A frame's layers in full, and its picture: design_get with this id and frames: [its id]. How layers and the design's styles (brand colours and type, named once) are written comes with a read without outline." };
       const drawn = await seen(ctx, at, read.frames, read.updatedAt, asked, width);
       // asked for some frames: those alone, as they are and as they are drawn (the rest was read before)
-      if (asked.length) return { ...snapshot, frames: read.frames.filter((f) => asked.includes(f.id)), ...drawn.said, _images: drawn.images };
+      if (asked.length) {
+        const frames = read.frames.filter((f) => asked.includes(f.id));
+        const ids = new Set(frames.flatMap((f) => [f, ...everyLayer(f.layers)].flatMap(pictureIds)));
+        const pictures = read.pictures.filter((p) => ids.has(p.id));
+        return { ...snapshot, frames, pictures, ...drawn.said, _images: drawn.images };
+      }
       return {
         ...read,
         saved_at: read.updatedAt,
@@ -279,7 +291,7 @@ export const designTools: ToolModule = {
             ? { format: a.format ?? (hasCustomSize ? "custom" : "cover"), ...size, version: a.version, wait: true, ...(hasT ? { t: a.t } : {}), ...(a.title ? { title: a.title } : {}), ...(a.name ? { name: a.name } : {}) }
             : { format: a.format ?? "custom", ...size, blank: true, name: a.name, pages: a.pages },
       );
-      return { ...about(ctx.origin, d, d.slides?.length ?? d.pages.length), ...await carouselBriefs(ctx), how: NATIVE_VIEWING, saved_at: d.updatedAt, slides: d.slides, workshop_version: d.workshop_version };
+      return { ...about(ctx.origin, d, d.slides?.length ?? d.pages.length), ...await carouselBriefs(ctx, d.project), how: NATIVE_VIEWING, saved_at: d.updatedAt, slides: d.slides, workshop_version: d.workshop_version };
     },
     design_update: async (a, ctx) => {
       if (!a.id) throw new ToolError("Give the design's id: design_get lists the designs.");

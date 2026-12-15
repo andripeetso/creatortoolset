@@ -1,10 +1,10 @@
-import { DESIGN_GAP, type Design, type DrawingLayer, type GroupLayer, type ImageLayer, type Layer, type Paint, type Radius, type Stroke, type TextLayer } from "@contracts/design";
+import { DESIGN_GAP, type Design, type DesignPage, type DrawingLayer, type GroupLayer, type ImageLayer, type Layer, type Paint, type Radius, type Stroke, type TextLayer } from "@contracts/design";
 import { shapePoints } from "./draw";
 import { effectsOf } from "./effects";
 import { faceOf, ownFace } from "./fonts";
 import { pageName } from "./hands";
 import { padOf } from "./layout";
-import { fillsOf, hexOf, rgba, strokesOf } from "./paint";
+import { fillsOf, hexOf, pictureIds, rgba, strokesOf } from "./paint";
 import { svgPath } from "./path";
 import { caseOf } from "./runs";
 
@@ -76,6 +76,13 @@ function paintOf(p: Exclude<Paint, { type: "image" }>, w: number, h: number): Pr
     : [[0.5 - (c * half) / W, 0.5 - (s * half) / H], [0.5 + (c * half) / W, 0.5 + (s * half) / H], [0.5 - ((c + s) * half) / W, 0.5 + ((c - s) * half) / H]];
   return { type: "gradient", kind: p.kind ?? "linear", from: from!.map(round), to: to!.map(round), width: width!.map(round), stops: [...p.stops].sort((x, y) => x.at - y.at).map((x) => ({ color: x.color, position: x.at })), ...lookOf(p) };
 }
+
+const CREDIT = {
+  generated: "[Generated]",
+  "ai-edited": "[AI-edited]",
+  library: "[Source] Media Library",
+  video: "[Source] Video frame",
+};
 
 export function nativeScript(design: Design): NativeScript {
   const steps: NativeStep[] = [];
@@ -176,11 +183,27 @@ export function nativeScript(design: Design): NativeScript {
     return [...made, ...own];
   }
 
+  // Native documents keep picture credits in the name of the node carrying the image or fill.
+  function creditedName(node: Layer | DesignPage, name?: string) {
+    const origins = design.pictureOrigins;
+    if (!origins) return name;
+    const credits = new Set<string>();
+    for (const id of pictureIds(node)) {
+      const origin = origins[id];
+      if (!origin) continue;
+      const credit = CREDIT[origin];
+      if (name?.startsWith(credit) || (credit.startsWith("[Source]") && name?.startsWith("[Source]"))) continue;
+      credits.add(credit);
+    }
+    return credits.size ? [...credits, name].join(" ").trimEnd() : name;
+  }
+
   /** What a layer of any kind has: its name, how it lies over what is under it, and how it sits in its container. `flow`: the container places its layers by auto layout. */
   function commonOf(l: Layer, flow: boolean): Props {
     const fx = effectsFor(l);
+    const name = creditedName(l, l.name);
     return {
-      ...(l.name ? { name: l.name } : {}),
+      ...(name ? { name } : {}),
       ...(l.opacity !== undefined && l.opacity < 1 ? { opacity: l.opacity } : {}),
       ...(l.blend ? { blend: l.blend } : {}),
       ...(l.hidden || l.reference ? { visible: false } : {}),
@@ -303,7 +326,7 @@ export function nativeScript(design: Design): NativeScript {
       ref = textOf(l, at, common);
       set(ref, turned);
     } else if (l.type === "image") {
-      ref = pictureOf(l, { ...at, ...(l.name ? { name: l.name } : {}) });
+      ref = pictureOf(l, { ...at, ...(common.name ? { name: common.name } : {}) });
       finish({ ...cornersOf(l), ...linesOf(strokesOf(l), "miter", { box: true }) });
     } else if (l.type === "drawing") {
       ref = drawingOf(l, x, y, parent);
@@ -381,7 +404,7 @@ export function nativeScript(design: Design): NativeScript {
     const grids = (p.grids ?? []).map((g) => ({ kind: g.kind, color: g.color, ...(g.hidden ? { visible: false } : {}), ...(g.kind === "grid" ? { size: Math.max(1, g.size ?? 10) } : { count: Math.max(1, g.count ?? 1), gutter: g.gutter ?? 0, offset: g.margin ?? 0 }) }));
     const frame = make("node.create", {
       type: "frame",
-      name: pageName(p, k),
+      name: creditedName(p, pageName(p, k)),
       // (a design saved before frames had a place: in a row, as the server lays them)
       x: p.x ?? k * (design.width + DESIGN_GAP),
       y: p.y ?? 0,

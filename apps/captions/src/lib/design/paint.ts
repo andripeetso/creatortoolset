@@ -36,6 +36,12 @@ export function fillsOf(o: Painted): Paint[] {
   return [];
 }
 
+/** Pictures attached directly to this layer or page, including fills still editable while hidden. */
+export function pictureIds(o: Painted): string[] {
+  if (!isPage(o) && o.type === "image") return [o.picture];
+  return fillsOf(o).flatMap((fill) => fill.type === "image" ? [fill.picture] : []);
+}
+
 /** A frame whose ground hides everything under it: a solid fill of full colour (no see-through part, mixed with nothing). Else it is see-through somewhere. */
 export const solidGround = (p: DesignPage): boolean => fillsOf(p).some((f) => !f.hidden && !f.blend && (f.opacity ?? 1) === 1 && f.type === "solid" && !/^#[0-9a-f]{6}(?!ff)[0-9a-f]{2}$/i.test(f.color));
 

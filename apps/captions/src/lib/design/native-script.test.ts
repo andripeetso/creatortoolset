@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -57,6 +57,26 @@ describe("a design as a script for the Mac app's design engine", () => {
     expect(JSON.stringify(steps)).not.toContain("ct-picture:gone");
   });
 
+  it("carries picture credits on native layers and fills without losing their names", () => {
+    const page = frame([
+      picture("l1", { name: "Cover art" }),
+      picture("l2", { name: "[Generated] Sky" }),
+      picture("l3", { picture: "unknown", name: "Uploaded" }),
+      picture("l5", { picture: "library", name: "[Source] Studio archive" }),
+      rect("l4", 0, 0, { name: "Mat", fills: [
+        { type: "image", picture: "library", mode: "fit" },
+        { type: "image", picture: "edit", mode: "fill" },
+      ] }),
+    ], { name: "Intro", fills: [{ type: "image", picture: "still", mode: "fill" }] });
+    const { steps } = nativeScript(design([page], {
+      pictures: ["pic1", "unknown", "library", "edit", "still"],
+      pictureOrigins: { pic1: "generated", library: "library", edit: "ai-edited", still: "video" },
+    }));
+    expect(made(steps, "frame")[0]!.params.name).toBe("[Source] Video frame Intro");
+    expect(of(steps, "image.place").filter((s) => !s.params.target).map((s) => s.params.name)).toEqual(["[Generated] Cover art", "[Generated] Sky", "Uploaded", "[Source] Studio archive"]);
+    expect(propsOf(made(steps, "rectangle")[0]!).name).toBe("[Source] Media Library [AI-edited] Mat");
+  });
+
   it("makes a box's layers in it, and gathers a group's from what earlier steps made", () => {
     const box = { id: "b", type: "group", box: true, x: 100, y: 200, w: 300, h: 160, layers: [rect("b1", 10, 20)] } as unknown as Layer;
     const group = { id: "g", type: "group", x: 500, y: 600, w: 220, h: 60, layers: [rect("g1", 0, 0), rect("g2", 120, 0)] } as unknown as Layer;
@@ -100,7 +120,7 @@ describe("a design as a script for the Mac app's design engine", () => {
   });
 
   // CT_DESIGNER_CLI=<the engine's command line tool>: runs the script for real
-  it.skipIf(!process.env.CT_DESIGNER_CLI)("runs in the engine: it takes every step of a design with every kind of layer", () => {
+  it.skipIf(!process.env.CT_DESIGNER_CLI)("runs in the engine: it takes every step of a design with every kind of layer", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "native-script-"));
     try {
       // a 1 × 1 PNG stands for every picture
@@ -112,6 +132,10 @@ describe("a design as a script for the Mac app's design engine", () => {
       const answers = ran.stdout.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as { ok: boolean; step: number; command: string; error?: string });
       expect(answers.filter((a) => !a.ok)).toEqual([]);
       expect(answers.map((a) => a.command)).toEqual(steps.map((s) => s.command));
+      const { designerSlides } = await import("../../../api/lib/designer-document");
+      const frames = await designerSlides(readFileSync(path.join(dir, "x.figcraft")));
+      expect(frames[0]!.pictureSources).toEqual(expect.arrayContaining(["[Generated] Panel", "[Generated] Photo"]));
+      expect(frames[1]!.pictureSources).toEqual(["[Generated] Background"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -131,14 +155,14 @@ const EVERY = design(
         { id: "s3", type: "shape", shape: "triangle", fill: "#ffcc00", ...at(520, 40, 160, 120), stroke: { color: "#1c1c28", width: 4, side: "outside", join: "bevel" } },
         { id: "s4", type: "shape", shape: "star", fill: "#ff9500", ...at(720, 40, 140, 140), fills: [{ type: "gradient", kind: "angular", angle: 30, stops: [{ at: 0, color: "#ff3b30" }, { at: 1, color: "#007aff" }] }] },
         { id: "s5", type: "shape", shape: "arrow", fill: "#5856d6", ...at(900, 60, 200, 80), flipX: true, rotate: 20, opacity: 0.8, blend: "multiply" },
-        rect("s6", 1140, 40, { fills: [{ type: "solid", color: "#e5e5ea" }, { type: "image", picture: "pic1", mode: "crop", crop: at(0.1, 0.1, 0.5, 0.5), opacity: 0.9 }, { type: "image", picture: "pic1", mode: "tile" }, { type: "image", picture: "gone", mode: "fill" }, { type: "gradient", kind: "diamond", angle: 0, stops: [{ at: 0, color: "#ffffff00" }, { at: 1, color: "#00000080" }] }], strokes: [{ color: "#1c1c28", width: 0, sides: [10, 0, 4, 0], side: "inside" }] }),
+        rect("s6", 1140, 40, { name: "Panel", fills: [{ type: "solid", color: "#e5e5ea" }, { type: "image", picture: "pic1", mode: "crop", crop: at(0.1, 0.1, 0.5, 0.5), opacity: 0.9 }, { type: "image", picture: "pic1", mode: "tile" }, { type: "image", picture: "gone", mode: "fill" }, { type: "gradient", kind: "diamond", angle: 0, stops: [{ at: 0, color: "#ffffff00" }, { at: 1, color: "#00000080" }] }], strokes: [{ color: "#1c1c28", width: 0, sides: [10, 0, 4, 0], side: "inside" }] }),
         text("t1", "Plain words that wrap inside their box as before", { ...at(40, 220, 300, 140), lineHeight: 1.3, balance: true, underline: true, strike: true }),
         text("t2", "Rich 😀 words in one text", { ...at(380, 220, 300, 140), font: "Inter", size: 36, align: "center", valign: "middle", runs: [{ start: 8, end: 13, color: "#ff3b30", weight: 800, underline: true }, { start: 17, end: 20, size: 56, font: "Caveat", italic: true, spacing: 2 }] }),
         text("t3", "Shrink these words so that they all fit the box they are in", { ...at(720, 220, 300, 100), size: 64, fit: "shrink", lines: 3 }),
         text("t4", "Outlined", { ...at(1060, 220, 300, 80), size: 60, font: "Anton", color: "#ffcc00", outline: { color: "#1c1c28", width: 4 }, case: "small", spacing: 4, align: "right", valign: "bottom", italic: true, rotate: -5 }),
         text("t5", "PHOTO", { ...at(1060, 300, 300, 90), size: 80, fills: [{ type: "image", picture: "pic1", mode: "fill" }], marks: [{ color: "#ffcc00" }] }),
         text("t6", "", { ...at(40, 380, 100, 30), fills: [], outline: { color: "#1c1c28", width: 2 } }),
-        picture("i1", { ...at(40, 420, 200, 200), radius: 30, smooth: 0.6, strokes: [{ color: "#1c1c28", width: 6 }] }),
+        picture("i1", { name: "Photo", ...at(40, 420, 200, 200), radius: 30, smooth: 0.6, strokes: [{ color: "#1c1c28", width: 6 }] }),
         picture("i2", { ...at(280, 420, 200, 200), fit: "contain", zoom: 2, effects: [{ type: "shadow", color: "#000000", opacity: 0.4, blur: 20, x: 0, y: 12, spread: 4 }] }),
         picture("i3", { ...at(520, 420, 200, 200), crop: at(0.5, 0.5, 0.5, 0.5) }),
         picture("i4", { ...at(760, 420, 200, 200), zoom: 8, focus: { x: 0, y: 0 }, adjust: { saturation: -100, exposure: 20, warmth: 150 }, duotone: { dark: "#000000", light: "#ffffff" }, vignette: 30, grain: 30, blur: 4, rotate: -8, flipY: true, uncut: "pic1" }),
@@ -163,8 +187,8 @@ const EVERY = design(
       ],
       { w: 1400, h: 1160, gradient: { to: "#f2f2f7", angle: 90, via: "#ffffff" }, grain: 10, vignette: 20, block: "b1", safe: ["feed"], guides: [{ axis: "x", at: 40 }, { axis: "y", at: 200 }], grids: [{ kind: "columns", count: 4, gutter: 20, margin: 40, color: "#ff000020" }, { kind: "grid", size: 50, color: "#0000ff20", hidden: true }], strokes: [{ color: "#1c1c28", width: 2, side: "inside" }] },
     ),
-    frame([], { id: "p2", x: 1500, fills: [{ type: "image", picture: "pic1", mode: "fill" }, { type: "solid", color: "#00000040" }] }),
+    frame([], { id: "p2", x: 1500, name: "Background", fills: [{ type: "image", picture: "pic1", mode: "fill" }, { type: "solid", color: "#00000040" }] }),
     { id: "p3", loose: true, x: 3000, y: 100, w: 300, h: 100, background: "#ffffff", layers: [text("x1", "Loose on the canvas"), picture("x2", { ...at(0, 120, 100, 100) })] },
   ],
-  { width: 1400, height: 1160, styles: { colors: { accent: { name: "Accent", color: "#ff5a36" } } } },
+  { width: 1400, height: 1160, pictureOrigins: { pic1: "generated" }, styles: { colors: { accent: { name: "Accent", color: "#ff5a36" } } } },
 );
