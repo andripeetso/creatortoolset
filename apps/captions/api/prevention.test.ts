@@ -33,6 +33,7 @@ const DECODERS: Record<string, string> = {
   "api/lib/instagram/session.ts": "a Chrome window for the owner's own Instagram sign-in, on a server on their own Mac (mayUseInstagram); no video or sound",
   // AI Editor steps: placeOf puts a step that reads video or sound on a computer; the server takes it only through
   // serverMayTake (work/place.ts mayRunHere)
+  "api/mcp-tools/designs.ts": "the Designer guidance names ffprobe for the assistant to check an export; starts nothing",
   "api/editor/analyze.ts": "mayRunHere (placeOf)",
   "api/editor/audio-bus.ts": "mayRunHere (placeOf: called only by preview.ts and plan-render.ts)",
   "api/editor/critique.ts": "mayRunHere (placeOf)",
@@ -80,7 +81,7 @@ const DECODERS: Record<string, string> = {
   "api/boot.ts": "names the runtime; unverified",
 };
 /** The count at the start (local-first plan P0): it may only go down. */
-const DECODERS_AT_START = 59; // 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts); +1 audio-bus.ts helper extracted from preview.ts and plan-render.ts, +1 documentary computer task
+const DECODERS_AT_START = 60; // 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts); +1 audio-bus.ts helper extracted from preview.ts and plan-render.ts, +1 documentary computer task, +1 Designer guidance naming ffprobe (mcp-tools/designs.ts, text only)
 const DECODE = /spawn\(|spawnSync|spawnKillable|execFile\(|execFileSync|execSync|ffmpeg|ffprobe|chromium|playwright|onnx/;
 
 /** T8: every remaining deletion by age under api/, with why it stays. Library and export files have none (decision 8). */

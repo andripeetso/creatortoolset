@@ -259,7 +259,7 @@ describe("Creator Toolset as a remote MCP server", () => {
     const site = fakeSite({ "POST /api/editor": () => ({ id: "edit_tiny" }) });
     const brief = "Use my podcast interview";
     const guide = await callWith(site, "editor_guide", { brief, format: "documentary" });
-    expect(guide.value).toMatchObject({ basis: "selected", format: "documentary", first_move: expect.stringContaining("hardest claim") });
+    expect(guide.value).toMatchObject({ basis: "selected", format: "documentary", first_move: expect.stringContaining("what the material supports") });
     const args = { sources: ["v_a"], brief, mode: "agent", start: false };
     expect((await callWith(site, "editor_create", { ...args, format: "unknown" })).error).toBe(true);
     expect(site.hits).toHaveLength(0);
