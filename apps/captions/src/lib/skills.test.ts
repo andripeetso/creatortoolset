@@ -1,6 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseSkillFile, pickSkillFile } from "@contracts/skills";
-import { droppedSkillFile } from "./skills";
+import { droppedSkillFile, removeSkill, updateSkill } from "./skills";
+
+it("sends the version shown in Settings with both edits and deletes", async () => {
+  const skill = { id: "s", name: "Hooks", when: "For openings", body: "Be brief", on: true, createdAt: 1, updatedAt: 4 };
+  const request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(skill)).mockResolvedValueOnce(Response.json({ ok: true }));
+  try {
+    await updateSkill(skill, { on: false });
+    await removeSkill(skill);
+    expect(request).toHaveBeenCalledWith("/api/skills/s", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ on: false, expected: 4 }) }));
+    expect(request).toHaveBeenCalledWith("/api/skills/s?expected=4", expect.objectContaining({ method: "DELETE" }));
+  } finally {
+    request.mockRestore();
+  }
+});
 
 /** A dropped folder as the browser hands it over; `opened` gets the path of every file whose contents are asked for. */
 function folder(files: Record<string, string>, opened: string[]) {

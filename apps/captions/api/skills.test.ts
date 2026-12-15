@@ -455,6 +455,56 @@ describe("who may write a skill", () => {
   });
 });
 
+describe("personal skill versions", () => {
+  it("allows one concurrent Settings change and rejects subsequent stale edits and deletes", async () => {
+    await clear();
+    const skill = await add(HOOKS);
+    const url = "/api/skills/" + skill.id;
+    const edit = (body: string) => call(me, url, "PATCH", { expected: skill.updatedAt, body });
+    const results = await Promise.all([edit("One"), edit("Two")]);
+    expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+    const current = (await mine())[0]!;
+    expect((await call(me, url, "PATCH", { expected: skill.updatedAt, on: false })).status).toBe(409);
+    expect((await call(me, url + "?expected=" + skill.updatedAt, "DELETE")).status).toBe(409);
+    expect(await mine()).toEqual([current]);
+    expect((await call(me, url + "?expected=" + current.updatedAt, "DELETE")).status).toBe(200);
+    expect(await mine()).toEqual([]);
+  });
+
+  it("restores text from Editor without dropping the current Assistant usage line or scope", async () => {
+    await clear();
+    const skill = await add({ ...HOOKS, place: "editor.script" });
+    expect(skill.when).toBe("");
+    const url = "/api/skills/" + skill.id;
+    const { body: moved } = await call<Skill>(me, url, "PATCH", {
+      place: "assistant", when: HOOKS.when, body: "New text", projectIds: ["tiny"], expected: skill.updatedAt,
+    });
+    const result = await call(me, url + "/restore", "POST", { revision: skill.updatedAt, expected: moved.updatedAt });
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ ...HOOKS, projectIds: ["tiny"] });
+    expect(result.body.place).toBeUndefined();
+  });
+
+  it("keeps versions out of active settings and tolerates damaged preferences and history", async () => {
+    await clear();
+    const skill = await add(HOOKS);
+    const url = "/api/skills/" + skill.id;
+    const file = path.join(dataDir, "skills", "ana.json");
+    const settings = () => JSON.parse(readFileSync(file, "utf8"));
+    const old = { ...HOOKS, body: "Earlier text", updatedAt: skill.updatedAt - 1, reason: "Edited in Settings" };
+    writeFileSync(file, JSON.stringify({ ...settings(), learning: { tiny: { enabled: false }, bad: null }, history: { [skill.id]: [null, old, {}] } }));
+    expect((await call(me, url + "/history")).body).toEqual([old]);
+    expect((await call(me, url, "PATCH", { body: "Latest text", expected: skill.updatedAt })).status).toBe(200);
+    expect(settings().history).toBeUndefined();
+    expect(settings().learning.tiny.excluded).toEqual([]);
+    const log = file + ".history/" + skill.id + ".jsonl";
+    writeFileSync(log, readFileSync(log, "utf8") + "\n{");
+    expect((await call(me, url + "/history")).body).toEqual([{ ...HOOKS, reason: old.reason, updatedAt: skill.updatedAt }, old]);
+    expect((await call(me, url, "DELETE")).status).toBe(200);
+    expect(() => readFileSync(log)).toThrow(/ENOENT/);
+  });
+});
+
 describe("personal skill drafts", () => {
   const latest = async () => (await call<import("../contracts/assistant").AssistantView>(me, "/api/assistant")).body.messages.flatMap(m => m.confirms ?? []).at(-1)!;
   const reason = "Keep the opening focused.";
@@ -559,6 +609,14 @@ describe("personal skill drafts", () => {
     await set({ skill: old.id, excluded: true });
     expect((await propose(suggestion)).error).toBe(true);
     await set({ skill: old.id, excluded: false });
+    // A full reply must not consume the feedback. Free one card and retry the same suggestion.
+    for (let i = 0; i < 10; i++) {
+      const extra = { ...draft, quote: "Work on my video", name: "Extra " + i };
+      expect((await tool(chat.token, "skill_create", extra)).error).toBe(false);
+    }
+    expect((await propose(suggestion)).text).toContain("No room");
+    expect(JSON.parse((await propose()).text).feedback).toHaveLength(2);
+    await call(me, "/api/assistant/confirms/" + (await latest()).id, "POST", { yes: false });
     expect((await propose(suggestion)).text).toContain("awaiting_review");
     expect(JSON.parse((await propose()).text).feedback).toEqual([]);
     await chat.end();

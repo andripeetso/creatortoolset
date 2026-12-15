@@ -22,6 +22,11 @@ import {
  */
 export const skillsApp = new Hono<{ Variables: AuthVars }>();
 
+skillsApp.onError((error, c) => {
+  if (error instanceof SkillError) return c.json({ error: error.message }, error.status);
+  throw error;
+});
+
 /** A tool can put a draft in its own live conversation. No skill write happens on this route. */
 skillsApp.post("/drafts/:kind", async c => {
   const user = c.get("user");
@@ -36,21 +41,19 @@ skillsApp.post("/drafts/:kind", async c => {
   if (id && !project) return c.json({ error: "This workspace is unavailable." }, 409);
   const workspace = project ? { id: project.id, name: project.name } : undefined;
   const args = (await c.req.json().catch(() => null)) ?? {};
-  try {
-    const result = await prepareSkillDraft(username, workspace, kind, args, request.text);
-    if (!result.proposal) return c.json(result);
-    const { proposal, offered } = result;
-    const { draft, before } = proposal;
-    if (workspace && offered) await setSkillLearning(username, workspace.id, { offered });
-    const question = before ? `Update your personal skill “${draft.name}”?` : `Save “${draft.name}” as a personal skill?`;
+  const result = await prepareSkillDraft(username, workspace, kind, args, request.text);
+  if (!result.proposal) return c.json(result);
+  const { proposal, offered } = result;
+  const { draft, before } = proposal;
+  const question = before ? `Update your personal skill “${draft.name}”?` : `Save “${draft.name}” as a personal skill?`;
+  const show = () => {
     const shown = askConfirm(username, turn, question, { tool: `skill_${kind}`, args: { draft, revision: before?.updatedAt } },
       { yes: "Save skill", no: "Dismiss", skill: proposal });
-    if (!shown) return c.json({ error: "No room for another draft in this reply." }, 409);
-    return c.json({ status: "awaiting_review", message: "The draft is ready for the user to review. Nothing has been saved." });
-  } catch (e) {
-    if (e instanceof SkillError) return c.json({ error: e.message }, e.status);
-    throw e;
-  }
+    if (!shown) throw new SkillError("No room for another draft in this reply.", 409);
+  };
+  if (workspace && offered) await setSkillLearning(username, workspace.id, { offered, proposal, show });
+  else show();
+  return c.json({ status: "awaiting_review", message: "The draft is ready for the user to review. Nothing has been saved." });
 });
 
 /**
@@ -63,11 +66,6 @@ skillsApp.use("*", async (c, next) => {
     return c.json({ error: "Skills are added and changed by the person, in Settings → Skills." }, 403);
   return next();
 });
-
-const refusal = (e: unknown) => {
-  if (e instanceof SkillError) return e.message;
-  throw e;
-};
 
 const sharedOf = async (username: string) => sharedSkills(await listInstalled(username), await sharedSwitches(username));
 
@@ -85,13 +83,8 @@ skillsApp.put("/learning/:workspace", async c => {
   const patch = typeof b?.enabled === "boolean" ? { enabled: b.enabled }
     : typeof b?.skill === "string" && b.skill && typeof b.excluded === "boolean" ? { skill: b.skill, excluded: b.excluded } : null;
   if (!patch) return c.json({ error: "Choose a suggestion setting." }, 400);
-  try {
-    const { enabled, excluded } = await setSkillLearning(user.username, ws, patch);
-    return c.json({ enabled, excluded });
-  } catch (e) {
-    if (e instanceof SkillError) return c.json({ error: e.message }, e.status);
-    throw e;
-  }
+  const { enabled, excluded } = await setSkillLearning(user.username, ws, patch);
+  return c.json({ enabled, excluded });
 });
 
 skillsApp.get("/:id/history", async c => {
@@ -102,23 +95,14 @@ skillsApp.get("/:id/history", async c => {
 skillsApp.post("/:id/restore", async c => {
   const b = await c.req.json().catch(() => null);
   if (!Number.isSafeInteger(b?.revision) || !Number.isSafeInteger(b?.expected)) return c.json({ error: "Choose a version." }, 400);
-  try {
-    const skill = await restoreSkill(c.get("user").username, c.req.param("id"), b.revision, b.expected);
-    return skill ? c.json(skill) : c.json({ error: "Skill not found" }, 404);
-  } catch (e) {
-    if (e instanceof SkillError) return c.json({ error: e.message }, e.status);
-    throw e;
-  }
+  const skill = await restoreSkill(c.get("user").username, c.req.param("id"), b.revision, b.expected);
+  return skill ? c.json(skill) : c.json({ error: "Skill not found" }, 404);
 });
 
 skillsApp.patch("/video/:format", async (c) => {
   const format = EDIT_FORMATS.find(f => f === c.req.param("format"));
   if (!format) return c.json({ error: "Video skill not found" }, 404);
-  try {
-    return c.json(await updateVideoSkill(c.get("user").username, format, await c.req.json().catch(() => null)));
-  } catch (e) {
-    return c.json({ error: refusal(e) }, 400);
-  }
+  return c.json(await updateVideoSkill(c.get("user").username, format, await c.req.json().catch(() => null)));
 });
 
 skillsApp.delete("/video", async (c) => c.json(await resetVideoSkills(c.get("user").username)));
@@ -133,13 +117,8 @@ skillsApp.patch("/shared/:id", async (c) => {
   const b = ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
   if (typeof b.on !== "boolean") return c.json({ error: "on: true or false" }, 400);
   const username = c.get("user").username;
-  try {
-    const skill = await setSharedOn(username, c.req.param("id"), b.on, await sharedOf(username));
-    return skill ? c.json(skill) : c.json({ error: "Not found" }, 404);
-  } catch (e) {
-    if (e instanceof SkillError) return c.json({ error: e.message }, e.status);
-    throw e;
-  }
+  const skill = await setSharedOn(username, c.req.param("id"), b.on, await sharedOf(username));
+  return skill ? c.json(skill) : c.json({ error: "Not found" }, 404);
 });
 
 /** One skill's text by its name, for the assistant: only one of the person's own assistant skills on in the project the app is in. */
@@ -155,27 +134,20 @@ skillsApp.get("/read", async (c) => {
 
 skillsApp.post("/", async (c) => {
   const b = ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
-  try {
-    return c.json(await addSkill(c.get("user").username, b), 201);
-  } catch (e) {
-    return c.json({ error: refusal(e) }, 400);
-  }
+  return c.json(await addSkill(c.get("user").username, b), 201);
 });
 
 skillsApp.patch("/:id", async (c) => {
   const b = ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
-  try {
-    const skill = await updateSkill(c.get("user").username, c.req.param("id"), b);
-    return skill ? c.json(skill) : c.json({ error: "Not found" }, 404);
-  } catch (e) {
-    return c.json({ error: refusal(e) }, 400);
-  }
+  const expected = b.expected;
+  if (expected !== undefined && (typeof expected !== "number" || !Number.isSafeInteger(expected))) return c.json({ error: "Choose a version." }, 400);
+  const skill = await updateSkill(c.get("user").username, c.req.param("id"), b, expected === undefined ? undefined : { expected });
+  return skill ? c.json(skill) : c.json({ error: "Not found" }, 404);
 });
 
 skillsApp.delete("/:id", async (c) => {
-  try {
-    return (await removeSkill(c.get("user").username, c.req.param("id"))) ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404);
-  } catch (e) {
-    return c.json({ error: refusal(e) }, 400);
-  }
+  const version = c.req.query("expected");
+  const expected = version === undefined ? undefined : Number(version);
+  if (expected !== undefined && !Number.isSafeInteger(expected)) return c.json({ error: "Choose a version." }, 400);
+  return (await removeSkill(c.get("user").username, c.req.param("id"), expected)) ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404);
 });

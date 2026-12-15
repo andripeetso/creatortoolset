@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PACK_LIMITS, PACK_SLOTS, isPackSkillSlot, skillNameKey, type InstalledPack, type PackSkillSlot } from "../../contracts/packs";
 import { EDIT_FORMATS, type EditFormat } from "../../contracts/editor-policy";
@@ -18,7 +18,9 @@ import { ask, onComputer } from "../work/on-computer";
  * Community packs live on the pack's installed record (api/lib/packs.ts), and a plug-in's in the plug-in
  * (api/lib/plugin.ts pluginSkills). This file keeps the personal skills, shared switches and changes to the built-in video skills:
  *
- *   $DATA_DIR/skills/<username>.json   personal skills, switches, video settings, revisions and suggestion preferences   (0600)
+ *   $DATA_DIR/skills/<username>.json   personal skills, switches, video settings and suggestion preferences   (0600)
+ *
+ *   $DATA_DIR/skills/<username>.json.history/<id>.jsonl   previous text, read only for history or restore
  *
  * Where each place's skills go:
  * - assistant: the person's own only, a line each in the prompt and skill_read for a body (dockSkills).
@@ -56,12 +58,19 @@ const isSkill = (s: unknown): s is Skill => {
   return !!x && typeof x.id === "string" && typeof x.name === "string" && typeof x.when === "string" && typeof x.body === "string" && typeof x.on === "boolean";
 };
 
+const historyFile = (username: string, id: string) => path.join(`${fileOf(username)}.history`, `${encodeURIComponent(id)}.jsonl`);
+const isRevision = (v: Partial<SkillRevision> | null): v is SkillRevision =>
+  !!v && Number.isSafeInteger(v.updatedAt) && typeof v.reason === "string" && typeof v.name === "string" && typeof v.when === "string" && typeof v.body === "string";
+
+type Learning = SkillLearning & { offered?: number };
+
 interface State {
   skills: Skill[];
   switched: Record<string, boolean>;
   video?: VideoSettings;
+  /** Inline versions from older files and new versions to append before the next save. */
   history?: Record<string, SkillRevision[]>;
-  learning?: Record<string, SkillLearning & { offered?: number }>;
+  learning?: Record<string, Learning>;
 }
 
 async function readState(username: string): Promise<State> {
@@ -80,7 +89,19 @@ async function readState(username: string): Promise<State> {
       }
       if (Object.keys(changes).length) video[format] = changes;
     }
-    return { skills: Array.isArray(state.skills) ? state.skills.filter(isSkill) : [], switched, video, history: state.history, learning: state.learning };
+    const skills = Array.isArray(state.skills) ? state.skills.filter(isSkill) : [];
+    const history: Record<string, SkillRevision[]> = Object.create(null);
+    if (state.history) for (const { id } of skills) {
+      const versions = state.history[id];
+      if (Array.isArray(versions)) history[id] = versions.filter(isRevision);
+    }
+    const learning: Record<string, Learning> = Object.create(null);
+    for (const [id, pref] of Object.entries(state.learning ?? {})) {
+      if (!isSafeWs(id) || typeof pref?.enabled !== "boolean") continue;
+      const excluded = Array.isArray(pref.excluded) ? pref.excluded.filter(x => typeof x === "string") : [];
+      learning[id] = { enabled: pref.enabled, excluded, offered: Number.isSafeInteger(pref.offered) ? pref.offered : undefined };
+    }
+    return { skills, switched, video, history, learning };
   } catch {
     return { skills: [], switched: {} };
   }
@@ -124,9 +145,17 @@ function change<T>(username: string, fn: (state: State) => T): Promise<T> {
     const out = fn(state);
     const file = fileOf(username);
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    // Keep history off the prompt read path. A leading newline isolates an interrupted append.
+    const { history, ...active } = state;
+    for (const [id, versions] of Object.entries(history ?? {})) {
+      if (!versions.length) continue;
+      const log = historyFile(username, id);
+      await mkdir(path.dirname(log), { recursive: true, mode: 0o700 });
+      await appendFile(log, "\n" + versions.map(v => JSON.stringify(v)).join("\n"), { mode: 0o600 });
+    }
     const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
     const switched = Object.entries(state.switched).slice(-SWITCHES_KEPT);
-    await writeFile(tmp, JSON.stringify({ ...state, video: state.video && Object.keys(state.video).length ? state.video : undefined, switched: switched.length ? Object.fromEntries(switched) : undefined }), { mode: 0o600 });
+    await writeFile(tmp, JSON.stringify({ ...active, video: state.video && Object.keys(state.video).length ? state.video : undefined, switched: switched.length ? Object.fromEntries(switched) : undefined }), { mode: 0o600 });
     await rename(tmp, file);
     return out;
   };
@@ -279,7 +308,7 @@ export function addSkill(username: string, raw: { name?: unknown; when?: unknown
  * is for (`projectIds: null` = every project). At its new place it is checked as a new one is there: a line that says
  * when to use it where one is read, and no projects where a job has none.
  */
-export function updateSkill(username: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown; projectIds?: unknown; place?: unknown }, options?: { expected: number; reason: string; proposal?: SkillProposal }): Promise<Skill | null> {
+export function updateSkill(username: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown; projectIds?: unknown; place?: unknown }, options?: { expected: number; reason?: string; proposal?: SkillProposal }): Promise<Skill | null> {
   if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Settings → Skills lists."));
   return change(username, (state) => {
     const { skills } = state;
@@ -330,6 +359,9 @@ export function removeSkill(username: string, id: string, expected?: number): Pr
     if (state.history) delete state.history[id];
     for (const setting of Object.values(state.learning ?? {})) setting.excluded = setting.excluded.filter(x => x !== id);
     return true;
+  }).then(async removed => {
+    if (removed) await rm(historyFile(username, id), { force: true });
+    return removed;
   });
 }
 
@@ -337,14 +369,30 @@ const staleSkill = () => new SkillError("This skill changed. Open the latest ver
 
 export async function skillHistory(username: string, id: string) {
   const state = await readState(username);
-  return state.skills.some(s => s.id === id) ? state.history?.[id] ?? [] : null;
+  const skill = state.skills.find(s => s.id === id);
+  if (!skill) return null;
+  const log = await readFile(historyFile(username, id), "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  // A failed state rename can leave a pending version, or a duplicate after retry.
+  const versions = new Map<number, SkillRevision>();
+  for (const line of log.split("\n")) {
+    if (!line) continue;
+    let v: SkillRevision;
+    try { v = JSON.parse(line); } catch { continue; }
+    if (isRevision(v) && v.updatedAt < skill.updatedAt) versions.set(v.updatedAt, v);
+  }
+  for (const v of state.history?.[id] ?? []) versions.set(v.updatedAt, v);
+  return [...versions.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function restoreSkill(username: string, id: string, revision: number, expected: number) {
   const previous = (await skillHistory(username, id))?.find(v => v.updatedAt === revision);
   if (!previous) throw staleSkill();
   const { name, when, body } = previous;
-  return updateSkill(username, id, { name, when, body }, { expected, reason: "Restored an earlier version" });
+  // A version from a tool without a usage line keeps the current line when restored in Assistant.
+  return updateSkill(username, id, { name, when: when || undefined, body }, { expected, reason: "Restored an earlier version" });
 }
 
 /** Keep earlier versions and suggestion bookkeeping out of the normal list. */
@@ -354,18 +402,23 @@ export async function skillSettings(username: string) {
   return { skills, video: video ?? {}, switched, learning: settings };
 }
 
-export function setSkillLearning(username: string, workspace: string, patch: { enabled?: boolean; skill?: string; excluded?: boolean; offered?: number }) {
+export function setSkillLearning(username: string, workspace: string, patch:
+  | { enabled: boolean }
+  | { skill: string; excluded: boolean }
+  | { offered: number; proposal: SkillProposal; show: () => void }) {
   return change(username, state => {
     const prefs = state.learning ??= {};
     const current = prefs[workspace] ?? { enabled: false, excluded: [] };
-    if (patch.enabled !== undefined) current.enabled = patch.enabled;
-    if (patch.skill) {
+    if ("enabled" in patch) current.enabled = patch.enabled;
+    else if ("skill" in patch) {
       if (!state.skills.some(s => s.id === patch.skill && placeOf(s) === "assistant" && skillOn(s, workspace))) throw staleSkill();
       current.excluded = current.excluded.filter(id => id !== patch.skill);
       if (patch.excluded) current.excluded.push(patch.skill);
-    }
-    if (patch.offered) {
-      if (!current.enabled || (current.offered ?? 0) >= patch.offered) throw new SkillError("This feedback has already been reviewed or suggestions are off.", 409);
+    } else {
+      // Check and show under the same account lock. Failed cards leave the feedback available.
+      checkLearning(state, patch.proposal);
+      if ((current.offered ?? 0) >= patch.offered) throw new SkillError("This feedback has already been reviewed.", 409);
+      patch.show();
       current.offered = patch.offered;
     }
     prefs[workspace] = current;

@@ -153,7 +153,7 @@ const named = (name: string, tag?: string) => (
 
 function OwnRow({ skill: s, tag, onEdit, onHistory, onPublish, onChanged }: { skill: Skill; tag?: string; onEdit: () => void; onHistory: () => void; onPublish: () => void; onChanged: () => Promise<void> }) {
   const place = placeOf(s);
-  const save = (patch: Parameters<typeof updateSkill>[1]) => markSave(updateSkill(s.id, patch)).then(onChanged).catch((e) => saveFailed(msg(e)));
+  const save = (patch: Parameters<typeof updateSkill>[1]) => markSave(updateSkill(s, patch)).then(onChanged).catch((e) => saveFailed(msg(e)));
   return (
     <ListRow
       icon={<FileText />}
@@ -175,7 +175,7 @@ function OwnRow({ skill: s, tag, onEdit, onHistory, onPublish, onChanged }: { sk
                 icon: <Trash2 />,
                 destructive: true,
                 confirm: { title: `Delete "${s.name}"?` },
-                onSelect: () => removeSkill(s.id).then(onChanged),
+                onSelect: () => removeSkill(s).then(onChanged),
               },
             ]}
           />
@@ -241,7 +241,7 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
     if ("error" in checked) return setError(checked.error);
     setBusy(true);
     try {
-      if (initial) await updateSkill(initial.id, { ...checked.skill, ...(place !== placeOf(initial) ? { place } : {}) });
+      if (initial) await updateSkill(initial, { ...checked.skill, ...(place !== placeOf(initial) ? { place } : {}) });
       else if (!(await addSkill({ ...checked.skill, place })).on) toast(`Saved and turned off: ${SKILL_LIMITS.perTurn} skills are already on here`);
       onSaved();
     } catch (e) {

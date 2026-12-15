@@ -23,8 +23,8 @@ export const updateVideoSkill = (format: EditFormat, patch: VideoOverrides) => c
 export const resetVideoSkills = (format?: EditFormat) => call<VideoSettings>(format ? `/video/${format}` : "/video", "DELETE");
 export const addSkill = (draft: SkillDraft & { place: SkillPlace }) => call<Skill>("", "POST", draft);
 /** `projectIds: null` = every project. */
-export const updateSkill = (id: string, patch: Partial<SkillDraft> & { on?: boolean; projectIds?: string[] | null; place?: SkillPlace }) => call<Skill>(`/${encodeURIComponent(id)}`, "PATCH", patch);
-export const removeSkill = (id: string) => call<{ ok: true }>(`/${encodeURIComponent(id)}`, "DELETE");
+export const updateSkill = ({ id, updatedAt }: Skill, patch: Partial<SkillDraft> & { on?: boolean; projectIds?: string[] | null; place?: SkillPlace }) => call<Skill>(`/${encodeURIComponent(id)}`, "PATCH", { ...patch, expected: updatedAt });
+export const removeSkill = ({ id, updatedAt }: Skill) => call<{ ok: true }>(`/${encodeURIComponent(id)}?expected=${updatedAt}`, "DELETE");
 export const skillHistory = (id: string) => call<SkillRevision[]>(`/${encodeURIComponent(id)}/history`);
 export const restoreSkill = (id: string, revision: number, expected: number) => call<Skill>(`/${encodeURIComponent(id)}/restore`, "POST", { revision, expected });
 export const setSkillLearning = (workspace: string, patch: { enabled: boolean } | { skill: string; excluded: boolean }) =>
