@@ -45,7 +45,7 @@ type ApiOpts = {
   sendFails?: boolean;
   createFails?: boolean;
   startEmpty?: boolean;
-  waitDelete?: () => Promise<void>;
+  waitCreate?: () => Promise<void>;
   waitTurn?: () => Promise<void>;
   waitList?: () => Promise<void>;
   extraChats?: Array<{ id: string; title: string; workspace: string }>;
@@ -75,13 +75,17 @@ function setupApi(opts?: ApiOpts) {
     ? { ...chatA, id: "chat-empty", workspace: undefined as unknown as string, messages: [] }
     : chatA;
   let clearedCount = 0;
+  const saved = new Map([[chatA.id, chatA]]);
+  const empty = () => ({
+    ...chatA, id: `chat-new-${++clearedCount}`, workspace: undefined as unknown as string, messages: [],
+  });
 
   const chatsList = () =>
     [
-      ...(current.id !== "chat-a" && current.messages.length ? [{
-        id: current.id, title: "New project", at: 10, count: current.messages.length,
-        last: current.messages[0]!.text, open: true, workspace: current.workspace,
-      }] : []),
+      ...[...saved.values()].filter((c) => c.id !== "chat-a").map((c) => ({
+        id: c.id, title: "New project", at: 10, count: c.messages.length,
+        last: c.messages[0]?.text ?? "", open: c.id === current.id, workspace: c.workspace,
+      })),
       {
         id: "chat-a",
         title: "Alpha launch",
@@ -111,25 +115,26 @@ function setupApi(opts?: ApiOpts) {
     calls.push({ method, url, body });
 
     if (url === "/api/assistant" && method === "GET") return Response.json(current);
-    if (url === "/api/assistant" && method === "DELETE") {
-      if (opts?.waitDelete) await opts.waitDelete();
+    if (url === "/api/assistant" && method === "DELETE") return Response.json(current = empty());
+    if (url === "/api/assistant/chats" && method === "POST") {
+      if (opts?.waitCreate) await opts.waitCreate();
       if (opts?.createFails) return Response.json({ error: "Could not start chat" }, { status: 500 });
-      clearedCount++;
-      current = {
-        ...chatA,
-        id: `chat-new-${clearedCount}`,
-        workspace: undefined as unknown as string,
-        messages: [],
-      };
-      return Response.json(current);
+      const row = empty();
+      saved.set(row.id, row);
+      return Response.json({ id: row.id }, { status: 201 });
     }
     if (url === "/api/assistant/chats" && method === "GET") {
       const chats = chatsList();
       if (opts?.waitList) await opts.waitList();
       return Response.json({ chats });
     }
-    if (url === "/api/assistant/past/chat-a/open" && method === "POST") {
-      current = chatA;
+    if (/^\/api\/assistant\/chats\/[^/]+$/.test(url) && method === "GET") {
+      return Response.json(saved.get(url.split("/")[4]!) ?? current);
+    }
+    if (/^\/api\/assistant\/past\/[^/]+\/open$/.test(url) && method === "POST") {
+      const found = saved.get(url.split("/")[4]!);
+      if (!found || found.id === current.id) return Response.json({ error: "Chat not found" }, { status: 404 });
+      current = found;
       return Response.json(current);
     }
     if (/^\/api\/assistant\/past\/[^/]+$/.test(url) && method === "DELETE") {
@@ -168,13 +173,13 @@ function setupApi(opts?: ApiOpts) {
       if (opts?.sendFails) return Response.json({ error: "Server busy" }, { status: 500 });
       const id = url.split("/")[4]!;
       const payload = body as { text?: string; workspace?: string };
-      current = {
-        ...chatA,
-        id,
-        workspace: payload.workspace ?? "ws-a",
-        messages: [{ id: "u-new", role: "user", text: payload.text ?? "", at: 10 }],
+      const chat = {
+        ...chatA, id, workspace: payload.workspace ?? "ws-a",
+        messages: [...(saved.get(id)?.messages ?? []), { id: "u-new", role: "user", text: payload.text ?? "", at: 10 }],
       };
-      return Response.json(current);
+      saved.set(id, chat);
+      if (id === current.id) current = chat;
+      return Response.json(chat);
     }
     if (/^\/api\/assistant\/chats\/[^/]+\/seen$/.test(url) && method === "POST") return Response.json({ ok: true });
     if (url.startsWith("/api/workshop/sessions/summary")) {
@@ -415,6 +420,146 @@ describe("chat drafts in AssistantDock", () => {
     expect(document.body.textContent).toContain("Second draft idea");
   });
 
+  const box = () => document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
+  const button = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`);
+  const click = (name: string) => act(async () => button(name)!.click());
+  const type = (text: string) => act(async () => setMessage(box(), text));
+  const send = async (text: string) => { await type(text); await click("Send"); };
+  const message = () => document.querySelector('[data-chat-message="user"]')?.textContent;
+  const selected = () => document.querySelector('[data-chat-side] [aria-current="true"]')?.getAttribute("aria-label");
+  function gate() {
+    let resume!: () => void;
+    const wait = new Promise<void>((resolve) => { resume = resolve; });
+    return { wait: () => wait, release: () => act(async () => resume()) };
+  }
+
+  it("holds a queued follow-up through a refused first turn and delivers it only after a successful retry", async () => {
+    const turn = gate();
+    const opts = { startEmpty: true, sendFails: true, waitTurn: turn.wait };
+    const { calls } = await mountChatMode(opts);
+    const sent = () => calls.filter((c) => c.url.endsWith("/turn")).map((c) => (c.body as { text: string }).text);
+    await send("Do this first");
+    await type("Then do this");
+    await click("Queue");
+    expect(box().textContent).toBe("");
+    expect(sent()).toEqual(["Do this first"]);
+    await turn.release();
+    await flush();
+    expect(sent()).toEqual(["Do this first"]);
+    expect(box().textContent).toBe("Do this first");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Server busy");
+    expect(document.body.textContent).toContain("Then do this");
+    opts.sendFails = false;
+    await click("Send");
+    await flush();
+    expect(sent()).toEqual(["Do this first", "Do this first", "Then do this"]);
+    expect(localStorage.getItem(queueKey)).toBeNull();
+  });
+
+  it("restores six pictures intact and parks the unsent follow-up with its own picture", async () => {
+    const turn = gate();
+    const { calls } = await mountChatMode({ startEmpty: true, sendFails: true, waitTurn: turn.wait });
+    const six = Array.from({ length: 6 }, (_, i) => picture(`frame-${i}.png`));
+    await type("Original");
+    await act(async () => { for (const img of six) useAssistant.getState().addImage(img); });
+    await click("Send");
+    expect(calls.find((c) => c.url.endsWith("/turn"))?.body).toMatchObject({ images: six });
+    await type("Unsent");
+    const next = picture("extra.png");
+    await act(async () => useAssistant.getState().addImage(next));
+    await turn.release();
+    const { drafts, activeDraftId } = useChatDrafts.getState();
+    expect(drafts.find((d) => d.id === activeDraftId)?.draft).toMatchObject({ text: "Original", images: six });
+    expect(drafts.find((d) => d.id !== activeDraftId)?.draft).toMatchObject({ text: "Unsent", images: [next] });
+    expect(drafts).toHaveLength(2);
+  });
+
+  it("lets a second chat start independently and finish first without showing Stop or stealing focus", async () => {
+    const turn = gate();
+    let first = true;
+    const { calls } = await mountChatMode({
+      startEmpty: true, waitTurn: () => { if (!first) return Promise.resolve(); first = false; return turn.wait(); },
+    });
+    await send("One");
+    await click("New chat");
+    expect(button("Stop the reply")).toBeNull();
+    await send("Two");
+    expect(message()).toContain("Two");
+    expect(button("One")).not.toBeNull();
+    await turn.release();
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(message()).toContain("Two");
+    expect(calls.filter((c) => c.url.endsWith("/turn")).map((c) => c.url)).toEqual([
+      "/api/assistant/chats/chat-empty/turn", "/api/assistant/chats/chat-new-1/turn",
+    ]);
+    expect(calls.some((c) => c.url.endsWith("/stop"))).toBe(false);
+  });
+
+  it("keeps the send-time page and the selected chat through a background send and slow list", async () => {
+    const create = gate(), turn = gate(), list = gate();
+    let hold = false;
+    const { calls } = await mountChatMode({
+      waitCreate: create.wait, waitTurn: turn.wait, waitList: () => hold ? list.wait() : Promise.resolve(),
+    });
+    const previous = location.pathname + location.search;
+    try {
+      await click("New chat");
+      const id = useChatDrafts.getState().activeDraftId!;
+      await act(async () => useChatDrafts.getState().updateDraft(id, { workspaceId: "ws-b", pagePath: "/workshop/sessions/b" }));
+      window.history.replaceState({}, "", "/workshop/sessions/b");
+      hold = true;
+      await send("New idea");
+      await click("Alpha launch");
+      window.history.replaceState({}, "", "/workshop/sessions/a");
+      await create.release();
+      expect(calls.find((c) => c.url.endsWith("/turn"))?.body).toMatchObject({
+        workspace: "ws-b", context: { path: "/workshop/sessions/b" },
+      });
+      await click("New idea");
+      expect(message()).toContain("New idea");
+      expect(calls.some((c) => c.url.endsWith("/open"))).toBe(false);
+      await click("Alpha launch");
+      await turn.release();
+      expect(button("New idea")).not.toBeNull();
+      expect(selected()).toBe("Alpha launch");
+      await list.release();
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(message()).toContain("Launch plan");
+      expect(selected()).toBe("Alpha launch");
+      expect(button("New project")).not.toBeNull();
+      expect(button("New idea")).toBeNull();
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      window.history.replaceState({}, "", previous);
+    }
+  });
+
+  it("cancels a deferred switch when the user returns to the sending chat", async () => {
+    const turn = gate();
+    const { calls } = await mountChatMode({ startEmpty: true, waitTurn: turn.wait });
+    await send("Still here");
+    await click("Alpha launch");
+    await click("Still here");
+    expect(message()).toContain("Still here");
+    await turn.release();
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(message()).toContain("Still here");
+    expect(calls.some((c) => c.url.endsWith("/open"))).toBe(false);
+  });
+
+  it("shows a selected past chat without archiving an empty chat mid-send", async () => {
+    const turn = gate();
+    const { calls } = await mountChatMode({ startEmpty: true, waitTurn: turn.wait });
+    await send("Deliver me");
+    await click("Alpha launch");
+    expect(message()).toContain("Launch plan");
+    expect(calls.some((c) => c.url.endsWith("/open"))).toBe(false);
+    await turn.release();
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(calls.some((c) => c.url === "/api/assistant/past/chat-a/open")).toBe(true);
+    expect(message()).toContain("Launch plan");
+  });
+
   it("restores a draft's picked page across switches and remembers it on the new chat when sent", async () => {
     const { route } = await mountChatMode();
 
@@ -503,7 +648,7 @@ describe("chat drafts in AssistantDock", () => {
     const list = new Promise<void>((resolve) => { listed = resolve; });
     let slowList = false;
     const { calls } = await mountChatMode({
-      waitDelete: () => new Promise<void>((resolve) => { created = resolve; }),
+      waitCreate: () => new Promise<void>((resolve) => { created = resolve; }),
       waitTurn: () => new Promise<void>((resolve) => { accepted = resolve; }),
       waitList: () => {
         if (!stale) return new Promise<void>((resolve) => { stale = resolve; });
@@ -579,9 +724,9 @@ describe("chat drafts in AssistantDock", () => {
   });
 
   it("does not yank focus if the user switches during chat creation", async () => {
-    let releaseDelete!: () => void;
-    const waitDelete = () => new Promise<void>((r) => (releaseDelete = r));
-    await mountChatMode({ sendFails: true, waitDelete });
+    let releaseCreate!: () => void;
+    const waitCreate = () => new Promise<void>((r) => (releaseCreate = r));
+    await mountChatMode({ sendFails: true, waitCreate });
 
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
     await flush();
@@ -595,15 +740,15 @@ describe("chat drafts in AssistantDock", () => {
     expect(document.body.textContent).toContain("Sending…");
     expect(document.body.textContent).not.toContain("Launch plan");
 
-    // User switches to existing chat mid-send before DELETE /api/assistant resolves
+    // Switch while the new chat has no server id.
     await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Alpha launch"]')!.click());
     await flush();
     expect(useChatDrafts.getState().activeDraftId).toBeNull();
     expect(document.body.textContent).toContain("Launch plan");
 
-    // Release DELETE -> sendTurn fails in background -> user stays on Alpha launch with no error banner, draft is parked
+    // A background refusal parks the draft without changing the selection.
     await act(async () => {
-      releaseDelete();
+      releaseCreate();
       await new Promise((r) => setTimeout(r, 30));
     });
     expect(useChatDrafts.getState().activeDraftId).toBeNull();
@@ -629,7 +774,7 @@ describe("chat drafts in AssistantDock", () => {
     await act(async () => sendBtn.click());
     await flush();
 
-    expect(calls.some((c) => c.url === "/api/assistant" && c.method === "DELETE")).toBe(true);
+    expect(calls.some((c) => c.url === "/api/assistant/chats" && c.method === "POST")).toBe(true);
     const turnCall = calls.find((c) => /^\/api\/assistant\/chats\/chat-new-\d+\/turn$/.test(c.url));
     expect(turnCall?.body).toMatchObject({ text: "Make a reel cut", workspace: "ws-b" });
 

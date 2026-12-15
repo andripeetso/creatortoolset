@@ -108,6 +108,8 @@ export const sendAnswer = (reply: string, b: { id: string } | { gone: true } | {
 export const keySaved = (env: string) => call<AssistantView>("/saved", "POST", { env });
 export const cancelSecret = () => call<AssistantView>("/cancel", "POST");
 export const navigated = () => call<AssistantView>("/navigated", "POST");
+/** Reserve a chat without switching the open conversation in this or another window. */
+export const createChat = () => call<{ id: string }>("/chats", "POST");
 export const startOver = () => call<AssistantView>("", "DELETE");
 export const openPast = (id: string) => call<AssistantView>(`/past/${encodeURIComponent(id)}/open`, "POST");
 export const deletePast = (id: string) => call<AssistantView>(`/past/${encodeURIComponent(id)}`, "DELETE");

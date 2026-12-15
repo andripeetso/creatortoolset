@@ -22,7 +22,9 @@ import { ChatFilterButton, useChatFilter, useWorkspaceMarks, WorkspaceBadge } fr
 const TIMER_MOST = 24 * 3600_000;
 
 /** Every chat (GET /api/assistant/chats), read again whenever the server says the assistant changed. */
-export function useChats(on: boolean): [AssistantChat[] | null, () => void] {
+export function useChats(on: boolean): [AssistantChat[] | null, () => void, (chat: AssistantChat) => void] {
+  // A successful turn can precede its list update, even when another chat is open.
+  const [accepted, setAccepted] = useState<AssistantChat[]>([]);
   const [chats, setChats] = useState<AssistantChat[] | null>(null);
   const lastApplied = useRef(0);
   const nextRead = useRef(0);
@@ -59,37 +61,35 @@ export function useChats(on: boolean): [AssistantChat[] | null, () => void] {
       document.removeEventListener("visibilitychange", shown);
     };
   }, [on, next, load]);
-  return [chats, load];
+  const pending = useMemo(() => accepted.filter((row) => !chats?.some((c) => c.id === row.id && c.count)), [accepted, chats]);
+  useEffect(() => {
+    if (pending.length < accepted.length) setAccepted(pending);
+  }, [pending, accepted]);
+  const rows = useMemo(() => pending.length
+    ? [...pending, ...(chats ?? []).filter((c) => !pending.some((row) => row.id === c.id))]
+    : chats, [pending, chats]);
+  return [rows, load, (row) => setAccepted((current) => [row, ...current])];
 }
 
 type ChatRow = AssistantChat & { sending?: boolean };
 
-/** Keep the new row in Working until the server knows the message, then use the accepted
- * conversation until the list catches up. Never show an empty row and its preview together. */
-export function withFirstChat(
+/** Until acceptance, keep a local row that opens the draft, even if a list refresh
+ * already includes its server id. Selection belongs to the conversation on screen. */
+export function withFirstChats(
   listed: AssistantChat[] | null,
-  sending: { id: string; title: string; workspace?: string; at: number; open: boolean } | undefined,
-  sent: { id: string; title: string; at: number } | undefined,
-  view: AssistantView | null,
-  drafting: boolean,
+  sending: { draftId: string; item: { chat?: string; workspace?: string }; title: string; at: number }[],
+  selected?: string,
 ): ChatRow[] | null {
-  const first = sending ?? sent;
-  if (!first || listed?.some((c) => c.id === first.id && c.count)) return listed;
-  const confirmed = view?.id === first.id && view.messages.length ? view : null;
-  if (!confirmed && !sending) return listed;
-  const open = confirmed ? !drafting : sending?.open;
-  const row: ChatRow = {
-    id: first.id,
-    title: first.title,
-    at: confirmed?.messages[0]?.at ?? first.at,
-    workspace: confirmed?.workspace ?? sending?.workspace,
-    count: confirmed?.messages.length ?? 1,
-    last: confirmed?.messages.at(-1)?.text ?? "",
-    open: open || undefined,
-    working: !confirmed || confirmed.messages.some((m) => m.status === "thinking") || undefined,
-    sending: !confirmed,
-  };
-  return [row, ...(listed ?? []).filter((c) => c.id !== row.id).map((c) => open && c.open ? { ...c, open: undefined } : c)];
+  if (!listed && !sending.length) return null;
+  const previews = sending.map(({ draftId, item, title, at }): ChatRow => ({
+    id: draftId, title, at, workspace: item.workspace, count: 1, last: "",
+    open: draftId === selected || undefined, working: true, sending: true,
+  }));
+  const rows = (listed ?? []).filter((c) => !sending.some((f) => f.item.chat === c.id)).map((c) => {
+    const open = c.id === selected || undefined;
+    return c.open === open ? c : { ...c, open };
+  });
+  return [...previews, ...rows];
 }
 
 export const ago = (at: number) => {

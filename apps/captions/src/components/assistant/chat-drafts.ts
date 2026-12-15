@@ -140,8 +140,8 @@ interface ChatDraftsState extends Stored {
   updateDraft: (id: string, patch: DraftPatch) => void;
   /** Remove a draft (sent or discarded). */
   removeDraft: (id: string) => void;
-  /** Put a failed-to-send draft back into the store (`activate: false` parks it without taking focus). */
-  restoreDraft: (entry: NewChatDraft, activate?: boolean) => void;
+  /** Move the next message into the accepted chat, or park it separately if the first one failed. */
+  finishFirst: (id: string, chat?: string) => void;
   /** Update the unsent reply box for an already-started chat. */
   setReplyDraft: (chatId: string, updater: Draft | ((cur: Draft) => Draft)) => void;
   /** Clear the unsent reply box for an already-started chat. */
@@ -256,14 +256,22 @@ export const useChatDrafts = create<ChatDraftsState>((set, get) => ({
         replyDrafts: s.replyDrafts,
       }),
     ),
-  restoreDraft: (entry, activate = true) =>
-    set((s) =>
-      commit({
-        drafts: [entry, ...s.drafts.filter((d) => d.id !== entry.id && (d.id === s.activeDraftId || hasDraftContent(d)))],
-        activeDraftId: activate ? entry.id : s.activeDraftId,
-        replyDrafts: s.replyDrafts,
-      }),
-    ),
+  finishFirst: (id, chat) =>
+    set((s) => {
+      const original = s.drafts.find((d) => d.id === id);
+      if (!original) return s;
+      const replyDrafts = { ...s.replyDrafts };
+      const next = replyDrafts[id];
+      delete replyDrafts[id];
+      let drafts = s.drafts;
+      if (chat) {
+        drafts = drafts.filter((d) => d.id !== id);
+        if (next) replyDrafts[chat] = next;
+      } else if (next) {
+        drafts = [{ ...original, id: makeId(), draft: next, quote: null, updatedAt: Date.now() }, ...drafts];
+      }
+      return commit({ drafts, activeDraftId: chat && s.activeDraftId === id ? null : s.activeDraftId, replyDrafts });
+    }),
   setReplyDraft: (chatId, updater) =>
     set((s) => {
       const cur = s.replyDrafts[chatId] ?? EMPTY_DRAFT;

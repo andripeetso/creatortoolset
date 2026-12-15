@@ -49,13 +49,12 @@ describe("chat drafts", () => {
 
   it("can restore a failed draft into the sidebar without stealing focus", () => {
     const a = useChatDrafts.getState().startDraft({ workspaceId: "ws-a", draft: { ...EMPTY_DRAFT, text: "Draft A" } });
-    const snap = useChatDrafts.getState().drafts[0]!;
-    useChatDrafts.getState().removeDraft(a);
+    useChatDrafts.getState().setReplyDraft(a, { ...EMPTY_DRAFT, text: "Follow up" });
     const b = useChatDrafts.getState().startDraft({ workspaceId: "ws-b", draft: { ...EMPTY_DRAFT, text: "Draft B" } });
 
-    useChatDrafts.getState().restoreDraft(snap, false);
+    useChatDrafts.getState().finishFirst(a);
     expect(useChatDrafts.getState().activeDraftId).toBe(b);
-    expect(useChatDrafts.getState().drafts.map((d) => d.id)).toEqual([a, b]);
+    expect(useChatDrafts.getState().drafts.map((d) => d.draft.text)).toEqual(["Follow up", "Draft B", "Draft A"]);
   });
 
   it("persists non-empty drafts and reply drafts across reloads while keeping Mac file paths", async () => {
