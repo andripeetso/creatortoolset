@@ -328,4 +328,47 @@ describe("tagged refs on POST /api/assistant/turn", () => {
     expect((await p.send({ refs: [{ kind: "editingStyle", id: styleId }] })).status).toBe(400);
     expect((await p.send({ refs: [{ kind: "review", id: revId }] })).status).toBe(400);
   });
+
+  it("places inline refs and library clips at their exact words in relay prompts and rejects invalid indices", async () => {
+    const p = await person("ivy");
+    const d = libraryDb();
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, ?, 'video', ?, ?, ?, 0)")
+      .run("ast_ivy", "lib_ivy", "Morning Take", "ver_ivy", "ivy");
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, 'k', 1, 'h', 'ready', ?, 0)")
+      .run("ver_ivy", "ast_ivy", "ivy");
+
+    const text = "Edit  with  first";
+    const inline = [
+      { at: 5, kind: "refs", index: 0 },
+      { at: 11, kind: "clips", index: 0 },
+    ];
+    const r = await p.send({
+      text,
+      inline,
+      refs: [{ kind: "libraryFolder", id: "col_ivy" }],
+      clips: ["ver_ivy"],
+    });
+    expect(r.status).toBe(202);
+    const view = (await r.json()) as View;
+    expect(view.messages.at(-2)).toMatchObject({ text, inline });
+
+    const job = await p.claim();
+    expect(job.user).toContain(
+      "User: Edit [library folder: Tiny Acrobatics ivy footage, id col_ivy] with [library clip: Morning Take, version_id ver_ivy] first",
+    );
+    await p.answer(job.id, "Got it.");
+
+    // Follow-up turn keeps the inline placement in conversation history too
+    const nextRes = await p.send({ text: "And trim the ending" });
+    expect(nextRes.status).toBe(202);
+    const nextJob = await p.claim();
+    expect(nextJob.user).toContain(
+      "User: Edit [library folder: Tiny Acrobatics ivy footage, id col_ivy] with [library clip: Morning Take, version_id ver_ivy] first",
+    );
+    await p.answer(nextJob.id, "Done.");
+
+    // Out-of-range inline ref or clip index is rejected
+    expect((await p.send({ text: "Bad ", inline: [{ at: 4, kind: "refs", index: 0 }] })).status).toBe(400);
+    expect((await p.send({ text: "Bad ", inline: [{ at: 4, kind: "clips", index: 0 }] })).status).toBe(400);
+  });
 });

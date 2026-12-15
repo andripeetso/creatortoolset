@@ -1,4 +1,5 @@
 import { dropRange } from "@/lib/drop-range";
+import { refKey } from "@/lib/chat-clips";
 import { useImperativeHandle, useLayoutEffect, useRef, type ClipboardEvent, type KeyboardEvent, type Ref } from "react";
 import { inlineParts } from "@contracts/assistant";
 import { folderName, type Draft, type DraftAttachment } from "./draft";
@@ -6,7 +7,7 @@ import { FILE_CLIPBOARD, appendFile, clipboardText, fileOf, pasteFiles, type Edi
 import { attachmentKey, attachmentLimit, removeAttachment, type InsertionPoint } from "./draft-inline";
 
 export type FileInsertion = (key: string, drop?: { clientX: number; clientY: number }) => InsertionPoint | undefined;
-export type EditorHandle = { focus: (point?: InsertionPoint) => void; remove: (key: string) => boolean; commit: () => void };
+export type EditorHandle = { focus: (point?: InsertionPoint) => void; mark: (key: string) => void; remove: (key: string) => boolean; commit: () => void };
 
 /** Read the plain text and the file positions in one walk. Never count a chip's
  * label as typed words. A trailing br is the browser's empty line placeholder. */
@@ -67,18 +68,26 @@ function chip(d: Draft, m: DraftAttachment, el = document.createElement("span"))
   el.contentEditable = "false";
   el.dataset.attachment = m.key;
   el.dataset.kind = m.kind;
-  el.className = "mx-0.5 inline-flex max-w-[95%] items-center gap-1 align-[-3px] leading-4 text-sky-700 dark:text-sky-400";
   const image = m.kind === "images" ? d.images[m.index] : undefined;
-  const name = m.kind === "pending" ? m.name : m.kind === "folders" ? folderName(d.folders[m.index]!) : d[m.kind][m.index]!.name;
-  el.title = name;
-  if (image) {
+  const ref = m.kind === "refs" ? d.refs[m.index] : undefined;
+  const clip = m.kind === "clips" ? d.clips[m.index] : undefined;
+  const name = m.kind === "pending" ? m.name
+    : m.kind === "folders" ? folderName(d.folders[m.index]!)
+    : m.kind === "refs" ? (ref!.kind === "skill" ? `/${ref!.title}` : `@${ref!.title}`)
+    : m.kind === "clips" ? clip!.title
+    : d[m.kind][m.index]!.name;
+  el.className = ref || clip
+    ? "mx-0.5 inline-flex max-w-[95%] items-center gap-1 rounded bg-sky-500/10 px-1 align-[-3px] leading-4 text-sky-700 dark:text-sky-400"
+    : "mx-0.5 inline-flex max-w-[95%] items-center gap-1 align-[-3px] leading-4 text-sky-700 dark:text-sky-400";
+  el.title = ref?.detail ? `${name} · ${ref.detail}` : name;
+  if (image || clip?.thumbUrl) {
     const img = document.createElement("img");
-    img.src = `data:${image.type};base64,${image.data}`;
+    img.src = image ? `data:${image.type};base64,${image.data}` : clip!.thumbUrl!;
     img.alt = "";
     img.draggable = false;
     img.className = "size-4 shrink-0 rounded-sm object-cover";
     el.append(img);
-  } else {
+  } else if (!ref) {
     const icon = document.createElement("span");
     icon.className = m.kind === "pending" ? "size-3 animate-spin rounded-full border border-r-transparent" : "h-3.5 w-3 shrink-0 rounded-sm border border-current bg-sky-500/10";
     el.append(icon);
@@ -96,6 +105,13 @@ function chip(d: Draft, m: DraftAttachment, el = document.createElement("span"))
     el.append(bytes);
   }
   return el;
+}
+
+function duplicateError(d: Draft, item: EditorFile): string | undefined {
+  if (item.kind === "files" && item.value.id && d.files.some((f) => f.id === item.value.id)) return "That video is already attached";
+  if (item.kind === "refs" && d.refs.some((r) => refKey(r) === refKey(item.value))) return "That item is already tagged";
+  if (item.kind === "clips" && d.clips.some((c) => c.versionId === item.value.versionId)) return "That clip is already attached";
+  if (item.kind === "folders" && d.folders.includes(item.value)) return "That folder is already attached";
 }
 
 /** Let the browser own typing, selection, dictation and undo. Only paint on
@@ -136,6 +152,7 @@ export function MessageEditor({ ref, insertion, draft, setDraft, onRemoveFile, o
   };
   useImperativeHandle(ref, () => ({
     focus, commit,
+    mark: (key) => { inserting.current = key; },
     remove: (key) => {
       const root = box.current!;
       const el = [...root.querySelectorAll<HTMLElement>("[data-attachment]")].find((e) => e.dataset.attachment === key);
@@ -232,10 +249,22 @@ export function MessageEditor({ ref, insertion, draft, setDraft, onRemoveFile, o
       }
       const file = pasting.current.get(key) ?? removedFiles.current.get(key);
       if (!file) continue;
+      const fromPaste = pasting.current.has(key);
+      if (!fromPaste) {
+        const dup = duplicateError(d, file);
+        const trial = { ...d };
+        const problem = dup ?? (appendFile(trial, file, key, at), attachmentLimit(trial));
+        if (problem) {
+          removedFiles.current.delete(key);
+          element.remove();
+          onAttachmentError?.(problem);
+          continue;
+        }
+      }
       const restored = appendFile(d, file, key, at);
       removedFiles.current.delete(key);
       if (file.kind === "files" && file.value.id) discarded.current.delete(file.value.id);
-      if (pasting.current.has(key)) {
+      if (fromPaste) {
         const selection = window.getSelection();
         const atEnd = selection?.focusNode && element.contains(selection.focusNode);
         chip(d, restored, element);
@@ -249,7 +278,7 @@ export function MessageEditor({ ref, insertion, draft, setDraft, onRemoveFile, o
       marks.push(restored);
     }
     setDraft({ ...d, text: next.text, inline: marks });
-    remember(next.point ?? { at: next.text.length, preceding: marks.length });
+    remember(next.point ? { ...next.point, preceding: Math.min(next.point.preceding, marks.length) } : { at: next.text.length, preceding: marks.length });
   };
 
   const selected = () => {
@@ -293,9 +322,8 @@ export function MessageEditor({ ref, insertion, draft, setDraft, onRemoveFile, o
       if (mark && mark.kind !== "pending") trial = removeAttachment(trial, mark.kind, mark.index);
     }
     for (const { item } of clip.files) {
-      if (item.kind === "files" && item.value.id && trial.files.some((f) => f.id === item.value.id)) {
-        return onAttachmentError?.("That video is already attached");
-      }
+      const dup = duplicateError(trial, item);
+      if (dup) return onAttachmentError?.(dup);
       appendFile(trial, item, "", 0);
     }
     const problem = attachmentLimit(trial);

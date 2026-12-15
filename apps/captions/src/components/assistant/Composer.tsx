@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Clapperboard, FileText, Film, Folder, Loader2, Paperclip, Quote, X } from "lucide-react";
-import { trimMessage, type AssistantRef } from "@contracts/assistant";
+import { MAX_REFS, trimMessage, type AssistantRef } from "@contracts/assistant";
 import { ICON_BTN, MicButton, SendButton, VoiceDone, VoiceError, VoiceStatus, boxClass, useChatVoice } from "@/components/chat/MessageBox";
 import { attachScreen } from "@/lib/assistant";
-import { refKey, withClips, withRefs, type DraggedClip } from "@/lib/chat-clips";
+import { MAX_CLIPS, refKey, type DraggedClip } from "@/lib/chat-clips";
 import { canSnapshot } from "@/lib/page-context";
 import { backdropClose } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -13,7 +13,7 @@ import { MentionMenu, type MentionMenuHandle } from "./MentionMenu";
 import { parseTrigger, refIcon, refSubtitle, stripTrigger } from "./mention-data";
 import { cn } from "@/lib/utils";
 import { MessageEditor, type EditorHandle, type FileInsertion } from "./MessageEditor";
-import { removeAttachment, type AttachmentKind, type InsertionPoint } from "./draft-inline";
+import { attachmentKey, insertAt, removeAttachment, type AttachmentKind, type InsertionPoint } from "./draft-inline";
 
 /**
  * The assistant's message box: one rounded bar with the paperclip, mic and send inside, and above it what goes
@@ -104,26 +104,51 @@ export function Composer({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [menuOpen, triggerKey]);
 
-  const pickMention = (update: (d: Draft) => Draft) => {
+  const pickMention = (kind: "refs" | "clips", item: AssistantRef | DraggedClip) => {
     if (!trigger) return;
-    const next = stripTrigger(text, trigger);
-    const point = { at: next.caret, preceding: caret.preceding };
-    setDraft((d) => ({
-      ...update(d), text: next.text,
-      inline: d.inline?.map((m, i) => i < point.preceding ? m : { ...m, at: Math.max(point.at, m.at - (text.length - next.text.length)) }),
-    }));
+    const isRef = kind === "refs";
+    const match = (d: Draft) =>
+      isRef ? d.refs.findIndex((r) => refKey(r) === refKey(item as AssistantRef))
+        : d.clips.findIndex((c) => c.versionId === (item as DraggedClip).versionId);
+    const limit = isRef ? MAX_REFS : MAX_CLIPS;
+    const idxNow = match(draft);
+    const overLimit = idxNow < 0 && draft[kind].length >= limit;
+    if (overLimit) {
+      onAttachmentError?.(isRef ? `Tag up to ${MAX_REFS} items at a time` : `Add up to ${MAX_CLIPS} library clips at a time`);
+    }
+    const willInsert = !overLimit && (idxNow < 0 || !draft.inline?.some((m) => m.kind === kind && m.index === idxNow));
+    const key = attachmentKey();
+    const removed = trigger.end - trigger.start;
+    const baseText = text.slice(0, trigger.start) + text.slice(trigger.end);
+    const stripped = stripTrigger(text, trigger);
+    const strippedDelta = text.length - stripped.text.length;
+    if (willInsert) box.current?.mark(key);
+    setDraft((d) => {
+      const idx = match(d);
+      const canInsert = idx >= 0 ? !d.inline?.some((m) => m.kind === kind && m.index === idx) : d[kind].length < limit;
+      if (!canInsert) {
+        return {
+          ...d,
+          text: stripped.text,
+          inline: d.inline?.map((m, i) => i < caret.preceding ? m : { ...m, at: Math.max(stripped.caret, m.at - strippedDelta) }),
+        };
+      }
+      const baseInline = d.inline?.map((m, i) =>
+        i < caret.preceding ? m : { ...m, at: Math.max(trigger.start, m.at - removed) },
+      );
+      const nextList = idx >= 0 ? d[kind] : [...d[kind], item];
+      const index = idx >= 0 ? idx : nextList.length - 1;
+      return insertAt(
+        { ...d, [kind]: nextList, text: baseText, inline: baseInline },
+        { key, kind, index },
+        { at: trigger.start, preceding: caret.preceding },
+      );
+    });
     setDismissed(null);
+    const point = willInsert ? { at: trigger.start, preceding: caret.preceding + 1 } : { at: stripped.caret, preceding: caret.preceding };
     setCaret(point);
-    requestAnimationFrame(() => box.current?.focus(point));
-  };
-
-  const pickRef = (ref: AssistantRef) => {
-    pickMention((d) => ({ ...d, refs: withRefs(d.refs, [ref]) }));
-    onPickRef?.(ref);
-  };
-
-  const pickClip = (clip: DraggedClip) => {
-    pickMention((d) => ({ ...d, clips: withClips(d.clips, [clip]) }));
+    if (!willInsert) requestAnimationFrame(() => box.current?.focus(point));
+    if (isRef && !overLimit) onPickRef?.(item as AssistantRef);
   };
 
   // and a new quote (Cite, Ask assistant) puts you in the box to write about it
@@ -185,7 +210,7 @@ export function Composer({
       {(draft.images.length > 0 || draft.pasted.length > 0 || draft.files.length > 0 || draft.folders.length > 0 || draft.clips.length > 0 || draft.refs.length > 0) && (
         <div className="flex flex-wrap gap-2 px-1 pt-1.5">
           {/* workspace items tagged with @ or /, or Media Library folders dragged in */}
-          {draft.refs.map((r) => {
+          {draft.refs.map((r, i) => {
             const Icon = refIcon(r);
             const label = r.kind === "skill" ? `/${r.title}` : r.title;
             const key = refKey(r);
@@ -200,7 +225,7 @@ export function Composer({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setDraft((d) => ({ ...d, refs: d.refs.filter((x) => refKey(x) !== key) }))}
+                  onClick={() => remove("refs", i)}
                   className={chipX}
                   aria-label={`Remove ${r.title}`}
                 >
@@ -210,7 +235,7 @@ export function Composer({
             );
           })}
           {/* a clip dragged in from the Media Library: it goes by its id, nothing uploads */}
-          {draft.clips.map((k) => (
+          {draft.clips.map((k, i) => (
             <div key={k.versionId} className="group/chip relative motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95" title={k.title}>
               <div className="flex h-14 max-w-52 items-center gap-2 rounded-lg border bg-muted pl-1 pr-2.5 text-[11px]">
                 {k.thumbUrl ? (
@@ -225,7 +250,7 @@ export function Composer({
                   <span className="block text-muted-foreground">Media Library</span>
                 </span>
               </div>
-              <button type="button" onClick={() => setDraft((d) => ({ ...d, clips: d.clips.filter((x) => x.versionId !== k.versionId) }))} className={chipX} aria-label={`Remove ${k.title}`}>
+              <button type="button" onClick={() => remove("clips", i)} className={chipX} aria-label={`Remove ${k.title}`}>
                 <X className="size-3" />
               </button>
             </div>
@@ -326,8 +351,8 @@ export function Composer({
             workspaceId={workspaceId}
             selectedRefs={draft.refs}
             selectedClips={draft.clips}
-            onPickRef={pickRef}
-            onPickClip={pickClip}
+            onPickRef={(ref) => pickMention("refs", ref)}
+            onPickClip={(clip) => pickMention("clips", clip)}
             onClose={() => setDismissed(triggerKey)}
           />
         )}

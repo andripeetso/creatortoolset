@@ -671,3 +671,39 @@ it("leaves usage reset controls visible under a local status answer", async () =
   ]);
   expect(document.body.textContent).toContain("Cancel auto-resume");
 });
+
+it("inserts dropped Media Library folders and clips inline at the cursor position", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({ id: "r", role: "assistant", text: "Hello", at: 2, status: "done" });
+  const box = document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
+  expect(box).not.toBeNull();
+
+  act(() => {
+    box.textContent = "Edit ";
+    window.getSelection()?.collapse(box.firstChild!, 5);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  const drop = (type: string, payload: unknown) => {
+    const e = new Event("drop", { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(e, "dataTransfer", {
+      value: {
+        types: [type],
+        files: [],
+        getData: (t: string) => (t === type ? JSON.stringify(payload) : ""),
+      },
+    });
+    act(() => void box.dispatchEvent(e));
+  };
+
+  drop("application/x-ct-library-refs", [
+    { kind: "libraryFolder", id: "col_1", subId: "lib_1", title: "TeethAndSugar", detail: "Media Library" },
+  ]);
+  expect(box.querySelector('[data-kind="refs"]')?.textContent).toBe("@TeethAndSugar");
+
+  drop("application/x-ct-clip-cards", [
+    { id: "ast_1", versionId: "v_1", title: "Intro Take" },
+  ]);
+  expect(box.querySelector('[data-kind="clips"]')?.textContent).toBe("Intro Take");
+});
+

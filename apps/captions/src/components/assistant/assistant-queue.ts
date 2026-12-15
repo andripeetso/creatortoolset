@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { openStore } from "@/lib/idb";
 import type { Queued } from "./AssistantDock";
 import type { Draft } from "./draft";
+import { refKey } from "@/lib/chat-clips";
 import { attachmentLimit } from "./draft-inline";
 
 const KEY = "ct-assistant:queue";
@@ -102,5 +103,7 @@ export function fitsDraft(d: Draft, it: Queued) {
     files: [...d.files, ...(it.files ?? []), ...(it.local ?? [])],
     folders: [...new Set([...d.folders, ...(it.folders ?? [])])],
     pasted: [...d.pasted, ...(it.pasted ?? [])],
+    clips: [...new Set([...d.clips, ...(it.clips ?? [])].map((c) => c.versionId))],
+    refs: [...new Set([...d.refs, ...(it.refs ?? [])].map(refKey))],
   });
 }

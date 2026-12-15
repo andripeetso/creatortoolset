@@ -913,8 +913,6 @@ export function AssistantDock() {
         ...(it.files ?? []).map((f) => ({ key: f.id, name: f.name, size: 0, pct: 100, id: f.id, done: true })),
         ...(it.local ?? []).map((p) => ({ key: p, name: folderName(p), size: 0, pct: 100, done: true, path: p })),
       ],
-      clips: withClips(cur.clips, it.clips ?? []),
-      refs: withRefs(cur.refs, it.refs ?? []),
     };
   };
   const startFirst = async (snap: NewChatDraft, it: Queued) => {
@@ -1301,7 +1299,10 @@ export function AssistantDock() {
       const switched = cur?.workspaceId !== id;
       store.updateDraft(store.activeDraftId, {
         workspaceId: id,
-        ...(switched ? { pagePath: keptPageForSwitch(), draft: (d) => ({ ...d, refs: [], clips: [] }) } : {}),
+        ...(switched ? {
+          pagePath: keptPageForSwitch(),
+          draft: (d) => ({ ...d, refs: [], clips: [], inline: d.inline?.filter((m) => m.kind !== "refs" && m.kind !== "clips") }),
+        } : {}),
       });
     }
     if (id !== useWorkspace.getState().currentProjectId) void useWorkspace.getState().select(id);
@@ -1415,19 +1416,29 @@ export function AssistantDock() {
       onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropping(false)}
       onDrop={(e) => {
         setDropping(false);
+        const dropInline = <K extends "clips" | "refs">(kind: K, nextOf: (cur: Draft[K]) => Draft[K]) => {
+          e.preventDefault();
+          const key = attachmentKey();
+          const point = insertion.current?.(key, e);
+          setDraft((cur) => {
+            const next = nextOf(cur[kind]);
+            const added = next.length - cur[kind].length;
+            if (!added) return cur;
+            const inline = [...(cur.inline ?? [])];
+            const { at, preceding } = point ?? { at: cur.text.length, preceding: inline.length };
+            inline.splice(preceding, 0, ...Array.from({ length: added }, (_, i) => ({
+              key: i === added - 1 ? key : attachmentKey(),
+              kind,
+              index: cur[kind].length + i,
+              at,
+            })));
+            return { ...cur, [kind]: next, inline };
+          });
+        };
         const clips = chatting ? readClips(e.dataTransfer) : [];
-        if (clips.length) {
-          // by their ids: the clips stay in the library, nothing uploads
-          e.preventDefault();
-          setDraft((cur) => ({ ...cur, clips: withClips(cur.clips, clips) }));
-          return;
-        }
+        if (clips.length) return dropInline("clips", (cur) => withClips(cur, clips));
         const refs = chatting ? readRefs(e.dataTransfer) : [];
-        if (refs.length) {
-          e.preventDefault();
-          setDraft((cur) => ({ ...cur, refs: withRefs(cur.refs, refs) }));
-          return;
-        }
+        if (refs.length) return dropInline("refs", (cur) => withRefs(cur, refs));
         if (!chatting || !e.dataTransfer.files.length) return;
         e.preventDefault();
         void addFiles(Array.from(e.dataTransfer.files), e);
@@ -1829,13 +1840,43 @@ const pictureSource = (image: { id: string; src?: string }) => image.src ?? `/ap
 
 function SentAttachment({ message, mark }: { message: AssistantMessage; mark: InlineAttachment }) {
   const { kind, index } = mark;
-  const file = message[kind]?.[index];
-  if (!file) return null;
-  const name = typeof file === "string" ? folderName(file) : file.name;
-  const image = kind === "images" && message.images?.[index];
-  const Icon = kind === "folders" ? Folder : kind === "pasted" ? FileText : Film;
+  let name = "";
+  let detail: string | undefined;
+  let Icon = Film;
+  let image: NonNullable<AssistantMessage["images"]>[number] | undefined;
+  if (kind === "refs") {
+    const ref = message.refs?.[index];
+    if (!ref) return null;
+    name = ref.kind === "skill" ? `/${ref.title}` : `@${ref.title}`;
+    detail = ref.detail;
+    Icon = refIcon(ref);
+  } else if (kind === "clips") {
+    const clip = message.clips?.[index];
+    if (!clip) return null;
+    name = clip.title;
+    Icon = Clapperboard;
+  } else if (kind === "images") {
+    image = message.images?.[index];
+    if (!image) return null;
+    name = image.name;
+  } else if (kind === "files") {
+    const file = message.files?.[index];
+    if (!file) return null;
+    name = file.name;
+  } else if (kind === "folders" || kind === "localFiles") {
+    const path = message[kind]?.[index];
+    if (!path) return null;
+    name = folderName(path);
+    Icon = kind === "folders" ? Folder : Film;
+  } else {
+    const pasted = message.pasted?.[index];
+    if (!pasted) return null;
+    name = pasted;
+    Icon = FileText;
+  }
+  const title = detail ? `${name} · ${detail}` : name;
   return (
-    <span className="mx-0.5 inline-flex max-w-[95%] items-center gap-1 rounded bg-white/15 px-1 align-[-3px] text-[13px] leading-5" title={name}>
+    <span className="mx-0.5 inline-flex max-w-[95%] items-center gap-1 rounded bg-white/15 px-1 align-[-3px] text-[13px] leading-5" title={title}>
       {image ? <ChatPicture src={pictureSource(image)} name={name} className="size-4 rounded-sm" />
         : <Icon className="size-3.5 shrink-0" aria-hidden />}
       <span className="truncate">{shortName(name)}</span>

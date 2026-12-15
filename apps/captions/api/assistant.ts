@@ -705,14 +705,14 @@ function parseTurn(raw: unknown): TurnInput {
   if (b.localFiles !== undefined && (!Array.isArray(b.localFiles) || b.localFiles.length > MAX_FILES || b.localFiles.some((x) => typeof x !== "string" || !x.startsWith("/") || x.length > 1000 || /[\n\r\0]/.test(x))))
     throw new Error(`Send up to ${MAX_FILES} videos at a time.`);
   const local = (b.localFiles ?? []) as string[];
-  const { text, inline } = trimMessage(words, placements(b.inline, words, {
-    images: images.length, pasted: pasted.length, files: new Set(fileIds).size, localFiles: local.length, folders: paths.length,
-  }));
-  if (text.length > MAX_TEXT) throw new Error(`Keep the message under ${MAX_TEXT} characters.`);
   if (b.clips !== undefined && (!Array.isArray(b.clips) || b.clips.length > MAX_CLIPS || b.clips.some((x) => typeof x !== "string" || !x || x.length > 100)))
     throw new Error(`Add up to ${MAX_CLIPS} library clips at a time.`);
   const clipIds = [...new Set((b.clips ?? []) as string[])];
   const refInputs = parseRefs(b.refs);
+  const { text, inline } = trimMessage(words, placements(b.inline, words, {
+    images: images.length, pasted: pasted.length, files: new Set(fileIds).size, localFiles: local.length, folders: paths.length, clips: clipIds.length, refs: refInputs.length,
+  }));
+  if (text.length > MAX_TEXT) throw new Error(`Keep the message under ${MAX_TEXT} characters.`);
   if (b.resumeOf !== undefined && (typeof b.resumeOf !== "string" || !b.resumeOf || b.again || text !== "Resume" || images.length || pasted.length || fileIds.length || uploadIds.length || paths.length || local.length || clipIds.length || refInputs.length))
     throw new Error("Choose the interrupted reply to resume.");
   if (b.again !== true && !text && !images.length && !pasted.length && !fileIds.length && !uploadIds.length && !paths.length && !local.length && !clipIds.length && !refInputs.length) throw new Error("Write a message, or add a picture or pasted text.");
@@ -2323,6 +2323,14 @@ function promptWords(username: string, m: AssistantMessage, folder: boolean, new
       case "files": return `[File: ${m.files?.[index]?.name}, file id ${m.files?.[index]?.id}]`;
       case "localFiles": return `[File: ${JSON.stringify(m.localFiles?.[index])}]`;
       case "folders": return `[Folder: ${JSON.stringify(m.folders?.[index])}]`;
+      case "clips": {
+        const k = m.clips?.[index];
+        return k ? `[library clip: ${k.title}, version_id ${k.versionId}]` : "";
+      }
+      case "refs": {
+        const r = m.refs?.[index];
+        return r ? refMarks([r])[0]! : "";
+      }
     }
   }).join("");
 }

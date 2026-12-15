@@ -21,6 +21,8 @@ export function appendFile(d: Draft, item: EditorFile, key: string, at: number):
     case "pasted": d.pasted = [...d.pasted, item.value]; break;
     case "folders": d.folders = [...d.folders, item.value]; break;
     case "files": d.files = [...d.files, item.value]; break;
+    case "clips": d.clips = [...d.clips, item.value]; break;
+    case "refs": d.refs = [...d.refs, item.value]; break;
   }
   return { kind, index, key, at };
 }
@@ -28,8 +30,12 @@ export function appendFile(d: Draft, item: EditorFile, key: string, at: number):
 export function clipboardText(selection: FileSelection) {
   return inlineParts(selection.text, selection.files).map((part) => {
     if (typeof part === "string") return part;
-    const value = part.item.value;
-    return `[${typeof value === "string" ? folderName(value) : value.name}]`;
+    const { kind, value } = part.item;
+    const label = kind === "folders" ? folderName(value)
+      : kind === "refs" ? (value.kind === "skill" ? `/${value.title}` : `@${value.title}`)
+      : kind === "clips" ? value.title
+      : value.name;
+    return `[${label}]`;
   }).join("");
 }
 

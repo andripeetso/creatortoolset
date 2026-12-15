@@ -47,7 +47,7 @@ export type AssistantReceipt = { id: string; device: string; outcome: "done" | "
  * Consecutive attachments at one offset keep their order in the array. */
 export type InlineAttachment = {
   at: number;
-  kind: "images" | "pasted" | "files" | "localFiles" | "folders";
+  kind: "images" | "pasted" | "files" | "localFiles" | "folders" | "refs" | "clips";
   index: number;
 };
 

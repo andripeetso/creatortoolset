@@ -2,6 +2,7 @@
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_REFS } from "@contracts/assistant";
 import { useAuth } from "@/lib/auth";
 import { Composer } from "./Composer";
 import { EMPTY_DRAFT, type Draft } from "./draft";
@@ -144,14 +145,20 @@ describe("Composer @ and / MentionMenu", () => {
     });
   }
 
-  function mountBox(onSend = vi.fn()) {
+  function mountBox(opts?: {
+    onSend?: (draft: Draft) => void;
+    onPickRef?: (ref: { kind: string; id: string; subId?: string; title: string; detail?: string }) => void;
+    onAttachmentError?: (message: string) => void;
+    initialDraft?: Draft;
+  }) {
+    const onSend = opts?.onSend ?? vi.fn<(draft: Draft) => void>();
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
     const noop = () => {};
-    let latestDraft: Draft = EMPTY_DRAFT;
+    let latestDraft: Draft = opts?.initialDraft ?? EMPTY_DRAFT;
     function Box() {
-      const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
+      const [draft, setDraft] = useState<Draft>(opts?.initialDraft ?? EMPTY_DRAFT);
       latestDraft = draft;
       return (
         <Composer
@@ -161,6 +168,8 @@ describe("Composer @ and / MentionMenu", () => {
           onStop={noop}
           onFiles={noop}
           onPaste={() => false}
+          onPickRef={opts?.onPickRef}
+          onAttachmentError={opts?.onAttachmentError}
           quote={null}
           onDropQuote={noop}
           waiting={false}
@@ -388,5 +397,108 @@ describe("Composer @ and / MentionMenu", () => {
       textarea.dispatchEvent(drillAlt2);
     });
     expect(drillAlt2.defaultPrevented).toBe(false);
+  });
+
+  it("keeps picked @ refs, / skills, and library clips inline at the cursor position and syncs removal", async () => {
+    const { textarea, getDraft } = mountBox();
+
+    // Tag mid-sentence: place caret right after "@win" in "Edit @win now"
+    act(() => {
+      textarea.textContent = "Edit @win now";
+      window.getSelection()?.collapse(textarea.firstChild!, 9);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const folderOpt = Array.from(host!.querySelectorAll('[role="option"]')).find((el) => el.textContent?.includes("WinterPromo"))!;
+    act(() => (folderOpt as HTMLElement).click());
+
+    expect(getDraft().text).toBe("Edit  now");
+    expect(getDraft().refs).toEqual([{ kind: "libraryFolder", id: "col_winter", subId: "lib_1", title: "WinterPromo", detail: "Media Library" }]);
+    expect(getDraft().inline).toMatchObject([{ kind: "refs", index: 0, at: 5 }]);
+    expect(textarea.querySelector('[data-kind="refs"]')?.textContent).toBe("@WinterPromo");
+
+    // Removing the top chip also removes the inline chip
+    act(() => host!.querySelector<HTMLButtonElement>('button[aria-label="Remove WinterPromo"]')!.click());
+    expect(getDraft().refs).toEqual([]);
+    expect(getDraft().inline).toEqual([]);
+    expect(textarea.querySelector('[data-kind="refs"]')).toBeNull();
+
+    // Picking a library clip keeps it inline too
+    typeIn(textarea, "Cut @");
+    await flush();
+    act(() => host!.querySelector<HTMLButtonElement>('button[aria-label="Open A-roll"]')!.click());
+    await flush();
+    const clipOpt = Array.from(host!.querySelectorAll('[role="option"]')).find((el) => el.textContent?.includes("Tiny Acrobatics Intro"))!;
+    act(() => (clipOpt as HTMLElement).click());
+    expect(getDraft().text).toBe("Cut ");
+    expect(getDraft().clips).toMatchObject([{ versionId: "v_1", title: "Tiny Acrobatics Intro" }]);
+    expect(getDraft().inline).toMatchObject([{ kind: "clips", index: 0, at: 4 }]);
+    expect(textarea.querySelector('[data-kind="clips"]')?.textContent).toBe("Tiny Acrobatics Intro");
+  });
+
+  it("blocks duplicate refs when browser undo restores a deleted chip after re-tagging", async () => {
+    const onAttachmentError = vi.fn();
+    const { textarea, getDraft } = mountBox({ onAttachmentError });
+
+    typeIn(textarea, "@win");
+    await flush();
+    const pickWinter = () => {
+      const opt = Array.from(host!.querySelectorAll('[role="option"]')).find((el) => el.textContent?.includes("WinterPromo"))!;
+      act(() => (opt as HTMLElement).click());
+    };
+    pickWinter();
+    const originalChip = textarea.querySelector<HTMLElement>('[data-kind="refs"]')!;
+    const oldKey = originalChip.dataset.attachment!;
+    expect(getDraft().refs).toHaveLength(1);
+
+    // Delete the inline chip in the editor (browser Backspace), then re-tag the same item
+    act(() => {
+      originalChip.remove();
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(getDraft().refs).toEqual([]);
+
+    typeIn(textarea, "@win");
+    await flush();
+    pickWinter();
+    expect(getDraft().refs).toHaveLength(1);
+
+    // Simulate Cmd+Z restoring the old removed chip node with its original key
+    const restored = document.createElement("span");
+    restored.dataset.attachment = oldKey;
+    act(() => {
+      textarea.append(restored);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    expect(getDraft().refs).toHaveLength(1);
+    expect(getDraft().inline).toHaveLength(1);
+    expect(textarea.querySelectorAll("[data-attachment]")).toHaveLength(1);
+    expect(onAttachmentError).toHaveBeenCalledWith("That item is already tagged");
+  });
+
+  it("blocks picking another ref at MAX_REFS and skips onPickRef", async () => {
+    const onPickRef = vi.fn();
+    const onAttachmentError = vi.fn();
+    const fullRefs = Array.from({ length: MAX_REFS }, (_, i) => ({
+      kind: "skill" as const,
+      id: `sk_existing_${i}`,
+      title: `skill-${i}`,
+    }));
+    const { textarea, getDraft } = mountBox({
+      onPickRef,
+      onAttachmentError,
+      initialDraft: { ...EMPTY_DRAFT, refs: fullRefs },
+    });
+
+    typeIn(textarea, "Try @win");
+    await flush();
+    const opt = Array.from(host!.querySelectorAll('[role="option"]')).find((el) => el.textContent?.includes("WinterPromo"))!;
+    act(() => (opt as HTMLElement).click());
+
+    expect(getDraft().refs).toHaveLength(MAX_REFS);
+    expect(onPickRef).not.toHaveBeenCalled();
+    expect(onAttachmentError).toHaveBeenCalledWith(`Tag up to ${MAX_REFS} items at a time`);
   });
 });

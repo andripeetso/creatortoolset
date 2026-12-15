@@ -40,3 +40,50 @@ it("doesn't redirect an inline reference after a preview is removed or a picture
   expect(sentInline(next)).toEqual([{ at: 0, kind: "images", index: 0 }]);
   expect(storedInline(next, false)).toEqual([]);
 });
+
+it("keeps inline refs and clips aligned through send, storage, removal, and deduplicated restore", () => {
+  const folder = { kind: "libraryFolder" as const, id: "col_1", subId: "lib_1", title: "TeethAndSugar", detail: "Media Library" };
+  const skill = { kind: "skill" as const, id: "sk_1", title: "hook-doctor", detail: "Skill" };
+  const clip = { id: "ast_1", versionId: "v_1", title: "Intro Take" };
+  const draft: Draft = {
+    ...EMPTY_DRAFT,
+    text: "Edit  with  and ",
+    refs: [folder, skill],
+    clips: [clip],
+    inline: [
+      { key: "r0", kind: "refs", index: 0, at: 5 },
+      { key: "r1", kind: "refs", index: 1, at: 11 },
+      { key: "c0", kind: "clips", index: 0, at: 16 },
+    ],
+  };
+  const inline = sentInline(draft);
+  expect(inline).toEqual([
+    { at: 5, kind: "refs", index: 0 },
+    { at: 11, kind: "refs", index: 1 },
+    { at: 16, kind: "clips", index: 0 },
+  ]);
+  expect(storedInline(draft, false)).toEqual(draft.inline);
+
+  // Restoring onto a draft that already has `folder` deduplicates refs and reindexes `skill`
+  const cur: Draft = {
+    ...EMPTY_DRAFT,
+    text: "First ",
+    refs: [folder],
+    inline: [{ key: "cur0", kind: "refs", index: 0, at: 6 }],
+  };
+  const restored = restoredInline(cur, { inline, refs: [folder, skill], clips: [clip] }, "First \n\n");
+  expect(restored.refs).toEqual([folder, skill]);
+  expect(restored.clips).toEqual([clip]);
+  expect(restored.inline).toMatchObject([
+    { kind: "refs", index: 0, at: 6 },
+    { kind: "refs", index: 1, at: 19 },
+    { kind: "clips", index: 0, at: 24 },
+  ]);
+
+  const trimmed = removeAttachment(draft, "refs", 0);
+  expect(trimmed.refs).toEqual([skill]);
+  expect(sentInline(trimmed)).toEqual([
+    { at: 11, kind: "refs", index: 0 },
+    { at: 16, kind: "clips", index: 0 },
+  ]);
+});

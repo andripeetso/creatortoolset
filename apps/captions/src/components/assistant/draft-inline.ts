@@ -1,4 +1,5 @@
-import type { InlineAttachment } from "@contracts/assistant";
+import { MAX_REFS, type AssistantRef, type InlineAttachment } from "@contracts/assistant";
+import { MAX_CLIPS, refKey, withClips, withRefs, type DraggedClip } from "@/lib/chat-clips";
 import { MAX_FILES, MAX_FOLDERS, MAX_PASTED, MAX_PASTES, MAX_PICTURES, type Draft, type DraftAttachment, type DraftItem } from "./draft";
 
 export const attachmentKey = () => crypto.randomUUID?.() ?? Math.random().toString(36).slice(2);
@@ -6,12 +7,14 @@ export type AttachmentKind = Exclude<DraftAttachment["kind"], "pending">;
 export type InsertionPoint = { at: number; preceding: number };
 
 /** A clipboard paste and a queued message must both fit in full. */
-export function attachmentLimit(d: { images: unknown[]; files: unknown[]; folders: string[]; pasted: Draft["pasted"] }): string | undefined {
+export function attachmentLimit(d: { images: unknown[]; files: unknown[]; folders: string[]; pasted: Draft["pasted"]; clips?: unknown[]; refs?: unknown[] }): string | undefined {
   if (d.images.length > MAX_PICTURES) return `Send up to ${MAX_PICTURES} pictures at a time`;
   if (d.files.length > MAX_FILES) return `Send up to ${MAX_FILES} videos at a time`;
   if (d.folders.length > MAX_FOLDERS) return `Send up to ${MAX_FOLDERS} folders at a time`;
   if (d.pasted.length > MAX_PASTES) return `Send up to ${MAX_PASTES} text files at a time`;
   if (d.pasted.reduce((n, p) => n + p.text.length, 0) > MAX_PASTED) return "The pasted text is too long";
+  if ((d.clips?.length ?? 0) > MAX_CLIPS) return `Add up to ${MAX_CLIPS} library clips at a time`;
+  if ((d.refs?.length ?? 0) > MAX_REFS) return `Tag up to ${MAX_REFS} items at a time`;
 }
 
 /** The cursor has both a text offset and a position among adjacent files. */
@@ -58,16 +61,25 @@ export function sentInline(d: Pick<Draft, "inline" | "files">): InlineAttachment
 }
 
 /** Edit or retry a queued message, possibly after more has been typed in this chat. */
-export function restoredInline(d: Draft, it: { inline?: InlineAttachment[]; folders?: string[]; files?: unknown[]; images?: unknown[] }, prefix: string) {
+export function restoredInline(
+  d: Draft,
+  it: { inline?: InlineAttachment[]; folders?: string[]; files?: unknown[]; images?: unknown[]; clips?: DraggedClip[]; refs?: AssistantRef[] },
+  prefix: string,
+) {
   const inline = [...(d.inline ?? [])];
   const folders = [...new Set([...d.folders, ...(it.folders ?? [])])];
+  const clips = withClips(d.clips, it.clips ?? []);
+  const refs = withRefs(d.refs, it.refs ?? []);
   for (const mark of it.inline ?? []) {
     const kind = mark.kind === "localFiles" ? "files" : mark.kind;
     const index = kind === "folders" ? folders.indexOf(it.folders![mark.index]!)
+      : kind === "clips" ? clips.findIndex((c) => c.versionId === it.clips?.[mark.index]?.versionId)
+      : kind === "refs" ? refs.findIndex((r) => !!it.refs?.[mark.index] && refKey(r) === refKey(it.refs[mark.index]!))
       : d[kind].length + mark.index + (mark.kind === "localFiles" ? (it.files?.length ?? 0) : 0);
+    if (index < 0) continue;
     if (kind === "images" && mark.index >= (it.images?.length ?? 0)) continue;
-    if (kind === "folders" && inline.some((m) => m.kind === kind && m.index === index)) continue;
+    if ((kind === "folders" || kind === "clips" || kind === "refs") && inline.some((m) => m.kind === kind && m.index === index)) continue;
     inline.push({ key: attachmentKey(), kind, index, at: prefix.length + mark.at });
   }
-  return { inline, folders };
+  return { inline, folders, clips, refs };
 }
