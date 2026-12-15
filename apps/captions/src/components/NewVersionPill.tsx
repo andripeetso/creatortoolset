@@ -107,6 +107,7 @@ export function UpdateButton() {
   if (!mac && !ready) return null;
   return (
     <button
+      key={mac ? (mac.waiting ? "waiting" : "restart") : "reload"}
       type="button"
       disabled={mac?.waiting}
       onClick={mac ? restartMac : () => location.reload()}

@@ -334,7 +334,9 @@ html[data-chat-mode="full"] main { display: none; }
    bottom, the bar's fade) stands in the page's part of the window, not over or under the chats. Not what a page places
    from the right (a drawer). */
 html[data-chat-mode] main .fixed:is(.inset-0, .inset-x-0):not([class*="left-auto"]) { left: var(--chat-w); }
-html[data-chat-mode] nav[aria-label="Updates"] { left: calc(var(--chat-w) + 0.5rem); }
+/* Leave room for the bottom-left Update pill while it is shown, so it never covers the chat footer or composer buttons. */
+html[data-chat-mode]:has(nav[aria-label="Updates"] > *) [data-chat-side] > footer,
+html[data-chat-mode]:not([data-chat-list]):has(nav[aria-label="Updates"] > *) [data-chat-panel] > div.flex-1 { padding-bottom: 2.75rem; }
 /* A chat's row in the list (ChatList.tsx): its time and its buttons share one place at the row's end. The buttons take
    it while the pointer is on the row, a key has the focus in it, or a menu of the row is open; the place is as wide as
    the one on show, so only the chat's name gets shorter and nothing ever lies over it. Not on a click's own focus: a

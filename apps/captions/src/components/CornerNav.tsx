@@ -7,8 +7,9 @@ export function CornerNav() {
   if (!shown) return null;
   return (
     <nav
+      data-over-editor
       aria-label="Updates"
-      className="fixed bottom-2 left-2 z-40 flex items-center gap-2"
+      className="fixed bottom-2 left-2 z-[46] flex items-center gap-2"
     >
       <UpdateButton />
     </nav>
