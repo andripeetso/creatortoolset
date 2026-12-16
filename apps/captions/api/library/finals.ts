@@ -325,6 +325,24 @@ export async function linkFinalsPiece(pieceId: string, sessionId: string, docId:
   return true;
 }
 
+/** A carousel piece is one post: its items are slides under one post description (Finals' own rule when no kind is set). */
+export const isCarousel = (kind: string | null, items: Array<{ kind: string | null }>) =>
+  kind ? kind === "carousel" : items.length > 1 && items.every((it) => it.kind === "image");
+
+/** Whether this Finals item is a slide of a carousel piece. */
+export function inCarousel(itemId: string): boolean {
+  const rows = libraryDb()
+    .prepare(
+      `SELECT p.kind, a.kind AS item FROM piece_items i0 JOIN pieces p ON p.id = i0.piece_id
+         JOIN piece_items i ON i.piece_id = p.id
+         LEFT JOIN delivery_versions v ON v.id = i.version_id
+         LEFT JOIN delivery_items a ON a.id = v.asset_id
+       WHERE i0.id = ? AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL)`,
+    )
+    .all(itemId) as { kind: string | null; item: string | null }[];
+  return rows.length > 0 && isCarousel(rows[0]!.kind, rows.map((r) => ({ kind: r.item })));
+}
+
 /** The versions of the live Finals pieces linked to a session, for one of its pieces (docId, or the main one when a piece
  *  has none). The key is the piece item's id; the label names the piece and the version. */
 export function finalsLinkedTo(sessionId: string, docId: string, mainDocId: string | undefined): Array<{ key: string; label: string; facts: string }> {
@@ -343,8 +361,7 @@ export function finalsLinkedTo(sessionId: string, docId: string, mainDocId: stri
          WHERE i.piece_id = ? AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL) ORDER BY i.position, i.id`,
       )
       .all(p.id) as { id: string; label: string | null; title: string | null; kind: string | null; n: number | null }[];
-    // a carousel's items are its slides, one post under the piece's main description (Finals' rule when no kind is set)
-    if (p.kind ? p.kind === "carousel" : items.length > 1 && items.every((it) => it.kind === "image")) continue;
+    if (isCarousel(p.kind, items)) continue; // slides of one post, under the piece's main description
     // the mechanical facts the writer is given: file name, kind, which version (no content of the file)
     for (const it of items)
       out.push({
