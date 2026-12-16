@@ -844,20 +844,29 @@ export const linkedOnInstagram = (items: Pick<PieceItem, "postings">[]) => items
 export const postHints = (libraryId: string, pieceId: string, text: string) =>
   send<{ posts: PostHint[] }>(`${pieceUrl(libraryId, pieceId)}/post-hints?text=${encodeURIComponent(text.slice(0, 600))}`, "GET").then((x) => x.posts);
 
-/** addPosting with Undo: the notice `what` takes the new posting out again and hands `back` the piece, or `failed` the error. */
+/** Where a posting goes when the piece is posted as one (from the Finals list, or a carousel): its winner, else its first version. */
+export const postItem = (piece: Pick<Piece, "items">) => piece.items.find((i) => i.winner) ?? piece.items[0]!;
+
+/** The text a version is posted with: its own description, else the linked Content Workshop piece's text for it, else that piece's main one. */
+export const postTextOf = (item: Pick<PieceItem, "id" | "postDescription">, linked?: WorkshopFinal | null) =>
+  (item.postDescription?.trim() ? item.postDescription : linked?.versions[item.id]?.text) || linked?.description || "";
+
+/**
+ * addPosting with Undo: the notice `what` takes the posting it added out again and hands `back` the piece, or `failed`
+ * the error. No notice when it added none: a link that filled the item's row with no link, or one that was there already.
+ */
 export async function addPostingUndoable(
   libraryId: string,
   pieceId: string,
-  itemId: string,
+  item: Pick<PieceItem, "id" | "postings">,
   input: { platform: string; url?: string },
   what: string,
   back: (piece: Piece) => void,
   failed: (e: unknown) => void,
 ): Promise<Piece> {
-  const next = await addPosting(libraryId, pieceId, itemId, input);
-  // the new posting is the item's highest id
-  const added = Math.max(0, ...(next.items.find((i) => i.id === itemId)?.postings.map((x) => x.id) ?? []));
-  if (added) undoable(what, () => removePosting(libraryId, pieceId, itemId, added).then(back, failed));
+  const next = await addPosting(libraryId, pieceId, item.id, input);
+  const added = next.items.find((i) => i.id === item.id)?.postings.find((x) => !item.postings.some((p) => p.id === x.id));
+  if (added) undoable(what, () => removePosting(libraryId, pieceId, item.id, added.id).then(back, failed));
   return next;
 }
 

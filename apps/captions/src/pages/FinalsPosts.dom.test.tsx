@@ -16,7 +16,7 @@ const hints: PostHint[] = [
 ];
 const answer = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 
-function Shown({ first }: { first: Piece }) {
+function Shown({ first, locked = false }: { first: Piece; locked?: boolean }) {
   const [piece, setPiece] = useState(first);
   return (
     <PostsCard
@@ -25,7 +25,8 @@ function Shown({ first }: { first: Piece }) {
       item={piece.items[0]!}
       items={piece.items}
       text="Hanging upside down"
-      locked={false}
+      locked={locked}
+      readOnly={false}
       change={(call) => void call().then(setPiece)}
       onPiece={setPiece}
       onError={() => {}}
@@ -72,6 +73,11 @@ describe("PostsCard", () => {
     await act(async () => root.render(<Shown first={pieceOf(item("i1", [posting(null)]))} />));
     expect(host.textContent).toContain("No link yet");
     expect(host.textContent).toContain("Naps and mood");
+    // while a change runs the posts stay, their buttons wait, and nothing is read again
+    await act(async () => root.render(<Shown first={pieceOf(item("i1", [posting(null)]))} locked />));
+    expect(host.textContent).toContain("Naps and mood");
+    expect([...host.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Link").every((b) => b.disabled)).toBe(true);
+    expect(asked).toHaveBeenCalledTimes(1);
 
     asked.mockClear();
     await act(async () => root.render(<Shown key="carousel" first={pieceOf(item("s1"), item("s2", [posting("https://www.instagram.com/p/DONE1/")]))} />));

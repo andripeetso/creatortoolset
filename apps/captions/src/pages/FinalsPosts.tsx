@@ -118,6 +118,7 @@ export function PostsCard({
   items,
   text,
   locked,
+  readOnly,
   change,
   onPiece,
   onError,
@@ -130,7 +131,10 @@ export function PostsCard({
   items: PieceItem[];
   /** The post description: the suggested posts are matched against it. */
   text: string;
+  /** Nothing can be pressed right now: a change is running, or the viewer may not change the piece. */
   locked: boolean;
+  /** The viewer may not change the piece: no posts are offered. */
+  readOnly: boolean;
   /** Runs one change to the piece the way the editor runs its others. */
   change: (call: () => Promise<Piece>) => void;
   onPiece: (next: Piece) => void;
@@ -139,7 +143,8 @@ export function PostsCard({
   const [adding, setAdding] = useState(false); // the post link form is open
   const posts = items.flatMap((i) => i.postings.map((p) => ({ ...p, itemId: i.id })));
   const posted = piece.items.some((i) => i.postings.length > 0);
-  const hinting = !locked && !linkedOnInstagram(items);
+  // offered while a change runs too (its buttons wait): hiding it then would read the posts again after every change
+  const hinting = !readOnly && !linkedOnInstagram(items);
   const add = (input: { platform: string; url?: string }) => change(() => addPosting(libraryId, piece.id, item.id, input));
   return (
     <Card
@@ -154,7 +159,7 @@ export function PostsCard({
                 size="sm"
                 variant="outline"
                 disabled={locked}
-                onClick={() => change(() => addPostingUndoable(libraryId, piece.id, item.id, { platform: PLATFORMS[0].id }, "marked as posted", onPiece, onError))}
+                onClick={() => change(() => addPostingUndoable(libraryId, piece.id, item, { platform: PLATFORMS[0].id }, "marked as posted", onPiece, onError))}
               >
                 <CircleCheck className="h-4 w-4" /> Mark as posted
               </Button>

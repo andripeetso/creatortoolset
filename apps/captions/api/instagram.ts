@@ -1050,21 +1050,33 @@ export async function findOwnPost(user: SessionUser, shortcode: string, accountI
   return item ? { handle: own.handle, post: { item } } : null;
 }
 
+/** What suggestOwnPosts last read per person and account, kept a minute: opening piece after piece reads the post files and asks Instagram once. */
+const ownPostsRead = new Map<string, { at: number; posts: OwnPost[] }>();
+
 /**
  * The user's own posts that a finished piece most likely became (see likelyPosts). Read from the synced catalog plus the
  * last few the Instagram login lists, so a post made minutes ago is there too.
  */
 export async function suggestOwnPosts(user: SessionUser, text: string, accountId?: string | null, taken: string[] = []): Promise<PostHint[]> {
-  const own = await ownPostsForWorkshop(user, accountId);
-  if (!own) return [];
-  const posts = [...own.posts];
-  const acc = (await allAccounts()).find((a) => a.owner === user.username && a.username.toLowerCase() === own.handle.toLowerCase());
-  const creds = graphCredsFor(acc);
-  if (creds) {
-    const recent = await withGraphCreds(creds, () => fetchMineCatalog({ cap: 12 })).catch(() => null);
-    for (const item of recent?.items ?? []) if (!posts.some((p) => p.item.shortcode === item.shortcode)) posts.push({ item });
+  const accounts = await allAccounts();
+  // an account the person may not see is never swapped for their own (ownPostsForWorkshop falls back to it)
+  if (accountId && !accounts.some((a) => a.id === accountId && listedAccount(a, user))) return [];
+  const key = `${user.username}\n${accountId ?? ""}`;
+  let read = ownPostsRead.get(key);
+  if (!read || Date.now() - read.at > 60_000) {
+    const own = await ownPostsForWorkshop(user, accountId);
+    if (!own) return [];
+    const posts = [...own.posts];
+    const acc = accounts.find((a) => a.owner === user.username && a.username.toLowerCase() === own.handle.toLowerCase());
+    const creds = graphCredsFor(acc);
+    if (creds) {
+      const recent = await withGraphCreds(creds, () => fetchMineCatalog({ cap: 12 })).catch(() => null);
+      for (const item of recent?.items ?? []) if (!posts.some((p) => p.item.shortcode === item.shortcode)) posts.push({ item });
+    }
+    read = { at: Date.now(), posts };
+    ownPostsRead.set(key, read);
   }
-  return likelyPosts(text, posts, taken).map(({ post: { item }, match }) => ({
+  return likelyPosts(text, read.posts, taken).map(({ post: { item }, match }) => ({
     url: item.url,
     shortcode: item.shortcode,
     takenAt: item.takenAt,

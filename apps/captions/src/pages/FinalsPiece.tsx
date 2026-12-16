@@ -73,6 +73,8 @@ import {
   restorePiece,
   patchPieceItem,
   pieceSaveUrl,
+  postItem,
+  postTextOf,
   saveChecked,
   removePieceItem,
   renamePiece,
@@ -292,7 +294,7 @@ export function PieceEditor({
 
   const ownDescriptionOf = (item: PieceItem) =>
     (item.postDescription?.trim() ? item.postDescription : linked?.versions[item.id]?.text ?? "") || "";
-  const effectiveDescriptionOf = (item: PieceItem) => ownDescriptionOf(item) || linked?.description || "";
+  const effectiveDescriptionOf = (item: PieceItem) => postTextOf(item, linked);
   const describeRunning = describeStarting || describeJob?.status === "running" || !!linked?.describing?.length;
   const activeDescribeTargets = describeJob?.status === "running" ? describeJob.targets : (linked?.describing ?? []);
 
@@ -994,6 +996,8 @@ export function PieceEditor({
             const descItem = carousel ? piece.items[0]! : pick;
             const ownDesc = carousel ? linked?.description?.trim() || ownDescriptionOf(descItem) : ownDescriptionOf(pick);
             const effDesc = carousel ? ownDesc : effectiveDescriptionOf(pick);
+            // a carousel's posting goes where the Finals list puts it, so a link fills the row "Mark as posted" made there
+            const postTo = carousel ? postItem(piece) : pick;
             const inherited = !ownDesc && !!linked?.description?.trim();
             const allHaveOwn = many && piece.items.every((it) => !!ownDescriptionOf(it));
             const writingPick = describeRunning && (activeDescribeTargets.length === 0 || activeDescribeTargets.includes(descItem.id));
@@ -1063,13 +1067,14 @@ export function PieceEditor({
                   />
                 </div>
               <PostsCard
-                key={descItem.id}
+                key={postTo.id}
                 libraryId={libraryId}
                 piece={piece}
-                item={descItem}
+                item={postTo}
                 items={carousel ? piece.items : [pick]}
                 text={effDesc}
                 locked={locked}
+                readOnly={readOnly}
                 change={(call) => void run([call])}
                 onPiece={onPiece}
                 onError={(e) => setError(message(e))}

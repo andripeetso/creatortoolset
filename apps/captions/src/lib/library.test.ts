@@ -41,7 +41,7 @@ describe("addPostingUndoable", () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify(piece), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const back = vi.fn();
-    await addPostingUndoable("lib_1", "pce_1", "pci_1", { platform: "instagram" }, "marked as posted", back, vi.fn());
+    await addPostingUndoable("lib_1", "pce_1", { id: "pci_1", postings: [{ id: 3 }] as never }, { platform: "instagram" }, "marked as posted", back, vi.fn());
     const [what, undo] = vi.mocked(undoable).mock.calls[0] as unknown as [string, () => Promise<void>];
     expect(what).toBe("marked as posted");
     await undo();
@@ -49,6 +49,14 @@ describe("addPostingUndoable", () => {
     expect(url).toContain("/pieces/pce_1/items/pci_1/postings/9");
     expect(init.method).toBe("DELETE");
     expect(back).toHaveBeenCalled();
+  });
+
+  it("offers no Undo when the link filled a row that was there: Undo would take out another posting", async () => {
+    vi.mocked(undoable).mockClear();
+    const piece = { id: "pce_1", label: "Tiny reel", items: [{ id: "pci_1", postings: [{ id: 3 }, { id: 9 }] }] };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(piece), { status: 200 })));
+    await addPostingUndoable("lib_1", "pce_1", { id: "pci_1", postings: [{ id: 3 }, { id: 9 }] as never }, { platform: "instagram", url: "https://instagram.example/p/1" }, "post link added", vi.fn(), vi.fn());
+    expect(undoable).not.toHaveBeenCalled();
   });
 });
 

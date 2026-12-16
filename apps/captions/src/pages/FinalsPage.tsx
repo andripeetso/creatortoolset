@@ -25,6 +25,8 @@ import { Button } from "@/components/ui/button";
 import {
   addPostingUndoable,
   linkedOnInstagram,
+  postItem,
+  postTextOf,
   setPieceKind,
   cardsOfVersions,
   getWorkshopFinals,
@@ -261,9 +263,6 @@ export function FinalsView({
     </>
   );
 }
-
-/** Where a posting made from the list goes: the piece's winner, else its first version. */
-const postItem = (piece: Piece) => piece.items.find((i) => i.winner) ?? piece.items[0]!;
 
 /** What a piece's right-click menu does: the piece window's own calls (lib/library). */
 export interface PieceActions {
@@ -546,7 +545,7 @@ export default function FinalsPage() {
     (lib: string, piece: Piece, input: { platform: string; url?: string }, what: string) => {
       const item = postItem(piece);
       const onErr = (e: unknown) => setError(message(e));
-      void addPostingUndoable(lib, piece.id, item.id, input, what, () => void refreshShown(), onErr).then(() => void refreshShown(), onErr);
+      void addPostingUndoable(lib, piece.id, item, input, what, () => void refreshShown(), onErr).then(() => void refreshShown(), onErr);
     },
     [refreshShown],
   );
@@ -719,7 +718,7 @@ export default function FinalsPage() {
             <PostHints
               libraryId={library.id}
               pieceId={posting.id}
-              text={postItem(posting).postDescription ?? ""}
+              text={postTextOf(postItem(posting), lists?.workshop[posting.id])}
               disabled={false}
               onLink={(url) => {
                 setPosting(null);
