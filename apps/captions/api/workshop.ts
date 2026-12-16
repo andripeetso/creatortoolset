@@ -103,7 +103,7 @@ import { type EditPair, chatPairs, editsFile, mergeLog, pairsOf, renderPairs } f
 import { buildLinesPrompt, parseLines } from "./lib/workshop/lines";
 import { buildAsidePrompt } from "./lib/workshop/aside";
 import { clipContext, externalLibraryRef, libraryRef } from "./library/attach";
-import { addToFinals, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, inCarousel, isCarousel, linkFinalsPiece, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
+import { addToFinals, checkFinalsPiece, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, inCarousel, isCarousel, joinPieces, linkFinalsPiece, notifyFinalsChanged, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
 import { listEditsFromIndex } from "./editor/store-index";
 import { finalsUpload, libraryDb } from "./library/db";
 import { addRole, ensureLibrary, libraryRole } from "./library/access";
@@ -4310,6 +4310,59 @@ function finalsLabel(meta: SessionMeta, docs: PieceDoc[], main: PieceDoc | null,
   return label;
 }
 
+type MovedFinals = { label: string; lib: string; col: string; doc: string | null };
+
+/**
+ * Finals dropped for the wrong piece of this project, moved to the right one (`docId`): joined with the Finals that piece
+ * has already (one carousel stays one piece), else linked to it, typed and named as if dropped there. The post
+ * descriptions written for its versions go with it. The Finals piece they are in now; null: not one of this account's.
+ */
+async function moveFinals(meta: SessionMeta, who: string, pieceId: string, docId: string, was: MovedFinals): Promise<string | null> {
+  const docs = (await listDocs(meta.id)).filter((d): d is PieceDoc => d.kind !== "notes");
+  const main = docs.find((d) => d.blocks.some((b) => b.text.trim())) ?? docs[0] ?? null;
+  const target = docs.find((d) => d.id === docId) ?? null;
+  const from = was.doc ?? main?.id;
+  const d = libraryDb();
+  const items = (d.prepare("SELECT id FROM piece_items WHERE piece_id = ?").all(pieceId) as { id: string }[]).map((i) => i.id);
+  const there =
+    from === docId
+      ? undefined
+      : (d
+          .prepare(
+            `SELECT id FROM pieces WHERE library_id = ? AND collection_id = ? AND workshop_session = ? AND id != ? AND merged IS NULL AND trashed_at IS NULL
+                AND (workshop_doc = ? OR (workshop_doc IS NULL AND ? = 1)) ORDER BY created_at, id LIMIT 1`,
+          )
+          .get(was.lib, was.col, meta.id, pieceId, docId, Number(docId === main?.id)) as { id: string } | undefined);
+  let into = pieceId;
+  if (there && (await checkFinalsPiece(who, was.lib, pieceId)).ok && (await checkFinalsPiece(who, was.lib, there.id)).ok && joinPieces(pieceId, there.id) === "ok") {
+    into = there.id;
+    await notifyFinalsChanged(who, was.lib);
+  } else {
+    // a file both pieces hold, or a piece this account may not fill: the two stay side by side
+    if (!(await linkFinalsPiece(pieceId, meta.id, docId, who, finalsKindOf(target?.kind)))) return null;
+    const base = meta.title || "Untitled";
+    // a name the app gives (the project's, or with a piece's title or its kind's) follows the move; one the person gave stays
+    const auto = new Set([base, ...docs.flatMap((x) => [x.title, KIND_TITLE[x.kind]].filter(Boolean).map((t) => `${base} · ${t}`))]);
+    const label = auto.has(was.label) || auto.has(was.label.replace(/ \d+$/, "")) ? finalsLabel(meta, docs, main, target, was.lib, was.col) : was.label;
+    d.prepare("UPDATE pieces SET kind = ?, label = ? WHERE id = ?").run(finalsKindOf(target?.kind), label, pieceId);
+  }
+  const old = from && from !== docId ? await readDoc(meta.id, from) : null;
+  const theirs = Object.fromEntries(items.flatMap((id) => (old?.captions?.[id] ? [[id, old.captions[id]] as const] : [])));
+  if (from && Object.keys(theirs).length) {
+    // to the new piece first: a stop between the two leaves a description twice, never nowhere
+    await updateDoc(meta.id, docId, (doc) => {
+      doc.captions = { ...theirs, ...doc.captions };
+    });
+    await updateDoc(meta.id, from, (doc) => {
+      const rest = Object.fromEntries(Object.entries(doc.captions ?? {}).filter(([key]) => !(key in theirs)));
+      if (Object.keys(rest).length) doc.captions = rest;
+      else delete doc.captions;
+    });
+    announce(meta.owner, "workshop");
+  }
+  return into;
+}
+
 /** The Finals piece kind for the session's piece (`docId`, else its main one). */
 const finalsKind = async (sessionId: string, docId?: string) => finalsKindOf((docId ? await readDoc(sessionId, docId) : await mainPiece(sessionId))?.kind);
 
@@ -4403,21 +4456,14 @@ workshopApp.post("/sessions/:id/finals", async (c) => {
     return c.json(r.body, r.code);
   }
   if (typeof body?.pieceId !== "string" || !body.pieceId) return c.json({ error: "Send the Finals piece's id" }, 400);
-  const was = libraryDb().prepare("SELECT label, library_id AS lib, collection_id AS col, workshop_session AS session FROM pieces WHERE id = ?").get(body.pieceId) as
-    | { label: string; lib: string; col: string; session: string | null }
+  const was = libraryDb().prepare("SELECT label, library_id AS lib, collection_id AS col, workshop_session AS session, workshop_doc AS doc FROM pieces WHERE id = ?").get(body.pieceId) as
+    | (MovedFinals & { session: string | null })
     | undefined;
-  // finals dropped for the wrong piece of this project, moved to the right one: read before the link, so nothing waits between the two writes
-  const docs = docId && was?.session === meta.id ? (await listDocs(meta.id)).filter((d): d is PieceDoc => d.kind !== "notes") : null;
-  if (!(await linkFinalsPiece(body.pieceId, meta.id, docId, user.username, await finalsKind(meta.id, docId)))) return c.json({ error: "No such Finals piece of yours" }, 404);
-  if (docs && was) {
-    const target = docs.find((d) => d.id === docId) ?? null;
-    const base = meta.title || "Untitled";
-    // typed and named as if dropped there; a name the person gave it stays
-    const named = was.label === base || was.label.startsWith(`${base} · `);
-    const label = named ? finalsLabel(meta, docs, docs.find((d) => d.blocks.some((b) => b.text.trim())) ?? docs[0] ?? null, target, was.lib, was.col) : was.label;
-    libraryDb().prepare("UPDATE pieces SET kind = ?, label = ? WHERE id = ?").run(finalsKindOf(target?.kind), label, body.pieceId);
+  if (docId && was?.session === meta.id) {
+    const pieceId = await moveFinals(meta, user.username, body.pieceId, docId, was);
+    return pieceId ? c.json({ linked: true, pieceId }) : c.json({ error: "No such Finals piece of yours" }, 404);
   }
-  return c.json({ linked: true });
+  return (await linkFinalsPiece(body.pieceId, meta.id, docId, user.username, await finalsKind(meta.id, docId))) ? c.json({ linked: true }) : c.json({ error: "No such Finals piece of yours" }, 404);
 });
 
 // Visualize works from the unsaved text. A background answer never saves a

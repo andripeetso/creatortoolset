@@ -261,6 +261,9 @@ export function AddFinalDialog({ ask, onClose }: { ask: Ask; onClose: () => void
   const carousel = pieces.length ? pieces.every((p) => p.kind === "carousel") : !!ask.finals.carousel;
   const busy = stage === "copy" || stage === "upload" || stage === "finals";
   const refresh = () => getSessionFinals(ask.id).then((f) => setPieces(f.pieces ?? []), () => {});
+  // finals deleted in Finals or added from the chat or a phone since the button last looked
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => void refresh(), []);
 
   /** Phase 1 for one file: copy into the project's folder on this Mac where possible, then send to the server. */
   const uploadOne = async (f: File, i: number, n: number, signal: AbortSignal): Promise<string | null> => {

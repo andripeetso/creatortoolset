@@ -12,7 +12,7 @@ import { removeWhenDone, storedZip } from "../lib/workshop/deliveries";
 import { NOT_HERE } from "./helpers";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { sweepPlayCopies } from "../lib/play-copies";
-import { finalsCollectionId, isFinal } from "./finals";
+import { finalsCollectionId, isFinal, joinPieces } from "./finals";
 import { pushFinalCopy, serveBlob } from "./routes";
 import { mayChange } from "../users";
 import { saveMoment, type Moment } from "./documentary";
@@ -1121,20 +1121,10 @@ collectionApp.post("/:id/pieces/:pid/merge", async (c) => {
   const fromId = typeof body?.from === "string" ? body.from : "";
   const from = fromId && fromId !== c.req.param("pid") ? await writablePiece(user, libraryId, fromId) : undefined;
   if (!target || !from) return notFound(c);
-  // read here, with no await before the write: a merged piece's Undo record is kept, and a trashed one is not merged
-  const state = db().prepare("SELECT trashed_at, merged FROM pieces WHERE id IN (?, ?)").all(from.id, target.id) as { trashed_at: number | null; merged: string | null }[];
-  if (state.some((s) => s.trashed_at !== null || s.merged !== null))
-    return c.json({ error: "A piece in the trash or already merged cannot be merged: restore it first", code: "conflict" }, 409);
-  const both = db()
-    .prepare("SELECT 1 FROM piece_items a JOIN piece_items b ON b.version_id = a.version_id WHERE a.piece_id = ? AND b.piece_id = ? AND a.version_id IS NOT NULL")
-    .get(from.id, target.id);
-  if (both) return c.json({ error: "A version is in both pieces: remove it from one first", code: "conflict" }, 409);
-  inTx(() => {
-    const items = db().prepare("SELECT id, position, winner FROM piece_items WHERE piece_id = ?").all(from.id);
-    const top = (db().prepare("SELECT COALESCE(MAX(position), 0) AS p FROM piece_items WHERE piece_id = ?").get(target.id) as { p: number }).p;
-    db().prepare("UPDATE piece_items SET piece_id = ?, position = position + ?, winner = 0 WHERE piece_id = ?").run(target.id, top, from.id);
-    db().prepare("UPDATE pieces SET trashed_at = ?, merged = ? WHERE id = ?").run(Date.now(), JSON.stringify({ into: target.id, items }), from.id);
-  });
+  // with no await before the write: a merged piece's Undo record is kept, and a trashed one is not merged
+  const joined = joinPieces(from.id, target.id);
+  if (joined === "state") return c.json({ error: "A piece in the trash or already merged cannot be merged: restore it first", code: "conflict" }, 409);
+  if (joined === "both") return c.json({ error: "A version is in both pieces: remove it from one first", code: "conflict" }, 409);
   return c.json(pieceOf(target));
 });
 

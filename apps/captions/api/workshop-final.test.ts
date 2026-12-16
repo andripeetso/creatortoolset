@@ -134,14 +134,34 @@ describe.skipIf(rootReplaced)("Workshop: the final video of a project", () => {
       [carDoc.id, true],
     ]);
 
-    // finals dropped for the wrong piece move to the right one, named and typed as if dropped there; and back
+    // finals dropped for the wrong piece move to the right one, named and typed as if dropped there, and the post
+    // description written for a version goes with it
+    const reelDoc = (await (await call("maker", "POST", `/api/workshop/sessions/${s.id}/docs`, { kind: "reel", title: "Reel", text: "Hook" })).json()) as { id: string };
+    const docsUrl = `/api/workshop/sessions/${s.id}/docs`;
+    const item = (libraryDb().prepare("SELECT id FROM piece_items WHERE piece_id = ? ORDER BY position LIMIT 1").get(adA.pieceId) as { id: string }).id;
+    expect((await call("maker", "PATCH", `${docsUrl}/${adDoc.id}`, { captions: { [item]: "For the first version" } })).status).toBe(200);
     const piece = () => libraryDb().prepare("SELECT label, kind, workshop_doc FROM pieces WHERE id = ?").get(adA.pieceId);
-    expect((await call("maker", "POST", url, { pieceId: adA.pieceId, docId: carDoc.id })).status).toBe(200);
-    expect(piece()).toEqual({ label: "ChristmasGiftDiscount · Carousel", kind: "carousel", workshop_doc: carDoc.id });
-    const moved = (await (await call("maker", "GET", url)).json()) as { pieces: Array<{ linked: boolean; finalsIds: string[] }> };
-    expect(moved.pieces.map((p) => [p.linked, p.finalsIds])).toEqual([[false, []], [true, [adA.pieceId, carA.pieceId]]]);
+    const described = async () => {
+      const all = (await (await call("maker", "GET", docsUrl)).json()) as Array<{ id: string; captions?: Record<string, { text: string }> }>;
+      return all.filter((d) => d.captions?.[item]).map((d) => d.id);
+    };
+    const places = async () => ((await (await call("maker", "GET", url)).json()) as { pieces: Array<{ linked: boolean; finalsIds: string[] }> }).pieces.map((p) => [p.linked, p.finalsIds]);
+    expect((await call("maker", "POST", url, { pieceId: adA.pieceId, docId: reelDoc.id })).status).toBe(200);
+    expect(piece()).toEqual({ label: "ChristmasGiftDiscount · Reel", kind: "reel", workshop_doc: reelDoc.id });
+    expect(await described()).toEqual([reelDoc.id]);
+    expect(await places()).toEqual([[false, []], [true, [carA.pieceId]], [true, [adA.pieceId]]]);
+
+    // a name the person gave the Finals piece stays through a move
+    libraryDb().prepare("UPDATE pieces SET label = 'ChristmasGiftDiscount · Instagram cut' WHERE id = ?").run(adA.pieceId);
     await call("maker", "POST", url, { pieceId: adA.pieceId, docId: adDoc.id });
-    expect(piece()).toEqual({ label: "ChristmasGiftDiscount", kind: "ad", workshop_doc: adDoc.id });
+    expect(piece()).toEqual({ label: "ChristmasGiftDiscount · Instagram cut", kind: "ad", workshop_doc: adDoc.id });
+    expect(await described()).toEqual([adDoc.id]);
+
+    // onto a piece that has Finals already: they join it, last, so one carousel stays one Finals piece
+    const joined = (await (await call("maker", "POST", url, { pieceId: adA.pieceId, docId: carDoc.id })).json()) as { pieceId: string };
+    expect(joined.pieceId).toBe(carA.pieceId);
+    expect((libraryDb().prepare("SELECT COUNT(*) AS n FROM piece_items WHERE piece_id = ?").get(carA.pieceId) as { n: number }).n).toBe(3);
+    expect(await places()).toEqual([[false, []], [true, [carA.pieceId]], [false, []]]);
 
     // a Notes tab is not a piece and cannot be targeted as docId
     const allDocs = (await (await call("maker", "GET", `/api/workshop/sessions/${s.id}/docs`)).json()) as Array<{ id: string; kind: string }>;

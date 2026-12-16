@@ -310,6 +310,31 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
   }
 }
 
+/**
+ * The piece `fromId` joins `intoId`: its items move over, last (the target keeps its label, winner and cover), and it waits
+ * in the trash, out of its list, with where each item was, so unmerge can take it back. Nothing changes when either is in
+ * the trash or merged already ("state"), or a version is in both ("both": no posting is lost in the move). No await: the
+ * checks and the write are one step. The caller has checked that the account may write both.
+ */
+export function joinPieces(fromId: string, intoId: string): "ok" | "state" | "both" {
+  const d = libraryDb();
+  const state = d.prepare("SELECT trashed_at, merged FROM pieces WHERE id IN (?, ?)").all(fromId, intoId) as { trashed_at: number | null; merged: string | null }[];
+  if (state.length < 2 || state.some((s) => s.trashed_at !== null || s.merged !== null)) return "state";
+  if (d.prepare("SELECT 1 FROM piece_items a JOIN piece_items b ON b.version_id = a.version_id WHERE a.piece_id = ? AND b.piece_id = ? AND a.version_id IS NOT NULL").get(fromId, intoId)) return "both";
+  d.exec("BEGIN");
+  try {
+    const items = d.prepare("SELECT id, position, winner FROM piece_items WHERE piece_id = ?").all(fromId);
+    const top = (d.prepare("SELECT COALESCE(MAX(position), 0) AS p FROM piece_items WHERE piece_id = ?").get(intoId) as { p: number }).p;
+    d.prepare("UPDATE piece_items SET piece_id = ?, position = position + ?, winner = 0 WHERE piece_id = ?").run(intoId, top, fromId);
+    d.prepare("UPDATE pieces SET trashed_at = ?, merged = ? WHERE id = ?").run(Date.now(), JSON.stringify({ into: intoId, items }), fromId);
+    d.exec("COMMIT");
+  } catch (e) {
+    d.exec("ROLLBACK");
+    throw e;
+  }
+  return "ok";
+}
+
 /** Links a Finals piece to a session of the same account: its versions get post descriptions there (the piece `docId`,
  *  else the session's main one). False unless the piece is in the account's own library, or is one it made in its team
  *  owner's library while it may add there (addRole). */

@@ -29,7 +29,9 @@ it("in a project with several pieces: dropped files wait for their piece, and fi
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const root = createRoot(document.createElement("div"));
   try {
-    await act(async () => root.render(<AddFinalDialog ask={{ id: "s1", title: "Tiny Acrobatics", libraryId: "lib", finals }} onClose={() => {}} />));
+    // what the button knew is old (no finals yet): the dialog reads the list again as it opens
+    const old = { ...finals, pieces: finals.pieces.map((p) => ({ ...p, linked: false, finalsIds: [] })) };
+    await act(async () => root.render(<AddFinalDialog ask={{ id: "s1", title: "Tiny Acrobatics", libraryId: "lib", finals: old }} onClose={() => {}} />));
 
     // finals sent to the wrong piece: moved to the other one
     await act(async () => byText("button", "Move finals")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
