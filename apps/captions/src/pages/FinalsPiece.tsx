@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { canChange, canUse, useMe } from "@/lib/auth";
@@ -9,7 +9,6 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  CircleCheck,
   Clock,
   Copy,
   Download,
@@ -26,7 +25,6 @@ import {
   Plus,
   Replace,
   Scissors,
-  Send,
   Shapes,
   Share2,
   Star,
@@ -34,7 +32,6 @@ import {
   Upload,
   UploadCloud,
   X,
-  type LucideIcon,
 } from "lucide-react";
 import { ClipShare } from "./library/ClipShare";
 import { backdropClose } from "@/components/ui/dialog";
@@ -53,14 +50,11 @@ import {
 import { cn } from "@/lib/utils";
 import { createDesign } from "@/lib/designs";
 import { useWorkspace } from "@/lib/workspace";
-import type { AssetCard, LibrarySummary, Piece, PieceItem, PostHint } from "@contracts/library";
-import { PLATFORMS } from "@contracts/connectors";
+import type { AssetCard, LibrarySummary, Piece, PieceItem } from "@contracts/library";
 import { Button } from "@/components/ui/button";
+import { Card, PostsCard } from "./FinalsPosts";
 import {
   addPieceItem,
-  addPosting,
-  addPostingUndoable,
-  postHints,
   describeFinalsPiece,
   getAsset,
   getFinalsDescribeStatus,
@@ -81,7 +75,6 @@ import {
   pieceSaveUrl,
   saveChecked,
   removePieceItem,
-  removePosting,
   renamePiece,
   setPieceKind,
   reorderPieceItems,
@@ -109,7 +102,7 @@ import { releaseVideo } from "@/lib/clip-playback";
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const thumbOf = (versionId: string | null, cards: Map<string, AssetCard>) =>
   (versionId && cards.get(versionId)?.thumbUrl) || (versionId ? `/api/library/media/${versionId}/thumb` : undefined);
-const platformLabel = (id: string) => PLATFORMS.find((p) => p.id === id)?.label ?? id;
+
 const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const byName = new Intl.Collator(undefined, { numeric: true }).compare;
 const hasDraggedFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
@@ -169,23 +162,6 @@ function SavedText({
   return multiline ? <textarea rows={5} {...common} className={cn(className, "resize-y")} /> : <input {...common} />;
 }
 
-/** The platform a post link is on, by its address; undefined for any other site. */
-export function platformOfLink(url: string): string | undefined {
-  let host: string;
-  try {
-    host = new URL(url.trim()).hostname.replace(/^(www|m)\./, "");
-  } catch {
-    return undefined;
-  }
-  const on = (d: string) => host === d || host.endsWith(`.${d}`);
-  if (on("instagram.com")) return "instagram";
-  if (on("facebook.com") || on("fb.watch")) return "facebook";
-  if (on("youtube.com") || on("youtu.be")) return "youtube";
-  if (on("tiktok.com")) return "tiktok";
-  if (on("x.com") || on("twitter.com")) return "x";
-  return undefined;
-}
-
 /** One file into the library (the piece's collection, Finals); the id of its clip's version. */
 async function uploadVersion(
   libraryId: string,
@@ -203,105 +179,6 @@ async function uploadVersion(
   const asset = await getAsset(libraryId, assetId);
   opts?.signal?.throwIfAborted();
   return asset.versionId;
-}
-
-/** One row of the post panel: icon, title, its state, its actions; what it opens goes under it. Posts and the
- *  Content Workshop share it, so the two read alike. */
-function Card({ icon: Icon, title, status, actions, children }: { icon: LucideIcon; title: string; status: string; actions?: ReactNode; children?: ReactNode }) {
-  return (
-    <section aria-label={title} className="rounded-lg border border-zinc-500/25">
-      <div className="flex flex-wrap items-center gap-3 px-3 py-2.5">
-        <Icon className="h-4 w-4 shrink-0 text-zinc-500" />
-        <span className="min-w-0 flex-1">
-          <span className="block text-sm">{title}</span>
-          <span className="block truncate text-xs text-zinc-500">{status}</span>
-        </span>
-        {actions}
-      </div>
-      {children && <div className="flex flex-col gap-2 border-t border-zinc-500/15 px-3 py-2.5">{children}</div>}
-    </section>
-  );
-}
-
-/** A post link: pasted, its platform picked from the address (changeable for a short link). */
-export function PostingForm({ onAdd, onCancel }: { onAdd: (input: { platform: string; url?: string }) => void; onCancel: () => void }) {
-  const [platform, setPlatform] = useState<string>(PLATFORMS[0].id);
-  const [url, setUrl] = useState("");
-  return (
-    <form
-      className="flex flex-wrap gap-2"
-      onSubmit={(e) => {
-        e.preventDefault();
-        onAdd({ platform, url: url.trim() || undefined });
-      }}
-    >
-      <input
-        aria-label="Post link"
-        placeholder="Paste the post's link"
-        autoFocus
-        type="url"
-        value={url}
-        onChange={(e) => {
-          setUrl(e.target.value);
-          const found = platformOfLink(e.target.value);
-          if (found) setPlatform(found);
-        }}
-        className="min-w-0 flex-1 basis-48 rounded-md border border-zinc-500/30 bg-transparent px-2 py-1 text-sm outline-none focus:border-violet-500"
-      />
-      <select
-        aria-label="Platform"
-        value={platform}
-        onChange={(e) => setPlatform(e.target.value)}
-        className="rounded-md border border-zinc-500/30 bg-transparent px-2 py-1 text-sm"
-      >
-        {PLATFORMS.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.label}
-          </option>
-        ))}
-      </select>
-      <Button type="submit" size="sm" variant="outline">
-        Add
-      </Button>
-      <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
-        Cancel
-      </Button>
-    </form>
-  );
-}
-
-/** The account's own posts this piece most likely became, one click to link. Shows nothing when there are none to offer. */
-function PostHints({ libraryId, pieceId, text, disabled, onLink }: { libraryId: string; pieceId: string; text: string; disabled: boolean; onLink: (url: string) => void }) {
-  const [hints, setHints] = useState<PostHint[]>([]);
-  useEffect(() => {
-    let live = true;
-    setHints([]);
-    void postHints(libraryId, pieceId, text).then((posts) => live && setHints(posts), () => {});
-    return () => {
-      live = false;
-    };
-  }, [libraryId, pieceId, text]);
-  if (!hints.length) return null;
-  return (
-    <div className="flex flex-col gap-1.5">
-      <span className="text-xs text-zinc-500">Your latest posts on Instagram</span>
-      {hints.map((h) => (
-        <div key={h.shortcode} className="flex items-center gap-2 text-sm">
-          {h.thumbnailUrl ? <img src={h.thumbnailUrl} alt="" className="h-10 w-8 shrink-0 rounded object-cover" /> : <span className="h-10 w-8 shrink-0 rounded bg-zinc-500/15" />}
-          <a href={h.url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 hover:underline">
-            <span className="block truncate">{h.caption || h.url.replace(/^https?:\/\/(www\.)?/, "")}</span>
-            <span className="block text-xs text-zinc-500">
-              {new Date(h.takenAt).toLocaleDateString()}
-              {h.match && <span className="text-violet-500"> · Matches the description</span>}
-            </span>
-          </a>
-          <Button size="sm" variant={h.match ? "default" : "outline"} disabled={disabled} onClick={() => onLink(h.url)}>
-            <Link2 className="h-4 w-4" /> Link
-          </Button>
-        </div>
-      ))}
-    </div>
-  );
 }
 
 /**
@@ -362,7 +239,6 @@ export function PieceEditor({
   const rowEls = useRef<(HTMLLIElement | null)[]>([]);
   const [fileOver, setFileOver] = useState(false);
   const [pickId, setPickId] = useState<string | null>(null);
-  const [posting, setPosting] = useState(false); // the post link form is open
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [sharing, setSharing] = useState<{ kind: "piece" | "version"; id: string; title: string } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1118,8 +994,6 @@ export function PieceEditor({
             const descItem = carousel ? piece.items[0]! : pick;
             const ownDesc = carousel ? linked?.description?.trim() || ownDescriptionOf(descItem) : ownDescriptionOf(pick);
             const effDesc = carousel ? ownDesc : effectiveDescriptionOf(pick);
-            // offered until this version has its Instagram link
-            const hinting = !locked && !pick.postings.some((p) => p.platform === "instagram" && p.url);
             const inherited = !ownDesc && !!linked?.description?.trim();
             const allHaveOwn = many && piece.items.every((it) => !!ownDescriptionOf(it));
             const writingPick = describeRunning && (activeDescribeTargets.length === 0 || activeDescribeTargets.includes(descItem.id));
@@ -1188,70 +1062,18 @@ export function PieceEditor({
                     onSave={(text) => void run([itemCall(descItem, { postDescription: text.trim() })])}
                   />
                 </div>
-              <Card
-                icon={Send}
-                title="Posts"
-                status={pick.postings.length ? `Posted on ${[...new Set(pick.postings.map((p) => platformLabel(p.platform)))].join(", ")}` : "Not posted"}
-                actions={
-                  !posting && (
-                    <>
-                      {!posted && (
-                        <Button size="sm" variant="outline" disabled={locked} onClick={() => void run([() => addPostingUndoable(libraryId, piece.id, pick.id, { platform: PLATFORMS[0].id }, "marked as posted", onPiece, (e) => setError(message(e)))])}>
-                          <CircleCheck className="h-4 w-4" /> Mark as posted
-                        </Button>
-                      )}
-                      <Button size="sm" variant="outline" disabled={locked} onClick={() => setPosting(true)}>
-                        <Link2 className="h-4 w-4" /> Add link
-                      </Button>
-                    </>
-                  )
-                }
-              >
-                {(pick.postings.length > 0 || posting || hinting) && (
-                  <>
-                    {pick.postings.map((p) => (
-                      <div key={p.id} className="flex items-center gap-2 text-sm">
-                        <span className="shrink-0">{platformLabel(p.platform)}</span>
-                        {p.url ? (
-                          <a href={p.url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate text-zinc-400 hover:text-zinc-200 hover:underline">
-                            {p.url.replace(/^https?:\/\/(www\.)?/, "")}
-                          </a>
-                        ) : (
-                          <span className="flex-1 text-zinc-500">No link yet</span>
-                        )}
-                        <span className="shrink-0 text-xs text-zinc-500">{new Date(p.postedAt).toLocaleDateString()}</span>
-                        <button
-                          type="button"
-                          aria-label={`Remove posting on ${platformLabel(p.platform)}`}
-                          disabled={locked}
-                          onClick={() => void run([() => removePosting(libraryId, piece.id, pick.id, p.id)])}
-                          className="shrink-0 rounded p-1 text-zinc-500 hover:text-zinc-200"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                    {posting && (
-                      <PostingForm
-                        onCancel={() => setPosting(false)}
-                        onAdd={(input) => {
-                          setPosting(false);
-                          void run([() => addPosting(libraryId, piece.id, pick.id, input)]);
-                        }}
-                      />
-                    )}
-                    {hinting && (
-                      <PostHints
-                        libraryId={libraryId}
-                        pieceId={piece.id}
-                        text={effDesc}
-                        disabled={locked}
-                        onLink={(url) => void run([() => addPosting(libraryId, piece.id, pick.id, { platform: "instagram", url })])}
-                      />
-                    )}
-                  </>
-                )}
-              </Card>
+              <PostsCard
+                key={descItem.id}
+                libraryId={libraryId}
+                piece={piece}
+                item={descItem}
+                items={carousel ? piece.items : [pick]}
+                text={effDesc}
+                locked={locked}
+                change={(call) => void run([call])}
+                onPiece={onPiece}
+                onError={(e) => setError(message(e))}
+              />
             </section>
             );
           })()}

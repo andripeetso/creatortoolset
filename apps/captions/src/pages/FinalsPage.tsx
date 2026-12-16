@@ -13,7 +13,7 @@ import {
 import { PointMenu } from "@/components/ui/point-menu";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ClipShare } from "./library/ClipShare";
-import { PostingForm } from "./FinalsPiece";
+import { PostHints, PostingForm } from "./FinalsPosts";
 import { FinalsUploadDialog } from "./FinalsUploadDialog";
 import { PLATFORMS } from "@contracts/connectors";
 import { canChange, useMe } from "@/lib/auth";
@@ -24,6 +24,7 @@ import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
 import {
   addPostingUndoable,
+  linkedOnInstagram,
   setPieceKind,
   cardsOfVersions,
   getWorkshopFinals,
@@ -260,6 +261,9 @@ export function FinalsView({
     </>
   );
 }
+
+/** Where a posting made from the list goes: the piece's winner, else its first version. */
+const postItem = (piece: Piece) => piece.items.find((i) => i.winner) ?? piece.items[0]!;
 
 /** What a piece's right-click menu does: the piece window's own calls (lib/library). */
 export interface PieceActions {
@@ -540,7 +544,7 @@ export default function FinalsPage() {
   // a posting on the piece's winner (else its first version); Undo takes it out again
   const post = useCallback(
     (lib: string, piece: Piece, input: { platform: string; url?: string }, what: string) => {
-      const item = piece.items.find((i) => i.winner) ?? piece.items[0];
+      const item = postItem(piece);
       const onErr = (e: unknown) => setError(message(e));
       void addPostingUndoable(lib, piece.id, item.id, input, what, () => void refreshShown(), onErr).then(() => void refreshShown(), onErr);
     },
@@ -708,6 +712,18 @@ export default function FinalsPage() {
               onAdd={(input) => {
                 setPosting(null);
                 post(library.id, posting, input, "post link added");
+              }}
+            />
+          )}
+          {library && posting && !linkedOnInstagram([postItem(posting)]) && (
+            <PostHints
+              libraryId={library.id}
+              pieceId={posting.id}
+              text={postItem(posting).postDescription ?? ""}
+              disabled={false}
+              onLink={(url) => {
+                setPosting(null);
+                post(library.id, posting, { platform: "instagram", url }, "post link added");
               }}
             />
           )}

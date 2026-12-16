@@ -1,5 +1,5 @@
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, uploadSent } from "@contracts/library";
-import type { PieceKind, PostHint } from "@contracts/library";
+import type { PieceItem, PieceKind, PostHint } from "@contracts/library";
 import { undoable } from "./undo";
 import type {
   LibraryMade,
@@ -819,6 +819,26 @@ export const addPosting = (libraryId: string, pieceId: string, itemId: string, i
 
 export const removePosting = (libraryId: string, pieceId: string, itemId: string, postingId: number) =>
   send<Piece>(`${itemUrl(libraryId, pieceId, itemId)}/postings/${postingId}`, "DELETE");
+
+/** The platform a post link is on, by its address; undefined for any other site. */
+export function platformOfLink(url: string): string | undefined {
+  let host: string;
+  try {
+    host = new URL(url.trim()).hostname.replace(/^(www|m)\./, "");
+  } catch {
+    return undefined;
+  }
+  const on = (d: string) => host === d || host.endsWith(`.${d}`);
+  if (on("instagram.com")) return "instagram";
+  if (on("facebook.com") || on("fb.watch")) return "facebook";
+  if (on("youtube.com") || on("youtu.be")) return "youtube";
+  if (on("tiktok.com")) return "tiktok";
+  if (on("x.com") || on("twitter.com")) return "x";
+  return undefined;
+}
+
+/** Has its Instagram link: nothing more to offer it. */
+export const linkedOnInstagram = (items: Pick<PieceItem, "postings">[]) => items.some((i) => i.postings.some((p) => p.platform === "instagram" && p.url));
 
 /** The account's own posts the piece most likely became: closest to `text` (its post description) first, then the newest. */
 export const postHints = (libraryId: string, pieceId: string, text: string) =>

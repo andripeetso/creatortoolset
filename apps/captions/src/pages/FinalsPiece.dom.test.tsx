@@ -17,6 +17,7 @@ vi.mock("@/lib/library", async (real) => ({
   reorderPieceItems: vi.fn(),
   describeFinalsPiece: vi.fn(),
   getFinalsDescribeStatus: vi.fn(async () => ({ status: "idle", targets: [], completed: [] })),
+  postHints: vi.fn(async () => []), // the Posts card's suggestions have their own test (FinalsPosts.dom.test.tsx)
 }));
 
 vi.mock("@/lib/play-here", () => ({
@@ -99,8 +100,7 @@ describe("PieceEditor interactions", () => {
       await act(async () => activeRoot!.render(<PieceEditor libraryId="lib_tiny" piece={piece} cards={[card("v1", "Promo")]} onPiece={() => {}} onGone={() => {}} />));
       const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Download")!;
       await act(async () => button.click());
-      // the piece also asks for its post suggestions when it opens
-      expect(asked.mock.calls.map((c) => c[0]).filter((u) => u.includes("/media/"))[0]).toBe("/api/library/media/v1/source?name=Promo%20cut.mp4&check=1");
+      expect(asked.mock.calls[0]![0]).toBe("/api/library/media/v1/source?name=Promo%20cut.mp4&check=1");
       expect(host.textContent).toContain(refusal);
       expect(saved).not.toHaveBeenCalled();
     } finally {

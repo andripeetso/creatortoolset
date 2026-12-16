@@ -461,6 +461,28 @@ describe("pieces", () => {
     expect(again.items.find((i: any) => i.id === b.id).postings.map((x: any) => x.url)).toEqual(["https://instagram.example/p/2"]);
   });
 
+  it("offers the account's own posts for a piece: the one its description matches first, never one the library already links", async () => {
+    const account = path.join(dir, "instagram", "accounts", "acc-tiny-1");
+    mkdirSync(account, { recursive: true });
+    writeFileSync(path.join(account, "meta.json"), JSON.stringify({ id: "acc-tiny-1", igUserId: "1", username: "tinyacrobatics", owner: "owner-a", mine: true, counts: { fetchedAt: 1 } }));
+    const row = (shortcode: string, takenAt: number, caption: string) => ({ shortcode, url: `https://instagram.example/p/${shortcode}/`, kind: "reel", takenAt, caption, counts: {} });
+    const hanging = "Hanging upside down builds grip and calm in puppies, so we let them try it early.";
+    writeFileSync(
+      path.join(account, "catalog.json"),
+      JSON.stringify([row("HANG1", 1000, hanging), row("NAPS1", 3000, "Naps and mood: why a tired puppy is a loud puppy"), row("USED1", 4000, "A post another piece already links")]),
+    );
+    const p = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Hanging" }));
+    const piece = await data(call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/items`, { versionId: "e1-v1", label: "A" }));
+    await data(call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/items/${piece.items[0].id}/postings`, { platform: "instagram", url: "https://instagram.example/p/USED1/" }));
+
+    const hints = await data(call("owner-a", "GET", `/api/library/lib_a/pieces/${p.id}/post-hints?text=${encodeURIComponent(hanging)}`));
+    expect(hints.posts.map((h: any) => [h.shortcode, h.match])).toEqual([["HANG1", true], ["NAPS1", false]]);
+    expect(hints.posts[0]).toMatchObject({ url: "https://instagram.example/p/HANG1/", caption: hanging, takenAt: 1000 });
+    // no description: the newest first; someone with no part in the library gets nothing
+    expect((await data(call("owner-a", "GET", `/api/library/lib_a/pieces/${p.id}/post-hints`))).posts.map((h: any) => h.shortcode)).toEqual(["NAPS1", "HANG1"]);
+    expect((await call("stranger", "GET", `/api/library/lib_a/pieces/${p.id}/post-hints`)).status).toBe(404);
+  });
+
   it("sets a piece's type by hand, back to Automatic with null, and refuses a type it does not know", async () => {
     const p = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Typed" }));
     expect(p.kind).toBeNull();
