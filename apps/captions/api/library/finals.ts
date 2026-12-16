@@ -330,8 +330,8 @@ export async function linkFinalsPiece(pieceId: string, sessionId: string, docId:
 export function finalsLinkedTo(sessionId: string, docId: string, mainDocId: string | undefined): Array<{ key: string; label: string; facts: string }> {
   const d = libraryDb();
   const pieces = d
-    .prepare("SELECT id, label, workshop_doc FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL ORDER BY created_at, id")
-    .all(sessionId) as { id: string; label: string; workshop_doc: string | null }[];
+    .prepare("SELECT id, label, kind, workshop_doc FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL ORDER BY created_at, id")
+    .all(sessionId) as { id: string; label: string; kind: string | null; workshop_doc: string | null }[];
   const out: Array<{ key: string; label: string; facts: string }> = [];
   for (const p of pieces) {
     if ((p.workshop_doc ?? mainDocId) !== docId) continue;
@@ -343,6 +343,8 @@ export function finalsLinkedTo(sessionId: string, docId: string, mainDocId: stri
          WHERE i.piece_id = ? AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL) ORDER BY i.position, i.id`,
       )
       .all(p.id) as { id: string; label: string | null; title: string | null; kind: string | null; n: number | null }[];
+    // a carousel's items are its slides, one post under the piece's main description (Finals' rule when no kind is set)
+    if (p.kind ? p.kind === "carousel" : items.length > 1 && items.every((it) => it.kind === "image")) continue;
     // the mechanical facts the writer is given: file name, kind, which version (no content of the file)
     for (const it of items)
       out.push({

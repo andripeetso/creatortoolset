@@ -131,6 +131,10 @@ describe("Finals pieces: merge, split, trash", () => {
     const versions = finalsLinkedTo("sess-1", "doc-main", "doc-main");
     expect(versions).toEqual([{ key: "pc_link-i0", label: "Link · s1", facts: "file s1, video, version 1" }]);
     expect(finalsLinkedTo("sess-1", "doc-other", "doc-main")).toEqual([]);
+    // a carousel's slides are one post: no post-description version each
+    libraryDb().prepare("UPDATE pieces SET kind = 'carousel' WHERE id = 'pc_link'").run();
+    expect(finalsLinkedTo("sess-1", "doc-main", "doc-main")).toEqual([]);
+    libraryDb().prepare("UPDATE pieces SET kind = NULL WHERE id = 'pc_link'").run();
   });
 
   it("creates a piece with an optional kind and rejects an invalid kind", async () => {
