@@ -156,4 +156,26 @@ describe("Edit Workspace Pack (load by path)", () => {
     const onDemandWords = packContent(withDraft!, "alex", "timeline-words") as { wordCount: number } | null;
     expect(onDemandWords?.wordCount).toBe(2);
   });
+
+  it("reports near-static holds in runRenderCheck advisory notes without failing ok", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { runRenderCheck } = await import("./pack");
+    const clip = path.join(process.env.DATA_DIR!, "slow-zoom.mp4");
+    // 2.6s slow zoompan over a smooth gradient: near-static (not frozen), with clean -16 LUFS tone
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=gray:s=320x240:r=1:d=1,geq=lum='60+X/3+Y/3':cb=128:cr=128",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=2.6,volume=2",
+      "-filter_complex", "[0:v]zoompan=z='1+0.001*on':d=65:s=320x240:fps=25[v]",
+      "-map", "[v]", "-map", "1:a",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+      clip,
+    ]);
+    const qc = await runRenderCheck(clip);
+    expect(qc.pictures?.still.length).toBeGreaterThan(0);
+    expect(qc.pictures?.still[0]?.kind).toBe("near_static");
+    expect(qc.notes?.some((n) => n.includes("near_static"))).toBe(true);
+    expect(qc.ok, JSON.stringify(qc.issues)).toBe(true);
+  });
 });

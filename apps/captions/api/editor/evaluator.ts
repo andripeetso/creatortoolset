@@ -91,8 +91,9 @@ export function buildEvaluatorPrompt(input: {
     ? `Audio QC: ok=${audioOk}, integrated=${input.qc.audio.integratedLufs?.toFixed(1) ?? "n/a"} LUFS, truePeak=${input.qc.audio.truePeakDbtp?.toFixed(1) ?? "n/a"} dBTP${input.qc.audio.issues.length ? `, issues=[${input.qc.audio.issues.map((i) => `${i.code}: ${i.detail}`).join("; ")}]` : ""}`
     : "Audio QC: no audio stream";
   const videoWhy = input.qc.video.ok ? "" : `, problem=${input.qc.video.why}`;
+  const notesLine = input.qc.notes?.length ? `\n- Advisory notes: ${input.qc.notes.join(" ")}` : "";
   parts.push(
-    `Deterministic QC:\n- Video: ok=${input.qc.video.ok}, ${input.qc.probe.width ?? "?"}x${input.qc.probe.height ?? "?"}, ${(input.qc.probe.duration ?? 0).toFixed(2)}s, ${input.qc.probe.fps?.toFixed(2) ?? "?"} fps${videoWhy}\n- ${audioLine}`,
+    `Deterministic QC:\n- Video: ok=${input.qc.video.ok}, ${input.qc.probe.width ?? "?"}x${input.qc.probe.height ?? "?"}, ${(input.qc.probe.duration ?? 0).toFixed(2)}s, ${input.qc.probe.fps?.toFixed(2) ?? "?"} fps${videoWhy}\n- ${audioLine}${notesLine}`,
   );
   parts.push(`Attached inspection frames (in order):\n${input.frameLabels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`);
   return { system: EVALUATOR_SYSTEM, user: parts.join("\n\n") };

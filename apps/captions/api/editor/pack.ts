@@ -6,7 +6,7 @@ import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { libraryDb } from "../library/db";
 import { checkRender, detectVideoAnomalies, probe, type ProbeSummary, type RenderCheck, type VideoAnomalyReport } from "../library/media/probe";
-import { comparePictures, sampleArgs } from "../../public/helper/film-check.mjs";
+import { comparePictures, formatStillSummary, sampleArgs } from "../../public/helper/film-check.mjs";
 import { runMediaBuffer } from "../library/media/run";
 import { heldOn } from "../library/places";
 import { parseProbeMeta } from "../library/query";
@@ -550,6 +550,7 @@ export interface LocalRenderCheckResult {
   audio: AudioQcReport | null;
   scriptCoverage?: ScriptCoverageReport;
   issues: string[];
+  notes?: string[];
   frames?: Array<{ label: string; timeS: number; mimeType: "image/jpeg"; data: string }>;
 }
 
@@ -596,6 +597,7 @@ export async function runRenderCheck(
   ]);
 
   const issues: string[] = [];
+  const notes: string[] = [];
   if (!video.ok) issues.push(video.why);
   if (p.vcodec) {
     if (!anomalies || anomalies.unchecked) {
@@ -631,11 +633,8 @@ export async function runRenderCheck(
   if (!pictures) issues.push("Picture repetition could not be checked. Inspect the master before delivery.");
   else {
     if (pictures.matches.length) issues.push(`Possible replay at ${pictures.matches[0]!.at_s}s. Compare with ${pictures.matches[0]!.from_s}s and check all matches before filing.`);
-    if (pictures.still.length && (!anomalies?.frozenFrames.length || pictures.still.some((s) => s.kind === "near_static"))) {
-      const pct = Math.round(pictures.still_ratio * 100);
-      const sample = pictures.still.slice(0, 4).map((s) => `${s.at_s}s for ${s.duration_s}s (${s.kind})`).join(", ");
-      issues.push(`Near-static/frozen stretch(es) (${pct}% of video): ${sample}. Inspect multiple frames to confirm intentional hold vs lifeless static slide.`);
-    }
+    const stillNote = formatStillSummary(pictures);
+    if (stillNote) notes.push(stillNote);
   }
 
   let scriptCoverage: ScriptCoverageReport | undefined;
@@ -692,6 +691,7 @@ export async function runRenderCheck(
     audio,
     ...(scriptCoverage ? { scriptCoverage } : {}),
     issues,
+    ...(notes.length ? { notes } : {}),
     ...(frames?.length ? { frames } : {}),
   };
 }

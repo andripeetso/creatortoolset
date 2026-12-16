@@ -156,6 +156,13 @@ export function parseAudioMetrics(stderr, durationS = 0) {
   };
 }
 
+export function formatStillSummary(pictures) {
+  if (!pictures || typeof pictures !== "object" || !pictures.still?.length) return null;
+  const pct = Math.round((pictures.still_ratio || 0) * 100);
+  const sample = pictures.still.slice(0, 4).map(s => `${s.at_s}s for ${s.duration_s}s (${s.kind})`).join(", ");
+  return `Frozen/near-static stretch(es) (${pct}% of video): ${sample}. Inspect multiple frames to confirm intentional hold vs lifeless static slide.`;
+}
+
 export function summarizeIssues({ pictures, audioMetrics, durationS = 0 }) {
   const issues = [];
   if (pictures && typeof pictures === "object") {
@@ -167,19 +174,18 @@ export function summarizeIssues({ pictures, audioMetrics, durationS = 0 }) {
       const sample = pictures.matches.slice(0, 4).map(m => `${m.at_s}s repeats ${m.from_s}s (${m.duration_s}s)`).join(", ");
       issues.push(`Possible replay(s): ${sample}. Compare both times with sound.`);
     }
-    if (pictures.still?.length) {
-      const pct = Math.round((pictures.still_ratio || 0) * 100);
-      const sample = pictures.still.slice(0, 4).map(s => `${s.at_s}s for ${s.duration_s}s (${s.kind})`).join(", ");
-      issues.push(`Frozen/near-static stretch(es) (${pct}% of video): ${sample}. Inspect multiple frames to confirm intentional hold vs lifeless static slide.`);
-    }
+    const stillNote = formatStillSummary(pictures);
+    if (stillNote) issues.push(stillNote);
   }
   if (audioMetrics) {
-    const midSilences = (audioMetrics.silences || []).filter(
-      s => s.duration_s >= 0.55 && s.start_s >= 0.25 && (!durationS || s.end_s <= durationS - 0.35),
-    );
-    if (midSilences.length) {
-      const sample = midSilences.slice(0, 4).map(s => `${s.start_s}s–${s.end_s}s (${s.duration_s}s)`).join(", ");
-      issues.push(`Mid-video silence gap(s): ${sample}. Listen for accidental dead air.`);
+    // Ignore brief (< 1.5s) leading/trailing fade-in/out padding, but catch mid-video gaps >= 0.55s and long muted intros/outros >= 1.5s.
+    const notableSilences = (audioMetrics.silences || []).filter(s => {
+      const atEdge = s.start_s < 0.25 || (durationS > 0 && s.end_s > durationS - 0.35);
+      return atEdge ? s.duration_s >= 1.5 : s.duration_s >= 0.55;
+    });
+    if (notableSilences.length) {
+      const sample = notableSilences.slice(0, 4).map(s => `${s.start_s}s–${s.end_s}s (${s.duration_s}s)`).join(", ");
+      issues.push(`Silence gap(s): ${sample}. Listen for accidental dead air or muted intro/outro.`);
     }
     if (audioMetrics.true_peak_dbfs !== null && audioMetrics.true_peak_dbfs > -1.0) {
       issues.push(`Audio true peak (${audioMetrics.true_peak_dbfs} dBFS) is close to or above 0 dBFS.`);
@@ -206,10 +212,11 @@ async function inspectLocal() {
   if (!file || (framesOnly && (!dir || !times.length)) || times.some(t => !Number.isFinite(+t) || +t < 0)) throw Error("Give FILE [NEW_FRAME_FOLDER SECONDS ...]");
   const input = resolve(file);
   const probe = JSON.parse(execFileSync("ffprobe", ["-v","error","-show_entries","stream=codec_type,codec_name,width,height:format=duration","-of","json",input], { encoding: "utf8" }));
-  const durationS = Number(probe?.format?.duration) || 0;
   const ff = args => execFileSync("ffmpeg", ["-nostdin","-hide_banner","-v","error",...args], { maxBuffer: 1024 ** 3 });
   const report = { ...probe, pictures: framesOnly ? "Frames only" : comparePictures(ff(["-i",input,...sampleArgs])), audio: framesOnly ? "Unchecked" : "No audio stream", frames: [] };
   if (!framesOnly && !report.pictures.samples) throw Error("No video samples were decoded.");
+  const durationS = Number(probe?.format?.duration)
+    || (typeof report.pictures === "object" && report.pictures.fps ? report.pictures.samples / report.pictures.fps : 0);
   if (!framesOnly && probe.streams.some(s => s.codec_type === "audio")) {
     // Silence boundaries and levels are evidence for listening, never a claim that a cue sounds right.
     const { spawnSync } = await import("node:child_process");

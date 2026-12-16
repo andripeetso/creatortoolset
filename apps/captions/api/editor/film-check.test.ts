@@ -67,12 +67,13 @@ it("detects sustained frozen and near-static stretches while ignoring black runs
   expect(res.still_ratio).toBeCloseTo(36 / 54, 2);
 });
 
-it("parses structured audio_metrics and summarizes mid-video silence, loudness, and still issues", () => {
+it("parses structured audio_metrics (including unclosed EOF silence) and flags mid-video gaps plus long muted intros/outros", () => {
   const stderr = [
     "[silencedetect @ 0x1] silence_start: 0.000",
     "[silencedetect @ 0x1] silence_end: 0.600 | silence_duration: 0.600",
     "[silencedetect @ 0x1] silence_start: 14.100",
     "[silencedetect @ 0x1] silence_end: 15.050 | silence_duration: 0.950",
+    "[silencedetect @ 0x1] silence_start: 17.800",
     "[Parsed_ebur128_1 @ 0x2] t: 10.0  M: -18.0 S: -17.5     I: -19.2 LUFS",
     "Summary:",
     "  Integrated loudness:",
@@ -88,6 +89,7 @@ it("parses structured audio_metrics and summarizes mid-video silence, loudness, 
   expect(metrics.silences).toEqual([
     { start_s: 0, end_s: 0.6, duration_s: 0.6 },
     { start_s: 14.1, end_s: 15.05, duration_s: 0.95 },
+    { start_s: 17.8, end_s: 20, duration_s: 2.2 },
   ]);
 
   const issues = summarizeIssues({
@@ -97,9 +99,16 @@ it("parses structured audio_metrics and summarizes mid-video silence, loudness, 
   });
   expect(issues.some(i => i.includes("near_static") && i.includes("18%"))).toBe(true);
   expect(issues.some(i => i.includes("14.1s–15.05s"))).toBe(true);
+  expect(issues.some(i => i.includes("17.8s–20s"))).toBe(true);
   expect(issues.some(i => i.includes("0s–0.6s"))).toBe(false);
   expect(issues.some(i => i.includes("-0.4 dBFS"))).toBe(true);
   expect(issues.some(i => i.includes("-24.3 LUFS"))).toBe(true);
+
+  const mutedIntroIssues = summarizeIssues({
+    audioMetrics: { integrated_lufs: -17, true_peak_dbfs: -2, silences: [{ start_s: 0, end_s: 6, duration_s: 6 }] },
+    durationS: 30,
+  });
+  expect(mutedIntroIssues.some(i => i.includes("0s–6s"))).toBe(true);
 });
 
 it("emits structured audio_metrics and issues from film-check.mjs CLI on a static clip with mid-video silence", () => {
@@ -124,5 +133,5 @@ it("emits structured audio_metrics and issues from film-check.mjs CLI on a stati
   expect(report.audio_metrics.integrated_lufs).not.toBeNull();
   expect(report.audio_metrics.silences.some(s => s.start_s >= 0.9 && s.duration_s >= 0.9)).toBe(true);
   expect(report.issues.some(i => i.includes("Frozen/near-static"))).toBe(true);
-  expect(report.issues.some(i => i.includes("Mid-video silence"))).toBe(true);
+  expect(report.issues.some(i => i.includes("Silence gap(s)"))).toBe(true);
 });

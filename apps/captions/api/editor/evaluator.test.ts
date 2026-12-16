@@ -92,12 +92,14 @@ describe("Independent L2 Skeptical Evaluator", () => {
         video: { ok: true },
         audio: { integratedLufs: -15.8, truePeakDbtp: -1.4, maxShortTermLufs: -14, maxMomentaryLufs: -13, lraLu: 4, sampled: false, issues: [] },
         issues: [],
+        notes: ["Frozen/near-static stretch(es) (25% of video): 4s for 5s (near_static)."],
       },
       frameLabels: ["Frame 1 @ 2.00s", "Frame 2 @ 10.00s"],
     });
     expect(prompt.system).toContain("independent, skeptical");
     expect(prompt.user).toContain("generic purple gradient card");
     expect(prompt.user).toContain("-15.8 LUFS");
+    expect(prompt.user).toContain("Advisory notes: Frozen/near-static stretch(es)");
     expect(prompt.user).toContain("Frame 1 @ 2.00s");
   });
 });
