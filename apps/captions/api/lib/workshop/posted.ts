@@ -192,6 +192,21 @@ export function matchPosted(candidates: Candidate[], posts: OwnPost[], taken = n
   return out;
 }
 
+/**
+ * The posts a finished piece most likely became: those whose words clearly match `text` (its post description) first,
+ * then the newest. `taken` are links already used: a post in one of them is not offered again.
+ */
+export function likelyPosts(text: string, posts: OwnPost[], taken: string[] = [], max = 4): Array<{ post: OwnPost; match: boolean }> {
+  const open = posts.filter((p) => !taken.some((u) => u.includes(p.item.shortcode)));
+  const words = open.map(postWords);
+  const { vec, cos } = tfidf(words);
+  const tv = vec(text);
+  const scored = open.map((post, i) => ({ post, s: cos(vec(words[i]!), tv) }));
+  const best = scored.filter((x) => x.s >= MATCH).sort((a, b) => b.s - a.s).slice(0, 2);
+  const newest = scored.filter((x) => !best.includes(x)).sort((a, b) => b.post.item.takenAt - a.post.item.takenAt);
+  return [...best, ...newest].slice(0, max).map(({ post, s }) => ({ post, match: s >= MATCH }));
+}
+
 /** A session's postings: its list, or (saved before the list existed) the one `posted`. */
 export function postingsOf(m: Pick<SessionMeta, "postings" | "posted">): Posting[] {
   return m.postings ?? (m.posted ? [m.posted] : []);

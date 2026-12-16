@@ -27,8 +27,9 @@ import { FINISHED, KINDS, ROLL_SUBTREE, thumbnailUrl } from "./query";
 import { asTurn } from "./turn";
 import { assetRef, canSee, libraryGatedByPlugin } from "./sources";
 import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll, unfileAssetsRoll, unfileFolderRoll } from "./roll";
-import { workspaceIdOf } from "./describe";
-import { workspaceContext } from "../lib/workshop/context";
+import { libraryWorkspaceId, workspaceIdOf } from "./describe";
+import { readWorkspace, workspaceContext } from "../lib/workshop/context";
+import { projectAccount } from "../lib/workshop/workspace";
 import { canJudge, isSorting, LABEL as SMART_LABEL, ruleOf, sortFolder, suggestWays } from "./smart";
 
 /**
@@ -1333,10 +1334,32 @@ collectionApp.post("/:id/pieces/:pid/items/:iid/postings", async (c) => {
   if (!platform) return c.json({ error: "A platform is needed", code: "invalid" }, 400);
   const url = typeof body?.url === "string" && body.url.trim() ? body.url.trim().slice(0, 500) : null;
   if (url && !/^https?:\/\//.test(url)) return c.json({ error: "A posting link starts with http:// or https://", code: "invalid" }, 400);
-  db()
-    .prepare("INSERT INTO postings (piece_item_id, platform, url, posted_at, created_by) VALUES (?, ?, ?, ?, ?)")
-    .run(item.id, platform, url, Date.now(), user.username);
+  // a link fills the item's "posted, no link yet" row on that platform instead of adding a second one, and is never added twice
+  const same = url ? (db().prepare("SELECT id FROM postings WHERE piece_item_id = ? AND url = ?").get(item.id, url) as { id: number } | undefined) : undefined;
+  const empty = url ? (db().prepare("SELECT id FROM postings WHERE piece_item_id = ? AND platform = ? AND url IS NULL ORDER BY id LIMIT 1").get(item.id, platform) as { id: number } | undefined) : undefined;
+  if (same) return c.json(pieceOf(piece), 201);
+  if (empty) db().prepare("UPDATE postings SET url = ? WHERE id = ?").run(url, empty.id);
+  else
+    db()
+      .prepare("INSERT INTO postings (piece_item_id, platform, url, posted_at, created_by) VALUES (?, ?, ?, ?, ?)")
+      .run(item.id, platform, url, Date.now(), user.username);
   return c.json(pieceOf(piece), 201);
+});
+
+// GET /api/library/:id/pieces/:pid/post-hints?text= → { posts }: the account's own posts the piece most likely became
+// (closest to `text`, its post description, then the newest), without the ones this library already links
+collectionApp.get("/:id/pieces/:pid/post-hints", async (c) => {
+  const user = c.get("user");
+  const libraryId = c.req.param("id");
+  const piece = await writablePiece(user.username, libraryId, c.req.param("pid"));
+  if (!piece) return notFound(c);
+  const taken = db()
+    .prepare("SELECT o.url AS url FROM postings o JOIN piece_items i ON i.id = o.piece_item_id JOIN pieces p ON p.id = i.piece_id WHERE p.library_id = ? AND o.url IS NOT NULL")
+    .all(libraryId) as { url: string }[];
+  const workspace = await readWorkspace(await libraryWorkspaceId(db(), libraryId));
+  const { suggestOwnPosts } = await import("../instagram");
+  const posts = await suggestOwnPosts(user, (c.req.query("text") ?? "").slice(0, 2200), projectAccount(workspace), taken.map((t) => t.url));
+  return c.json({ posts });
 });
 
 // DELETE /api/library/:id/pieces/:pid/items/:iid/postings/:n → the piece; takes out one posting by its id

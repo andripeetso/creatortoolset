@@ -1,5 +1,5 @@
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, uploadSent } from "@contracts/library";
-import type { PieceKind } from "@contracts/library";
+import type { PieceKind, PostHint } from "@contracts/library";
 import { undoable } from "./undo";
 import type {
   LibraryMade,
@@ -819,6 +819,10 @@ export const addPosting = (libraryId: string, pieceId: string, itemId: string, i
 
 export const removePosting = (libraryId: string, pieceId: string, itemId: string, postingId: number) =>
   send<Piece>(`${itemUrl(libraryId, pieceId, itemId)}/postings/${postingId}`, "DELETE");
+
+/** The account's own posts the piece most likely became: closest to `text` (its post description) first, then the newest. */
+export const postHints = (libraryId: string, pieceId: string, text: string) =>
+  send<{ posts: PostHint[] }>(`${pieceUrl(libraryId, pieceId)}/post-hints?text=${encodeURIComponent(text.slice(0, 600))}`, "GET").then((x) => x.posts);
 
 /** addPosting with Undo: the notice `what` takes the new posting out again and hands `back` the piece, or `failed` the error. */
 export async function addPostingUndoable(

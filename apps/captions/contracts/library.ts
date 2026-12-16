@@ -863,6 +863,17 @@ export interface Posting {
   createdBy: string;
 }
 
+/** One of the account's own posts, offered as the post an item became. */
+export interface PostHint {
+  url: string;
+  shortcode: string;
+  takenAt: number;
+  caption: string;
+  thumbnailUrl?: string;
+  /** Its words clearly match the item's post description. */
+  match: boolean;
+}
+
 /**
  * Own-bucket presets for the storage form: Amazon S3 and Cloudflare R2 (with Bunny, the three storages offered; any other
  * S3-compatible provider is typed in by hand), and where each makes its keys. R2's endpoint is per account: `endpoint` is "" and

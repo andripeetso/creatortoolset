@@ -163,6 +163,8 @@ import { keyFor, type Actor } from "./my-keys";
 const typesafeFor = (who: Actor) => keyFor(who, "TYPESAFE_API_KEY").key;
 import { LOCAL_USER, bumpUsage, canSee, findUser, type SessionUser } from "./users";
 import type { LibraryPost, OwnPost } from "./lib/workshop/folder";
+import { likelyPosts } from "./lib/workshop/posted";
+import type { PostHint } from "../contracts/library";
 import { announceSoon } from "./lib/announce-soon";
 import { okId } from "./lib/ids";
 import { renameAtomic, writeJsonAtomic } from "./lib/write-json";
@@ -1046,6 +1048,30 @@ export async function findOwnPost(user: SessionUser, shortcode: string, accountI
   const recent = await withGraphCreds(creds, () => fetchMineCatalog({ cap: 12 })).catch(() => null);
   const item = recent?.items.find((i) => i.shortcode === shortcode);
   return item ? { handle: own.handle, post: { item } } : null;
+}
+
+/**
+ * The user's own posts that a finished piece most likely became (see likelyPosts). Read from the synced catalog plus the
+ * last few the Instagram login lists, so a post made minutes ago is there too.
+ */
+export async function suggestOwnPosts(user: SessionUser, text: string, accountId?: string | null, taken: string[] = []): Promise<PostHint[]> {
+  const own = await ownPostsForWorkshop(user, accountId);
+  if (!own) return [];
+  const posts = [...own.posts];
+  const acc = (await allAccounts()).find((a) => a.owner === user.username && a.username.toLowerCase() === own.handle.toLowerCase());
+  const creds = graphCredsFor(acc);
+  if (creds) {
+    const recent = await withGraphCreds(creds, () => fetchMineCatalog({ cap: 12 })).catch(() => null);
+    for (const item of recent?.items ?? []) if (!posts.some((p) => p.item.shortcode === item.shortcode)) posts.push({ item });
+  }
+  return likelyPosts(text, posts, taken).map(({ post: { item }, match }) => ({
+    url: item.url,
+    shortcode: item.shortcode,
+    takenAt: item.takenAt,
+    caption: (item.caption ?? item.captionPreview ?? "").slice(0, 140),
+    ...(item.thumbnailUrl ? { thumbnailUrl: item.thumbnailUrl } : {}),
+    match,
+  }));
 }
 
 /**

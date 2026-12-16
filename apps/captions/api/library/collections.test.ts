@@ -452,6 +452,13 @@ describe("pieces", () => {
     expect(listed.pieces[0].items[0].postings).toEqual([
       { id: expect.any(Number), platform: "instagram", url: "https://instagram.example/p/1", postedAt: expect.any(Number), createdBy: "owner-a" },
     ]);
+
+    // marked as posted with no link, then the link: one row, and the same link twice stays one
+    const post = (body: unknown) => data(call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/items/${b.id}/postings`, body));
+    await post({ platform: "instagram" });
+    await post({ platform: "instagram", url: "https://instagram.example/p/2" });
+    const again = await post({ platform: "instagram", url: "https://instagram.example/p/2" });
+    expect(again.items.find((i: any) => i.id === b.id).postings.map((x: any) => x.url)).toEqual(["https://instagram.example/p/2"]);
   });
 
   it("sets a piece's type by hand, back to Automatic with null, and refuses a type it does not know", async () => {

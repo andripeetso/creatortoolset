@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sessionsIndex, type OwnPost } from "./folder";
-import { linkCandidates, matchPosted, postedFromUrl, postText, postWords, tfidf, tokenizeWords } from "./posted";
+import { likelyPosts, linkCandidates, matchPosted, postedFromUrl, postText, postWords, tfidf, tokenizeWords } from "./posted";
 
 const DAY = 86_400_000;
 const post = (shortcode: string, takenAt: number, caption: string, extra: Partial<OwnPost> = {}): OwnPost =>
@@ -98,6 +98,19 @@ describe("postWords", () => {
       markdown: "# @creator — Instagram reel\n\n## Caption\n\nPlain caption opening",
     });
     expect(postText(captionOnly)).toBe("Plain caption opening");
+  });
+});
+
+describe("likelyPosts", () => {
+  const posts = [post("TOOLS1", 3 * DAY, TOOLS), post("NEW1", 12 * DAY, "Something else entirely"), post("NEW2", 11 * DAY, "Another unrelated caption"), post("STALE1", 2 * DAY, STALE)];
+
+  it("puts the post matching the description first, then the newest", () => {
+    const got = likelyPosts(TOOLS, posts, [], 3);
+    expect(got.map((g) => [g.post.item.shortcode, g.match])).toEqual([["TOOLS1", true], ["NEW1", false], ["NEW2", false]]);
+  });
+
+  it("offers the newest when nothing matches, and never a post already linked", () => {
+    expect(likelyPosts("", posts, ["https://instagram.example/p/NEW1/"], 2).map((g) => g.post.item.shortcode)).toEqual(["NEW2", "TOOLS1"]);
   });
 });
 

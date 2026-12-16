@@ -53,13 +53,14 @@ import {
 import { cn } from "@/lib/utils";
 import { createDesign } from "@/lib/designs";
 import { useWorkspace } from "@/lib/workspace";
-import type { AssetCard, LibrarySummary, Piece, PieceItem } from "@contracts/library";
+import type { AssetCard, LibrarySummary, Piece, PieceItem, PostHint } from "@contracts/library";
 import { PLATFORMS } from "@contracts/connectors";
 import { Button } from "@/components/ui/button";
 import {
   addPieceItem,
   addPosting,
   addPostingUndoable,
+  postHints,
   describeFinalsPiece,
   getAsset,
   getFinalsDescribeStatus,
@@ -236,6 +237,7 @@ export function PostingForm({ onAdd, onCancel }: { onAdd: (input: { platform: st
     >
       <input
         aria-label="Post link"
+        placeholder="Paste the post's link"
         autoFocus
         type="url"
         value={url}
@@ -265,6 +267,40 @@ export function PostingForm({ onAdd, onCancel }: { onAdd: (input: { platform: st
         Cancel
       </Button>
     </form>
+  );
+}
+
+/** The account's own posts this piece most likely became, one click to link. Shows nothing when there are none to offer. */
+function PostHints({ libraryId, pieceId, text, disabled, onLink }: { libraryId: string; pieceId: string; text: string; disabled: boolean; onLink: (url: string) => void }) {
+  const [hints, setHints] = useState<PostHint[]>([]);
+  useEffect(() => {
+    let live = true;
+    setHints([]);
+    void postHints(libraryId, pieceId, text).then((posts) => live && setHints(posts), () => {});
+    return () => {
+      live = false;
+    };
+  }, [libraryId, pieceId, text]);
+  if (!hints.length) return null;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="text-xs text-zinc-500">Your latest posts on Instagram</span>
+      {hints.map((h) => (
+        <div key={h.shortcode} className="flex items-center gap-2 text-sm">
+          {h.thumbnailUrl ? <img src={h.thumbnailUrl} alt="" className="h-10 w-8 shrink-0 rounded object-cover" /> : <span className="h-10 w-8 shrink-0 rounded bg-zinc-500/15" />}
+          <a href={h.url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 hover:underline">
+            <span className="block truncate">{h.caption || h.url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+            <span className="block text-xs text-zinc-500">
+              {new Date(h.takenAt).toLocaleDateString()}
+              {h.match && <span className="text-violet-500"> · Matches the description</span>}
+            </span>
+          </a>
+          <Button size="sm" variant={h.match ? "default" : "outline"} disabled={disabled} onClick={() => onLink(h.url)}>
+            <Link2 className="h-4 w-4" /> Link
+          </Button>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -1079,6 +1115,8 @@ export function PieceEditor({
           {pick && (() => {
             const ownDesc = ownDescriptionOf(pick);
             const effDesc = effectiveDescriptionOf(pick);
+            // offered until this version has its Instagram link
+            const hinting = !locked && !pick.postings.some((p) => p.platform === "instagram" && p.url);
             const inherited = !ownDesc && !!linked?.description?.trim();
             const allHaveOwn = many && piece.items.every((it) => !!ownDescriptionOf(it));
             const writingPick = describeRunning && (activeDescribeTargets.length === 0 || activeDescribeTargets.includes(pick.id));
@@ -1166,7 +1204,7 @@ export function PieceEditor({
                   )
                 }
               >
-                {(pick.postings.length > 0 || posting) && (
+                {(pick.postings.length > 0 || posting || hinting) && (
                   <>
                     {pick.postings.map((p) => (
                       <div key={p.id} className="flex items-center gap-2 text-sm">
@@ -1176,7 +1214,7 @@ export function PieceEditor({
                             {p.url.replace(/^https?:\/\/(www\.)?/, "")}
                           </a>
                         ) : (
-                          <span className="flex-1" />
+                          <span className="flex-1 text-zinc-500">No link yet</span>
                         )}
                         <span className="shrink-0 text-xs text-zinc-500">{new Date(p.postedAt).toLocaleDateString()}</span>
                         <button
@@ -1197,6 +1235,15 @@ export function PieceEditor({
                           setPosting(false);
                           void run([() => addPosting(libraryId, piece.id, pick.id, input)]);
                         }}
+                      />
+                    )}
+                    {hinting && (
+                      <PostHints
+                        libraryId={libraryId}
+                        pieceId={piece.id}
+                        text={effDesc}
+                        disabled={locked}
+                        onLink={(url) => void run([() => addPosting(libraryId, piece.id, pick.id, { platform: "instagram", url })])}
                       />
                     )}
                   </>
