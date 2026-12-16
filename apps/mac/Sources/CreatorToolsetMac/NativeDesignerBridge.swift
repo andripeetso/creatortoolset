@@ -173,10 +173,24 @@ final class NativeDesignerBridge {
     private var selection: [Int]?
     private var exportSummary: EditorFrame.DesignerExport?
 
+    /// Recently closed clean designs kept open in the Designer so switching back is instant (oldest first).
+    private struct WarmDoc {
+        let base: URL
+        let designId: String
+        let doc: URL
+        let at: Double
+        let sentModified: Date
+    }
+    private var warmDocs: [WarmDoc] = []
+
     var isRunning: Bool { controlPort != nil && controlToken != nil }
 
     /// How long a closed Designer stays loaded: reopening within it is instant, after it the memory goes back.
     nonisolated static let unloadAfter: Duration = .seconds(300)
+    /// Maximum managed designs kept open in the Designer at once (including the active one).
+    nonisolated static let maxWarmTabs = 3
+    /// Disk budget for clean cached working copies; unsent local edits are never pruned.
+    nonisolated static let maxCacheBytes = 512 * 1024 * 1024
 
     /// Where the working copies are kept (a test names a folder of its own).
     var workRoot = appSupport
@@ -211,8 +225,8 @@ final class NativeDesignerBridge {
     }
 
     /// A working copy left in `folder` that holds a save the server does not have, with what was last sent of it: one
-    /// written after that, or never sent at all (a design rebuilt here whose first save never arrived). A copy the
-    /// server has all of is taken away: the server's is fetched again.
+    /// written after that, or never sent at all (a design rebuilt here whose first save never arrived). Clean copies
+    /// stay on disk as a cache and return nil here.
     nonisolated static func unsentCopy(in folder: URL) -> (copy: URL, sent: Sent?)? {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         guard let copy = files.first(where: { $0.pathExtension == "figcraft" }) else { return nil }
@@ -220,9 +234,58 @@ final class NativeDesignerBridge {
         // Compare in the stored time base. Converting the saved seconds back to Date can round
         // down and make an unchanged copy look like a newer edit on the next open.
         guard let written = modified(copy), let sent, written.timeIntervalSince1970 <= sent.modified else { return (copy, sent) }
-        try? FileManager.default.removeItem(at: copy)
-        try? FileManager.default.removeItem(at: sentFile(in: folder))
         return nil
+    }
+
+    /// A clean cached working copy in `folder` that matches the server's `at` timestamp.
+    nonisolated static func cachedCopy(in folder: URL, matching at: Double?) -> URL? {
+        guard let at else { return nil }
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        guard let copy = files.first(where: { $0.pathExtension == "figcraft" }) else { return nil }
+        guard let written = modified(copy),
+              let sent = (try? Data(contentsOf: sentFile(in: folder))).flatMap({ try? JSONDecoder().decode(Sent.self, from: $0) }),
+              written.timeIntervalSince1970 <= sent.modified,
+              sent.at == at else { return nil }
+        return copy
+    }
+
+    /// Removes stale cached `.figcraft` files and `sent.json` from a folder that has no unsent edits.
+    private nonisolated static func removeCleanFiles(in folder: URL) {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "figcraft" || file.lastPathComponent == "sent.json" {
+            try? fm.removeItem(at: file)
+        }
+    }
+
+    /// Trims clean cached working folders oldest-first once their combined size passes `maxBytes`.
+    /// Folders in `protected` (active or warm tabs) and folders with unsent edits are never removed.
+    nonisolated static func pruneDiskCache(in root: URL, keeping protected: Set<URL>, maxBytes: Int = maxCacheBytes) {
+        let work = root.appendingPathComponent("designer/work")
+        let fm = FileManager.default
+        guard let hosts = try? fm.contentsOfDirectory(at: work, includingPropertiesForKeys: nil) else { return }
+        let protectedPaths = Set(protected.map { $0.standardizedFileURL.path })
+        var clean: [(folder: URL, bytes: Int, used: Date)] = []
+        for host in hosts {
+            guard let folders = try? fm.contentsOfDirectory(at: host, includingPropertiesForKeys: nil) else { continue }
+            for folder in folders {
+                if protectedPaths.contains(folder.standardizedFileURL.path) { continue }
+                if unsentCopy(in: folder) != nil { continue }
+                let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+                guard let copy = files.first(where: { $0.pathExtension == "figcraft" }) else { continue }
+                let bytes = (try? copy.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let used = modified(sentFile(in: folder)) ?? modified(copy) ?? .distantPast
+                clean.append((folder, bytes, used))
+            }
+        }
+        clean.sort { $0.used > $1.used }
+        var total = 0
+        for (index, item) in clean.enumerated() {
+            total += item.bytes
+            if index > 0 && total > maxBytes {
+                try? fm.removeItem(at: item.folder)
+            }
+        }
     }
 
     nonisolated static func modified(_ file: URL) -> Date? {
@@ -604,49 +667,116 @@ final class NativeDesignerBridge {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let kept = (info["native"] as? [String: Any])?["at"] as? Double
             let original = info["updatedAt"] as? Double
-            if kept == nil, let source, source != original { throw NativeEditorRPCError.remoteError("This design changed. Open it again to convert the current version.") }
-            let left = Self.unsentCopy(in: folder)
-            let doc = left?.copy ?? folder.appendingPathComponent(designerFileName(info["name"] as? String ?? ""))
-            if left != nil {
-                progress("canvas")
-                _ = try await run("file.open", ["path": doc.path], timeout: 120)
-            } else if let kept {
-                progress("download")
-                let (downloaded, _) = try await site.download("/api/designs/\(designId)/native?v=\(Int64(kept))")
-                try? FileManager.default.removeItem(at: doc)
-                try FileManager.default.moveItem(at: downloaded, to: doc)
-                if let written = Self.modified(doc) { Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: kept), in: folder) }
-                progress("canvas")
-                _ = try await run("file.open", ["path": doc.path], timeout: 120)
-            } else if let script {
-                let pictures = folder.appendingPathComponent("pictures")
-                try FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
-                for (index, id) in script.pictures.enumerated() {
-                    progress("pictures", index + 1, script.pictures.count)
-                    let (downloaded, _) = try await site.download("/api/designs/\(designId)/pictures/\(id)")
-                    try? FileManager.default.removeItem(at: pictures.appendingPathComponent(id))
-                    try FileManager.default.moveItem(at: downloaded, to: pictures.appendingPathComponent(id))
+
+            var doc: URL = folder.appendingPathComponent(designerFileName(info["name"] as? String ?? ""))
+            var reusedWarm = false
+            var warmDirty = false
+            var openedAt = kept
+            var openedSent: Date?
+            var openedSource = original
+
+            if let warmIndex = warmDocs.firstIndex(where: { $0.base == site.base && $0.designId == designId }) {
+                let warm = warmDocs[warmIndex]
+                let docs = (try? await run("doc.list", [:], timeout: 5) as? [[String: Any]]) ?? []
+                if let tab = Self.entry(of: warm.doc, in: docs), let index = tab["index"] as? Int {
+                    let dirtyTab = tab["dirty"] as? Bool == true || Self.unsent(copyModified: Self.modified(warm.doc), sentModified: warm.sentModified)
+                    if dirtyTab || (kept != nil && warm.at == kept) {
+                        if tab["active"] as? Bool != true {
+                            _ = try await run("doc.switch", ["index": index])
+                        }
+                        warmDocs.remove(at: warmIndex)
+                        doc = warm.doc
+                        reusedWarm = true
+                        warmDirty = dirtyTab
+                        openedAt = dirtyTab ? warm.at : kept
+                        openedSent = warm.sentModified
+                        if !dirtyTab, let written = Self.modified(doc) {
+                            Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: kept), in: folder)
+                        }
+                    } else {
+                        warmDocs.remove(at: warmIndex)
+                        try await closeTab(warm.doc)
+                    }
+                } else {
+                    warmDocs.remove(at: warmIndex)
                 }
-                progress("building")
-                _ = try await run("file.new", ["name": String(doc.deletingPathExtension().lastPathComponent)])
-                _ = try await run("command.batch", ["label": "Open design", "commands": designerSteps(script.steps, picturesIn: pictures)], timeout: 300)
-                _ = try await run("file.save", ["path": doc.path], timeout: 120)
-                Self.writeSent(Sent(modified: 0, at: nil, source: original), in: folder)
-                try? FileManager.default.removeItem(at: pictures)   // they are in the document now
-            } else {
-                throw NSError(domain: "NativeDesignerBridge", code: 2, userInfo: [NSLocalizedDescriptionKey: "This design has no Designer document yet."])
+            }
+
+            if !reusedWarm {
+                if kept == nil, let source, source != original { throw NativeEditorRPCError.remoteError("This design changed. Open it again to convert the current version.") }
+                let left = Self.unsentCopy(in: folder)
+                let cached = left == nil ? Self.cachedCopy(in: folder, matching: kept) : nil
+                let targetDoc = folder.appendingPathComponent(designerFileName(info["name"] as? String ?? ""))
+                await evictWarm(keeping: max(0, Self.maxWarmTabs - 1))
+                if let left {
+                    doc = left.copy
+                    progress("canvas")
+                    _ = try await run("file.open", ["path": doc.path], timeout: 120)
+                    // the server's save this document started from. A copy left here says its own; one that never said, while
+                    // the server has a document, started from none of them: its save is refused, and the person picks
+                    openedAt = left.sent?.at ?? (kept == nil ? nil : 0)
+                    openedSent = left.sent.map { Date(timeIntervalSince1970: $0.modified) }
+                    openedSource = left.sent?.source
+                } else if let cached {
+                    if cached.standardizedFileURL != targetDoc.standardizedFileURL {
+                        try? FileManager.default.removeItem(at: targetDoc)
+                        try FileManager.default.moveItem(at: cached, to: targetDoc)
+                        doc = targetDoc
+                    } else {
+                        doc = cached
+                    }
+                    if let written = Self.modified(doc) {
+                        Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: kept), in: folder)
+                        openedSent = written
+                    }
+                    progress("canvas")
+                    _ = try await run("file.open", ["path": doc.path], timeout: 120)
+                    openedAt = kept
+                } else if let kept {
+                    Self.removeCleanFiles(in: folder)
+                    doc = targetDoc
+                    progress("download")
+                    let (downloaded, _) = try await site.download("/api/designs/\(designId)/native?v=\(Int64(kept))")
+                    try? FileManager.default.removeItem(at: doc)
+                    try FileManager.default.moveItem(at: downloaded, to: doc)
+                    if let written = Self.modified(doc) {
+                        Self.writeSent(Sent(modified: written.timeIntervalSince1970, at: kept), in: folder)
+                        openedSent = written
+                    }
+                    progress("canvas")
+                    _ = try await run("file.open", ["path": doc.path], timeout: 120)
+                    openedAt = kept
+                } else if let script {
+                    Self.removeCleanFiles(in: folder)
+                    doc = targetDoc
+                    let pictures = folder.appendingPathComponent("pictures")
+                    try FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
+                    for (index, id) in script.pictures.enumerated() {
+                        progress("pictures", index + 1, script.pictures.count)
+                        let (downloaded, _) = try await site.download("/api/designs/\(designId)/pictures/\(id)")
+                        try? FileManager.default.removeItem(at: pictures.appendingPathComponent(id))
+                        try FileManager.default.moveItem(at: downloaded, to: pictures.appendingPathComponent(id))
+                    }
+                    progress("building")
+                    _ = try await run("file.new", ["name": String(doc.deletingPathExtension().lastPathComponent)])
+                    _ = try await run("command.batch", ["label": "Open design", "commands": designerSteps(script.steps, picturesIn: pictures)], timeout: 300)
+                    _ = try await run("file.save", ["path": doc.path], timeout: 120)
+                    Self.writeSent(Sent(modified: 0, at: nil, source: original), in: folder)
+                    try? FileManager.default.removeItem(at: pictures)   // they are in the document now
+                    openedAt = nil
+                    openedSent = nil
+                } else {
+                    throw NSError(domain: "NativeDesignerBridge", code: 2, userInfo: [NSLocalizedDescriptionKey: "This design has no Designer document yet."])
+                }
             }
             guard generation == gen else { return ["ok": false, "error": "Another design was opened."] }
             activeDesignId = designId
             activeBase = site.base
             activeDoc = doc
-            // the server's save this document started from. A copy left here says its own; one that never said, while
-            // the server has a document, started from none of them: its save is refused, and the person picks
-            activeAt = left == nil ? kept : (left?.sent?.at ?? (kept == nil ? nil : 0))
+            activeAt = openedAt
             savedPage = (info["native"] as? [String: Any])?["page"] as? Int
-            // a copy left here or a design just rebuilt is not on the server yet; one just fetched is
-            sentModified = left != nil ? left?.sent.map { Date(timeIntervalSince1970: $0.modified) } : (kept == nil ? nil : Self.modified(doc))
-            sourceAt = left == nil ? original : left?.sent?.source
+            sentModified = openedSent
+            sourceAt = openedSource
             let frames = (info["native"] as? [String: Any])?["frames"] as? [[String: Any]] ?? []
             savedFrameCount = frames.count
             // Old saves may have stale or missing previews, even when the stored frame list looks complete.
@@ -655,8 +785,11 @@ final class NativeDesignerBridge {
             selection = nil
             lastSend = .distantPast
             lastSendFailed = false
-            isDirty = Self.unsent(copyModified: Self.modified(doc), sentModified: sentModified)
-            _ = try? await run("view.zoomFit")
+            isDirty = warmDirty || Self.unsent(copyModified: Self.modified(doc), sentModified: sentModified)
+            if !reusedWarm {
+                _ = try? await run("view.zoomFit")
+                pruneDiskCache()
+            }
             webView?.editorOpen = true
             if let view, !view.isHidden { view.window?.makeFirstResponder(view) }
             startPolling()
@@ -935,6 +1068,45 @@ final class NativeDesignerBridge {
 
     // MARK: Close
 
+    private func parkWarm(_ entry: WarmDoc) {
+        warmDocs.removeAll { $0.base == entry.base && $0.designId == entry.designId }
+        warmDocs.append(entry)
+    }
+
+    private func closeWarmTab(_ entry: WarmDoc) async -> Bool {
+        guard let docs = try? await run("doc.list", [:], timeout: 5) as? [[String: Any]] else { return false }
+        guard let tab = Self.entry(of: entry.doc, in: docs) else { return true }
+        do {
+            // If the user edited a parked tab directly in Designer, save it to disk before closing
+            // so unsentCopy recovers it on the next open.
+            if tab["dirty"] as? Bool == true {
+                _ = try await rpc("engine.execute", ["command": "file.save", "params": [:], "document": entry.doc.path], timeout: 120)
+            }
+            try await closeTab(entry.doc)
+            return true
+        } catch {
+            AppLog.write("[native-designer] could not close cached tab \(entry.designId): \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func evictWarm(keeping limit: Int) async {
+        var index = 0
+        while warmDocs.count > limit && index < warmDocs.count {
+            if await closeWarmTab(warmDocs[index]) {
+                warmDocs.remove(at: index)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    private func pruneDiskCache() {
+        var keep = Set(warmDocs.map { $0.doc.deletingLastPathComponent() })
+        if let activeDoc { keep.insert(activeDoc.deletingLastPathComponent()) }
+        Self.pruneDiskCache(in: workRoot, keeping: keep)
+    }
+
     @discardableResult
     private func closeDocument() async throws -> String? {
         guard let doc = activeDoc else { return nil }
@@ -945,18 +1117,23 @@ final class NativeDesignerBridge {
             // even if no dirty event has reached the page yet.
             let saved = await saveNow(frames: true)
             let docs = try await run("doc.list") as? [[String: Any]] ?? []
-            if Self.entry(of: doc, in: docs)?["dirty"] as? Bool == true {
+            let tab = Self.entry(of: doc, in: docs)
+            if tab?["dirty"] as? Bool == true {
                 _ = try await onDesign("file.save", [:], timeout: 120)
             }
-            guard Self.modified(doc) != nil else { throw NativeEditorRPCError.remoteError("The working copy is missing.") }
-            try await closeTab(doc)
-            if Self.unsent(copyModified: Self.modified(doc), sentModified: sentModified) {
-                warning = "Your edits are saved on this Mac. Reopen the design to send them to the server."
+            guard let written = Self.modified(doc) else { throw NativeEditorRPCError.remoteError("The working copy is missing.") }
+            let hasUnsent = Self.unsent(copyModified: written, sentModified: sentModified)
+            if !hasUnsent, saved["ok"] as? Bool == true, let at = activeAt, let sentModified, tab != nil,
+               let designId = activeDesignId, let base = activeBase {
+                parkWarm(WarmDoc(base: base, designId: designId, doc: doc, at: at, sentModified: sentModified))
+                await evictWarm(keeping: Self.maxWarmTabs)
             } else {
-                if saved["ok"] as? Bool != true {
+                try await closeTab(doc)
+                if hasUnsent {
+                    warning = "Your edits are saved on this Mac. Reopen the design to send them to the server."
+                } else if saved["ok"] as? Bool != true {
                     warning = "The document is saved. Reopen the design to finish drawing its slides."
                 }
-                try? FileManager.default.removeItem(at: doc.deletingLastPathComponent())
             }
         } catch {
             isDirty = true
@@ -973,6 +1150,7 @@ final class NativeDesignerBridge {
         isDirty = false
         needsPictures = false
         needsRevision = false
+        pruneDiskCache()
         return warning
     }
 
@@ -1076,6 +1254,7 @@ final class NativeDesignerBridge {
             self.controlPort = nil
             self.controlToken = nil
             self.loadedFonts = []
+            self.warmDocs = []
             AppLog.write("[native-designer] unloaded after \(Self.unloadAfter) closed")
         }
     }
@@ -1095,6 +1274,7 @@ final class NativeDesignerBridge {
         controlPort = nil
         controlToken = nil
         loadedFonts = []
+        warmDocs = []
         activeDesignId = nil
         activeBase = nil
         activeDoc = nil

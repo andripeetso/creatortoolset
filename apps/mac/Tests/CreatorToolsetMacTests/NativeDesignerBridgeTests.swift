@@ -459,17 +459,20 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertNil(never?.sent)
         XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path))
 
-        // sent as it is now: the server has all of it, so it goes and the server's is fetched again
+        // sent as it is now: no longer unsent, kept on disk as a clean cache for that server save
         let written = try XCTUnwrap(NativeDesignerBridge.modified(copy))
         NativeDesignerBridge.writeSent(.init(modified: written.timeIntervalSince1970, at: 1_700), in: folder)
         XCTAssertNil(NativeDesignerBridge.unsentCopy(in: folder))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+        XCTAssertEqual(NativeDesignerBridge.cachedCopy(in: folder, matching: 1_700)?.lastPathComponent, copy.lastPathComponent)
+        XCTAssertNil(NativeDesignerBridge.cachedCopy(in: folder, matching: 1_800))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path))
 
         // written again after the last send (the app quit before the next one): kept, with the server's save it started from
         try Data("PK".utf8).write(to: copy)
         let now = try XCTUnwrap(NativeDesignerBridge.modified(copy))
         NativeDesignerBridge.writeSent(.init(modified: now.timeIntervalSince1970 - 5, at: 1_700), in: folder)
         XCTAssertEqual(NativeDesignerBridge.unsentCopy(in: folder)?.sent?.at, 1_700)
+        XCTAssertNil(NativeDesignerBridge.cachedCopy(in: folder, matching: 1_700))
     }
 
     func testALargeDocumentIsNotSentAtEveryChange() {
@@ -542,6 +545,10 @@ final class NativeDesignerBridgeTests: XCTestCase {
             case "file.export":
                 if exportFails { return ["ok": false, "error": "Rendering failed"] }
                 try? Data("png".utf8).write(to: URL(fileURLWithPath: params["path"] as? String ?? ""))
+            case "doc.switch":
+                if let n = params["index"] as? Int, docs.indices.contains(n) {
+                    for i in docs.indices { docs[i]["active"] = (i == n) }
+                }
             case "file.close":
                 if let n = params["index"] as? Int, docs.indices.contains(n) { docs.remove(at: n) }
             default: break
@@ -774,7 +781,8 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertFalse(bridge.isDirty)
         let closed = await request("close")
         XCTAssertEqual(closed["ok"] as? Bool, true)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertNil(NativeDesignerBridge.unsentCopy(in: folder))
+        XCTAssertNotNil(NativeDesignerBridge.cachedCopy(in: folder, matching: 1300))
     }
 
     @MainActor
@@ -950,5 +958,158 @@ final class NativeDesignerBridgeTests: XCTestCase {
         let there = NativeDesignerBridge.workFolder(base: URL(string: "https://studio.tinyacrobatics.example")!, designId: design, root: root)
         XCTAssertEqual(here.path, "/app/designer/work/127.0.0.1-43127/\(design)")
         XCTAssertNotEqual(here, there)
+    }
+
+    @MainActor
+    func testSwitchingBetweenDesignsReusesWarmTabsAndEvictsToDiskCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("designer-warm-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ids = [
+            "00000000-0000-4000-8000-000000000011",
+            "00000000-0000-4000-8000-000000000012",
+            "00000000-0000-4000-8000-000000000013",
+            "00000000-0000-4000-8000-000000000014",
+        ]
+        let fake = FakeSite()
+        fake.answer = { request in
+            let id = ids.first { request.path.contains($0) } ?? ids[0]
+            return (200, #"{"id":"\#(id)","name":"Carousel \#(id.suffix(2))","native":{"at":1000,"revision":"00000000-0000-4000-8000-000000000001","frames":[]}}"#)
+        }
+        fake.bytes = { $0.path.contains("/native?v=") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
+        let designer = Designer()
+        let control = MockControlServer(token: "warm") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        defer { bridge.terminateSynchronously() }
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "warm")
+        var stages: [String] = []
+        bridge.dispatchEvent = { if $0["type"] as? String == "opening", let s = $0["stage"] as? String { stages.append(s) } }
+        func ask(_ action: String, scope: String) async throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        func downloads(of id: String) -> Int {
+            fake.requests.filter { $0.method == "GET" && $0.path.contains("/api/designs/\(id)/native?v=") }.count
+        }
+
+        func assertOk(_ action: String, scope: String) async throws {
+            let reply = try await ask(action, scope: scope)
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+        }
+
+        // Open A, close A, open B, close B, then return to A: warm hit skips download, file.open, and view.zoomFit.
+        try await assertOk(#"open:{"designId":"\#(ids[0])","rect":\#(rect)}"#, scope: "s1")
+        try await assertOk("close", scope: "s1")
+        try await assertOk(#"open:{"designId":"\#(ids[1])","rect":\#(rect)}"#, scope: "s2")
+        try await assertOk("close", scope: "s2")
+        let opensBeforeReturn = designer.commands.filter { $0.command == "file.open" }.count
+        let zoomsBeforeReturn = designer.commands.filter { $0.command == "view.zoomFit" }.count
+        stages = []
+        try await assertOk(#"open:{"designId":"\#(ids[0])","rect":\#(rect)}"#, scope: "s3")
+        XCTAssertEqual(downloads(of: ids[0]), 1, "returning to a warm design never re-downloads")
+        XCTAssertEqual(designer.commands.filter { $0.command == "file.open" }.count, opensBeforeReturn)
+        XCTAssertEqual(designer.commands.filter { $0.command == "view.zoomFit" }.count, zoomsBeforeReturn)
+        XCTAssertEqual(designer.commands.last?.command, "doc.switch")
+        XCTAssertEqual(stages, ["checking"])
+
+        // Open C (3rd managed tab: fits within maxWarmTabs = 3, no eviction yet), then D (4th: evicts oldest warm tab B).
+        try await assertOk("close", scope: "s3")
+        try await assertOk(#"open:{"designId":"\#(ids[2])","rect":\#(rect)}"#, scope: "s4")
+        XCTAssertEqual(designer.commands.filter { $0.command == "file.close" }.count, 0)
+        try await assertOk("close", scope: "s4")
+        try await assertOk(#"open:{"designId":"\#(ids[3])","rect":\#(rect)}"#, scope: "s5")
+        XCTAssertEqual(designer.commands.filter { $0.command == "file.close" }.count, 1, "opening a 4th design evicts the oldest warm tab")
+
+        // Reopening evicted B hits the disk cache: opens locally with no download.
+        try await assertOk("close", scope: "s5")
+        stages = []
+        try await assertOk(#"open:{"designId":"\#(ids[1])","rect":\#(rect)}"#, scope: "s6")
+        XCTAssertEqual(downloads(of: ids[1]), 1, "evicted warm tab still hits the disk cache")
+        XCTAssertEqual(stages, ["checking", "canvas"])
+    }
+
+    @MainActor
+    func testWarmTabReloadsWhenServerAdvancesAndPreservesLocalEditsOnParkedTab() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("designer-warm-stale-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let other = "00000000-0000-4000-8000-000000000022"
+        let lock = NSLock()
+        nonisolated(unsafe) var version = 1000
+        let fake = FakeSite()
+        fake.answer = { request in
+            let id = request.path.contains(other) ? other : self.design
+            let at = id == self.design ? lock.withLock { version } : 1000
+            return (200, #"{"id":"\#(id)","name":"Slides","native":{"at":\#(at),"revision":"00000000-0000-4000-8000-000000000001","frames":[]}}"#)
+        }
+        fake.bytes = { $0.path.contains("/native?v=") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
+        let designer = Designer()
+        let control = MockControlServer(token: "stale") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        defer { bridge.terminateSynchronously() }
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "stale")
+        func ask(_ action: String, scope: String) async throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        func assertOk(_ action: String, scope: String) async throws {
+            let reply = try await ask(action, scope: scope)
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+        }
+
+        // Open design at v1000, park it, advance server to v2000, reopen -> closes stale warm tab and downloads v2000.
+        try await assertOk(#"open:{"designId":"\#(design)","rect":\#(rect)}"#, scope: "s1")
+        try await assertOk("close", scope: "s1")
+        lock.withLock { version = 2000 }
+        let refreshed = try await ask(#"open:{"designId":"\#(design)","rect":\#(rect)}"#, scope: "s2")
+        XCTAssertEqual(refreshed["ok"] as? Bool, true)
+        XCTAssertEqual(refreshed["at"] as? Double, 2000)
+        XCTAssertTrue(fake.requests.contains { $0.path.contains("/api/designs/\(design)/native?v=2000") })
+        XCTAssertEqual(designer.commands.filter { $0.command == "file.close" }.count, 1)
+
+        // Park again at v2000, switch to another design, dirty the parked tab, and advance server to v3000.
+        // Reopening preserves the dirty tab at v2000 instead of silently discarding local edits.
+        try await assertOk("close", scope: "s2")
+        try await assertOk(#"open:{"designId":"\#(other)","rect":\#(rect)}"#, scope: "s3")
+        let own = NativeDesignerBridge.workFolder(base: fake.url, designId: design, root: root).appendingPathComponent("Slides.figcraft").path
+        designer.set { docs in
+            for n in docs.indices where docs[n]["path"] as? String == own { docs[n]["dirty"] = true }
+        }
+        lock.withLock { version = 3000 }
+        let keptDirty = try await ask(#"open:{"designId":"\#(design)","rect":\#(rect)}"#, scope: "s4")
+        XCTAssertEqual(keptDirty["ok"] as? Bool, true)
+        XCTAssertEqual(keptDirty["dirty"] as? Bool, true)
+        XCTAssertEqual(keptDirty["at"] as? Double, 2000)
+        XCTAssertFalse(fake.requests.contains { $0.path.contains("/api/designs/\(design)/native?v=3000") })
+    }
+
+    func testPruneDiskCacheRemovesOldestCleanFoldersOnlyAndProtectsUnsentAndOpen() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("designer-prune-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = URL(string: "http://127.0.0.1:43127")!
+        func makeFolder(_ id: String, bytes: Int, used: Date, unsent: Bool = false) throws -> URL {
+            let folder = NativeDesignerBridge.workFolder(base: base, designId: id, root: root)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("Slides.figcraft")
+            try Data(repeating: 0x41, count: bytes).write(to: file)
+            let written = try XCTUnwrap(NativeDesignerBridge.modified(file))
+            let sentMod = unsent ? written.timeIntervalSince1970 - 10 : written.timeIntervalSince1970
+            NativeDesignerBridge.writeSent(.init(modified: sentMod, at: 1000), in: folder)
+            try FileManager.default.setAttributes([.modificationDate: used], ofItemAtPath: NativeDesignerBridge.sentFile(in: folder).path)
+            return folder
+        }
+        let now = Date()
+        let oldest = try makeFolder("00000000-0000-4000-8000-000000000031", bytes: 10, used: now.addingTimeInterval(-300))
+        let newest = try makeFolder("00000000-0000-4000-8000-000000000032", bytes: 10, used: now)
+        let protected = try makeFolder("00000000-0000-4000-8000-000000000033", bytes: 10, used: now.addingTimeInterval(-400))
+        let dirty = try makeFolder("00000000-0000-4000-8000-000000000034", bytes: 10, used: now.addingTimeInterval(-500), unsent: true)
+
+        NativeDesignerBridge.pruneDiskCache(in: root, keeping: [protected], maxBytes: 12)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldest.path), "oldest clean folder past budget is pruned")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newest.path), "newest clean folder stays within budget")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: protected.path), "open/warm folder is never pruned")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirty.path), "unsent local edits are never pruned")
     }
 }
