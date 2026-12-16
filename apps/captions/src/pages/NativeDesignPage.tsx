@@ -208,7 +208,9 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
   const sentRef = useRef("");
   const dirty = useRef(false);
   const scope = useRef("");
-  const mayEdit = canChange(useMe(), "design");
+  const me = useMe();
+  const mayEdit = canChange(me, "design");
+  const canSendToFinals = canChange(me, "media");
   const [withMotion, setWithMotion] = useState(false);
   useEffect(() => {
     if (phase !== "open" || !mayEdit) return;
@@ -565,7 +567,7 @@ function NativeDesignPage({ design: first, canRender, selectionExport, focus, on
       </AppBar>
       {exportOpen && (
         <DesignExportDialog design={design} scope={scope.current} frames={frames} videos={videos} selected={!!selected}
-          canRender={canRender} busy={busy || otherAt !== undefined} prepare={prepareExport} onClose={() => setExportOpen(false)} />
+          canRender={canRender} canSendToFinals={canSendToFinals} busy={busy || otherAt !== undefined} prepare={prepareExport} onClose={() => setExportOpen(false)} />
       )}
       <h3 className="sr-only" data-picked>
         {pickedText(selection, saved === "saved")}

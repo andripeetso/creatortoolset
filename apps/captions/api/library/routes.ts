@@ -387,7 +387,7 @@ export type SavedTo =
 /** What a save that waited for a computer does once the file is there (work/tasks/library-save.ts runs it): link it to its
  *  Finals piece (and the Workshop project it was sent from), tag a sound effect, or start the edit made from a voice. */
 export type SaveAfter =
-  | { finals: import("./finals").FinalsAdd; session?: string; export?: string }
+  | { finals: import("./finals").FinalsAdd; session?: string; doc?: string; kind?: import("../../contracts/library").PieceKind | null; export?: string }
   | { sfx: { type: string; source: string; license: string; author: string } }
   | { edit: Record<string, unknown>; projectId?: string }
   | { alignment: import("./transcribe").TimedWord[]; edit?: Record<string, unknown>; projectId?: string };
@@ -1668,7 +1668,12 @@ export function mediaFile(versionId: string, kind: string): { key?: string; type
   const original = v.mime ?? "application/octet-stream";
   const output = db().prepare("SELECT 1 FROM output_versions WHERE id=?").get(versionId);
   const hostedProxy = () => output || serverProxy(versionId) ? derived("proxy") : undefined;
-  if (kind === "thumb") return { key: derived("thumb"), type: "image/jpeg" };
+  if (kind === "thumb") {
+    const thumb = derived("thumb");
+    if (thumb) return { key: thumb, type: thumb.endsWith(".png") ? "image/png" : "image/jpeg" };
+    if (output && original.startsWith("image/") && v.source_key && !v.source_key.startsWith("mac:")) return { key: v.source_key, type: original };
+    return { key: undefined, type: "image/jpeg" };
+  }
   if (kind === "proxy") return { key: hostedProxy(), type: "video/mp4", what: "proxy" };
   if (kind === "sprite") return { key: derived("sprite"), type: "image/jpeg" };
   if (kind === "wave") return { key: derived("wave"), type: "application/json" };

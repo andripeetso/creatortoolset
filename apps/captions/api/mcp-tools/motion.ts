@@ -33,7 +33,7 @@ export const motionTools: ToolModule = {
     },
     {
       name: "design_export",
-      description: "Save the open Designer page and draw its slides as PNGs and the moving ones as MP4s. Optional frames selects frame IDs. Returns ordered download links for this save.",
+      description: "Save the open Designer page and draw its slides as PNGs and the moving ones as MP4s. Optional frames selects frame IDs. Returns ordered download links for this save; once exported, finals_add can send the whole page, a named section, or specific frame IDs straight to Finals as a carousel or finished piece.",
       inputSchema: schema({ frames: ids }),
     },
   ],

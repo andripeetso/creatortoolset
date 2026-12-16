@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { AssistantView } from "../../contracts/assistant";
+import type { Design } from "../../contracts/design";
 import type { Piece } from "../../contracts/library";
+import { designerArchive, slidePng } from "../lib/designer-fixture";
 
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "mcp-finals-"));
 process.env.APP_SECRET = "mcp-finals-secret";
@@ -86,7 +88,7 @@ describe("finals_pieces", () => {
     const t = await turn("What can you do with my Finals?");
     for (const who of [anaKey, t.token]) {
       const names = (await rpc(who, "tools/list")).tools!.map((x) => x.name);
-      expect(names).toEqual(expect.arrayContaining(["finals_link_session", "finals_pieces", "finals_piece_update", "finals_piece_trash"]));
+      expect(names).toEqual(expect.arrayContaining(["finals_add", "finals_link_session", "finals_pieces", "finals_piece_update", "finals_piece_trash"]));
       for (const taken of ["finals_list", "finals_rename", "finals_merge", "finals_order", "finals_upload"]) expect(names).not.toContain(taken);
     }
     await t.end();
@@ -201,11 +203,12 @@ describe("finals_piece_update", () => {
     const before = JSON.stringify(await onPage(TUMBLES));
     const other = (await onPage(BEACH)).items[0]!.id;
     for (const [args, words] of [
-      [{ piece: TUMBLES }, "Nothing to change: give a name, a winner, an order, or a version with its version_name or post_description."],
-      [{ piece: TUMBLES, version: A }, "Nothing to change: give a name, a winner, an order, or a version with its version_name or post_description."],
+      [{ piece: TUMBLES }, "Nothing to change: give a name, a kind, a winner, an order, or a version with its version_name or post_description."],
+      [{ piece: TUMBLES, version: A }, "Nothing to change: give a name, a kind, a winner, an order, or a version with its version_name or post_description."],
       [{ name: "No piece" }, "Give piece: the piece's id (finals_pieces lists them)."],
       [{ piece: TUMBLES, version_name: "Wide" }, "Give version: the id of the version whose name or post description this is."],
       [{ piece: TUMBLES, name: "  " }, "A piece needs a name."],
+      [{ piece: TUMBLES, kind: "poster" }, 'kind must be one of reel, carousel, ad, other (or "auto").'],
       [{ piece: TUMBLES, order: A }, "order is a list of version ids."],
       [{ piece: TUMBLES, order: [B, B] }, "order names a version twice."],
       // a refusal comes before the first write: the name given with it is not saved either
@@ -216,6 +219,19 @@ describe("finals_piece_update", () => {
       expect(await tool(anaKey, "finals_piece_update", args)).toMatchObject({ error: true, text: words });
     }
     expect(JSON.stringify(await onPage(TUMBLES))).toBe(before);
+  });
+
+  it("sets and clears a piece's kind and returns kind in finals_pieces", async () => {
+    const set = (await tool(anaKey, "finals_piece_update", { piece: TUMBLES, kind: "carousel" })).value;
+    expect(set.kind).toBe("carousel");
+    expect(set.changed).toEqual(["type set to carousel"]);
+    expect((await tool(anaKey, "finals_pieces", { piece: TUMBLES })).value.kind).toBe("carousel");
+    expect((await onPage(TUMBLES)).kind).toBe("carousel");
+
+    const cleared = (await tool(anaKey, "finals_piece_update", { piece: TUMBLES, kind: "auto" })).value;
+    expect(cleared.kind).toBeUndefined();
+    expect(cleared.changed).toEqual(["type set to automatic"]);
+    expect((await onPage(TUMBLES)).kind).toBeNull();
   });
 });
 
@@ -281,5 +297,127 @@ describe("a piece the page shows as read only", () => {
     expect(await tool(anaKey, "finals_piece_trash", { piece: KEPT })).toMatchObject(refused);
     expect((await onPage(KEPT)).label).toBe("Tiny Acrobatics trailer");
     expect(await inTrash()).toEqual([]);
+  });
+});
+
+describe("finals_add", () => {
+  function validMp4(ms = 4000): Buffer {
+    const box = (kind: string, body = Buffer.alloc(8)) => Buffer.concat([Buffer.from([0, 0, 0, body.length + 8]), Buffer.from(kind, "latin1"), body]);
+    const header = Buffer.alloc(20);
+    header.writeUInt32BE(1000, 12);
+    header.writeUInt32BE(ms, 16);
+    return Buffer.concat([box("ftyp"), box("moov", box("mvhd", header)), box("mdat", Buffer.alloc(40, 7))]);
+  }
+
+  it("sends a mixed PNG + MP4 Designer carousel section to Finals as the assistant, auto-links Workshop, and attaches a clickable work card", async () => {
+    const session = (await tool(anaKey, "workshop_new_session", { title: "Tiny Acrobatics Jumps" })).value;
+    const doc = (await site(anaCookie, `/api/workshop/sessions/${session.id}/docs`)).find((d: { kind: string }) => d.kind !== "notes");
+    expect((await tool(anaKey, "workshop_edit_piece", { session: session.id, piece: doc.id, blocks: [{ text: "Slide 1 hook" }, { text: "Slide 2 clip" }], theirs: true })).error).toBe(false);
+    const created = (await site(anaCookie, "/api/designs", "POST", {
+      name: "Tiny Acrobatics Jumps",
+      kind: "carousel",
+      format: "portrait",
+      session: session.id,
+      doc: doc.id,
+    })) as Design;
+
+    const bytes = await designerArchive({
+      pages: [1],
+      nodes: {
+        1: { id: 1, type: "page", children: [10, 20] },
+        10: { id: 10, type: "section", name: "Style 11 — Jumps", children: [11, 12], transform: [1, 0, 0, 1, 0, 0] },
+        11: { id: 11, type: "frame", name: "Slide 1", transform: [1, 0, 0, 1, 0, 0] },
+        12: { id: 12, type: "frame", name: "Slide 2", transform: [1, 0, 0, 1, 1200, 0] },
+        20: { id: 20, type: "section", name: "Style 1 — Draft", children: [21], transform: [1, 0, 0, 1, 0, 1600] },
+        21: { id: 21, type: "frame", name: "Draft Cover", transform: [1, 0, 0, 1, 0, 0] },
+      },
+    });
+    const saved = (await (await app.request(`/api/designs/${created.id}/native?since=0&source=${created.updatedAt}`, {
+      method: "PUT",
+      headers: { cookie: anaCookie, "content-type": "application/octet-stream" },
+      body: new Uint8Array(bytes),
+    })).json()) as Design;
+    const rev = saved.native!.revision!;
+    const put = (url: string, data: Buffer) =>
+      app.request(url, { method: "PUT", headers: { cookie: anaCookie, "content-type": "application/octet-stream" }, body: new Uint8Array(data) });
+    expect((await put(`/api/designs/${created.id}/native/frames/0?revision=${rev}`, slidePng(1080, 1350))).status).toBe(200);
+    expect((await put(`/api/designs/${created.id}/native/frames/1?revision=${rev}&ms=4000`, slidePng(1080, 1350))).status).toBe(200);
+    expect((await put(`/api/designs/${created.id}/native/frames/1/video?revision=${rev}`, validMp4(4000))).status).toBe(200);
+
+    const t = await turn("Put Style 11 in our Finals");
+    const res = await tool(t.token, "finals_add", { design: created.id, section: "Style 11 — Jumps", name: "Jumps Carousel" });
+    await t.end();
+    expect(res.error).toBe(false);
+    expect(res.value).toMatchObject({
+      name: "Jumps Carousel",
+      kind: "carousel",
+      slides: 2,
+      linked: true,
+      link: `http://localhost/finals/${res.value.id}`,
+    });
+
+    const piece = await onPage(res.value.id);
+    expect(piece.kind).toBe("carousel");
+    expect(piece.items.map((i) => i.label)).toEqual(["Slide 1", "Slide 2"]);
+    expect((await tool(anaKey, "finals_pieces", { piece: res.value.id })).value).toMatchObject({
+      id: res.value.id,
+      kind: "carousel",
+      session: session.id,
+    });
+
+    const reply = await lastReply();
+    expect(reply.steps).toEqual(["Sending to Finals"]);
+    expect(reply.work).toEqual([
+      {
+        id: `finals:${res.value.id}`,
+        kind: "link",
+        title: "Jumps Carousel",
+        href: `/finals/${res.value.id}`,
+        status: "done",
+        detail: "Sent to Finals (2 slides)",
+      },
+    ]);
+  });
+
+  it("creates a multi-item Finals piece directly from library versions", async () => {
+    const d = libraryDb();
+    for (const n of [1, 2]) {
+      const id = `car-img-${n}`;
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, filed_roll) VALUES (?, ?, 'image', ?, ?, 'ana', ?, 'none')").run(id, LIB, `Slide ${n}`, `${id}-v1`, 500 + n);
+      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, state, created_by, created_at) VALUES (?, ?, 1, 'k', 1, ?, 'image/png', 'ready', 'ana', ?)").run(`${id}-v1`, id, `h-${id}`, 500 + n);
+      indexAsset(d, id);
+    }
+
+    const res = await tool(anaKey, "finals_add", {
+      name: "Warmup Guide",
+      kind: "carousel",
+      versions: ["car-img-1-v1", "car-img-2-v1"],
+    });
+    expect(res.error).toBe(false);
+    expect(res.value).toMatchObject({
+      name: "Warmup Guide",
+      kind: "carousel",
+      added: 2,
+      link: `http://localhost/finals/${res.value.id}`,
+    });
+    const piece = await onPage(res.value.id);
+    expect(piece.kind).toBe("carousel");
+    expect(piece.items).toHaveLength(2);
+    expect((await tool(anaKey, "finals_pieces", { piece: res.value.id })).value).toMatchObject({
+      id: res.value.id,
+      name: "Warmup Guide",
+      kind: "carousel",
+    });
+  });
+
+  it("refuses invalid arguments clearly", async () => {
+    expect(await tool(anaKey, "finals_add", {})).toMatchObject({
+      error: true,
+      text: "Give design (a Designer design id) or versions (Media Library version_ids) to send to Finals.",
+    });
+    expect(await tool(anaKey, "finals_add", { design: "d1", versions: ["v1"] })).toMatchObject({
+      error: true,
+      text: "Give either design or versions, not both.",
+    });
   });
 });

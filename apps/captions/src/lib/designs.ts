@@ -40,6 +40,23 @@ export const getDesign = (id: string) => send<Design>(base(id));
 export const saveDesign = (id: string, body: { name?: string; pages?: DesignPage[]; styles?: DesignStyles; since?: number; by?: string; n?: number }, keepalive = false) =>
   send<Design & { notes?: string[]; changes?: string[] }>(base(id), "PUT", body, undefined, keepalive);
 export const deleteDesign = (id: string) => send<{ ok: true }>(base(id), "DELETE");
+export type DesignFinalsResult = {
+  ok: true;
+  pieceId?: string;
+  label: string;
+  kind: "reel" | "carousel" | "ad" | "other" | null;
+  libraryId: string;
+  slides: number;
+  waiting: number;
+  linked: boolean;
+  href: string;
+  message?: string;
+};
+export const sendDesignToFinals = (
+  id: string,
+  body: { frames?: number[]; section?: string | number; posters?: boolean; name?: string; kind?: "reel" | "carousel" | "ad" | "other" | "auto"; pieceId?: string; session?: string; doc?: string; at?: number } = {},
+  signal?: AbortSignal,
+) => send<DesignFinalsResult>(`${base(id)}/finals`, "POST", body, signal);
 export const pictureUrl = (id: string, picture: string) => `${base(id)}/pictures/${picture}`;
 
 /** One of the design's pictures with its background taken away (or a specific object extracted), as a new picture of the design: its id. */

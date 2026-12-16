@@ -1,9 +1,11 @@
-import type { Collection, Piece, PieceItem } from "../../contracts/library";
+import { PIECE_KINDS, type Collection, type Piece, type PieceItem, type PieceKind } from "../../contracts/library";
 import { ToolError, str, when, type Args, type ToolContext, type ToolModule } from "./types";
 
-// Finals for the assistant: the finished pieces a person keeps (a piece holds versions, one can be the winner), read
-// and changed through the routes the Finals pages use. Linking a piece to a Workshop session is api/mcp.ts's own tool
-// (finals_link_session): finals_pieces gives it the piece's id.
+// Finals for the assistant: the finished pieces a person keeps (reels, carousels with image/video slides, ads, and
+// other pieces; a piece holds versions or slides, and one can be the winner), read and changed through the routes the
+// Finals pages use. Linking a piece to a Workshop session is api/mcp.ts's own tool (finals_link_session), and
+// finals_add sends a Designer design/carousel (whole page, named section, or frame IDs) or Media Library versions into
+// Finals directly.
 
 const enc = encodeURIComponent;
 /** Finals is the plain top-level folder named Finals in the account's Media Library (the Finals page finds it the same way). */
@@ -52,7 +54,7 @@ const one = async (ctx: ToolContext, libs: readonly string[], id: unknown) => {
     const at = `${lib}/pieces/${enc(pid)}`;
     try {
       const [piece, trash] = await Promise.all([ctx.json<Piece>(at), ctx.json<{ pieces: Piece[] }>(`${lib}/pieces?trash=1`)]);
-      return { at, piece, trashed: trash.pieces.some((p) => p.id === pid) };
+      return { lib, at, piece, trashed: trash.pieces.some((p) => p.id === pid) };
     } catch (e) {
       firstError ??= e;
     }
@@ -61,12 +63,13 @@ const one = async (ctx: ToolContext, libs: readonly string[], id: unknown) => {
 };
 
 /**
- * A piece as the AI reads it: its versions in the page's order. A version's id here is the one the piece's routes and
- * the Workshop take (the piece item's), never the Media Library's own id of the file.
+ * A piece as the AI reads it: its versions/slides in the page's order. A version's id here is the one the piece's
+ * routes and the Workshop take (the piece item's), never the Media Library's own id of the file.
  */
 const row = (ctx: ToolContext, p: Piece, linked?: Linked, more?: (i: PieceItem) => Args) => ({
   id: p.id,
   name: p.label,
+  ...(p.kind ? { kind: p.kind } : {}),
   versions: p.items.map((i) => ({ id: i.id, ...(i.label ? { name: i.label } : {}), ...(i.winner ? { winner: true } : {}), ...more?.(i) })),
   ...(linked ? { session: linked.sessionId, ...(linked.status ? { session_status: linked.status } : {}) } : {}),
   link: `${ctx.origin}/finals/${p.id}`,
@@ -74,21 +77,58 @@ const row = (ctx: ToolContext, p: Piece, linked?: Linked, more?: (i: PieceItem) 
 
 const given = (a: Args, k: string) => a[k] !== undefined && a[k] !== null;
 
+const parseKind = (raw: unknown): PieceKind | null => {
+  const s = String(raw).trim().toLowerCase();
+  if (!s || s === "auto") return null;
+  if ((PIECE_KINDS as readonly string[]).includes(s)) return s as PieceKind;
+  throw new ToolError(`kind must be one of ${PIECE_KINDS.join(", ")} (or "auto").`);
+};
+
 export const finalsTools: ToolModule = {
   defs: [
     {
       name: "finals_pieces",
       description:
-        "The user's Finals pieces (finished work across all workspace libraries, each kept in versions), newest first: id, name, each version's id and name, which is the winner, the Workshop project it is linked to, its link in the app. limit defaults to 20; piece (an id) gives that one in full, with each version's post description and where it was posted.",
+        "The user's Finals pieces (finished reels, carousels with image/video slides, ads, and other work across all workspace libraries), newest first: id, name, kind (reel, carousel, ad, other), each version/slide's id and name, which is the winner, the Workshop project it is linked to, and its link in the app. limit defaults to 20; piece (an id) gives that one in full, with each version's post description and where it was posted.",
       inputSchema: { type: "object", properties: { limit: { type: "integer" }, piece: str } },
+    },
+    {
+      name: "finals_add",
+      description:
+        "Send finished work into Finals as a card (supports reels, multi-slide carousels with mixed PNG still and MP4 video slides, ads, and other pieces). Pass design (a Designer design id from design_get) to send its slides directly — optionally narrowed to one named or numbered section (section) or specific frame IDs (frames); pass posters: true to send still PNGs instead of MP4s. If the design is linked to a Workshop project/piece, Finals links it automatically. Or pass versions (a list of Media Library version_ids, images or videos) with name (or existing piece id) to build or add to a Finals piece. Optional kind (reel, carousel, ad, other), session (Workshop project id), and workshop_piece (Workshop piece id).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          design: str,
+          section: str,
+          frames: { type: "array", items: { type: "integer", minimum: 0 } },
+          posters: { type: "boolean" },
+          versions: { type: "array", items: str },
+          version: str,
+          name: str,
+          piece: str,
+          kind: { type: "string", enum: [...PIECE_KINDS, "auto"] },
+          session: str,
+          workshop_piece: str,
+        },
+      },
     },
     {
       name: "finals_piece_update",
       description:
-        'Change one Finals piece (piece: its id): name renames it, winner is a version\'s id ("none" clears it), order is version ids first to last (ones left out follow as they are). With version (its id), version_name and post_description set that version\'s own ("" removes it).',
+        'Change one Finals piece (piece: its id): name renames it, kind sets its type (reel, carousel, ad, other, or "auto"), winner is a version\'s id ("none" clears it), order is version/slide ids first to last (ones left out follow as they are). With version (its id), version_name and post_description set that version\'s own ("" removes it).',
       inputSchema: {
         type: "object",
-        properties: { piece: str, name: str, winner: str, order: { type: "array", items: str }, version: str, version_name: str, post_description: str },
+        properties: {
+          piece: str,
+          name: str,
+          kind: { type: "string", enum: [...PIECE_KINDS, "auto"] },
+          winner: str,
+          order: { type: "array", items: str },
+          version: str,
+          version_name: str,
+          post_description: str,
+        },
         required: ["piece"],
       },
     },
@@ -126,13 +166,115 @@ export const finalsTools: ToolModule = {
         ...(all.length > limit ? { note: `The newest ${limit} of ${all.length}: give limit for more.` } : {}),
       };
     },
+    finals_add: async (a, ctx) => {
+      const designId = typeof a.design === "string" ? a.design.trim() : "";
+      const versions = [
+        ...(Array.isArray(a.versions) ? a.versions.map((v) => String(v).trim()).filter(Boolean) : []),
+        ...(typeof a.version === "string" && a.version.trim() ? [a.version.trim()] : []),
+      ];
+      if (designId && versions.length) throw new ToolError("Give either design or versions, not both.");
+      if (!designId && !versions.length) {
+        throw new ToolError("Give design (a Designer design id) or versions (Media Library version_ids) to send to Finals.");
+      }
+
+      if (designId) {
+        const body: Args = {};
+        if (given(a, "section")) body.section = a.section;
+        if (given(a, "frames")) body.frames = a.frames;
+        if (a.posters === true) body.posters = true;
+        if (given(a, "name")) body.name = String(a.name).trim();
+        if (given(a, "piece")) body.pieceId = String(a.piece).trim();
+        if (given(a, "kind")) body.kind = parseKind(a.kind);
+        if (given(a, "session")) body.session = String(a.session).trim();
+        if (given(a, "workshop_piece")) body.doc = String(a.workshop_piece).trim();
+        const r = await ctx.json<{
+          ok: true;
+          pieceId?: string;
+          label: string;
+          kind: PieceKind | null;
+          slides: number;
+          waiting: number;
+          linked: boolean;
+          href: string;
+          message?: string;
+          items: Args[];
+        }>(`/api/designs/${enc(designId)}/finals`, "POST", body);
+        return {
+          ...(r.pieceId ? { id: r.pieceId } : {}),
+          name: r.label,
+          ...(r.kind ? { kind: r.kind } : {}),
+          slides: r.slides,
+          ...(r.waiting ? { waiting: r.waiting } : {}),
+          linked: r.linked,
+          link: `${ctx.origin}${r.href}`,
+          ...(r.message ? { note: r.message } : {}),
+          items: r.items,
+        };
+      }
+
+      const libs = await allLibraries(ctx);
+      const kind = given(a, "kind") ? parseKind(a.kind) : undefined;
+      let targetLib: string;
+      let piece: Piece;
+      if (given(a, "piece")) {
+        const found = await one(ctx, libs, a.piece);
+        if (found.piece.writable === false) throw new ToolError(READ_ONLY);
+        targetLib = found.lib;
+        piece = found.piece;
+        if (kind !== undefined && piece.kind !== kind) {
+          piece = await ctx.json<Piece>(`${targetLib}/pieces/${enc(piece.id)}`, "PATCH", { kind });
+        }
+      } else {
+        const name = given(a, "name") ? String(a.name).trim() : "";
+        if (!name) throw new ToolError("Give name for the new Finals piece (or piece to add into an existing one).");
+        // Find which library owns the first version (fallback to the first accessible library).
+        let ownedLib = libs[0]!;
+        for (const lib of libs) {
+          const check = await ctx.json<{ items: Array<{ versionId?: string }> }>(`${lib}/assets?limit=1&versionId=${enc(versions[0]!)}`).catch(() => null);
+          if (check?.items?.some((x) => x.versionId === versions[0])) {
+            ownedLib = lib;
+            break;
+          }
+        }
+        targetLib = ownedLib;
+        piece = await ctx.json<Piece>(`${targetLib}/pieces`, "POST", {
+          label: name,
+          finals: true,
+          ...(kind !== undefined ? { kind } : versions.length > 1 ? { kind: "carousel" } : {}),
+        });
+      }
+
+      let added = 0;
+      for (const versionId of versions) {
+        if (piece.items.some((i) => i.versionId === versionId)) continue;
+        piece = await ctx.json<Piece>(`${targetLib}/pieces/${enc(piece.id)}/items`, "POST", { versionId });
+        added++;
+      }
+
+      let linked = false;
+      if (given(a, "session")) {
+        const sessionId = String(a.session).trim();
+        await ctx.json(`/api/workshop/sessions/${enc(sessionId)}/finals`, "POST", {
+          pieceId: piece.id,
+          ...(given(a, "workshop_piece") ? { docId: String(a.workshop_piece).trim() } : {}),
+        });
+        linked = true;
+      }
+
+      return {
+        ...row(ctx, piece),
+        added,
+        linked,
+      };
+    },
     finals_piece_update: async (a, ctx) => {
-      if (!["name", "winner", "order", "version_name", "post_description"].some((k) => given(a, k)))
-        throw new ToolError("Nothing to change: give a name, a winner, an order, or a version with its version_name or post_description.");
+      if (!["name", "kind", "winner", "order", "version_name", "post_description"].some((k) => given(a, k)))
+        throw new ToolError("Nothing to change: give a name, a kind, a winner, an order, or a version with its version_name or post_description.");
       const own = given(a, "version_name") || given(a, "post_description");
       if (own && !a.version) throw new ToolError("Give version: the id of the version whose name or post description this is.");
       const name = given(a, "name") ? String(a.name).trim() : undefined;
       if (name === "") throw new ToolError("A piece needs a name.");
+      const kind = given(a, "kind") ? parseKind(a.kind) : undefined;
       if (given(a, "order") && !Array.isArray(a.order)) throw new ToolError("order is a list of version ids.");
       const { at, piece } = await one(ctx, await allLibraries(ctx), a.piece);
       if (piece.writable === false) throw new ToolError(READ_ONLY);
@@ -153,9 +295,17 @@ export const finalsTools: ToolModule = {
       const changed: string[] = [];
       let now = piece;
       const save = async (item: PieceItem, body: Args) => void (now = await ctx.json<Piece>(`${at}/items/${enc(item.id)}`, "PATCH", body));
+      const patch: Args = {};
       if (name !== undefined && name !== piece.label) {
-        now = await ctx.json<Piece>(at, "PATCH", { label: name });
+        patch.label = name;
         changed.push("renamed");
+      }
+      if (kind !== undefined && kind !== (piece.kind ?? null)) {
+        patch.kind = kind;
+        changed.push(kind ? `type set to ${kind}` : "type set to automatic");
+      }
+      if (Object.keys(patch).length) {
+        now = await ctx.json<Piece>(at, "PATCH", patch);
       }
       if (first.length) {
         // positions 1..n in the new order; only a version whose place changed is written, as a drag on the page does
@@ -209,11 +359,26 @@ export const finalsTools: ToolModule = {
   // one line per tool, so each is true whatever the call does (finals_piece_trash also lists and restores)
   steps: {
     finals_pieces: "Looking through your Finals",
+    finals_add: "Sending to Finals",
     finals_piece_update: "Updating a Finals piece",
     finals_piece_trash: "Working in the Finals trash",
   },
-  // a change's card opens the piece
+  // a change's or send's card opens the piece
   work: (name, _a, r) => {
+    if (name === "finals_add" && r.id) {
+      const count = typeof r.slides === "number" ? r.slides : typeof r.added === "number" ? r.added : 0;
+      const unit = r.kind === "carousel" ? (count === 1 ? "slide" : "slides") : (count === 1 ? "item" : "items");
+      return {
+        card: {
+          id: `finals:${String(r.id)}`,
+          kind: "link",
+          title: String(r.name),
+          href: `/finals/${String(r.id)}`,
+          status: "done",
+          detail: count ? `Sent to Finals (${count} ${unit})` : "Sent to Finals",
+        },
+      };
+    }
     const changed = name === "finals_piece_update" && Array.isArray(r.changed) ? r.changed.join(", ") : "";
     return changed
       ? { card: { id: `finals:${String(r.id)}`, kind: "link", title: String(r.name), href: `/finals/${String(r.id)}`, status: "done", detail: changed.replace(/^./, (c) => c.toUpperCase()) } }

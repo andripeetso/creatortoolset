@@ -214,6 +214,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   channel_posts: "analyzer",
 
   // finals
+  finals_add: "finals",
   finals_link_session: "finals",
   finals_pieces: "finals",
   finals_piece_update: "finals",

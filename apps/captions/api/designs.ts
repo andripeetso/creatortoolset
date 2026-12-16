@@ -5,7 +5,8 @@ import path from "node:path";
 import { Hono, type Context } from "hono";
 import { completeFrame, designerDocument, mp4Length } from "./lib/designer-document";
 import { changedItems, editHistory, editNote, nativeItems, pageItems } from "./lib/designer-edits";
-import { mayUse, type SessionUser } from "./users";
+import { mayChange, mayUse, type SessionUser } from "./users";
+import { PIECE_KINDS, type PieceKind } from "../contracts/library";
 import { DESIGN_SOURCES, DESIGN_VIEWING, inDesignWorkspace, LOOK_LISTED } from "./lib/design-guidance";
 import { sendFile } from "./lib/send-file";
 import { designName, framesReady, DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
@@ -35,7 +36,9 @@ import { devicesForActor, isOnline } from "./lib/devices";
 import { pathOn, type PlaceRow } from "./library/mac-look";
 import { pluginLooks } from "./lib/plugin";
 import { PICTURE_EXT, parsePictureUpload } from "./lib/workshop/pictures";
+import { ensureLibrary } from "./library/access";
 import { blobs, libraryDb } from "./library/db";
+import { addToFinals, belowHd, linkFinalsPiece } from "./library/finals";
 import { KEEP_PRIVATE } from "./lib/workshop/prompt";
 import { ownedProjects, resolveProjectId } from "./lib/workshop/workspace";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
@@ -2248,4 +2251,205 @@ designsApp.get("/:id/pictures/:pid", async (c) => {
   const bytes = await readFile(path.join(picturesOf(d.owner, d.id), pid)).catch(() => null);
   if (!bytes) return c.json({ error: "Not found" }, 404);
   return c.body(new Uint8Array(bytes), 200, { "Content-Type": TYPE[pid.split(".")[1]!]!, "Cache-Control": "private, max-age=31536000, immutable" });
+});
+
+async function attachOutputThumb(libraryId: string, versionId: string, pngPath: string): Promise<void> {
+  const db = libraryDb();
+  if (!db.prepare("SELECT 1 FROM output_versions WHERE id = ?").get(versionId)) return;
+  if (db.prepare("SELECT 1 FROM output_files WHERE version_id = ? AND kind = 'thumb'").get(versionId)) return;
+  const st = await stat(pngPath).catch(() => null);
+  if (!st?.isFile() || !st.size) return;
+  const key = `libraries/${libraryId}/outputs/${versionId}/thumb.png`;
+  await blobs.put(key, pngPath);
+  db.prepare("INSERT OR IGNORE INTO output_files (version_id, kind, storage_key, bytes) VALUES (?, 'thumb', ?, ?)").run(versionId, key, st.size);
+}
+
+/**
+ * Send a saved Designer design (all frames on the page, one named/id section, or chosen frame IDs) directly into
+ * Finals as one piece, preserving mixed still PNG and video MP4 slides in document order and linking its Workshop
+ * project and piece when present.
+ */
+designsApp.post("/:id/finals", async (c) => {
+  const user = c.get("user");
+  if (!mayChange(user, "media")) return c.json({ error: "You don't have permission to add to Finals" }, 403);
+  return answer(c, async () => {
+    const b = ((await c.req.json().catch(() => null)) ?? {}) as {
+      frames?: unknown;
+      section?: unknown;
+      name?: unknown;
+      pieceId?: unknown;
+      posters?: unknown;
+      kind?: unknown;
+      session?: unknown;
+      doc?: unknown;
+      at?: unknown;
+    };
+    const d = await mine(c);
+    if (!d.native) throw new DesignError("Open and save this design in Designer first so its slides are rendered.", 409);
+    if (b.at !== undefined && Number(b.at) !== d.native.at) throw new DesignError("The design changed. Try sending to Finals again.", 409);
+
+    const all = d.native.frames.map((frame, index) => ({ frame, index }));
+    if (!all.length) throw new DesignError("This design has no slides to send to Finals.", 400);
+
+    let chosen = all;
+    if (b.frames !== undefined && b.section !== undefined) {
+      throw new DesignError("Pass either frames or section, not both.", 400);
+    }
+    if (b.frames !== undefined) {
+      if (!Array.isArray(b.frames) || !b.frames.length || !b.frames.every((x) => typeof x === "number" && Number.isInteger(x) && x >= 0)) {
+        throw new DesignError("frames must be a non-empty list of frame IDs.", 400);
+      }
+      const want = new Set(b.frames as number[]);
+      chosen = all.filter(({ frame }) => frame.id !== undefined && want.has(frame.id));
+      if (chosen.length !== want.size) throw new DesignError("A requested frame is not on this page.", 400);
+    } else if (b.section !== undefined && b.section !== null && String(b.section).trim() !== "") {
+      const raw = String(b.section).trim();
+      const num = /^\d+$/.test(raw) ? Number(raw) : null;
+      const needle = raw.toLowerCase();
+      chosen = all.filter(({ frame }) => {
+        const s = frame.section;
+        if (!s) return false;
+        if (num !== null && (s.id === num || s.ancestors?.includes(num))) return true;
+        return s.name.trim().toLowerCase() === needle;
+      });
+      if (!chosen.length) {
+        const names = [...new Set(all.map(({ frame }) => frame.section?.name).filter((n): n is string => !!n))];
+        throw new DesignError(
+          names.length ? `No section named "${raw}" on this page. Available sections: ${names.join(", ")}.` : "This page has no named sections.",
+          400,
+        );
+      }
+    }
+
+    const posters = b.posters === true;
+    const prepared: Array<{ index: number; frame: NonNullable<Design["native"]>["frames"][number]; useVideo: boolean; file: string; png: string }> = [];
+    for (const [i, { index, frame }] of chosen.entries()) {
+      if (!frame.w || !frame.h) throw new DesignError(`Slide ${i + 1} (${frame.name}) is still being drawn. Save or export again.`, 409);
+      const png = nativeFrame(d, index);
+      if (!(await stat(png).then((s) => s.isFile() && s.size > 0, () => false))) {
+        throw new DesignError(`Slide ${i + 1} (${frame.name}) has no rendered image yet. Save or export the design first.`, 409);
+      }
+      if (!posters && frame.ms && !frame.video) {
+        throw new DesignError(`Slide ${i + 1} (${frame.name}) has video or motion that has not been exported yet. Export the design first, or send still images with posters: true.`, 409);
+      }
+      const useVideo = !posters && !!frame.video;
+      const file = useVideo ? nativeVideo(d, index) : png;
+      if (useVideo) {
+        if (!(await stat(file).then((s) => s.isFile() && s.size > 0, () => false))) {
+          throw new DesignError(`Slide ${i + 1} (${frame.name}) video file is missing. Export the design again.`, 409);
+        }
+        const small = belowHd(frame.w, frame.h);
+        if (small) throw new DesignError(small, 409);
+      }
+      prepared.push({ index, frame, useVideo, file, png });
+    }
+
+    let pieceKind: PieceKind | null;
+    if (b.kind === undefined) {
+      pieceKind = prepared.length > 1 || d.kind === "carousel" ? "carousel" : null;
+    } else if (b.kind === null || b.kind === "auto") {
+      pieceKind = null;
+    } else if (typeof b.kind === "string" && (PIECE_KINDS as readonly string[]).includes(b.kind)) {
+      pieceKind = b.kind as PieceKind;
+    } else {
+      throw new DesignError(`kind must be one of ${PIECE_KINDS.join(", ")}.`, 400);
+    }
+
+    // Resolve Workshop link: explicit session/doc wins, else the Workshop piece this design was made from.
+    let sessionId: string | undefined;
+    let docId: string | undefined;
+    let sessionProject: string | undefined;
+    const requestedSession = typeof b.session === "string" && b.session.trim() ? b.session.trim() : undefined;
+    const requestedDoc = typeof b.doc === "string" && b.doc.trim() ? b.doc.trim() : undefined;
+    if (requestedSession) {
+      const meta = await ownedSession(requestedSession, user);
+      if (!meta) throw new DesignError("Workshop project not found.", 404);
+      sessionId = meta.id;
+      sessionProject = meta.projectId;
+      if (requestedDoc) {
+        const doc = await readDoc(meta.id, requestedDoc);
+        if (!doc || doc.kind === "notes") throw new DesignError("No such piece in that Workshop project.", 404);
+        docId = doc.id;
+      }
+    } else if (d.from && "session" in d.from) {
+      const meta = await ownedSession(d.from.session, user);
+      if (meta) {
+        sessionId = meta.id;
+        sessionProject = meta.projectId;
+        const doc = await readDoc(meta.id, d.from.doc);
+        if (doc && doc.kind !== "notes") docId = doc.id;
+      }
+    }
+
+    const libraryId = await ensureLibrary(user.username, sessionProject ?? d.project ?? "");
+    if (!libraryId) throw new DesignError("The Media Library is not set up for this workspace.", 409);
+
+    const label = (typeof b.name === "string" && b.name.trim()) ? b.name.trim().slice(0, 120) : d.name;
+    const base = label.replace(/[^\p{L}\p{N} _-]+/gu, " ").trim().replace(/\s+/g, "-") || "design";
+    const digits = Math.max(2, String(prepared.length).length);
+
+    let pieceId = typeof b.pieceId === "string" && b.pieceId.trim() ? b.pieceId.trim() : undefined;
+    let waiting = 0;
+    let waitingMessage: string | undefined;
+    const items: Array<{ index: number; frameId?: number; name: string; kind: "image" | "video"; versionId?: string | null; waiting?: true }> = [];
+
+    for (const [i, slide] of prepared.entries()) {
+      const filename = `${base}-${String(i + 1).padStart(digits, "0")}.${slide.useVideo ? "mp4" : "png"}`;
+      const itemLabel = slide.frame.name?.trim() || `Slide ${i + 1}`;
+      const out = await addToFinals(
+        {
+          owner: user.username,
+          libraryId,
+          label,
+          ...(pieceId ? { pieceId } : {}),
+          item: itemLabel,
+          kind: "export",
+          isImage: !slide.useVideo,
+          pieceKind,
+          width: slide.frame.w,
+          height: slide.frame.h,
+        },
+        {
+          file: slide.file,
+          filename,
+          ...(sessionId ? { session: sessionId } : {}),
+          ...(docId ? { doc: docId } : {}),
+          kind: pieceKind,
+        },
+      );
+      if (!out.ok) {
+        if (out.code === "waiting") {
+          waiting++;
+          waitingMessage ??= out.error;
+          items.push({ index: i + 1, ...(slide.frame.id !== undefined ? { frameId: slide.frame.id } : {}), name: itemLabel, kind: slide.useVideo ? "video" : "image", waiting: true });
+          continue;
+        }
+        throw new DesignError(out.error, out.code === "no_access" || out.code === "not_found" ? 404 : 409);
+      }
+      pieceId = out.pieceId;
+      if (slide.useVideo && out.versionId) {
+        await attachOutputThumb(libraryId, out.versionId, slide.png).catch(() => {});
+      }
+      items.push({ index: i + 1, ...(slide.frame.id !== undefined ? { frameId: slide.frame.id } : {}), name: itemLabel, kind: slide.useVideo ? "video" : "image", versionId: out.versionId });
+    }
+
+    let linked = false;
+    if (pieceId && sessionId) {
+      linked = await linkFinalsPiece(pieceId, sessionId, docId, user.username, pieceKind);
+    }
+
+    return {
+      ok: true,
+      ...(pieceId ? { pieceId } : {}),
+      label,
+      kind: pieceKind,
+      libraryId,
+      slides: items.length - waiting,
+      waiting,
+      linked,
+      href: pieceId ? `/finals/${pieceId}` : "/finals",
+      ...(waitingMessage ? { message: waitingMessage } : {}),
+      items,
+    };
+  });
 });

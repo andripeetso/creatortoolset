@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, FileArchive, FolderOpen, Images, Layers, ListVideo } from "lucide-react";
+import { Link } from "react-router";
+import { CheckCircle2, FileArchive, FolderOpen, Images, Layers, Library, ListVideo } from "lucide-react";
 import type { Design } from "@contracts/design";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { downloadFrames, slideTypes, type ExportProgress, type SlideFormat } from "@/lib/design/export";
+import { sendDesignToFinals, type DesignFinalsResult } from "@/lib/designs";
 import { canChooseExportFolder, chooseExportFolder, releaseExportFolder, showExportFolder, type MacExportFolder } from "@/lib/mac-record";
 import { onNativeDesignerEvent } from "@/lib/native-designer";
 
@@ -14,6 +16,7 @@ type Props = {
   videos: number;
   selected: boolean;
   canRender: boolean;
+  canSendToFinals?: boolean;
   busy: boolean;
   prepare: (format: SlideFormat, signal: AbortSignal) => Promise<{ design: Design; only?: Set<number> }>;
   onClose: () => void;
@@ -29,12 +32,14 @@ function savedFiles(files: string[]) {
   return timeline ? `${media} and an OTIO timeline` : media;
 }
 
-export function DesignExportDialog({ design, scope, frames, videos, selected, canRender, busy, prepare, onClose }: Props) {
+export function DesignExportDialog({ design, scope, frames, videos, selected, canRender, canSendToFinals, busy, prepare, onClose }: Props) {
   const native = canChooseExportFolder();
   const [format, setFormat] = useState<SlideFormat>("slides");
   const [zip, setZip] = useState(false);
+  const [target, setTarget] = useState<"files" | "finals">("files");
   const [phase, setPhase] = useState<"options" | "choosing" | "running" | "stopping" | "done" | "failed" | "stopped">("options");
   const [folder, setFolder] = useState<MacExportFolder>();
+  const [finalsResult, setFinalsResult] = useState<DesignFinalsResult | null>(null);
   const [progress, setProgress] = useState<ExportProgress>({ label: "Preparing slides" });
   const [written, setWritten] = useState<string[]>([]);
   const [error, setError] = useState("");
@@ -61,11 +66,33 @@ export function DesignExportDialog({ design, scope, frames, videos, selected, ca
     if (folder) void releaseExportFolder(folder.id).catch(() => {});
   }, [folder]);
 
+  function prepareWithProgress(signal: AbortSignal) {
+    setProgress({ label: "Preparing slides" });
+    const off = onNativeDesignerEvent((e) => {
+      if (signal.aborted || e.designId !== design.id || (e.scope && e.scope !== scope)) return;
+      if (e.type === "video") {
+        setProgress({
+          label: `Drawing video ${e.n} of ${e.of}`,
+          detail: e.frames ? `Frame ${e.drawn} of ${e.frames}` : undefined,
+          percent: e.frames ? Math.floor(100 * e.drawn / e.frames) : undefined,
+        });
+      } else if (e.type === "export-progress") {
+        setProgress({
+          label: `${e.stage === "slides" ? "Preparing slide" : "Uploading video"} ${e.n} of ${e.of}`,
+          percent: e.of > 1 ? Math.floor(100 * (e.n - 1) / e.of) : undefined,
+        });
+      }
+    });
+    return prepare(format, signal).finally(off);
+  }
+
   async function start() {
     if (active.current || busy) return;
     const controller = new AbortController();
     const { signal } = controller;
     active.current = controller;
+    setTarget("files");
+    setFinalsResult(null);
     setError("");
     setWritten([]);
     setFolder(undefined);
@@ -80,23 +107,7 @@ export function DesignExportDialog({ design, scope, frames, videos, selected, ca
         setFolder(picked);
       }
       setPhase("running");
-      setProgress({ label: "Preparing slides" });
-      const off = onNativeDesignerEvent((e) => {
-        if (signal.aborted || e.designId !== design.id || (e.scope && e.scope !== scope)) return;
-        if (e.type === "video") {
-          setProgress({
-            label: `Drawing video ${e.n} of ${e.of}`,
-            detail: e.frames ? `Frame ${e.drawn} of ${e.frames}` : undefined,
-            percent: e.frames ? Math.floor(100 * e.drawn / e.frames) : undefined,
-          });
-        } else if (e.type === "export-progress") {
-          setProgress({
-            label: `${e.stage === "slides" ? "Preparing slide" : "Uploading video"} ${e.n} of ${e.of}`,
-            percent: e.of > 1 ? Math.floor(100 * (e.n - 1) / e.of) : undefined,
-          });
-        }
-      });
-      const latest = await prepare(format, signal).finally(off);
+      const latest = await prepareWithProgress(signal);
       signal.throwIfAborted();
       await downloadFrames(latest.design, {
         only: latest.only, canRender, format, folder: destination?.id, zip: !native || zip, signal,
@@ -114,8 +125,49 @@ export function DesignExportDialog({ design, scope, frames, videos, selected, ca
     }
   }
 
-  const title = options ? "Export slides" : running ? phase === "stopping" ? "Stopping export" : "Exporting slides"
-    : phase === "failed" ? "Export failed" : phase === "stopped" ? "Export stopped"
+  async function sendToFinals() {
+    if (active.current || busy || format === "timeline") return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    active.current = controller;
+    setTarget("finals");
+    setFinalsResult(null);
+    setError("");
+    setWritten([]);
+    setFolder(undefined);
+    try {
+      setPhase("running");
+      const latest = await prepareWithProgress(signal);
+      signal.throwIfAborted();
+      setProgress({ label: "Sending to Finals" });
+      const sent = await sendDesignToFinals(
+        latest.design.id,
+        {
+          frames: latest.only ? [...latest.only] : undefined,
+          posters: format === "posters",
+          at: latest.design.native?.at,
+        },
+        signal,
+      );
+      signal.throwIfAborted();
+      setFinalsResult(sent);
+      setPhase("done");
+    } catch (e) {
+      if (signal.aborted) setPhase("stopped");
+      else {
+        setError(e instanceof Error && !(e instanceof TypeError) ? e.message : "Could not send the slides to Finals. Check the connection and try again.");
+        setPhase("failed");
+      }
+    } finally {
+      active.current = null;
+    }
+  }
+
+  const title = options ? "Export slides"
+    : running ? phase === "stopping" ? (target === "finals" ? "Stopping send" : "Stopping export") : (target === "finals" ? "Sending to Finals" : "Exporting slides")
+    : phase === "failed" ? (target === "finals" ? "Could not send to Finals" : "Export failed")
+    : phase === "stopped" ? (target === "finals" ? "Send stopped" : "Export stopped")
+    : target === "finals" && finalsResult ? (finalsResult.waiting > 0 && finalsResult.slides === 0 ? "Queued for Finals" : "Sent to Finals")
     : native ? `Saved ${fileCount(written.length)}` : "Download started";
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !running && !choosing) onClose(); }}>
@@ -176,9 +228,22 @@ export function DesignExportDialog({ design, scope, frames, videos, selected, ca
                 </div>
               </div>
             )}
+            {finalsResult && (
+              <div className="flex items-start gap-3 rounded-lg bg-muted/60 p-3 text-sm">
+                <Library className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+                <div className="min-w-0">
+                  <div className="break-words font-medium">{finalsResult.label}</div>
+                  <div className="break-words text-muted-foreground">
+                    {finalsResult.waiting > 0 && finalsResult.slides === 0
+                      ? finalsResult.message ?? `${finalsResult.waiting} slide${finalsResult.waiting === 1 ? "" : "s"} queued for Finals`
+                      : `${finalsResult.slides} slide${finalsResult.slides === 1 ? "" : "s"} in Finals${finalsResult.linked ? " · linked to Workshop" : ""}${finalsResult.waiting > 0 ? ` · ${finalsResult.waiting} queued` : ""}`}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
-        {!native && <p className="text-sm text-muted-foreground">{archive ? "One ZIP file" : "One file"} in Downloads. Update the Mac app to choose a folder.</p>}
+        {!native && target === "files" && <p className="text-sm text-muted-foreground">{archive ? "One ZIP file" : "One file"} in Downloads. Update the Mac app to choose a folder.</p>}
         {error && <p role="alert" className="break-words text-sm text-red-600 dark:text-red-400">{error}</p>}
 
         <DialogFooter className="items-center border-t pt-4">
@@ -186,6 +251,11 @@ export function DesignExportDialog({ design, scope, frames, videos, selected, ca
             <>
               {native && <span className="mr-auto text-sm text-muted-foreground">{archive ? "1 ZIP file" : fileCount(total)}</span>}
               <Button variant="ghost" disabled={choosing} onClick={onClose}>Cancel</Button>
+              {canSendToFinals && format !== "timeline" && (
+                <Button variant="outline" onClick={sendToFinals} disabled={choosing || busy || !frames}>
+                  <Library />Send to Finals
+                </Button>
+              )}
               <Button onClick={start} disabled={choosing || busy || !frames}>
                 {native ? <FolderOpen /> : archive ? <FileArchive /> : null}
                 {native ? "Choose folder…" : archive ? "Download ZIP" : "Download"}
@@ -198,10 +268,15 @@ export function DesignExportDialog({ design, scope, frames, videos, selected, ca
             }}>Stop</Button>
           ) : (
             <>
+              {finalsResult && (
+                <Button variant="outline" asChild>
+                  <Link to={finalsResult.href} onClick={onClose}><Library />Open in Finals</Link>
+                </Button>
+              )}
               {folder && written.length > 0 && <Button variant="outline" onClick={() => void showExportFolder(folder.id).catch(() => setError("Could not open the folder in Finder"))}>
                 <FolderOpen />Open in Finder
               </Button>}
-              {phase === "failed" && <Button variant="outline" onClick={() => { setError(""); setFolder(undefined); setPhase("options"); }}>Retry</Button>}
+              {phase === "failed" && <Button variant="outline" onClick={() => { setError(""); setFolder(undefined); setFinalsResult(null); setTarget("files"); setPhase("options"); }}>Retry</Button>}
               <Button onClick={onClose}>Done</Button>
             </>
           )}

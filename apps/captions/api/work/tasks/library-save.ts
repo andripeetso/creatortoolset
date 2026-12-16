@@ -192,7 +192,7 @@ async function followUp(actor: string, input: LibrarySaveInput, assetId: string,
   if ("finals" in a) {
     const { addToFinals, linkFinalsPiece } = await import("../../library/finals");
     const out = await addToFinals(a.finals, { versionId });
-    if (out.ok && a.session) await linkFinalsPiece(out.pieceId, a.session, undefined, a.finals.owner);
+    if (out.ok && a.session) await linkFinalsPiece(out.pieceId, a.session, a.doc, a.finals.owner, a.kind ?? a.finals.pieceKind ?? null);
     if (out.ok && a.export) await (await import("../../exports")).finalsLanded(a.export, out.pieceId);
     if (!out.ok) console.warn(`[library-save] ${input.filename} not put in Finals: ${out.error}`);
   } else if ("sfx" in a) {

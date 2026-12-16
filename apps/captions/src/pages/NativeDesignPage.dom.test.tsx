@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Design } from "@contracts/design";
 import { useAuth } from "@/lib/auth";
-import { getDesign } from "@/lib/designs";
+import { getDesign, sendDesignToFinals } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { indexZip } from "@contracts/zip-index";
 import { pageContext } from "@/lib/page-context";
@@ -34,7 +34,11 @@ const plain: Design = {
 const kept: Design = { ...plain, native: { at: 1700, size: 2305, frames: [{ name: "Cover", w: 1080, h: 1350 }, { name: "Try it today", w: 1080, h: 1350 }] } };
 
 let served = plain;
-vi.mock("@/lib/designs", async (real) => ({ ...(await real<typeof import("@/lib/designs")>()), getDesign: vi.fn(async () => served) }));
+vi.mock("@/lib/designs", async (real) => ({
+  ...(await real<typeof import("@/lib/designs")>()),
+  getDesign: vi.fn(async () => served),
+  sendDesignToFinals: vi.fn(),
+}));
 vi.mock("@/lib/design/own-fonts", async (real) => ({
   ...(await real<typeof import("@/lib/design/own-fonts")>()),
   loadOwnFonts: async () => {},
@@ -120,7 +124,9 @@ const show = async (design: Design, onDone?: () => void) => {
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  await act(async () => root!.render(<DesignGate id={design.id} onDone={onDone} page={() => <p>the page's own designer</p>} />));
+  await act(async () => root!.render(
+    <MemoryRouter><DesignGate id={design.id} onDone={onDone} page={() => <p>the page's own designer</p>} /></MemoryRouter>,
+  ));
   // the design, then the Mac app's answer
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
   await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
@@ -890,5 +896,56 @@ describe("where a design opens", () => {
     await press("Try again");
     expect(asks.filter((a) => a.startsWith("native-designer:open:"))).toHaveLength(2);
     expect(host!.textContent).not.toContain("Try again");
+  });
+
+  it("sends slides directly to Finals from the export dialog and hides the button on timeline format or without Finals permission", async () => {
+    const clip: Design = {
+      ...kept,
+      native: {
+        ...kept.native!,
+        frames: [
+          { id: 10, name: "Cover", w: 1080, h: 1350 },
+          { id: 11, name: "Clip", w: 1080, h: 1350, ms: 4000, video: true },
+        ],
+      },
+    };
+    vi.mocked(sendDesignToFinals).mockReset();
+    vi.mocked(sendDesignToFinals).mockResolvedValueOnce({
+      ok: true,
+      pieceId: "pce_carousel1",
+      label: clip.name,
+      kind: "carousel",
+      libraryId: "lib_1",
+      slides: 2,
+      waiting: 0,
+      linked: true,
+      href: "/finals/pce_carousel1",
+    });
+
+    macApp(true, true, (action) => (action === "native-designer:status" ? { videos: true, selectionExport: true } : undefined));
+    await show(clip);
+    await press("Export 1 PNG and 1 MP4");
+    expect(dialog()!.textContent).toContain("Send to Finals");
+
+    // Timeline (.otio) format cannot be sent to Finals directly
+    await choose("timeline");
+    expect(dialog()!.textContent).not.toContain("Send to Finals");
+
+    await choose("posters");
+    await press("Send to Finals");
+    expect(sendDesignToFinals).toHaveBeenCalledWith(
+      clip.id,
+      { frames: undefined, posters: true, at: 1700 },
+      expect.any(AbortSignal),
+    );
+    expect(dialog()!.textContent).toContain("Sent to Finals");
+    expect(dialog()!.textContent).toContain("2 slides in Finals · linked to Workshop");
+    expect(dialog()!.querySelector('a[href="/finals/pce_carousel1"]')?.textContent).toContain("Open in Finals");
+    await press("Done");
+
+    // Without Finals/Media permission, Send to Finals is hidden
+    await act(async () => useAuth.setState({ required: true, me: { username: "tinyacrobatics", role: "user", cloud: false, off: ["media"] } }));
+    await press("Export 1 PNG and 1 MP4");
+    expect(dialog()!.textContent).not.toContain("Send to Finals");
   });
 });

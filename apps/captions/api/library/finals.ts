@@ -57,6 +57,8 @@ export interface FinalsAdd {
   kind: "export" | "review";
   /** Images (carousel slides, static ads) skip the 1080p video guard. */
   isImage?: boolean;
+  /** Explicit Finals piece type (e.g. "carousel" for mixed still/video slides). */
+  pieceKind?: PieceKind | null;
   width: number;
   height: number;
 }
@@ -66,7 +68,7 @@ export type FinalsSource =
   | { versionId: string }
   /** once a save that waited lands: `session`, the Workshop project it was sent from, is linked to its piece; `export`,
    *  the export whose Finals state then says it is sent */
-  | { file: string; filename: string; session?: string; export?: string }
+  | { file: string; filename: string; session?: string; doc?: string; kind?: PieceKind | null; export?: string }
   | { external: { source: string; kind: string; externalId: string; title: string } };
 
 export type FinalsOutcome =
@@ -142,7 +144,13 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
     } else {
       const saved = await saveToLibrary(input.owner, source.file, source.filename, [], input.libraryId, false, undefined, {
         finals: true,
-        after: { finals: input, ...(source.session ? { session: source.session } : {}), ...(source.export ? { export: source.export } : {}) },
+        after: {
+          finals: input,
+          ...(source.session ? { session: source.session } : {}),
+          ...(source.doc ? { doc: source.doc } : {}),
+          ...(source.kind !== undefined ? { kind: source.kind } : {}),
+          ...(source.export ? { export: source.export } : {}),
+        },
       });
       if (!saved) return { ok: false, code: "no_access", error: "Not allowed" };
       if ("error" in saved) return { ok: false, code: "failed", error: saved.error };
@@ -174,15 +182,18 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
     ) as { id: string } | undefined;
     if (!piece) {
       const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      d.prepare("INSERT INTO pieces (id, library_id, collection_id, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+      d.prepare("INSERT INTO pieces (id, library_id, collection_id, label, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
         id,
         input.libraryId,
         collectionId,
         input.label,
+        input.pieceKind ?? null,
         input.owner,
         Date.now(),
       );
       piece = { id };
+    } else if (input.pieceKind) {
+      d.prepare("UPDATE pieces SET kind = COALESCE(kind, ?) WHERE id = ?").run(input.pieceKind, piece.id);
     }
     if (ref) {
       addExternalItem(piece.id, ref, input.item);
