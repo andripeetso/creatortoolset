@@ -334,6 +334,66 @@ final class ReviewCacheTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: partA.path))
     }
 
+    func testResumedDownloadChainsCapped206RangeChunksToCompletion() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-capped-206-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let origin = URL(string: "https://studio.example.com")!
+        let target = "/api/review/assets/a1/v/12/play?c=12"
+        let full = Data((0..<220).map { UInt8(($0 * 7) & 0xff) })
+        let dest = ReviewCache.file(in: tmp, target: target)
+        let part = ReviewCache.partFile(for: dest)
+        try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try full.subdata(in: 0..<50).write(to: part)
+
+        let rangesLock = NSLock()
+        var ranges: [String] = []
+        let chunkCap = 60
+
+        StubReviewProtocol.reset { proto, req in
+            let url = req.url!
+            let range = req.value(forHTTPHeaderField: "Range") ?? ""
+            rangesLock.withLock { ranges.append(range) }
+            let start = Int(range.replacingOccurrences(of: "bytes=", with: "").replacingOccurrences(of: "-", with: "")) ?? 0
+            let end = min(full.count - 1, start + chunkCap - 1)
+            let slice = full.subdata(in: start..<(end + 1))
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 206,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "video/mp4",
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": "bytes \(start)-\(end)/\(full.count)",
+                    "Content-Length": "\(slice.count)",
+                ]
+            )!
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didLoad: slice)
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+        defer { StubReviewProtocol.reset(nil) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubReviewProtocol.self]
+        let cache = ReviewCache(configuration: config)
+
+        let status = cache.ensure(accountFolder: tmp, origin: origin, target: target, expectedBytes: Int64(full.count), cookies: [])
+        if case .downloading(let received, _) = status {
+            XCTAssertEqual(received, 50)
+        } else {
+            XCTFail("expected downloading, got \(status)")
+        }
+
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline && !FileManager.default.fileExists(atPath: dest.path) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        XCTAssertEqual(rangesLock.withLock { ranges }, ["bytes=50-", "bytes=110-", "bytes=170-"])
+        XCTAssertEqual(try Data(contentsOf: dest), full)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+    }
+
     func testPrefetchCachesItemsInBackground() throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-prefetch-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }

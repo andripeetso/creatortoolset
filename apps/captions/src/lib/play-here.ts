@@ -156,7 +156,13 @@ export function usePlayFrom(server: string, local: Local | undefined | (() => Pr
   return { src, onError: () => src && src !== server && setGot({ key, src: server }) };
 }
 
-export type ReviewCacheStatus = { state: "local" } | { state: "ready" } | { state: "caching"; pct: number | null } | null;
+export type ReviewCacheStatus =
+  | { state: "local" }
+  | { state: "ready" }
+  | { state: "caching"; pct: number | null }
+  | { state: "disk_away" }
+  | { state: "no_space" }
+  | null;
 
 /** A src this Mac serves (ctlocal:// or the window's loopback media server), not the server's. */
 export function isLocalSrc(src: string | undefined): boolean {
@@ -201,6 +207,7 @@ export function useReviewPlay(
     let live = true;
     let timer = 0;
     let wasStreaming = false;
+    let errorRetries = 0;
     let unwait = () => {};
     const ctl = new AbortController();
     const keep = (next: { src: string; status: ReviewCacheStatus }) =>
@@ -209,6 +216,7 @@ export function useReviewPlay(
       const ans = await requestReviewCache(server, opts.bytes, opts.checkOnly === true);
       if (!live) return;
       if (ans?.state === "ready") {
+        errorRetries = 0;
         const here = localMediaUrl(ans.path);
         if (!wasStreaming) {
           // it was cached for this account: it plays at once, and goes back to the server's copy if the server now refuses it
@@ -236,6 +244,7 @@ export function useReviewPlay(
         return;
       }
       if (ans?.state === "downloading") {
+        errorRetries = 0;
         wasStreaming = true;
         const pct = ans.total > 0 ? Math.min(99, Math.round((ans.received / ans.total) * 100)) : null;
         keep({ src: server, status: { state: "caching", pct } });
@@ -246,6 +255,27 @@ export function useReviewPlay(
         // checkOnly: another download or the background queue may cache it yet; asked again until then
         wasStreaming = true;
         timer = window.setTimeout(() => void poll(), 2000);
+        keep({ src: server, status: null });
+        return;
+      }
+      if (ans?.state === "disk_away") {
+        wasStreaming = true;
+        keep({ src: server, status: { state: "disk_away" } });
+        timer = window.setTimeout(() => void poll(), 10_000);
+        return;
+      }
+      if (ans?.state === "no_space") {
+        wasStreaming = true;
+        keep({ src: server, status: { state: "no_space" } });
+        return;
+      }
+      if (ans?.state === "error" && !opts.checkOnly && errorRetries < 3) {
+        wasStreaming = true;
+        errorRetries++;
+        keep({ src: server, status: null });
+        // ReviewCache keeps recentErrors for 30 s; retry once that cooldown expires instead of streaming forever
+        timer = window.setTimeout(() => void poll(), 31_000);
+        return;
       }
       keep({ src: server, status: ans?.state === "local_server" ? { state: "local" } : null });
     };

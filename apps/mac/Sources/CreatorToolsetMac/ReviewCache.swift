@@ -50,6 +50,8 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private final class Active {
         let target: String
+        let origin: URL
+        let cookies: [HTTPCookie]
         let expectedBytes: Int64
         let dest: URL
         let part: URL
@@ -61,10 +63,13 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         var received: Int64
         var total: Int64
         var serverExpectedBytes: Int64 = -1
+        var chunkExpectedBytes: Int64 = -1
         var failedMessage: String?
 
-        init(target: String, expectedBytes: Int64, dest: URL, part: URL, task: URLSessionDataTask, resumeOffset: Int64, total: Int64, isPrefetch: Bool) {
+        init(target: String, origin: URL, cookies: [HTTPCookie], expectedBytes: Int64, dest: URL, part: URL, task: URLSessionDataTask, resumeOffset: Int64, total: Int64, isPrefetch: Bool) {
             self.target = target
+            self.origin = origin
+            self.cookies = cookies
             self.expectedBytes = expectedBytes
             self.dest = dest
             self.part = part
@@ -130,7 +135,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
 
     /// Parses `bytes <start>-<end>/<total>` from a 206 `Content-Range` header.
-    static func parseContentRange(_ raw: String?) -> (start: Int64, total: Int64?)? {
+    static func parseContentRange(_ raw: String?) -> (start: Int64, end: Int64, total: Int64?)? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
@@ -138,9 +143,9 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let slash = body.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         guard slash.count == 2 else { return nil }
         let dash = slash[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        guard dash.count == 2, let start = Int64(dash[0]), start >= 0 else { return nil }
+        guard dash.count == 2, let start = Int64(dash[0]), let end = Int64(dash[1]), start >= 0, end >= start else { return nil }
         let total = slash[1] == "*" ? nil : Int64(slash[1])
-        return (start, total)
+        return (start, end, total)
     }
 
     /// Cache destination inside `<accountFolder>/.reviews/dl-<sha256(target)>.mp4`.
@@ -304,6 +309,8 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 task.priority = URLSessionTask.lowPriority
                 let entry = Active(
                     target: item.target,
+                    origin: ctx.origin,
+                    cookies: ctx.cookies,
                     expectedBytes: item.expectedBytes,
                     dest: dest,
                     part: part,
@@ -399,6 +406,8 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             let total = max(resumeFrom, expectedBytes)
             let entry = Active(
                 target: target,
+                origin: origin,
+                cookies: cookies,
                 expectedBytes: expectedBytes,
                 dest: dest,
                 part: part,
@@ -471,6 +480,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 let handle = try FileHandle(forWritingTo: cur.part)
                 _ = try handle.seekToEnd()
                 cur.handle = handle
+                cur.chunkExpectedBytes = cr.end - cr.start + 1
                 let fullTotal = cr.total ?? (response.expectedContentLength > 0 ? cur.resumeOffset + response.expectedContentLength : -1)
                 cur.serverExpectedBytes = fullTotal
                 if fullTotal > 0 {
@@ -486,6 +496,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                     return completionHandler(.cancel)
                 }
                 cur.handle = try FileHandle(forWritingTo: cur.part)
+                cur.chunkExpectedBytes = -1
                 cur.serverExpectedBytes = response.expectedContentLength
                 lock.withLock {
                     cur.received = 0
@@ -526,25 +537,27 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let (cur, wasCurrent, remainingParts): (Active?, Bool, Set<URL>) = lock.withLock {
-            let entry = inFlight.removeValue(forKey: task.taskIdentifier)
+        let (cur, wasCurrent): (Active?, Bool) = lock.withLock {
             let isCurrent = activeTaskId == task.taskIdentifier
-            if isCurrent { activeTaskId = nil }
-            return (entry, isCurrent, Set(inFlight.values.map(\.part)))
+            if error != nil || !isCurrent {
+                let entry = inFlight.removeValue(forKey: task.taskIdentifier)
+                if isCurrent { activeTaskId = nil }
+                return (entry, isCurrent)
+            }
+            return (inFlight[task.taskIdentifier], true)
         }
         guard let cur else { return }
         try? cur.handle?.close()
         cur.handle = nil
         let fm = FileManager.default
 
-        defer {
-            startNextPrefetchIfIdle()
-        }
-
         if error != nil || !wasCurrent {
+            defer {
+                startNextPrefetchIfIdle()
+            }
             let nsErr = error as NSError?
             let isCancelled = !wasCurrent || (nsErr?.domain == NSURLErrorDomain && nsErr?.code == NSURLErrorCancelled)
-            let keepPart = isCancelled && cur.resumable && cur.failedMessage == nil && cur.received > 0
+            let keepPart = cur.resumable && cur.failedMessage == nil && cur.received > 0
                 && !inFlightContainsPart(cur.part)
             if keepPart {
                 try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: cur.part.path)
@@ -561,6 +574,70 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 }
             }
             return
+        }
+
+        // sendFile caps open-ended Range responses at 8 MB (RANGE_CAP); chain the next Range chunk instead of failing.
+        if cur.chunkExpectedBytes > 0,
+           let attrs = try? fm.attributesOfItem(atPath: cur.part.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value,
+           size == cur.resumeOffset + cur.chunkExpectedBytes,
+           size > cur.resumeOffset,
+           cur.serverExpectedBytes > 0,
+           size < cur.serverExpectedBytes,
+           let url = URL(string: cur.target, relativeTo: cur.origin)?.absoluteURL {
+            var request = URLRequest(url: url)
+            request.httpShouldHandleCookies = false
+            var headers = HTTPCookie.requestHeaderFields(with: cur.cookies)
+            headers["Range"] = "bytes=\(size)-"
+            request.allHTTPHeaderFields = headers
+
+            let continued: Bool = lock.withLock {
+                _ = inFlight.removeValue(forKey: task.taskIdentifier)
+                guard activeTaskId == task.taskIdentifier else { return false }
+                let nextTask = session.dataTask(with: request)
+                nextTask.priority = URLSessionTask.lowPriority
+                let nextEntry = Active(
+                    target: cur.target,
+                    origin: cur.origin,
+                    cookies: cur.cookies,
+                    expectedBytes: cur.expectedBytes,
+                    dest: cur.dest,
+                    part: cur.part,
+                    task: nextTask,
+                    resumeOffset: size,
+                    total: cur.serverExpectedBytes,
+                    isPrefetch: cur.isPrefetch
+                )
+                nextEntry.resumable = true
+                inFlight[nextTask.taskIdentifier] = nextEntry
+                activeTaskId = nextTask.taskIdentifier
+                nextTask.resume()
+                return true
+            }
+            if continued { return }
+            if !inFlightContainsPart(cur.part) {
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: cur.part.path)
+            }
+            return
+        }
+
+        let (stillCurrent, remainingParts): (Bool, Set<URL>) = lock.withLock {
+            _ = inFlight.removeValue(forKey: task.taskIdentifier)
+            let current = activeTaskId == task.taskIdentifier
+            if current { activeTaskId = nil }
+            return (current, Set(inFlight.values.map(\.part)))
+        }
+        guard stillCurrent else {
+            if cur.resumable && !inFlightContainsPart(cur.part) {
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: cur.part.path)
+            } else if !inFlightContainsPart(cur.part) {
+                try? fm.removeItem(at: cur.part)
+            }
+            return
+        }
+
+        defer {
+            startNextPrefetchIfIdle()
         }
 
         do {

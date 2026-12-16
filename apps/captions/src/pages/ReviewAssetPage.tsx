@@ -153,9 +153,9 @@ const typing = (e: KeyboardEvent) => {
  * screen, the server decides who may do what. ?v=<n>&c=<comment> (from a
  * notification) opens that version at that comment.
  */
-/** A drag's seek: a jump of more than half a second skims to the nearest keyframe (the exact frame comes on release). */
-function skimTo(el: HTMLVideoElement, t: number, dragging: boolean) {
-  if (dragging && typeof el.fastSeek === "function" && Math.abs(el.currentTime - t) > 0.5) el.fastSeek(t);
+/** A drag's seek: skims to the nearest keyframe when remote, slow-seeking, or jumping > 0.5 s (the exact frame comes on release). */
+function skimTo(el: HTMLVideoElement, t: number, dragging: boolean, fastAll = false) {
+  if (dragging && typeof el.fastSeek === "function" && (fastAll || Math.abs(el.currentTime - t) > 0.5)) el.fastSeek(t);
   else el.currentTime = t;
 }
 
@@ -539,6 +539,11 @@ function Review({
 
   const pendingSeek = useRef<number | null>(null);
   const seekWatchdog = useRef<number | null>(null);
+  const seekStartedAt = useRef(0);
+  const slowSeek = useRef(false);
+  const playSrcRef = useRef(play.src);
+  playSrcRef.current = play.src;
+  const preferFast = () => !isLocalSrc(playSrcRef.current) || slowSeek.current;
   const lastScrubSync = useRef(-1e9);
   const scrubTimer = useRef<number | null>(null);
   /** Where a drag last asked to be: the clock shows it while the picture skims keyframes (fastSeek). */
@@ -608,10 +613,15 @@ function Review({
     scrubbingRef.current = false;
     scrubWasPlaying.current = false;
     transientPauseRef.current = false;
+    seekStartedAt.current = 0;
+    slowSeek.current = false;
     clearSeekWatchdog();
     lastVfc.current = 0;
     setShuttle(0);
   }, [versionKey]);
+  useEffect(() => {
+    slowSeek.current = false;
+  }, [play.src]);
   useEffect(() => () => {
     clearSeekWatchdog();
     if (scrubTimer.current !== null) window.clearTimeout(scrubTimer.current);
@@ -651,6 +661,7 @@ function Review({
       }
       const maxD = Number.isFinite(duration) && duration > 0 ? duration : Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
       const clamped = Math.max(0, maxD > 0 ? Math.min(t, Math.max(0, maxD - 0.001)) : t);
+      if (!scrub) scrubbingRef.current = false;
       scrubTarget.current = scrub ? clamped : null;
       paintClock(clamped);
       if (el.seeking) {
@@ -663,14 +674,18 @@ function Review({
             const v = video.current;
             if (next !== null && v && v.readyState >= 1) {
               pendingSeek.current = null;
-              v.currentTime = next;
+              seekStartedAt.current = performance.now();
+              skimTo(v, next, scrubbingRef.current, preferFast());
             }
-          }, 900);
+          }, 250);
         }
       } else {
         clearSeekWatchdog();
         pendingSeek.current = el.readyState < 1 ? clamped : null;
-        if (Math.abs(el.currentTime - clamped) > 0.005) skimTo(el, clamped, scrubbingRef.current);
+        if (Math.abs(el.currentTime - clamped) > 0.005) {
+          seekStartedAt.current = performance.now();
+          skimTo(el, clamped, scrubbingRef.current, preferFast());
+        }
       }
       if (!scrub) {
         if (scrubTimer.current !== null) {
@@ -1399,11 +1414,16 @@ function Review({
                     const el = e.currentTarget;
                     clearSeekWatchdog();
                     setBuffering(false);
+                    if (seekStartedAt.current > 0) {
+                      slowSeek.current = performance.now() - seekStartedAt.current > 120;
+                      seekStartedAt.current = 0;
+                    }
                     const next = pendingSeek.current;
                     if (next !== null) {
                       pendingSeek.current = null;
                       if (Math.abs(el.currentTime - next) > 0.005) {
-                        skimTo(el, next, scrubbingRef.current);
+                        seekStartedAt.current = performance.now();
+                        skimTo(el, next, scrubbingRef.current, preferFast());
                         return;
                       }
                     }
@@ -1547,6 +1567,17 @@ function Review({
               <span className="ml-2 hidden items-center gap-1 text-xs tabular-nums text-zinc-400 sm:inline-flex" title="Downloading to local cache for smooth playback">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 Caching{play.cacheStatus.pct != null ? ` ${play.cacheStatus.pct}%` : "…"}
+              </span>
+            )}
+            {(play.cacheStatus?.state === "disk_away" || play.cacheStatus?.state === "no_space") && (
+              <span
+                className="ml-2 hidden items-center gap-1 text-xs text-amber-400/90 sm:inline-flex"
+                title={play.cacheStatus.state === "disk_away"
+                  ? "Download disk isn't connected — streaming from the server"
+                  : "Not enough free disk space to cache — streaming from the server"}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                Streaming
               </span>
             )}
             {shuttle !== 0 && (
@@ -2451,7 +2482,6 @@ function Timeline({
   };
   const tipH = sprite && sprite.w >= sprite.h ? 72 : 112;
   const dragging = useRef(false);
-  const moved = useRef(false);
   const pct = (t: number) => `${duration ? Math.min(100, (t / duration) * 100) : 0}%`;
   const at = (e: ReactPointerEvent) => {
     const r = bar.current!.getBoundingClientRect();
@@ -2464,14 +2494,12 @@ function Timeline({
         className="group relative h-9 cursor-pointer touch-none"
         onPointerDown={(e) => {
           dragging.current = true;
-          moved.current = false;
           e.currentTarget.setPointerCapture(e.pointerId);
-          onSeek(at(e), false);
+          onSeek(at(e), true);
         }}
         onPointerMove={(e) => {
           showTip(e);
           if (!dragging.current || e.buttons !== 1) return;
-          moved.current = true;
           onSeek(at(e), true);
         }}
         onPointerLeave={hideTip}
@@ -2479,12 +2507,10 @@ function Timeline({
           if (e.pointerType !== "mouse") hideTip();
           if (!dragging.current) return;
           dragging.current = false;
-          if (moved.current) onSeek(at(e), false);
-          moved.current = false;
+          onSeek(at(e), false);
         }}
         onPointerCancel={() => {
           dragging.current = false;
-          moved.current = false;
         }}
       >
         {sprite && (

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usePlayFrom, type Local } from "./play-here";
 
 // The player's src as the hook gives it: asked for first in the Mac app, the server's when a local file fails, and never
@@ -175,5 +175,51 @@ describe("useReviewPlay on-demand Mac caching", () => {
     await flush();
     expect(state.src).toBe(revokedUrl);
     expect(state.cacheStatus).toBeNull();
+  });
+
+  it("retries after a transient cache error and surfaces disk_away / no_space", async () => {
+    vi.useFakeTimers();
+    try {
+      const { useReviewPlay } = await import("./play-here");
+      const { localMediaUrl } = await import("./local-files");
+      document.documentElement.dataset.macLocalFiles = "3";
+      document.documentElement.dataset.macReviewCache = "1";
+      answering([
+        { state: "error", error: "incomplete download" },
+        { state: "ready", path: "/r/.reviews/dl-retry.mp4" },
+      ]);
+      let state!: ReturnType<typeof useReviewPlay>;
+      function ReviewPlayer({ server }: { server: string }) {
+        state = useReviewPlay(server, undefined, { bytes: 100, serves: async () => true });
+        return null;
+      }
+      await act(async () => root.render(<ReviewPlayer server="/api/review/assets/a1/v/5/play?c=5" />));
+      await act(async () => { await Promise.resolve(); });
+      expect(state.src).toBe("/api/review/assets/a1/v/5/play?c=5");
+      expect(state.cacheStatus).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      expect(state.src).toBe(localMediaUrl("/r/.reviews/dl-retry.mp4"));
+      expect(state.cacheStatus).toEqual({ state: "local" });
+
+      answering([{ state: "disk_away" }, { state: "ready", path: "/r/.reviews/dl-disk.mp4" }]);
+      await act(async () => root.render(<ReviewPlayer server="/api/review/assets/a1/v/6/play?c=6" />));
+      await act(async () => { await Promise.resolve(); });
+      expect(state.cacheStatus).toEqual({ state: "disk_away" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(state.src).toBe(localMediaUrl("/r/.reviews/dl-disk.mp4"));
+      expect(state.cacheStatus).toEqual({ state: "local" });
+
+      answering([{ state: "no_space" }]);
+      await act(async () => root.render(<ReviewPlayer server="/api/review/assets/a1/v/7/play?c=7" />));
+      await act(async () => { await Promise.resolve(); });
+      expect(state.cacheStatus).toEqual({ state: "no_space" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

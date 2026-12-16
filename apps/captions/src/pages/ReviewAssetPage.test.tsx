@@ -879,4 +879,60 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
       vi.useRealTimers();
     }
   });
+
+  it("skims remote drags with fastSeek from pointerdown and settles exact frame on pointerup", async () => {
+    vi.useFakeTimers();
+    try {
+      const { video } = await mountPlayer();
+      let seeking = false;
+      let cur = 2;
+      const exact: number[] = [];
+      const fast: number[] = [];
+      Object.defineProperty(video, "seeking", { configurable: true, get: () => seeking });
+      Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
+      Object.defineProperty(video, "currentTime", {
+        configurable: true,
+        get: () => cur,
+        set: (v: number) => {
+          cur = v;
+          exact.push(v);
+        },
+      });
+      (video as HTMLVideoElement & { fastSeek?: (t: number) => void }).fastSeek = (v: number) => {
+        cur = v;
+        fast.push(v);
+      };
+
+      const bar = host!.querySelector<HTMLDivElement>(".group.relative.h-9.cursor-pointer")!;
+      vi.spyOn(bar, "getBoundingClientRect").mockReturnValue({
+        left: 0, top: 0, right: 100, bottom: 36, width: 100, height: 36, x: 0, y: 0, toJSON: () => {},
+      });
+      bar.setPointerCapture = vi.fn();
+
+      // Short drag (< 0.5 s) over a non-local stream uses fastSeek immediately from pointerdown
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointerdown", { clientX: 28, buttons: 1, pointerId: 1, bubbles: true }));
+      });
+      expect(fast).toEqual([2.24]);
+      expect(exact).toEqual([]);
+
+      // While stuck seeking, the 250 ms watchdog also skims with fastSeek rather than forcing an exact seek
+      seeking = true;
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointermove", { clientX: 31, buttons: 1, pointerId: 1, bubbles: true }));
+        vi.advanceTimersByTime(260);
+      });
+      expect(fast).toEqual([2.24, 2.48]);
+      expect(exact).toEqual([]);
+
+      // Releasing lands on the exact target frame
+      seeking = false;
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointerup", { clientX: 35, pointerId: 1, bubbles: true }));
+      });
+      expect(exact).toEqual([2.8]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

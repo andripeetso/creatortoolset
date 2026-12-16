@@ -192,7 +192,9 @@ export async function playCopy(c: Context, name: string, file: string, type: str
     // only a load from the start moves to the copy: a player already reading this file from the server (it began before
     // the push landed, or after a failed check) keeps reading here, since a media load may refuse bytes from a second
     // origin midway. A player that asks /play again for every later range then streams those, as before this existed.
-    if (!/^bytes=0-/.test(c.req.header("range")?.trim() ?? "bytes=0-")) return null;
+    // A 1-byte access probe (servedTo / localBytes: bytes=0-0) also stays on origin to avoid Storage stat latency and CORS failures.
+    const range = c.req.header("range")?.trim();
+    if (range === "bytes=0-0" || !/^bytes=0-/.test(range ?? "bytes=0-")) return null;
     if (Date.now() - (checked.get(key) ?? 0) > CHECKED_MS) {
       if (Date.now() < storageDownUntil) return null;
       const there = await within(store.stat(key), STAT_MS).catch((e) => {

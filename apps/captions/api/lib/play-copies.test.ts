@@ -151,6 +151,7 @@ describe.skipIf(!hasFfmpeg)("Review and Finals play from their playback copy", (
     expect(Number(link.searchParams.get("expires")) - Date.now() / 1000).toBeGreaterThan(23 * 3600);
     expect(link.searchParams.get("token")).toMatch(/^HS256-/);
     expect((await play(`/assets/${id}/v/1/play`, { range: "bytes=0-1" })).status).toBe(302); // Safari's first probe
+    expect((await play(`/assets/${id}/v/1/play`, { range: "bytes=0-0" })).status).toBe(206); // 1-byte access probe stays on origin
     // only a load from the start moves: a player already reading from this server keeps reading here, however old the
     // copy; a CORS load (a canvas reading the frames) always stays
     expect((await play(`/assets/${id}/v/1/play`, { range: "bytes=4000-" })).status).toBe(206);
