@@ -513,6 +513,8 @@ final class NativeDesignerBridgeTests: XCTestCase {
         var editsWhileSaving = false
         var writeFails = false
         var exportFails = false
+        var openFails = false
+        var closeFails = false
 
         var commands: [(command: String, document: String?)] { lock.lock(); defer { lock.unlock() }; return got }
         func set(_ change: (inout [[String: Any]]) -> Void) { lock.lock(); change(&docs); lock.unlock() }
@@ -534,6 +536,7 @@ final class NativeDesignerBridgeTests: XCTestCase {
             case "page.list":
                 return ["ok": true, "result": [["id": 1, "current": true]]]
             case "file.open":
+                if openFails { return ["ok": false, "error": "Corrupt document"] }
                 for n in docs.indices { docs[n]["active"] = false }
                 docs.append(["path": params["path"] as? String ?? "", "dirty": false, "active": true])
             case "file.save":
@@ -550,6 +553,7 @@ final class NativeDesignerBridgeTests: XCTestCase {
                     for i in docs.indices { docs[i]["active"] = (i == n) }
                 }
             case "file.close":
+                if closeFails { return ["ok": false, "error": "Refused to close"] }
                 if let n = params["index"] as? Int, docs.indices.contains(n) { docs.remove(at: n) }
             default: break
             }
@@ -1111,5 +1115,124 @@ final class NativeDesignerBridgeTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: newest.path), "newest clean folder stays within budget")
         XCTAssertTrue(FileManager.default.fileExists(atPath: protected.path), "open/warm folder is never pruned")
         XCTAssertTrue(FileManager.default.fileExists(atPath: dirty.path), "unsent local edits are never pruned")
+    }
+
+    @MainActor
+    func testEvictingDirtyParkedTabSavesEditsForRecoveryAndFailedCloseKeepsTabTracked() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("designer-evict-dirty-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ids = [
+            "00000000-0000-4000-8000-000000000041",
+            "00000000-0000-4000-8000-000000000042",
+            "00000000-0000-4000-8000-000000000043",
+            "00000000-0000-4000-8000-000000000044",
+        ]
+        let lock = NSLock()
+        nonisolated(unsafe) var firstVersion = 1000
+        let fake = FakeSite()
+        fake.answer = { request in
+            let id = ids.first { request.path.contains($0) } ?? ids[0]
+            let at = id == ids[0] ? lock.withLock { firstVersion } : 1000
+            return (200, #"{"id":"\#(id)","name":"Deck \#(id.suffix(2))","native":{"at":\#(at),"revision":"00000000-0000-4000-8000-000000000001","frames":[]}}"#)
+        }
+        fake.bytes = { $0.path.contains("/native?v=") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
+        let designer = Designer()
+        let control = MockControlServer(token: "evict") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        defer { bridge.terminateSynchronously() }
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "evict")
+        func ask(_ action: String, scope: String) async throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        func assertOk(_ action: String, scope: String) async throws {
+            let reply = try await ask(action, scope: scope)
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+        }
+
+        // If closing a stale warm tab fails, the tab stays tracked so retry closes it cleanly instead of orphaning it.
+        try await assertOk(#"open:{"designId":"\#(ids[0])","rect":\#(rect)}"#, scope: "s1")
+        try await assertOk("close", scope: "s1")
+        lock.withLock { firstVersion = 2000 }
+        designer.closeFails = true
+        let failed = try await ask(#"open:{"designId":"\#(ids[0])","rect":\#(rect)}"#, scope: "s2")
+        XCTAssertEqual(failed["ok"] as? Bool, false)
+        designer.closeFails = false
+        try await assertOk(#"open:{"designId":"\#(ids[0])","rect":\#(rect)}"#, scope: "s3")
+        XCTAssertEqual(designer.commands.filter { $0.command == "file.close" }.count, 2, "retry still closed the tracked warm tab")
+
+        // Park A at v2000, dirty its tab in Designer, then open 3 other designs so A is evicted.
+        // Eviction must save A to disk before closing, and reopening A must recover those unsent edits without re-downloading.
+        try await assertOk("close", scope: "s3")
+        let firstFolder = NativeDesignerBridge.workFolder(base: fake.url, designId: ids[0], root: root)
+        let firstDoc = firstFolder.appendingPathComponent("Deck 41.figcraft")
+        // Ensure the saved file's mtime is strictly newer than sent.modified even on fast runs.
+        NativeDesignerBridge.writeSent(.init(modified: (NativeDesignerBridge.modified(firstDoc)?.timeIntervalSince1970 ?? 0) - 5, at: 2000), in: firstFolder)
+        designer.set { docs in
+            for n in docs.indices where docs[n]["path"] as? String == firstDoc.path { docs[n]["dirty"] = true }
+        }
+        for (i, id) in ids.dropFirst().enumerated() {
+            try await assertOk(#"open:{"designId":"\#(id)","rect":\#(rect)}"#, scope: "o\(i)")
+            try await assertOk("close", scope: "o\(i)")
+        }
+        XCTAssertTrue(designer.commands.contains { $0.command == "file.save" && $0.document == firstDoc.path }, "dirty parked tab is saved before eviction")
+        let downloadsBeforeRecover = fake.requests.filter { $0.path.contains("/api/designs/\(ids[0])/native?v=") }.count
+        let recovered = try await ask(#"open:{"designId":"\#(ids[0])","rect":\#(rect)}"#, scope: "s4")
+        XCTAssertEqual(recovered["ok"] as? Bool, true)
+        XCTAssertEqual(recovered["dirty"] as? Bool, true, "reopening evicted dirty tab recovers unsent edits")
+        XCTAssertEqual(recovered["at"] as? Double, 2000)
+        XCTAssertEqual(fake.requests.filter { $0.path.contains("/api/designs/\(ids[0])/native?v=") }.count, downloadsBeforeRecover)
+    }
+
+    @MainActor
+    func testDiskCacheHandlesCaseOnlyRenameAndClearsBrokenDownloadsOnOpenFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("designer-cache-edge-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lock = NSLock()
+        nonisolated(unsafe) var designName = "my slides"
+        let fake = FakeSite()
+        fake.answer = { _ in
+            let name = lock.withLock { designName }
+            return (200, #"{"id":"\#(self.design)","name":"\#(name)","native":{"at":1000,"revision":"00000000-0000-4000-8000-000000000001","frames":[]}}"#)
+        }
+        fake.bytes = { $0.path.contains("/native?v=") ? Data("PK\u{3}\u{4} doc".utf8) : nil }
+        let designer = Designer()
+        let control = MockControlServer(token: "edge") { designer.answer($0) }
+        let bridge = NativeDesignerBridge()
+        defer { bridge.terminateSynchronously() }
+        bridge.workRoot = root
+        bridge.getSite = { Site(base: fake.url, cookies: []) }
+        bridge.attachForTesting(port: control.port, token: "edge")
+        func ask(_ action: String, scope: String) async throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["scope": scope, "action": action])
+            return await bridge.handleAsk("native-designer:session:" + String(decoding: data, as: UTF8.self))
+        }
+        func downloads() -> Int {
+            fake.requests.filter { $0.path.contains("/api/designs/\(design)/native?v=") }.count
+        }
+
+        // First open fails in file.open -> broken cached copy is cleared so retry downloads fresh.
+        designer.openFails = true
+        let failed = try await ask(#"open:{"designId":"\#(design)","rect":\#(rect)}"#, scope: "s1")
+        XCTAssertEqual(failed["ok"] as? Bool, false)
+        XCTAssertEqual(downloads(), 1)
+        designer.openFails = false
+        let retried = try await ask(#"open:{"designId":"\#(design)","rect":\#(rect)}"#, scope: "s2")
+        XCTAssertEqual(retried["ok"] as? Bool, true, "\(retried)")
+        XCTAssertEqual(downloads(), 2, "retry after file.open failure re-downloads instead of reusing broken file")
+
+        // Close, drop warm tab (simulating unload/restart), rename with capitalization only -> hits disk cache without deleting itself.
+        let closed = try await ask("close", scope: "s2")
+        XCTAssertEqual(closed["ok"] as? Bool, true)
+        designer.set { $0.removeAll() }
+        lock.withLock { designName = "My Slides" }
+        let renamed = try await ask(#"open:{"designId":"\#(design)","rect":\#(rect)}"#, scope: "s3")
+        XCTAssertEqual(renamed["ok"] as? Bool, true, "\(renamed)")
+        XCTAssertEqual(downloads(), 2, "case-only rename still hits the disk cache")
+        let folder = NativeDesignerBridge.workFolder(base: fake.url, designId: design, root: root)
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertTrue(files.contains("My Slides.figcraft"), "expected renamed cached file, got \(files)")
     }
 }
