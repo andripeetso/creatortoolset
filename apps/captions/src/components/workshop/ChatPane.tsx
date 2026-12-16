@@ -612,7 +612,7 @@ export function ChatPane({
                     ) : null}
                     {m.steps?.length ? <Steps steps={stepRows(m.steps, now)} took={tookOf(m.steps)} /> : null}
                     {m.fetched?.length ? (
-                      <p className="mt-1.5 text-[11px] text-violet-200/80">
+                      <p className="mt-1.5 text-[11px] text-muted-foreground">
                         Loaded: {m.fetched.map((f) => (f.parts.length ? `@${f.handle} ${f.parts.map((p) => PART_LABELS[p]).join(" + ")}` : f.handle)).join(" · ")}
                       </p>
                     ) : null}

@@ -71,6 +71,14 @@ it("shortVersionLabels drops shared piece prefixes, respects word boundaries, an
       { key: "b", label: "Cut B · v1" },
     ]),
   ).toEqual({ a: "Cut A · v1", b: "Cut B · v1" });
+
+  // a piece name holding " · " still leaves only the version names
+  expect(
+    shortVersionLabels([
+      { key: "a", label: "Reel · Risk vs. Danger · V1A" },
+      { key: "b", label: "Reel · Risk vs. Danger · V1B" },
+    ]),
+  ).toEqual({ a: "V1A", b: "V1B" });
 });
 
 it("switching Finals version tabs keeps the tablist mounted and flushes unsaved text to the previous version", async () => {

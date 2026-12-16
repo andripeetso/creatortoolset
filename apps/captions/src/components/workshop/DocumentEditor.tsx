@@ -474,7 +474,7 @@ function reelBody(blocks: Array<{ text: string }>) {
 /** Shorten Finals version labels for the compact tab strip: drop a piece prefix shared by every tab (and a repeated copy of it at the start of the item name), and number identical labels so tabs stay distinguishable. */
 export function shortVersionLabels(versions: Array<{ key: string; label: string }>): Record<string, string> {
   const split = versions.map((v) => {
-    const at = v.label.indexOf(" · ");
+    const at = v.label.lastIndexOf(" · "); // the piece name may hold " · " itself; the version name is last
     return at > 0 ? { prefix: v.label.slice(0, at), rest: v.label.slice(at + 3).trim() } : { prefix: "", rest: v.label.trim() };
   });
   const firstPrefix = split.find((s) => s.prefix)?.prefix ?? "";
@@ -1094,7 +1094,7 @@ function PieceEditor({
               </>
             )}
             {!["notes", "newsletter", "thread", "article"].includes(doc.kind) && (
-              <div className={`mt-8 grid gap-6 border-t border-border pt-6 sm:grid-cols-2 ${isReel ? "px-3" : ""}`}>
+              <div className={`mt-8 grid gap-6 border-t border-border pt-6 ${isReel ? "px-3" : ""}`}>
                 <div className="group min-w-0">
                   <div className="mb-1.5 flex items-center gap-2">
                     {activeCaptionAuthor ? (
