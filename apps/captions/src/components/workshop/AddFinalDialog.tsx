@@ -3,8 +3,9 @@ import { Check, Loader2, UploadCloud } from "lucide-react";
 import { hostsOriginals, hostsProxies } from "@contracts/library";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { KindTile } from "@/components/workshop/KindTile";
-import { uploadFinal } from "@/lib/library";
+import { linkPieceToSession, uploadFinal } from "@/lib/library";
 import { addFromMac, deviceHere } from "@/lib/onMac";
 import { importCancel, FILE_REFUSED, importCopy, importPrint, importProgress, importScan, macImports, macMediaUrl, pathOnMac, thisMacBridge, trackImportCopy } from "@/lib/thisMac";
 import { getSessionFinals, putFinal, type SessionFinalPiece, type SessionFinals, type SessionStatus } from "@/lib/workshop";
@@ -64,14 +65,12 @@ export function AddFinalButton({
   id,
   title,
   status,
-  activeDocId,
   docsKey,
 }: {
   id: string;
   title: string;
   status: SessionStatus | undefined;
-  activeDocId?: string;
-  /** changes when piece tabs are added, removed, or renamed, so the dialog's type toggle stays fresh */
+  /** changes when piece tabs are added, removed, or renamed, so the dialog's list of pieces stays fresh */
   docsKey?: string;
 }) {
   const [ask, setAsk] = useState<Ask | null>(null);
@@ -106,7 +105,7 @@ export function AddFinalButton({
       >
         {label}
       </button>
-      {open && <AddFinalDialog ask={ask} activeDocId={activeDocId} onClose={() => setOpen(false)} />}
+      {open && <AddFinalDialog ask={ask} onClose={() => setOpen(false)} />}
     </>
   );
 }
@@ -236,23 +235,32 @@ export function defaultPieceId(pieces: SessionFinalPiece[], activeDocId?: string
   return (pieces.find((p) => !p.linked) ?? pieces[0])!.id;
 }
 
-export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; activeDocId?: string; onClose: () => void }) {
-  const pieces = ask.finals.pieces ?? [];
-  const [docId, setDocId] = useState<string | undefined>(() => defaultPieceId(pieces, activeDocId));
-  const [linkedNow, setLinkedNow] = useState<Set<string>>(() => new Set(pieces.filter((p) => p.linked).map((p) => p.id)));
+/**
+ * Finals for a project. One piece: a drop uploads. Several pieces: the dropped files wait until the piece they are for
+ * is picked (owner, 2026-12-15: a guessed piece sent a whole carousel to the wrong one), and finals already sent can be
+ * moved to another piece.
+ */
+export function AddFinalDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
+  const [pieces, setPieces] = useState<SessionFinalPiece[]>(ask.finals.pieces ?? []);
   const [over, setOver] = useState(false);
+  /** dropped, not sent yet: waiting for the piece they are for */
+  const [staged, setStaged] = useState<File[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [sent, setSent] = useState(0);
   const [stage, setStage] = useState<"pick" | "copy" | "upload" | "finals" | "done">("pick");
   const [added, setAdded] = useState(0);
+  /** the piece the last upload went to */
+  const [into, setInto] = useState("");
+  const [moving, setMoving] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const stop = useRef<AbortController | null>(null);
   const [at, setAt] = useState({ i: 0, n: 1 });
 
-  const picked = pieces.find((p) => p.id === docId) ?? pieces[0];
-  const carousel = picked ? picked.kind === "carousel" : !!ask.finals.carousel;
+  const several = pieces.length > 1;
+  const carousel = pieces.length ? pieces.every((p) => p.kind === "carousel") : !!ask.finals.carousel;
   const busy = stage === "copy" || stage === "upload" || stage === "finals";
+  const refresh = () => getSessionFinals(ask.id).then((f) => setPieces(f.pieces ?? []), () => {});
 
   /** Phase 1 for one file: copy into the project's folder on this Mac where possible, then send to the server. */
   const uploadOne = async (f: File, i: number, n: number, signal: AbortSignal): Promise<string | null> => {
@@ -279,24 +287,48 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
     await putFinal(ask.id, assetId, { docId: targetDocId, signal });
   };
 
-  const send = async (files: File[]) => {
+  const send = async (files: File[], target: SessionFinalPiece | undefined) => {
     if (!files.length || busy) return;
     const ctl = new AbortController();
     stop.current = ctl;
-    const targetDocId = picked?.id;
+    setStaged([]);
+    setStage("upload"); // busy from here: a second drop or pick starts nothing
     setError("");
     setAdded(0);
     const result = await sendEach(
       files,
       (f, i, n) => uploadOne(f, i, n, ctl.signal),
-      (assetId, f, i, n) => linkOne(assetId, f, i, n, targetDocId, ctl.signal),
+      (assetId, f, i, n) => linkOne(assetId, f, i, n, target?.id, ctl.signal),
       ctl.signal,
     );
     if (!result) return;
     setAdded(result.added);
-    if (result.added > 0 && targetDocId) setLinkedNow((prev) => new Set(prev).add(targetDocId));
+    setInto(target?.title ?? "");
     setError(result.failed.join("\n"));
     setStage(result.added > 0 ? "done" : "pick");
+    void refresh();
+  };
+
+  /** Files dropped or picked: sent at once for the project's only piece, else kept until their piece is picked. */
+  const take = (files: File[]) => {
+    if (!files.length || busy) return;
+    setError("");
+    if (several) setStaged((was) => [...was, ...files]);
+    else void send(files, pieces[0]);
+  };
+
+  /** These Finals pieces to another piece of the project. No Undo notice: the row shows where they are now, and moves them back. */
+  const move = async (ids: string[], to: string) => {
+    setMoving(true);
+    setError("");
+    setInto(""); // the line above no longer names where they are
+    try {
+      for (const id of ids) await linkPieceToSession(ask.id, id, to);
+    } catch {
+      setError("Could not move finals");
+    }
+    await refresh();
+    setMoving(false);
   };
 
   const close = () => {
@@ -304,15 +336,10 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
     onClose();
   };
 
-  const resetToPick = () => {
-    setStage("pick");
-    setError("");
-    setAdded(0);
-  };
-
   const pct = file?.size ? Math.min(100, Math.round((sent / file.size) * 100)) : 0;
-  const targetName = pieces.length > 1 && picked ? picked.title : ask.title || "This project";
-  const alreadyLinked = picked ? linkedNow.has(picked.id) : ask.finals.linked;
+  const waiting = staged.length > 0 && !busy;
+  const held = pieces.filter((p) => p.finalsIds.length);
+  const folder = ask.finals.folder;
 
   return (
     <Dialog open onOpenChange={(o) => !o && close()}>
@@ -328,46 +355,42 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
           e.preventDefault();
           e.stopPropagation();
           setOver(false);
-          void send([...e.dataTransfer.files]);
+          take([...e.dataTransfer.files]);
         }}
       >
         <DialogTitle>{carousel ? "Add final slides" : "Add finals"}</DialogTitle>
         <DialogDescription className="text-zinc-500">
-          {alreadyLinked
-            ? `Drop as many videos or images as you need for ${targetName}. New files are added to its Finals piece in name order.`
-            : `${targetName} has no finals yet. Drop as many videos or images as you need — they go to Finals in name order, linked to this project.`}
+          Files go to Finals in name order, linked to {ask.title || "this project"}.
         </DialogDescription>
-        {pieces.length > 1 && (
-          <div role="radiogroup" aria-label="Upload for" className="flex flex-wrap gap-1.5">
-            {pieces.map((p) => {
-              const active = p.id === picked?.id;
-              const has = linkedNow.has(p.id);
-              return (
+        {waiting ? (
+          <div className={cn("flex flex-col gap-2 rounded-xl border px-3 py-3", over ? "border-violet-500 bg-violet-950/30" : "border-zinc-800")}>
+            <div className="flex items-center gap-2 text-sm">
+              <span className="min-w-0 flex-1 truncate font-medium text-zinc-200">{staged.length === 1 ? staged[0]!.name : `${staged.length} files`}</span>
+              <button type="button" onClick={() => setStaged([])} className="shrink-0 text-xs text-zinc-500 hover:text-zinc-200">
+                Remove
+              </button>
+            </div>
+            <span id="final-for" className="text-xs text-zinc-500">
+              Upload to
+            </span>
+            <div role="group" aria-labelledby="final-for" className="flex flex-col gap-1">
+              {pieces.map((p) => (
                 <button
                   key={p.id}
                   type="button"
-                  role="radio"
-                  aria-checked={active}
-                  disabled={busy}
-                  onClick={() => {
-                    setDocId(p.id);
-                    if (stage === "done") resetToPick();
-                  }}
-                  className={cn(
-                    "flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors disabled:opacity-50",
-                    active ? "border-violet-500 bg-violet-600/15 text-zinc-100" : "border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200",
-                  )}
+                  onClick={() => void send(staged, p)}
+                  className="flex items-center gap-2 rounded-lg border border-zinc-800 px-2.5 py-2 text-left text-xs text-zinc-300 hover:border-violet-500 hover:bg-violet-600/15 hover:text-zinc-100"
                 >
                   <KindTile kind={p.kind} />
-                  <span className="max-w-[150px] truncate font-medium">{p.title}</span>
-                  {has && <Check className="h-3 w-3 shrink-0 text-emerald-400" />}
+                  <span className="min-w-0 flex-1 truncate font-medium" title={p.title}>
+                    {p.title}
+                  </span>
+                  {p.linked && <span className="shrink-0 text-[11px] text-emerald-400">Has finals</span>}
                 </button>
-              );
-            })}
+              ))}
+            </div>
           </div>
-        )}
-        {ask.finals.folder && <p className="break-all font-mono text-xs text-zinc-500">{ask.finals.folder}</p>}
-        {stage === "pick" ? (
+        ) : stage === "pick" ? (
           <button
             type="button"
             onClick={() => input.current?.click()}
@@ -378,14 +401,14 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
           >
             <UploadCloud className="h-6 w-6 text-zinc-500" />
             <span className="font-medium text-zinc-200">{carousel ? "Drop all the slides here" : "Drop videos or images here"}</span>
-            <span className="text-xs text-zinc-500">or click to pick — as many files as you want</span>
+            <span className="text-xs text-zinc-500">or click to pick</span>
           </button>
         ) : (
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 px-3 py-2.5 text-sm">
             {stage !== "done" && file && <div className="truncate">{file.name}</div>}
             <div className={cn("flex items-center gap-2 text-xs", stage === "done" ? "text-emerald-400" : "mt-1 text-zinc-400")}>
               {busy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-400" /> : <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
-              <span>
+              <span className="min-w-0 truncate">
                 {busy && at.n > 1 && `${at.i + 1} of ${at.n} · `}
                 {stage === "copy"
                   ? `Copying ${pct}%`
@@ -393,9 +416,7 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
                     ? `Uploading ${pct}%`
                     : stage === "finals"
                       ? "Adding to Finals…"
-                      : added === 1
-                        ? "1 file in Finals"
-                        : `${added} files in Finals`}
+                      : `${added === 1 ? "1 file" : `${added} files`} in Finals${several && into ? ` · ${into}` : ""}`}
               </span>
             </div>
             {busy && (
@@ -409,13 +430,50 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
             )}
           </div>
         )}
+        {several && !busy && !waiting && held.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-zinc-500">In Finals</span>
+            {held.map((p) => (
+              <div key={p.id} className="flex items-center gap-2 text-xs text-zinc-300">
+                <KindTile kind={p.kind} />
+                <span className="min-w-0 flex-1 truncate" title={p.title}>
+                  {p.title}
+                </span>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button variant="outline" size="sm" disabled={moving} className="h-7 shrink-0 border-zinc-800 bg-transparent px-2 text-xs">
+                      Move finals
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="max-w-[26rem]">
+                    {pieces
+                      .filter((q) => q.id !== p.id)
+                      .map((q) => (
+                        <DropdownMenuItem key={q.id} onSelect={() => void move(p.finalsIds, q.id)}>
+                          <KindTile kind={q.kind} />
+                          <span className="truncate">{q.title}</span>
+                        </DropdownMenuItem>
+                      ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            ))}
+          </div>
+        )}
+        {/* the project's folder on this Mac, short enough for one line: the whole path is the tooltip */}
+        {folder && (
+          <p className="truncate text-xs text-zinc-500" title={folder}>
+            Folder: {folder.split("/").filter(Boolean).slice(-2).join("/")}
+          </p>
+        )}
         {error && <p className="max-h-32 overflow-y-auto whitespace-pre-line text-xs text-red-400">{error}</p>}
         <div className="flex justify-end gap-2">
-          {stage === "done" && (
+          {stage === "done" && !waiting && (
             <Button
               variant="outline"
               onClick={() => {
-                resetToPick();
+                setStage("pick");
+                setError("");
                 input.current?.click();
               }}
               className="border-zinc-800 bg-transparent"
@@ -424,7 +482,7 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
             </Button>
           )}
           <Button variant="outline" onClick={close} className="border-zinc-800 bg-transparent">
-            {stage === "done" ? "Done" : stage === "pick" ? (alreadyLinked ? "Close" : "Not now") : "Cancel"}
+            {busy || waiting ? "Cancel" : stage === "done" ? "Done" : ask.finals.linked || held.length ? "Close" : "Not now"}
           </Button>
         </div>
         <input
@@ -434,7 +492,7 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
           multiple
           hidden
           onChange={(e) => {
-            void send([...(e.target.files ?? [])]);
+            take([...(e.target.files ?? [])]);
             e.target.value = "";
           }}
         />

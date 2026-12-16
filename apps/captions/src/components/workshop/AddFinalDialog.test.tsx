@@ -65,8 +65,8 @@ describe("several finals dropped at once (sendEach)", () => {
 
   it("defaultPieceId prefers the active tab, else the first unlinked piece", () => {
     const pieces = [
-      { id: "d_ad", kind: "ad" as const, title: "Ad copy", linked: true },
-      { id: "d_car", kind: "carousel" as const, title: "Carousel", linked: false },
+      { id: "d_ad", kind: "ad" as const, title: "Ad copy", linked: true, finalsIds: [] },
+      { id: "d_car", kind: "carousel" as const, title: "Carousel", linked: false, finalsIds: [] },
     ];
     expect(defaultPieceId(pieces, "d_ad")).toBe("d_ad");
     expect(defaultPieceId(pieces, "d_car")).toBe("d_car");

@@ -99,11 +99,11 @@ describe.skipIf(rootReplaced)("Workshop: the final video of a project", () => {
     const ask = (await (await call("maker", "GET", url)).json()) as {
       linked: boolean;
       libraryId: string;
-      pieces: Array<{ id: string; kind: string; title: string; linked: boolean }>;
+      pieces: Array<{ id: string; kind: string; title: string; linked: boolean; finalsIds: string[] }>;
     };
     expect(ask.pieces).toEqual([
-      { id: adDoc.id, kind: "ad", title: "Ad copy", linked: false },
-      { id: carDoc.id, kind: "carousel", title: "Carousel", linked: false },
+      { id: adDoc.id, kind: "ad", title: "Ad copy", linked: false, finalsIds: [] },
+      { id: carDoc.id, kind: "carousel", title: "Carousel", linked: false, finalsIds: [] },
     ]);
 
     // static ad image below 1080p is allowed (1080p guard is video-only)
@@ -133,6 +133,15 @@ describe.skipIf(rootReplaced)("Workshop: the final video of a project", () => {
       [adDoc.id, true],
       [carDoc.id, true],
     ]);
+
+    // finals dropped for the wrong piece move to the right one, named and typed as if dropped there; and back
+    const piece = () => libraryDb().prepare("SELECT label, kind, workshop_doc FROM pieces WHERE id = ?").get(adA.pieceId);
+    expect((await call("maker", "POST", url, { pieceId: adA.pieceId, docId: carDoc.id })).status).toBe(200);
+    expect(piece()).toEqual({ label: "ChristmasGiftDiscount · Carousel", kind: "carousel", workshop_doc: carDoc.id });
+    const moved = (await (await call("maker", "GET", url)).json()) as { pieces: Array<{ linked: boolean; finalsIds: string[] }> };
+    expect(moved.pieces.map((p) => [p.linked, p.finalsIds])).toEqual([[false, []], [true, [adA.pieceId, carA.pieceId]]]);
+    await call("maker", "POST", url, { pieceId: adA.pieceId, docId: adDoc.id });
+    expect(piece()).toEqual({ label: "ChristmasGiftDiscount", kind: "ad", workshop_doc: adDoc.id });
 
     // a Notes tab is not a piece and cannot be targeted as docId
     const allDocs = (await (await call("maker", "GET", `/api/workshop/sessions/${s.id}/docs`)).json()) as Array<{ id: string; kind: string }>;

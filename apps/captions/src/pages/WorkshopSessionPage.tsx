@@ -1373,7 +1373,6 @@ export default function WorkshopSessionPage() {
             id={session.id}
             title={session.title}
             status={session.status}
-            activeDocId={activeDocId ?? undefined}
             docsKey={docs.filter((d) => d.kind !== "notes").map((d) => `${d.id}:${d.kind}:${d.title}`).join("|")}
           />
         ) : null}

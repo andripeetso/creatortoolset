@@ -4185,6 +4185,8 @@ export interface SessionFinalPiece {
   kind: Exclude<DocKind, "notes">;
   title: string;
   linked: boolean;
+  /** its Finals pieces, to move to another piece of the project (POST …/finals with `pieceId` and `docId`) */
+  finalsIds: string[];
 }
 
 /** What GET /sessions/:id/finals answers: whether the project has its final, where a dropped one goes, its folder, and its piece types. */
@@ -4237,7 +4239,7 @@ export async function sessionFinals(meta: SessionMeta, device?: string, _actor =
   const pieces: SessionFinalPiece[] = [];
   for (const d of docs) {
     const has = linkedDocs.has(d.id) || (await pluginFinalsVersions(meta.id, d.id, mainId)).length > 0;
-    pieces.push({ id: d.id, kind: d.kind, title: d.title || KIND_TITLE[d.kind] || d.kind, linked: has });
+    pieces.push({ id: d.id, kind: d.kind, title: d.title || KIND_TITLE[d.kind] || d.kind, linked: has, finalsIds: linkedRows.filter((r) => (r.doc ?? mainId) === d.id).map((r) => r.id) });
   }
   let linked = linkedRows.length > 0 || pieces.some((p) => p.linked);
   const lib = await ensureLibrary(meta.owner, meta.projectId ?? "");
@@ -4266,6 +4268,27 @@ export async function sessionFinals(meta: SessionMeta, device?: string, _actor =
   }
   const at = device ? (pathOn(root, device) ?? (local && isThisMachine(device) ? root.origin.path : undefined)) : undefined;
   return { ...out, linked, ...(at ? { folder: `${at.replace(/\/+$/, "")}/${dir}`, reads: !!sub } : {}) };
+}
+
+type PieceDoc = Document & { kind: Exclude<DocKind, "notes"> };
+
+/** The name a new Finals piece gets for one piece of the session: the project's, "<project> · <tab>" for a second piece
+ *  type, never a name the Finals of another of its pieces have. */
+function finalsLabel(meta: SessionMeta, docs: PieceDoc[], main: PieceDoc | null, target: PieceDoc | null, lib: string, finalsId: string): string {
+  const base = meta.title || "Untitled";
+  const taken = (name: string) =>
+    !!libraryDb()
+      .prepare("SELECT 1 FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND workshop_session = ? AND trashed_at IS NULL AND workshop_doc IS NOT NULL AND workshop_doc != ? LIMIT 1")
+      .get(lib, finalsId, name, meta.id, target?.id ?? "");
+  const suffix = target ? target.title || KIND_TITLE[target.kind] || target.kind : "";
+  let label = docs.length > 1 && target && (target.id !== main?.id || taken(base)) && suffix ? `${base} · ${suffix}` : base;
+  if (taken(label)) {
+    const stem = label;
+    let n = 2;
+    while (taken(`${stem} ${n}`)) n++;
+    label = `${stem} ${n}`;
+  }
+  return label;
 }
 
 /** The Finals piece kind for the session's piece (`docId`, else its main one). */
@@ -4304,19 +4327,7 @@ async function finalFromVersion(meta: SessionMeta, who: string, video: string, d
         )
         .get(row.lib, finalsId, meta.id, targetId, Number(targetId === main?.id), targetId) as { id: string } | undefined)
     : undefined;
-  const baseLabel = meta.title || "Untitled";
-  const takenByOtherDoc = (name: string) =>
-    !!libraryDb()
-      .prepare("SELECT 1 FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND workshop_session = ? AND trashed_at IS NULL AND workshop_doc IS NOT NULL AND workshop_doc != ? LIMIT 1")
-      .get(row.lib, finalsId, name, meta.id, targetId ?? "");
-  const suffix = target ? target.title || KIND_TITLE[target.kind] || target.kind : "";
-  let label = !existing && docs.length > 1 && target && (target.id !== main?.id || takenByOtherDoc(baseLabel)) && suffix ? `${baseLabel} · ${suffix}` : baseLabel;
-  if (!existing && takenByOtherDoc(label)) {
-    const stem = label;
-    let n = 2;
-    while (takenByOtherDoc(`${stem} ${n}`)) n++;
-    label = `${stem} ${n}`;
-  }
+  const label = existing ? meta.title || "Untitled" : finalsLabel(meta, docs, main, target, row.lib, finalsId);
   const out = await addToFinals(
     {
       owner: who,
@@ -4373,7 +4384,21 @@ workshopApp.post("/sessions/:id/finals", async (c) => {
     return c.json(r.body, r.code);
   }
   if (typeof body?.pieceId !== "string" || !body.pieceId) return c.json({ error: "Send the Finals piece's id" }, 400);
-  return (await linkFinalsPiece(body.pieceId, meta.id, docId, user.username, await finalsKind(meta.id, docId))) ? c.json({ linked: true }) : c.json({ error: "No such Finals piece of yours" }, 404);
+  const was = libraryDb().prepare("SELECT label, library_id AS lib, collection_id AS col, workshop_session AS session FROM pieces WHERE id = ?").get(body.pieceId) as
+    | { label: string; lib: string; col: string; session: string | null }
+    | undefined;
+  // finals dropped for the wrong piece of this project, moved to the right one: read before the link, so nothing waits between the two writes
+  const docs = docId && was?.session === meta.id ? (await listDocs(meta.id)).filter((d): d is PieceDoc => d.kind !== "notes") : null;
+  if (!(await linkFinalsPiece(body.pieceId, meta.id, docId, user.username, await finalsKind(meta.id, docId)))) return c.json({ error: "No such Finals piece of yours" }, 404);
+  if (docs && was) {
+    const target = docs.find((d) => d.id === docId) ?? null;
+    const base = meta.title || "Untitled";
+    // typed and named as if dropped there; a name the person gave it stays
+    const named = was.label === base || was.label.startsWith(`${base} · `);
+    const label = named ? finalsLabel(meta, docs, docs.find((d) => d.blocks.some((b) => b.text.trim())) ?? docs[0] ?? null, target, was.lib, was.col) : was.label;
+    libraryDb().prepare("UPDATE pieces SET kind = ?, label = ? WHERE id = ?").run(finalsKindOf(target?.kind), label, body.pieceId);
+  }
+  return c.json({ linked: true });
 });
 
 // Visualize works from the unsaved text. A background answer never saves a

@@ -501,6 +501,8 @@ export interface SessionFinalPiece {
   kind: PieceKind;
   title: string;
   linked: boolean;
+  /** its Finals pieces, to move to another piece of the project (linkPieceToSession) */
+  finalsIds: string[];
 }
 /** GET /api/workshop/sessions/:id/finals (api/workshop.ts SessionFinals). */
 export interface SessionFinals {
