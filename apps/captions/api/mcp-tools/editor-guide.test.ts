@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EDIT_FORMATS, defaultPolicyFor } from "../../contracts/editor-policy";
 import { VIDEO_SKILLS, videoSkills } from "../../contracts/video-skills";
-import { directorChecklistFor } from "../editor/house";
+import { directorChecklistFor, formatRulesFor } from "../editor/house";
 import { annotationsOf, listToolsForSession } from "../mcp";
 import { guideFor } from "./editor-guide";
 
@@ -13,13 +13,16 @@ describe("new video guidance", () => {
     expect(annotationsOf("editor_guide")).toMatchObject({ readOnlyHint: true, destructiveHint: false });
   });
 
-  it("gives each format its own first decision and matches the director's review", () => {
+  it("gives each format its own first decision, craft guidance, and matches the director's review", () => {
     const moves = EDIT_FORMATS.map(format => {
       const guide = guideFor({ brief: "Follow my outline", format });
       expect(guide.review).toBe(directorChecklistFor(defaultPolicyFor(format)));
+      expect(guide.craft).toBe(formatRulesFor(format));
       return guide.first_move;
     });
     expect(new Set(moves).size).toBe(EDIT_FORMATS.length);
+    expect(guideFor({ brief: "Make it look good" }).craft).toBeUndefined();
+    expect(guideFor({ brief: "Make a reel", format: "short_talking" }, { short_talking: { on: false } }).craft).toBeUndefined();
   });
 
   it("opens only the requested skill, including when the source is another format", () => {

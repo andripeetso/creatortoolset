@@ -20,7 +20,7 @@ export const editProposalTool: ToolDef = {
           type: "object",
           properties: {
             name: { type: "string", description: "Short button label." },
-            treatment: { type: "string", description: "How the same shot would look, move and sound." },
+            treatment: { type: "string", description: "How the same shot would look, move and sound. If you show still concept mockups alongside the plan, treat them as visual direction only — never reuse static mockup PNGs as video cards." },
           },
           required: ["name", "treatment"],
         },
@@ -74,9 +74,9 @@ export function editProposalReply(messages: AssistantMessage[], newest?: Assista
   if (!plan?.editPlan || plan.status !== "done") return "";
   const approved = newest.text !== REVISE && plan.choices?.includes(newest.text);
   const decision = approved
-    ? "The creator chose the look in their last message. Make only the proposed sample and show it for review. Do not start the full cut."
+    ? "The creator chose the look in their last message. Make only the proposed sample and show it for review. Do not start the full cut. Build the chosen look with genuine motion and full-resolution verified assets rather than reusing static look-board mockups."
     : newest.text === REVISE
       ? "The creator wants changes. Ask what to revise before making anything."
-      : "A clear choice of a look in the creator's own words approves only the sample, including their refinements. Keep their source folders, desired intensity and exclusions. For comments or a new reference alone, re-present the revised plan before cutting. Answer questions or unrelated requests normally.";
+      : "A clear choice of a look in the creator's own words approves only the sample, including their refinements. Keep their source folders, desired intensity and exclusions. Build any chosen look with genuine motion rather than static look-board mockups. For comments or a new reference alone, re-present the revised plan before cutting. Answer questions or unrelated requests normally.";
   return `Previous edit plan shown in this chat:\n${plan.text}\n\n${decision}`;
 }

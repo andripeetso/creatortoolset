@@ -1,6 +1,6 @@
 import { EDIT_FORMATS, defaultPolicyFor, suggestEditFormat, type EditFormat } from "../../contracts/editor-policy";
 import { configuredVideoSkill, type VideoSettings } from "../../contracts/video-skills";
-import { directorChecklistFor, LARGE_EDIT_GUIDE } from "../editor/house";
+import { directorChecklistFor, formatRulesFor, LARGE_EDIT_GUIDE } from "../editor/house";
 import { ToolError, type Args, type ToolDef } from "./types";
 
 export const editFormatArg = {
@@ -51,6 +51,7 @@ export function guideFor({ brief, format, target_s, passes }: Args, settings: Vi
     format: choice ?? null,
     basis: selected ? "selected" : choice ? "suggested" : "unclear",
     ...(skill ? { skill: { name: skill.name, ...(staged && skill.prepare ? { prepare: skill.prepare } : {}), cut: skill.cut } } : {}),
+    ...(choice && skill ? { craft: formatRulesFor(choice) } : {}),
     first_move: skill?.start ?? "Inspect the script, references and a few representative clips. Recommend a direction. If the goal is still unclear, ask what the viewer should get from the video.",
     guidance: "Advice only. No files inspected, plan saved or work started. Inspect any supplied script, references and footage before asking. Check the suggestion against the intended result. Explain what you found in plain language and recommend a concrete next step. For missing material, describe the exact shot and an alternative cut. Ask one question only when the answer changes the cut. Use only the steps in scope. The brief, personal instructions and approved series choices take precedence. The skill sets no look, voice, pacing, length or frame size. Derive open choices from this story and its audience. If using editor_create, pass the settled format. If you can work locally, mode=agent can prepare media while you direct a custom cut.",
     ...(skill?.narration ? { narration: skill.narration, visual_direction: skill.visual_direction } : {}),

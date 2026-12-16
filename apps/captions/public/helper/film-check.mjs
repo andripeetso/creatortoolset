@@ -33,6 +33,12 @@ function view(data, offset, margin) {
   return image;
 }
 
+function frameDelta(bytes, a, b) {
+  let sum = 0;
+  for (let k = 0; k < stride; k++) sum += Math.abs(bytes[a + k] - bytes[b + k]);
+  return sum / stride;
+}
+
 export function comparePictures(bytes) {
   const count = Math.floor(bytes.length / stride);
   const views = Array.from({ length: count }, (_, i) => [0, 1, 2].map(m => view(bytes, i * stride, m)));
@@ -88,14 +94,101 @@ export function comparePictures(bytes) {
       }
     }
   }
+  const isBlack = Array.from({ length: count }, (_, i) => bytes.subarray(i * stride, (i + 1) * stride).every(v => v < 28));
   const black = [];
   for (let i = 0; i < count;) {
     const start = i;
-    while (i < count && bytes.subarray(i * stride, (i + 1) * stride).every(v => v < 28)) i++;
+    while (i < count && isBlack[i]) i++;
     if (i - start >= fps / 2) black.push({ at_s: seconds(start), duration_s: seconds(i - start) });
     i++;
   }
-  return { samples: count, fps, matches: hits, black };
+  // Detect sustained frozen or near-static stretches (e.g. static cards with tiny zoompan) >= 2.0s.
+  const still = [];
+  let stillFrames = 0;
+  for (let i = 0; i < count;) {
+    if (isBlack[i]) { i++; continue; }
+    let j = i + 1, sum = 0;
+    while (j < count && !isBlack[j]) {
+      const d = frameDelta(bytes, (j - 1) * stride, j * stride);
+      if (d >= 0.9) break;
+      sum += d;
+      j++;
+    }
+    const len = j - i;
+    if (len >= fps * 2) {
+      const avg = +(sum / (len - 1)).toFixed(2);
+      still.push({ at_s: seconds(i), duration_s: seconds(len), avg_delta: avg, kind: avg <= 0.15 ? "frozen" : "near_static" });
+      stillFrames += len;
+    }
+    i = j;
+  }
+  const still_ratio = count ? +(stillFrames / count).toFixed(3) : 0;
+  return { samples: count, fps, matches: hits, black, still, still_ratio };
+}
+
+export function parseAudioMetrics(stderr, durationS = 0) {
+  const silences = [];
+  let openStart = null;
+  for (const line of stderr.split("\n")) {
+    const startMatch = line.match(/silence_start:\s*(-?\d+(?:\.\d+)?)/);
+    if (startMatch) openStart = +startMatch[1];
+    const endMatch = line.match(/silence_end:\s*(-?\d+(?:\.\d+)?)\s*\|\s*silence_duration:\s*(-?\d+(?:\.\d+)?)/);
+    if (endMatch) {
+      const end = +endMatch[1], dur = +endMatch[2];
+      const start = openStart !== null ? openStart : Math.max(0, +(end - dur).toFixed(3));
+      silences.push({ start_s: +start.toFixed(3), end_s: +end.toFixed(3), duration_s: +dur.toFixed(3) });
+      openStart = null;
+    }
+  }
+  if (openStart !== null && durationS > openStart + 0.45) {
+    silences.push({ start_s: +openStart.toFixed(3), end_s: +durationS.toFixed(3), duration_s: +(durationS - openStart).toFixed(3) });
+  }
+  const summaryIdx = stderr.lastIndexOf("Summary:");
+  const summary = summaryIdx >= 0 ? stderr.slice(summaryIdx) : stderr;
+  const lufsMatch = summary.match(/Integrated loudness:[\s\S]*?\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS/)
+    ?? summary.match(/^\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/m);
+  const peakMatch = summary.match(/True peak:[\s\S]*?\bPeak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/)
+    ?? summary.match(/^\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/m);
+  return {
+    integrated_lufs: lufsMatch ? +(+lufsMatch[1]).toFixed(1) : null,
+    true_peak_dbfs: peakMatch ? +(+peakMatch[1]).toFixed(1) : null,
+    silences,
+  };
+}
+
+export function summarizeIssues({ pictures, audioMetrics, durationS = 0 }) {
+  const issues = [];
+  if (pictures && typeof pictures === "object") {
+    if (pictures.black?.length) {
+      const sample = pictures.black.slice(0, 4).map(b => `${b.at_s}s (${b.duration_s}s)`).join(", ");
+      issues.push(`Black segment(s): ${sample}.`);
+    }
+    if (pictures.matches?.length) {
+      const sample = pictures.matches.slice(0, 4).map(m => `${m.at_s}s repeats ${m.from_s}s (${m.duration_s}s)`).join(", ");
+      issues.push(`Possible replay(s): ${sample}. Compare both times with sound.`);
+    }
+    if (pictures.still?.length) {
+      const pct = Math.round((pictures.still_ratio || 0) * 100);
+      const sample = pictures.still.slice(0, 4).map(s => `${s.at_s}s for ${s.duration_s}s (${s.kind})`).join(", ");
+      issues.push(`Frozen/near-static stretch(es) (${pct}% of video): ${sample}. Inspect multiple frames to confirm intentional hold vs lifeless static slide.`);
+    }
+  }
+  if (audioMetrics) {
+    const midSilences = (audioMetrics.silences || []).filter(
+      s => s.duration_s >= 0.55 && s.start_s >= 0.25 && (!durationS || s.end_s <= durationS - 0.35),
+    );
+    if (midSilences.length) {
+      const sample = midSilences.slice(0, 4).map(s => `${s.start_s}s–${s.end_s}s (${s.duration_s}s)`).join(", ");
+      issues.push(`Mid-video silence gap(s): ${sample}. Listen for accidental dead air.`);
+    }
+    if (audioMetrics.true_peak_dbfs !== null && audioMetrics.true_peak_dbfs > -1.0) {
+      issues.push(`Audio true peak (${audioMetrics.true_peak_dbfs} dBFS) is close to or above 0 dBFS.`);
+    }
+    if (audioMetrics.integrated_lufs !== null && (audioMetrics.integrated_lufs < -22 || audioMetrics.integrated_lufs > -10.5)) {
+      issues.push(`Integrated loudness (${audioMetrics.integrated_lufs} LUFS) is outside typical -22 to -10.5 LUFS range.`);
+    }
+  }
+  return issues;
 }
 
 // Invoked only as an explicit local command. Importing the detector in the server
@@ -113,15 +206,20 @@ async function inspectLocal() {
   if (!file || (framesOnly && (!dir || !times.length)) || times.some(t => !Number.isFinite(+t) || +t < 0)) throw Error("Give FILE [NEW_FRAME_FOLDER SECONDS ...]");
   const input = resolve(file);
   const probe = JSON.parse(execFileSync("ffprobe", ["-v","error","-show_entries","stream=codec_type,codec_name,width,height:format=duration","-of","json",input], { encoding: "utf8" }));
+  const durationS = Number(probe?.format?.duration) || 0;
   const ff = args => execFileSync("ffmpeg", ["-nostdin","-hide_banner","-v","error",...args], { maxBuffer: 1024 ** 3 });
   const report = { ...probe, pictures: framesOnly ? "Frames only" : comparePictures(ff(["-i",input,...sampleArgs])), audio: framesOnly ? "Unchecked" : "No audio stream", frames: [] };
   if (!framesOnly && !report.pictures.samples) throw Error("No video samples were decoded.");
   if (!framesOnly && probe.streams.some(s => s.codec_type === "audio")) {
     // Silence boundaries and levels are evidence for listening, never a claim that a cue sounds right.
     const { spawnSync } = await import("node:child_process");
-    const run = spawnSync("ffmpeg", ["-nostdin","-hide_banner","-nostats","-i",input,"-vn","-af","silencedetect=n=-45dB:d=0.35,ebur128=peak=true:framelog=verbose","-f","null","-"], { encoding: "utf8", maxBuffer: 1024 ** 3 });
+    const run = spawnSync("ffmpeg", ["-nostdin","-hide_banner","-nostats","-i",input,"-vn","-af","silencedetect=n=-38dB:d=0.45,ebur128=peak=true:framelog=verbose","-f","null","-"], { encoding: "utf8", maxBuffer: 1024 ** 3 });
     if (run.status !== 0) throw Error(run.error?.message || run.stderr);
     report.audio = run.stderr.split("\n").filter(line => /silence_(start|end)|LUFS|dBFS/.test(line)).map(line => line.trim());
+    report.audio_metrics = parseAudioMetrics(run.stderr, durationS);
+  }
+  if (!framesOnly) {
+    report.issues = summarizeIssues({ pictures: report.pictures, audioMetrics: report.audio_metrics, durationS });
   }
   if (dir && times.length) {
     mkdirSync(dir);

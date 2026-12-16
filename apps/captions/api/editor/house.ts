@@ -24,6 +24,8 @@ export const LARGE_EDIT_GUIDE = `Guide the creator in passes. Follow explicit in
 - Review cut_checks and other jump cuts at playback speed with sound. Compare the last frame before each cut with the first after it. On the same page, face or scene, a tiny shift or restarting a push looks like a stutter. Hold the page and move the highlight, keep one continuous move, or punch in clearly on the next detail. Keep framing steady while people read. Avoid a dead stretch followed by rushed cuts. In screen recordings, remove retries and detours while keeping the process truthful.
 - Listen to the full mix across pauses, chapter joins and the ending. Catch accidental drops to silence separately from pauses in speech. Carry natural ambience or a sound tail across the cut where useful. Preserve deliberate silence. Check source audio for embedded music and avoid competing tracks.
 - If coverage falls short, name the missing scene and where it belongs. Search the library, original recordings and earlier shot logs. Where available and authorized, source archive, capture a real process or direct a new take. Give a concrete shot brief with action, angle, result and hold. Verify the take. Otherwise request specific material or recommend a shorter cut. Keep working on supported sections. Never pad with loops, unrelated shots, generic cards or unrequested AI imagery. Label reconstructions and distinguish them from archival evidence.
+- Keep visual look boards separate from video graphics. Concept stills help the creator pick a direction — never paste static browser screenshots into a video on a slow zoompan or snap overlays on/off in a single frame. When a video uses graphic cards, callouts, diagrams, or highlights, render genuine eased/keyframed motion (Animator via tools_enable("animator") and anim_build, card_make, ct-designer animate, Remotion, or frame-rendered Playwright/Canvas) and inspect multiple frames across each entrance and transition to verify it actually moves.
+- Check native pixel dimensions of sourced stills, archive plates, and overlays before placing them in a 1080p/4K frame. Avoid upscaling tiny web thumbnails (< 600 px) across the screen when higher-resolution originals, clean inset framing, or vector/HTML diagrams work better. Address measured dead-air gaps and unintended frozen or near-static stretches surfaced by render_check or film-check.mjs before delivery.
 - Run a decoded picture check on the final master even for a custom cut. Inspect both time ranges of possible repeats. Preserve purposeful callbacks and replace filler. Distinguish what you saw and heard from sampled frames, transcripts and meter readings.
 - Watch the delivery file with sound, especially the opening, risky joins and ending. Report unverified sections, remaining gaps and staged material honestly. When requested, derive subtitles, chapters, credits and packaging from the final cut.`;
 
@@ -90,10 +92,15 @@ const FORMAT_CHECKLIST: Record<EditFormat, string> = {
     "every item the user's brief actually asked for, technical cleanliness (aspect consistency, no flash frames, clean audible mix, clean pacing on natural boundaries), and strict adherence to the edit's explicit policy (do NOT add unsolicited Reels/TikTok conventions).",
 };
 
+/** Format-specific craft defaults, exposed directly to editor_guide so custom/local builds get the same craft bar as server-side timelines. */
+export function formatRulesFor(format: EditFormat): string {
+  return FORMAT_RULES[format] ?? FORMAT_RULES.custom;
+}
+
 /** Policy-aware house rules text: brief-first and tailored to `policy.format` (only applying Reels/talking-head defaults for `short_talking`). */
 export function houseRulesFor(policy?: EditPolicy | null): string {
   if (!policy) return HOUSE_RULES;
-  return [TECHNICAL_CLEANLINESS, FORMAT_RULES[policy.format] ?? FORMAT_RULES.custom, TOOL_STAGING_GUIDANCE].join(" ");
+  return [TECHNICAL_CLEANLINESS, formatRulesFor(policy.format), TOOL_STAGING_GUIDANCE].join(" ");
 }
 
 /** Policy-aware checklist for the Director's pass. */

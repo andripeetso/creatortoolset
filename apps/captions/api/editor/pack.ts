@@ -629,7 +629,14 @@ export async function runRenderCheck(
   }
 
   if (!pictures) issues.push("Picture repetition could not be checked. Inspect the master before delivery.");
-  else if (pictures.matches.length) issues.push(`Possible replay at ${pictures.matches[0]!.at_s}s. Compare with ${pictures.matches[0]!.from_s}s and check all matches before filing.`);
+  else {
+    if (pictures.matches.length) issues.push(`Possible replay at ${pictures.matches[0]!.at_s}s. Compare with ${pictures.matches[0]!.from_s}s and check all matches before filing.`);
+    if (pictures.still.length && (!anomalies?.frozenFrames.length || pictures.still.some((s) => s.kind === "near_static"))) {
+      const pct = Math.round(pictures.still_ratio * 100);
+      const sample = pictures.still.slice(0, 4).map((s) => `${s.at_s}s for ${s.duration_s}s (${s.kind})`).join(", ");
+      issues.push(`Near-static/frozen stretch(es) (${pct}% of video): ${sample}. Inspect multiple frames to confirm intentional hold vs lifeless static slide.`);
+    }
+  }
 
   let scriptCoverage: ScriptCoverageReport | undefined;
   if (opts.expectedScript?.trim() && opts.actualWords?.length) {

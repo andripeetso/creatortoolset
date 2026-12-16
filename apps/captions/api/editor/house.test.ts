@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { EDIT_FORMATS, defaultPolicyFor } from "../../contracts/editor-policy";
-import { HOUSE_RULES, directorChecklistFor, houseRulesFor } from "./house";
+import { HOUSE_RULES, LARGE_EDIT_GUIDE, directorChecklistFor, formatRulesFor, houseRulesFor } from "./house";
 
 describe("policy-driven house rules and director checklists (house.ts)", () => {
 
@@ -10,6 +10,7 @@ describe("policy-driven house rules and director checklists (house.ts)", () => {
     expect(shortRules).toContain("alternating punch-ins");
     expect(shortRules).toContain("cohesive multi-beat scenes");
     expect(shortRules).toContain("pre-lapping whooshes");
+    expect(formatRulesFor("short_talking")).toContain("cohesive multi-beat scenes");
 
     const nonShortFormats = EDIT_FORMATS.filter((f) => f !== "short_talking");
     for (const fmt of nonShortFormats) {
@@ -26,6 +27,13 @@ describe("policy-driven house rules and director checklists (house.ts)", () => {
     expect(houseRulesFor(defaultPolicyFor("montage_music"))).toMatch(/beat-synced/i);
     expect(houseRulesFor(defaultPolicyFor("slideshow"))).toMatch(/blur_bg/i);
     expect(houseRulesFor(null)).toBe(HOUSE_RULES);
+  });
+
+  it("LARGE_EDIT_GUIDE distinguishes static look boards from real motion and guards source resolution without forcing Reels dogma", () => {
+    expect(LARGE_EDIT_GUIDE).toContain("visual look boards separate from video graphics");
+    expect(LARGE_EDIT_GUIDE).toContain("anim_build");
+    expect(LARGE_EDIT_GUIDE).toContain("native pixel dimensions");
+    expect(LARGE_EDIT_GUIDE).not.toContain("open with the face on camera in the first 1.5 s");
   });
 
   it("directorChecklistFor tailors checklists per format and keeps Reels items strictly in short_talking", () => {
