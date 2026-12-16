@@ -1077,18 +1077,21 @@ export function PieceEditor({
           )}
 
           {pick && (() => {
-            const ownDesc = ownDescriptionOf(pick);
-            const effDesc = effectiveDescriptionOf(pick);
+            // a carousel is one post: one description (the linked piece's main one, else the first slide's) on every slide
+            const carousel = kind === "carousel";
+            const descItem = carousel ? piece.items[0]! : pick;
+            const ownDesc = carousel ? linked?.description?.trim() || ownDescriptionOf(descItem) : ownDescriptionOf(pick);
+            const effDesc = carousel ? ownDesc : effectiveDescriptionOf(pick);
             const inherited = !ownDesc && !!linked?.description?.trim();
             const allHaveOwn = many && piece.items.every((it) => !!ownDescriptionOf(it));
-            const writingPick = describeRunning && (activeDescribeTargets.length === 0 || activeDescribeTargets.includes(pick.id));
+            const writingPick = describeRunning && (activeDescribeTargets.length === 0 || activeDescribeTargets.includes(descItem.id));
             const progressText =
               describeJob?.status === "running" && describeJob.targets.length > 1
                 ? `Writing ${Math.min(describeJob.completed.length + 1, describeJob.targets.length)}/${describeJob.targets.length}…`
                 : "Writing…";
             return (
               <section aria-label="Post" key={pick.id} className="flex flex-col gap-4">
-                {many && (
+                {many && !carousel && (
                   <label className="flex flex-col gap-1">
                     <span className="text-xs text-zinc-500">Version name</span>
                     <SavedText
@@ -1118,12 +1121,12 @@ export function PieceEditor({
                             variant="outline"
                             className="h-7 px-2.5 text-xs"
                             disabled={locked || describeRunning}
-                            onClick={() => void requestDescribe({ versionKey: pick.id, rewrite: !!ownDesc })}
+                            onClick={() => void requestDescribe({ versionKey: descItem.id, rewrite: !!ownDesc })}
                           >
                             {writingPick ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PenLine className="h-3.5 w-3.5" />}
                             {writingPick ? progressText : ownDesc ? "Rewrite" : "Write description"}
                           </Button>
-                          {many && (
+                          {many && !carousel && (
                             <Button
                               size="sm"
                               variant="outline"
@@ -1142,9 +1145,9 @@ export function PieceEditor({
                   <SavedText
                     multiline
                     value={effDesc}
-                    label={`Post description for version ${selIndex + 1}`}
+                    label={carousel ? "Post description" : `Post description for version ${selIndex + 1}`}
                     disabled={locked}
-                    onSave={(text) => void run([itemCall(pick, { postDescription: text.trim() })])}
+                    onSave={(text) => void run([itemCall(descItem, { postDescription: text.trim() })])}
                   />
                 </div>
               <Card

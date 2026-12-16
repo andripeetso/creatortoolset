@@ -473,21 +473,23 @@ function reelBody(blocks: Array<{ text: string }>) {
 
 /** Shorten Finals version labels for the compact tab strip: drop a piece prefix shared by every tab (and a repeated copy of it at the start of the item name), and number identical labels so tabs stay distinguishable. */
 export function shortVersionLabels(versions: Array<{ key: string; label: string }>): Record<string, string> {
-  const split = versions.map((v) => {
-    const at = v.label.lastIndexOf(" · "); // the piece name may hold " · " itself; the version name is last
-    return at > 0 ? { prefix: v.label.slice(0, at), rest: v.label.slice(at + 3).trim() } : { prefix: "", rest: v.label.trim() };
-  });
-  const firstPrefix = split.find((s) => s.prefix)?.prefix ?? "";
-  const shared = firstPrefix && split.every((s) => (s.prefix === firstPrefix && s.rest) || (!s.prefix && s.rest === firstPrefix)) ? firstPrefix : "";
-  const raw = split.map((s, i) => {
+  // the longest run of leading " · " parts every label shares (piece names may hold " · "), keeping each label's last part
+  const parts = versions.map((v) => v.label.split(" · ").map((x) => x.trim()));
+  const named = parts.filter((p) => p.length > 1);
+  let n = named.length ? Math.min(...named.map((p) => p.length - 1)) : 0;
+  const head = (p: string[]) => p.slice(0, n).join(" · ");
+  while (n > 0 && !parts.every((p) => p.length >= n && head(p) === head(named[0]!))) n--;
+  const shared = n ? head(named[0]!) : "";
+  const raw = parts.map((p, i) => {
     if (!shared) return versions[i]!.label.trim() || `Version ${i + 1}`;
-    if (!s.prefix) return `Version ${i + 1}`;
-    let name = s.rest;
-    if (name.toLowerCase().startsWith(shared.toLowerCase())) {
-      const after = name.slice(shared.length);
-      if (/^[\s_\-·—/:]+/.test(after)) {
-        const tail = after.replace(/^[\s_\-·—/:]+/, "");
-        if (tail) name = tail;
+    let name = p.slice(n).join(" · ");
+    if (!name) return `Version ${i + 1}`;
+    for (const lead of [shared, ...named[0]!.slice(0, n)]) {
+      if (!name.toLowerCase().startsWith(lead.toLowerCase())) continue;
+      const tail = name.slice(lead.length).replace(/^[\s_\-·—/:]+/, "");
+      if (tail && tail.length < name.length - lead.length) {
+        name = tail;
+        break;
       }
     }
     return name;

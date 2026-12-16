@@ -79,6 +79,17 @@ it("shortVersionLabels drops shared piece prefixes, respects word boundaries, an
       { key: "b", label: "Reel · Risk vs. Danger · V1B" },
     ]),
   ).toEqual({ a: "V1A", b: "V1B" });
+
+  // a version name holding " · " keeps it; only the shared lead goes
+  expect(
+    shortVersionLabels([
+      { key: "a", label: "Launch · Reel · v1" },
+      { key: "b", label: "Launch · Reel · Hook · B" },
+    ]),
+  ).toEqual({ a: "v1", b: "Hook · B" });
+
+  // one version keeps its own name; a file name repeating a shared part drops it
+  expect(shortVersionLabels([{ key: "a", label: "Session · Talk · Session_hook1" }])).toEqual({ a: "hook1" });
 });
 
 it("switching Finals version tabs keeps the tablist mounted and flushes unsaved text to the previous version", async () => {

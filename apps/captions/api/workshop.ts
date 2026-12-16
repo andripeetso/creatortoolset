@@ -103,7 +103,7 @@ import { type EditPair, chatPairs, editsFile, mergeLog, pairsOf, renderPairs } f
 import { buildLinesPrompt, parseLines } from "./lib/workshop/lines";
 import { buildAsidePrompt } from "./lib/workshop/aside";
 import { clipContext, externalLibraryRef, libraryRef } from "./library/attach";
-import { addToFinals, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, linkFinalsPiece, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
+import { addToFinals, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, inCarousel, isCarousel, linkFinalsPiece, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
 import { listEditsFromIndex } from "./editor/store-index";
 import { finalsUpload, libraryDb } from "./library/db";
 import { addRole, ensureLibrary, libraryRole } from "./library/access";
@@ -3927,20 +3927,22 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
   const piece = await finalsPieceForDescribe(pieceId, user.username);
   if (piece) {
     if (!piece.items.length) return c.json({ error: "This piece has no versions yet" }, 400);
+    // a carousel is one post: its description is the linked piece's main one (else its first slide's), written once
+    const carousel = isCarousel(piece.kind, piece.items);
     const rawLinked = (await canWriteWorkshop(user)) ? await findWorkshopForFinals(piece, user, hintSessionId) : null;
     const linked = rawLinked && (await canWriteWorkshop(user, rawLinked.meta.projectId)) ? rawLinked : null;
     if (linked && !piece.workshopSession) {
       await linkFinalsPiece(piece.id, linked.meta.id, linked.doc.id, user.username, finalsKindOf(linked.doc.kind));
     }
     const existingText = (item: FinalsPieceDescribeTarget["items"][number]) =>
-      item.postDescription?.trim() || linked?.doc.captions?.[item.id]?.text?.trim() || "";
+      item.postDescription?.trim() || (carousel ? linked?.doc.caption : linked?.doc.captions?.[item.id])?.text?.trim() || "";
     let targets: FinalsPieceDescribeTarget["items"];
     if (versionKey && !all) {
       const hit = piece.items.find((it) => it.id === versionKey);
       if (!hit) return c.json({ error: "Version not found" }, 404);
-      targets = [hit];
+      targets = [carousel ? piece.items[0]! : hit];
     } else {
-      const wanted = all ? piece.items : piece.items.slice(0, 1);
+      const wanted = all && !carousel ? piece.items : piece.items.slice(0, 1);
       targets = rewrite ? wanted : wanted.filter((it) => !existingText(it));
       if (!targets.length) return c.json({ ok: true, status: "done", targets: [], completed: [], sessionId: linked?.meta.id });
     }
@@ -3955,13 +3957,17 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
           j.current = item.id;
           j.updatedAt = Date.now();
           const currentDoc = (await readDoc(linked.meta.id, linked.doc.id)) ?? linked.doc;
-          const allVersions = await captionVersionsList(linked.meta.id, currentDoc.id, mainId, currentDoc, targets.map((t) => t.id));
-          const target = allVersions.find((v) => v.key === item.id) ?? {
-            key: item.id,
-            label: [piece.label, item.label].filter(Boolean).join(" · "),
-            facts: [item.title ? `file ${item.title}` : "", item.kind ?? "", item.n ? `version ${item.n}` : ""].filter(Boolean).join(", "),
-          };
-          const started = await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite);
+          let started: boolean;
+          if (carousel) started = await describeMain(runMeta, ownerRecord, currentDoc.id, rewrite);
+          else {
+            const allVersions = await captionVersionsList(linked.meta.id, currentDoc.id, mainId, currentDoc, targets.map((t) => t.id));
+            const target = allVersions.find((v) => v.key === item.id) ?? {
+              key: item.id,
+              label: [piece.label, item.label].filter(Boolean).join(" · "),
+              facts: [item.title ? `file ${item.title}` : "", item.kind ?? "", item.n ? `version ${item.n}` : ""].filter(Boolean).join(", "),
+            };
+            started = await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite);
+          }
           if (!started) throw new Error("Content Workshop is busy with another message right now");
           const turnErr = await lastTurnError(linked.meta.id);
           if (turnErr) throw new Error(turnErr);
@@ -4014,11 +4020,7 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
         j.updatedAt = Date.now();
         const currentDoc = (await readDoc(meta.id, doc.id)) ?? doc;
         if (t.key === "__main__") {
-          const now = Date.now();
-          const ask: ChatMessage = { id: randomUUID(), role: "user", text: rewrite ? "Another take of the post description." : "Write the post description.", at: now, docId: currentDoc.id, auto: true, status: "done" };
-          const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: currentDoc.id, status: "thinking" };
-          if (!(await startTurn(meta.id, [ask, reply]))) throw new Error("Content Workshop is busy with another message right now");
-          await runTurn(runMeta, sessionOf(ownerRecord), ask, reply.id);
+          if (!(await describeMain(runMeta, ownerRecord, currentDoc.id, rewrite))) throw new Error("Content Workshop is busy with another message right now");
         } else {
           const allVersions = await captionVersionsList(meta.id, currentDoc.id, main?.id, currentDoc, filtered.map((x) => x.key));
           const target = allVersions.find((v) => v.key === t.key) ?? { key: t.key, label: t.label, facts: "post description version" };
@@ -4047,7 +4049,14 @@ onEvent("finals.caption.changed", ({ sessionId, docId, itemId, owner, text }) =>
     const main = await mainPiece(sessionId);
     const targetId = (docId && (await readDoc(sessionId, docId)) ? docId : null) ?? main?.id;
     if (!targetId) return;
+    const carousel = inCarousel(itemId);
     const updated = await updateDoc(sessionId, targetId, (d) => {
+      // a carousel slide's description is the post's: it goes to the main one, never a version of its own
+      if (carousel) {
+        if (text.trim()) d.caption = { text, author: "user", at: Date.now() };
+        else delete d.caption;
+        return;
+      }
       const next = { ...(d.captions ?? {}) };
       if (text.trim()) next[itemId] = { text, author: "user", at: Date.now() };
       else delete next[itemId];
@@ -4141,6 +4150,16 @@ export async function describeLinkedVersions(onlySessionId?: string): Promise<vo
 /** One Finals version's post description written as a turn on the session's piece, the way a person asks for it in the
  *  chat: the request says which version and what each version is (mechanical facts), no writing instructions. Its message
  *  is marked `auto`. False when the session is busy with another turn. */
+/** Write (or rewrite) a piece's main post description in a Workshop turn. */
+async function describeMain(meta: SessionMeta, owner: UserRecord, docId: string, rewrite: boolean): Promise<boolean> {
+  const now = Date.now();
+  const ask: ChatMessage = { id: randomUUID(), role: "user", text: rewrite ? "Another take of the post description." : "Write the post description.", at: now, docId, auto: true, status: "done" };
+  const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId, status: "thinking" };
+  if (!(await startTurn(meta.id, [ask, reply]))) return false;
+  await runTurn(meta, sessionOf(owner), ask, reply.id);
+  return true;
+}
+
 export async function describeVersion(
   meta: SessionMeta,
   owner: UserRecord,

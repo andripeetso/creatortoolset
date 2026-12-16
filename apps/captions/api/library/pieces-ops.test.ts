@@ -12,7 +12,7 @@ process.env.DATA_DIR = dir;
 const { libraryDb } = await import("./db");
 const { collectionApp } = await import("./collections");
 const { indexAsset } = await import("./query");
-const { finalsLinkedTo, linkFinalsPiece } = await import("./finals");
+const { finalsLinkedTo, inCarousel, linkFinalsPiece } = await import("./finals");
 const { onEvent } = await import("../lib/events");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -34,10 +34,10 @@ const data = async (r: Response | Promise<Response>): Promise<any> => (await r).
 
 libraryDb().prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_a', 'owner-a', 'A', 'local', 0)").run();
 
-function seedVideo(id: string) {
+function seedVideo(id: string, kind = "video") {
   const d = libraryDb();
   const at = 2_000_000;
-  d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_a', 'video', ?, ?, 'owner-a', ?)").run(id, id, `${id}-v1`, at);
+  d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_a', ?, ?, ?, 'owner-a', ?)").run(id, kind, id, `${id}-v1`, at);
   d.prepare(
     "INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, 'k', 1, ?, 'ready', 'owner-a', ?)",
   ).run(`${id}-v1`, id, `h-${id}`, at);
@@ -135,6 +135,17 @@ describe("Finals pieces: merge, split, trash", () => {
     libraryDb().prepare("UPDATE pieces SET kind = 'carousel' WHERE id = 'pc_link'").run();
     expect(finalsLinkedTo("sess-1", "doc-main", "doc-main")).toEqual([]);
     libraryDb().prepare("UPDATE pieces SET kind = NULL WHERE id = 'pc_link'").run();
+  });
+
+  it("a piece with no kind is a carousel when it holds more than one item, all images", () => {
+    for (const v of ["img1", "img2", "img3"]) seedVideo(v, "image");
+    seedPiece("pc_stills", "Stills", ["img1", "img2"]);
+    seedPiece("pc_still", "Still", ["img3"]);
+    libraryDb().prepare("UPDATE pieces SET workshop_session = 'sess-2' WHERE id IN ('pc_stills', 'pc_still')").run();
+    expect(finalsLinkedTo("sess-2", "doc-main", "doc-main")).toEqual([{ key: "pc_still-i0", label: "Still · img3", facts: "file img3, image, version 1" }]);
+    expect(inCarousel("pc_stills-i1")).toBe(true);
+    expect(inCarousel("pc_still-i0")).toBe(false);
+    expect(inCarousel("pc_link-i0")).toBe(false);
   });
 
   it("creates a piece with an optional kind and rejects an invalid kind", async () => {

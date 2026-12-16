@@ -34,6 +34,7 @@ const { saveSettings } = await import("./lib/providers");
 const { syncFinalsItemDescription } = await import("./library/finals");
 const { saveMyKey } = await import("./my-keys");
 const { pairDevice } = await import("./lib/devices");
+const { emitEvent } = await import("./lib/events");
 
 const mockedStream = vi.mocked(streamWithFallback);
 const mockedComplete = vi.mocked(completeWithFallback);
@@ -309,6 +310,33 @@ describe("Finals & Workshop multi-version describe routes", () => {
     const body = (await res.json()) as { targets: string[] };
     expect(body.targets).toEqual(["pci_s1"]);
     expect((await waitForDescribeDone(alice, "pce_single")).status).toBe("done");
+  });
+
+  it("a linked carousel is one post: describing writes the main description once and slide edits land there", async () => {
+    const s = seedSession("alice", "Slides");
+    await seedCorePiece({
+      owner: "alice",
+      pieceId: "pce_car",
+      label: "Slides",
+      workshopSession: s.sessionId,
+      workshopDoc: s.docId,
+      items: [
+        { id: "pci_c1", label: "01" },
+        { id: "pci_c2", label: "02" },
+      ],
+    });
+    libraryDb().prepare("UPDATE pieces SET kind = 'carousel' WHERE id = 'pce_car'").run();
+    const res = await call(alice, "POST", "/api/library/finals/pce_car/describe", { all: true });
+    expect(((await res.json()) as { targets: string[] }).targets).toEqual(["pci_c1"]);
+    expect((await waitForDescribeDone(alice, "pce_car")).status).toBe("done");
+    const read = () => JSON.parse(readFileSync(s.docPath, "utf8")) as { caption?: { text: string }; captions?: Record<string, unknown> };
+    expect(read().caption?.text).toContain("Generated caption");
+    expect(Object.keys(read().captions ?? {})).toEqual([]);
+
+    emitEvent("finals.caption.changed", { sessionId: s.sessionId, docId: s.docId, itemId: "pci_c2", owner: "alice", text: "Typed in Finals" });
+    for (let i = 0; i < 50 && read().caption?.text !== "Typed in Finals"; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(read().caption?.text).toBe("Typed in Finals");
+    expect(Object.keys(read().captions ?? {})).toEqual([]);
   });
 
   it("auto-links Unicode piece titles to matching Workshop sessions and returns true on idempotent syncFinalsItemDescription", async () => {
