@@ -355,6 +355,10 @@ describe("finals_add", () => {
       linked: true,
       link: `http://localhost/finals/${res.value.id}`,
     });
+    // Returned item IDs are Finals piece item IDs (pci_*), never library versionIds, so finals_piece_update accepts them directly
+    expect(res.value.items.every((i: { id?: string; versionId?: string }) => i.id?.startsWith("pci_") && !("versionId" in i))).toBe(true);
+    const pick = await tool(anaKey, "finals_piece_update", { piece: res.value.id, winner: res.value.items[0].id });
+    expect(pick.error).toBe(false);
 
     const piece = await onPage(res.value.id);
     expect(piece.kind).toBe("carousel");
@@ -408,6 +412,31 @@ describe("finals_add", () => {
       name: "Warmup Guide",
       kind: "carousel",
     });
+  });
+
+  it("finds versions in a second workspace library and leaves no orphan piece when a version is missing or cross-library", async () => {
+    const d = libraryDb();
+    const lib2 = "lib_ana_second";
+    d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES (?, 'ana', 'Second', 'local', 1000)").run(lib2);
+    expect(lib2).not.toBe(LIB);
+
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, filed_roll) VALUES ('lib2-img', ?, 'image', 'Lib2 Slide', 'lib2-img-v1', 'ana', 600, 'none')").run(lib2);
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, state, created_by, created_at) VALUES ('lib2-img-v1', 'lib2-img', 1, 'k', 1, 'h-lib2', 'image/png', 'ready', 'ana', 600)").run();
+    indexAsset(d, "lib2-img");
+
+    // Version in second library resolves cleanly to lib2
+    const ok = await tool(anaKey, "finals_add", { name: "Second Lib Card", versions: ["lib2-img-v1"] });
+    expect(ok.error).toBe(false);
+    expect(ok.value).toMatchObject({ name: "Second Lib Card", added: 1 });
+    const createdRow = d.prepare("SELECT library_id FROM pieces WHERE id = ?").get(ok.value.id) as { library_id: string };
+    expect(createdRow.library_id).toBe(lib2);
+
+    // Missing or cross-library version fails BEFORE creating any piece (zero orphans)
+    const countBefore = (d.prepare("SELECT COUNT(*) AS n FROM pieces").get() as { n: number }).n;
+    expect(await tool(anaKey, "finals_add", { name: "Should Not Exist", versions: ["ver_nonexistent"] })).toMatchObject({ error: true });
+    expect(await tool(anaKey, "finals_add", { name: "Cross Lib", versions: ["lib2-img-v1", "car-img-1-v1"] })).toMatchObject({ error: true });
+    const countAfter = (d.prepare("SELECT COUNT(*) AS n FROM pieces").get() as { n: number }).n;
+    expect(countAfter).toBe(countBefore);
   });
 
   it("refuses invalid arguments clearly", async () => {

@@ -38,7 +38,7 @@ import { pluginLooks } from "./lib/plugin";
 import { PICTURE_EXT, parsePictureUpload } from "./lib/workshop/pictures";
 import { ensureLibrary } from "./library/access";
 import { blobs, libraryDb } from "./library/db";
-import { addToFinals, belowHd, linkFinalsPiece } from "./library/finals";
+import { addToFinals, belowHd, checkFinalsPiece, createFinalsPiece, linkFinalsPiece, notifyFinalsChanged } from "./library/finals";
 import { KEEP_PRIVATE } from "./lib/workshop/prompt";
 import { ownedProjects, resolveProjectId } from "./lib/workshop/workspace";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
@@ -2384,70 +2384,103 @@ designsApp.post("/:id/finals", async (c) => {
     const libraryId = await ensureLibrary(user.username, sessionProject ?? d.project ?? "");
     if (!libraryId) throw new DesignError("The Media Library is not set up for this workspace.", 409);
 
-    const label = (typeof b.name === "string" && b.name.trim()) ? b.name.trim().slice(0, 120) : d.name;
+    const sectionNames = new Set(prepared.map((s) => s.frame.section?.name?.trim() || ""));
+    const sharedSection = sectionNames.size === 1 ? [...sectionNames][0]! : "";
+    const label = (typeof b.name === "string" && b.name.trim()) ? b.name.trim().slice(0, 120) : (sharedSection || d.name).slice(0, 120);
     const base = label.replace(/[^\p{L}\p{N} _-]+/gu, " ").trim().replace(/\s+/g, "-") || "design";
     const digits = Math.max(2, String(prepared.length).length);
 
-    let pieceId = typeof b.pieceId === "string" && b.pieceId.trim() ? b.pieceId.trim() : undefined;
+    const requestedPieceId = typeof b.pieceId === "string" && b.pieceId.trim() ? b.pieceId.trim() : undefined;
+    let pieceId: string;
+    let createdNewPiece = false;
+    if (requestedPieceId) {
+      const checked = await checkFinalsPiece(user.username, libraryId, requestedPieceId);
+      if (!checked.ok) throw new DesignError(checked.error, checked.code === "read_only" ? 409 : 404);
+      pieceId = requestedPieceId;
+    } else {
+      const created = await createFinalsPiece(user.username, libraryId, label, pieceKind);
+      if (!created.ok) throw new DesignError(created.error, 404);
+      pieceId = created.pieceId;
+      createdNewPiece = true;
+    }
+
+    let landed = 0;
     let waiting = 0;
     let waitingMessage: string | undefined;
-    const items: Array<{ index: number; frameId?: number; name: string; kind: "image" | "video"; versionId?: string | null; waiting?: true }> = [];
+    const items: Array<{ id?: string; index: number; frameId?: number; name: string; kind: "image" | "video"; versionId?: string | null; waiting?: true }> = [];
 
-    for (const [i, slide] of prepared.entries()) {
-      const filename = `${base}-${String(i + 1).padStart(digits, "0")}.${slide.useVideo ? "mp4" : "png"}`;
-      const itemLabel = slide.frame.name?.trim() || `Slide ${i + 1}`;
-      const out = await addToFinals(
-        {
-          owner: user.username,
-          libraryId,
-          label,
-          ...(pieceId ? { pieceId } : {}),
-          item: itemLabel,
-          kind: "export",
-          isImage: !slide.useVideo,
-          pieceKind,
-          width: slide.frame.w,
-          height: slide.frame.h,
-        },
-        {
-          file: slide.file,
-          filename,
-          ...(sessionId ? { session: sessionId } : {}),
-          ...(docId ? { doc: docId } : {}),
-          kind: pieceKind,
-        },
-      );
-      if (!out.ok) {
-        if (out.code === "waiting") {
-          waiting++;
-          waitingMessage ??= out.error;
-          items.push({ index: i + 1, ...(slide.frame.id !== undefined ? { frameId: slide.frame.id } : {}), name: itemLabel, kind: slide.useVideo ? "video" : "image", waiting: true });
-          continue;
+    try {
+      for (const [i, slide] of prepared.entries()) {
+        const filename = `${base}-${String(i + 1).padStart(digits, "0")}.${slide.useVideo ? "mp4" : "png"}`;
+        const itemLabel = slide.frame.name?.trim() || `Slide ${i + 1}`;
+        const out = await addToFinals(
+          {
+            owner: user.username,
+            libraryId,
+            label,
+            pieceId,
+            item: itemLabel,
+            kind: "export",
+            isImage: !slide.useVideo,
+            pieceKind,
+            quiet: true,
+            width: slide.frame.w,
+            height: slide.frame.h,
+          },
+          {
+            file: slide.file,
+            filename,
+            ...(sessionId ? { session: sessionId } : {}),
+            ...(docId ? { doc: docId } : {}),
+          },
+        );
+        if (!out.ok) {
+          if (out.code === "waiting") {
+            waiting++;
+            waitingMessage ??= out.error;
+            items.push({ index: i + 1, ...(slide.frame.id !== undefined ? { frameId: slide.frame.id } : {}), name: itemLabel, kind: slide.useVideo ? "video" : "image", waiting: true });
+            continue;
+          }
+          throw new DesignError(out.error, out.code === "no_access" || out.code === "not_found" ? 404 : 409);
         }
-        throw new DesignError(out.error, out.code === "no_access" || out.code === "not_found" ? 404 : 409);
+        landed++;
+        if (slide.useVideo && out.versionId) {
+          await attachOutputThumb(libraryId, out.versionId, slide.png).catch(() => {});
+        }
+        items.push({
+          ...(out.itemId ? { id: out.itemId } : {}),
+          index: i + 1,
+          ...(slide.frame.id !== undefined ? { frameId: slide.frame.id } : {}),
+          name: itemLabel,
+          kind: slide.useVideo ? "video" : "image",
+          versionId: out.versionId,
+        });
       }
-      pieceId = out.pieceId;
-      if (slide.useVideo && out.versionId) {
-        await attachOutputThumb(libraryId, out.versionId, slide.png).catch(() => {});
+    } catch (err) {
+      if (createdNewPiece && landed === 0 && waiting === 0) {
+        libraryDb().prepare("DELETE FROM pieces WHERE id = ?").run(pieceId);
       }
-      items.push({ index: i + 1, ...(slide.frame.id !== undefined ? { frameId: slide.frame.id } : {}), name: itemLabel, kind: slide.useVideo ? "video" : "image", versionId: out.versionId });
+      throw err;
     }
 
     let linked = false;
-    if (pieceId && sessionId) {
+    if (sessionId) {
       linked = await linkFinalsPiece(pieceId, sessionId, docId, user.username, pieceKind);
+    }
+    if (!linked && (landed > 0 || createdNewPiece)) {
+      await notifyFinalsChanged(user.username, libraryId);
     }
 
     return {
       ok: true,
-      ...(pieceId ? { pieceId } : {}),
+      pieceId,
       label,
       kind: pieceKind,
       libraryId,
-      slides: items.length - waiting,
+      slides: landed,
       waiting,
       linked,
-      href: pieceId ? `/finals/${pieceId}` : "/finals",
+      href: `/finals/${pieceId}`,
       ...(waitingMessage ? { message: waitingMessage } : {}),
       items,
     };

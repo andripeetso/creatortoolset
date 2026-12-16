@@ -172,6 +172,23 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
         (version_id,device,folder_id,path,state,bytes,quick,sha256,source,confirmed_at,checked_at,verified_at)
         VALUES (?,?,?,?,'verified',?,?,?,'save',?,?,?)`,
       ).run(done.versionId, device, folder.id, x.path, x.size, x.quick, r.sha256 ?? null, now, now, now);
+      if (x.thumb && !d.prepare("SELECT 1 FROM output_files WHERE version_id = ? AND kind = 'thumb'").get(done.versionId)) {
+        const { randomUUID } = await import("node:crypto");
+        const { mkdir, writeFile } = await import("node:fs/promises");
+        const { env } = await import("../../lib/env");
+        const { blobs } = await import("../../library/db");
+        const scratch = path.join(env.dataDir, "library", "staging");
+        await mkdir(scratch, { recursive: true });
+        const thumbFile = path.join(scratch, `${done.versionId}-thumb-${randomUUID()}.jpg`);
+        try {
+          await writeFile(thumbFile, Buffer.from(x.thumb, "base64"));
+          const key = `libraries/${t.input.lib}/outputs/${done.versionId}/thumb.jpg`;
+          const { bytes } = await blobs.put(key, thumbFile);
+          d.prepare("INSERT OR IGNORE INTO output_files (version_id, kind, storage_key, bytes) VALUES (?, 'thumb', ?, ?)").run(done.versionId, key, bytes);
+        } finally {
+          await rm(thumbFile, { force: true }).catch(() => {});
+        }
+      }
     }
     if (!output && "versionId" in done) fileSaved(d, done.assetId, done.versionId, t.actor, t.input);
     await rm(t.input.staged, { force: true });
@@ -192,7 +209,7 @@ async function followUp(actor: string, input: LibrarySaveInput, assetId: string,
   if ("finals" in a) {
     const { addToFinals, linkFinalsPiece } = await import("../../library/finals");
     const out = await addToFinals(a.finals, { versionId });
-    if (out.ok && a.session) await linkFinalsPiece(out.pieceId, a.session, a.doc, a.finals.owner, a.kind ?? a.finals.pieceKind ?? null);
+    if (out.ok && a.session) await linkFinalsPiece(out.pieceId, a.session, a.doc, a.finals.owner, a.finals.pieceKind ?? null);
     if (out.ok && a.export) await (await import("../../exports")).finalsLanded(a.export, out.pieceId);
     if (!out.ok) console.warn(`[library-save] ${input.filename} not put in Finals: ${out.error}`);
   } else if ("sfx" in a) {

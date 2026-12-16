@@ -197,7 +197,7 @@ export const finalsTools: ToolModule = {
           linked: boolean;
           href: string;
           message?: string;
-          items: Args[];
+          items: Array<{ id?: string; index: number; frameId?: number; name: string; kind: "image" | "video"; waiting?: true }>;
         }>(`/api/designs/${enc(designId)}/finals`, "POST", body);
         return {
           ...(r.pieceId ? { id: r.pieceId } : {}),
@@ -208,18 +208,39 @@ export const finalsTools: ToolModule = {
           linked: r.linked,
           link: `${ctx.origin}${r.href}`,
           ...(r.message ? { note: r.message } : {}),
-          items: r.items,
+          items: r.items.map((i) => ({
+            ...(i.id ? { id: i.id } : {}),
+            index: i.index,
+            ...(i.frameId !== undefined ? { frameId: i.frameId } : {}),
+            name: i.name,
+            kind: i.kind,
+            ...(i.waiting ? { waiting: true } : {}),
+          })),
         };
       }
 
       const libs = await allLibraries(ctx);
       const kind = given(a, "kind") ? parseKind(a.kind) : undefined;
+      const checkVersionsIn = async (lib: string, want: readonly string[]): Promise<Set<string>> => {
+        const found = new Set<string>();
+        for (let i = 0; i < want.length; i += 200) {
+          const batch = want.slice(i, i + 200);
+          const page = await ctx
+            .json<{ items: Array<{ versionId?: string }> }>(`${lib}/assets?limit=${batch.length}&versions=${enc(batch.join(","))}`)
+            .catch(() => null);
+          for (const item of page?.items ?? []) if (item.versionId) found.add(item.versionId);
+        }
+        return found;
+      };
       let targetLib: string;
       let piece: Piece;
       if (given(a, "piece")) {
         const found = await one(ctx, libs, a.piece);
         if (found.piece.writable === false) throw new ToolError(READ_ONLY);
         targetLib = found.lib;
+        const present = await checkVersionsIn(targetLib, versions);
+        const missing = versions.filter((v) => !present.has(v));
+        if (missing.length) throw new ToolError(`Version not found in this library: ${missing.join(", ")}.`);
         piece = found.piece;
         if (kind !== undefined && piece.kind !== kind) {
           piece = await ctx.json<Piece>(`${targetLib}/pieces/${enc(piece.id)}`, "PATCH", { kind });
@@ -227,16 +248,20 @@ export const finalsTools: ToolModule = {
       } else {
         const name = given(a, "name") ? String(a.name).trim() : "";
         if (!name) throw new ToolError("Give name for the new Finals piece (or piece to add into an existing one).");
-        // Find which library owns the first version (fallback to the first accessible library).
-        let ownedLib = libs[0]!;
+        // Find which library owns the first version using the supported `versions` filter, and verify all versions belong there before creating a piece.
+        let ownedLib: string | undefined;
         for (const lib of libs) {
-          const check = await ctx.json<{ items: Array<{ versionId?: string }> }>(`${lib}/assets?limit=1&versionId=${enc(versions[0]!)}`).catch(() => null);
-          if (check?.items?.some((x) => x.versionId === versions[0])) {
+          const present = await checkVersionsIn(lib, [versions[0]!]);
+          if (present.has(versions[0]!)) {
             ownedLib = lib;
             break;
           }
         }
+        if (!ownedLib) throw new ToolError(`Version not found in any accessible library: ${versions[0]}.`);
         targetLib = ownedLib;
+        const present = versions.length > 1 ? await checkVersionsIn(targetLib, versions) : new Set([versions[0]!]);
+        const missing = versions.filter((v) => !present.has(v));
+        if (missing.length) throw new ToolError(`All versions in one Finals piece must belong to the same library. Missing: ${missing.join(", ")}.`);
         piece = await ctx.json<Piece>(`${targetLib}/pieces`, "POST", {
           label: name,
           finals: true,

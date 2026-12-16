@@ -143,7 +143,7 @@ export function DesignExportDialog({ design, scope, frames, videos, selected, ca
       const sent = await sendDesignToFinals(
         latest.design.id,
         {
-          frames: latest.only ? [...latest.only] : undefined,
+          frames: latest.only?.size ? [...latest.only] : undefined,
           posters: format === "posters",
           at: latest.design.native?.at,
         },

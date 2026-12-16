@@ -59,6 +59,8 @@ export interface FinalsAdd {
   isImage?: boolean;
   /** Explicit Finals piece type (e.g. "carousel" for mixed still/video slides). */
   pieceKind?: PieceKind | null;
+  /** Skip per-item live refresh broadcasts when a batch caller notifies once at the end. */
+  quiet?: boolean;
   width: number;
   height: number;
 }
@@ -68,14 +70,73 @@ export type FinalsSource =
   | { versionId: string }
   /** once a save that waited lands: `session`, the Workshop project it was sent from, is linked to its piece; `export`,
    *  the export whose Finals state then says it is sent */
-  | { file: string; filename: string; session?: string; doc?: string; kind?: PieceKind | null; export?: string }
+  | { file: string; filename: string; session?: string; doc?: string; export?: string }
   | { external: { source: string; kind: string; externalId: string; title: string } };
 
 export type FinalsOutcome =
-  | { ok: true; pieceId: string; assetId: string | null; versionId: string | null }
-  | { ok: false; code: "below_hd" | "refused" | "no_access" | "not_found" | "failed"; error: string }
+  | { ok: true; pieceId: string; itemId: string | null; assetId: string | null; versionId: string | null }
+  | { ok: false; code: "below_hd" | "refused" | "no_access" | "not_found" | "read_only" | "failed"; error: string }
   /** Finals upload none and the computer offline: the file goes to Final exports and into its piece when it is back */
   | { ok: false; code: "waiting"; error: string };
+
+const PIECE_READ_ONLY = "This piece holds a version this account may not change, so the piece is read only here.";
+
+async function isFinalsPieceWritable(owner: string, as: "owner" | "member", libraryId: string, pieceId: string): Promise<boolean> {
+  const items = libraryDb()
+    .prepare(
+      `SELECT i.version_id AS version_id, v.asset_id AS asset_id FROM piece_items i
+       LEFT JOIN delivery_versions v ON v.id = i.version_id WHERE i.piece_id = ?`,
+    )
+    .all(pieceId) as { version_id: string | null; asset_id: string | null }[];
+  for (const i of items) {
+    if (!i.version_id || !i.asset_id) return false;
+    if (as === "owner" && !(await mayWrite(owner, libraryId, i.asset_id, i.version_id))) return false;
+  }
+  return true;
+}
+
+/** Checks that an explicit Finals piece exists in this library, belongs to Finals, is accessible, and is writable. */
+export async function checkFinalsPiece(
+  owner: string,
+  libraryId: string,
+  pieceId: string,
+): Promise<{ ok: true } | { ok: false; code: "no_access" | "not_found" | "read_only"; error: string }> {
+  const as = await addRole(owner, libraryId);
+  if (as === "read") return { ok: false, code: "no_access", error: READ_ONLY };
+  if (!as) return { ok: false, code: "not_found", error: "The Media Library isn't on for this account" };
+  const collectionId = finalsCollectionId(libraryId);
+  const piece = libraryDb()
+    .prepare("SELECT id FROM pieces WHERE id = ? AND library_id = ? AND collection_id = ? AND trashed_at IS NULL AND (? OR created_by = ?)")
+    .get(pieceId, libraryId, collectionId, Number(as === "owner"), owner) as { id: string } | undefined;
+  if (!piece) return { ok: false, code: "not_found", error: "Finals piece not found." };
+  if (!(await isFinalsPieceWritable(owner, as, libraryId, piece.id))) return { ok: false, code: "read_only", error: PIECE_READ_ONLY };
+  return { ok: true };
+}
+
+/** Creates a fresh Finals piece without merging into any existing piece that happens to share the same label. */
+export async function createFinalsPiece(
+  owner: string,
+  libraryId: string,
+  label: string,
+  pieceKind: PieceKind | null = null,
+): Promise<{ ok: true; pieceId: string } | { ok: false; code: "no_access" | "not_found"; error: string }> {
+  const as = await addRole(owner, libraryId);
+  if (as === "read") return { ok: false, code: "no_access", error: READ_ONLY };
+  if (!as) return { ok: false, code: "not_found", error: "The Media Library isn't on for this account" };
+  const collectionId = finalsCollectionId(libraryId);
+  const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  libraryDb()
+    .prepare("INSERT INTO pieces (id, library_id, collection_id, label, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(id, libraryId, collectionId, label, pieceKind, owner, Date.now());
+  return { ok: true, pieceId: id };
+}
+
+/** Broadcasts one live refresh after a batch of quiet addToFinals calls. */
+export async function notifyFinalsChanged(owner: string, libraryId: string): Promise<void> {
+  emitEvent("library.changed", {});
+  announce(owner, "library");
+  if ((await addRole(owner, libraryId)) === "member") libraryChanged(libraryId);
+}
 
 /**
  * The account's first library, made when there is none: for a check by id (a plug-in's clip), where any of the account's
@@ -115,10 +176,23 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
   if (!as) return { ok: false, code: "not_found", error: "The Media Library isn't on for this account" };
   const viewer = as === "owner" ? { username: input.owner, role: as } : { username: input.owner, role: as, given: true as const };
   try {
+    const d = libraryDb();
+    const collectionId = finalsCollectionId(input.libraryId);
+    // Validate an explicit pieceId up front so invalid/trashed/read-only targets fail cleanly instead of creating a new card.
+    let explicitPiece: { id: string } | undefined;
+    if (input.pieceId) {
+      explicitPiece = d
+        .prepare("SELECT id FROM pieces WHERE id = ? AND library_id = ? AND collection_id = ? AND trashed_at IS NULL AND (? OR created_by = ?)")
+        .get(input.pieceId, input.libraryId, collectionId, Number(as === "owner"), input.owner) as { id: string } | undefined;
+      if (!explicitPiece) return { ok: false, code: "not_found", error: "Finals piece not found." };
+      if (!("external" in source) && !(await isFinalsPieceWritable(input.owner, as, input.libraryId, explicitPiece.id))) {
+        return { ok: false, code: "read_only", error: PIECE_READ_ONLY };
+      }
+    }
+
     const refusal = await pluginFinalsRefusal(input, source);
     if (refusal) return { ok: false, code: "refused", error: refusal };
 
-    const d = libraryDb();
     let assetId: string | null = null;
     let versionId: string | null = null;
     let ref: ReturnType<typeof externalRefFor> = null;
@@ -145,10 +219,9 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
       const saved = await saveToLibrary(input.owner, source.file, source.filename, [], input.libraryId, false, undefined, {
         finals: true,
         after: {
-          finals: input,
+          finals: input.quiet ? { ...input, quiet: false } : input,
           ...(source.session ? { session: source.session } : {}),
           ...(source.doc ? { doc: source.doc } : {}),
-          ...(source.kind !== undefined ? { kind: source.kind } : {}),
           ...(source.export ? { export: source.export } : {}),
         },
       });
@@ -167,19 +240,14 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
       }
     }
 
-    const collectionId = finalsCollectionId(input.libraryId);
     // a member adds to a piece of their own only: one of the owner's with the same name is never theirs to fill or link
-    let piece = (
-      input.pieceId
-        ? d
-            .prepare("SELECT id FROM pieces WHERE id = ? AND library_id = ? AND collection_id = ? AND trashed_at IS NULL AND (? OR created_by = ?)")
-            .get(input.pieceId, input.libraryId, collectionId, Number(as === "owner"), input.owner)
-        : d
-            .prepare(
-              "SELECT id FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND merged IS NULL AND trashed_at IS NULL AND (? OR created_by = ?) ORDER BY created_at, id LIMIT 1",
-            )
-            .get(input.libraryId, collectionId, input.label, Number(as === "owner"), input.owner)
-    ) as { id: string } | undefined;
+    let piece =
+      explicitPiece ??
+      (d
+        .prepare(
+          "SELECT id FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND merged IS NULL AND trashed_at IS NULL AND (? OR created_by = ?) ORDER BY created_at, id LIMIT 1",
+        )
+        .get(input.libraryId, collectionId, input.label, Number(as === "owner"), input.owner) as { id: string } | undefined);
     if (!piece) {
       const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
       d.prepare("INSERT INTO pieces (id, library_id, collection_id, label, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
@@ -195,18 +263,25 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
     } else if (input.pieceKind) {
       d.prepare("UPDATE pieces SET kind = COALESCE(kind, ?) WHERE id = ?").run(input.pieceKind, piece.id);
     }
+    let itemId: string | null = null;
     if (ref) {
       addExternalItem(piece.id, ref, input.item);
-    } else if (versionId && !d.prepare("SELECT 1 FROM piece_items WHERE piece_id = ? AND version_id = ?").get(piece.id, versionId)) {
-      const last = (d.prepare("SELECT COALESCE(MAX(position), 0) AS p FROM piece_items WHERE piece_id = ?").get(piece.id) as { p: number }).p;
-      d.prepare("INSERT INTO piece_items (id, piece_id, version_id, label, position) VALUES (?, ?, ?, ?, ?)").run(
-        `pci_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
-        piece.id,
-        versionId,
-        input.item,
-        last + 1,
-      );
-      void pushFinalCopy(versionId).catch(() => {}); // its playback copy (lib/play-copies.ts), once this has landed
+    } else if (versionId) {
+      const existingItem = d.prepare("SELECT id FROM piece_items WHERE piece_id = ? AND version_id = ?").get(piece.id, versionId) as { id: string } | undefined;
+      if (existingItem) {
+        itemId = existingItem.id;
+      } else {
+        const last = (d.prepare("SELECT COALESCE(MAX(position), 0) AS p FROM piece_items WHERE piece_id = ?").get(piece.id) as { p: number }).p;
+        itemId = `pci_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+        d.prepare("INSERT INTO piece_items (id, piece_id, version_id, label, position) VALUES (?, ?, ?, ?, ?)").run(
+          itemId,
+          piece.id,
+          versionId,
+          input.item,
+          last + 1,
+        );
+        void pushFinalCopy(versionId).catch(() => {}); // its playback copy (lib/play-copies.ts), once this has landed
+      }
     }
     // A deliberate handoff of an original retains both roles. Legacy Finals without this evidence stay out of search.
     if (versionId)
@@ -222,10 +297,12 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
          SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM collection_items WHERE collection_id = ?`,
       ).run(collectionId, assetId, input.owner, collectionId);
     }
-    emitEvent("library.changed", {});
-    announce(input.owner, "library"); // sent from the Workshop or the AI Editor: the open Finals pages refetch
-    if (as === "member") libraryChanged(input.libraryId); // and the library's owner's
-    const outcome: FinalsOutcome = { ok: true, pieceId: piece.id, assetId, versionId };
+    if (!input.quiet) {
+      emitEvent("library.changed", {});
+      announce(input.owner, "library"); // sent from the Workshop or the AI Editor: the open Finals pages refetch
+      if (as === "member") libraryChanged(input.libraryId); // and the library's owner's
+    }
+    const outcome: FinalsOutcome = { ok: true, pieceId: piece.id, itemId, assetId, versionId };
     await pluginFinalsAdded(input, source, outcome); // a plug-in's own reaction (a change note, say); its failure does not undo this
     return outcome;
   } catch (e) {
