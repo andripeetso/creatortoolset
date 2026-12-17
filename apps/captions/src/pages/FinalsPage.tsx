@@ -1,4 +1,4 @@
-import { memo, useCallback, useContext, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useContext, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { Link, UNSAFE_NavigationContext } from "react-router";
 import { Clapperboard, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
 import {
@@ -186,6 +186,16 @@ export function FinalsView({
       .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
   }, [menu, actions, pieces]);
 
+  // drag a piece onto another to stack it there: the same merge as the menu's Merge piece, with Undo
+  const canStack = !!actions && "onMerge" in actions;
+  const onStack = useCallback(
+    (onto: Piece, fromId: string) => {
+      const from = pieces.find((p) => p.id === fromId);
+      if (from && from.id !== onto.id && actions && "onMerge" in actions) actions.onMerge(onto, from);
+    },
+    [pieces, actions],
+  );
+
   if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
 
   const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "ad", "other"];
@@ -246,13 +256,13 @@ export function FinalsView({
       ) : view === "list" ? (
         <div className="flex flex-col gap-1.5">
           {shown.map((t) => (
-            <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} />
+            <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={canStack ? onStack : undefined} />
           ))}
         </div>
       ) : (
         <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
           {shown.map((t) => (
-            <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} />
+            <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={canStack ? onStack : undefined} />
           ))}
         </div>
       )}
@@ -353,12 +363,14 @@ function CardLink({
   to,
   state,
   onContextMenu,
+  drag,
   className,
   children,
 }: {
   to: string;
   state?: unknown;
   onContextMenu?: (e: MouseEvent<HTMLAnchorElement>) => void;
+  drag?: StackDrag["drag"];
   className?: string;
   children: ReactNode;
 }) {
@@ -368,6 +380,7 @@ function CardLink({
     <a
       href={href}
       onContextMenu={onContextMenu}
+      {...drag}
       onClick={(e) => {
         if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.altKey || e.ctrlKey || e.shiftKey) return;
         if (!nav?.navigator) return;
@@ -381,17 +394,59 @@ function CardLink({
   );
 }
 
+/** What a piece's card carries in a drag (its id), so the page's file drop never takes it. */
+const STACK_DRAG = "application/x-finals-piece";
+type StackDrag = ReturnType<typeof useStack>;
+
+/** A card's drag-to-stack: dragged, it carries its piece; dropped on, the dragged piece joins this one. */
+function useStack(piece: Piece, onStack?: (onto: Piece, fromId: string) => void) {
+  const [over, setOver] = useState(false);
+  const [dragged, setDragged] = useState(false);
+  if (!onStack) return { over: false, dragged: false, drag: undefined };
+  const drag = {
+    draggable: true,
+    onDragStart: (e: DragEvent<HTMLAnchorElement>) => {
+      e.dataTransfer.setData(STACK_DRAG, piece.id);
+      e.dataTransfer.effectAllowed = "move";
+      // dim it after the browser has taken the drag picture, not in it
+      requestAnimationFrame(() => setDragged(true));
+    },
+    onDragEnd: () => setDragged(false),
+    onDragOver: (e: DragEvent<HTMLAnchorElement>) => {
+      if (dragged || !Array.from(e.dataTransfer.types).includes(STACK_DRAG)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOver(true);
+    },
+    onDragLeave: (e: DragEvent<HTMLAnchorElement>) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
+    },
+    onDrop: (e: DragEvent<HTMLAnchorElement>) => {
+      const from = e.dataTransfer.getData(STACK_DRAG);
+      if (!from) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOver(false);
+      if (from !== piece.id) onStack(piece, from);
+    },
+  };
+  return { over, dragged, drag };
+}
+
 /** A piece in the list view: its cover small, its name, what it is, how many versions, posted or not. */
 const PieceRow = memo(function PieceRow({
   tile,
   work,
   onMenu,
+  onStack,
 }: {
   tile: FinalsTile;
   work?: WorkshopFinal;
   onMenu?: (piece: Piece, x: number, y: number) => void;
+  onStack?: (onto: Piece, fromId: string) => void;
 }) {
   const { piece, kind, cover, posted } = tile;
+  const { over, dragged, drag } = useStack(piece, onStack);
   const versions = piece.items.length;
   const noun = kind === "carousel" ? "slide" : "version";
   return (
@@ -406,7 +461,12 @@ const PieceRow = memo(function PieceRow({
             }
           : undefined
       }
-      className="flex items-center gap-3 rounded-lg border border-zinc-500/25 bg-zinc-500/5 px-2 py-1.5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_60px] hover:border-zinc-400/60"
+      drag={drag}
+      className={cn(
+        "flex items-center gap-3 rounded-lg border bg-zinc-500/5 px-2 py-1.5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_60px] hover:border-zinc-400/60",
+        over ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
+        dragged && "opacity-40",
+      )}
     >
       <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded bg-black">
         <ImageOff className="absolute inset-0 m-auto h-4 w-4 text-zinc-800" />
@@ -424,7 +484,7 @@ const PieceRow = memo(function PieceRow({
         )}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium">{piece.label}</span>
+        <span className="block truncate text-sm font-medium">{over ? "Stack into this piece" : piece.label}</span>
         <span className="mt-0.5 block truncate text-xs text-zinc-500">
           {versions} {versions === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "Not posted"}
         </span>
@@ -439,12 +499,15 @@ const PieceCard = memo(function PieceCard({
   tile,
   work,
   onMenu,
+  onStack,
 }: {
   tile: FinalsTile;
   work?: WorkshopFinal;
   onMenu?: (piece: Piece, x: number, y: number) => void;
+  onStack?: (onto: Piece, fromId: string) => void;
 }) {
   const { piece, kind, card, cover, posted } = tile;
+  const { over, dragged, drag } = useStack(piece, onStack);
   const badges = card ? libraryBadges(card) : [];
   const versions = piece.items.length;
   const noun = kind === "carousel" ? "slide" : "version";
@@ -463,7 +526,12 @@ const PieceCard = memo(function PieceCard({
             }
           : undefined
       }
-      className="block overflow-hidden rounded-xl border border-zinc-500/25 bg-zinc-500/5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_260px] hover:border-zinc-400/60"
+      drag={drag}
+      className={cn(
+        "block overflow-hidden rounded-xl border bg-zinc-500/5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_260px] hover:border-zinc-400/60",
+        over ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
+        dragged && "opacity-40",
+      )}
     >
       <div className="relative aspect-[4/5] overflow-hidden bg-black">
         <ImageOff className="absolute inset-0 m-auto h-8 w-8 text-zinc-800" />
@@ -496,6 +564,11 @@ const PieceCard = memo(function PieceCard({
             {clock(card.durationS)}
           </span>
         ) : null}
+        {over && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-violet-950/70 px-2 text-center text-sm font-medium text-white">
+            Stack into this piece
+          </div>
+        )}
       </div>
       <div className="px-2 py-1.5 sm:px-3 sm:py-2.5">
         <p className="truncate text-xs font-medium sm:text-sm">{piece.label}</p>
