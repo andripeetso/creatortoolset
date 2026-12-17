@@ -75,6 +75,14 @@ describe("Finals stacking", () => {
     expect(onMerge.mock.calls[0][1].id).toBe("a");
   });
 
+  it("files dragged onto a card pass through to the page's Upload drop", () => {
+    const find = draw({ onDownload: vi.fn(), onShare: vi.fn(), onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge: vi.fn(), onTrash: vi.fn() });
+    const e = new Event("dragover", { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "dataTransfer", { value: { types: ["Files"], files: [], getData: () => "" } });
+    act(() => find("Piece b").dispatchEvent(e));
+    expect(e.defaultPrevented).toBe(false);
+  });
+
   it("a viewer's cards do not drag", () => {
     const find = draw({ onDownload: vi.fn() });
     expect(find("Piece a").getAttribute("draggable")).toBeNull();

@@ -187,13 +187,13 @@ export function FinalsView({
   }, [menu, actions, pieces]);
 
   // drag a piece onto another to stack it there: the same merge as the menu's Merge piece, with Undo
-  const canStack = !!actions && "onMerge" in actions;
+  const merge = actions && "onMerge" in actions ? actions.onMerge : undefined;
   const onStack = useCallback(
     (onto: Piece, fromId: string) => {
       const from = pieces.find((p) => p.id === fromId);
-      if (from && from.id !== onto.id && actions && "onMerge" in actions) actions.onMerge(onto, from);
+      if (from) merge?.(onto, from);
     },
-    [pieces, actions],
+    [pieces, merge],
   );
 
   if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
@@ -256,13 +256,13 @@ export function FinalsView({
       ) : view === "list" ? (
         <div className="flex flex-col gap-1.5">
           {shown.map((t) => (
-            <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={canStack ? onStack : undefined} />
+            <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={merge ? onStack : undefined} />
           ))}
         </div>
       ) : (
         <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
           {shown.map((t) => (
-            <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={canStack ? onStack : undefined} />
+            <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={merge ? onStack : undefined} />
           ))}
         </div>
       )}
