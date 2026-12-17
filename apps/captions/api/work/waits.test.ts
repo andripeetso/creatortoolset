@@ -16,6 +16,7 @@ import {
   notOnComputers,
   notStarted,
   notTaking,
+  onlyOnServerMember,
   notThisLibrary,
   offline,
   offInBalancing,
@@ -49,7 +50,7 @@ process.env.DATA_DIR = dir;
 process.env.LIBRARY_SCRATCH_DIR = path.join(dir, "scratch");
 process.env.APP_SECRET = "work-waits-test-secret";
 
-const { createUser, setOff } = await import("../users");
+const { createUser, findUser, setOff, setRole } = await import("../users");
 const app = (await import("../boot")).default;
 const { libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
@@ -672,10 +673,19 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     resetWaitsForTest(Date.now() - 10 * 60_000);
     expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toEqual({
       wait: "cannot",
-      reason: "Only the server has this clip (it was uploaded), and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac",
+      reason: "Only the server has this clip, and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac",
       href: "/settings/policies",
       actor: "tiny",
     });
+    // a member can't turn on the server's video work: told the folder fix, linked to Folders
+    const tinyUser = findUser("tiny")!;
+    setRole(tinyUser, "user");
+    try {
+      resetWaitsForTest(Date.now() - 10 * 60_000);
+      expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toEqual({ wait: "cannot", reason: onlyOnServerMember, href: "/settings/folders", actor: "tiny" });
+    } finally {
+      setRole(tinyUser, "admin");
+    }
 
     // 3) A look or proxy of a mac: file whose device resolves to nothing and that is in no folder -> grey "Where the file is: not checked yet", and one log line naming the identity gap while the Mac is online
     const vEvicted = addVersion({ sourceKey: "mac:ev1", macPath: "/Users/tiny/Desktop/evicted.mov", macDevice: "dev_evicted_old" });

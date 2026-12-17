@@ -14,6 +14,7 @@ import {
   notOnComputers,
   notStarted,
   onlyOnServer,
+  onlyOnServerMember,
   notTaking,
   notThisLibrary,
   offline,
@@ -557,8 +558,11 @@ export function classifyJob(ctx: Ctx, job: JobRow, seenInPass = new Map<number, 
       !r.source_key.startsWith("mac:") && !r.from_device && !r.mac_device && !ctx.hasAnyPlace(r.id);
     if (!kindRunsOnComputer || serverOnlyFile) {
       // only an admin can turn on the server's video work; anyone can add the clip's folder on their Mac
-      const href = isAdminActor(owner) ? "/settings/policies" : serverOnlyFile ? "/settings/folders" : undefined;
-      const out: WaitClass = { wait: "cannot", reason: serverOnlyFile && (kindRunsOnComputer || job.kind === "look") ? onlyOnServer : notOnComputers, ...(href ? { href } : {}), actor: owner };
+      const admin = isAdminActor(owner);
+      const onServer = serverOnlyFile && (kindRunsOnComputer || job.kind === "look");
+      const reason = onServer ? (admin ? onlyOnServer : onlyOnServerMember) : notOnComputers;
+      const href = admin ? "/settings/policies" : onServer ? "/settings/folders" : undefined;
+      const out: WaitClass = { wait: "cannot", reason, ...(href ? { href } : {}), actor: owner };
       seenInPass.set(job.id, out);
       return out;
     }
@@ -729,7 +733,7 @@ function classifyLibrary(ctx: Ctx, libraryId: string): WaitSnapshot {
       const c = classifyJob(ctx, j, seenInPass);
       byJob.set(j.id, c);
       // one with no place has its own line (the identity gap, below)
-      if (c.wait === "cannot" && (c.reason === notOnComputers || c.reason === onlyOnServer)) cannot.push(j);
+      if (c.wait === "cannot" && (c.reason === notOnComputers || c.reason === onlyOnServer || c.reason === onlyOnServerMember)) cannot.push(j);
       if (c.wait === "queued") {
         if (isLook) {
           queuedLookIds.push(j.id);

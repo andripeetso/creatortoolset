@@ -17,7 +17,8 @@ export const WORDS = {
   lastChecked: "Last checked",
   addComputer: "Add a computer in Settings → Computers",
   notOnComputers: "This server's video work is off and your computers can't do this step. Turn on Settings → Video work",
-  onlyOnServer: "Only the server has this clip (it was uploaded), and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac",
+  onlyOnServer: "Only the server has this clip, and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac",
+  onlyOnServerMember: "Only the server has this clip. Add the clip's folder on your Mac",
   fileUnchecked: "Where the file is: not checked yet",
 } as const;
 
@@ -37,6 +38,7 @@ export const lowDiskOn = (computer: string) => `${computer} is short of disk spa
 export const noLooksOn = (computer: string) => `${computer}'s app doesn't make shot descriptions`;
 export const notOnComputers = WORDS.notOnComputers;
 export const onlyOnServer = WORDS.onlyOnServer;
+export const onlyOnServerMember = WORDS.onlyOnServerMember;
 export const fileUnchecked = WORDS.fileUnchecked;
 export const aheadOf = (computer: string, peer: string) => `${peer} takes these before ${computer}`;
 export const keptFor = (computer: string) => `Load balancing gives these to ${computer}`;

@@ -1063,7 +1063,7 @@ describe("end to end (tests 37, 38)", () => {
     const b2 = addVersion({});
     for (const v of [b1, b2]) for (const k of ["proxy", "look"]) enqueue("lib_tiny", v, k);
     const { seen } = await round(mac, linux, { macWorks: false });
-    expect(seen.rows.find((r) => r.detail.includes("shot description"))).toMatchObject({ detail: "2 shot descriptions", reason: "Only the server has this clip (it was uploaded), and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac", state: "working", mark: "waits" });
+    expect(seen.rows.find((r) => r.detail.includes("shot description"))).toMatchObject({ detail: "2 shot descriptions", reason: "Only the server has this clip. Add the clip's folder on your Mac", state: "working", mark: "waits" });
     const got = await claimWork(mac.token);
     expect(got.lib?.job.kind).toBe("proxy");
     expect(got.lib?.file?.path).toBeUndefined(); // rank 1: the original is downloaded
