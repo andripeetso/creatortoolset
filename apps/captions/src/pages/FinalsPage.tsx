@@ -53,7 +53,7 @@ import { useCachedLoad } from "@/lib/local-cache";
 import { libraryBadges, libraryFacets, pickedFor } from "@/lib/library-slots";
 import { cn } from "@/lib/utils";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
-import { FolderCard, FolderRow, type FolderProps } from "@/components/browse/Folder";
+import { FolderCard, FolderRow, type Cover, type FolderProps } from "@/components/browse/Folder";
 import { askFolderName, askRename } from "@/components/browse/browse";
 import { matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
 import { SortPick } from "./library/SortControls";
@@ -186,7 +186,7 @@ export function FinalsView({
 
   const shown = useMemo(() => {
     const kept = here.filter(
-      (t) => (!kind || t.kind === kind) && matches(find, t.piece.label) && (open || filtering || !t.piece.folderId || !folderIds.has(t.piece.folderId)),
+      (t) => (!kind || t.kind === kind) && matches(find, t.piece.label) && (open || filtering || !folderIds.has(t.piece.folderId ?? "")),
     );
     const ordered = byName
       ? [...kept].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" }))
@@ -224,13 +224,13 @@ export function FinalsView({
   const onMenu = actions ? openMenu : undefined;
   const folderCards = open || filtering ? [] : folders;
   const move = actions && "onMove" in actions ? actions : undefined;
-  const folderProps = (f: PieceFolder): FolderProps & { covers: string[] } => {
+  const folderProps = (f: PieceFolder): FolderProps & { covers: Cover[] } => {
     const inside = all.filter((t) => t.piece.folderId === f.id);
     return {
       name: f.name,
       to: `/finals?folder=${f.id}`,
       meta: `${inside.length} ${inside.length === 1 ? "piece" : "pieces"}`,
-      covers: inside.flatMap((t) => (t.cover ? [t.cover] : [])).slice(0, 4),
+      covers: inside.flatMap((t) => (t.cover ? [{ src: t.cover }] : [])).slice(0, 4),
       drop: move && {
         type: STACK_DRAG,
         onItems: (ids) => ids.forEach((id) => {
@@ -307,10 +307,9 @@ export function FinalsView({
         </div>
       ) : (
         <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
-          {folderCards.map((f) => {
-            const { covers, ...props } = folderProps(f);
-            return <FolderCard key={f.id} {...props} aspect="portrait" covers={covers.map((src) => ({ src }))} />;
-          })}
+          {folderCards.map((f) => (
+            <FolderCard key={f.id} {...folderProps(f)} aspect="portrait" />
+          ))}
           {shown.map((t) => (
             <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={merge ? onStack : undefined} />
           ))}
@@ -684,7 +683,7 @@ export default function FinalsPage() {
     libId && finals && !trashView ? `/api/library/${libId}/finals/${finals.id}?facets=${encodeURIComponent(JSON.stringify(own))}` : null,
     async () => {
       const workshopRead = getWorkshopFinals().catch((): Record<string, WorkshopFinal> => ({}));
-      const foldersRead = listPieceFolders(libId!);
+      const foldersRead = listPieceFolders(libId!).catch((): PieceFolder[] => []);
       const pieces = await listPieces(libId!, finals!.id);
       const cards = await cardsOfVersions(libId!, pieceVersions(pieces), { facets: own });
       return { pieces, cards, workshop: await workshopRead, folders: await foldersRead };
@@ -755,7 +754,7 @@ export default function FinalsPage() {
           if (name) void renamePieceFolder(library.id, f.id, name).then(() => refreshShown(), onErr);
         }),
       onDeleteFolder: (f) =>
-        void confirmDialog({ title: `Delete ${f.name}?`, body: "Its pieces stay in Finals, at the top level.", ok: "Delete folder", deleting: true }).then(
+        void confirmDialog({ title: `Delete ${f.name}?`, body: "Its pieces stay in Finals, at the top level.", ok: "Delete folder" }).then(
           (yes) => {
             if (yes) void deletePieceFolder(library.id, f.id).then(() => refreshShown(), onErr);
           },
