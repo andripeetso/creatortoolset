@@ -394,6 +394,66 @@ final class ReviewCacheTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
     }
 
+    func testNetworkDropPreservesResumablePartFileEvenBeforeHeaders() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-drop-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let origin = URL(string: "https://studio.example.com")!
+        let target = "/api/review/assets/a1/v/13/play?c=13"
+        let full = Data((0..<160).map { UInt8(($0 * 3) & 0xff) })
+        let dest = ReviewCache.file(in: tmp, target: target)
+        let part = ReviewCache.partFile(for: dest)
+        try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try full.subdata(in: 0..<60).write(to: part)
+
+        // First attempt fails before response headers (pre-header network drop); `.part` must stay on disk.
+        StubReviewProtocol.reset { proto, _ in
+            proto.client?.urlProtocol(proto, didFailWithError: URLError(.networkConnectionLost))
+        }
+        defer { StubReviewProtocol.reset(nil) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubReviewProtocol.self]
+        let cache = ReviewCache(configuration: config)
+
+        _ = cache.ensure(accountFolder: tmp, origin: origin, target: target, expectedBytes: Int64(full.count), cookies: [])
+        let errDeadline = Date().addingTimeInterval(5)
+        var status: ReviewCache.Status = .idle
+        while Date() < errDeadline {
+            status = cache.ensure(accountFolder: tmp, origin: origin, target: target, expectedBytes: Int64(full.count), cookies: [], checkOnly: true)
+            if case .error = status { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if case .error = status {} else { XCTFail("expected error, got \(status)") }
+        XCTAssertEqual(try Data(contentsOf: part), full.subdata(in: 0..<60))
+
+        // A fresh ReviewCache instance (simulating retry after cooldown) resumes from byte 60 and completes.
+        StubReviewProtocol.reset { proto, req in
+            let tail = full.subdata(in: 60..<full.count)
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 206,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "video/mp4",
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": "bytes 60-159/160",
+                    "Content-Length": "\(tail.count)",
+                ]
+            )!
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didLoad: tail)
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+        let retryCache = ReviewCache(configuration: config)
+        _ = retryCache.ensure(accountFolder: tmp, origin: origin, target: target, expectedBytes: Int64(full.count), cookies: [])
+        let doneDeadline = Date().addingTimeInterval(5)
+        while Date() < doneDeadline && !FileManager.default.fileExists(atPath: dest.path) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(try Data(contentsOf: dest), full)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+    }
+
     func testPrefetchCachesItemsInBackground() throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-prefetch-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }

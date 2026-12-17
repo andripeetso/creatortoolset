@@ -935,4 +935,123 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps slowSeek enabled across fast keyframe skims on a local video and defers play() until seeked", async () => {
+    vi.useFakeTimers();
+    const origLocalFiles = document.documentElement.dataset.macLocalFiles;
+    const origReviewCache = document.documentElement.dataset.macReviewCache;
+    try {
+      document.documentElement.dataset.macLocalFiles = "3";
+      document.documentElement.dataset.macReviewCache = "1";
+      (window as unknown as { webkit?: unknown }).webkit = {
+        messageHandlers: { mediaAccess: { postMessage: async () => ({ state: "ready", path: "/r/.reviews/dl-local.mp4" }) } },
+      };
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("x", { status: 206, headers: { "content-type": "video/mp4" } })));
+
+      const { video, playSpy } = await mountPlayer();
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(video.src).toContain("ctlocal://media/");
+
+      let seeking = false;
+      let cur = 2;
+      const exact: number[] = [];
+      const fast: number[] = [];
+      Object.defineProperty(video, "seeking", { configurable: true, get: () => seeking });
+      Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
+      Object.defineProperty(video, "currentTime", {
+        configurable: true,
+        get: () => cur,
+        set: (v: number) => { cur = v; exact.push(v); },
+      });
+      (video as HTMLVideoElement & { fastSeek?: (t: number) => void }).fastSeek = (v: number) => {
+        cur = v;
+        fast.push(v);
+      };
+
+      const bar = host!.querySelector<HTMLDivElement>(".group.relative.h-9.cursor-pointer")!;
+      vi.spyOn(bar, "getBoundingClientRect").mockReturnValue({
+        left: 0, top: 0, right: 100, bottom: 36, width: 100, height: 36, x: 0, y: 0, toJSON: () => {},
+      });
+      bar.setPointerCapture = vi.fn();
+
+      let nowMs = 1000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+      try {
+        // A slow exact seek (> 120 ms) on a local file marks it as slow-seeking
+        await act(async () => {
+          bar.dispatchEvent(new PointerEvent("pointerdown", { clientX: 28, buttons: 1, pointerId: 1, bubbles: true }));
+          nowMs += 300;
+          video.dispatchEvent(new Event("seeked"));
+        });
+        expect(exact).toEqual([2.24]);
+        expect(fast).toEqual([]);
+
+        // Subsequent short drags (< 0.5 s) now use fastSeek, and a fast 10 ms fastSeek does NOT clear slowSeek
+        await act(async () => {
+          bar.dispatchEvent(new PointerEvent("pointermove", { clientX: 30, buttons: 1, pointerId: 1, bubbles: true }));
+          nowMs += 10;
+          video.dispatchEvent(new Event("seeked"));
+          bar.dispatchEvent(new PointerEvent("pointermove", { clientX: 32, buttons: 1, pointerId: 1, bubbles: true }));
+        });
+        expect(fast).toEqual([2.4, 2.56]);
+        expect(exact).toEqual([2.24]);
+      } finally {
+        nowSpy.mockRestore();
+      }
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointerup", { clientX: 32, pointerId: 1, bubbles: true }));
+      });
+
+      // Clicking while playing when pointerdown is still seeking defers play() until seeked drains pendingSeek
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+      });
+      const playsBefore = playSpy.mock.calls.length;
+      seeking = true;
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointerdown", { clientX: 50, buttons: 1, pointerId: 2, bubbles: true }));
+        bar.dispatchEvent(new PointerEvent("pointerup", { clientX: 50, pointerId: 2, bubbles: true }));
+      });
+      expect(playSpy.mock.calls.length).toBe(playsBefore);
+
+      // First seeked dispatches the queued exact seek (4 s); second seeked resumes playback
+      seeking = false;
+      await act(async () => {
+        video.dispatchEvent(new Event("seeked"));
+      });
+      expect(playSpy.mock.calls.length).toBe(playsBefore);
+      await act(async () => {
+        video.dispatchEvent(new Event("seeked"));
+      });
+      expect(playSpy.mock.calls.length).toBe(playsBefore + 1);
+    } finally {
+      if (origLocalFiles === undefined) delete document.documentElement.dataset.macLocalFiles;
+      else document.documentElement.dataset.macLocalFiles = origLocalFiles;
+      if (origReviewCache === undefined) delete document.documentElement.dataset.macReviewCache;
+      else document.documentElement.dataset.macReviewCache = origReviewCache;
+      delete (window as unknown as { webkit?: unknown }).webkit;
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a Streaming badge when Mac caching is blocked by a disconnected disk", async () => {
+    const origLocalFiles = document.documentElement.dataset.macLocalFiles;
+    const origReviewCache = document.documentElement.dataset.macReviewCache;
+    try {
+      document.documentElement.dataset.macLocalFiles = "3";
+      document.documentElement.dataset.macReviewCache = "1";
+      (window as unknown as { webkit?: unknown }).webkit = {
+        messageHandlers: { mediaAccess: { postMessage: async () => ({ state: "disk_away" }) } },
+      };
+      await mountPlayer();
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(host!.textContent).toContain("Streaming");
+    } finally {
+      if (origLocalFiles === undefined) delete document.documentElement.dataset.macLocalFiles;
+      else document.documentElement.dataset.macLocalFiles = origLocalFiles;
+      if (origReviewCache === undefined) delete document.documentElement.dataset.macReviewCache;
+      else document.documentElement.dataset.macReviewCache = origReviewCache;
+      delete (window as unknown as { webkit?: unknown }).webkit;
+    }
+  });
 });

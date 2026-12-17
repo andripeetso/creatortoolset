@@ -75,6 +75,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             self.part = part
             self.task = task
             self.resumeOffset = resumeOffset
+            self.resumable = resumeOffset > 0
             self.received = resumeOffset
             self.total = total
             self.isPrefetch = isPrefetch
@@ -219,6 +220,17 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         return size > 0
     }
 
+    private static func makeRequest(url: URL, cookies: [HTTPCookie], resumeFrom: Int64) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        var headers = HTTPCookie.requestHeaderFields(with: cookies)
+        if resumeFrom > 0 {
+            headers["Range"] = "bytes=\(resumeFrom)-"
+        }
+        request.allHTTPHeaderFields = headers
+        return request
+    }
+
     private static func existingPartSize(_ part: URL, now: Date = Date()) -> Int64 {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: part.path),
@@ -289,13 +301,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             // one that doesn't fit is skipped: the smaller ones after it may
             guard Self.makeRoom(in: dest.deletingLastPathComponent(), needed: estimate, activeParts: keepParts) else { continue }
 
-            var request = URLRequest(url: url)
-            request.httpShouldHandleCookies = false
-            var headers = HTTPCookie.requestHeaderFields(with: ctx.cookies)
-            if resumeFrom > 0 {
-                headers["Range"] = "bytes=\(resumeFrom)-"
-            }
-            request.allHTTPHeaderFields = headers
+            let request = Self.makeRequest(url: url, cookies: ctx.cookies, resumeFrom: resumeFrom)
 
             let launched: Bool = lock.withLock {
                 guard activeTaskId == nil else {
@@ -377,13 +383,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             return .noSpace
         }
 
-        var request = URLRequest(url: url)
-        request.httpShouldHandleCookies = false
-        var headers = HTTPCookie.requestHeaderFields(with: cookies)
-        if resumeFrom > 0 {
-            headers["Range"] = "bytes=\(resumeFrom)-"
-        }
-        request.allHTTPHeaderFields = headers
+        let request = Self.makeRequest(url: url, cookies: cookies, resumeFrom: resumeFrom)
 
         return lock.withLock {
             if let id = activeTaskId, let cur = inFlight[id], cur.dest == dest {
@@ -585,11 +585,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
            cur.serverExpectedBytes > 0,
            size < cur.serverExpectedBytes,
            let url = URL(string: cur.target, relativeTo: cur.origin)?.absoluteURL {
-            var request = URLRequest(url: url)
-            request.httpShouldHandleCookies = false
-            var headers = HTTPCookie.requestHeaderFields(with: cur.cookies)
-            headers["Range"] = "bytes=\(size)-"
-            request.allHTTPHeaderFields = headers
+            let request = Self.makeRequest(url: url, cookies: cur.cookies, resumeFrom: size)
 
             let continued: Bool = lock.withLock {
                 _ = inFlight.removeValue(forKey: task.taskIdentifier)
@@ -608,7 +604,6 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                     total: cur.serverExpectedBytes,
                     isPrefetch: cur.isPrefetch
                 )
-                nextEntry.resumable = true
                 inFlight[nextTask.taskIdentifier] = nextEntry
                 activeTaskId = nextTask.taskIdentifier
                 nextTask.resume()

@@ -153,10 +153,14 @@ const typing = (e: KeyboardEvent) => {
  * screen, the server decides who may do what. ?v=<n>&c=<comment> (from a
  * notification) opens that version at that comment.
  */
-/** A drag's seek: skims to the nearest keyframe when remote, slow-seeking, or jumping > 0.5 s (the exact frame comes on release). */
-function skimTo(el: HTMLVideoElement, t: number, dragging: boolean, fastAll = false) {
-  if (dragging && typeof el.fastSeek === "function" && (fastAll || Math.abs(el.currentTime - t) > 0.5)) el.fastSeek(t);
-  else el.currentTime = t;
+/** A drag's seek: skims to the nearest keyframe when remote, slow-seeking, or jumping > 0.5 s (the exact frame comes on release). Returns true for an exact seek. */
+function skimTo(el: HTMLVideoElement, t: number, dragging: boolean, fastAll = false): boolean {
+  if (dragging && typeof el.fastSeek === "function" && (fastAll || Math.abs(el.currentTime - t) > 0.5)) {
+    el.fastSeek(t);
+    return false;
+  }
+  el.currentTime = t;
+  return true;
 }
 
 export default function ReviewAssetPage() {
@@ -572,6 +576,19 @@ function Review({
       }, delayMs);
     }
   };
+  const resumeAfterScrub = (v: HTMLVideoElement) => {
+    if (!scrubWasPlaying.current) return;
+    scrubWasPlaying.current = false;
+    if (v.paused) {
+      syncVideoRate(v);
+      void v.play().catch(() => {
+        transientPauseRef.current = false;
+        setPlaying(false);
+      });
+    } else {
+      transientPauseRef.current = false;
+    }
+  };
   const finishScrub = useCallback(() => {
     if (scrubPointerCleanup.current) {
       scrubPointerCleanup.current();
@@ -584,20 +601,13 @@ function Review({
     const settle = video.current;
     if (target !== null && settle) {
       if (settle.seeking) pendingSeek.current = target;
-      else if (Math.abs(settle.currentTime - target) > 0.5 / (clockMeta.current.fps || 30)) settle.currentTime = target;
-    }
-    if (scrubWasPlaying.current) {
-      scrubWasPlaying.current = false;
-      const v = video.current;
-      if (v && v.paused) {
-        syncVideoRate(v);
-        void v.play().catch(() => {
-          transientPauseRef.current = false;
-          setPlaying(false);
-        });
-      } else {
-        transientPauseRef.current = false;
+      else if (Math.abs(settle.currentTime - target) > 0.5 / (clockMeta.current.fps || 30)) {
+        seekStartedAt.current = performance.now();
+        settle.currentTime = target;
       }
+    }
+    if (scrubWasPlaying.current && settle && !settle.seeking && pendingSeek.current === null) {
+      resumeAfterScrub(settle);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- syncVideoRate reads current refs
   }, []);
@@ -674,8 +684,8 @@ function Review({
             const v = video.current;
             if (next !== null && v && v.readyState >= 1) {
               pendingSeek.current = null;
-              seekStartedAt.current = performance.now();
-              skimTo(v, next, scrubbingRef.current, preferFast());
+              const exact = skimTo(v, next, scrubbingRef.current, preferFast());
+              seekStartedAt.current = exact ? performance.now() : 0;
             }
           }, 250);
         }
@@ -683,8 +693,8 @@ function Review({
         clearSeekWatchdog();
         pendingSeek.current = el.readyState < 1 ? clamped : null;
         if (Math.abs(el.currentTime - clamped) > 0.005) {
-          seekStartedAt.current = performance.now();
-          skimTo(el, clamped, scrubbingRef.current, preferFast());
+          const exact = skimTo(el, clamped, scrubbingRef.current, preferFast());
+          seekStartedAt.current = exact ? performance.now() : 0;
         }
       }
       if (!scrub) {
@@ -1422,8 +1432,8 @@ function Review({
                     if (next !== null) {
                       pendingSeek.current = null;
                       if (Math.abs(el.currentTime - next) > 0.005) {
-                        seekStartedAt.current = performance.now();
-                        skimTo(el, next, scrubbingRef.current, preferFast());
+                        const exact = skimTo(el, next, scrubbingRef.current, preferFast());
+                        seekStartedAt.current = exact ? performance.now() : 0;
                         return;
                       }
                     }
@@ -1431,6 +1441,7 @@ function Review({
                     const t = scrubTarget.current ?? el.currentTime; // a skim lands on a keyframe: the clock stays on the cursor
                     paintClock(t);
                     setTime(t);
+                    if (!scrubbingRef.current && scrubWasPlaying.current) resumeAfterScrub(el);
                   }}
                   onPlay={() => {
                     scrubbingRef.current = false;
