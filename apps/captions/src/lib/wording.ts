@@ -16,7 +16,8 @@ export const WORDS = {
   visitorNoProxy: "This clip isn't available to view right now.",
   lastChecked: "Last checked",
   addComputer: "Add a computer in Settings → Computers",
-  notOnComputers: "Video work is off on this server, and no computer of yours can make these",
+  notOnComputers: "This server's video work is off and your computers can't do this step. Turn on Settings → Video work",
+  onlyOnServer: "Only the server has this clip (it was uploaded), and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac",
   fileUnchecked: "Where the file is: not checked yet",
 } as const;
 
@@ -35,6 +36,7 @@ export const updateOn = (computer: string) => `Update Creator Toolset on ${compu
 export const lowDiskOn = (computer: string) => `${computer} is short of disk space`;
 export const noLooksOn = (computer: string) => `${computer}'s app doesn't make shot descriptions`;
 export const notOnComputers = WORDS.notOnComputers;
+export const onlyOnServer = WORDS.onlyOnServer;
 export const fileUnchecked = WORDS.fileUnchecked;
 export const aheadOf = (computer: string, peer: string) => `${peer} takes these before ${computer}`;
 export const keptFor = (computer: string) => `Load balancing gives these to ${computer}`;

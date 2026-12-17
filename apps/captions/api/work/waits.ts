@@ -13,12 +13,14 @@ import {
   noOriginals,
   notOnComputers,
   notStarted,
+  onlyOnServer,
   notTaking,
   notThisLibrary,
   offline,
   offInBalancing,
   updateOn,
 } from "../../src/lib/wording";
+import { isAdminActor } from "../my-keys";
 import { computers, either, foldersOf, lightKey, ONLINE_MS, type FileAt, type FileRow } from "../editor/reach";
 import { allowsLibrary, claimsFresh, mayClaim, offOf, readBalanceSync, takesOriginals, type WorkerSeen } from "../lib/balance";
 import { deviceOf, isOnline, isThisMachine, listDevices, seenLately } from "../lib/devices";
@@ -554,7 +556,9 @@ export function classifyJob(ctx: Ctx, job: JobRow, seenInPass = new Map<number, 
     const serverOnlyFile =
       !r.source_key.startsWith("mac:") && !r.from_device && !r.mac_device && !ctx.hasAnyPlace(r.id);
     if (!kindRunsOnComputer || serverOnlyFile) {
-      const out: WaitClass = { wait: "cannot", reason: notOnComputers, actor: owner };
+      // only an admin can turn on the server's video work; anyone can add the clip's folder on their Mac
+      const href = isAdminActor(owner) ? "/settings/policies" : serverOnlyFile ? "/settings/folders" : undefined;
+      const out: WaitClass = { wait: "cannot", reason: serverOnlyFile && (kindRunsOnComputer || job.kind === "look") ? onlyOnServer : notOnComputers, ...(href ? { href } : {}), actor: owner };
       seenInPass.set(job.id, out);
       return out;
     }
@@ -725,7 +729,7 @@ function classifyLibrary(ctx: Ctx, libraryId: string): WaitSnapshot {
       const c = classifyJob(ctx, j, seenInPass);
       byJob.set(j.id, c);
       // one with no place has its own line (the identity gap, below)
-      if (c.wait === "cannot" && c.reason === notOnComputers) cannot.push(j);
+      if (c.wait === "cannot" && (c.reason === notOnComputers || c.reason === onlyOnServer)) cannot.push(j);
       if (c.wait === "queued") {
         if (isLook) {
           queuedLookIds.push(j.id);
@@ -751,7 +755,7 @@ function classifyLibrary(ctx: Ctx, libraryId: string): WaitSnapshot {
         const file = !r ? "its file is gone" : r.source_key.startsWith("mac:") ? `its file is on ${r.mac_device ?? "a computer"}` : `its file is on the server${r.from_device ? `, sent by ${r.from_device}` : ""}`;
         return `${j.kind} job ${j.id} of ${j.version_id}, asked by ${j.actor ?? "nobody"}, ${file}`;
       };
-      console.warn(`[library] ${cannot.length} jobs of ${libraryId} can run nowhere (${notOnComputers}): ${cannot.slice(0, 5).map(one).join("; ")}${cannot.length > 5 ? "; …" : ""}`);
+      console.warn(`[library] ${cannot.length} jobs of ${libraryId} can run nowhere: ${cannot.slice(0, 5).map(one).join("; ")}${cannot.length > 5 ? "; …" : ""}`);
     }
   }
 

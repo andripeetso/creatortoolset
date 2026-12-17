@@ -649,7 +649,8 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
         resetWaitsForTest(Date.now() - 10 * 60_000);
         expect(status("lib_tiny").byJob.get(jobThumb.id)).toEqual({
           wait: "cannot",
-          reason: "Video work is off on this server, and no computer of yours can make these",
+          reason: "This server's video work is off and your computers can't do this step. Turn on Settings → Video work",
+          href: "/settings/policies",
           actor: "tiny",
         });
       } finally {
@@ -658,19 +659,21 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     } else {
       expect(status("lib_tiny").byJob.get(jobThumb.id)).toEqual({
         wait: "cannot",
-        reason: "Video work is off on this server, and no computer of yours can make these",
+        reason: "This server's video work is off and your computers can't do this step. Turn on Settings → Video work",
+        href: "/settings/policies",
         actor: "tiny",
       });
     }
-    expect(notOnComputers).toBe("Video work is off on this server, and no computer of yours can make these");
+    expect(notOnComputers).toBe("This server's video work is off and your computers can't do this step. Turn on Settings → Video work");
 
-    // 2) A look of a browser upload with the Mac online -> grey "Video work is off on this server, and no computer of yours can make these"
+    // 2) A look of a browser upload with the Mac online -> grey onlyOnServer
     const vBrowser = addVersion({}); // source_key not mac:, no from_device/mac_device, no place row
     const jobBrowserLook = enqueue("lib_tiny", vBrowser, "look");
     resetWaitsForTest(Date.now() - 10 * 60_000);
     expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toEqual({
       wait: "cannot",
-      reason: "Video work is off on this server, and no computer of yours can make these",
+      reason: "Only the server has this clip (it was uploaded), and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac",
+      href: "/settings/policies",
       actor: "tiny",
     });
 
