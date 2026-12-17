@@ -1,5 +1,5 @@
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, uploadSent } from "@contracts/library";
-import type { PieceItem, PieceKind, PostHint } from "@contracts/library";
+import type { PieceFolder, PieceItem, PieceKind, PostHint } from "@contracts/library";
 import { undoable } from "./undo";
 import type {
   LibraryMade,
@@ -758,8 +758,17 @@ export async function saveChecked(href: string): Promise<string | null> {
   }
 }
 
-export const createPiece = (libraryId: string, input: { label: string; collectionId?: string; finals?: boolean; kind?: PieceKind | null }) =>
+export const createPiece = (libraryId: string, input: { label: string; collectionId?: string; finals?: boolean; kind?: PieceKind | null; folderId?: string | null }) =>
   send<Piece>(`/api/library/${libraryId}/pieces`, "POST", input);
+
+/** Files the piece into a Finals folder; null: back to the top. */
+export const movePiece = (libraryId: string, pieceId: string, folderId: string | null) => send<Piece>(pieceUrl(libraryId, pieceId), "PATCH", { folderId });
+const foldersUrl = (libraryId: string) => `/api/library/${libraryId}/piece-folders`;
+export const listPieceFolders = (libraryId: string) => send<{ folders: PieceFolder[] }>(foldersUrl(libraryId), "GET").then((x) => x.folders);
+export const createPieceFolder = (libraryId: string, name: string) => send<PieceFolder>(foldersUrl(libraryId), "POST", { name });
+export const renamePieceFolder = (libraryId: string, id: string, name: string) => send<PieceFolder>(`${foldersUrl(libraryId)}/${id}`, "PATCH", { name });
+/** The folder goes; its pieces go back to the top of Finals. */
+export const deletePieceFolder = (libraryId: string, id: string) => send<{ ok: true }>(`${foldersUrl(libraryId)}/${id}`, "DELETE");
 
 export const renamePiece = (libraryId: string, pieceId: string, label: string) => send<Piece>(pieceUrl(libraryId, pieceId), "PATCH", { label });
 /** The piece's type set by hand; null: Automatic (from its files). */

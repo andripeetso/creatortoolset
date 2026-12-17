@@ -200,3 +200,40 @@ describe("Finals pieces: merge, split, trash", () => {
   });
 });
 
+
+describe("Finals folders", () => {
+  it("a folder is made, a piece filed into it and out, and deleting it puts its pieces back on top", async () => {
+    seedVideo("f1");
+    seedPiece("pc_folder", "Filed", ["f1"]);
+    const made = await call("owner-a", "POST", "/api/library/lib_a/piece-folders", { name: "  Spring  " });
+    expect(made.status).toBe(201);
+    const folder: any = await made.json();
+    expect(folder.name).toBe("Spring");
+    expect((await call("owner-a", "POST", "/api/library/lib_a/piece-folders", { name: " " })).status).toBe(400);
+    // a stranger neither makes one nor files into one
+    expect((await call("someone-b", "POST", "/api/library/lib_a/piece-folders", { name: "X" })).status).toBe(404);
+
+    const filed = await data(call("owner-a", "PATCH", "/api/library/lib_a/pieces/pc_folder", { folderId: folder.id }));
+    expect(filed.folderId).toBe(folder.id);
+    expect(filed.label).toBe("Filed");
+    expect((await call("owner-a", "PATCH", "/api/library/lib_a/pieces/pc_folder", { folderId: "pfd_none" })).status).toBe(404);
+    // a split piece stays in its folder
+    const split = await data(call("owner-a", "POST", "/api/library/lib_a/pieces/pc_folder/items/pc_folder-i0/split"));
+    expect(split.folderId).toBe(folder.id);
+
+    await call("owner-a", "PATCH", `/api/library/lib_a/piece-folders/${folder.id}`, { name: "Summer" });
+    expect((await data(call("owner-a", "GET", "/api/library/lib_a/piece-folders"))).folders).toEqual([{ id: folder.id, name: "Summer", createdBy: "owner-a" }]);
+
+    expect((await call("owner-a", "DELETE", `/api/library/lib_a/piece-folders/${folder.id}`)).status).toBe(200);
+    const list = await data(call("owner-a", "GET", "/api/library/lib_a/pieces"));
+    expect(list.pieces.find((p: any) => p.id === "pc_folder").folderId).toBeNull();
+    expect(list.pieces.find((p: any) => p.id === split.id).folderId).toBeNull();
+    expect((await data(call("owner-a", "GET", "/api/library/lib_a/piece-folders"))).folders).toEqual([]);
+  });
+
+  it("a new piece can be made inside a folder", async () => {
+    const folder = await data(call("owner-a", "POST", "/api/library/lib_a/piece-folders", { name: "Ads" }));
+    const piece = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "New", finals: true, folderId: folder.id }));
+    expect(piece.folderId).toBe(folder.id);
+  });
+});

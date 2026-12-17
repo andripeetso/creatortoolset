@@ -824,6 +824,8 @@ export interface Piece {
   id: string;
   label: string;
   collectionId: string | null;
+  /** The Finals folder it is filed in; null or absent: Finals' top level. */
+  folderId?: string | null;
   createdBy: string;
   items: PieceItem[];
   /** Set by hand (Type), or from the Workshop project it is linked to (a carousel whatever its slides are); null: Finals
@@ -848,6 +850,13 @@ export interface PieceItem {
   externalRef: string | null; // exactly one of versionId and externalRef is set
   postDescription: string | null; // the text under a post, for this version
   postings: Posting[];
+}
+
+/** A Finals folder: pieces filed together (one level, no folders inside folders). */
+export interface PieceFolder {
+  id: string;
+  name: string;
+  createdBy: string;
 }
 
 /** What a Finals piece is. */

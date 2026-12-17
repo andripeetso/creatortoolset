@@ -1,6 +1,6 @@
 import { memo, useCallback, useContext, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
-import { Link, UNSAFE_NavigationContext } from "react-router";
-import { Clapperboard, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
+import { Link, UNSAFE_NavigationContext, useParams, useSearchParams } from "react-router";
+import { Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
 import {
   DropdownMenuItem,
   DropdownMenuRadioGroup,
@@ -18,7 +18,8 @@ import { FinalsUploadDialog } from "./FinalsUploadDialog";
 import { PLATFORMS } from "@contracts/connectors";
 import { canChange, useMe } from "@/lib/auth";
 import { undoable } from "@/lib/undo";
-import { PIECE_KINDS, type AssetCard, type Collection, type LibrarySummary, type Piece, type PieceKind } from "@contracts/library";
+import { confirmDialog } from "@/lib/dialogs";
+import { PIECE_KINDS, type AssetCard, type Collection, type LibrarySummary, type Piece, type PieceFolder, type PieceKind } from "@contracts/library";
 import { LibraryFacetBar } from "@/components/LibraryFacetBar";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
@@ -29,15 +30,20 @@ import {
   postTextOf,
   setPieceKind,
   cardsOfVersions,
+  createPieceFolder,
+  deletePieceFolder,
   getWorkshopFinals,
   isFinals,
   listCollections,
   listLibraries,
+  listPieceFolders,
   listPieces,
   listTrashedPieces,
   mergePiece,
+  movePiece,
   pieceVersions,
   pieceSaveUrl,
+  renamePieceFolder,
   saveChecked,
   restorePiece,
   trashPiece,
@@ -46,7 +52,9 @@ import {
 import { useCachedLoad } from "@/lib/local-cache";
 import { libraryBadges, libraryFacets, pickedFor } from "@/lib/library-slots";
 import { cn } from "@/lib/utils";
-import { BrowseBar } from "@/components/browse/Bar";
+import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
+import { FolderCard, FolderRow, type FolderProps } from "@/components/browse/Folder";
+import { askFolderName, askRename } from "@/components/browse/browse";
 import { matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
 import { SortPick } from "./library/SortControls";
 
@@ -136,10 +144,16 @@ export function FinalsView({
   picked,
   onFacets,
   workshop = {},
+  folders = [],
+  folder = null,
   actions,
 }: {
   hasFinals: boolean;
   pieces: Piece[];
+  /** Finals' folders (one level) */
+  folders?: PieceFolder[];
+  /** the open folder's id; null: the top of Finals */
+  folder?: string | null;
   cards: AssetCard[];
   picked: Record<string, string[]>;
   onFacets: (next: Record<string, string[]>) => void;
@@ -163,20 +177,28 @@ export function FinalsView({
   const faceted = useMemo(() => Object.values(own).some((v) => v.length > 0), [own]);
   const all = useMemo(() => finalsTiles(pieces, cards, faceted), [pieces, cards, faceted]);
   const byName = sort === "name" || sort === "name-za";
+  // a piece whose folder is gone sits at the top; so does the list when the open folder is gone
+  const folderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
+  const open = folder && folderIds.has(folder) ? folder : null;
+  const here = useMemo(() => (open ? all.filter((t) => t.piece.folderId === open) : all), [all, open]);
+  // at the top a kind, search or facet looks inside every folder; with none, a filed piece shows in its folder only
+  const filtering = !!kind || !!find.trim() || faceted;
 
   const shown = useMemo(() => {
-    const kept = all.filter((t) => (!kind || t.kind === kind) && matches(find, t.piece.label));
+    const kept = here.filter(
+      (t) => (!kind || t.kind === kind) && matches(find, t.piece.label) && (open || filtering || !t.piece.folderId || !folderIds.has(t.piece.folderId)),
+    );
     const ordered = byName
       ? [...kept].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" }))
       : kept;
     return sort === "newest" || sort === "name-za" ? [...ordered].reverse() : ordered;
-  }, [all, kind, find, byName, sort]);
+  }, [here, kind, find, byName, sort, open, filtering, folderIds]);
 
   const counts = useMemo(() => {
     const map: Record<FinalsKind, number> = { reel: 0, carousel: 0, ad: 0, other: 0 };
-    for (const t of all) map[t.kind]++;
+    for (const t of here) map[t.kind]++;
     return map;
-  }, [all]);
+  }, [here]);
 
   // Only built when a right-click menu is actually open (avoids O(N^2) menu nodes on every render).
   const mergeList = useMemo(() => {
@@ -200,6 +222,27 @@ export function FinalsView({
 
   const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "ad", "other"];
   const onMenu = actions ? openMenu : undefined;
+  const folderCards = open || filtering ? [] : folders;
+  const move = actions && "onMove" in actions ? actions : undefined;
+  const folderProps = (f: PieceFolder): FolderProps & { covers: string[] } => {
+    const inside = all.filter((t) => t.piece.folderId === f.id);
+    return {
+      name: f.name,
+      to: `/finals?folder=${f.id}`,
+      meta: `${inside.length} ${inside.length === 1 ? "piece" : "pieces"}`,
+      covers: inside.flatMap((t) => (t.cover ? [t.cover] : [])).slice(0, 4),
+      drop: move && {
+        type: STACK_DRAG,
+        onItems: (ids) => ids.forEach((id) => {
+          const p = pieces.find((x) => x.id === id);
+          if (p && p.folderId !== f.id) move.onMove(p, f.id);
+        }),
+        label: "Move into this folder",
+      },
+      onRename: move && (() => move.onRenameFolder(f)),
+      onDelete: move && (() => move.onDeleteFolder(f)),
+    };
+  };
 
   return (
     <>
@@ -251,16 +294,23 @@ export function FinalsView({
         />
       )}
 
-      {shown.length === 0 ? (
+      {shown.length === 0 && folderCards.length === 0 ? (
         <p className="py-16 text-center text-sm text-zinc-500">{faceted || kind || find.trim() ? "No matches" : "No pieces"}</p>
       ) : view === "list" ? (
         <div className="flex flex-col gap-1.5">
+          {folderCards.map((f) => (
+            <FolderRow key={f.id} {...folderProps(f)} />
+          ))}
           {shown.map((t) => (
             <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={merge ? onStack : undefined} />
           ))}
         </div>
       ) : (
         <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
+          {folderCards.map((f) => {
+            const { covers, ...props } = folderProps(f);
+            return <FolderCard key={f.id} {...props} aspect="portrait" covers={covers.map((src) => ({ src }))} />;
+          })}
           {shown.map((t) => (
             <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={merge ? onStack : undefined} />
           ))}
@@ -268,7 +318,7 @@ export function FinalsView({
       )}
 
       {actions && menu && (
-        <PiecePointMenu piece={menu.piece} at={menu.at} into={mergeList} actions={actions} onClose={() => setMenu(null)} />
+        <PiecePointMenu piece={menu.piece} at={menu.at} into={mergeList} folders={folders} actions={actions} onClose={() => setMenu(null)} />
       )}
     </>
   );
@@ -287,6 +337,11 @@ export interface PieceActions {
   onKind: (piece: Piece, kind: PieceKind | null) => void;
   /** `from`'s versions move into `piece`, with Undo */
   onMerge: (piece: Piece, from: Piece) => void;
+  /** files the piece into a folder, or (null) back to the top level, with Undo */
+  onMove: (piece: Piece, folderId: string | null) => void;
+  onRenameFolder: (folder: PieceFolder) => void;
+  /** the folder goes; its pieces go back to the top level */
+  onDeleteFolder: (folder: PieceFolder) => void;
   onTrash: (piece: Piece) => void;
 }
 
@@ -297,16 +352,20 @@ function PiecePointMenu({
   piece,
   at,
   into,
+  folders,
   actions,
   onClose,
 }: {
   piece: Piece;
   at: { x: number; y: number };
   into: Piece[];
+  folders: PieceFolder[];
   actions: PieceMenuActions;
   onClose: () => void;
 }) {
   const has = piece.items.length > 0;
+  const filed = folders.some((f) => f.id === piece.folderId);
+  const moveTo = folders.filter((f) => f.id !== piece.folderId);
   return (
     <PointMenu at={at} onClose={onClose} label={`${piece.label} menu`}>
       <DropdownMenuItem asChild>
@@ -343,6 +402,19 @@ function PiecePointMenu({
                 <DropdownMenuItem key={o.id} onSelect={() => actions.onMerge(piece, o)}>
                   <span className="min-w-0 flex-1 truncate">{o.label}</span>
                   <span className="text-xs text-zinc-500">{o.items.length}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        )}
+        {(filed || moveTo.length > 0) && (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>Move to</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
+              {filed && <DropdownMenuItem onSelect={() => actions.onMove(piece, null)}>Top level</DropdownMenuItem>}
+              {moveTo.map((f) => (
+                <DropdownMenuItem key={f.id} onSelect={() => actions.onMove(piece, f.id)}>
+                  <Folder /> <span className="min-w-0 flex-1 truncate">{f.name}</span>
                 </DropdownMenuItem>
               ))}
             </DropdownMenuSubContent>
@@ -599,6 +671,11 @@ export default function FinalsPage() {
   const library = libraries?.[0] ?? null;
   const libId = library?.id;
   const editable = canChange(useMe(), "media") && !!library && !library.readOnly;
+  // the open folder (?folder=): kept while a piece's window is open over the list (/finals/:pieceId)
+  const [params] = useSearchParams();
+  const { pieceId } = useParams();
+  const [folder, setFolder] = useState<string | null>(null);
+  if (!pieceId && params.get("folder") !== folder) setFolder(params.get("folder"));
   const collections = useCachedLoad<Collection[]>(libId ? `/api/library/${libId}/collections` : null, () => listCollections(libId!));
   // undefined: not read yet; null: the library has no Finals collection (nothing is created on read)
   const finals = collections.data ? (collections.data.find(isFinals) ?? null) : undefined;
@@ -607,9 +684,10 @@ export default function FinalsPage() {
     libId && finals && !trashView ? `/api/library/${libId}/finals/${finals.id}?facets=${encodeURIComponent(JSON.stringify(own))}` : null,
     async () => {
       const workshopRead = getWorkshopFinals().catch((): Record<string, WorkshopFinal> => ({}));
+      const foldersRead = listPieceFolders(libId!);
       const pieces = await listPieces(libId!, finals!.id);
       const cards = await cardsOfVersions(libId!, pieceVersions(pieces), { facets: own });
-      return { pieces, cards, workshop: await workshopRead };
+      return { pieces, cards, workshop: await workshopRead, folders: await foldersRead };
     },
   );
   const refreshShown = shown.refresh;
@@ -632,12 +710,16 @@ export default function FinalsPage() {
   const lists = shown.data ?? (last && last.id === finals?.id ? last.lists : undefined);
   // the pieces not read yet: the frame, never "No pieces" and zero counts
   const reading = !!finals && !trashView && !lists;
+  // a list saved before folders came has none
+  const folders = lists?.folders ?? [];
+  const openFolder = folders.find((f) => f.id === folder) ?? null;
   const error = failed ?? ((libraries ? null : libs.error) || (finals === undefined && collections.error) || (!lists && shown.error) || null);
 
   const actions = useMemo<PieceMenuActions | undefined>(() => {
     if (!library) return undefined;
     const onDownload = (p: Piece) => void saveChecked(pieceSaveUrl(library.id, p)).then((said) => said && setError(said));
     if (!editable) return { onDownload };
+    const onErr = (e: unknown) => setError(message(e));
     return {
       onDownload,
       onShare: setSharing,
@@ -660,6 +742,23 @@ export default function FinalsPage() {
             undoable("pieces merged", () => restorePiece(library.id, from.id).then(() => refreshShown(), (e: unknown) => setError(message(e))));
           },
           (e: unknown) => setError(message(e)),
+        ),
+      onMove: (p, folderId) => {
+        const was = p.folderId ?? null;
+        void movePiece(library.id, p.id, folderId).then(() => {
+          void refreshShown();
+          undoable(folderId ? "moved to folder" : "moved to top level", () => movePiece(library.id, p.id, was).then(() => refreshShown(), onErr));
+        }, onErr);
+      },
+      onRenameFolder: (f) =>
+        void askRename("Rename folder", f.name).then((name) => {
+          if (name) void renamePieceFolder(library.id, f.id, name).then(() => refreshShown(), onErr);
+        }),
+      onDeleteFolder: (f) =>
+        void confirmDialog({ title: `Delete ${f.name}?`, body: "Its pieces stay in Finals, at the top level.", ok: "Delete folder", deleting: true }).then(
+          (yes) => {
+            if (yes) void deletePieceFolder(library.id, f.id).then(() => refreshShown(), onErr);
+          },
         ),
       onTrash: (p) =>
         void trashPiece(library.id, p.id).then(
@@ -694,7 +793,7 @@ export default function FinalsPage() {
         setUpload({ files: [...e.dataTransfer.files] });
       }}
     >
-      <AppBar tool="Finals" trail={library?.name} />
+      <AppBar tool="Finals" to={openFolder ? "/finals" : undefined} trail={openFolder?.name ?? library?.name} />
 
       <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 py-4 sm:px-6">
         {error && <p className="text-sm text-red-500">{error}</p>}
@@ -710,6 +809,15 @@ export default function FinalsPage() {
                 Trash{trashView ? ` (${trashed.length})` : ""}
               </Button>
               <div className="flex-1" />
+              {editable && finals && !trashView && !openFolder && (
+                <NewFolderButton
+                  onClick={() =>
+                    void askFolderName().then((name) => {
+                      if (name) void createPieceFolder(library.id, name).then(() => refreshShown(), (e: unknown) => setError(message(e)));
+                    })
+                  }
+                />
+              )}
               {editable && (
                 <Button size="sm" variant="default" onClick={() => setUpload({ files: [] })}>
                   <Upload className="h-4 w-4" /> Upload
@@ -733,6 +841,8 @@ export default function FinalsPage() {
                 picked={picked}
                 onFacets={setPicked}
                 workshop={lists?.workshop ?? {}}
+                folders={folders}
+                folder={openFolder?.id ?? null}
                 actions={actions}
               />
             )}
@@ -752,6 +862,7 @@ export default function FinalsPage() {
         <FinalsUploadDialog
           libraryId={library.id}
           finalsId={finals?.id ?? null}
+          folderId={openFolder?.id ?? null}
           pieces={lists?.pieces ?? []}
           initialFiles={upload.files}
           onClose={() => setUpload(null)}
@@ -805,7 +916,7 @@ export default function FinalsPage() {
   );
 }
 
-type FinalsLists = { pieces: Piece[]; cards: AssetCard[]; workshop: Record<string, WorkshopFinal> };
+type FinalsLists = { pieces: Piece[]; cards: AssetCard[]; workshop: Record<string, WorkshopFinal>; folders?: PieceFolder[] };
 
 /** Before anything is saved on this device: the page's boxes in their final places (kind tiles, facet row, cards). */
 function FinalsFrame() {

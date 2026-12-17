@@ -1013,4 +1013,9 @@ export const MIGRATIONS: string[] = [
                           (SELECT id FROM asset_versions WHERE asset_id=s.review AND n=s.n))
      FROM numbered_shots s;
    DROP TABLE numbered_shots;`,
+  // Finals folders (one level): a piece is filed in one or sits at the top; deleting a folder puts its pieces back on top
+  `CREATE TABLE piece_folders(id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+     name TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+   CREATE INDEX piece_folders_library ON piece_folders(library_id);
+   ALTER TABLE pieces ADD COLUMN folder_id TEXT REFERENCES piece_folders(id) ON DELETE SET NULL;`,
 ];

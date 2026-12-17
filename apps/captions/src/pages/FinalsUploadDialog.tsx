@@ -61,6 +61,8 @@ function stageFiles(files: File[], existing: StagedFile[] = []): StagedFile[] {
 export interface FinalsUploadDialogProps {
   libraryId: string;
   finalsId: string | null;
+  /** the Finals folder a new piece is made in (the one open); null: the top level */
+  folderId?: string | null;
   pieces: Piece[];
   initialFiles?: File[];
   onClose: () => void;
@@ -77,6 +79,7 @@ export interface FinalsUploadDialogProps {
 export function FinalsUploadDialog({
   libraryId,
   finalsId,
+  folderId = null,
   pieces,
   initialFiles = [],
   onClose,
@@ -308,6 +311,7 @@ export function FinalsUploadDialog({
               label: newLabel.trim(),
               finals: true,
               kind: newKind,
+              folderId,
             });
             destPieceId = created.id;
             destCollectionId = created.collectionId ?? destCollectionId;

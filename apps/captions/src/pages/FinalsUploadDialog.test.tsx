@@ -216,6 +216,7 @@ describe("FinalsUploadDialog", () => {
       label: "Spring_v1",
       finals: true,
       kind: "carousel",
+      folderId: null,
     });
     expect(addPieceItem).toHaveBeenCalledWith("lib_1", "pce_new", "ver_s1");
     expect(onUploaded).toHaveBeenCalledTimes(1);

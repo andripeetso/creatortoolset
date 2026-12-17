@@ -4,7 +4,7 @@ import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import path from "node:path";
 import type { AuthVars } from "../auth";
-import type { AssetKind, Collection, Piece, PieceItem, Posting, SearchQuery } from "../../contracts/library";
+import type { AssetKind, Collection, Piece, PieceFolder, PieceItem, Posting, SearchQuery } from "../../contracts/library";
 import { PIECE_KINDS } from "../../contracts/library";
 import type { LibraryViewer } from "../../contracts/library-source";
 import { env } from "../lib/env";
@@ -808,6 +808,7 @@ interface PieceRow {
   /** merged into another piece: JSON { into, items } for Undo (unmerge) */
   merged?: string | null;
   kind?: string | null;
+  folder_id?: string | null;
   workshop_session?: string | null;
   workshop_doc?: string | null;
 }
@@ -970,6 +971,7 @@ function piecesOf(rows: PieceRow[]): { pieces: Piece[]; assetByVersion: Map<stri
       id: p.id,
       label: p.label,
       collectionId: p.collection_id,
+      folderId: p.folder_id ?? null,
       createdBy: p.created_by,
       kind: PIECE_KINDS.find((k) => k === p.kind) ?? null,
       coverUrl: p.cover_at ? `/api/library/${p.library_id}/pieces/${p.id}/cover?v=${p.cover_at}` : null,
@@ -1037,7 +1039,7 @@ collectionApp.get("/:id/pieces", async (c) => {
   return c.json({ pieces });
 });
 
-// POST /api/library/:id/pieces { label, collectionId?, finals?, kind? } → 201 Piece
+// POST /api/library/:id/pieces { label, collectionId?, finals?, kind?, folderId? } → 201 Piece
 collectionApp.post("/:id/pieces", async (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
@@ -1057,17 +1059,19 @@ collectionApp.post("/:id/pieces", async (c) => {
     if (!PIECE_KINDS.some((k) => k === body.kind)) return c.json({ error: "Not a piece type", code: "invalid" }, 400);
     kind = body.kind as string;
   }
+  const folderId = typeof body?.folderId === "string" ? body.folderId : null;
+  if (folderId && !folderIn(libraryId, folderId)) return notFound(c);
   const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
   db()
-    .prepare("INSERT INTO pieces (id, library_id, collection_id, label, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .run(id, libraryId, collectionId, label, kind, user.username, Date.now());
+    .prepare("INSERT INTO pieces (id, library_id, collection_id, label, kind, folder_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(id, libraryId, collectionId, label, kind, folderId, user.username, Date.now());
   return c.json(
-    pieceOf({ id, library_id: libraryId, collection_id: collectionId, label, kind, created_by: user.username, cover_key: null, cover_version_id: null, cover_at: null }),
+    pieceOf({ id, library_id: libraryId, collection_id: collectionId, label, kind, folder_id: folderId, created_by: user.username, cover_key: null, cover_version_id: null, cover_at: null }),
     201,
   );
 });
 
-// PATCH /api/library/:id/pieces/:pid { label?, collectionId? } → the piece
+// PATCH /api/library/:id/pieces/:pid { label?, collectionId?, kind?, folderId? } → the piece (folderId null: out of its folder)
 collectionApp.patch("/:id/pieces/:pid", async (c) => {
   const libraryId = c.req.param("id");
   const row = await writablePiece(c.get("user").username, libraryId, c.req.param("pid"));
@@ -1086,8 +1090,62 @@ collectionApp.patch("/:id/pieces/:pid", async (c) => {
     if (body.kind !== null && !PIECE_KINDS.some((k) => k === body.kind)) return c.json({ error: "Not a piece type", code: "invalid" }, 400);
     kind = body.kind as string | null;
   }
-  db().prepare("UPDATE pieces SET label = ?, collection_id = ?, kind = ? WHERE id = ?").run(label, collectionId, kind, row.id);
-  return c.json(pieceOf({ ...row, label, collection_id: collectionId, kind }));
+  let folderId = row.folder_id ?? null;
+  if (body?.folderId !== undefined) {
+    folderId = typeof body.folderId === "string" ? body.folderId : null;
+    if (folderId && !folderIn(libraryId, folderId)) return notFound(c);
+  }
+  db().prepare("UPDATE pieces SET label = ?, collection_id = ?, kind = ?, folder_id = ? WHERE id = ?").run(label, collectionId, kind, folderId, row.id);
+  return c.json(pieceOf({ ...row, label, collection_id: collectionId, kind, folder_id: folderId }));
+});
+
+const folderIn = (libraryId: string, id: string) =>
+  db().prepare("SELECT id, name, created_by FROM piece_folders WHERE id = ? AND library_id = ?").get(id, libraryId) as
+    | { id: string; name: string; created_by: string }
+    | undefined;
+const folderOf = (r: { id: string; name: string; created_by: string }): PieceFolder => ({ id: r.id, name: r.name, createdBy: r.created_by });
+
+// GET /api/library/:id/piece-folders → { folders }: the Finals folders, by name
+collectionApp.get("/:id/piece-folders", async (c) => {
+  const libraryId = c.req.param("id");
+  if (!(await readerOf(c.get("user").username, libraryId))) return notFound(c);
+  const rows = db().prepare("SELECT id, name, created_by FROM piece_folders WHERE library_id = ? ORDER BY name COLLATE NOCASE, id").all(libraryId);
+  return c.json({ folders: (rows as { id: string; name: string; created_by: string }[]).map(folderOf) });
+});
+
+// POST /api/library/:id/piece-folders { name } → 201 PieceFolder
+collectionApp.post("/:id/piece-folders", async (c) => {
+  const user = c.get("user").username;
+  const libraryId = c.req.param("id");
+  if (!libraryRole(user, libraryId)) return notFound(c);
+  const name = nameOf(((await c.req.json().catch(() => null)) as { name?: unknown } | null)?.name);
+  if (!name) return c.json({ error: "A name is needed", code: "invalid" }, 400);
+  const id = `pfd_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  db().prepare("INSERT INTO piece_folders (id, library_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)").run(id, libraryId, name, user, Date.now());
+  return c.json(folderOf({ id, name, created_by: user }), 201);
+});
+
+// PATCH /api/library/:id/piece-folders/:fid { name } → PieceFolder
+collectionApp.patch("/:id/piece-folders/:fid", async (c) => {
+  const libraryId = c.req.param("id");
+  const row = libraryRole(c.get("user").username, libraryId) ? folderIn(libraryId, c.req.param("fid")) : undefined;
+  if (!row) return notFound(c);
+  const name = nameOf(((await c.req.json().catch(() => null)) as { name?: unknown } | null)?.name);
+  if (!name) return c.json({ error: "A name is needed", code: "invalid" }, 400);
+  db().prepare("UPDATE piece_folders SET name = ? WHERE id = ?").run(name, row.id);
+  return c.json(folderOf({ ...row, name }));
+});
+
+// DELETE /api/library/:id/piece-folders/:fid → { ok }: the folder goes, its pieces (trashed ones too) go back to the top
+collectionApp.delete("/:id/piece-folders/:fid", (c) => {
+  const libraryId = c.req.param("id");
+  const row = libraryRole(c.get("user").username, libraryId) ? folderIn(libraryId, c.req.param("fid")) : undefined;
+  if (!row) return notFound(c);
+  inTx(() => {
+    db().prepare("UPDATE pieces SET folder_id = NULL WHERE folder_id = ?").run(row.id);
+    db().prepare("DELETE FROM piece_folders WHERE id = ?").run(row.id);
+  });
+  return c.json({ ok: true });
 });
 
 // POST /api/library/:id/pieces/:pid/trash → the piece goes to the trash (GET …/pieces?trash=1 lists it); restore takes it back.
@@ -1149,7 +1207,7 @@ async function unmerge(c: Ctx, from: PieceRow) {
 }
 
 // POST /api/library/:id/pieces/:pid/items/:iid/split → 201 Piece: the item leaves for a piece of its own (named as the item,
-// in the same collection). Its postings go with it; the piece it left keeps the rest.
+// in the same collection and folder). Its postings go with it; the piece it left keeps the rest.
 collectionApp.post("/:id/pieces/:pid/items/:iid/split", async (c) => {
   const libraryId = c.req.param("id");
   const user = c.get("user").username;
@@ -1160,8 +1218,8 @@ collectionApp.post("/:id/pieces/:pid/items/:iid/split", async (c) => {
   const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
   inTx(() => {
     db()
-      .prepare("INSERT INTO pieces (id, library_id, collection_id, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(id, libraryId, piece.collection_id, item.label || piece.label, user, Date.now());
+      .prepare("INSERT INTO pieces (id, library_id, collection_id, folder_id, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, libraryId, piece.collection_id, piece.folder_id ?? null, item.label || piece.label, user, Date.now());
     db().prepare("UPDATE piece_items SET piece_id = ?, position = 1, winner = 0 WHERE id = ?").run(id, item.id);
   });
   return c.json(pieceOf(db().prepare("SELECT * FROM pieces WHERE id = ?").get(id) as unknown as PieceRow), 201);
