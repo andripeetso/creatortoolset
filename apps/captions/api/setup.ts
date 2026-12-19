@@ -1,7 +1,7 @@
 import { fileOf, read, write } from "./lib/setup-store";
 import { hostname } from "node:os";
 import { Hono } from "hono";
-import { aiFor, readyFor } from "./ai-complete";
+import { aiFor, configuredFor } from "./ai-complete";
 import { hasTeam, serverKind } from "./lib/env";
 import { isOnline, listDevices } from "./lib/devices";
 import { connectState } from "./connect/state";
@@ -58,7 +58,10 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
     (k) => k.env,
   );
   const workspace = await currentWorkspaceId(user);
-  if (readyFor(aiFor(user, "notes", "check", undefined, { workspaceId: workspace }))) have.push("ai");
+  for (const [job, key] of [["notes", "ai"], ["editor", "editorAi"], ["captions", "captionsAi"],
+    ["analyzer", "analyzerAi"], ["library", "libraryAi"], ["workshop", "ownAi"]] as const) {
+    if (configuredFor(aiFor(user, job, "check", undefined, { workspaceId: workspace }))) have.push(key);
+  }
   // transcripts without a key: This Mac's own model, or a speech model on one of the person's computers (lib/speech.ts);
   // the AI Editor takes only Parakeet on a non-Mac computer (availableEngines(..., "editor")), so it tracks its own Have.
   if (availableEngines(user, "transcripts").includes("local")) have.push("deviceTranscripts");
@@ -68,8 +71,6 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
   if (captionsComputer(user, undefined, "transcripts")) have.push("computerTranscripts");
   // search by meaning without a key: a person's own server makes its index itself (library/embed.ts embedRoute)
   if (deviceEmbeds()) have.push("deviceSearch");
-  // the Workshop's own check (workshop.ts workshopAi): its route, an admin's workspace AI included
-  if (readyFor(aiFor(user, "workshop", "Workshop", undefined, { workspaceId: workspace }))) have.push("ownAi");
   if ((await ownedProjects(u)).length) have.push("project");
   if (
     readConnectors(u).accounts.some(

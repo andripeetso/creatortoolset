@@ -39,6 +39,8 @@ import {
   type Scope,
   type Selection,
 } from "../../contracts/providers";
+import { limitsFor } from "./limits";
+import { limitResetAt } from "../../contracts/plans";
 import { env, serverKind } from "./env";
 import { isOnline, canClaimFor, deviceExists, deviceOf, deviceScopeOf, isSharedDevice, isThisMachine } from "./devices";
 import { agyModels, agyModelsCached } from "./antigravity";
@@ -160,8 +162,9 @@ async function persistSettings(s: ProviderSettings, scope: Scope): Promise<void>
 }
 
 // Keep the tested model and plan notice across restarts. The reply and error stay in memory.
-function savedCheck({ ok, at, ms, model, note }: ProviderCheck) {
-  return { ok, at, ms, model, ...(note ? { note: note.slice(0, 200) } : {}) };
+function savedCheck({ ok, at, ms, model, note, resetAt, answeredAt, needsLogin }: ProviderCheck) {
+  return { ok, at, ms, model, ...(note ? { note: note.slice(0, 200), resetAt } : {}),
+    ...(answeredAt ? { answeredAt } : {}), ...(needsLogin ? { needsLogin } : {}) };
 }
 
 /** Setup can take a while to test a login. Merge it into the latest set only if that provider is still wanted. */
@@ -239,10 +242,35 @@ export function moveProviders(owner: string, from: string[], to: string | null):
   });
 }
 
+/** The CLI's precise reset time, or a newer reading from the same login. A limit expiring is not an answer. */
+export function currentCheck(scope: Scope, i: ProviderInstance, now = Date.now()): ProviderCheck | undefined {
+  const key = scope + ":" + i.id;
+  const c = checks[key] ?? i.lastCheck;
+  if (!c?.note) return c;
+  const reading = !i.binaryPath && !i.preset && limitsFor([{ key, driver: i.driver, device: deviceIdOf(i), home: i.home }], isOnline)[0];
+  const reset = c.resetAt ?? limitResetAt(c.note, c.at);
+  const fresh = reading && reading.at > c.at && reading.state === "ok" && reading.windows.length ? reading : undefined;
+  if (fresh?.windows.some((w) => w.usedPercent >= 100 && (!w.resetsAt || w.resetsAt > now))) return c;
+  if (reset != null ? reset > now : !fresh) return c;
+  return c.answeredAt ? { ok: true, at: c.answeredAt, ms: 0, model: c.model, answeredAt: c.answeredAt } : undefined;
+}
+
+/** First-run setup asks whether the connection exists. Live job status still uses instanceIssue. */
+export function connectedForSetup(scope: Scope, i: ProviderInstance) {
+  if (!i.enabled) return false;
+  const c = checks[scope + ":" + i.id] ?? i.lastCheck;
+  if (c?.needsLogin || (!c?.ok && SIGN_IN_ERROR_RE.test(c?.error ?? ""))) return false;
+  const report = deviceOf(deviceIdOf(i))?.report;
+  const driver = !i.binaryPath && !i.preset && (!i.home || isDefaultHome(i.driver, i.home))
+    ? report?.drivers.find((d) => d.driver === i.driver) : undefined;
+  if (driver && (!driver.installed || driver.signedIn === false) && !(c?.ok && c.at >= report!.at)) return false;
+  return !!(c?.ok || c?.answeredAt || driver?.signedIn);
+}
+
 export function instanceIssue(scope: Scope, instance: ProviderInstance, model?: string): string | null {
   const id = deviceIdOf(instance);
   const computer = deviceOf(id);
-  const check = providerChecks()[scope + ":" + instance.id] ?? instance.lastCheck;
+  const check = currentCheck(scope, instance);
   return providerIssue(instance, computer && { report: computer.report, online: isOnline(id) }, check, model);
 }
 
@@ -264,9 +292,9 @@ type CheckedLogin = ProviderLaunch & Pick<ProviderInstance, "model">;
  * A real AI call's outcome is the instance's check: "Answered" or the plain failure. Written only when it changed, or the
  * saved one is older than NOTE_MS, so a busy AI does not rewrite the settings file on every call.
  */
-export async function noteCallOutcome(scope: Scope, instance: string, ok: boolean, error?: string, note?: string, run?: CheckedLogin): Promise<void> {
+export async function noteCallOutcome(scope: Scope, instance: string, ok: boolean, error?: string, note?: string, run?: CheckedLogin, resetAt?: number): Promise<void> {
   const key = `${scope}:${instance}`;
-  const result = { ok, ms: 0, at: Date.now(), model: run?.model, ...(error ? { error: error.slice(0, 300) } : {}), ...(note ? { note } : {}) };
+  const result = { ok, ms: 0, at: Date.now(), model: run?.model, ...(resetAt ? { resetAt } : {}), ...(error ? { error: error.slice(0, 300) } : {}), ...(note ? { note } : {}) };
   await recordCheck(key, result, { login: run, fromCall: true });
 }
 /** Keeps a check (Settings shows it) and, on the instance it was for, its `lastCheck` (kept across restarts). */
@@ -290,18 +318,28 @@ export function recordCheck(key: string, c: ProviderCheck, options: { login?: Ch
       if (!c.ok && latest?.ok && latest !== options.beforeTest && latest.model === c.model) return latest;
     }
     const was = current.lastCheck;
+    const previous = checks[key] ?? was;
+    if (c.ok && !c.note) c.answeredAt = c.at;
+    else if (previous && previous.model === c.model) {
+      c.answeredAt = previous.ok && !previous.note ? previous.at : previous.answeredAt;
+    }
+    if (!c.ok && SIGN_IN_ERROR_RE.test(c.error ?? "")) c.needsLogin = true;
+    if (c.note) c.resetAt ??= limitResetAt(c.note, c.at) ?? undefined;
     if (fromCall) {
       // Compare with the preceding queued result, including a failure still being written when this call finished.
       const prev = checks[key] ?? was;
-      if (prev && c.at - prev.at < NOTE_MS && prev.ok === c.ok && prev.model === c.model &&
-          prev.note === c.note && (c.ok || checks[key]?.error === c.error)) return;
+      if (prev && was && c.at - was.at < NOTE_MS && prev.ok === c.ok && prev.model === c.model &&
+          prev.note === c.note && prev.resetAt === c.resetAt && (c.ok || checks[key]?.error === c.error)) {
+        if (c.ok && !c.note) checks[key] = c;
+        return;
+      }
     }
     const lastCheck = savedCheck(c);
     const instances = s.instances.map((i) => i.id === id ? { ...i, lastCheck } : i);
     await persistSettings({ ...s, instances }, scope);
     checks[key] = c;
     // Refresh Settings, setup and Home only for a change in model, availability or plan limit.
-    if (was?.ok === c.ok && was.model === c.model && (was.note ?? "") === (c.note ?? "")) return;
+    if (was?.ok === c.ok && was.model === c.model && was.resetAt === c.resetAt && (was.note ?? "") === (c.note ?? "")) return;
     if (scope === "workspace" || WS_SCOPE_RE.test(scope)) announceAdmins("providers");
     else announce(scope, "providers");
   });

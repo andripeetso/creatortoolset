@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderInstance, ProvidersView } from "@contracts/providers";
+import { clearUpdates } from "./provider-updates";
 import { useAuth } from "@/lib/auth";
 import { clearLocalCache, putCached } from "@/lib/local-cache";
 import { formatInstallProgress, ProvidersSection, shortVersion } from "./ProvidersSection";
@@ -60,6 +61,7 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
 
   afterEach(() => {
     act(() => root?.unmount());
+    clearUpdates();
     delete document.documentElement.dataset.macThisMac;
     delete document.documentElement.dataset.macDevice;
     document.body.innerHTML = "";
@@ -203,14 +205,20 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     const own = { instances, default: { instance: first.id, model: "", effort: "high" }, jobs: {} };
     const report = { ...mac.report, drivers: ["codex", "opencode", "claude", "gemini"].map((driver) => ({ driver, installed: true, signedIn: false })) };
     const calls: string[] = [];
-    const answer = (id: string) => id === "codex" ? { ok: false, message: "Retry later", problem: "Retry later" } : { ok: true };
+    const refreshed: string[] = [];
+    const outcomes: string[] = [];
+    let retry = false;
+    const answer = (id: string) => id === "codex" && !retry ? { ok: false, message: "Retry later", problem: "Retry later" }
+      : { ok: true, manager: "Homebrew", before: "0.1.0", after: "0.2.0" };
     vi.stubGlobal("webkit", { messageHandlers: { thisMac: { postMessage: async (ask: string) => {
-      if (ask === "ai-install-progress") return { done: 0, total: 0, canUpdate: true };
+      if (ask === "ai-install-progress") return { done: 0, total: 0, canUpdate: !local };
       calls.push(ask);
       return answer(ask.split(":")[1]!);
     } } } });
     await openSettings("team", { own, using: "own", devices: [{ ...mac, report }, { ...mac, id: "d2", name: "Other", report }] }, async (url, init) => {
       if (url === "/api/setup/ai") return Response.json({ local, rows: [] });
+      if (url.endsWith("/models/refresh")) { refreshed.push(url); return Response.json({ models: [] }); }
+      if (url.endsWith("/provider-update")) { outcomes.push(JSON.parse(String(init?.body)).outcome); return new Response(null, { status: 204 }); }
       if (init?.method !== "POST") return;
       const id = JSON.parse(String(init.body)).id;
       calls.push(`${url}:${id}`);
@@ -221,6 +229,59 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     expect(calls).toEqual([`${prefix}:codex`, `${prefix}:opencode`]);
     expect(document.body.textContent).toContain("1 up to date · 1 failed");
     expect(document.body.textContent).toContain("Codex · Retry later");
+    expect(document.body.textContent).toContain("Homebrew · 0.1.0 → 0.2.0");
+    expect(refreshed).toEqual(["/api/providers/sam/other/models/refresh"]);
+    expect(outcomes).toEqual(["started", "updater", "started", "updated"]);
+    retry = true;
+    await clickButton("Retry failed");
+    expect(calls).toEqual([`${prefix}:codex`, `${prefix}:opencode`, `${prefix}:codex`]);
+    expect(refreshed.slice(1)).toEqual(["/api/providers/sam/one/models/refresh", "/api/providers/sam/two/models/refresh"]);
+    expect(document.body.textContent).not.toContain("Retry failed");
+  });
+
+  it("tests distinct job selections once and keeps the default status", async () => {
+    const inst = { id: "one", driver: "codex", name: "First", enabled: true, device: mac.id };
+    const main = { instance: inst.id, model: "main", effort: "high" };
+    const editor = { ...main, model: "video" };
+    const own = { instances: [inst], default: main, jobs: { notes: main, editor, library: editor } };
+    const calls: string[] = [];
+    await openSettings("team", { own, using: "own" }, async (url) => {
+      if (!url.includes("/check")) return;
+      calls.push(url);
+      return Response.json(url.includes("?job=") ? { ok: false, model: "video", error: "Unavailable", ms: 5, at: 5 }
+        : { ok: true, model: "main", ms: 5, at: 5 });
+    });
+    await clickButton("Test all");
+    expect(calls).toEqual(["/api/providers/sam/one/check", "/api/providers/sam/one/check?job=editor"]);
+    expect(document.body.textContent).toContain("Editor · video · Unavailable");
+    expect(document.body.textContent).toContain("1 passed · 1 failed");
+  });
+
+  it("keeps updating across closing and reopening Settings and names the containing app", async () => {
+    document.documentElement.dataset.macThisMac = "1";
+    document.documentElement.dataset.macDevice = mac.id;
+    const inst = { id: "one", driver: "codex", name: "One", enabled: true, device: mac.id };
+    const own = { instances: [inst], default: { instance: inst.id, model: "", effort: "high" }, jobs: {} };
+    let finish!: () => void;
+    const pause = new Promise<void>((resolve) => { finish = resolve; });
+    const calls: string[] = [];
+    vi.stubGlobal("webkit", { messageHandlers: { thisMac: { postMessage: async (ask: string) => {
+      if (ask === "ai-install-progress") return { done: 0, total: 0, canUpdate: true };
+      calls.push(ask);
+      await pause;
+      return { ok: true, manager: "App", skipped: "Tiny.app", message: "Update Tiny.app" };
+    } } } });
+    const open = () => openSettings("team", { own, using: "own" }, async () => undefined);
+    await open();
+    await clickButton("Update all");
+    act(() => root?.unmount());
+    await open();
+    expect(document.body.textContent).toContain("Updating");
+    await act(async () => finish());
+    expect(calls).toEqual(["ai-update:codex"]);
+    expect(document.body.textContent).toContain("1 skipped");
+    expect(document.body.textContent).toContain("Tiny.app");
+    expect(document.body.textContent).not.toContain("1 failed");
   });
 
   it("separates a reachable login at its plan limit from passing tests and connection failures", async () => {

@@ -38,6 +38,7 @@ import { Advanced, RowMenu, Row, SettingsSelect, Status, TextField, saveFailed, 
 export function ProviderDetail({
   inst,
   status,
+  fallbacks,
   check,
   checking,
   canTest,
@@ -49,6 +50,7 @@ export function ProviderDetail({
   computer,
   signedIn,
   version,
+  source,
   computers,
   computerNote,
   backTo,
@@ -65,6 +67,7 @@ export function ProviderDetail({
 }: {
   inst: ProviderInstance;
   status: ProviderStatus;
+  fallbacks?: string[];
   check?: ProviderCheck;
   checking: boolean;
   /** a test can run now: the computer is online and no test is running */
@@ -80,6 +83,7 @@ export function ProviderDetail({
   computer?: string;
   signedIn?: boolean;
   version?: string;
+  source?: { manager?: string; skipped?: string };
   /** the computers this AI can move to (only when it runs on none, or on one that was removed) */
   computers?: Array<{ id: string; name: string }>;
   /** the state of its computer, when that needs saying: "Computer removed" */
@@ -161,7 +165,7 @@ export function ProviderDetail({
           <DriverMark driver={inst.driver} className="size-5" />
           <div className="min-w-0 flex-1">
             <h3 className="truncate text-base font-semibold" title={inst.name}>{inst.name}</h3>
-            <p className="truncate text-xs text-muted-foreground">{[computer, version && `v${version}`].filter(Boolean).join(" · ")}</p>
+            <p className="truncate text-xs text-muted-foreground">{[computer, version && `v${version}`, source?.skipped ?? source?.manager].filter(Boolean).join(" · ")}</p>
           </div>
           {isDefault ? <span className="text-xs font-medium text-muted-foreground">Default</span> : onMakeDefault && (
             <Button variant="outline" size="xs" onClick={onMakeDefault}>Make default</Button>
@@ -188,6 +192,12 @@ export function ProviderDetail({
             )
           }
         >
+          {!checking && check?.answeredAt && (!check.ok || check.note) && (
+            <p className="text-xs text-muted-foreground">Last answered {fmtAgo(check.answeredAt)}</p>
+          )}
+          {!!fallbacks?.length && (
+            <p className="text-xs text-muted-foreground">Available at a plan limit · {fallbacks.join(", ")}</p>
+          )}
           {status.action === "install" && !install && <InstallHelp driver={inst.driver} home={inst.home} />}
           {!checking && status.action === "test" && (
             <p className="text-xs text-muted-foreground">

@@ -167,7 +167,7 @@ export interface ProviderInstance {
   /** the plug-in preset it was added from; its endpoint comes from that preset on the server, never from this file */
   preset?: string;
   /** the last check that ran on it (written by the check, kept across restarts); setup's "Connected" is this passing */
-  lastCheck?: Pick<ProviderCheck, "ok" | "at" | "ms" | "model" | "note">;
+  lastCheck?: Pick<ProviderCheck, "ok" | "at" | "ms" | "model" | "note" | "resetAt" | "answeredAt" | "needsLogin">;
 }
 
 /** A command the Mac starts to run an ACP agent over stdio, and its arguments. */
@@ -427,6 +427,9 @@ export function autoTestDue(o: {
 
 /** A provider's check (POST /api/providers/:id/check): a one-line prompt through the Mac. */
 export interface ProviderCheck {
+  answeredAt?: number;
+  resetAt?: number;
+  needsLogin?: boolean;
   ok: boolean;
   ms: number;
   model?: string;
@@ -448,7 +451,7 @@ export function providerIssue(instance: ProviderInstance, computer: (Pick<Device
     if (driver.signedIn === false) return "Sign in on this computer.";
   }
   if (!check || model && check.model && model !== check.model) return "Check this model in Settings → Providers.";
-  if (!check.ok) return SIGN_IN_ERROR_RE.test(check.error ?? "") ? "Sign in on this computer." : "The last check failed. Try again.";
+  if (!check.ok) return check.needsLogin || SIGN_IN_ERROR_RE.test(check.error ?? "") ? "Sign in on this computer." : "The last check failed. Try again.";
   return check.note || null;
 }
 
@@ -570,6 +573,8 @@ export interface ProvidersView {
   devices: Array<Device & { online: boolean }>;
   /** by `${scope}:${instanceId}` */
   checks: Record<string, ProviderCheck>;
+  /** Other verified providers eligible if this model hits a plan limit, by provider key. */
+  fallbacks?: Record<string, string[]>;
   models: Record<string, string[]>;
   /** Rich per-model metadata (display name, sub-provider, supported efforts, modes, legacy flag) by `${scope}:${instanceId}`. */
   modelInfo?: Record<string, ModelInfo[]>;

@@ -33,6 +33,47 @@ afterEach(() => {
 });
 
 describe("usage and crash reports", () => {
+  it("imports only known native events once and does not replay incidents collected with reporting off", async () => {
+    vi.stubEnv("CT_CHANNEL", "release");
+    vi.stubEnv("CT_SERVER", "mac");
+    vi.stubEnv("CT_APP_FOLDER", process.env.DATA_DIR!);
+    const { incidentsFor } = await import("./incidents");
+    const record = (kind: string, at: number, enabled = true) => ({ kind, at, enabled, status: 9, count: 2, raw: "private" });
+    const rows = [record("web-terminated", 1), record("mac-crash", 2, false), record("unknown", 3)];
+    const file = path.join(process.env.DATA_DIR!, "mac-incidents.json");
+    try {
+      writeFileSync(file, JSON.stringify(rows));
+      t.readMacIncidents();
+      t.readMacIncidents();
+      await t.sendEvents();
+      expect(sent.filter((r) => r.url.endsWith("/crash")).map((r) => r.body.message)).toEqual(["web-terminated"]);
+      expect(JSON.stringify(sent)).not.toMatch(/private|unknown|mac-crash/);
+      expect(incidentsFor("ana", false)).toHaveLength(0);
+      expect(incidentsFor("ana", true).map((e) => e.kind)).toEqual(["web-terminated", "mac-crash"]);
+      sent.length = 0;
+      await req("PUT", "/api/telemetry", { on: false });
+      writeFileSync(file, JSON.stringify([...rows, record("server-signal", 4)]));
+      t.readMacIncidents();
+      await req("PUT", "/api/telemetry", { on: true });
+      t.readMacIncidents();
+      await t.sendEvents();
+      expect(sent).toHaveLength(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("keeps update outcomes scoped to the reporter, and sends only the program, duration and category", async () => {
+    process.env.CT_CHANNEL = "release";
+    const { incidentsFor } = await import("./incidents");
+    const post = (outcome: string) => req("POST", "/api/telemetry/provider-update", { program: "claude", outcome, durationMs: 120, raw: "private" });
+    expect((await post("unknown")).status).toBe(400);
+    expect((await post("interrupted")).status).toBe(204);
+    await t.sendEvents();
+    expect(sent.at(-1)?.body.events).toMatchObject([{ name: "provider update", props: { program: "claude", outcome: "interrupted", durationMs: 120 } }]);
+    expect(JSON.stringify(sent)).not.toContain("private");
+    expect(incidentsFor("ana", false).at(-1)?.outcome).toBe("interrupted");
+    expect(incidentsFor("someone", false)).toHaveLength(0);
+  });
+
   it("send nothing outside a release build", async () => {
     t.notePage("workshop");
     await t.sendCheckin();

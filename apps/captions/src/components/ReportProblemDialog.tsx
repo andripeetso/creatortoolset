@@ -22,6 +22,7 @@ export function ReportProblemDialog({ onClose }: { onClose: () => void }) {
   const [kind, setKind] = useState<string>("bug");
   const [what, setWhat] = useState("");
   const [steps, setSteps] = useState("");
+  const [incidents, setIncidents] = useState<{ at: number; kind: string; count?: number; status?: number; program?: string; outcome?: string; durationMs?: number }[]>([]);
   const [details, setDetails] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -30,7 +31,11 @@ export function ReportProblemDialog({ onClose }: { onClose: () => void }) {
     let live = true;
     fetch("/api/bug-report")
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error("Could not load the details"))))
-      .then((d) => live && setDetails(JSON.stringify({ page: pathname, ...d }, null, 2)), (e) => live && setDetails(msg(e)));
+      .then((d) => {
+        if (!live) return;
+        setDetails(JSON.stringify({ page: pathname, ...d }, null, 2));
+        setIncidents(d.incidents ?? []);
+      }, (e) => live && setDetails(msg(e)));
     return () => {
       live = false;
     };
@@ -88,6 +93,18 @@ export function ReportProblemDialog({ onClose }: { onClose: () => void }) {
             Steps
             <Textarea value={steps} onChange={(e) => setSteps(e.target.value)} maxLength={4000} rows={3} />
           </label>
+          {!!incidents.length && (
+            <details className="text-xs">
+              <summary className="cursor-pointer text-muted-foreground">Recent activity</summary>
+              <ol className="mt-2 max-h-40 space-y-1 overflow-auto">
+                {incidents.map((e, i) => (
+                  <li key={i}>{[new Date(e.at).toLocaleString(), e.kind.replaceAll("-", " "), e.program, e.outcome,
+                    e.durationMs ? `${(e.durationMs / 1000).toFixed(1)} s` : "", e.status ? `status ${e.status}` : "",
+                    e.count ? `${e.count} in 5 min` : ""].filter(Boolean).join(" · ")}</li>
+                ))}
+              </ol>
+            </details>
+          )}
           <details className="text-xs">
             <summary className="cursor-pointer text-muted-foreground">What is sent</summary>
             <pre className="mt-2 max-h-60 overflow-auto rounded-md bg-muted p-2 text-[11px] whitespace-pre-wrap">{details ?? "Loading"}</pre>

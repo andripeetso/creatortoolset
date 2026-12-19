@@ -2,7 +2,7 @@
 // in a browser there is none and the functions answer null.
 
 import { currentWorkspace } from "@/lib/current-workspace";
-import type { UpdateId } from "@contracts/local-ai";
+import type { UpdateId, UpdateResult } from "@contracts/local-ai";
 import type { PlacesCheckAnswer, PlacesCheckAsk, PlacesConnectAnswer, PlacesConnectAsk, PlacesSearchAsk, PlacesSearchState } from "@contracts/places";
 
 /** `device`: this Mac's device id on the open server, once paired (null before that). */
@@ -236,17 +236,19 @@ export async function installInMacAi(app: "claude" | "codex", key: string): Prom
  * runs the installer itself (ThisMacBridge.swift AiInstall). true = installed; a sentence = why not.
  */
 export async function installAiOnMac(id: "claude" | "codex" | "gemini" | "antigravity"): Promise<true | string> {
-  return runInstaller(`ai-install:${id}`, "install");
+  return runInstaller(`ai-install:${id}`);
 }
 
-export function updateAiOnMac(id: UpdateId): Promise<true | string> {
-  return runInstaller(`ai-update:${id}`, "update");
+export async function updateAiOnMac(id: UpdateId): Promise<UpdateResult> {
+  const r = await thisMacBridge()?.postMessage(`ai-update:${id}`) as unknown as (UpdateResult & { problem?: string }) | undefined;
+  if (!r || typeof r.ok !== "boolean") throw new Error("No update result");
+  return { ...r, message: r.problem ?? r.message };
 }
 
-async function runInstaller(ask: string, action: "install" | "update"): Promise<true | string> {
+async function runInstaller(ask: string): Promise<true | string> {
   const bridge = thisMacBridge();
-  if (!bridge) return `Open this page in the Mac app to ${action} it.`;
-  const failed = `Could not ${action} it. Try again.`;
+  if (!bridge) return "Open this page in the Mac app to install it.";
+  const failed = "Could not install it. Try again.";
   try {
     const r = ((await bridge.postMessage(ask)) ?? {}) as unknown as { ok?: boolean; problem?: string };
     return r.ok === true ? true : r.problem || failed;

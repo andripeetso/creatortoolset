@@ -11,7 +11,7 @@ import type { AssistantReceipt as Receipt } from "../../contracts/assistant";
 import type { DeviceHint } from "../../contracts/devices";
 import { isLimitNotice, limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
 import { env, keepsOverRestart } from "./env";
-import { deviceName, deviceOf as deviceRecord, isOnline, noteMachineId, saveReport, touchDevice } from "./devices";
+import { deviceName, deviceOf as deviceRecord, isOnline, noteMachineId, saveReport, tellDeviceOwner, touchDevice } from "./devices";
 import { saveLimits } from "./limits";
 import { leave, onLeave } from "./sync";
 import { instanceIn, MODEL_RE, noteCallOutcome, providerChecks } from "./providers";
@@ -691,15 +691,15 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
         // the AI itself failed (not a stop, a usage limit, or a Mac that did not pick the request up): its check says so
         if (e instanceof MacClaudeError && (e.kind === "failed" || e.kind === "timeout")) noteOutcome(false, e.message);
         // a usage limit: the AI works, its plan is used up; Settings and the Media Library say so until it answers again
-        if (e instanceof MacClaudeError && e.kind === "limit") noteOutcome(true, undefined, limitLine(e.message));
+        if (e instanceof MacClaudeError && e.kind === "limit") noteOutcome(true, undefined, limitLine(e.message), e.limited?.until ?? undefined);
         reject(e);
       },
     };
     // the instance this call went through, if any: its outcome is recorded as that instance's check
-    const noteOutcome = (ok: boolean, error?: string, note?: string) => {
+    const noteOutcome = (ok: boolean, error?: string, note?: string, resetAt?: number) => {
       if (hooks.skipOutcome || (!ok && r.skipFailOutcome)) return;
       const p = r.provider;
-      if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note, { ...p, model: askedModel(r) }).catch(() => {});
+      if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note, { ...p, model: askedModel(r) }, resetAt).catch(() => {});
     };
     const onAbort = () => {
       try { queueStop(r); }
@@ -1070,7 +1070,10 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
 
   /** The plan limits of this Mac's config folders (Limits.swift, every five minutes). Kept in DATA_DIR/limits.json (api/lib/limits.ts); never a token. */
   app.post("/limits", async (c) => {
-    saveLimits(c.get("device"), await body(c));
+    const id = c.get("device");
+    saveLimits(id, await body(c));
+    const owner = deviceRecord(id)?.owner;
+    if (owner) tellDeviceOwner(owner);
     return c.json({ ok: true });
   });
 

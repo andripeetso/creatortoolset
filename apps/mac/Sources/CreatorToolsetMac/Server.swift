@@ -276,6 +276,7 @@ final class LocalServer: ObservableObject {
     /// Pending delayed restart after a crash: cancelled on explicit stop() or start().
     private var restartTask: Task<Void, Never>?
     private var crashes: [Date] = []
+    private var startupTimedOut = false
 
     /// This Mac can change it (stop first); saved phone and browser addresses carry it, so it never hops by itself.
     var port: Int {
@@ -505,7 +506,7 @@ final class LocalServer: ObservableObject {
         // runtime/ffmpeg, runtime/fingerprints, dist/public and the fonts resolve from here
         p.currentDirectoryURL = folder
         let inherited = ProcessInfo.processInfo.environment
-        var env = inherited.filter { ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL"].contains($0.key) }
+        var env = inherited.filter { ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "CT_TELEMETRY"].contains($0.key) }
         // ffprobe is called by name: the bundled one comes first
         env["PATH"] = folder.appendingPathComponent("runtime").path + ":/usr/bin:/bin:/usr/sbin:/sbin"
         env["NODE_ENV"] = "production"
@@ -543,6 +544,7 @@ final class LocalServer: ObservableObject {
             state = .failed(serverStartFailed)
             return
         }
+        startupTimedOut = false
         process = p
         input = stdin
         try? String(p.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
@@ -563,6 +565,7 @@ final class LocalServer: ObservableObject {
             try? await Task.sleep(for: .milliseconds(200))
         }
         guard p === process else { return }
+        startupTimedOut = true
         ServerLog.note("no answer on /api/health after 30 s")
         p.terminate()
     }
@@ -583,13 +586,17 @@ final class LocalServer: ObservableObject {
         try? FileManager.default.removeItem(at: pidFile)
         if stopping { return }
         ServerLog.note("the server ended (status \(p.terminationStatus))")
-        crashes.append(Date())
+        let now = Date()
+        crashes = crashes.filter { now.timeIntervalSince($0) < 300 } + [now]
+        let reason = startupTimedOut ? "server-timeout" : (p.terminationReason == .uncaughtSignal ? "server-signal" : "server-exit")
+        MacIncidents.record(reason, status: p.terminationStatus, count: crashes.count)
         guard let delay = restartDelay(crashes: crashes, now: Date()) else {
             // five crashes: with a plug-in on and not paused, pause them once and start again (the likely cause)
             if pluginsPauseInsteadOfStopping(on: PluginRecord.live.load().on.count, paused: UserDefaults.standard.bool(forKey: pluginsPausedKey)) {
                 UserDefaults.standard.set(true, forKey: pluginsPausedKey)
                 UserDefaults.standard.set(true, forKey: pluginsPausedByCrashesKey)
                 ServerLog.note("five crashes in five minutes: plug-ins paused, starting again")
+                MacIncidents.record("server-restart", count: crashes.count)
                 crashes = []
                 start()
                 return
@@ -602,7 +609,10 @@ final class LocalServer: ObservableObject {
         restartTask = Task {
             try? await Task.sleep(for: .seconds(delay))
             self.restartTask = nil
-            if !Task.isCancelled, !stopping { start() }
+            if !Task.isCancelled, !stopping {
+                MacIncidents.record("server-restart", count: crashes.count)
+                start()
+            }
         }
     }
 

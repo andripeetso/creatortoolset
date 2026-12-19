@@ -7,6 +7,7 @@ import { viewFor } from "./providers";
 import { isCloud, serverKind } from "./lib/env";
 import { lastSignIns } from "./lib/local-ai";
 import { matchedRoutes } from "hono/route";
+import { incidentsFor } from "./lib/incidents";
 import { base, noteAction, pingUrl, recentErrors, scrub } from "./lib/telemetry";
 import { failuresOf, noteFailure } from "./lib/failures";
 import { libraryDb } from "./library/db";
@@ -79,7 +80,7 @@ export function diagnosticsOf(view: ProvidersView, username: string, owner: bool
     output: unhome(s.out).trim(),
   }));
   const errors = (owner ? recentErrors : []).map((e) => ({ minutesAgo: Math.round((now - e.at) / 60_000), where: e.where, message: e.message, ...(e.stack ? { stack: e.stack } : {}) }));
-  return { providers, using: view.using, computers: devices, signIns, errors, failedRequests: failuresOf(username, "request", now), failedWork: failuresOf(username, "work", now) };
+  return { incidents: incidentsFor(username, owner), providers, using: view.using, computers: devices, signIns, errors, failedRequests: failuresOf(username, "request", now), failedWork: failuresOf(username, "work", now) };
 }
 
 /** Mounted after the account gate (boot.ts): each signed-in request answered 400 or more, with its error line. */
@@ -163,7 +164,7 @@ export function reportOf(b: Body, details: object, ref: string) {
 }
 
 /** The lists a report gives up first when it is too big for the site, the oldest of the biggest one at a time. */
-const TRIM = ["chat", "errors", "failedRequests", "failedWork", "failedJobs", "signIns"] as const;
+const TRIM = ["chat", "incidents", "errors", "failedRequests", "failedWork", "failedJobs", "signIns"] as const;
 
 /** The report as JSON within MAX_BYTES: the details are cut (marked `trimmed`), never the person's words; null when those alone are too long. */
 export function fit(report: Record<string, unknown>, max = MAX_BYTES): string | null {

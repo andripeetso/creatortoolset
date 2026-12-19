@@ -18,5 +18,7 @@ const tick = setInterval(() => {
 }, 400);
 const r = await operation.catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }));
 clearInterval(tick);
-console.log(JSON.stringify({ ok: r.ok, message: r.message }));
+const { ok, message, ...details } = r;
+const { before, after, manager, skipped, category } = details as import("../contracts/local-ai").UpdateResult;
+console.log(JSON.stringify({ ok, message, before, after, manager, skipped, category }));
 process.exit(r.ok ? 0 : 1);

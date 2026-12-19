@@ -258,6 +258,10 @@ describe("connect your AI", () => {
       (p) => p === inApp,
     );
     expect(await local.binFor("codex")).toBe(inApp);
+    expect(await local.updateCli("codex")).toMatchObject({ ok: true, skipped: "ChatGPT.app", manager: "App" });
+    expect(local.updateSource("claude", "/opt/homebrew/bin/claude", "/opt/homebrew/Cellar/claude/cli")).toEqual({ manager: "Homebrew" });
+    expect(local.updateSource("gemini", "/bin/gemini", "/node_modules/gemini/cli")).toEqual({ manager: "npm" });
+    expect(local.updateSource("codex", path.join(os.homedir(), ".local/bin/codex"))).toEqual({ manager: "Creator Toolset" });
   });
 
   it("a screen that looks again every few seconds never stacks shells or program starts: looks share one, and answers are kept", async () => {
@@ -696,7 +700,7 @@ describe("Creator Toolset in each CLI", () => {
       return { stdout: args.join(" ") === "mcp add --help" ? (updated ? "--url" : "Usage") : "", stderr: "", code: 0 };
     });
     local.forgetCli("codex");
-    expect(await local.updateCli("codex")).toEqual({ ok: true, message: "Codex is updated." });
+    expect(await local.updateCli("codex")).toMatchObject({ ok: true, message: "Codex is updated.", manager: "npm" });
     expect(calls).toContain("npm install -g @openai/codex@latest");
   });
 

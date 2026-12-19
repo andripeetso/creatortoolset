@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { arch, homedir, platform } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
-import { env } from "./env";
+import { env, serverKind } from "./env";
+import { consumeMacIncidents, updateIncident, remember } from "./incidents";
 import { ownSettings, providerSettings } from "./providers";
 import { listUsers } from "../users";
 import { connectState } from "../connect/state";
@@ -28,6 +29,7 @@ import type { AuthVars } from "../auth";
  *   hours, bytes);
  * - events, every 5 minutes: each page opened, each AI run (the job's name, the model, its tokens and API-equivalent
  *   cost) and each export (how it ended, how long it took), with the time it happened;
+ * - Mac crash and restart summaries, web process terminations, and provider update timing and outcomes;
  * - a crash or an error: where (server or web), the message and the stack, with the home folder replaced by ~.
  * No name, account, content, file name or address.
  */
@@ -110,6 +112,7 @@ export function notePage(page: string): void {
   const name = PAGES.has(page) ? page : "other";
   opened++;
   pages[name] = (pages[name] ?? 0) + 1;
+  if (serverKind() === "mac") remember({ kind: "opened-" + name, at: Date.now() });
   track("page", { page: name });
   if (firstPageSent) return;
   firstPageSent = true;
@@ -285,11 +288,12 @@ let hourFrom = 0;
 let inHour = 0;
 
 /** A crash or an error. The same message is sent once an hour at most (its repeats ride along as `count`), 20 an hour in all. */
-export function reportCrash(where: "server" | "web", error: unknown, now = Date.now()): void {
+export function reportCrash(where: "server" | "web", error: unknown, now = Date.now(), native = false): void {
   const e = error instanceof Error ? error : new Error(String(error));
   const message = scrub(`${e.name && e.name !== "Error" ? `${e.name}: ` : ""}${e.message}`).slice(0, 500);
   // kept even with reports off: a bug report the person sends themselves carries the last few (api/bug-report.ts)
   const stack = scrub(e.stack ?? "").split("\n").slice(1, 7).map((l) => l.trim()).filter(Boolean).join("\n");
+  if (!native) remember({ at: now, kind: where + "-error" });
   recentErrors.push({ at: now, where, message, ...(stack ? { stack } : {}) });
   if (recentErrors.length > RECENT_ERRORS) recentErrors.shift();
   if (!telemetryOn()) return;
@@ -326,7 +330,26 @@ function sendKeptFatal(): void {
   rmSync(crashFile(), { force: true });
 }
 
+export function readMacIncidents() {
+  consumeMacIncidents((kind, at, status, count) => {
+    if (!telemetryOn()) return;
+    track("mac incident", { kind, status, count }, at);
+    if (kind !== "server-restart") {
+      const message = kind.startsWith("server-") ? `${kind} (status ${status}, ${count} in five minutes)` : kind;
+      reportCrash(kind === "web-terminated" ? "web" : "server", Object.assign(new Error(message), { stack: "" }), Date.now(), true);
+    }
+  });
+}
+
 export function startTelemetry(): void {
+  if (serverKind() === "mac" && process.env.CT_APP_FOLDER) {
+    if (telemetryOn() && !loadedPending) {
+      loadedPending = true;
+      loadPendingEvents();
+    }
+    readMacIncidents();
+    setInterval(readMacIncidents, 15_000).unref();
+  }
   if (!telemetryBuild()) return;
   // the monitor only watches: Node still prints the error and stops, as it does without it
   process.on("uncaughtExceptionMonitor", keepFatal);
@@ -362,6 +385,15 @@ telemetryApp.put("/", async (c) => {
     rmSync(eventsFile(), { force: true });
   }
   return c.json({ available: true, on: telemetryOn() });
+});
+
+telemetryApp.post("/provider-update", async (c) => {
+  const user = c.get("user");
+  if (user.role === "visitor") return c.body(null, 403);
+  const props = updateIncident(await c.req.json().catch(() => null), user.username);
+  if (!props) return c.body(null, 400);
+  track("provider update", props);
+  return c.body(null, 204);
 });
 
 telemetryApp.post("/view", async (c) => {

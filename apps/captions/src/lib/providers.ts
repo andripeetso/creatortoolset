@@ -7,6 +7,7 @@ import {
   EFFORTS,
   SIGN_IN_ERROR_RE,
   type Effort,
+  type JobId,
   type ModelInfo,
   type ProviderCheck,
   type ProviderInstance,
@@ -15,6 +16,7 @@ import {
   type Scope,
   type Selection,
 } from "@contracts/providers";
+import { useEffect } from "react";
 import { useCachedLoad } from "./local-cache";
 
 export type UsageRow = ProvidersView["usage"][number];
@@ -39,7 +41,16 @@ export const getProviders = () => fetch("/api/providers").then((r) => json<Provi
  * saved copy at once, read again when the AIs or the computers change (it carries both). `own`: this window's own saves
  * count too, so the read after a save is never the one that was already on its way before it.
  */
-export const useProviders = (enabled = true) => useCachedLoad<ProvidersView>(enabled ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
+export function useProviders(enabled = true) {
+  const view = useCachedLoad<ProvidersView>(enabled ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
+  const reset = Math.min(...Object.values(view.data?.checks ?? {}).map((c) => c.resetAt ?? Infinity));
+  useEffect(() => {
+    if (!enabled || !Number.isFinite(reset)) return;
+    const timer = setTimeout(() => void view.refresh().catch(() => {}), Math.max(0, reset - Date.now() + 250));
+    return () => clearTimeout(timer);
+  }, [enabled, reset, view.refresh]);
+  return view;
+}
 
 /** Admins: the workspace's set (answers the admins, background work, and the team while shared). */
 export const saveWorkspace = (settings: ProviderSettings) =>
@@ -52,7 +63,7 @@ export const saveOwn = (settings: ProviderSettings | null) =>
 /** One short question through the instance's computer. A retry can be skipped if it already recovered. */
 const providerTest = (scope: Scope, id: string, query = "") =>
   fetch(`/api/providers/${encodeURIComponent(scope)}/${encodeURIComponent(id)}/check${query}`, { method: "POST", signal: AbortSignal.timeout(90_000) });
-export const checkProvider = (scope: Scope, id: string) => providerTest(scope, id).then(json<ProviderCheck>);
+export const checkProvider = (scope: Scope, id: string, job?: JobId) => providerTest(scope, id, job ? `?job=${job}` : "").then(json<ProviderCheck>);
 export const retryFailedProvider = (scope: Scope, id: string, at: number) =>
   providerTest(scope, id, `?retry=${at}`).then(json<ProviderCheck | null>);
 
@@ -226,7 +237,7 @@ export { SIGN_IN_ERROR_RE };
 /** Real calls also set the dot. Only a timed probe is known to have been a test. */
 export function failedCheckReason(check: ProviderCheck) {
   if (/did not pick up|is offline|stopped answering/i.test(check.error ?? "")) return "Computer offline";
-  if (SIGN_IN_ERROR_RE.test(check.error ?? "")) return "Needs sign-in";
+  if (check.needsLogin || SIGN_IN_ERROR_RE.test(check.error ?? "")) return "Needs sign-in";
   return check.ms ? "Test failed" : "Request failed";
 }
 

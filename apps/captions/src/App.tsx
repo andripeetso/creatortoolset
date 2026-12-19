@@ -5,6 +5,7 @@ import { CornerNav } from "@/components/CornerNav";
 import { MacAppUpdateBanner } from "@/components/MacAppUpdateBanner";
 import { SkillUpdateNotices } from "@/components/community/SkillUpdateNotices";
 import { Routes, Route, Navigate, useLocation, useNavigate, useParams, type Location } from "react-router";
+import { useDiskWarning } from "@/lib/disk-space";
 import { useTelemetry } from "@/lib/telemetry";
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import ToolsetHome from "./pages/ToolsetHome";
@@ -314,6 +315,7 @@ export default function App() {
   usePageFollowsWorkspace(workspacePages);
   const location = useLocation();
   useTelemetry(location.pathname);
+  useDiskWarning();
   // the setup window on screen: no dock, no popup, no bubble behind it. Not "setup unfinished": an account that never
   // pressed Done but has projects gets no setup window, and lost its assistant with the old check
   const setupUp = useSetupShown((s) => s.shown);

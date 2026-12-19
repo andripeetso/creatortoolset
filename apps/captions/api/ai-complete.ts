@@ -9,7 +9,7 @@ import { DRIVERS, EFFORTS, type Effort, type JobId, type ProviderInstance, type 
 import type { WorkAiReq } from "../contracts/work";
 import { MAC_MISS, MacClaudeError, recordUsage, streamMacClaude, type MacErrorKind, type MacOpts, type MacUsage } from "./lib/mac-claude";
 import { recordService } from "./lib/service-usage";
-import { capEffort, hasWorkspaceProviderFor, instanceIn, instanceIssue, limitFallbacks, noteCallOutcome, ownSettings, routeFor, runFields, workspaceSpendRefusal } from "./lib/providers";
+import { capEffort, connectedForSetup, hasWorkspaceProviderFor, instanceIn, instanceIssue, limitFallbacks, noteCallOutcome, ownSettings, routeFor, runFields, workspaceSpendRefusal } from "./lib/providers";
 import { holdsOthersPackText, TOOLS_OFF_DRIVERS } from "./lib/packs";
 import { completeLocal } from "./lib/local-claude";
 import { hasTeam, isCloud } from "./lib/env";
@@ -295,6 +295,16 @@ interface Provider {
     cancelSignal?: AbortSignal,
     opts?: ProviderOpts
   ) => Promise<string>;
+}
+
+/** A saved connection can stay set up through outages, including when the Mac is asleep. */
+export function configuredFor(request: ProviderOpts): boolean {
+  if (request.off) return false;
+  const p = request.mac?.provider;
+  if (!p) return !!request.only?.length;
+  const scope = p.scope ?? "workspace";
+  const instance = instanceIn(scope, p.instance);
+  return !!instance && connectedForSetup(scope, instance);
 }
 
 /** Some AI can answer this caller: a provider of theirs, or their own Anthropic key. */

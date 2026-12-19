@@ -377,6 +377,11 @@ final class Shell: NSObject, ObservableObject {
                 guard agreed else { return done(self.thisMacState()) }
                 Task { done(await self.startThisMac()) }
             }
+            case "disk-space":
+                DispatchQueue.global(qos: .utility).async {
+                    let disks = MacIncidents.disks()
+                    DispatchQueue.main.async { done(disks) }
+                }
             case "ai-install-progress": done(AiInstall.shared.progress.merging(["canUpdate": true]) { _, new in new })
             case "access": Task { done(await self.accessFromOtherDevices()) }
             case "access:off": Task { done(self.thisMacState(problem: await self.setOtherDevices(false))) }
@@ -1681,6 +1686,7 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         (webView as? AppWebView)?.wheelPageChanged()
         MicTest.stop(notify: false)
         dropExports()
+        MacIncidents.record("web-terminated")
         AppLog.write("the page's web process ended: reloading \(webView.url?.absoluteString ?? "")")
         if webView.url == nil { open("/") } else { webView.reload() }
     }

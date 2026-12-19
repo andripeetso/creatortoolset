@@ -107,6 +107,8 @@ function tell(owner: string): void {
   else announce(owner, "devices");
 }
 
+export { tell as tellDeviceOwner };
+
 /** The timer per device that tells its owner it went offline, ONLINE_MS after its last call. */
 const goingOff = new Map<string, ReturnType<typeof setTimeout>>();
 

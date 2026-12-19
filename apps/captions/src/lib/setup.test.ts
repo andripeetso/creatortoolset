@@ -177,6 +177,7 @@ describe("What do you want to do first?", () => {
 
   it("lists every row of a job's tools from the tools' own list: the AI first in every job, then required, then optional, each once, never the workspace", () => {
     const edit = jobRows("edit", all);
+    expect(edit[0]?.anyOf).toEqual(["editorAi"]);
     // the Media Library and the AI Editor share a library, an AI and a transcription key: one row each, the required one
     expect(edit.map((n) => [n.what, !!n.optional])).toEqual([
       ["An AI provider", false],
