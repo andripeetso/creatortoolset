@@ -722,7 +722,7 @@ struct AnimatorJob {
                 captured.append(chunk.prefix(remaining))
             }
         }
-        try? handle.close()  // macOS leaves a pipe's read end open after the run: close it, or every run leaks one
+        try? handle.close()  // close it, or each run leaks one
         return captured
     }
 }
