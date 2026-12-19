@@ -126,7 +126,7 @@ export function parseEvaluatorVerdict(raw: string): EvaluatorVerdict {
   // Missing evidence is neither approval nor a reason to change the cut.
   const hasBlocker = findings.some(f => f.severity === "blocker");
   const complete = Object.keys(scores).length === EVAL_AREAS.length && Array.isArray(o.findings) && findings.length === rawFindings.length;
-  const pass = hasBlocker ? false : complete && typeof o.pass === "boolean" ? o.pass : null;
+  const pass = complete && typeof o.pass === "boolean" ? o.pass && !hasBlocker : null;
   if (pass === null) return { pass, scores, findings, summary: "The evaluator returned an incomplete verdict, scores or findings." };
   const summary = typeof o.summary === "string" && o.summary.trim()
     ? o.summary.trim().slice(0, 400)
@@ -213,7 +213,7 @@ export async function evaluateRender(opts: {
     for (const iss of qc.issues) {
       verdict.findings.unshift({ area: "craft", severity: "blocker", expected: "Clean deterministic Video/Audio QC", saw: iss });
     }
-    verdict.pass = false;
+    if (verdict.pass !== null) verdict.pass = false;
     verdict.summary = qc.issues[0] || "Technical checks failed.";
   }
 

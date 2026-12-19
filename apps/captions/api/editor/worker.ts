@@ -19,7 +19,7 @@ import { readCards } from "./cards/state";
 import { editStopped, runEnded } from "./ended";
 import { backgroundSteps, claimableBy, claimStep, coreKinds, coreSteps, nextFor, nextKinds, releaseQuietDevices, type StepRun } from "./engine";
 import { jobFiles } from "./reach";
-import { fitsWork, gates, serverMayTake } from "../work/place";
+import { computerCanTake, fitsWork, gates, serverMayTake } from "../work/place";
 import { stepWorkspaceIds } from "../work/server-work";
 import type { Device } from "../../contracts/providers";
 import { passesDone } from "./passes";
@@ -556,7 +556,7 @@ export function failForDevice(device: string, id: number, why: string, terminal 
   const db = libraryDb();
   const job = heldBy(db, id, device);
   if (!job) return false;
-  db.prepare("UPDATE edit_jobs SET device = NULL WHERE id = ?").run(id);
+  db.prepare("UPDATE edit_jobs SET last_failed_device = device, device = NULL WHERE id = ? AND state = 'running' AND device = ?").run(id, device);
   // a card script that threw or an older Mac's >30 s card rejection would fail identically on retry (cards/step.ts fixes or falls back to server draw)
   if (job.kind === CARDS_DRAW_KIND && (scriptThrew(why) || macRejectedLongCard(why))) {
     fail(db, job, why.slice(0, 500));
@@ -564,9 +564,13 @@ export function failForDevice(device: string, id: number, why: string, terminal 
     wakeEditorWorkers();
     return true;
   }
-  // its Download location's disk is not connected, and the step needed a proxy there: a wait, never a failed try (it
-  // comes back in ten minutes with the try given back, where three such answers failed the step for good)
-  if (why.includes(NEEDS_DISK)) return defer(db, id, 600, Date.now(), T), moved(job), true;
+  // A disconnected download disk costs no attempt. Try another computer once
+  // before waiting, so two disconnected disks cannot bounce a job back and forth.
+  if (why.includes(NEEDS_DISK)) {
+    defer(db, id, !job.last_failed_device && computerCanTake(job, undefined, device) ? 0 : 600, Date.now(), T);
+    moved(job);
+    return true;
+  }
   finishJob(db, id, false, why.slice(0, 500), Date.now(), T, undefined, terminal);
   if (isAnimatorVersion(job.version_id)) {
     const row = db.prepare(`SELECT state FROM ${T} WHERE id = ?`).get(id) as { state?: string } | undefined;

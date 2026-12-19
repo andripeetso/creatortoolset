@@ -54,6 +54,8 @@ describe("Independent L2 Skeptical Evaluator", () => {
     expect(verdict({})).toMatchObject({ pass: null, scores: {} });
     expect(verdict({ scores: { brief: 9 }, findings: [] })).toMatchObject({ pass: null, scores: { brief: 9 } });
     expect(verdict({ scores, findings: "fine" }).pass).toBeNull();
+    const blocker = { area: "craft", severity: "blocker", expected: "Clean title", saw: "Clipped text" };
+    expect(verdict({ findings: [blocker] })).toMatchObject({ pass: null, findings: [blocker] });
     expect(verdict({ scores, findings: [{ severity: "blocker", why: "Requested title missing" }] }).pass).toBeNull();
     expect(verdict({ scores: { ...scores, audio: null }, findings: [] }).pass).toBeNull();
   });

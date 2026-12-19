@@ -3,6 +3,7 @@ import { isStillSource, trackIdsOf, type Timeline } from "../../contracts/editor
 import type { Moment, Origin } from "../library/documentary";
 import { wordsOf } from "../library/transcribe";
 import { timelineWords, speechPhrases } from "./rhythm";
+import { isOpaqueFullFrame, type RenderItem } from "./preview";
 import { compareRanges, pictureUse } from "./picture-use";
 import { sourceSpan } from "./plan";
 import { actionLabel, byMoment, recurringActions } from "./film-revisions";
@@ -140,8 +141,7 @@ export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
           });
         }
       }
-      const opacity = (i as { opacity?: number }).opacity;
-      if (!audio && !tl.sources[i.src]?.alpha && (i.zoom ?? 1) >= 1 && (opacity ?? 1) === 1 && !i.fade_in && !i.fade_out)
+      if (!audio && isOpaqueFullFrame(tl, i as RenderItem))
         above.push({ start: i.rec, end: i.rec + i.len });
     }
   }

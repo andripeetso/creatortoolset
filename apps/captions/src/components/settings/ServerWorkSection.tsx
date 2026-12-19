@@ -75,7 +75,7 @@ export function useLoadBalancing() {
         {balance.on && server && <ListRow icon={<Server className="size-4" />} title="This server" subtitle="After your computers, unless set to Prefer" actions={preference([SERVER_PLACE], "This server")} />}
         <Row
           title="Load balancing"
-          description="New jobs start on the computer with the most free CPU and memory."
+          description="Jobs use your preferences, file access, and available CPU and memory."
           control={<Switch checked={balance.on} aria-label="Load balancing" onCheckedChange={(on) => void markSave(call<Balance>("/api/devices/balance", { on })).then((b) => (setBalance(b), window.dispatchEvent(new CustomEvent(BALANCE_EVENT, { detail: b }))), (e) => saveFailed(msg(e)))} />}
         />
       </>

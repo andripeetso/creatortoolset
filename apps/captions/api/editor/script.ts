@@ -230,41 +230,41 @@ export function allocate(lines: Line[], versions: Mapped["versions"], last: Last
   // a version is found by its title first: one the notes dropped moves the others up a name, never onto its takes
   const was = (v: Mapped["versions"][number]) => last.find((p) => p.title === v.title) ?? last.find((p) => p.name === v.name);
   const pin = (v: Mapped["versions"][number], line: Line) => was(v)?.lines.find((l) => l.id === line.id && l.text.trim() === line.text.trim())?.take;
-  // pinned takes are held back from the other versions, so none takes a kept line's voice
-  const used = new Map<string, Take[]>();
-  const remaining = new Map<string, number>();
+  // Sentence ranges identify recordings across line names. Reserve unchanged
+  // readings first, then choose for lines with fewer options before flexible ones.
+  const used: Take[] = [];
   const notes: string[] = [];
-  for (const v of versions)
-    for (const id of v.lines) {
-      const t = pin(v, byId.get(id)!);
-      if (!t) remaining.set(id, (remaining.get(id) ?? 0) + 1);
-      else {
-        const reserved = used.get(id) ?? [];
-        if (reserved.some(u => overlaps(u, t))) notes.push(`${v.title} keeps a shared reading of line ${id} (${t.first}-${t.last}) from the previous cut`);
-        used.set(id, [...reserved, t]);
-      }
-    }
-  const plans = versions.map((v) => ({
+  const pending = new Map<string, { pool: Take[]; picks: { title: string; slot: { take: Take } }[] }>();
+  const plans = versions.map(v => ({
     name: v.name,
     title: v.title,
-    lines: v.lines.map((id) => {
+    lines: v.lines.map(id => {
       const line = byId.get(id)!;
       const kept = pin(v, line);
-      if (kept) return { line: id, take: line.takes.find((t) => same(t, kept)) ?? kept };
-      const good = line.takes.filter((t) => t.score >= USABLE);
-      const pool = good.length ? good : line.takes;
-      const taken = used.get(id) ?? [];
-      const wanted = remaining.get(id)!;
-      remaining.set(id, wanted - 1);
-      let take = independentTake(pool, taken, wanted);
-      if (!take) {
-        take = pool[0]!;
-        notes.push(`${v.title} reuses line ${id}'s take ${take.first}-${take.last}. No independent reading remains in the usable takes`);
+      if (kept) {
+        if (used.some(u => overlaps(u, kept))) notes.push(`${v.title} keeps a shared reading of line ${id} (${kept.first}-${kept.last}) from the previous cut`);
+        used.push(kept);
+        return { line: id, take: line.takes.find(t => same(t, kept)) ?? kept };
       }
-      used.set(id, [...taken, take]);
-      return { line: id, take };
+      let group = pending.get(id);
+      if (!group) {
+        const good = line.takes.filter(t => t.score >= USABLE);
+        group = { pool: good.length ? good : line.takes, picks: [] };
+        pending.set(id, group);
+      }
+      const slot = { line: id, take: group.pool[0]! };
+      group.picks.push({ title: v.title, slot });
+      return slot;
     }),
   }));
+  for (const [id, { pool, picks }] of [...pending].sort(([, a], [, b]) => a.pool.length - b.pool.length)) {
+    for (const [i, { title, slot }] of picks.entries()) {
+      const choice = independentTake(pool, used, picks.length - i);
+      if (choice) slot.take = choice;
+      else notes.push(`${title} reuses line ${id}'s take ${slot.take.first}-${slot.take.last}. No independent reading remains in the usable takes`);
+      used.push(slot.take);
+    }
+  }
   return { plans, notes };
 }
 

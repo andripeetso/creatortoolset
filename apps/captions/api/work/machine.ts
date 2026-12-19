@@ -1,6 +1,6 @@
 import os from "node:os";
 import type { Machine } from "../../contracts/providers";
-import { machineDisks } from "./disks";
+import { reportedShares } from "./disks";
 
 /**
  * The machine block a computer worker sends with every work claim (api/work/routes.ts): its cores, memory and load, so
@@ -9,6 +9,7 @@ import { machineDisks } from "./disks";
  * A Mac app's own report carries its disks; the worker on a Mac sends none, and the server keeps those.
  */
 export async function machineNow(): Promise<Machine> {
+  const disks = reportedShares();
   const cpus = os.cpus().length || 1;
   const gb = (n: number) => Math.round((n / 2 ** 30) * 10) / 10;
   return {
@@ -18,6 +19,6 @@ export async function machineNow(): Promise<Machine> {
     memGb: gb(os.totalmem()),
     freeGb: gb(os.freemem()),
     load: Math.min(1, Math.round((os.loadavg()[0]! / cpus) * 100) / 100),
-    ...(process.platform === "linux" ? { disks: await machineDisks() } : {}),
+    ...(disks ? disks.length ? { disks } : { disksCleared: true } : {}),
   };
 }

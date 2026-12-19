@@ -1,13 +1,14 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND, type DeviceFootage } from "../../contracts/devices";
+import { isLocalSource } from "../../contracts/editor";
 import { hostsOriginals, hostsProxies } from "../../contracts/library";
-import type { Device } from "../../contracts/providers";
+import type { Balance, Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { mayClaim, readBalance, type WorkerSeen } from "../lib/balance";
 import { canClaimFor, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
-import { folderFor, hostPath, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
+import { folderFor, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
 import { fileProxy, libraryDb, makesProxyOf, playOf, versionUpload } from "../library/db";
 import { triesOn } from "../library/places";
 import { needsProxy } from "../library/media/proxy";
@@ -80,14 +81,12 @@ export type FileAt = { path: string; paths?: string[] } | { copy: "proxy" };
 
 /** How `host` gets at file `r`; null when it can't. */
 export function fileFor(r: FileRow, host: string, folders: StorageFolder[], here: (host: string) => boolean): FileAt | null {
-  // a file on this server's disk: this machine, or a computer that found the shared folder it is in
-  if (!r.mac_path && r.source_path) {
-    const there = here(host) ? r.source_path : hostPath(r.source_path, folders, host);
-    if (there) return { path: there };
-  }
-  // a file on a computer: every path this one can try in priority order (its own place, its root on this computer's disks,
-  // a shared folder, where it was indexed: library/places.ts placesFor)
-  const tries = triesOn({ ...r, id: r.play ?? r.id }, host, folders);
+  // Apply the same missing-file and disconnected-disk checks to a mapped server folder.
+  const tries = triesOn({
+    id: r.play ?? r.id,
+    mac_path: r.mac_path ?? r.source_path,
+    mac_device: !r.mac_path && r.source_path && here(host) ? host : r.mac_device,
+  }, host, folders);
   if (tries.length) return { path: tries[0]!, ...(tries.length > 1 ? { paths: tries } : {}) };
   // else the server's proxy; an original the server holds is never downloaded to analyse or cut
   return lightKey(r) ? { copy: "proxy" } : null;
@@ -108,11 +107,18 @@ export function rankOf(files: Array<FileAt | null>): number {
   return Math.min(3, ...files.map((f) => (!f ? 0 : "path" in f ? 3 : 2)));
 }
 
-/** The edit's footage and song, as the library keeps them; `more`: other version ids the step reads too. */
-export function editFiles(editId: string, more: string[] = []): FileRow[] {
+/** A rendered version reads just its draft's library footage. Other takes in
+ * the edit and files created inside the edit need no path on the computer. */
+export function draftFootage(editId: string, variant: string): string[] | undefined {
+  const draft = variant ? readDraft(editId, variant) : null;
+  if (!draft?.timeline?.sources) return;
+  return Object.entries(draft.timeline.sources).filter(([, s]) => !s.file && !isLocalSource(s)).map(([id]) => id);
+}
+
+export function editFiles(editId: string, variant = ""): FileRow[] {
   const e = readEdit(editId);
   if (!e) return [];
-  const ids = [...new Set([...e.sources, ...(typeof e.song === "string" ? [e.song] : []), ...more])];
+  const ids = draftFootage(editId, variant) ?? [...new Set([...e.sources, ...(typeof e.song === "string" ? [e.song] : [])])];
   if (!ids.length) return [];
   // a file marked Blur faces is read as its blurred render, under its own id (the editor source rule, db.ts playOf); an
   // original and its blurred render may both be sources, each keeps its row
@@ -131,14 +137,12 @@ export function editFiles(editId: string, more: string[] = []): FileRow[] {
   });
 }
 
-/** The files a step reads: the edit's sources and song, and for a version's step its draft's other sources (B-roll). */
+/** Match the list sent to a computer by the work package. */
 export function jobFiles(job: Pick<JobRow, "version_id">): FileRow[] {
-  const vid = job.version_id ?? "";
-  const variant = vid.slice(vid.indexOf(":") + 1);
-  return editFiles(editOf(job), variant ? Object.keys(readDraft(editOf(job), variant)?.timeline.sources ?? {}) : []);
+  const [editId, variant] = (job.version_id ?? "").split(":");
+  return editFiles(editId!, variant);
 }
 
-/** The edit a step belongs to: its version id is "<editId>:<variant>". */
 export const editOf = (job: Pick<JobRow, "version_id">): string => (job.version_id ?? "").split(":")[0]!;
 
 /** Each account's parsed folders file, kept while the file is unchanged (its time and size): the Media Library's worker asks for every waiting job. */
@@ -254,6 +258,18 @@ export function downloadsAsk(job: Pick<JobRow, "kind" | "version_id" | "actor">)
 /** The same window as isOnline (lib/devices.ts). */
 export const ONLINE_MS = 40_000;
 
+/** Prefer a different eligible computer after a failure. A solo worker can still retry. */
+export function winsClaim(job: JobRow, host: string, ranked: { x: Device; r: number }[], balance: Balance, now: number): boolean {
+  const eligible = ranked.filter(({ x, r }) => r > 0 && (!balance.on || balance.weights[x.id] !== 0));
+  const alternatives = eligible.filter(({ x }) => x.id !== job.last_failed_device);
+  const pool = alternatives.length ? alternatives : eligible;
+  const top = Math.max(0, ...pool.map(p => p.r));
+  if (!pool.some(p => p.x.id === host && p.r === top)) return false;
+  const workers = pool.filter(p => p.r === top && p.x.report?.machine)
+    .map(({ x }) => ({ host: x.id, at: x.id === host ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
+  return mayClaim(job.kind, host, workers, balance, now, ONLINE_MS);
+}
+
 /**
  * Whether device `d` may take each queued step now (claimStep's `fits`). A step that reads no footage: yes (it is balanced
  * by kind, devices.ts). Else: `d` gets at its files, no online, free computer that declares the step gets at them a better
@@ -308,11 +324,6 @@ export async function fitsFor(d: Device, now = Date.now()): Promise<(job: JobRow
     const mine = rank(full);
     if (!mine) return false;
     const ranked = peers.filter((x) => x.id === full.id || (x.kinds ?? []).includes(job.kind)).map((x) => ({ x, r: x.id === full.id ? mine : rank(x) }));
-    const top = Math.max(...ranked.map((p) => p.r));
-    if (mine < top) return false;
-    const workers: WorkerSeen[] = ranked
-      .filter((p) => p.r === top && p.x.report?.machine)
-      .map(({ x }) => ({ host: x.id, at: x.id === full.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
-    return mayClaim(job.kind, full.id, workers, balance, now, ONLINE_MS);
+    return winsClaim(job, full.id, ranked, balance, now);
   };
 }

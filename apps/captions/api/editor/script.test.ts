@@ -83,6 +83,17 @@ describe("AI Editor script: takes", () => {
     expect(notes).toEqual(["Extra reuses line L1's take 1-1. No independent reading remains in the usable takes"]);
   });
 
+  it("does not reuse the same recording under different line names while another take is available", () => {
+    const takes = [{ first: 1, last: 1, score: 1 }, { first: 2, last: 2, score: 0.9 }];
+    const versions = ["opening", "hook"].map(name => ({ name, title: name, lines: [name] }));
+    const lines = versions.map(({ name }, i) => ({ id: name, text: "Open the gate", takes: takes.slice(0, i + 1) }));
+    const { plans, notes } = allocate(lines, versions);
+    expect(plans.map(p => p.lines[0]!.take.first)).toEqual([1, 2]);
+    expect(notes).toEqual([]);
+    expect(allocate(lines, [...versions].reverse()).plans.map(p => p.lines[0]!.take.first)).toEqual([2, 1]);
+    expect(allocate(lines.map(l => ({ ...l, takes: takes.slice(0, 1) })), versions).notes).toEqual([expect.stringContaining("reuses")]);
+  });
+
   it("reserves independent readings even when the highest score straddles both", () => {
     const takes = [{ first: 2, last: 3, score: 1 }, { first: 1, last: 2, score: 0.9 }, { first: 3, last: 4, score: 0.8 }];
     const line = { id: "body", text: "Open the gate", takes };

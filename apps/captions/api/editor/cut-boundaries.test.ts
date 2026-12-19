@@ -25,6 +25,14 @@ it("shows the source word after a short ending even if the cut falls between wor
   expect(report.ending).toMatchObject({ last_words: "right", next_source_word: "now", gap_s: 0.01 });
 });
 
+it("finds the clipped and next word when transcript segments arrive out of order", () => {
+  const words = [{ w: "later", s: 7, e: 8 }, { w: "now", s: 5, e: 6 }, { w: "right", s: 4, e: 4.8 }, { w: "yes", s: 4.1, e: 4.2 }, { w: "earlier", s: 2, e: 3 }];
+  const report = speechEdges([{ src: "film", at: 0, from: 0, span: 4.5, duration: 4.5, words }]);
+  expect(report.risks).toMatchObject([{ word: "right", reason: "trim" }]);
+  expect(report.ending?.next_source_word).toBe("now");
+  expect(words[0]!.w).toBe("later");
+});
+
 it("does not flag a continuous recording split for a picture change", () => {
   const clip = { src: "a", at: 0, from: 0, span: 1, duration: 1, words: [{ w: "light", s: 0.8, e: 1.1 }] };
   expect(speechEdges([clip, { ...clip, at: 1, from: 1 }]).risks).toEqual([]);

@@ -48,10 +48,14 @@ describe("groupComputers", () => {
     expect(groups[0]!.old).toBe(false);
   });
 
-  it("names what a record is: the team's AI Editor or the Mac app, and nothing for a computer that is not a Mac", () => {
+  it("distinguishes library-only computers from computers that also take editor work", () => {
     expect(kindOf(mac({ owner: "workspace" }))).toBe("Editor");
     expect(kindOf(mac({ owner: "andri" }))).toBe("Mac app");
     const linux = mac({ owner: "andri" });
-    expect(kindOf({ ...linux, report: { ...linux.report!, machine: { ...linux.report!.machine!, os: "linux" } } })).toBeNull();
+    const pc: Listed = { ...linux, report: { ...linux.report!, machine: { ...linux.report!.machine!, os: "linux" } } };
+    expect(kindOf(pc)).toBeNull();
+    const work = { v: 1, steps: [], library: true as const };
+    expect(kindOf({ ...pc, work: { ...work, libraryOnly: true } })).toBe("Media Library only");
+    expect(kindOf({ ...pc, work })).toBe("Media Library and Editor");
   });
 });

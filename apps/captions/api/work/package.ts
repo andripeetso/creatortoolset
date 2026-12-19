@@ -2,7 +2,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { isLocalSource } from "../../contracts/editor";
 import { WORK_V, type WorkFile, type WorkPackage, type WorkTable } from "../../contracts/work";
 import { aiFor } from "../ai-complete";
 import { env } from "../lib/env";
@@ -12,7 +11,7 @@ import { whoFor } from "../library/describe";
 import type { JobRow } from "../library/jobs";
 import { writeJsonAtomic } from "../library/media/run";
 import { pairsLeft } from "../editor/analyze";
-import { atFor, foldersOf, lightKey } from "../editor/reach";
+import { atFor, draftFootage, foldersOf, lightKey } from "../editor/reach";
 import { downloadsAllowFor } from "./offline";
 import { serverOpen } from "./place";
 import { editDir, editRole, ownerOf, readDraft, readEdit, seesEdit, sourcesWorkspace, type EditMeta } from "../editor/store";
@@ -42,8 +41,7 @@ const cacheDir = () => path.join(env.dataDir, "editor", "cache");
 
 /** The library versions a step may read: the edit's sources and song, and for a version's step its draft's footage (B-roll). */
 export function jobFiles(edit: EditMeta, variant: string): string[] {
-  const draft = variant ? readDraft(edit.id, variant) : null;
-  const fromDraft = Object.entries(draft?.timeline.sources ?? {}).filter(([, s]) => !s.file && !isLocalSource(s)).map(([id]) => id);
+  const fromDraft = draftFootage(edit.id, variant) ?? [];
   return [...new Set([...edit.sources, ...(typeof edit.song === "string" ? [edit.song] : []), ...fromDraft])];
 }
 
@@ -61,9 +59,7 @@ function readsOf(kind: string, edit: EditMeta, variant: string, all: string[]): 
     const left = new Set(pairsLeft(edit).flat());
     return edit.sources.filter((id) => !has(id, "energy.f32") || !has(id, "eyeline.json") || left.has(id));
   }
-  const draft = variant ? readDraft(edit.id, variant) : null;
-  // a version's render, look and post read the draft's footage; before its draft, the edit's
-  return draft ? Object.entries(draft.timeline.sources).filter(([, s]) => !s.file && !isLocalSource(s)).map(([id]) => id) : all;
+  return draftFootage(edit.id, variant) ?? all;
 }
 
 /** Every JSON file of the edit's folder, path relative to it → text (the folder's own dot folders left out). */

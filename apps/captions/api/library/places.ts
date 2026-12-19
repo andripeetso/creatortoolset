@@ -7,9 +7,9 @@ import type { LibrarySource, LibraryViewer } from "../../contracts/library-sourc
 import { derivedMove, joinRoot, PLACES_MAX, rootKey, type GoneAnswer, type GoneVersion, type PathMove, type PlaceMove, type PlaceOn, type PlacesAnswer, type PlacesReportAnswer, type RootLabel, type VersionPlaces } from "../../contracts/places";
 import type { Device } from "../../contracts/providers";
 import type { Disk, StorageFolder } from "../../contracts/storage";
-import { deviceOf, listDevices } from "../lib/devices";
+import { deviceOf, isOnline, listDevices } from "../lib/devices";
 import { serverKind } from "../lib/env";
-import { hostPath, rootAt } from "../lib/storage";
+import { hostPath, inside, rootAt } from "../lib/storage";
 import { libraryChanged } from "./access";
 import { blobs, libraryDb, proxiesInCloud } from "./db";
 import { enqueueJob, prepareFirst } from "./jobs";
@@ -79,16 +79,21 @@ export const cachedOn = (device: string): string[] =>
 /** The computer a connected editor is working on. Never use it as authorization. */
 export const editingComputer = new AsyncLocalStorage<string>();
 
-export function originalLocations(versionId: string, owner: string) {
+const disconnected = (file: string, disks?: Disk[]) =>
+  disks?.some(d => d.away && inside(file, d.path) !== null);
+
+function originalLocations(versionId: string, owner: string) {
   const rows = libraryDb()
     .prepare(
-      `SELECT device, path FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone'
+      `SELECT device, path, state FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone'
        ORDER BY CASE state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 ELSE 2 END, checked_at DESC, device, path`,
     )
-    .all(versionId) as { device: string; path: string }[];
+    .all(versionId) as { device: string; path: string; state: "verified" | "found" | "unchecked" }[];
   return rows.flatMap(r => {
     const computer = deviceOf(r.device);
-    return computer?.owner === owner ? [{ ...r, computer: computer.name }] : [];
+    if (!computer || computer.owner !== owner) return [];
+    const state = disconnected(r.path, computer.report?.machine?.disks) ? "unchecked" as const : r.state;
+    return [{ ...r, state, computer: computer.name }];
   });
 }
 
@@ -97,7 +102,8 @@ export function originalLocations(versionId: string, owner: string) {
 export function editingLocations(versionId: string, owner: string) {
   const locations = originalLocations(versionId, owner);
   const id = editingComputer.getStore();
-  const local = id ? locations.find(r => r.device === id) : locations[0];
+  const confirmed = locations.filter(r => r.state !== "unchecked");
+  const local = id ? confirmed.find(r => r.device === id) : confirmed.find(r => isOnline(r.device)) ?? confirmed[0];
   return { local, locations };
 }
 
@@ -130,10 +136,27 @@ export function noteProxyCache(device: string, versions: string[], now = Date.no
 
 /** The paths `host` tries for version row `r` (reach.ts fileFor: its first is where a step reads the file there). */
 export function triesOn(r: { id: string; mac_path: string | null; mac_device: string | null }, host: string, folders: StorageFolder[]): string[] {
-  const v = libraryDb()
-    .prepare(`SELECT v.root, v.root_rel, ${OWN} AS own FROM asset_versions v WHERE v.id = ?`)
-    .get(host, r.id) as { root: string | null; root_rel: string | null; own: string | null } | undefined;
-  return placesFor({ root: v?.root ?? null, root_rel: v?.root_rel ?? null, mac_path: r.mac_path, mac_device: r.mac_device }, { id: host, disks: disksOf(host) }, v?.own, folders);
+  const rows = libraryDb().prepare(
+    `SELECT v.root, v.root_rel, v.from_path, v.from_device, p.path, p.state FROM asset_versions v
+     LEFT JOIN version_places p ON p.version_id = v.id AND p.device = ? AND p.kind = 'original'
+     WHERE v.id = ? ORDER BY CASE p.state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 ELSE 2 END, p.checked_at DESC`,
+  ).all(host, r.id) as unknown as (PlaceVersion & { path: string | null; state: string | null })[];
+  const disks = disksOf(host);
+  const v = rows[0];
+  const known = rows.flatMap(row => row.path && row.state !== "gone" ? [row.path] : []);
+  const missing = new Set(rows.filter(row => row.state === "gone").map(row => row.path));
+  // A folder mapping must not resurrect a file a scan found missing at that path.
+  // Files indexed before the first disk report may have only an origin path.
+  const origin = !v?.root && r.mac_path && r.mac_device ? rootAt(r.mac_path, disksOf(r.mac_device)) : undefined;
+  const mapped = placesFor({
+    root: v?.root ?? origin?.key ?? null,
+    root_rel: v?.root_rel ?? origin?.rel ?? null,
+    from_path: v?.from_path,
+    from_device: v?.from_device,
+    mac_path: r.mac_path,
+    mac_device: r.mac_device,
+  }, { id: host, disks }, null, folders);
+  return [...new Set([...known, ...mapped])].filter(p => !disconnected(p, disks) && (!missing.has(p) || known.includes(p)));
 }
 
 /** A root as people read it: from a disk that has it (the asker's, then the origin computer's), else from a share's key. */

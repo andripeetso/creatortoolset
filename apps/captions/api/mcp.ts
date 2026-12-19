@@ -14,6 +14,7 @@ import {
 } from "./mcp-tools";
 import { ToolError, normalizeToolArgs, type ToolContext, type ToolDef, type ToolHandler, type WorkCard } from "./mcp-tools/types";
 import { noteGuidance } from "./mcp-tools/documentary-script";
+import { reviewDecisions, type Decisions } from "./review-decisions";
 import { reviewOf } from "./mcp-tools/review";
 import { Hono } from "hono";
 import { MY_KEYS } from "../contracts/service-keys";
@@ -1132,7 +1133,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     get_review: async (a) => {
       const path = reviewPath(String(a.link), origin);
       const view = await json(path);
-      const asset = view.asset as Args;
+      const asset = view.asset as Args & Decisions;
+      const decisions = reviewDecisions(asset);
       const versions = new Map(((asset.versions as Args[] | undefined) ?? []).map((v) => [v.n as number, v]));
       const all = (view.comments as Args[] | undefined) ?? [];
       const threads = all
@@ -1165,8 +1167,10 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         ...pick(asset, ["id", "name"]),
         ...(coverage ? { reported_coverage: coverage } : {}),
         link: `${origin}/review/${asset.id}`,
-        approval: (asset.approval as Args | undefined)?.status,
+        approval: a.version == null ? asset.approval?.status : decisions.byVersion.get(Number(a.version)),
+        approval_version: a.version == null ? decisions.current : decisions.byVersion.has(Number(a.version)) ? Number(a.version) : undefined,
         versions: [...versions.values()].map((v) => ({
+          approval: decisions.byVersion.get(Number(v.n)),
           ...pick(v, ["n", "name", "duration", "fps", "width", "height", "status", "removed", "timeline"]),
           ...(view.manage && !v.removed ? { production: reviewProduction(v) } : {}),
           // the file itself, where this caller may have it: a link the person presses (the owner's needs their sign-in)

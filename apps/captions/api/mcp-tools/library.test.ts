@@ -289,11 +289,75 @@ describe("media_get", () => {
       const read = async (computer: string) => (await tool(key, "media_get", { id: "clip-broll" }, computer)).value;
       const away = await read(second.device.id);
       expect(away.local_path).toBeUndefined();
-      expect(away.originals).toEqual([{ device: mac.device.id, computer: "Ana's Mac", path: "/Users/ana/Source media/Beach waves.mp4" }]);
+      expect(away.originals).toEqual([{ device: mac.device.id, state: "verified", computer: "Ana's Mac", path: "/Users/ana/Source media/Beach waves.mp4" }]);
       place.run("clip-broll-v1", second.device.id, "/media/waves.mp4");
       expect(await read(second.device.id)).toMatchObject({ local_path: "/media/waves.mp4", on_computer: "Studio" });
       expect((await read(mac.device.id)).on_computer).toBe("Ana's Mac");
+      const update = libraryDb().prepare("UPDATE version_places SET state = ? WHERE version_id = 'clip-broll-v1' AND device = ?");
+      update.run("unchecked", second.device.id);
+      const unchecked = await read(second.device.id);
+      expect(unchecked.local_path).toBeUndefined();
+      expect(unchecked.originals).toContainEqual(expect.objectContaining({ device: second.device.id, state: "unchecked" }));
     } finally {
+      libraryDb().prepare("DELETE FROM version_places WHERE version_id = 'clip-broll-v1'").run();
+      if (was === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = was;
+    }
+  });
+
+  it("inspects on the active computer, then reads the other original if the drive disconnects", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { statSync } = await import("node:fs");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { client } = await import("../work/computer");
+    const file = path.join(process.env.DATA_DIR!, "Beach waves.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x90:rate=25", "-pix_fmt", "yuv420p", file]);
+    const second = pairDevice("ana", "Studio");
+    const read = async (computer: string) => (await tool(key, "media_get", { id: "clip-broll" }, computer)).value;
+    const place = libraryDb().prepare("INSERT INTO version_places (version_id, device, path, confirmed_at, state) VALUES ('clip-broll-v1', ?, ?, 1, 'verified')");
+    const was = process.env.CT_SERVER;
+    process.env.CT_SERVER = "server";
+    try {
+      place.run(mac.device.id, file);
+      place.run(second.device.id, "/media/waves.mp4");
+      libraryDb().prepare("UPDATE asset_versions SET bytes = ? WHERE id = 'clip-broll-v1'").run(statSync(file).size);
+      expect((await read(second.device.id)).local_path).toBe("/media/waves.mp4");
+      const { deviceOf, touchDevice, setDeviceWork, saveReport } = await import("../lib/devices");
+      const { WORK_V } = await import("../../contracts/work");
+      const { REVIEW_FRAME } = await import("../work/tasks/review");
+      const { claimTask, runTaskJob } = await import("../work/tasks");
+      for (const { device } of [mac, second]) {
+        touchDevice(device.id);
+        setDeviceWork(device.id, { v: WORK_V, steps: [], tasks: [REVIEW_FRAME], at: Date.now() });
+      }
+      const next = (computer: typeof mac) => vi.waitFor(() => {
+        const pkg = claimTask(deviceOf(computer.device.id)!);
+        expect(pkg?.task.kind).toBe(REVIEW_FRAME);
+        return pkg!;
+      }, { timeout: 3000 });
+      const worker = (computer: typeof mac) => client({
+        server: "http://server.test", token: computer.token,
+        fetch: (u, init) => Promise.resolve(app.request(u, init)),
+      });
+      const result = tool(key, "media_look", { version_id: "clip-broll-v1", times_s: [1] }, second.device.id);
+      const first = await next(second);
+      expect(first.input).toMatchObject({ src: "", paths: { src: "/media/waves.mp4" } });
+      saveReport(second.device.id, {
+        at: Date.now(), drivers: [], homes: [],
+        machine: { cpus: 8, memGb: 16, disks: [{ name: "Footage", path: "/media", network: true, freeGb: 1, away: true }] },
+      });
+      expect((await read(second.device.id)).local_path).toBeUndefined();
+      expect((await read(mac.device.id)).on_computer).toBe("Ana's Mac");
+      expect(await runTaskJob(first, worker(second), {})).toBe("failed");
+      const retry = await next(mac);
+      expect(retry.input).toMatchObject({ paths: { src: file } });
+      expect(await runTaskJob(retry, worker(mac), {})).toBe("done");
+      const inspected = await result;
+      expect(inspected.value.local_path).toBeUndefined();
+      expect(inspected.value).toMatchObject({ complete: true, frames: [{ requested_s: 1, atS: 1, on_computer: "Ana's Mac" }] });
+      expect(inspected.content.some(c => c.type === "image" && c.mimeType === "image/jpeg")).toBe(true);
+    } finally {
+      libraryDb().prepare("UPDATE asset_versions SET bytes = 1 WHERE id = 'clip-broll-v1'").run();
       libraryDb().prepare("DELETE FROM version_places WHERE version_id = 'clip-broll-v1'").run();
       if (was === undefined) delete process.env.CT_SERVER;
       else process.env.CT_SERVER = was;

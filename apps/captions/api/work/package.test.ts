@@ -92,6 +92,8 @@ describe("buildPackage", () => {
     writeServerWork({ on: false });
     const preview = await buildPackage(held(EDIT, "v1", "preview"), me);
     writeServerWork({ on: true });
+    const { jobFiles } = await import("../editor/reach");
+    expect(jobFiles({ version_id: `${EDIT}:v1` }).map(r => r.id)).toEqual(preview.files.map(f => f.id));
     expect(preview.files).toEqual([
       { id: "ver_a1", title: "Take 1", bytes: 100, quick: "q1", path: "/Users/maker/Footage/take1.mov" },
       { id: "ver_a3", title: "B-roll", bytes: 300, proxy: { bytes: 30 } },

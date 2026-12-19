@@ -18,11 +18,14 @@ export function speechEdges(cuts: VoiceCut[]) {
   const risks: { src: string; line?: string; edge: "in" | "out"; at: number; word: string; source_s: number; reason: "trim" | "fade"; affected_source_s: number; word_range_s: number[] }[] = [];
   const unverified = [];
   const lastEnd = cuts.reduce((end, cut) => Math.max(end, cut.at + cut.duration), -Infinity);
+  const byTime = new Map<TimedWord[], TimedWord[]>();
   let ending;
   for (const [i, cut] of ordered.entries()) {
     const { at, src, from, span, duration, words, line } = cut;
     const end = from + span;
-    const visible = words?.filter(w => w.e > from && w.s < end);
+    if (words && !byTime.has(words)) byTime.set(words, [...words].sort((a, b) => a.s - b.s));
+    const source = words && byTime.get(words);
+    const visible = source?.filter(w => w.e > from && w.s < end);
     if (!visible?.length) {
       unverified.push({ at: round(at), src });
       continue;
@@ -36,9 +39,10 @@ export function speechEdges(cuts: VoiceCut[]) {
         word_range_s: [word.s, word.e],
       });
     };
-    const first = visible[0]!, last = visible.at(-1)!;
+    const first = visible[0]!;
+    const last = visible.reduce((a, b) => a.e >= b.e ? a : b);
     if (at + duration === lastEnd) {
-      const next = words?.find(w => w.s >= end);
+      const next = source?.find(w => w.s >= end);
       ending = {
         at: round(at + duration), last_words: visible.slice(-5).map(w => w.w).join(" "),
         ...(next ? { next_source_word: next.w, gap_s: round(next.s - end) } : {}),

@@ -206,9 +206,12 @@ export async function startTask<I, R>(kind: string, ref: string, actor: string, 
  * a queued task a computer is about to take. "done" once its apply ran, "failed", or "waiting" when no computer took it
  * in time (the caller says so; it never runs it here instead).
  */
-export async function awaitTask(id: number, ms: number): Promise<"done" | "failed" | "waiting"> {
+export async function awaitTask(id: number, ms: number, options?: { returnOnRetry?: boolean }): Promise<"done" | "failed" | "waiting"> {
   for (const end = Date.now() + ms; ; ) {
-    const s = taskOf(id)?.state;
+    const task = taskOf(id);
+    // A frame request can switch to another original instead of waiting through the retry delay.
+    if (options?.returnOnRetry && task?.state === "queued" && (task.line || (task.attempts && task.error))) return "failed";
+    const s = task?.state;
     if (s === "done" || s === "failed") return s;
     if (!s || Date.now() >= end) return "waiting";
     await new Promise((r) => setTimeout(r, 250));

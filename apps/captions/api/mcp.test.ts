@@ -542,7 +542,12 @@ describe("Creator Toolset as a remote MCP server", () => {
             asset: {
               id: assetId,
               name: "Cut v1",
-              versions: [{ n: 1, name: "v1.mp4", duration: 30, fps: 30, width: 1920, height: 1080, status: "ready" }],
+              versions: [
+                { n: 1, createdAt: 1000, name: "v1.mp4", duration: 30, fps: 30, width: 1920, height: 1080, status: "ready" },
+                { n: 2, createdAt: 2000, name: "v2.mp4", status: "ready" },
+              ],
+              approval: { of: 2000, status: "approved" },
+              approvals: [{ version: 1, at: new Date(1200).toISOString(), status: "changes" }],
             },
             comments: [
               { id: "c_ok", version: 1, text: "Good frame", author: "ana", t: 2, createdAt: 1000, resolved: false },
@@ -567,13 +572,17 @@ describe("Creator Toolset as a remote MCP server", () => {
     const res = (await handle(
       call,
       new Headers({ authorization: full }),
-      { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 6 } } },
+      { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 6, version: 1 } } },
       "https://tools.example.com",
       user,
     )) as { result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean } };
 
     expect(res.result.isError).toBeUndefined();
     const images = res.result.content.filter((c) => c.type === "image");
+    expect(JSON.parse(res.result.content[0]!.text!)).toMatchObject({
+      approval: "changes", approval_version: 1,
+      versions: [{ approval: "changes" }, { approval: "approved" }],
+    });
     // Only c_ok produces an image block — never base64-encoded JSON from 503/409/500/202/json-200
     expect(JSON.parse(res.result.content[0]!.text!).frame_coverage).toMatchObject({
       eligible: 6, returned: ["c_ok"], unavailable: ["c_503", "c_409", "c_500", "c_202", "c_json200"], next_offset: null,

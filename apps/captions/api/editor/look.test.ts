@@ -774,10 +774,11 @@ describe("timelineSignature + composited / staged_framed lookAt", () => {
         "-pix_fmt", "yuv420p", "-c:v", "libx264", "-f", "mp4", filedVideo,
       ]);
       expect(redProc.status).toBe(0);
-      rmSync(prevOut, { force: true });
       await saveFiled(editId, filedAssetId, 1, { variant: "v1", timeline: tl });
       await saveStep(editId, "review", { v1: { assetId: filedAssetId, n: 1 } });
 
+      // A stale local preview must not hide a separately verified filed copy.
+      writeFileSync(sigOut, "stale");
       expect(verifiedCompositedMp4(editId, "v1", tl)).toBe(filedVideo);
       const filedRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
       expect(filedRes.source).toBe("composited");

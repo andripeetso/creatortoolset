@@ -61,7 +61,7 @@ import {
 import { branchTimeline, type BranchRange, type BranchReframeMode } from "./branch";
 import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, openHandEdits, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, reviseReqPath, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput, type SymbolicReviseRequest } from "./revise";
 import { writeJsonAtomic } from "../lib/write-json";
-import { lookAt, LOOK_MAX, verifiedCompositedMp4 } from "./look";
+import { lookAt, LOOK_MAX, currentPreview } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
 import { soundSql } from "./sfx";
 import { BROLL_POOL_MAX, brollRows, buildBrollRanker, filterVisible, loadBrollCandidates, loadBrollQuality, rowsWorkspace } from "./broll";
@@ -94,7 +94,7 @@ import { dismiss, finishedText, keep, propose, stillFile, videoStills } from "./
 import { buildClosedManifest, draftManifestPath, fileSymbolicReviewMap, readClosedManifest, writeClosedManifest } from "./symbolic";
 import { cancelPendingMaterialize, markRead as markFeedbackRead, stopEdit, wakeEditorWorkers } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
-import { answerComments, readComments, readMeta, setApproval, sourcePath } from "../review";
+import { answerComments, readComments, readMeta, setApproval } from "../review";
 import { inProjectOf, loadSharedWorkspaceAccess, projectOf } from "../lib/project-of";
 import { MEDIA_EXT } from "../work/tasks";
 import { sharedHere } from "../lib/workshop/workspace";
@@ -3313,8 +3313,12 @@ editorApp.post("/:id/evaluate", async (c) => {
       }
     }
   } else {
-    const draft = typeof b?.version === "string" && b.version.trim() ? b.version.trim() : (draftNames(r.e.id).at(-1) ?? "v1");
-    videoPath = previewFile(r.e.id, draft);
+    const variant = typeof b?.version === "string" && b.version.trim() ? b.version.trim() : newestDraft(r.e.id);
+    const draft = variant && readDraft(r.e.id, variant);
+    if (!variant || !draft) return notFound(c);
+    const current = await currentPreview(r.e.id, variant, draft.timeline).catch(() => null);
+    if (!current) return c.json({ error: "Render the current draft before evaluating it.", code: "invalid" }, 400);
+    videoPath = current;
   }
   if (!existsSync(videoPath)) return c.json({ error: "Rendered video file not found", code: "not_found" }, 404);
   const timestamps = Array.isArray(b?.timestamps) ? b.timestamps.map(Number).filter((n) => Number.isFinite(n) && n >= 0) : undefined;
@@ -3380,23 +3384,12 @@ editorApp.post("/render-check", async (c) => {
     const { perms } = await editWorkspacePerms(userObj.username, e);
     if (!mayUse(userObj, "editor", perms)) return c.json(TOOL_OFF, 403);
     const reqVersion = typeof b?.version === "string" ? b.version.trim() : "";
-    const variant = reqVersion && DRAFT.test(reqVersion) ? reqVersion : newestDraft(e.id);
+    const variant = reqVersion || newestDraft(e.id);
     const draft = variant ? readDraft(e.id, variant) : null;
     if (!variant || !draft) return c.json({ error: "Draft not found for this edit", code: "not_found" }, 404);
-    let resolved = verifiedCompositedMp4(e.id, variant, draft.timeline);
+    const resolved = await currentPreview(e.id, variant, draft.timeline).catch(() => null);
     if (!resolved) {
-      const localPrev = previewFile(e.id, variant);
-      if (existsSync(localPrev)) resolved = localPrev;
-    }
-    if (!resolved) {
-      const filed = filedAs(e.id, variant, draft.timeline);
-      if (filed) {
-        const filedVideo = sourcePath(filed.assetId, filed.n);
-        if (existsSync(filedVideo)) resolved = filedVideo;
-      }
-    }
-    if (!resolved) {
-      return c.json({ error: `No rendered preview exists for ${variant} yet. Run editor_render first.`, code: "invalid" }, 400);
+      return c.json({ error: `No matching render for the current draft of ${variant}. Run editor_render first.`, code: "invalid" }, 400);
     }
     const { words, speechSpans, edges } = timelineSpeechInfo(draft.timeline);
     try {

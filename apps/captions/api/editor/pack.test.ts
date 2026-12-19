@@ -169,6 +169,15 @@ describe("Edit Workspace Pack (load by path)", () => {
     });
     const single = buildEditPack(edit!.id, "v2", { compareDrafts: false })!;
     expect(single.otherDrafts).toBeUndefined();
+    const shifted = readDraft(edit!.id, "v2")!;
+    const tl = shifted.timeline;
+    tl.sources.extra = { ...tl.sources.v1_src!, versionId: "extra" };
+    tl.tracks.V2.items.push({ src: "extra", rec: 0, in: 0, len: 60, pan: 540, zoom: 1 });
+    tl.tracks.A2.items.push({ src: "v1_src", rec: 0, in: 0, len: 360, enabled: false });
+    await saveDraft(edit!.id, "v2", shifted);
+    expect(buildEditPack(edit!.id, "v2")).toMatchObject({
+      runtime: { duration_s: 2 }, otherDrafts: { reuse: { pictures: { screen_s: 2 } } },
+    });
     expect(packContent(single, "alex", "v1_src")).toMatchObject({ versionId: "v1_src", words: [{ text: "Hello" }, { text: "world" }] });
     expect(packContent(single, "alex", "unknown")).toBeNull();
   });
@@ -184,7 +193,8 @@ describe("Edit Workspace Pack (load by path)", () => {
     await saveStep(edit!.id, "review", { v1: { assetId, n: 3 } });
     await saveFiled(edit!.id, assetId, 1, { variant: "v1", timeline: {} as import("../../contracts/editor").Timeline });
     writeFileSync(path.join(dir, "meta.json"), JSON.stringify({
-      versions: [1, 2, 3].map(n => ({ n, createdAt: n })), approval: { of: 1, status: "rejected" },
+      versions: [1, 2, 3].map(n => ({ n, createdAt: n })), approval: { of: 3, status: "needs_review" },
+      approvals: [{ stage: "internal", version: 1, status: "rejected", by: "alex", at: new Date(1).toISOString() }],
     }));
     writeFileSync(path.join(dir, "comments.json"), JSON.stringify([
       { version: 1, text: "Remove the outline" }, { version: 1, ai: true, text: "Keep it" },
@@ -196,7 +206,8 @@ describe("Edit Workspace Pack (load by path)", () => {
       { current: false, approval: "rejected", comments: [{ text: "Remove the outline" }] },
       { current: true, comments: [{ text: "Fix the ending" }] },
     ]);
-    expect(notes.reviews[1]).not.toHaveProperty("approval");
+    expect(notes.reviews[1].approval).toBe("needs_review");
+    expect(pack.rejectedCount).toBe(1);
     expect(pack.openCommentCount).toBe(1);
   });
 

@@ -5,7 +5,7 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
 import { libraryWorkspace } from "../work/server-work";
-import { startTask, awaitTask, dropTask } from "../work/tasks";
+import { startTask, awaitTask, canTakeTask, dropTask } from "../work/tasks";
 import type { FrameInput } from "../work/tasks/review";
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
@@ -15,7 +15,10 @@ import { blobs, libraryDb } from "../library/db";
 import { FINISHED, KNOWN, parseProbeMeta, probeMetaForVersions, type ProbeMeta } from "../library/query";
 import { readerOf } from "../library/reader";
 import { mediaFile, serveGate } from "../library/routes";
-import { editingLocations, heldOn } from "../library/places";
+import { editingLocations, triesOn } from "../library/places";
+import { isOnline, listDevices } from "../lib/devices";
+import { readBalanceSync, score } from "../lib/balance";
+import { DEFAULT_WEIGHT } from "../../contracts/providers";
 import { FILE_DATE } from "../library/shoots";
 import { assetRef, canSee } from "../library/sources";
 import { stretchesOf } from "../library/stretches";
@@ -64,6 +67,27 @@ export function fileOf(versionId: string, owner: string, sourcePath?: string | n
     ...(local ? { local_path: local.path, on_computer: local.computer } : {}),
     ...(locations.length ? { originals: locations } : {}),
   };
+}
+
+/** Interactive inspection follows the editor when possible. A mapped NAS path
+ * is a candidate for a worker to check, never proof that the file is local. */
+async function frameSources(versionId: string, owner: string, kind: string) {
+  const { foldersOf } = await import("../editor/reach");
+  const folders = foldersOf(owner);
+  const row = libraryDb().prepare("SELECT COALESCE(mac_path, source_path) AS mac_path, mac_device FROM asset_versions WHERE id = ?")
+    .get(versionId) as { mac_path: string | null; mac_device: string | null } | undefined;
+  if (!row) return [];
+  const balance = readBalanceSync(owner);
+  const { local, locations } = editingLocations(versionId, owner);
+  return listDevices(d => d.owner === owner && isOnline(d.id) && canTakeTask(d, kind)).flatMap(d => {
+    const weight = balance.on ? balance.weights[d.id] ?? DEFAULT_WEIGHT : DEFAULT_WEIGHT;
+    if (!weight) return [];
+    const power = score({ host: d.id, machine: d.report?.machine, at: d.lastSeen ?? 0, never: [] }, weight);
+    return triesOn({ ...row, id: versionId }, d.id, folders).map(path => ({
+      device: d.id, computer: d.name, path, power, here: d.id === local?.device && path === local.path,
+      confirmed: locations.some(r => r.device === d.id && r.path === path && r.state !== "unchecked"),
+    }));
+  }).sort((a, b) => Number(b.confirmed) - Number(a.confirmed) || Number(b.here) - Number(a.here) || b.power - a.power);
 }
 
 /** The account's own Media Library (the first one), the one media_search reads. */
@@ -646,9 +670,11 @@ export const libraryTools: ToolModule = {
       if (!mediaPath && serverKind() === "mac" && gate?.ok !== false && row.source_path && existsSync(row.source_path)) {
         mediaPath = row.source_path;
       }
-      const held = !mediaPath && gate?.ok !== false ? heldOn(row.version_id, ctx.user.username) : undefined;
-      if (held) {
-        const { REVIEW_FRAME } = await import("../work/tasks/review");
+      const { REVIEW_FRAME } = await import("../work/tasks/review");
+      // serveGate controls the server copy. A computer can inspect its own original
+      // with Upload off. The frame task carries no server file or download key.
+      const candidates = !mediaPath ? await frameSources(row.version_id, ctx.user.username, REVIEW_FRAME) : [];
+      if (candidates.length) {
         const ws = libraryWorkspace(row.library_id);
         const still = row.kind === "image";
         const duration = probe?.durationS ?? 0;
@@ -659,44 +685,57 @@ export const libraryTools: ToolModule = {
         const images = [];
         let cropBox: NormalizedCropBox | undefined;
         for (const at of times) {
-          if (Date.now() >= until) break;
-          const ref = randomUUID();
-          const dir = path.join(env.dataDir, "editor", "looks", ref);
-          const out = path.join(dir, "frame.jpg");
-          try {
-            const input: FrameInput = {
-              at,
-              src: "",
-              out,
-              still,
-              inspect: { turn },
-              device: held.device,
-              paths: { src: held.path },
-              versionId: row.version_id,
-              clipId: row.asset_id,
-              ...(row.bytes ? { sizes: { src: row.bytes } } : {}),
-            };
-            const job = await startTask(REVIEW_FRAME, ref, ctx.user.username, ws, input);
-            if (job.state === "queued" && (job.line || (await awaitTask(job.id, until - Date.now())) !== "done")) break;
-            const actual = Number(await readFile(out + ".time", "utf8"));
-            const rawBytes = await readFile(out);
-            if (!Number.isFinite(actual) || rawBytes[0] !== 255 || rawBytes[1] !== 216) continue;
-            const annotated = await annotateLookJpeg(rawBytes, { grid: wantGrid, cropPreview });
-            if (annotated.cropBox) cropBox ??= annotated.cropBox;
-            const label = still ? row.title : row.title + " at " + actual + "s";
-            frames.push({ requested_s: at, atS: actual, label });
-            images.push({ text: label, jpeg: annotated.jpeg.toString("base64"), mimeType: "image/jpeg" });
-          } catch {
-            // A missing sample is not evidence. Keep the times that did come back.
-          } finally {
-            dropTask(REVIEW_FRAME, ref);
-            await rm(dir, { recursive: true, force: true });
+          // Keep the successful computer first. A decode failure at one timestamp
+          // doesn't rule out a different frame from the same file.
+          for (let left = candidates.length; left > 0 && Date.now() < until; left--) {
+            const held = candidates[0]!;
+            const ref = randomUUID();
+            const dir = path.join(env.dataDir, "editor", "looks", ref);
+            const out = path.join(dir, "frame.jpg");
+            try {
+              const input: FrameInput = {
+                at,
+                src: "",
+                out,
+                still,
+                inspect: { turn },
+                device: held.device,
+                paths: { src: held.path },
+                versionId: row.version_id,
+                clipId: row.asset_id,
+                ...(row.bytes ? { sizes: { src: row.bytes } } : {}),
+              };
+              const job = await startTask(REVIEW_FRAME, ref, ctx.user.username, ws, input);
+              if (job.state === "queued") {
+                const wait = (until - Date.now()) / left;
+                const status = job.line ? "waiting" : await awaitTask(job.id, wait, { returnOnRetry: true });
+                if (status === "waiting") {
+                  candidates.shift();
+                  continue;
+                }
+                if (status === "failed") throw new Error("Frame unavailable");
+              }
+              const actual = Number(await readFile(out + ".time", "utf8"));
+              const rawBytes = await readFile(out);
+              if (!Number.isFinite(actual) || rawBytes[0] !== 255 || rawBytes[1] !== 216) throw new Error("No frame returned");
+              const annotated = await annotateLookJpeg(rawBytes, { grid: wantGrid, cropPreview });
+              if (annotated.cropBox) cropBox ??= annotated.cropBox;
+              const label = still ? row.title : row.title + " at " + actual + "s";
+              frames.push({ requested_s: at, atS: actual, label, on_computer: held.computer });
+              images.push({ text: label, jpeg: annotated.jpeg.toString("base64"), mimeType: "image/jpeg" });
+              break;
+            } catch {
+              candidates.push(candidates.shift()!);
+            } finally {
+              dropTask(REVIEW_FRAME, ref);
+              await rm(dir, { recursive: true, force: true });
+            }
           }
         }
         return {
           versionId: row.version_id,
           assetId: row.asset_id,
-          ...original,
+          ...fileOf(row.version_id, ctx.user.username, row.source_path),
           requested_s: times,
           frames,
           ...(wantGrid ? { grid: true } : {}),

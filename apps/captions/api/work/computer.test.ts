@@ -218,6 +218,21 @@ describe("the computer worker", () => {
     }
   });
 
+  it("a combined library and editor worker offers frame inspection and keeps library jobs", async () => {
+    const { REVIEW_FRAME } = await import("./tasks/review");
+    vi.stubEnv("CT_WORKER_KINDS", "library,editor");
+    try {
+      claimed = [];
+      claims = [{ pkg: null, update: true }];
+      expect(await startComputerWorker(o)).toBe("update");
+      expect(claimed[0]?.library).toBe(true);
+      expect(claimed[0]?.libraryOnly).toBeUndefined();
+      expect(claimed[0]?.tasks).toContain(REVIEW_FRAME);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("files a throw as the server's loop does", async () => {
     const { MacClaudeError } = await import("../lib/mac-claude");
     const now = 1_000_000;

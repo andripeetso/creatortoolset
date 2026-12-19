@@ -26,6 +26,8 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=%h/.config/ct-library-worker.env
+# For a computer that also runs Editor steps and frame inspections, set
+# CT_WORKER_KINDS=library,editor and restart the service. Prefer then applies to both.
 Environment=CT_WORKER_KINDS=library
 Environment=NODE_ENV=production
 Environment=DATA_DIR=%h/ct-library-data

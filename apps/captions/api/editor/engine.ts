@@ -331,7 +331,7 @@ export function releaseQuietDevices(db: DatabaseSync, isOnline: (device: string)
     released += Number(
       db
         .prepare(
-          `UPDATE edit_jobs SET state = 'queued', attempts = MAX(attempts - 1, 0), lease_until = NULL, device = NULL
+          `UPDATE edit_jobs SET state = 'queued', attempts = MAX(attempts - 1, 0), lease_until = NULL, last_failed_device = device, device = NULL
            WHERE state = 'running' AND device = ? AND kind IN (${core.map(() => "?").join(", ")})`,
         )
         .run(device, ...core).changes,
@@ -339,7 +339,7 @@ export function releaseQuietDevices(db: DatabaseSync, isOnline: (device: string)
     const updated = db
       .prepare(
         `UPDATE edit_jobs SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,
-           error = CASE WHEN attempts >= ? THEN 'device went quiet' ELSE error END, lease_until = NULL, device = NULL
+           error = CASE WHEN attempts >= ? THEN 'device went quiet' ELSE error END, lease_until = NULL, last_failed_device = device, device = NULL
          WHERE state = 'running' AND device = ?
          RETURNING *`,
       )

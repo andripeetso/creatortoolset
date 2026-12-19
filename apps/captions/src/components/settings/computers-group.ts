@@ -33,14 +33,14 @@ const machineKey = (d: Listed): string => {
   return m?.host ? [m.host.toLowerCase(), m.cpu ?? "", m.cpus, m.memGb].join("|") : d.id;
 };
 
-/**
- * What a record is, beside its computer's name: the team's AI Editor (owner "workspace") or the Mac app. Nothing for a
- * computer that is not a Mac (a Linux one has no Mac app).
- */
+/** Show what a load preference can actually send to this computer. */
 export const kindOf = (d: Listed): string | null => {
+  if (d.work?.libraryOnly) return "Media Library only";
   if (d.owner === "workspace") return "Editor";
   const os = d.report?.machine?.os;
-  return !os || os === "mac" ? "Mac app" : null;
+  if (!os || os === "mac") return "Mac app";
+  if (!d.work) return null;
+  return d.work.library ? "Media Library and Editor" : "Editor";
 };
 
 /** macOS numbers a second pairing of one Mac: "Sam's Mac Studio (6)" is "Sam's Mac Studio". */

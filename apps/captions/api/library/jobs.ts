@@ -53,6 +53,7 @@ export interface JobRow {
   kind: string;
   state: JobState;
   attempts: number;
+  last_failed_device?: string | null;
   run_after: number;
   lease_until: number | null;
   /** the computer that holds it and its claim (library jobs only, work/library-package.ts); stale once not running */
@@ -97,7 +98,7 @@ export function enqueueJob(db: DatabaseSync, libraryId: string, versionId: strin
   db.prepare(
     `INSERT INTO ${table} (library_id, version_id, kind, state, actor) VALUES (?, ?, ?, 'queued', ?)
      ON CONFLICT (version_id, kind) DO UPDATE SET state = 'queued', attempts = 0, run_after = 0,
-       lease_until = NULL, error = NULL, actor = excluded.actor
+       lease_until = NULL, error = NULL, actor = excluded.actor${table === "edit_jobs" ? ", last_failed_device = NULL" : ""}
      WHERE ${table}.state IN ('failed', 'needs_key'${again ? ", 'done', 'stopped'" : ""})`,
   ).run(libraryId, versionId, kind, actor);
   if (table === "edit_jobs") {
@@ -201,7 +202,7 @@ export function finishJob(db: DatabaseSync, id: number, ok: boolean, error?: str
 
 /** Puts running jobs whose lease ran out back in the queue (or fails them after MAX_ATTEMPTS). Returns how many. */
 export function requeueExpired(db: DatabaseSync, now = Date.now(), table: JobTable = "jobs", onFailed?: (row: JobRow) => void): number {
-  const extra = table === "edit_jobs" ? ", device = NULL" : "";
+  const extra = table === "edit_jobs" ? ", last_failed_device = device, device = NULL" : "";
   const rows = db
     .prepare(
       `UPDATE ${table} SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,

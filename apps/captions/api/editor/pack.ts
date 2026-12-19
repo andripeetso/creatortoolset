@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import path from "node:path";
 import type { EditFeedback, Timeline } from "../../contracts/editor";
 import { resolveEditPolicy } from "../../contracts/editor-policy";
+import { previewSeconds } from "./preview";
 import { reuseAgainst, shots } from "./film-credits";
 import { timelineEdges } from "./cut-boundaries";
 import { serverKind } from "../lib/env";
@@ -12,6 +13,7 @@ import { runMediaBuffer } from "../library/media/run";
 import { editingComputer, editingLocations } from "../library/places";
 import { parseProbeMeta } from "../library/query";
 import { segmentsOf, wordsOf } from "../library/transcribe";
+import { reviewDecisions } from "../review-decisions";
 import { readCommentsSync, readMetaSync } from "../review";
 import { analyzeAudioQc, type AudioQcReport } from "./audio-qc";
 import { decodeSoundMap, gatedLufs } from "./audio-view";
@@ -293,13 +295,10 @@ export function buildEditPack(editId: string, variant?: string, { compareDrafts 
   let openCommentCount = 0;
   for (const assetId of new Set(Object.values(reviews).map(r => r.assetId))) {
     const meta = readMetaSync(assetId);
-    const approval = meta?.approval;
-    const decision = approval?.of !== undefined
-      ? meta?.versions.find(v => v.createdAt === approval.of)
-      : meta?.versions.filter(v => v.createdAt <= (approval?.at ?? Infinity)).at(-1);
+    const { byVersion } = reviewDecisions(meta ?? { versions: [] });
     const notes = readCommentsSync(assetId).filter(c => !c.ai);
     const current = Object.entries(reviews).filter(([, r]) => r.assetId === assetId);
-    const versions = new Set([...current.map(([, r]) => r.n), ...notes.map(c => c.version), ...(decision ? [decision.n] : [])]);
+    const versions = new Set([...current.map(([, r]) => r.n), ...notes.map(c => c.version), ...byVersion.keys()]);
     for (const n of [...versions].sort((a, b) => a - b)) {
       const latest = current.find(([, r]) => r.n === n)?.[0];
       // Avoid pulling in versions from another edit filed on the same card.
@@ -310,7 +309,7 @@ export function buildEditPack(editId: string, variant?: string, { compareDrafts 
         text: c.text, author: c.author, resolved: !!c.resolved,
       }));
       if (latest) openCommentCount += comments.filter(c => !c.parentId && !c.resolved).length;
-      const status = decision?.n === n ? approval?.status : undefined;
+      const status = byVersion.get(n);
       if (status === "rejected") {
         const why = comments.map(c => c.text).join("; ");
         rejectedLines.push(`${variant} (Review v${n}) was REJECTED${why ? `: ${why}` : ""}`);
@@ -540,14 +539,7 @@ export function timelineSpeechInfo(
   db = libraryDb(),
 ): { words: TimelineWord[]; phrases: SpeechPhrase[]; speechSpans: Array<[number, number]>; durationS: number; edges: ReturnType<typeof timelineEdges> } {
   const fps = tl.fps > 0 ? tl.fps : 30;
-  let maxFrame = 0;
-  for (const tr of Object.values(tl.tracks)) {
-    for (const item of tr?.items ?? []) {
-      const end = item.rec + item.len;
-      if (end > maxFrame) maxFrame = end;
-    }
-  }
-  const durationS = maxFrame / fps;
+  const durationS = previewSeconds(tl);
   if (tl.tracks.A1?.mute || tl.tracks.A1?.hidden) return { words: [], phrases: [], speechSpans: [], durationS, edges: timelineEdges(tl, {}) };
   const a1Items = (tl.tracks.A1?.items ?? []).filter((item) => item.enabled !== false && item.len > 0);
   if (!a1Items.length) return { words: [], phrases: [], speechSpans: [], durationS, edges: timelineEdges(tl, {}) };

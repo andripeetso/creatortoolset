@@ -585,7 +585,7 @@ export function verifiedCompositedMp4(
       /* unreadable sig: treat preview as stale */
     }
   }
-  if (!hasSigFile && !resolvedOpts.grade && !resolvedOpts.bundleGrade && !resolvedOpts.mix) {
+  if (!resolvedOpts.grade && !resolvedOpts.bundleGrade && !resolvedOpts.mix) {
     const filed = filedAs(editId, variant, tl);
     if (filed) {
       const filedVideo = sourcePath(filed.assetId, filed.n);
@@ -593,6 +593,17 @@ export function verifiedCompositedMp4(
     }
   }
   return null;
+}
+
+/** Use the same grade and voice mix as the rendering step for every preview reader. */
+export async function currentPreview(editId: string, variant: string, tl: Timeline) {
+  const edit = readEdit(editId);
+  const grade = edit ? await gradeOf(ownerOf(edit), edit.bundle) : undefined;
+  const stems = edit ? await stemsFor(edit, variant, tl) : null;
+  return verifiedCompositedMp4(editId, variant, tl, {
+    grade: grade ?? null,
+    mix: stems && stems.set.voice !== "off" ? { voice: stems.set.voice, key: stems.key } : null,
+  });
 }
 
 /** Extracts one framed JPEG or RGBA PNG frame directly from a local media file via FFmpeg. */
@@ -692,14 +703,7 @@ export async function lookAt(
   const frame = tl.width > 0 && tl.height > 0 ? { width: tl.width, height: tl.height } : undefined;
 
   // 1. Signature-verified composited MP4 fast path (local preview with matching .sig, or filed Review MP4 matching filedAs)
-  const resolvedGrade = edit ? await gradeOf(ownerOf(edit), edit.bundle).catch(() => undefined) : undefined;
-  const resolvedStems = edit ? await stemsFor(edit, variant, tl).catch(() => null) : null;
-  const sigOpts: TimelineSignatureOptions = {
-    grade: resolvedGrade ?? null,
-    bundleGrade: edit?.bundle?.grade && edit.bundle.grade !== "none" ? edit.bundle.grade : null,
-    mix: resolvedStems && resolvedStems.set.voice !== "off" ? { voice: resolvedStems.set.voice, key: resolvedStems.key } : null,
-  };
-  const compositedPath = verifiedCompositedMp4(editId, variant, tl, sigOpts);
+  const compositedPath = await currentPreview(editId, variant, tl).catch(() => null);
   if (compositedPath) {
     const activeTimes = wantRendered ? spreadTimes(times, Math.min(max, RENDERED_MAX)) : times;
     const activeSeen = activeTimes.map((t) => visibleItemAt(tl, t));

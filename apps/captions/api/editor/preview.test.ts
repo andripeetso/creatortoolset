@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -328,6 +328,14 @@ describe("AI Editor preview", () => {
     expect((await run("post")).map((j) => j.state)).toEqual(["done", "done", "done"]);
     const thirdMeta = (await readMeta(filed.assetId))!;
     expect(thirdMeta.approval.status).toBe("needs_review");
+    const { buildEditPack } = await import("./pack");
+    const pack = buildEditPack(e.id, "v1")!;
+    expect(pack.rejectedCount).toBe(1);
+    expect(JSON.parse(readFileSync(pack.files.reviewNotes, "utf8")).reviews).toMatchObject([
+      { versionN: 1, approval: "approved", current: false },
+      { versionN: 2, approval: "rejected", current: false },
+      { versionN: 3, approval: "needs_review", current: true },
+    ]);
     const third = thirdMeta.versions[2]!;
     expect(third).toMatchObject({ n: 3, status: "ready", timelineFile: "v1-3.view.json" });
     expect(Math.abs(third.duration - 0.5)).toBeLessThanOrEqual(1 / 30 + 0.03);

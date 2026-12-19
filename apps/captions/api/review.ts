@@ -1,3 +1,4 @@
+import { decisionCut } from "./review-decisions";
 import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -239,6 +240,7 @@ export const REVIEW_SHARE_SCOPES: readonly ReviewShareScope[] = ["view_only", "c
 export type ApprovalStage = "internal" | "client";
 
 export interface ApprovalAuditEntry {
+  of?: number;
   stage: ApprovalStage;
   status: Approval;
   by: string;
@@ -1519,7 +1521,7 @@ const copyName = (id: string, v: Version) => `review/${id}/${v.createdAt}`;
 const approvedVersion = (m: Meta): Version | undefined => {
   const a = m.approval;
   if (a?.status !== "approved") return undefined;
-  return a.of !== undefined ? m.versions.find((x) => x.createdAt === a.of) : m.versions.filter((x) => x.createdAt <= (a.at ?? Infinity)).at(-1);
+  return decisionCut(m.versions, a);
 };
 
 // A Review version's playback copy (lib/play-copies.ts) goes at once when the version is removed, its video trashed,
@@ -3673,7 +3675,7 @@ export async function setApproval(id: string, status: Approval, by: string, only
     m.approval = { status, by, at: Date.now(), of: m.versions.at(-1)?.createdAt };
     m.approvals = [
       ...(m.approvals ?? []),
-      { stage: "internal", status, by, at: new Date().toISOString(), version: m.versions.at(-1)?.n },
+      { stage: "internal", status, by, at: new Date().toISOString(), version: m.versions.at(-1)?.n, of: m.approval.of },
     ];
     moved = true;
   });
@@ -4344,7 +4346,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
       m.approval = { status, by, at: Date.now(), of: m.versions.at(-1)?.createdAt };
       m.approvals = [
         ...(m.approvals ?? []),
-        { stage, status, by, ...(email ? { email } : {}), at: nowIso, version: n },
+        { stage, status, by, ...(email ? { email } : {}), at: nowIso, version: n, of: m.approval.of },
       ];
       if (status === "approved" && (m.lockOnApprove || (v.manage && body?.lockOnApprove === true))) {
         m.lockedAt = nowIso;

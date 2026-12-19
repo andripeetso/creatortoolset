@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { rootKey } from "../../contracts/places";
 import { cachedFree, sharesIn } from "./disks";
 
@@ -20,6 +20,20 @@ describe("machineDisks", () => {
     for (const secret of ["username", "tiny,", "hunter2", "password", "credentials", "/root/.smb", "uid=", "addr"]) expect(text).not.toContain(secret);
     // the same share key a Mac reports for it
     expect(rootKey(disks[0]!)).toBe("smb://tiny-nas/footage one");
+  });
+
+  it("clears the last unmounted share but preserves the report when a scan is unavailable", async () => {
+    const disks = await import("./disks");
+    const { machineNow } = await import("./machine");
+    const scan = vi.spyOn(disks, "reportedShares");
+    try {
+      scan.mockReturnValue([]);
+      expect((await machineNow()).disksCleared).toBe(true);
+      scan.mockReturnValue(undefined);
+      expect((await machineNow()).disksCleared).toBeUndefined();
+    } finally {
+      scan.mockRestore();
+    }
   });
 
   it("never waits for a share's free space: a statfs that never answers holds nothing, and is not asked twice", () => {

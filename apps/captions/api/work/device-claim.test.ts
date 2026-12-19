@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { rootKey } from "../../contracts/places";
 import { WORK_V } from "../../contracts/work";
 import type { JobRow } from "../library/jobs";
 
@@ -287,14 +288,67 @@ describe.skipIf(rootReplaced)("a step that reads video goes to one of the asker'
     }
   });
 
+  it("balances a shared original across mount paths and retries on the other computer", async () => {
+    const { writeBalance } = await import("../lib/balance");
+    const { fileFor } = await import("../editor/reach");
+    const share = { name: "Footage", network: true, freeGb: 100, fs: "smb" as const, server: "tiny-nas.local", share: "Footage" };
+    const disk = { ...share, path: "/mnt/media", server: "tiny-nas" };
+    const origin = { id: "ver_nas", mac_device: laptop.device.id, mac_path: "/Volumes/Footage/a.mp4", source_path: null, source_key: "mac:ver_nas", proxy: null };
+    file("maker", origin.id, { on: laptop.device.id });
+    libraryDb().prepare("UPDATE asset_versions SET mac_path = ?, root = ?, root_rel = 'a.mp4' WHERE id = ?").run(origin.mac_path, rootKey(share)!, origin.id);
+    const e = await newEdit("maker", [origin.id]);
+    const previous = { on: true, weights: { server: 0 } };
+    try {
+      await writeBalance("maker", { on: true, weights: { server: 0, [pc.device.id]: 100 } });
+      await report(laptop.token, { ...SMALL, disks: [{ ...share, path: "/Volumes/Footage" }] });
+      await report(pc.token, { ...SMALL, os: "linux", disks: [disk] });
+      await claim(laptop.token);
+      await claim(pc.token);
+      expect(fileFor(origin, pc.device.id, [], () => false)).toEqual({ path: "/mnt/media/a.mp4" });
+      // Indexing can predate the first disk report on the computer that imported the file.
+      libraryDb().prepare("UPDATE asset_versions SET root = NULL, root_rel = NULL WHERE id = ?").run(origin.id);
+      expect(fileFor(origin, pc.device.id, [], () => false)).toEqual({ path: "/mnt/media/a.mp4" });
+      queue("maker", e, "v1");
+      expect((await claim(laptop.token)).pkg).toBeNull();
+      const id = (await claim(pc.token)).pkg!.job.id;
+      expect(await json(post(pc.token, `/api/devices/relay/work/${id}/fail`, { error: "a.mp4 is not on this computer" }))).toEqual({ ok: true });
+      libraryDb().prepare("UPDATE edit_jobs SET run_after = 0 WHERE id = ?").run(id);
+      expect((await claim(pc.token)).pkg).toBeNull();
+      expect((await claim(laptop.token)).pkg?.job.id).toBe(id);
+      settle();
+
+      // A new cut still respects preference, free capacity, and the latest drive scan.
+      for (const [variant, machine] of [
+        ["busy", { ...BIG, disks: [disk], load: 0.99 }],
+        ["away", { ...BIG, disks: [{ ...disk, away: true }] }],
+        ["missing", { ...BIG, disks: [disk] }],
+      ] as const) {
+        await report(pc.token, machine);
+        if (variant === "missing") libraryDb().prepare(
+          "INSERT INTO version_places (version_id, device, path, confirmed_at, state) VALUES (?, ?, '/mnt/media/a.mp4', 1, 'gone')",
+        ).run(origin.id, pc.device.id);
+        queue("maker", e, variant);
+        expect((await claim(pc.token)).pkg, variant).toBeNull();
+        expect((await claim(laptop.token)).pkg?.job.id, variant).toBe(row(e, variant).id);
+        settle();
+      }
+    } finally {
+      settle();
+      await writeBalance("maker", previous);
+      await report(laptop.token, { ...SMALL, disksCleared: true });
+      await report(pc.token, { ...BIG, disksCleared: true });
+    }
+  });
+
   it("a computer that goes quiet gives its step back without counting the try; a reported crash counts", async () => {
     const e = await newEdit("maker", ["ver_up"]);
     queue("maker", e, "v1");
     const id = (await claim(pc.token)).pkg!.job.id;
     releaseQuietDevices(libraryDb(), () => false);
     expect(row(e, "v1")).toMatchObject({ state: "queued", attempts: 0, device: null });
-    expect((await claim(pc.token)).pkg?.job.id).toBe(id);
-    expect(await json(post(pc.token, `/api/devices/relay/work/${id}/fail`, { error: "Creator Toolset stopped while it ran this step" }))).toEqual({ ok: true });
+    expect((await claim(pc.token)).pkg).toBeNull();
+    expect((await claim(laptop.token)).pkg?.job.id).toBe(id);
+    expect(await json(post(laptop.token, `/api/devices/relay/work/${id}/fail`, { error: "Creator Toolset stopped while it ran this step" }))).toEqual({ ok: true });
     expect(row(e, "v1")).toMatchObject({ state: "queued", attempts: 1, error: "Creator Toolset stopped while it ran this step" });
     settle();
   });

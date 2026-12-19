@@ -13,10 +13,10 @@ import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { WORK_MIN, type WorkBeat } from "../../contracts/work";
 import { coreKinds, placeOf, type StepContext } from "../editor/engine";
-import { atFor, computers, editOf, either, foldersForDevice, foldersOf, jobFiles, lightKey, ONLINE_MS, rankOf, type FileRow } from "../editor/reach";
+import { atFor, computers, editOf, either, foldersForDevice, foldersOf, jobFiles, lightKey, rankOf, winsClaim, type FileRow } from "../editor/reach";
 import { downloadsAllowFor } from "./offline";
 import { readEdit, readStep } from "../editor/store";
-import { claimsFresh, mayClaim, offOf, readBalance, type WorkerSeen } from "../lib/balance";
+import { claimsFresh, offOf, readBalance } from "../lib/balance";
 import { canClaimFor, deviceOf, devicesForActor, isOnline, isSharedDevice } from "../lib/devices";
 import { pluginEditorSteps } from "../lib/plugin";
 import { folderFor } from "../lib/storage";
@@ -239,18 +239,12 @@ export async function fitsWork(d: Device, now = Date.now()): Promise<(job: JobRo
       peers = cached;
     }
     const ranked = peers.map((x) => ({ x, r: rankFor(x, job, rows, memo.folders(actor, x), memo) }));
-    const mine = ranked.find((p) => p.x.id === full.id)?.r ?? 0;
-    const top = Math.max(0, ...ranked.map((p) => p.r));
-    if (!mine || mine < top) return false;
-    const workers: WorkerSeen[] = ranked
-      .filter((p) => p.r === top && p.x.report?.machine)
-      .map(({ x }) => ({ host: x.id, at: x.id === full.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
-    return mayClaim(job.kind, full.id, workers, balance, now, ONLINE_MS);
+    return winsClaim(job, full.id, ranked, balance, now);
   };
 }
 
 /** One of the asker's personal or shared workspace/org computers that can take this step is online (busy or not): the server's loop leaves it to that one. */
-export function computerCanTake(job: JobRow, memo?: PlacementMemo): boolean {
+export function computerCanTake(job: JobRow, memo?: PlacementMemo, except?: string): boolean {
   if (!job.actor) return false;
   const wsIds = memo ? memo.workspaceIds(job.version_id) : stepWorkspaceIds(job.version_id);
   const pool = memo
@@ -261,7 +255,7 @@ export function computerCanTake(job: JobRow, memo?: PlacementMemo): boolean {
       })();
   if (!pool.length) return false;
   const rows = memo ? memo.files(job) : jobFiles(job);
-  return pool.some((x) => rankFor(x, job, rows, memo ? memo.folders(job.actor!, x) : foldersForDevice(job.actor!, x), memo) > 0);
+  return pool.some((x) => x.id !== except && rankFor(x, job, rows, memo ? memo.folders(job.actor!, x) : foldersForDevice(job.actor!, x), memo) > 0);
 }
 
 /**

@@ -60,12 +60,15 @@ export function cachedFree(dir: string, ask: (dir: string) => Promise<{ bavail: 
   return f.gb;
 }
 
-/** This computer's mounted network shares; none off Linux. */
-export function machineDisks(): Disk[] {
-  if (process.platform !== "linux") return [];
+/** An empty scan means the last share was disconnected. An unavailable
+ * scan (including a Mac worker whose app reports the disks) says nothing. */
+export function reportedShares(): Disk[] | undefined {
+  if (process.platform !== "linux") return;
   try {
     return sharesIn(readFileSync("/proc/mounts", "utf8"));
   } catch {
-    return [];
+    return undefined;
   }
 }
+
+export const machineDisks = (): Disk[] => reportedShares() ?? [];

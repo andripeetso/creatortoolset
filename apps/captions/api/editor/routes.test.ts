@@ -1860,7 +1860,7 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     // 6. On Team Server (CT_SERVER=server), POST /api/editor/render-check omits raw server disk path
     const { execFileSync } = await import("node:child_process");
     const { ffmpegCommand } = await import("../ffmpeg-runtime");
-    const { previewFile } = await import("./preview");
+    const { previewFile, previewSigPath, timelineSignature } = await import("./preview");
     const prevServer = process.env.CT_SERVER;
     try {
       const mp4 = previewFile(editorEdit, "s1");
@@ -1873,11 +1873,16 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
         mp4,
       ]);
       process.env.CT_SERVER = "server";
+      const sig = previewSigPath(editorEdit, "s1");
+      writeFileSync(sig, timelineSignature(readDraft(editorEdit, "s1")!.timeline));
       const qcRes = await call("maker", "POST", "/api/editor/render-check", { edit: editorEdit, version: "s1" });
       expect(qcRes.status).toBe(200);
       const qcBody = await json<Record<string, unknown>>(qcRes);
       expect(qcBody.version).toBe("s1");
       expect(qcBody.path).toBeUndefined();
+      writeFileSync(sig, "a previous draft");
+      expect((await call("maker", "POST", "/api/editor/render-check", { edit: editorEdit, version: "s1" })).status).toBe(400);
+      expect((await call("maker", "POST", `/api/editor/${editorEdit}/evaluate`, { version: "s1" })).status).toBe(400);
     } finally {
       if (prevServer === undefined) delete process.env.CT_SERVER;
       else process.env.CT_SERVER = prevServer;

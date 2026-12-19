@@ -1018,4 +1018,6 @@ export const MIGRATIONS: string[] = [
      name TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
    CREATE INDEX piece_folders_library ON piece_folders(library_id);
    ALTER TABLE pieces ADD COLUMN folder_id TEXT REFERENCES piece_folders(id) ON DELETE SET NULL;`,
+  // On retry, another computer may see the same shared file at a working path.
+  `ALTER TABLE edit_jobs ADD COLUMN last_failed_device TEXT;`,
 ];
