@@ -3280,11 +3280,12 @@ editorApp.get("/:id/pack", async (c) => {
   const r = await load(c);
   if (!r) return notFound(c);
   const variant = c.req.query("variant") || undefined;
-  const pack = buildEditPack(r.e.id, variant);
+  const transcript = c.req.query("transcript") || undefined;
+  const pack = buildEditPack(r.e.id, variant, { compareDrafts: !transcript });
   if (!pack) return notFound(c);
   if (serverKind() === "mac") return c.json(pack);
   // a server's disk is not the caller's: the pack's content is the answer, not the paths of its files
-  const content = packContent(pack, r.user, c.req.query("transcript") || undefined);
+  const content = packContent(pack, r.user, transcript);
   return content ? c.json(content) : notFound(c);
 });
 

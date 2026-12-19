@@ -1413,8 +1413,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const guide = guideFor(a, await videoSettings(user.username));
       const turn = jobTurn(auth.get("authorization") ?? undefined);
       const context = isJob(auth) && (!turn || unattended(user.username, turn)) ? undefined : await editContext(a, user, json);
-      // Keep ongoing documentary briefs available across turns independently of the length of the guide.
-      if (turn) noteVideoStart(user.username, turn, guide.staged || (a.passes === undefined && guide.format === "documentary" && !!guide.skill));
+      // A short guide lookup must never clear a production started earlier in the turn.
+      const documentary = a.passes === undefined && guide.format === "documentary" && guide.skill;
+      if (turn && (guide.staged || documentary)) noteVideoStart(user.username, turn);
       return { ...guide, ...(context ? { context } : {}) };
     },
     editor_create: async (a) => {

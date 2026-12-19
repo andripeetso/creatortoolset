@@ -186,7 +186,7 @@ export function appendRejectedNote(editId: string, entry: string): string {
 }
 
 /** Materializes `<editDir>/pack/` with brief, footage (including real local paths), full transcripts, Review notes, progress.md, and rejected.md. */
-export function buildEditPack(editId: string, variant?: string): EditPackResult | null {
+export function buildEditPack(editId: string, variant?: string, { compareDrafts = true } = {}): EditPackResult | null {
   const edit = readEdit(editId);
   if (!edit) return null;
 
@@ -369,7 +369,7 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
       duration_s: durationS,
       ...(edit.targetS > 0 ? { target_s: edit.targetS, difference_s: +(durationS - edit.targetS).toFixed(2) } : {}),
     };
-    const siblings = draftNames(editId).flatMap(version => {
+    const siblings = !compareDrafts ? [] : draftNames(editId).flatMap(version => {
       if (version === activeVariant || edit.marks?.[version]?.trashedAt) return [];
       const draft = readDraft(editId, version);
       return draft?.timeline ? [{ version, usage: shots(db, draft.timeline, editId) }] : [];

@@ -167,6 +167,10 @@ describe("Edit Workspace Pack (load by path)", () => {
     expect(buildEditPack(edit!.id, "v2")?.otherDrafts).toMatchObject({
       versions: ["v1"], reuse: { voice: { screen_s: 2 }, pictures: { screen_s: 2 } },
     });
+    const single = buildEditPack(edit!.id, "v2", { compareDrafts: false })!;
+    expect(single.otherDrafts).toBeUndefined();
+    expect(packContent(single, "alex", "v1_src")).toMatchObject({ versionId: "v1_src", words: [{ text: "Hello" }, { text: "world" }] });
+    expect(packContent(single, "alex", "unknown")).toBeNull();
   });
 
   it("preserves human corrections from earlier filed cuts and attributes a decision to the right version", async () => {

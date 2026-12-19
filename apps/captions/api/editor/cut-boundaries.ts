@@ -17,6 +17,7 @@ export function speechEdges(cuts: VoiceCut[]) {
   const ordered = [...cuts].sort((a, b) => a.at - b.at);
   const risks: { src: string; line?: string; edge: "in" | "out"; at: number; word: string; source_s: number; reason: "trim" | "fade"; affected_source_s: number; word_range_s: number[] }[] = [];
   const unverified = [];
+  const lastEnd = cuts.reduce((end, cut) => Math.max(end, cut.at + cut.duration), -Infinity);
   let ending;
   for (const [i, cut] of ordered.entries()) {
     const { at, src, from, span, duration, words, line } = cut;
@@ -36,7 +37,7 @@ export function speechEdges(cuts: VoiceCut[]) {
       });
     };
     const first = visible[0]!, last = visible.at(-1)!;
-    if (i === ordered.length - 1) {
+    if (at + duration === lastEnd) {
       const next = words?.find(w => w.s >= end);
       ending = {
         at: round(at + duration), last_words: visible.slice(-5).map(w => w.w).join(" "),
@@ -52,7 +53,7 @@ export function speechEdges(cuts: VoiceCut[]) {
 export function timelineEdges(tl: Timeline, spoken: Record<string, TimedWord[]>) {
   const voice = tl.tracks.A1;
   if (!voice || voice.mute || voice.hidden) return speechEdges([]);
-  const words = Object.fromEntries(Object.entries(spoken).map(([src, list]) => [src, list.map(sourceWord)]));
+  const words = Object.fromEntries(Object.entries(spoken).map(([src, list]) => [src, list.map(sourceWord).filter(w => w !== undefined)]));
   return speechEdges(voice.items.filter(i => i.enabled !== false && i.len > 0).map(i => {
     const source = tl.sources[i.src];
     const span = (frames: number) => sourceSpan(frames / tl.fps, i.speed, i.ramp);

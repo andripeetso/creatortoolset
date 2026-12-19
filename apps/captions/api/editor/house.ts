@@ -13,14 +13,13 @@ export const LARGE_EDIT_GUIDE = `Use the parts that fit the job. Keep the suppli
 - For narration pauses, check what becomes visible and whether there is time to read it (read_s). Inspect cut_checks where a framing reset may look like a stutter. Keep framing steady while people read. In screen recordings, remove retries and detours only if the steps stay accurate.
 - For a camera move spanning cuts, check that it reads as one continuous move. Check sound around risky joins, pauses and the ending for accidental drops to silence or competing embedded music. Preserve deliberate silence. For visible events compare the audio onset to the action.
 - Keep visual look boards separate from video graphics. Check native pixel dimensions before enlargement. For motion, inspect the actual entrance and transition (for example with anim_build or a custom render).
+- For distinct versions, compare voice and picture reuse with editor_delivery or editor_coverage. Flag lines without alternate takes and check recurring corrections across requested copies.
 - Check the delivery file with render_check or equivalent measurements. Compare suspected repeats and preserve purposeful callbacks. Verify changes in context. Distinguish what you actually saw and heard from sampled frames, transcripts and meter readings. Report remaining gaps and unverified sections.`;
-
-export const CUT_REVIEW = "For distinct versions, map each line to usable original takes. Compare the entire voice and picture tracks with earlier versions in editor_delivery or editor_coverage (voice, previous). Report any shortfalls or exceptions by line. Check the exported sound across every changed join and through the final word. Compare caption and label bounds throughout each transition, including the first and last frames. Follow a recurring correction through every occurrence and every requested copy. Report exactly which versions, comments and intervals you checked. Samples and transcripts alone cannot establish full playback.";
 
 const TECHNICAL_REVIEW = "Check the requested result for unintended gaps, flash frames, cropping and audio problems. Preserve intentional choices.";
 
 /** Creative guidance comes exclusively from the account's editable skill. */
 export function directorChecklistFor(format?: EditFormat, settings: VideoSettings = {}): string {
   const check = format && configuredVideoSkill(format, settings)?.check;
-  return check ? `${TECHNICAL_REVIEW} Where relevant to the brief, consider the creator's review guidance. ${check} ${CUT_REVIEW}` : TECHNICAL_REVIEW;
+  return check ? `${TECHNICAL_REVIEW} Where relevant to the brief, consider the creator's review guidance. ${check}` : TECHNICAL_REVIEW;
 }

@@ -59,9 +59,18 @@ function evidenceFor(m: Moment, start: number, end: number, offset: number, time
 export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
   const items: Usage[] = [];
   const read = d.prepare(`SELECT s.data,r.offset FROM source_ranges r JOIN documentary_sources s USING(library_id,origin) WHERE r.version=?`);
-  const chosen = d.prepare(
-    `SELECT beat,data FROM film_moments WHERE json_extract(data,'$.edit')=? AND json_extract(data,'$.version')=? AND json_extract(data,'$.decision')='selected' ORDER BY json_extract(data,'$.start'), beat`,
-  );
+  // The JSON predicates scan the moment history. Read it once per timeline, not once per clip.
+  const chosen = new Map<string, { beat: string; moment: Moment }[]>();
+  const rows = d.prepare(
+    `SELECT beat,data FROM film_moments WHERE json_extract(data,'$.edit')=? AND json_extract(data,'$.decision')='selected' ORDER BY json_extract(data,'$.start'), beat`,
+  ).all(edit);
+  for (const row of rows) {
+    const moment = JSON.parse(String(row.data)) as Moment;
+    if (!moment.version) continue;
+    const list = chosen.get(moment.version) ?? [];
+    list.push({ beat: String(row.beat), moment });
+    chosen.set(moment.version, list);
+  }
   const above: { start: number; end: number }[] = [];
   for (const track of [...trackIdsOf(tl.tracks, "V").reverse(), ...trackIdsOf(tl.tracks, "A")]) {
     const layer = tl.tracks[track];
@@ -85,7 +94,7 @@ export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
         const version = s.versionId || part.src;
         const source = read.get(version);
         const origin: Origin | undefined = source ? JSON.parse(String(source.data)) : undefined;
-        const choices = chosen.all(edit, version).map((row) => ({ beat: String(row.beat), moment: JSON.parse(String(row.data)) as Moment }));
+        const choices = chosen.get(version) ?? [];
         for (const [a, b] of visible) {
           const span = (n: number) => (i.freeze || isStillSource(s) ? 0 : sourceSpan((n - i.rec) / tl.fps, i.speed, i.ramp));
           const start = part.in / (s.fps || tl.fps) + span(a);

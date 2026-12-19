@@ -14,6 +14,7 @@ it("detects a word clipped at the rendered frame and a fade over a complete word
   ]);
   expect(timelineEdges(tl, { a: [{ ...word, e: 444.49 }] }).risks[0]?.reason).toBe("fade");
   expect(timelineEdges(tl, {}).unverified).toHaveLength(1);
+  expect(timelineEdges(tl, { a: [{ ...word, w: "" }] }).unverified).toHaveLength(1);
   tl.tracks.A1.mute = true;
   expect(timelineEdges(tl, {}).cuts).toBe(0);
 });
@@ -27,6 +28,14 @@ it("shows the source word after a short ending even if the cut falls between wor
 it("does not flag a continuous recording split for a picture change", () => {
   const clip = { src: "a", at: 0, from: 0, span: 1, duration: 1, words: [{ w: "light", s: 0.8, e: 1.1 }] };
   expect(speechEdges([clip, { ...clip, at: 1, from: 1 }]).risks).toEqual([]);
+});
+
+it("uses the last audible clip end even when another clip starts later", () => {
+  const long = { src: "a", at: 0, from: 0, span: 10, duration: 10 };
+  const short = { src: "b", at: 6, from: 0, span: 1, duration: 1, words: [{ w: "then", s: 0, e: 1 }] };
+  expect(speechEdges([short, { ...long, words: [{ w: "end", s: 9, e: 10 }] }]).ending)
+    .toMatchObject({ at: 10, last_words: "end" });
+  expect(speechEdges([long, short]).ending).toBeUndefined();
 });
 
 it("catches the first six frames of a cue even though a later sample is clear", () => {

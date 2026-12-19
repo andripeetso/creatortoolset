@@ -1127,11 +1127,7 @@ export function presentEditPlan(username: string, turn: string, args: Record<str
   if (m?.status !== "thinking" || !run || run.signal.aborted || unattended(username, turn)) return false;
   Object.assign(m, editProposal(args));
   const list = chatWithTurn(username, turn)?.messages;
-  if (list) {
-    const before = list.slice(0, list.indexOf(m));
-    const first = productionIndex(before);
-    if (first < 0 || before[first]?.production === false || m.production === false) m.production = true;
-  }
+  if (list) markProduction(list, m);
   run.abort(PLAN_PRESENTED);
   return true;
 }
@@ -2840,17 +2836,20 @@ export const pageOfTurn = (turn: string | null): AssistantContext | undefined =>
 const pastedFor = new Map<string, { ask: string; texts: string[] }>();
 
 /** Attach the brief to the chat, not to a CLI session or a temporary execution slot. */
-export function noteVideoStart(username: string, turn: string, staged: boolean) {
+export function noteVideoStart(username: string, turn: string) {
   const chat = chatWithTurn(username, turn);
   const m = messageOf(username, turn);
   if (!chat || m?.status !== "thinking" || !runsOf(username).has(turn)) return;
   const prior = chat.messages[chat.messages.indexOf(m) - 1];
   if (prior?.role !== "user" || prior.internal || prior.resumeOf || prior.woke || statusQuestion(prior)) return;
-  const before = chat.messages.slice(0, chat.messages.indexOf(m));
+  markProduction(chat.messages, m);
+}
+
+// A guide or plan can start a production. Reopening one keeps the active script and approvals.
+function markProduction(list: AssistantMessage[], m: AssistantMessage) {
+  const before = list.slice(0, list.indexOf(m));
   const first = productionIndex(before);
-  // Asking for the guide again while revising a film must not reset its script or approvals.
-  if (m.production !== undefined) m.production = staged;
-  else if (staged && (first < 0 || before[first]?.production === false)) m.production = true;
+  if (first < 0 || before[first]?.production === false || m.production === false) m.production = true;
 }
 
 function productionIndex(list: AssistantMessage[]) {

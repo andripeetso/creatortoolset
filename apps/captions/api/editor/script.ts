@@ -339,7 +339,7 @@ export function deliveryCues(sentences: Sentence[], policy: Pick<EditPolicy, "lo
   for (const src of srcs) {
     const g = policy.lookawayCover ? readGaze(src) : undefined;
     if (!g || !g.fps || !g.samples.length) continue;
-    const spans = gazeStretches(g, policy).map(([a, b]): [number, number] => [a / g.fps, b / g.fps]);
+    const spans = gazeStretches(g, policy, { treatMissingAsAway: false }).map(([a, b]): [number, number] => [a / g.fps, b / g.fps]);
     if (!spans.length) continue;
     const totalS = (g.samples.length * g.step) / g.fps;
     const awayS = spans.reduce((sum, [a, b]) => sum + Math.max(0, b - a), 0);

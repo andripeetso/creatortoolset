@@ -459,7 +459,7 @@ async function analyzeWork({ edit, signal }: StepContext, { planned, notes, read
   await saveStep(edit.id, "analysis", analysis);
   if (edit.mode === "agent") {
     const { buildEditPack } = await import("./pack");
-    buildEditPack(edit.id);
+    buildEditPack(edit.id, undefined, { compareDrafts: false });
   }
 }
 

@@ -63,13 +63,14 @@ export function baseline(samples: GazeSample[]): [number, number, number] | null
 const isStraight = (b: [number, number, number]): boolean =>
   Math.abs(b[0]) < ABS_YAW && Math.abs(b[1]) < ABS_PITCH && Math.abs(b[2] - STRAIGHT[2]) < IRIS;
 
+type GazeOptions = { treatMissingAsAway?: boolean };
+
 /**
  * Whether a sample looks away from the pose. Tilt counts either way: which way a face finder signs it varies.
- * Missing-face samples (`null`) are only treated as looking away when `opts.treatMissingAsAway !== false` (i.e., on a
- * verified talking-head take).
+ * Missing faces can prompt B-roll cover. Delivery cues require a measured pose.
  * shortcut: the retired engine counted only a head going down (reading); count one direction once the Mac's sign is checked on a real shoot.
  */
-export const away = (s: GazeSample, base: [number, number, number], opts?: { treatMissingAsAway?: boolean }): boolean => {
+export const away = (s: GazeSample, base: [number, number, number], opts?: GazeOptions): boolean => {
   if (!s) return opts?.treatMissingAsAway !== false;
   return Math.abs(s[0] - base[0]) >= YAW || Math.abs(s[1] - base[1]) >= PITCH || Math.abs(s[2] - base[2]) >= IRIS;
 };
@@ -83,7 +84,7 @@ export const away = (s: GazeSample, base: [number, number, number], opts?: { tre
  * When a talking-head take's own median is clearly turned or pitched away from the lens (e.g. reading off a phone for
  * most or all of the take), compares against Vision's straight-ahead `[0, 0, 0.5]`.
  */
-export function stretches(g: Gaze, policy?: Pick<EditPolicy, "lookawayCover">): [number, number][] {
+export function stretches(g: Gaze, policy?: Pick<EditPolicy, "lookawayCover">, opts?: GazeOptions): [number, number][] {
   if (policy?.lookawayCover === false) return [];
   if (!g.samples.length) return [];
   if (facePresenceRatio(g.samples) < MIN_FACE_PRESENCE) return [];
@@ -96,7 +97,7 @@ export function stretches(g: Gaze, policy?: Pick<EditPolicy, "lookawayCover">): 
     if (run >= 0 && k - run >= MIN_SAMPLES) out.push([run * g.step, (k - 1) * g.step + 1]);
     run = -1;
   };
-  g.samples.forEach((s, k) => (away(s, base) ? run < 0 && (run = k) : close(k)));
+  g.samples.forEach((s, k) => (away(s, base, opts) ? run < 0 && (run = k) : close(k)));
   close(g.samples.length);
   return out;
 }

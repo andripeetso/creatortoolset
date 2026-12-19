@@ -13,11 +13,14 @@ describe("Director guidance", () => {
     const custom = directorChecklistFor(format, { [format]: { check: "Keep the slow reveal." } });
     expect(custom).toContain("Keep the slow reveal.");
     expect(custom).not.toContain(VIDEO_SKILLS[format].check);
+    expect(custom).not.toContain("editor_delivery");
+    expect(directorChecklistFor(format)).not.toContain("editor_delivery");
   });
 
   it("LARGE_EDIT_GUIDE distinguishes static look boards from real motion and guards source resolution without forcing Reels dogma", () => {
     expect(LARGE_EDIT_GUIDE).toContain("visual look boards separate from video graphics");
     expect(LARGE_EDIT_GUIDE).toContain("anim_build");
+    expect(LARGE_EDIT_GUIDE).toContain("editor_delivery");
     expect(LARGE_EDIT_GUIDE).toContain("native pixel dimensions");
     expect(LARGE_EDIT_GUIDE).not.toContain("open with the face on camera in the first 1.5 s");
   });

@@ -47,6 +47,17 @@ describe("Independent L2 Skeptical Evaluator", () => {
     ).toBe("budget");
   });
 
+  it("distinguishes incomplete replies from approval and never invents scores", () => {
+    const scores = { brief: 9, originality: 8, craft: 8, pacing: 8, audio: 9 };
+    const verdict = (fields: object) => parseEvaluatorVerdict(JSON.stringify({ pass: true, ...fields }));
+    expect(parseEvaluatorVerdict("truncated").pass).toBeNull();
+    expect(verdict({})).toMatchObject({ pass: null, scores: {} });
+    expect(verdict({ scores: { brief: 9 }, findings: [] })).toMatchObject({ pass: null, scores: { brief: 9 } });
+    expect(verdict({ scores, findings: "fine" }).pass).toBeNull();
+    expect(verdict({ scores, findings: [{ severity: "blocker", why: "Requested title missing" }] }).pass).toBeNull();
+    expect(verdict({ scores: { ...scores, audio: null }, findings: [] }).pass).toBeNull();
+  });
+
   it("respects the verdict and blockers while keeping scores advisory", () => {
     const withBlocker = parseEvaluatorVerdict(
       JSON.stringify({

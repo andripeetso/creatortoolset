@@ -327,6 +327,8 @@ describe("a restart of the server while the Mac writes a reply", () => {
     expect(Object.values(music.files!)).not.toContain("Original script");
     for (const text of ["Opening notes", "Approve sample", "Opening night", "theatre", "lobby.csv"]) expect(music.user).not.toContain(text);
     await call(music, "editor_guide", { brief: "Documentary about music" }, restarted);
+    const short = await call(music, "editor_guide", { brief: "Music tutorial", format: "screen_demo", passes: false }, restarted);
+    expect(JSON.parse(short).staged).toBe(false);
     await after.relay(music.id, "done", { text: "Read." });
     await after.sendTo(film, "Continue with the music");
     const next = await after.claim();

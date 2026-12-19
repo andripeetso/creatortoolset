@@ -28,7 +28,7 @@ export async function editContext(a: Args, user: ToolContext["user"], json: Tool
   const workspace = id ? await explicitWorkspaceId(user, id) : await currentWorkspaceId(user);
   if ((id && !workspace) || (project && workspace !== project)) throw new ToolError("Choose an accessible workspace that contains the edit.");
   const { skills, own } = await dockSkillContext(user.username, workspace);
-  const requested = a.skills ?? [];
+  const requested = a.skills === undefined ? [] : a.skills;
   if (!Array.isArray(requested) || requested.some(k => typeof k !== "string" || !k.trim()))
     throw new ToolError("Give skills as a list of enabled names or ids.");
   const selected = new Set<string>();
@@ -37,11 +37,15 @@ export async function editContext(a: Args, user: ToolContext["user"], json: Tool
     if (matches.length !== 1) throw new ToolError("Choose an enabled skill by id. Omit skills to refresh the list for this workspace.");
     selected.add(matches[0]!.id);
   }
-  const brief = String(a.brief).toLowerCase();
+  // Match literal names (including punctuation) without opening "Ad" for "road".
+  const mentioned = (name: string) => {
+    const literal = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${literal}(?![\\p{L}\\p{M}\\p{N}_])`, "iu").test(String(a.brief));
+  };
   const references = skills.map(s => ({
     id: s.id, name: s.name, when: s.when, revision: s.updatedAt,
     scope: own.some(o => o.id === s.id) ? "personal" : "workspace",
-    ...(selected.has(s.id) || brief.includes(s.name.toLowerCase()) ? { text: s.body } : {}),
+    ...(selected.has(s.id) || (a.skills === undefined && mentioned(s.name)) ? { text: s.body } : {}),
   }));
   const list = async () => (await json<Args[]>("/api/review")).map(r => ({
       id: r.id, name: r.name, updated: r.updatedAt, latest_comments: r.comments,

@@ -298,6 +298,20 @@ describe("where a skill reaches", () => {
     await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: null });
   });
 
+  it("opens whole skill names in the brief only when no explicit list was given", async () => {
+    await clear();
+    const ad = await add({ ...HOOKS, name: "Ad", body: "X".repeat(20_000) });
+    const other = await add({ ...HOOKS, name: "C++", body: "Keep the code legible." });
+    const read = async (brief: string, skills?: string[]) =>
+      JSON.parse((await tool(fullKey, "editor_guide", { brief, skills })).text).context.references;
+    expect(await read("Cut this road trip into a reel.")).not.toContainEqual(expect.objectContaining({ text: ad.body }));
+    expect(await read("Adiós.")).not.toContainEqual(expect.objectContaining({ text: ad.body }));
+    expect(await read("Use AD.")).toContainEqual(expect.objectContaining({ text: ad.body }));
+    expect(await read("Use Ad.", [])).not.toContainEqual(expect.objectContaining({ text: ad.body }));
+    expect(await read("Use C++.", [ad.id])).not.toContainEqual(expect.objectContaining({ text: other.body }));
+    expect(await read("Use C++.")).toContainEqual(expect.objectContaining({ text: other.body }));
+  });
+
   it("loads current references on another computer and isolates disabled, foreign and out-of-workspace skills", async () => {
     await clear();
     const a = await workshop("Tiny Stories");

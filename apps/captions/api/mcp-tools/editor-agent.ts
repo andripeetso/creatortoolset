@@ -1066,7 +1066,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_evaluate",
       description:
-        "Optional independent review of a filed version or local render using the brief, previous rejections, sampled frames and technical checks. Returns findings, advisory scores and status (pass, continue, stall or budget).",
+        "Optional independent review of a filed or local render against the brief, prior rejections, sampled frames and technical checks. Scores are advisory. Status is pass, continue, stall, budget or incomplete (pass=null, no round).",
       inputSchema: {
         type: "object",
         properties: {

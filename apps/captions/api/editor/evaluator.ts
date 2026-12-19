@@ -11,7 +11,7 @@ import { readEdit } from "./store";
  * Independent L2 Skeptical Evaluator for rendered videos:
  * runs in a fresh, isolated context (never sharing the builder's chat history) against the edit's brief,
  * past rejected approaches (`pack/rejected.md`), deterministic QC (`runRenderCheck`), and high-res frames.
- * Produces structured EXPECTED vs SAW findings and enforces 3 honest loop exits: pass, budget, or stall.
+ * Only completed reviews count toward the round budget and stall detection.
  */
 
 export const EVAL_AREAS = ["brief", "originality", "craft", "pacing", "audio"] as const;
@@ -26,8 +26,8 @@ export interface EvaluatorFinding {
 }
 
 export interface EvaluatorVerdict {
-  pass: boolean;
-  scores: Record<EvalArea, number>;
+  pass: boolean | null;
+  scores: Partial<Record<EvalArea, number>>;
   findings: EvaluatorFinding[];
   summary: string;
 }
@@ -97,33 +97,37 @@ export function buildEvaluatorPrompt(input: {
 }
 
 export function parseEvaluatorVerdict(raw: string): EvaluatorVerdict {
-  const o = parseJsonObject(raw);
-  const rawScores = (o.scores && typeof o.scores === "object" ? o.scores : {}) as Record<string, unknown>;
-  const scores = {} as Record<EvalArea, number>;
-  for (const area of EVAL_AREAS) {
-    const n = Number(rawScores[area]);
-    scores[area] = Number.isFinite(n) ? Math.max(1, Math.min(10, Math.round(n * 10) / 10)) : 5;
+  let o: Record<string, unknown>;
+  try {
+    o = parseJsonObject(raw);
+  } catch {
+    return { pass: null, scores: {}, findings: [], summary: "Could not read the evaluator’s reply." };
   }
-  const rawFindings = Array.isArray(o.findings) ? o.findings : [];
-  const findings: EvaluatorFinding[] = rawFindings
-    .filter((f): f is Record<string, unknown> => !!f && typeof f === "object" && !Array.isArray(f))
-    .map((f) => {
-      const areaRaw = String(f.area ?? "craft").toLowerCase();
-      const area: EvalArea = (EVAL_AREAS as readonly string[]).includes(areaRaw) ? (areaRaw as EvalArea) : "craft";
-      const severity: "blocker" | "minor" = String(f.severity ?? "blocker").toLowerCase() === "minor" ? "minor" : "blocker";
-      const atS = typeof f.atS === "number" && Number.isFinite(f.atS) && f.atS >= 0 ? Math.round(f.atS * 100) / 100 : undefined;
-      return {
-        ...(atS !== undefined ? { atS } : {}),
-        area,
-        severity,
-        expected: String(f.expected ?? "").trim().slice(0, 300),
-        saw: String(f.saw ?? "").trim().slice(0, 300),
-      };
-    })
-    .filter((f) => f.expected || f.saw);
+  const rawScores = o.scores as Record<string, unknown> | undefined;
+  const scores: EvaluatorVerdict["scores"] = {};
+  for (const area of EVAL_AREAS) {
+    const n = rawScores?.[area];
+    if (typeof n === "number" && n >= 1 && n <= 10) scores[area] = Math.round(n * 10) / 10;
+  }
 
-  const hasBlocker = findings.some((f) => f.severity === "blocker");
-  const pass = o.pass === true && !hasBlocker;
+  const findings: EvaluatorFinding[] = [];
+  const rawFindings = Array.isArray(o.findings) ? o.findings : [];
+  for (const f of rawFindings) {
+    const area = EVAL_AREAS.find(a => a === f?.area);
+    if (!area || (f.severity !== "blocker" && f.severity !== "minor")) continue;
+    if (typeof f.expected !== "string" || !f.expected.trim() || typeof f.saw !== "string" || !f.saw.trim()) continue;
+    if (f.atS != null && (!Number.isFinite(f.atS) || f.atS < 0)) continue;
+    findings.push({
+      ...(f.atS != null ? { atS: Math.round(f.atS * 100) / 100 } : {}),
+      area, severity: f.severity, expected: f.expected.trim().slice(0, 300), saw: f.saw.trim().slice(0, 300),
+    });
+  }
+
+  // Missing evidence is neither approval nor a reason to change the cut.
+  const hasBlocker = findings.some(f => f.severity === "blocker");
+  const complete = Object.keys(scores).length === EVAL_AREAS.length && Array.isArray(o.findings) && findings.length === rawFindings.length;
+  const pass = hasBlocker ? false : complete && typeof o.pass === "boolean" ? o.pass : null;
+  if (pass === null) return { pass, scores, findings, summary: "The evaluator returned an incomplete verdict, scores or findings." };
   const summary = typeof o.summary === "string" && o.summary.trim()
     ? o.summary.trim().slice(0, 400)
     : pass
@@ -132,7 +136,8 @@ export function parseEvaluatorVerdict(raw: string): EvaluatorVerdict {
   return { pass, scores, findings, summary };
 }
 
-function recordEvalHistory(editId: string, verdict: EvaluatorVerdict): Array<{ pass: boolean; blockerCount: number }> {
+function recordEvalHistory(editId: string, verdict: EvaluatorVerdict) {
+  if (verdict.pass === null) return;
   const dir = packDirOf(editId);
   mkdirSync(dir, { recursive: true });
   const histFile = path.join(dir, "eval-history.json");
@@ -166,10 +171,10 @@ export async function evaluateRender(opts: {
   maxFrames?: number;
   maxRounds?: number;
   signal?: AbortSignal;
-}): Promise<{ verdict: EvaluatorVerdict; qc: LocalRenderCheckResult; exit: LoopExit; round: number }> {
+}): Promise<{ verdict: EvaluatorVerdict; qc: LocalRenderCheckResult; exit: LoopExit | "incomplete"; round?: number }> {
   const edit = readEdit(opts.editId);
   if (!edit) throw new Error(`Edit not found: ${opts.editId}`);
-  buildEditPack(opts.editId);
+  buildEditPack(opts.editId, undefined, { compareDrafts: false });
 
   const probed = await probe(opts.videoPath);
   const dur = probed.duration || 1;
@@ -209,9 +214,11 @@ export async function evaluateRender(opts: {
       verdict.findings.unshift({ area: "craft", severity: "blocker", expected: "Clean deterministic Video/Audio QC", saw: iss });
     }
     verdict.pass = false;
+    verdict.summary = qc.issues[0] || "Technical checks failed.";
   }
 
   const history = recordEvalHistory(opts.editId, verdict);
+  if (!history) return { verdict, qc, exit: "incomplete" };
   const exit = detectLoopExit(history, opts.maxRounds ?? 5);
   return { verdict, qc, exit, round: history.length };
 }

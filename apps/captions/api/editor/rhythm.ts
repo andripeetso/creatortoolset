@@ -88,8 +88,12 @@ const isHiddenOrOff = (tl: Timeline, track: string, i: Item): boolean =>
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /** Earlier transcripts used display names for the same source timestamps. */
-export function sourceWord(raw: TimedWord & { text?: string; start?: number; end?: number }): TimedWord {
-  return { w: raw.w ?? raw.text ?? "", s: raw.s ?? raw.start ?? NaN, e: raw.e ?? raw.end ?? NaN };
+export function sourceWord(raw: (Partial<TimedWord> & { text?: string; start?: number; end?: number }) | null): TimedWord | undefined {
+  if (!raw) return;
+  const w = (typeof raw.w === "string" ? raw.w : typeof raw.text === "string" ? raw.text : "").trim();
+  const s = typeof raw.s === "number" ? raw.s : raw.start;
+  const e = typeof raw.e === "number" ? raw.e : raw.end;
+  if (w && s !== undefined && e !== undefined && Number.isFinite(s) && Number.isFinite(e) && e > s) return { w, s, e };
 }
 
 /** Maps A1 spoken word transcripts onto timeline seconds, respecting clip trim, speed, and mute/disabled state. */
@@ -108,12 +112,11 @@ export function timelineWords(tl: Timeline, spoken: Record<string, TimedWord[]>)
     const recS = a.rec / tl.fps;
     const endS = (a.rec + a.len) / tl.fps;
     for (const raw of list) {
-      const { w: label, s: ws, e: we } = sourceWord(raw);
-      if (!Number.isFinite(ws) || !Number.isFinite(we) || we <= s0 || ws >= s1) continue;
-      const at = Math.max(recS, recS + (ws - s0) / spd);
-      const end = Math.min(endS, recS + (we - s0) / spd);
-      const text = label.trim();
-      if (text && end > at) out.push({ w: text, at, end });
+      const word = sourceWord(raw);
+      if (!word || word.e <= s0 || word.s >= s1) continue;
+      const at = Math.max(recS, recS + (word.s - s0) / spd);
+      const end = Math.min(endS, recS + (word.e - s0) / spd);
+      if (end > at) out.push({ w: word.w, at, end });
     }
   }
   return out.sort((a, b) => a.at - b.at || a.end - b.end);

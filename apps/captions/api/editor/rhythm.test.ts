@@ -62,6 +62,14 @@ function sampleSpoken(): TimedWord[] {
 }
 
 describe("speech-synced rhythm engine (rhythm.ts)", () => {
+  it("skips malformed transcript entries and reads valid legacy fields", () => {
+    const vo_1 = [
+      null, { w: 123, s: 0, e: 0.2 }, { w: "bad", s: "0", e: 1 },
+      { w: 123, text: "legacy", start: 1, end: 1.5 },
+    ] as unknown as TimedWord[];
+    expect(timelineWords(voiceOnlyTimeline(), { vo_1 })).toEqual([{ w: "legacy", at: 1, end: 1.5 }]);
+  });
+
   it("timelineWords maps trimmed, sped-up, and split A1 items onto timeline seconds", () => {
     const tl = voiceOnlyTimeline(300, 30);
     // Clip 1: source 1s..4s at 1.5x speed -> 2s on timeline (0..60f)

@@ -346,6 +346,11 @@ describe("AI Editor script: the step", () => {
     expect(cues[2]).toBeUndefined();
     expect(cues[3]).toBe("blurry");
 
+    // A lost face detection is not evidence of a head turn, even on a talking-head clip.
+    const samples = Array.from({ length: 16 }, (_, i) => i < 6 ? null : [0, 0, 0.5]);
+    writeFileSync(gf, JSON.stringify({ fps: 20, step: 5, samples }));
+    expect(deliveryCues([{ ...sents[0]!, s: 0, e: 1.3 }], { lookawayCover: true })).toEqual({ sourceCues: {}, cues: {} });
+
     const prompt = scriptPrompt({
       sentences: sents,
       titles: { ver_phone: "Phone read", ver_cam: "Camera take" },
