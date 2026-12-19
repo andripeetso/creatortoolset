@@ -13,7 +13,7 @@ import { checkpointFirstVideo } from "@/lib/local-recovery";
 import { flushPendingSave } from "@/lib/persist";
 import { useWorkspace } from "@/lib/workspace";
 import { createDocument, createProject, createSession } from "@/lib/workshop";
-import { useSetup } from "@/lib/setup";
+import { setupFinished, useSetup } from "@/lib/setup";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { ImportCancelledError } from "@/pages/library/Import";
@@ -41,7 +41,7 @@ type Choice = "sample" | "caption" | "cut" | "write" | "ideas" | "connect" | "ag
 const link = "rounded px-2 py-1.5 text-sm font-medium text-muted-foreground hover:bg-muted hover:text-foreground";
 const key = (file: File) => file.name + "/" + file.size + "/" + file.lastModified;
 
-export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; onDismiss: () => void }) {
+export function FirstVideo({ me, onDismiss }: { me: Me; onDismiss: (remember: boolean) => void }) {
   const navigate = useNavigate();
   const location = useLocation();
   const { look: style, script } = (location.state as { look?: CaptionStyle; script?: string } | null) ?? {};
@@ -59,8 +59,10 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
   const drag = useRef(0);
   const captions = canChange(me, "captions");
   const cut = canChange(me, "editor") && canChange(me, "media");
+  const video = captions || cut;
+  const sources = canChange(me, "media") || canChange(me, "instagram");
   const framing = shape ?? (files[0] && sizes[key(files[0])]);
-  const done = useSetup((s) => s.view?.done);
+  const done = useSetup((s) => s.view && setupFinished(s.view));
   // The first render may show a cached revision from before the last window closed.
   // Share the initial refresh with SetupDialog, then compare that revision at import.
   const opened = useRef<Promise<SetupView | null> | null>(null);
@@ -70,25 +72,13 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
     opened.current = useSetup.getState().load();
     return () => { run.current++; };
   }, []);
-  const leave = async () => {
-    const close = () => {
-      onDismiss();
-      navigate("/", { replace: true });
-    };
-    const ticket = ++run.current;
-    if (working || done) return close();
-    setBusy("Saving…");
-    try {
-      const write = await firstWriter();
-      if (ticket === run.current && await write({ kind: "start" }) && ticket === run.current) close();
-    } catch {
-      if (ticket !== run.current) return;
-      setBusy("");
-      setError("Your choice wasn’t saved. Try again.");
-    }
+  const leave = () => {
+    run.current++;
+    onDismiss(!working && !done);
+    navigate("/", { replace: true });
   };
   const choose = async (choice: Choice, selected = files) => {
-    if (!ready || working) return;
+    if (working) return;
     const ticket = ++run.current;
     const id = attempt.current ??= newAttempt();
     let workspace = useWorkspace.getState().currentProjectId;
@@ -175,15 +165,15 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
     next.splice(j, 0, ...next.splice(i, 1));
     setFiles(next);
   }
-  return <Dialog open onOpenChange={(open) => !open && void leave()}>
+  return <Dialog open onOpenChange={(open) => !open && leave()}>
     <DialogContent onInteractOutside={(e) => e.preventDefault()} className="max-h-[92dvh] gap-5 overflow-y-auto rounded-2xl p-6 sm:max-w-[620px] sm:p-8">
       <div>
-        <DialogTitle className="text-2xl font-semibold tracking-tight">{files.length ? "Arrange your clips" : done || style ? "Make a video" : "Make your first video"}</DialogTitle>
+        <DialogTitle className="text-2xl font-semibold tracking-tight">{files.length ? "Arrange your clips" : !video ? "Choose where to start" : done || style ? "Make a video" : "Make your first video"}</DialogTitle>
         <DialogDescription className="mt-2">{files.length ? "Drag clips or use the arrows to change their order." :
-          captions && cut ? "Drop one clip to add captions, or several to make a cut." : captions ? "Drop a clip to add captions." : cut ? "Choose your clips to start an edit." : "Choose where to start."}</DialogDescription>
+          captions && cut ? "Drop one clip to add captions, or several to make a cut." : captions ? "Drop a clip to add captions." : cut ? "Choose your clips to start an edit." : "You can explore your tools on Home."}</DialogDescription>
       </div>
       {resume && !working ? <Button onClick={() => navigate(firstDestination(resume), { replace: true })}>Open existing work</Button> :
-      <fieldset disabled={!ready || working} className="grid min-w-0 gap-4">
+      <fieldset disabled={working} className="grid min-w-0 gap-4">
         {script && <details className="rounded-lg bg-muted p-3 text-sm"><summary>Script for this video</summary>
           <p className="mt-2 whitespace-pre-wrap">{script}</p></details>}
         <input ref={picker} hidden type="file" aria-label="Video files" accept="video/*,.mov,.mp4,.m4v,.mkv,.webm" multiple={cut}
@@ -207,11 +197,12 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
           <div className="flex gap-2"><Button variant="outline" onClick={() => picker.current?.click()}><Plus /> Add clips</Button>
             <Button className="flex-1" disabled={!framing} onClick={() => void choose("cut")}>Open in Editor</Button></div>
         </> : <>
-          {(captions || cut) && <div onDragOver={(e) => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
+          {video && <div onDragOver={(e) => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
             onDrop={(e) => { e.preventDefault(); setDragging(false); select([...e.dataTransfer.files]); }}
             className={"flex flex-col items-center gap-4 rounded-xl border-2 border-dashed py-9 " + (dragging ? "border-primary bg-accent" : "border-border bg-muted/40")}>
             <Film size={38} strokeWidth={1.35} className="text-muted-foreground" />
             <Button size="lg" onClick={() => picker.current?.click()}>Choose videos</Button>
+            {captions && !manual && <p className="px-4 text-center text-xs text-muted-foreground">Automatic captions on your own video may need a one-time download of about 300 MB.</p>}
             {cut && captions && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={manual} onChange={(e) => setManual(e.target.checked)} /> Edit without captions</label>}
           </div>}
           {captions && <button className="flex items-center gap-4 rounded-xl border p-2.5 text-left hover:bg-muted" onClick={() => void choose("sample")}>
@@ -219,17 +210,19 @@ export function FirstVideo({ me, ready, onDismiss }: { me: Me; ready: boolean; o
             <span className="flex-1 text-sm font-medium">Try a sample<span className="mt-1 block text-xs font-normal text-muted-foreground">Dawn · 12 seconds · Edit the captions right away</span></span>
             <Play className="mr-3 size-4" />
           </button>}
-          <div className="flex flex-wrap justify-between">
-            <button className={link} aria-expanded={other} onClick={() => setOther(!other)}>Start another way <ChevronDown className="inline size-4" /></button>
-            <button className={link} onClick={() => void leave()}>Explore Home</button>
-          </div>
-          {(other || (!captions && !cut)) && <div className="grid gap-2 sm:grid-cols-2">
-            {cut && <Button variant="outline" onClick={() => void choose("library")}>From Media Library</Button>}
-            {canChange(me, "media") && <Button variant="outline" onClick={() => void choose("connect")}>From my phone</Button>}
+          <div className="flex flex-wrap gap-2 [&>button]:flex-1">
             {canChange(me, "workshop") && <Button variant="outline" onClick={() => void choose("write")}>Write a script</Button>}
             {canChange(me, "instagram") && <Button variant="outline" onClick={() => void choose("ideas")}>Find ideas</Button>}
-            {canChange(me, "instagram") && <Button variant="outline" onClick={() => void choose("social")}>Social accounts</Button>}
             <Button variant="outline" onClick={() => void choose("agents")}>Connect your AI</Button>
+          </div>
+          <div className="flex flex-wrap justify-between">
+            {video && sources && <button className={link} aria-expanded={other} onClick={() => setOther(!other)}>Start another way <ChevronDown className="inline size-4" /></button>}
+            <button className={link} onClick={leave}>Explore Home</button>
+          </div>
+          {sources && (other || !video) && <div className="grid gap-2 sm:grid-cols-2">
+            {cut && <Button variant="outline" onClick={() => void choose("library")}>From Media Library</Button>}
+            {canChange(me, "media") && <Button variant="outline" onClick={() => void choose("connect")}>From my phone</Button>}
+            {canChange(me, "instagram") && <Button variant="outline" onClick={() => void choose("social")}>Social accounts</Button>}
           </div>}
         </>}
       </fieldset>}

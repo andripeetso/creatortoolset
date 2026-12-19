@@ -79,11 +79,11 @@ export function JoinPage({ token }: { token: string }) {
             </div>
             <div className={field}>
               <AtSign className="h-4 w-4 shrink-0 text-zinc-500" />
-              <input autoCapitalize="none" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Username" className={input} />
+              <input autoCapitalize="none" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Username" aria-label="Username" className={input} />
             </div>
             <div className={field}>
               <Lock className="h-4 w-4 shrink-0 text-zinc-500" />
-              <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" className={input} />
+              <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" aria-label="Password" className={input} />
             </div>
             <button type="submit" className={button} disabled={busy || !name.trim() || !username || password.length < 10}>
               {busy ? "Joining…" : "Create account and join"}

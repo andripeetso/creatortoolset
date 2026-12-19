@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { canChange, useMe } from "@/lib/auth";
-import { getClipSnapshot, playerRef, playOriginalFile, probeVideoDims, useStudio, isEditorBusy } from "@/lib/store";
+import { isCloud } from "@/lib/transcribe";
+import { skipPreviewCaptions, getClipSnapshot, playerRef, playOriginalFile, probeVideoDims, useStudio, isEditorBusy } from "@/lib/store";
 import { flushPendingSave } from "@/lib/persist";
 import { assemble, shapeOf } from "@/lib/first-video";
 import { exportUnconfirmed, useFirstCreation } from "@/lib/first-task";
@@ -101,7 +102,9 @@ export function FirstPreview({ sample, original, compare, full }: {
       setError(e instanceof Error ? e.message : "Editor didn’t open. Try again.");
     } finally { setDoing(""); }
   };
-  const progress = "progress" in status ? status.progress : undefined;
+  const local = useStudio((s) => !isCloud(s.model));
+  const progress = status.phase === "loading" ? Math.round(status.progress * 100) :
+    status.phase === "extracting" ? status.progress : undefined;
   return <aside className="flex w-[min(340px,43vw)] shrink-0 flex-col gap-4 overflow-y-auto border-l border-white/10 bg-zinc-900 p-5 text-sm">
     <div className="space-y-1">
       <h2 className="text-lg font-semibold">{original || !cues.length && !texts.length ? "Original" : "Preview"}</h2>
@@ -127,7 +130,13 @@ export function FirstPreview({ sample, original, compare, full }: {
       <p className="mt-2 whitespace-pre-wrap">{script}</p></details>}
     {busy && <div role="status" className="grid gap-2">
       {status.phase === "loading" ? "Loading the speech model…" : status.phase === "extracting" ? "Reading audio…" : "Making captions…"}
-      {progress !== undefined && <progress className="w-full accent-violet-400" max={100} value={progress} />}
+      {status.phase === "loading" && <p className="text-xs text-zinc-400">The first download is about 300 MB. You can play your video while it loads.</p>}
+      <div className="flex items-center gap-2">
+        <progress aria-label="Caption progress" className="w-full accent-violet-400" max={100} value={progress || undefined} />
+        {!!progress && <span className="tabular-nums">{progress}%</span>}
+      </div>
+      {local && (status.phase === "loading" || status.phase === "extracting" || status.phase === "transcribing") &&
+        <Button variant="outline" onClick={skipPreviewCaptions}>{cues.length ? "Keep current captions" : "Continue without captions"}</Button>}
       {"detail" in status && <span className="text-xs text-zinc-400">{status.detail}</span>}
       <p className="text-xs text-zinc-400">Style example</p>
       <p className="rounded-lg bg-black p-4 text-center font-bold text-white">A <span className="text-yellow-300">little</span> light</p>

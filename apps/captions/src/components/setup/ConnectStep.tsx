@@ -109,7 +109,7 @@ export function PhoneRowView({
         <Smartphone className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium">Add your phone</p>
-          <p className="text-xs text-muted-foreground">Use Creator Toolset on your phone too. Scan the QR code with your phone's camera.</p>
+          <p className="text-xs text-muted-foreground">You’ll need the Creator Toolset iPhone app. Build it in Xcode from the apps/ios folder in the Creator Toolset repository.</p>
         </div>
         {(code === "gone" || code === null) && (
           <Button size="sm" variant="outline" onClick={onCreate}>
@@ -122,7 +122,7 @@ export function PhoneRowView({
       {code === "signin" && <p className="px-4 pb-3 text-xs text-muted-foreground">Sign in first, then the link appears here.</p>}
       {isLink(code) && (
         <div className="border-t border-border/60">
-          <PairingLinkCard link={code} created={code} now={now} startOpen onRevoke={onRevoke} />
+          <PairingLinkCard key={code.id} link={code} created={code} now={now} startOpen onRevoke={onRevoke} />
         </div>
       )}
     </div>
@@ -270,8 +270,8 @@ export function ConnectStepView({
       {hosted ? (
         <div className={cn(CARD, UNDER_PHONE)}>
           <p className="px-4 py-3 text-sm text-muted-foreground">
-            Creator Toolset runs on the computer you work on. Download the{" "}
-            <a className="text-foreground underline" href="https://creatortoolset.com/download">Creator Toolset Mac app</a> there, and it joins this account.
+            To add another Mac, download the{" "}
+            <a className="text-foreground underline" href="https://creatortoolset.com/download">Creator Toolset Mac app</a> there, add this server and sign in.
           </p>
         </div>
       ) : (

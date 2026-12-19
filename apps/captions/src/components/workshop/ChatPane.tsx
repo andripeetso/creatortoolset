@@ -22,7 +22,7 @@ import { Steps, type Step } from "@/components/chat/Steps";
 import { Notice } from "./Notice";
 import { ChipComposer, numbered, readable, type ComposerHandle } from "./ChipComposer";
 import type { Selection } from "@contracts/providers";
-import { confirmHeavy } from "@/lib/setup";
+import { confirmHeavy, openSetupAt } from "@/lib/setup";
 import { cornerTaken } from "@/lib/dock-place";
 
 /**
@@ -686,7 +686,7 @@ export function ChatPane({
             })}
           </ul>
         )}
-        {!aiAvailable && !readOnly ? <Notice tone="warn" className="mb-2">Needs an AI provider</Notice> : null}
+        {!aiAvailable && !readOnly ? <button type="button" className="mb-2 text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground" onClick={() => openSetupAt("agents", true)}>Connect your AI to chat</button> : null}
         {macOff && aiAvailable && !readOnly ? <Notice tone="warn" className="mb-2">Computer offline: replies are written when it is online</Notice> : null}
         {imageError ? <Notice className="mb-2" onDismiss={() => setImageError(null)}>{imageError}</Notice> : null}
         {pasted.length > 0 && (

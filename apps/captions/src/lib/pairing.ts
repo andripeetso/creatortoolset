@@ -22,9 +22,6 @@ export function withoutToken(url: URL): URL {
 export const appLink = (origin: string, token: string) =>
   `creatortoolset://pair?${new URLSearchParams({ pairingUrl: `${origin}/#token=${token}` })}`;
 
-// shortcut: App Store search, not the listing; swap in the app's apps.apple.com/app/id… link once it is listed
-export const APP_STORE_URL = "https://apps.apple.com/search?term=Creator%20Toolset";
-
 /** Called once before the app draws: the code (taken off the address bar), or null for every other page. */
 export function takePairingToken(): string | null {
   const url = new URL(window.location.href);

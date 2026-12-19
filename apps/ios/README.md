@@ -46,18 +46,21 @@ through its keychain group.
 
 ## Connecting a computer
 
-Three ways, all on one screen (the first screen, and More → Add a computer later):
+Build the app in Xcode (see [Build and test](#build-and-test)). On first launch, **Connect to your computer**
+offers account sign-in. Choose **Other ways to connect** for the scanner or address field. Later, use
+**More → Add a computer**.
 
-- **Sign in with Apple or Google.** The phone signs in to your Creator Toolset account on creatortoolset.com (the
-  same account as the Mac app's) and lists your computers: the hosted servers that account signed in to, and the
-  computers you added to it. With exactly one, it connects straight away. A hosted server is signed in to with the
-  same Apple or Google sign-in; a computer added to the account asks for its own password once. Nothing is asked of
-  creatortoolset.com before you press a sign-in button. More → Account → Sign out forgets the account on the phone;
-  the computers already connected stay.
-- **Scan the code.** On the computer, open Settings → Computers → Add your phone and scan the code with **this app**:
-  the code signs in once, so the Camera app would spend it in Safari.
-- **Type the address** (an address with no scheme is `http` for a local address and `https` otherwise) and sign in
-  with your username and password. A server without sign-in opens with its address alone.
+- **Sign in** with the same account as your Mac to find computers connected to it.
+- **Scan a code.** In the Mac app, choose **Start another way → From my phone** on first launch or
+  **Settings → Computers → Create link** later. For a local Mac, keep the app running, join the same Wi-Fi
+  and choose **Turn on Network access** if offered. Scan the QR code in the iPhone app and connect.
+  If you used Camera and the link opens in Safari, choose **Open in the app**. The web page leaves the
+  one-time code for the app.
+- **Type the address** and enter the code or sign in with your username and password. Without a scheme,
+  a local address uses HTTP and other addresses use HTTPS.
+
+To send footage, open the same workspace on your iPhone, choose **Upload**, select your clips and tap **Upload**.
+The Mac’s **From my phone** screen lists the uploaded videos.
 
 An account with a sign-in code turned on asks for it after the password (here and for a computer on the account): the
 six digits from an authenticator app, which the iPhone's Passwords app can fill in, or one of its recovery codes. On a

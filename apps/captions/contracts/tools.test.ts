@@ -12,8 +12,10 @@ describe("plug-in gate ids", () => {
 
 describe("TOOL_NEEDS readiness", () => {
 
-  it("the Workshop needs a project and the person's own AI: an API key alone is not enough", () => {
-    expect(readiness("workshop", ["project", "ai", "ANTHROPIC_API_KEY"]).ready).toBe(false);
+  it("allows manual writing and editing, and offers the account’s own AI for Workshop chat", () => {
+    expect(readiness("workshop", []).ready).toBe(true);
+    expect(readiness("editor", []).ready).toBe(true);
+    expect(readiness("workshop", ["project", "ai", "ANTHROPIC_API_KEY"]).extra).toContain(TOOL_NEEDS.workshop[1]);
     const r = readiness("workshop", ["project", "ownAi"]);
     expect(r.ready).toBe(true);
     expect(r.extra.map((n) => n.anyOf)).toEqual([["PERPLEXITY_API_KEY"]]);
@@ -55,7 +57,7 @@ describe("home order and need copy", () => {
         if (n.form === "keys" && n.anyOf.length > 1) expect(n.what, `${t}: ${n.what}`).toMatch(/^An? [a-z ]+ key\b/);
       }
     expect(needsLine([TOOL_NEEDS.instagram[0], TOOL_NEEDS.instagram[1]])).toBe("Needs a workspace and an Instagram sign-in or an Apify key");
-    expect(needsLine([TOOL_NEEDS.workshop[1]])).toBe("Needs an AI provider");
+    expect(needsLine([TOOL_NEEDS.notes[1]])).toBe("Needs an AI provider");
     // a list's row is the thing to do, in the words of the setup screens; an optional one says what it adds
     const { needAction, optionalAdds } = await import("./tools");
     expect(needAction(TOOL_NEEDS.workshop[1])).toEqual({ title: "Connect your AI", button: "Connect" });

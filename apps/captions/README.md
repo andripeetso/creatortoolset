@@ -91,10 +91,10 @@ pnpm --filter @creator-toolset/captions dev    # http://localhost:43127
 No `.env` is needed. With `APP_SECRET` unset, sign-in is off and everything runs as the local admin. Projects
 are kept in `~/.caption-studio` (override with `DATA_DIR`).
 
-Transcription runs on the device by default (Whisper in the browser; in the desktop app the server runs the same
-model for the Media Library, the AI Editor and Video Notes, `api/lib/device-transcribe.ts`). Add `DEEPGRAM_API_KEY` for cloud
-transcription, and the AI keys for the AI-backed tools. The full list, with explanations, is in
-[`.env.example`](.env.example). Copy it to `.env` and fill in only what you use.
+On a fresh install, **Try a sample** opens a video with editable captions. Drop one of your videos to
+caption it locally with Whisper. The first download is about 300 MB. **Continue without captions** lets
+you work on the video immediately. Open **Try captions** to retry later. Manual editing and writing
+work without AI. Add your own service keys under **Settings → API keys** as needed.
 
 ## Run it on a server
 
@@ -111,9 +111,13 @@ Outside Docker, the same check is `pnpm run doctor -- --url https://your.site` f
 
 ## Accounts
 
-Set `APP_SECRET` and the server asks for a sign-in. The owner account (`admin`, or `ADMIN_USERNAME`) is created
-on first start, with `APP_SECRET` as its password; change it in Settings → Account. It is one person's server:
-there is no sign-up, no invites and no user management. Production refuses to start without `APP_SECRET`.
+With `APP_SECRET` set, the server creates the owner account (`admin`, or `ADMIN_USERNAME`) at first
+start. Sign in with `APP_SECRET` as the initial password and change it in **Settings → Account**.
+Production requires `APP_SECRET`. On a team server, use **Settings → Team** to invite other people.
+
+A plain browser on a server with sign-in can view and download work. On a Mac, **Open in Creator Toolset**
+opens that server in the app for editing. Joining in a browser still leaves the first-run picker available
+in the app for an account with no workspace and unfinished setup.
 
 Accounts are kept in `users.json` under `DATA_DIR`. There is no database to run.
 

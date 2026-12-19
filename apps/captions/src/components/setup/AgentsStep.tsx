@@ -1,4 +1,7 @@
 import type { ReactNode } from "react";
+import { Link } from "react-router";
+import { hasThisMac, useThisMac } from "@/components/settings/ThisMacSection";
+import { HelperPair } from "./HelperStep";
 import { Button } from "@/components/ui/button";
 import { Check } from "lucide-react";
 import { ProviderLogo } from "@/components/settings/ProviderLogos";
@@ -49,18 +52,20 @@ export function AgentsStepView({
   others,
   picked,
   hosted = false,
+  macApp = false,
   mine,
 }: {
   here: string;
   others: ComputerInfo[];
   picked: ReadonlySet<string>;
-  /** on a server that is not this computer (hosted or self-hosted Server), its own section is left out */
+  /** On a hosted server, the Mac app can offer its own runner, never the server’s. */
   hosted?: boolean;
+  macApp?: boolean;
   mine: ReactNode;
 }) {
   // hosted: every computer of the account is shown (the Connect picks don't apply to them)
   const shownOthers = hosted ? others : others.filter((c) => picked.has(c.id));
-  const showHere = !hosted && picked.has(HERE);
+  const showHere = hosted ? macApp : picked.has(HERE);
   if (!showHere && !shownOthers.length)
     return hosted ? (
       <div className="flex flex-col items-start gap-3 rounded-xl border bg-card p-5">
@@ -95,17 +100,24 @@ export function AgentsStepView({
 /** Stage 2 container: the computers (their saved copy first), with this computer's AI panel passed in as its section. */
 export function AgentsStep({ picked, onConnectedChange }: { picked: ReadonlySet<string>; onConnectedChange?: (on: boolean) => void }) {
   const { data: view, error } = useComputers();
-  // only a personal Mac server runs local AIs (api/setup.ts ownComputer)
   const hosted = useAuth((s) => s.kind !== "mac");
-  // hosted: the computers are the whole screen, so nothing is said about them ("No computer is connected yet") until they are known
-  if (hosted && !view && !error) return null;
+  const macApp = hasThisMac();
+  const mac = useThisMac(hosted && macApp);
+  if (hosted && !macApp && !view && !error) return null;
   return (
     <AgentsStepView
-      here={view?.here.name ?? "This computer"}
-      others={view?.others ?? []}
+      here={hosted ? "This Mac" : view?.here.name ?? "This computer"}
+      others={(view?.others ?? []).filter((c) => !hosted || !macApp || c.id !== mac?.device)}
+      macApp={macApp}
       picked={picked}
       hosted={hosted}
-      mine={<AiPanel onConnectedChange={onConnectedChange} />}
+      mine={hosted ? <>
+        <p className="text-sm text-muted-foreground">While Creator Toolset is open, this Mac can handle AI requests and video jobs for your account on this server.</p>
+        {mac?.aiOn ? (
+          <Button asChild><Link to="/settings/providers">Set up providers</Link></Button>
+        ) : <HelperPair />}
+        {(mac?.problem || mac?.lastError) && <p role="alert" className="text-sm text-destructive">{mac.problem || mac.lastError}</p>}
+      </> : <AiPanel onConnectedChange={onConnectedChange} />}
     />
   );
 }

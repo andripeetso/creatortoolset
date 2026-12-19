@@ -21,11 +21,10 @@ describe("the setup card over a tool", () => {
     expect(opensCard({ ...base, view: null })).toBe(false);
   });
 
-  it("does not open by itself over a draft's timeline, where editing by hand needs none of it", () => {
-    const editor = { ...base, tool: "editor" as const, view: view(null) };
-    expect(opensCard({ ...editor, path: "/editor/e1/Tiny_V1A_D1" })).toBe(false);
-    expect(opensCard({ ...editor, path: "/editor/e1" })).toBe(true);
-    expect(opensCard({ ...editor, path: "/editor/p/f1" })).toBe(true);
+  it("keeps manual editing and writing open without a provider or a library", () => {
+    for (const path of ["/editor", "/editor/e1", "/editor/e1/Tiny_V1A_D1", "/editor/p/f1"])
+      expect(opensCard({ ...base, tool: "editor", view: view(null), path })).toBe(false);
+    expect(opensCard({ ...base, tool: "workshop", view: view(null), path: "/workshop" })).toBe(false);
   });
 });
 

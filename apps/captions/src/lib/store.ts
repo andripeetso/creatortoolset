@@ -313,6 +313,16 @@ export function setClipReorderedHook(fn: typeof clipReorderedHook): void {
  */
 const transcribeQueue: string[] = [];
 let transcribeRunning = false;
+let previewRun: { clipId: string; controller: AbortController } | null = null;
+
+/** Stop only the first preview's local pass. Keep the source and any previous captions editable. */
+export function skipPreviewCaptions(): void {
+  const s = useStudio.getState();
+  const id = s.activeClipId;
+  if (!id || !s.previewProject || s.previewProject !== s.projectId || previewRun?.clipId !== id) return;
+  previewRun.controller.abort();
+  setClipPhase(id, { phase: s.cues.length || s.words.length ? "done" : "idle" });
+}
 
 let activeAudioPreparation: {
   clipId: string;
@@ -460,6 +470,7 @@ async function autoMatchCadence(id: string): Promise<void> {
 
 /** Clear queued-but-not-started transcriptions (project switch/reset). */
 function clearTranscribeQueue(): void {
+  previewRun?.controller.abort();
   transcribeQueue.length = 0;
   activeAudioPreparation?.controller.abort();
   activeAudioPreparation = null;
@@ -1140,6 +1151,7 @@ function snapshotToLive(
 
 /** Release a clip's local resources (blob URL, slot). */
 function releaseClip(id: string): void {
+  if (previewRun?.clipId === id) previewRun.controller.abort();
   if (activeAudioPreparation?.clipId === id) {
     activeAudioPreparation.controller.abort();
     activeAudioPreparation = null;
@@ -1192,18 +1204,28 @@ export function probeVideoDims(blob: Blob): Promise<VideoDimensions | null> {
  * card fails mid-way. English-only models reject an explicit language; the others detect it, among the languages
  * spoken in this workspace's videos once the server has said them (spokenHere), as its own engines are told.
  */
-async function inBrowser(pcm: Float32Array, model: string, setStatus: (s: TranscribeStatus) => void): Promise<Word[]> {
+async function inBrowser(pcm: Float32Array, model: string, setStatus: (s: TranscribeStatus) => void, signal?: AbortSignal): Promise<Word[]> {
   const { firstLanguage, previewProject, projectId } = useStudio.getState();
   const languages = firstLanguage && previewProject === projectId ? [firstLanguage] : spokenHere();
-  const attempt = (device: "webgpu" | "wasm") =>
-    transcribeAudio(pcm, model, languages.length ? languages : null, device, {
+  const attempt = (device: "webgpu" | "wasm") => {
+    signal?.throwIfAborted();
+    const job = transcribeAudio(pcm, model, languages.length ? languages : null, device, {
       onLoadProgress: (progress) => setStatus({ phase: "loading", progress, detail: "" }),
       onTranscribeStart: () => setStatus({ phase: "transcribing", progress: 0 }),
-    }).promise;
+    });
+    if (!signal) return job.promise;
+    // cancel() terminates the worker without settling its promise. Release the queue as well.
+    return new Promise<Word[]>((resolve, reject) => {
+      const stop = () => { job.cancel(); reject(signal.reason); };
+      signal.addEventListener("abort", stop, { once: true });
+      void job.promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    });
+  };
   if ((await detectDevice()) !== "webgpu") return attempt("wasm");
   try {
     return await attempt("webgpu");
   } catch (e) {
+    signal?.throwIfAborted();
     console.warn("[cap-transcribe] graphics card run failed, on the processor now:", e);
     setStatus({ phase: "loading", progress: 0, detail: "" });
     return attempt("wasm");
@@ -1243,7 +1265,12 @@ async function transcribeClip(id: string): Promise<boolean> {
     slot.pcm = slot.pcm ?? s.pcm;
     slot.peaks = slot.peaks ?? s.peaks;
   }
-  const setStatus = (status: TranscribeStatus) => setClipPhase(id, status);
+  const controller = s.previewProject && s.previewProject === s.projectId && !isCloud(s.model) ? new AbortController() : null;
+  if (controller) previewRun = { clipId: id, controller };
+  const signal = controller?.signal;
+  const setStatus = (status: TranscribeStatus) => {
+    if (!signal?.aborted) setClipPhase(id, status);
+  };
   // A replacement is tentative. Keep the editable words in the store and in local recovery
   // until a complete result is ready, including if the window closes during the run.
   const replacing = isActive() ? !!(s.words.length || s.cues.length) : !!(slot.words.length || slot.cues.length);
@@ -1267,6 +1294,7 @@ async function transcribeClip(id: string): Promise<boolean> {
       const dims = audioBlob
         ? await probeVideoDims(audioBlob).catch(() => null)
         : null;
+      signal?.throwIfAborted();
       if (dims) {
         updateClipInfo(id, {
           sourceWidth: dims.w,
@@ -1307,9 +1335,10 @@ async function transcribeClip(id: string): Promise<boolean> {
       console.log(
         `[cap-transcribe] extraction source=${audioBlob ? "slot.file" : "videoUrl fetch"} bytes=${blob.size}`,
       );
-      const controller = new AbortController();
+      signal?.throwIfAborted();
+      const preparation = controller ?? new AbortController();
       activeAudioPreparation?.controller.abort();
-      activeAudioPreparation = { clipId: id, controller };
+      activeAudioPreparation = { clipId: id, controller: preparation };
       try {
         const ex = await extractAudio(
           new File([blob], clip.name, { type: blob.type }),
@@ -1319,8 +1348,9 @@ async function transcribeClip(id: string): Promise<boolean> {
               progress: Math.round(progress * 100),
               detail,
             }),
-          controller.signal,
+          preparation.signal,
         );
+        signal?.throwIfAborted();
         pcm = ex.pcm;
         slot.pcm = ex.pcm;
         slot.peaks = ex.peaks;
@@ -1334,7 +1364,7 @@ async function transcribeClip(id: string): Promise<boolean> {
           });
         }
       } finally {
-        if (activeAudioPreparation?.controller === controller) {
+        if (activeAudioPreparation?.controller === preparation) {
           activeAudioPreparation = null;
         }
       }
@@ -1350,7 +1380,8 @@ async function transcribeClip(id: string): Promise<boolean> {
       ({ words, note } = await fromServer(pcm, clip.name, s.projectId ?? "", setStatus, model));
       console.log(`[cap-transcribe] cloud returned words=${words.length}${note ? ` (${note})` : ""}`);
     } else {
-      words = await inBrowser(pcm, model, setStatus);
+      words = await inBrowser(pcm, model, setStatus, signal);
+      signal?.throwIfAborted();
     }
     if (replacing && !words.length && s.previewProject === s.projectId) {
       updateClipInfo(id, { captionIssue: "No speech was found." });
@@ -1419,6 +1450,7 @@ async function transcribeClip(id: string): Promise<boolean> {
     if (!isActive()) saveClipHook?.(id);
     return true;
   } catch (e) {
+    if (signal?.aborted) return false;
     const message = e instanceof Error ? e.message : String(e);
     if (s.previewProject && s.previewProject === s.projectId) {
       // A failed automatic pass must not stop autosave of titles or later corrections.
@@ -1429,6 +1461,8 @@ async function transcribeClip(id: string): Promise<boolean> {
     }
     console.error(`[cap-transcribe] clip=${id} failed:`, e);
     return false;
+  } finally {
+    if (previewRun?.controller === controller) previewRun = null;
   }
 }
 

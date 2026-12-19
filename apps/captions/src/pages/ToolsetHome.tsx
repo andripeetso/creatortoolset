@@ -8,6 +8,7 @@ import { canChange, canUse, canUseTile, useAuth, useMe, type Me } from "@/lib/au
 import { Button } from "@/components/ui/button";
 import { isPhoneHub } from "@/lib/mobile";
 import { shownTools, useOpenTool, withPluginTiles, type Tool as HomeTool } from "@/lib/tools";
+import { onMacBrowser, openInAppHref } from "@/components/AuthGate";
 import { AppBar } from "@/components/AppBar";
 import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { editWaits, useRunning, useTodoLists, type Chip } from "@/components/HomeActivity";
@@ -21,7 +22,7 @@ import { accentFor, accentTones, currentProject, projectColor, useWorkspace } fr
 import { useAppearance } from "@/lib/settings";
 import { useShareTheme } from "@/components/ShareTheme";
 import { needsLine, onHome, readiness, TOOL_GROUPS, TOOL_NAMES, type HomeTile, type Tool } from "@contracts/tools";
-import { DOWNLOAD_URL, onSettingsClosed, openSetupAt, setupFinished, shareDownload, startIntro, stillMotion, useSetup, useSetupShown } from "@/lib/setup";
+import { DOWNLOAD_URL, onSettingsClosed, openSetupAt, setupFlag, setupFinished, shareDownload, startIntro, stillMotion, useSetup, useSetupShown } from "@/lib/setup";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /**
@@ -97,11 +98,18 @@ export default function ToolsetHome() {
   const setup = useSetup((s) => s.view);
   // a plain browser is for viewing: nothing is set up there (the tiles the person hid stay hidden: `setup`)
   const view = me?.viewOnly ? null : setup;
+  const viewingAs = useAuth((s) => s.viewedBy);
+  const [hiddenFor, setHiddenFor] = useState<string>();
+  const connected = view?.have.includes("ai") || view?.have.includes("ownAi");
+  const aiTask = view?.first?.task?.kind === "agents";
+  const suggestAi = me && view && !connected && !aiTask && hiddenFor !== me.username &&
+    !setupFlag(me.username, "hide-ai").get() && (canChange(me, "workshop") || canChange(me, "editor"));
   const imported = useStudio((s) => s.firstImport);
   const clipProject = useStudio((s) => s.previewProject === s.projectId ? s.projectId : null);
   const pending = view?.first;
   const interrupted = pending?.pending && imported && pending.attempt === imported.attempt && clipProject
     ? { kind: "captions" as const, id: clipProject, sample: imported.sample } : null;
+  const shortcut = interrupted ?? (aiTask && connected ? { kind: "start" as const } : view?.first?.task ?? null);
   const load = useSetup((s) => s.load);
   // Home's tiles are all but the ones switched off under Settings → Tools (contracts onHome). Tiles wait for the
   // setup to load (or to fail: a guest has none, and then nothing is hidden), so a hidden tile is never drawn and dropped.
@@ -267,6 +275,22 @@ export default function ToolsetHome() {
       <div className={`flex w-full justify-center [container:hub/inline-size] ${phone ? "" : "my-14"}`}>
       <div className="intro-body relative flex w-[520px] max-w-[94%] flex-col gap-3 hub:w-[1120px] hub:gap-6 hub-2xl:w-[1280px]">
         {beat && <IntroCaption beat={beat} />}
+        {me?.viewOnly && !viewingAs && !phone && <div className="flex flex-wrap items-center gap-3 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm">
+          <p className="mr-auto">You can view work here. Open the Mac app to create and edit.</p>
+          {onMacBrowser() && <a className="rounded-lg bg-white px-3 py-2 font-medium text-zinc-950" href={openInAppHref(window.location.origin, "/")}>Open in Creator Toolset</a>}
+          <a href={DOWNLOAD_URL} className="underline underline-offset-4">Download for Mac</a>
+        </div>}
+        {view && !phone && !setupUp && !beat && (suggestAi || !stillMotion()) && <div className="flex flex-wrap items-center gap-3 text-sm text-zinc-400">
+          {suggestAi && <>
+            <button className="font-medium text-zinc-100 hover:underline" onClick={() => openSetupAt("agents", true)}>Connect your AI</button>
+            <span>{canChange(me, "workshop") && canChange(me, "editor") ? "Get writing suggestions and automatic rough cuts." : canChange(me, "editor") ? "Make automatic rough cuts." : "Get writing suggestions."}</span>
+            <button aria-label="Hide AI suggestion" className="p-1 hover:text-white" onClick={() => {
+              setupFlag(me.username, "hide-ai").set(true);
+              setHiddenFor(me.username);
+            }}><X size={16} /></button>
+          </>}
+          {!stillMotion() && <button className="ml-auto hover:text-white" onClick={() => startIntro(true)}>Watch tour</button>}
+        </div>}
         {/* setup happens on the computer: a phone gets the way there, never the setup itself */}
         {view && !setupFinished(view) && phone && !view.have.includes("project") && (
           <div className="flex flex-col gap-3 rounded-xl border border-violet-500/30 bg-violet-500/5 px-4 py-3">
@@ -279,7 +303,7 @@ export default function ToolsetHome() {
         {view && shortcutReady && !phone && !setupUp && (!beat || beat === "all") &&
           (view.first?.workspace ?? null) === (project?.id ?? null) &&
           (view.first?.task || !setupFinished(view)) && (
-            <ContinueWork key={project?.id} task={interrupted ?? view.first?.task ?? null} recover={!!interrupted} />
+            <ContinueWork key={project?.id} task={shortcut} recover={!!interrupted} />
           )}
 
         {/* the boxed groups (Plan, Make, Distribute) in a row with arrows between, then Extras: quieter, a centred label */}
@@ -401,7 +425,8 @@ function ContinueWork({ task, recover }: { task: FirstTask | null; recover: bool
   const tool = task?.kind === "write" ? "workshop" : task?.kind === "ideas" || task?.kind === "social" ? "instagram" :
     task?.kind === "edit" || task?.kind === "library" ? "editor" : task?.kind === "captions" ? "captions" : null;
   if (tool && !canChange(me, tool)) return null;
-  const label = !task || task.kind === "start" ? "Make a video" : task.kind === "captions" ? task.sample ? "Continue editing Dawn" : "Continue your video" :
+  const video = canChange(me, "captions") || (canChange(me, "editor") && canChange(me, "media"));
+  const label = !task || task.kind === "start" ? (video ? "Make a video" : "Choose where to start") : task.kind === "captions" ? task.sample ? "Continue editing Dawn" : "Continue your video" :
     task.kind === "edit" ? "Continue your edit" : task.kind === "write" ? "Continue your script" :
     task.kind === "ideas" ? "Find ideas" : task.kind === "library" ? "Choose clips" : task.kind === "connect" ? "From my phone" :
     task.kind === "social" ? "Social accounts" : task.kind === "account" ? "Account" : "Connect your AI";
@@ -437,7 +462,6 @@ function ContinueWork({ task, recover }: { task: FirstTask | null; recover: bool
     }}>
       {label}<ChevronRight size={16} />
     </button>
-    {task?.kind === "start" && !stillMotion() && <button className="text-zinc-400 hover:text-white" onClick={() => startIntro(true)}>Watch tour</button>}
     {error && <span role="alert">Changes weren’t saved. Try again.</span>}
     {task && task.kind !== "start" && <Link className="text-zinc-400 hover:text-white" to="/?setup=start">New video</Link>}
     <button aria-label="Dismiss suggestion" disabled={busy} onClick={() => void dismiss()}><X size={16} /></button>

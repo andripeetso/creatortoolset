@@ -37,6 +37,17 @@ export const revokePairingLink = (id: string) => send("/api/auth/pairing-links/r
 export const revokeClient = (sessionId: string) => send("/api/auth/clients/revoke", { sessionId });
 export const revokeOtherClients = () => send("/api/auth/clients/revoke-others", {});
 export const getEndpoints = () => send<Endpoint[]>("/api/server/endpoints");
+
+/** After a Network access change the server restarts: asks for its addresses each second until they say the new state (20 s at most). */
+export async function untilAccess(on: boolean, signal?: AbortSignal): Promise<Endpoint[] | null> {
+  for (let tries = 0; tries < 20; tries++) {
+    await new Promise((done) => setTimeout(done, 1000));
+    if (signal?.aborted) return null;
+    const list = await getEndpoints().catch(() => null);
+    if (list && list.some((e) => e.kind === "lan") === on) return list;
+  }
+  return null;
+}
 /** "Send notifications to your phones" (api/connect/activity.ts): owner only; `linked` false = not on an account. */
 export type PhoneNotifications = { linked: boolean; on: boolean };
 export const getPhoneNotifications = () => send<PhoneNotifications>("/api/connect/notifications");

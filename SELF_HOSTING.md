@@ -17,18 +17,16 @@ Ground rules for whoever runs it:
 
 - The web app and its server, in one container, behind Caddy, which obtains and renews the HTTPS certificate
   for your domain.
-- One account: yours. There is no sign-up, no invites and no user management.
+- An owner account for you. On a team server you can invite people from **Settings → Team**.
 - Your data on the server's disk, or in a private S3-compatible bucket you own.
 - AI from your own subscription: you install Claude Code (or Codex) on your own Mac and sign in with your own
   subscription; the Mac app relays only your own requests to it. Or add your own Anthropic key in
   Settings → API keys.
 - Every paid service on your own keys (Settings → API keys, or the server's `.env`). The server's Anthropic
   key is never used for AI. See "Whose keys pay" in step 8.
-- The web app works on phones: open it in the phone's browser and add it to the home screen.
-- Nothing from anyone else: no outside account, no outside service. The Mac app's first run offers an optional
-  Apple or Google sign-in at an account server; your server doesn't need it (step 8).
-
-This repository does not include an iPhone app.
+- A plain browser for viewing and downloading work. Use the Mac app to create and edit, or build the
+  [iPhone app](apps/ios) in Xcode for uploads, chat and reviewing on the go.
+- Your server works with its own sign-in. Connecting a Creator Toolset account is optional.
 
 ## 1. Choose the server and the domain
 
@@ -187,17 +185,18 @@ Run it again after each change to `.env`: `docker compose up -d` applies the cha
 
 ## 7. Sign in to your account
 
-1. Open `https://tools.example.com` in a browser.
+1. Open `https://tools.example.com` in a browser to check your installation.
 2. Sign in as `admin` (or your `ADMIN_USERNAME`), with `APP_SECRET` as the password. The account was created on
    first start.
-3. In **Settings → Account**, set a new password. The password is then no longer the secret that signs the
+3. Choose **Open in Creator Toolset** on a Mac, or add your server in the Mac app as described below.
+   Sign in there and set a new password in **Settings → Account**. The password is then no longer the secret that signs the
    sign-in cookies.
 4. Keep `APP_SECRET` in a password manager. You need it to run the server.
 
 Behind your own proxy (not the Docker kit's Caddy), the proxy must send `X-Forwarded-Proto` (most do): the sign-in cookie is marked Secure only when the
 request came in over HTTPS.
 
-## 8. Connect AI
+## 8. Open the Mac app and optionally connect AI
 
 Creator Toolset never sends AI work to an account it does not belong to. There are two kinds of AI:
 
@@ -214,17 +213,15 @@ On your Mac:
    sign-in; ⌥⌘1…⌥⌘9 switch between them. **Servers → Run your own server…** has the short form of this guide,
    with a check for HTTPS, the health call and the sign-in.
 3. Sign in to your server in the app's window.
-4. Turn on **Take work from this server**. This adds the Mac to your account once.
-5. In the site: **Settings → Providers → Add provider** shows the install and sign-in commands for Claude
+4. From Home, try the included sample, choose a video, or write a script. **Explore Home** skips the picker.
+   For AI, choose **Connect your AI** or turn on **Take work from this server** in the Mac app.
+5. In the app, **Settings → Providers → Add provider** shows the install and sign-in commands for Claude
    Code and Codex when that Mac doesn't have them yet. Run them once in Terminal on that Mac, then pick
    **Test now** in the provider's menu.
 
-The first run in the Mac app offers an Apple or Google sign-in at an account server. It is optional and your server
-works without it: set **This Mac → Account → Account server** to empty to skip that step.
-
 **An API key of your own.** Add your own Anthropic key in **Settings → API keys**: it answers only your
 account, and Anthropic bills you. There is no fallback: with no provider and no key, a tool that needs AI says so.
-The Content Workshop always needs your own Claude Code or Codex.
+You can write in Content Workshop by hand. Its chat and writing suggestions require your own connected AI provider.
 
 ### Whose keys pay
 

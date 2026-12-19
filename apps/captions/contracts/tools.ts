@@ -173,8 +173,8 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
     { what: "A TypeSafe Jev key: sharper picks", anyOf: ["TYPESAFE_API_KEY"], form: "keys", optional: true },
   ],
   workshop: [
-    { what: "A workspace", anyOf: ["project"], form: "project" },
-    { what: "An AI provider", anyOf: ["ownAi"], form: "ai" },
+    { what: "A workspace: shared voice and context for your writing", anyOf: ["project"], form: "project", optional: true },
+    { what: "An AI provider: chat and writing suggestions", anyOf: ["ownAi"], form: "ai", optional: true },
     { what: "A Perplexity key: accuracy checks and deep research", anyOf: ["PERPLEXITY_API_KEY"], form: "keys", optional: true },
   ],
   enhance: [{ what: "An audio cleanup key", anyOf: ["ELEVENLABS_API_KEY", "NVIDIA_API_KEY"], form: "keys" }],
@@ -191,11 +191,11 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
     { what: "A Gemini key: video breakdowns that hear the clip", anyOf: ["GEMINI_API_KEY"], form: "keys", optional: true },
   ],
   editor: [
-    { what: "An AI provider", anyOf: ["ai"], form: "ai" },
-    { what: "A Media Library", anyOf: ["library"], form: "library" },
+    { what: "An AI provider: automatic rough cuts", anyOf: ["ai"], form: "ai", optional: true },
+    { what: "A Media Library: clips for your edits", anyOf: ["library"], form: "library", optional: true },
     // an edit's takes are heard by the library's own engine (api/library/transcribe.ts versionRoute): a speech model on
     // the person's computer writes them with no key
-    { what: "A transcription key", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts", "editorDeviceTranscripts"], form: "keys" },
+    { what: "A transcription key: transcripts for automatic edits", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts", "editorDeviceTranscripts"], form: "keys", optional: true },
   ],
   stories: [],
   // the app asks no AI anything here: the person's AI designs through the assistant's tools

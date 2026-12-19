@@ -105,7 +105,7 @@ function writeOpenInApp(on: boolean) {
 }
 
 /** A desktop Mac browser (the only browser with a Creator Toolset app that handles creatortoolset://open). */
-const onMacBrowser = () =>
+export const onMacBrowser = () =>
   typeof navigator !== "undefined" &&
   /Macintosh|Mac OS X/.test(navigator.userAgent) &&
   (navigator.maxTouchPoints ?? 0) <= 1;

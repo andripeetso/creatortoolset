@@ -1,6 +1,6 @@
 import { Smartphone } from "lucide-react";
 import { ToolsetLogo } from "@/components/HomeLink";
-import { APP_STORE_URL, appLink } from "@/lib/pairing";
+import { appLink } from "@/lib/pairing";
 
 /**
  * A pairing link opened in a browser (the iPhone Camera on an address the app can't claim, or a desktop): the code is
@@ -22,9 +22,7 @@ export function PairingLanding({ token }: { token: string }) {
         <a href={appLink(window.location.origin, token)} className={button}>
           Open in the app
         </a>
-        <a href={APP_STORE_URL} className="rounded-lg border border-zinc-700 px-3 py-2 text-center text-sm hover:bg-zinc-900">
-          Get the app on the App Store
-        </a>
+        <p className="text-sm text-zinc-400">Need the iPhone app? Build it on a Mac in Xcode from the apps/ios folder in the Creator Toolset repository.</p>
         <p className="mt-2 flex gap-2 text-xs text-zinc-500">
           <Smartphone className="h-4 w-4 shrink-0" />
           The code works once, in the app. On a computer, scan the QR code with your phone instead.

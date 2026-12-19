@@ -27,7 +27,8 @@ import { changeFolderItems, getAsset, listAssets, listCollections, listLibraries
 import { ImportCancelledError, importPlace } from "@/pages/library/Import";
 import { useCachedLoad } from "@/lib/local-cache";
 import { cn } from "@/lib/utils";
-import { confirmHeavy, openToolSetup } from "@/lib/setup";
+import { readiness } from "@contracts/tools";
+import { confirmHeavy, openToolSetup, useSetup } from "@/lib/setup";
 import { EditorDefaultsButton } from "@/components/settings/EditorDefaultsDialog";
 import { FootageFolderCard } from "@/components/FootageFolderCard";
 import { Picture } from "@/components/Picture";
@@ -583,6 +584,7 @@ const NEW_STYLE = "+new";
 
 export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }: { open: boolean; onClose: () => void; start?: { folder: string; name: string; pick?: Picked[] }; styles?: EditingStylesView | null; onStyles?: () => Promise<unknown>; dropped?: File[] }) {
   const navigate = useNavigate();
+  const needsSetup = useSetup((s) => !!s.view && readiness("editor", s.view.have).extra.length > 0);
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [libId, setLibId] = useState("");
   const [folders, setFolders] = useState<Collection[]>([]);
@@ -1068,9 +1070,12 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           </details>
           </>}
           {error && <p className="text-sm text-red-400">{error}</p>}
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {!first && needsSetup && <button type="button" className="mr-auto text-sm text-muted-foreground underline underline-offset-4" onClick={() => openToolSetup("editor")}>
+              Set up automatic edits
+            </button>}
             <Button type="button" variant={first ? "default" : "outline"} disabled={busy || (first && !picked.size)} onClick={() => void empty()}>
-              {filmed && picked.size ? "Open on timeline" : "Empty timeline"}
+              {first || (filmed && picked.size) ? "Open on timeline" : "Empty timeline"}
             </Button>
             {!first && <Button type="submit" disabled={busy || (filmed ? picked.size === 0 : !narration.parts.length || narration.queued || narration.needsReview || !voice)}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}

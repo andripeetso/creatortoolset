@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EditSummary, VoicesView } from "@contracts/editor";
 import type { EditingStyle, EditingStylesView } from "@contracts/editor-styles";
 import { NewEditSheet } from "./EditorPage";
+import { openToolSetup, useSetup } from "@/lib/setup";
 import { openOf } from "@/lib/editor";
 
 // New edit and editing styles: an account with no style sends what it always sent, and its Style select offers to make
@@ -14,7 +15,11 @@ import { openOf } from "@/lib/editor";
 // The server is stubbed: one library, one ready clip.
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: () => {} }));
+vi.mock("@/lib/setup", async (original) => ({
+  ...(await original<typeof import("@/lib/setup")>()),
+  confirmHeavy: async () => true,
+  openToolSetup: vi.fn(),
+}));
 vi.mock("@/components/FootageFolderCard", () => ({ FootageFolderCard: () => null }));
 // a file from this computer: filed without a server (the upload itself is the Media Library's, tested there)
 vi.mock("@/lib/library", async (real) => ({
@@ -84,6 +89,7 @@ afterEach(() => {
   host?.remove();
   root = undefined;
   host = undefined;
+  useSetup.setState({ view: null });
   vi.unstubAllGlobals();
 });
 
@@ -121,6 +127,16 @@ async function create() {
   await flush();
   return posted.at(-1)!;
 }
+
+it("offers setup for automatic edits alongside a usable manual timeline", async () => {
+  useSetup.setState({ view: { done: false, tools: null, hidden: [], plan: null, detected: null, have: [], mcpTo: [] } });
+  await open(null);
+  const button = (text: string) => [...document.querySelectorAll("button")].find((b) => b.textContent === text);
+  expect(button("Empty timeline")?.disabled).toBe(false);
+  expect(openToolSetup).not.toHaveBeenCalled();
+  act(() => button("Set up automatic edits")!.click());
+  expect(openToolSetup).toHaveBeenCalledWith("editor");
+});
 
 describe("New edit: the Style select", () => {
 

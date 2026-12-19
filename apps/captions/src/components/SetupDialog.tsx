@@ -24,12 +24,13 @@ import { LibrarySetup } from "@/pages/library/Setup";
 import { getWatch, listLibraries } from "@/lib/library";
 import { useShareTheme, type ThemeChoice } from "@/components/ShareTheme";
 import { OwnAiStep } from "@/components/setup/OwnAiStep";
-import { canUse, useMe } from "@/lib/auth";
+import { canUse, useAuth, useMe } from "@/lib/auth";
 import { firstWriter } from "@/lib/first-task";
 import { PhoneFootage } from "./setup/PhoneFootage";
 import { FirstVideo } from "./setup/FirstVideo";
 import { isPhoneHub } from "@/lib/mobile";
 import {
+  setupFlag,
   setupOpen,
   setupFinished,
   setupOpensItself,
@@ -101,24 +102,68 @@ export function SetupDialog() {
   const { data: providers } = useCachedLoad<ProvidersView>(macApp ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
   const self = bridge?.device ?? document.documentElement.dataset.macDevice ?? null;
   const others = (providers?.devices ?? []).filter((d) => d.owner === me?.username && d.id !== self).sort((a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0));
-  // by itself only on a first sign-in (setupOpensItself); Settings → Setup and ?setup= always open it on a computer
-  const [dismissed, setDismissed] = useState<string>();
-  const firstRun = dismissed !== me?.username && pathname === "/" && !params.size && setupOpensItself({ logins: me?.logins, loaded, projects: projects.length });
+  const [dismissed, setDismissed] = useState<{ user: string; remember: boolean }>();
+  const [retry, setRetry] = useState(0);
+  const [checked, setChecked] = useState<string>();
+  const user = me?.username;
+  const home = pathname === "/" && !params.size;
+  const pending = !!user && ((dismissed?.user === user && dismissed.remember) || setupFlag(user, "explore").get());
+  const offer = home && dismissed?.user !== user && !pending && !isPhoneHub() && !(view && setupFinished(view));
+  // A cached unfinished setup can predate Explore Home in this or another window.
+  // Wait for the refresh before pinning ?setup=start, which stays open even when the reply says done.
+  const firstRun = offer && checked === user && setupOpensItself({ loaded, projects: projects.length });
   const open = real && setupOpen(view, asked, { firstRun, phone: isPhoneHub() });
   const entry = !setupStepFromParam(asked);
   const step: SetupStep = setupStepFromParam(asked) ?? "theme";
+  const waiting = real && (!view || (entry && !loaded)) && (
+    (offer && projects.length === 0 && checked === user) ||
+    (asked !== null && (!isPhoneHub() || asked === "check"))
+  );
   // Pin the route before the first workspace appears. A direct project link never visits this screen.
   useEffect(() => {
     if (open && asked === null) setParams({ setup: "start" }, { replace: true });
   }, [open, asked, setParams]);
   useEffect(() => {
-    useSetupShown.setState({ shown: open });
+    useSetupShown.setState({ shown: open || waiting });
     return () => useSetupShown.setState({ shown: false });
-  }, [open]);
+  }, [open, waiting]);
 
   useEffect(() => {
-    if (real) void load();
-  }, [real, load]);
+    if (!user) return;
+    let live = true;
+    void Promise.all([load(), loaded ? null : loadProjects()]).then(() => {
+      if (live) setChecked(user);
+    });
+    return () => { live = false; };
+  }, [user, retry, loaded, load, loadProjects]);
+
+  // Dismiss immediately. On a failed write remember the choice here and try again on Home or reconnect.
+  // The revision protects a project started in another window while the server was unavailable.
+  const complete = view && setupFinished(view);
+  const revision = view?.first?.revision;
+  useEffect(() => {
+    if (!user || !pending) return;
+    if (complete) return setupFlag(user, "explore").set(false);
+    if (!home || !loaded || revision === undefined) return;
+    let saving = false;
+    const sync = () => {
+      if (saving || user !== useAuth.getState().me?.username) return;
+      const { view, save } = useSetup.getState();
+      const first = view?.first;
+      if (!view || !first || first.task || first.workspace !== useWorkspace.getState().currentProjectId || setupFinished(view)) return;
+      saving = true;
+      void save({ done: true, tools: view.tools ?? TOOLS.filter((t) => canUse(me, t)), first: { ...first, task: { kind: "start" } } })
+        .catch(() => { /* Retry the local choice on reconnect. */ })
+        .finally(() => { saving = false; });
+    };
+    sync();
+    window.addEventListener("online", sync);
+    window.addEventListener("focus", sync);
+    return () => {
+      window.removeEventListener("online", sync);
+      window.removeEventListener("focus", sync);
+    };
+  }, [user, me, pending, complete, home, loaded, revision]);
   useEffect(() => {
     if (open && step === "folders" && library === undefined)
       // the owner's only, as on the Media Library page: its watch list answers no one else
@@ -129,9 +174,6 @@ export function SetupDialog() {
   useEffect(() => {
     if (real) void loadPrefs();
   }, [real, loadPrefs]);
-  useEffect(() => {
-    if (real && !loaded) void loadProjects();
-  }, [real, loaded, loadProjects]);
   useSetupLive(open);
   const account = useMacAccount({ on: open && step === "account", first: "offered" });
   const wasSignedOut = useRef(false);
@@ -145,8 +187,30 @@ export function SetupDialog() {
   // the AI panel connected one: read the setup again now, so Continue lights up without waiting for the next look
   const onConnected = useCallback((on: boolean) => void (on && load()), [load]);
 
-  if (!real || !view || !open) return null;
-  if (entry) return <FirstVideo key={me.username} me={me} ready={loaded} onDismiss={() => setDismissed(me.username)} />;
+  if (!me) return null;
+  const dismiss = (remember: boolean) => {
+    if (remember) setupFlag(me.username, "explore").set(true);
+    setDismissed({ user: me.username, remember });
+  };
+  if (waiting) {
+    const failed = checked === user;
+    const close = () => {
+      dismiss(entry);
+      setParams((p) => (p.delete("setup"), p.delete("alone"), p.delete("first"), p), { replace: true });
+    };
+    return <Dialog open onOpenChange={(o) => !o && close()}>
+      <DialogContent>
+        <DialogTitle>{failed ? "Setup couldn’t load" : "Loading setup…"}</DialogTitle>
+        <DialogDescription>{failed ? "Check your connection and try again." : "You can close this window and return to setup later."}</DialogDescription>
+        <div className="flex gap-2">
+          {failed && <Button onClick={() => { setChecked(undefined); setRetry((n) => n + 1); }}>Retry</Button>}
+          <Button variant="outline" onClick={close}>{pathname === "/" ? "Explore Home" : "Close"}</Button>
+        </div>
+      </DialogContent>
+    </Dialog>;
+  }
+  if (!view || !open) return null;
+  if (entry) return loaded ? <FirstVideo key={me.username} me={me} onDismiss={dismiss} /> : null;
   if (!prefs) return null;
   const mine = TOOLS.filter((t) => canUse(me, t));
   const tools = view.tools ?? mine;
@@ -156,6 +220,7 @@ export function SetupDialog() {
     // On a project page the mounted project is itself the return destination.
     if (pathname === "/" && !view.first?.task && !setupFinished(view) &&
         (step === "social" || step === "agents" || step === "account" || step === "own" || step === "connect")) {
+      dismiss(false);
       void firstWriter().then((write) => write({ kind: step })).catch(() => saveFailed("Your place wasn’t saved. Try again."));
     }
     leave();

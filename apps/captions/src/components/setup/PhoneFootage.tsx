@@ -56,7 +56,8 @@ export function PhoneFootage() {
     finally { setBusy(false); }
   };
   return <section className="mb-4 grid gap-2 rounded-lg border p-4 text-sm">
-    <p>On your iPhone, open {workspace?.name ?? "this workspace"} and upload a video to the Media Library. You can follow the upload on your phone.</p>
+    <p>After connecting, open {workspace?.name ?? "this workspace"} on your iPhone and upload a video to the Media Library.</p>
+    {!clips.length && <p className="text-xs text-muted-foreground">No iPhone app? AirDrop the video to your Mac, then choose another source to open the file.</p>}
     {!!clips.length && <h3 className="font-medium">Your iPhone videos</h3>}
     {clips.map((clip) => <div className="flex items-center gap-2" key={clip.versionId}>
       {clip.thumbUrl && <img src={clip.thumbUrl} className="size-10 rounded object-cover" alt="" />}

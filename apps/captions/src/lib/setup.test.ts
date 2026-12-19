@@ -73,7 +73,7 @@ describe("setupOpen", () => {
   });
   it("opens by itself only on a first run that isn't finished", () => {
     expect(setupOpen(fresh, null, { firstRun: true, phone: false })).toBe(true);
-    expect(setupOpen(fresh, null, { firstRun: false, phone: false })).toBe(false); // a project, or more than one login
+    expect(setupOpen(fresh, null, { firstRun: false, phone: false })).toBe(false); // a workspace already exists
     expect(setupOpen({ done: true, tools: ["workshop"] }, null, { firstRun: true, phone: false })).toBe(false); // saved by the old setup
   });
 });
@@ -125,10 +125,11 @@ it("knows each tool's pages", () => {
   expect(toolForPath("/")).toBeNull();
 });
 
-describe("setup opens by itself only on a first sign-in", () => {
-  it("a first sign-in with no project opens it; a project closes it", () => {
-    expect(setupOpensItself({ logins: 1, loaded: true, projects: 0 })).toBe(true);
-    expect(setupOpensItself({ logins: 1, loaded: true, projects: 2 })).toBe(false);
+describe("automatic setup after a browser or app sign-in", () => {
+  it("waits for workspaces and only opens with none", () => {
+    expect(setupOpensItself({ loaded: false, projects: 0 })).toBe(false);
+    expect(setupOpensItself({ loaded: true, projects: 0 })).toBe(true);
+    expect(setupOpensItself({ loaded: true, projects: 2 })).toBe(false);
   });
 });
 
@@ -177,11 +178,10 @@ describe("What do you want to do first?", () => {
 
   it("lists every row of a job's tools from the tools' own list: the AI first in every job, then required, then optional, each once, never the workspace", () => {
     const edit = jobRows("edit", all);
-    // the Media Library and the AI Editor share a library, an AI and a transcription key: one row each, the required one
+    // A library is required by Media Library. Editing by hand needs no AI or transcription key.
     expect(edit.map((n) => [n.what, !!n.optional])).toEqual([
-      ["An AI provider", false],
+      ["An AI provider: automatic rough cuts", true],
       ["A Media Library", false],
-      ["A transcription key", false],
     ]);
     // a key the job works without is never asked for here: the tool's own checklist lists it
     for (const j of JOBS) expect(jobRows(j, all).some((n) => n.optional && n.form === "keys"), j).toBe(false);

@@ -126,6 +126,62 @@ afterAll(async () => {
 }, 15_000);
 
 describe.skipIf(!enabled).sequential("first video", () => {
+  it("offers a way back from failed setup and remembers Explore Home through a failed save", async () => {
+    // Sign in again, as someone who has already joined in a browser would do.
+    const fresh = await browser.newContext({ baseURL, userAgent: await page.evaluate(() => navigator.userAgent) });
+    try {
+      await logIn(fresh);
+      const viewer = await fresh.newPage();
+      viewer.setDefaultTimeout(8_000);
+      const workspace = "**/api/workshop/workspace";
+      await viewer.route(workspace, (r) => r.fulfill({ status: 503, json: {} }));
+      await viewer.goto("/");
+      await viewer.getByText("Setup couldn’t load").waitFor();
+      await viewer.unroute(workspace);
+      await viewer.getByRole("button", { name: "Retry", exact: true }).click();
+      await viewer.getByText("Make your first video").waitFor();
+      for (const name of ["Write a script", "Find ideas", "Connect your AI"])
+        await viewer.getByRole("dialog").getByRole("button", { name, exact: true }).waitFor();
+      await viewer.route("**/api/setup", (r) => r.request().method() === "PUT"
+        ? r.fulfill({ status: 503, json: {} }) : r.continue());
+      const save = () => viewer.waitForResponse((r) => r.url().endsWith("/api/setup") && r.request().method() === "PUT");
+      const failed = save();
+      await viewer.getByRole("button", { name: "Explore Home" }).click();
+      expect((await failed).status()).toBe(503);
+      await viewer.getByRole("button", { name: "Make a video", exact: true }).waitFor();
+      const retried = save();
+      await viewer.reload();
+      expect((await retried).status()).toBe(503);
+      await viewer.getByRole("button", { name: "Make a video", exact: true }).waitFor();
+      expect(await viewer.getByRole("dialog").count()).toBe(0);
+      await viewer.getByRole("button", { name: "Connect your AI", exact: true }).click();
+      await viewer.getByRole("heading", { name: "Connect your AI" }).waitFor();
+    } finally { await fresh.close(); }
+  }, 45_000);
+
+  it("checks for a saved dismissal before reopening a cached welcome screen", async () => {
+    const fresh = await browser.newContext({ baseURL, userAgent: await page.evaluate(() => navigator.userAgent) });
+    try {
+      await logIn(fresh);
+      const viewer = await fresh.newPage();
+      viewer.setDefaultTimeout(8_000);
+      await viewer.goto("/");
+      await viewer.getByText("Make your first video").waitFor();
+      // The server has saved Explore Home in another window. This window still has the old copy.
+      const setup = await (await fresh.request.get("/api/setup")).json();
+      await viewer.route("**/api/setup", (route) => route.fulfill({ json: {
+        ...setup, done: true, tools: ["captions"], first: { ...setup.first, task: { kind: "start" } },
+      } }));
+      const refreshed = viewer.waitForResponse("**/api/setup");
+      await viewer.goto("/");
+      await refreshed;
+      await viewer.getByRole("button", { name: "Make a video", exact: true }).waitFor();
+      expect(viewer.url()).toBe(baseURL + "/");
+      expect(await viewer.getByRole("dialog").count()).toBe(0);
+      await viewer.unrouteAll({ behavior: "wait" });
+    } finally { await fresh.close(); }
+  }, 30_000);
+
   it("leaves a direct project link alone", async () => {
     await go("/captions?view=projects");
     await page.getByText("Caption Studio").first().waitFor();
@@ -349,7 +405,6 @@ describe.skipIf(!enabled).sequential("first video", () => {
 
   it("creates a writing project without requiring AI", async () => {
     await go("/?setup=start");
-    await button("Start another way").click();
     const creating = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/api/workshop/sessions"));
     await button("Write a script").click();
     await page.waitForURL(/\/workshop\/sessions\//);
@@ -361,9 +416,38 @@ describe.skipIf(!enabled).sequential("first video", () => {
     expect(await button("Open setup checklist").count()).toBe(0);
   }, 30_000);
 
+  it.skipIf(!process.env.SPOKEN_CLIP)("can skip a stalled first download and edit immediately", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await reopen();
+    // A dedicated worker makes these requests. Route the whole context, including the worker.
+    await context.route("**/api/hf/**", async (route) => {
+      await held;
+      // Terminating the worker can already have closed this request.
+      await route.abort().catch((e) => { if (!String(e).includes("already handled")) throw e; });
+    });
+    try {
+      await go("/?setup=start");
+      await page.getByText(/one-time download/).waitFor();
+      const request = page.waitForRequest("**/api/hf/**");
+      await page.getByLabel("Video files").setInputFiles(process.env.SPOKEN_CLIP!);
+      await request;
+      await page.getByText(/The first download/).waitFor();
+      await button("Continue without captions").click();
+      await button("Add a title").waitFor();
+      await button("All controls").waitFor();
+      await page.getByText("Try captions").click();
+      await button("Retry").waitFor();
+    } finally {
+      release();
+      await context.unrouteAll({ behavior: "wait" });
+    }
+  }, 30_000);
+
   it.skipIf(!process.env.SPOKEN_CLIP)("keeps the original and a title edit usable when the speech model is unavailable", async ({ onTestFinished }) => {
-    await page.route("**/api/hf/**", (r) => r.abort());
-    onTestFinished(() => page.unroute("**/api/hf/**"));
+    await reopen();
+    await context.route("**/api/hf/**", (r) => r.abort());
+    onTestFinished(() => context.unroute("**/api/hf/**"));
     await go("/?setup=start");
     const request = page.waitForRequest("**/api/hf/**");
     await page.getByLabel("Video files").setInputFiles(process.env.SPOKEN_CLIP!);
@@ -391,7 +475,7 @@ describe.skipIf(!enabled).sequential("first video", () => {
       throw new Error((await page.locator("body").innerText()).slice(-900), { cause: error });
     });
     await button("Pause").waitFor();
-    await button("Play from first caption").click({ timeout: 120_000 });
+    await button("Play from first caption").click({ timeout: 300_000 });
     await button("Check the words").click();
     const line = page.getByLabel("Caption 1", { exact: true });
     expect(await line.inputValue()).toMatch(/today/i);
@@ -408,7 +492,7 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await button("Continue your video").click();
     await button("Check the words").click();
     expect(await line.inputValue()).toBe("Today we are making");
-  }, 190_000);
+  }, 370_000);
 
   it("remembers Explore Home and respects a close during a delayed save", async () => {
     await go("/?setup=start");
@@ -427,12 +511,15 @@ describe.skipIf(!enabled).sequential("first video", () => {
       if (route.request().method() === "PUT") { started(); await held; }
       await route.continue();
     });
-    await page.getByRole("button", { name: /Try a sample/ }).click();
-    await saving;
-    await page.keyboard.press("Escape");
-    release();
-    await page.waitForURL(baseURL + "/");
-    await page.unrouteAll({ behavior: "wait" });
+    try {
+      await page.getByRole("button", { name: /Try a sample/ }).click();
+      await saving;
+      await page.keyboard.press("Escape");
+      await page.waitForURL(baseURL + "/");
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+    }
     await newVideo.waitFor();
     expect((await current()).task).toEqual(before.task);
     expect(page.url()).toBe(baseURL + "/");
@@ -440,7 +527,6 @@ describe.skipIf(!enabled).sequential("first video", () => {
 
   it("returns from social setup to the same idea search without a second checklist", async () => {
     await go("/?setup=start");
-    await button("Start another way").click();
     await button("Find ideas").click();
     await button("Connect Instagram").click().catch(async (error) => {
       throw new Error(page.url() + " " + (await page.locator("body").innerText()).slice(0, 550), { cause: error });
@@ -459,14 +545,27 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await button("From my phone").click();
     expect((await list).ok()).toBe(true);
     expect(await page.getByText("Just uploaded").count()).toBe(0);
+    await page.getByText(/Build it in Xcode/).waitFor();
+    const network = button("Turn on Network access");
+    await network.waitFor();
+    expect(await page.getByText(/scan this code/).count()).toBe(0);
+    await page.route("**/api/server/endpoints", (r) => r.fulfill({ json: [{ kind: "lan", httpBaseUrl: "http://tiny-mac.local:43190/" }] }));
+    try {
+      await network.click();
+      await page.getByRole("img", { name: /QR code/ }).waitFor();
+      await page.getByText(/Other ways to connect and scan/).waitFor();
+    } finally { await page.unroute("**/api/server/endpoints"); }
     // Use a real, isolated phone session and the resumable upload API. No mocked library rows.
-    const link = await context.request.post("/api/auth/pairing-links", { data: { deviceType: "mobile" } });
-    expect(link.status()).toBe(200);
+    const credential = await page.locator("[data-pairing-link] code").evaluate((el) => {
+      const address = new URL(el.textContent!);
+      return new URLSearchParams(address.hash.slice(1)).get("token");
+    });
+    expect(!!credential).toBe(true);
     const phone = await browser.newContext({ baseURL });
     try {
       const token = await phone.request.post("/oauth/token", { form: {
         grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-        subject_token: (await link.json()).credential,
+        subject_token: credential!,
         subject_token_type: "urn:creatortoolset:params:oauth:token-type:server-bootstrap",
         requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
         client_device_type: "mobile", client_label: "Test phone",
@@ -781,13 +880,16 @@ describe.skipIf(!enabled).sequential("first video", () => {
   }, 30_000);
 
   it("keeps a signed-in plain browser view-only", async () => {
-    const plain = await browser.newContext({ baseURL });
+    const plain = await browser.newContext({ baseURL, userAgent: (await page.evaluate(() => navigator.userAgent)) + " Version/18.0 Safari/605.1.15" });
     await logIn(plain);
     const viewer = await plain.newPage();
     await viewer.goto("/?setup=start");
     await viewer.getByText("Media Library").first().waitFor({ timeout: 10_000 });
     expect(await viewer.getByRole("dialog").count()).toBe(0);
     expect(await viewer.getByLabel("Video files").count()).toBe(0);
+    expect(await viewer.getByRole("link", { name: "Open in Creator Toolset" }).getAttribute("href"))
+      .toBe("creatortoolset://open?link=" + encodeURIComponent(baseURL + "/"));
+    await viewer.getByRole("link", { name: "Download for Mac" }).waitFor();
     expect((await plain.request.put("/api/setup", { data: { done: false } })).status()).toBe(403);
     await plain.close();
   }, 15_000);

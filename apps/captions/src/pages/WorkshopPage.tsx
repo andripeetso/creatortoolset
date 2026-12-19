@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { cn } from "@/lib/utils";
 import { segmentItem, segmentList } from "@/components/SegmentedTabs";
 import { Link, useNavigate, useSearchParams } from "react-router";
-import { CircleCheck, Download, Link2, Loader2, NotebookPen, Pencil, Plus, TriangleAlert, X } from "lucide-react";
+import { CircleCheck, Download, Link2, Loader2, NotebookPen, Pencil, Plus, X } from "lucide-react";
 import { BrowseBar, type Chip } from "@/components/browse/Bar";
 import { BrowseList, ListRow, RowLink, type ListSection } from "@/components/browse/List";
 import { shownItems } from "@/components/browse/browse";
@@ -64,7 +64,7 @@ import {
   statusSteps,
 } from "@/lib/workshop";
 import { useCachedList, useCachedLoad } from "@/lib/local-cache";
-import { onSettingsClosed } from "@/lib/setup";
+import { onSettingsClosed, openSetupAt } from "@/lib/setup";
 import { warmRecentSessions } from "@/lib/warm-cache";
 import { useWorkspace } from "@/lib/workspace";
 import { promptDialog } from "@/lib/dialogs";
@@ -317,10 +317,9 @@ export default function WorkshopPage() {
 
         {/* an account that only reads here (Read, or a plain browser) writes nothing, so it needs no AI */}
         {editable && avail && !avail.ai && (
-          <p className="mb-4 flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-            <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-            Needs an AI provider
-          </p>
+          <button className="mb-4 self-start text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground" onClick={() => openSetupAt("agents", true)}>
+            Connect your AI for writing suggestions
+          </button>
         )}
 
         <div className={cn(segmentList, "mb-5 self-start overflow-x-auto")}>

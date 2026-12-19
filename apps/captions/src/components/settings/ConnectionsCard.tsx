@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Switch } from "@/components/ui/switch";
-import { getEndpoints, getPhoneNotifications, hostOf, setPhoneNotifications, type Endpoint, type PhoneNotifications } from "@/lib/access";
+import { untilAccess, getEndpoints, getPhoneNotifications, hostOf, setPhoneNotifications, type Endpoint, type PhoneNotifications } from "@/lib/access";
 import { setNetworkAccess, setReachFromAnywhere } from "@/lib/thisMac";
 import { Row, Status, markSave } from "./ui";
 import type { ThisMacState } from "./ThisMacSection";
@@ -68,16 +68,6 @@ export function PhoneNotificationsRow() {
   );
 }
 
-/** After a Network access change the server restarts: asks for its addresses each second until they say the new state (20 s at most). */
-async function untilAccess(on: boolean): Promise<Endpoint[] | null> {
-  for (let tries = 0; tries < 20; tries++) {
-    await new Promise((done) => setTimeout(done, 1000));
-    const list = await getEndpoints().catch(() => null);
-    if (list && list.some((e) => e.kind === "lan") === on) return list;
-  }
-  return null;
-}
-
 /**
  * This Mac's connections, rows of the This Mac section (ComputersSection) in its Mac app: Network access (other devices on the network reach it), the addresses it is
  * reachable at, and Reach from anywhere. Drawn only for the server on this Mac (ComputersSection): another server's
@@ -94,7 +84,12 @@ export function ConnectionsCard({ mac }: { mac: ThisMacState | null }) {
       () => setFailed(true),
     );
   }, []);
-  useEffect(load, [load]);
+  useEffect(() => {
+    load();
+    // Creating a phone link can turn on Network access in this same window.
+    window.addEventListener("ct-network-access", load);
+    return () => window.removeEventListener("ct-network-access", load);
+  }, [load]);
   const lan = endpoints?.find((e) => e.kind === "lan");
   const turn = async (on: boolean) => {
     setBusy(true);

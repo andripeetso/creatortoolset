@@ -13,7 +13,8 @@ vi.mock("./transcribe", async (original) => ({
   })),
 }));
 
-import { captionThisVideo, useStudio } from "./store";
+import { extractAudio } from "./audio";
+import { captionThisVideo, skipPreviewCaptions, useStudio } from "./store";
 import { FIRST_JOB_MODEL, persistEngine, transcribeAudio } from "./transcribe";
 
 const video = (name: string) => new File([new Uint8Array(8)], name, { type: "video/mp4" });
@@ -60,5 +61,23 @@ describe("captionThisVideo", () => {
     // the words are the end: no AI pass is asked for after them
     expect(useStudio.getState().autoCadence).toBe(false);
     expect(fetched).not.toHaveBeenCalled();
+  });
+
+  it("stops the preview worker and ignores late results after a retry", async () => {
+    const cancel = vi.fn();
+    let finish!: () => void;
+    const late = new Promise<[]>((resolve) => { finish = () => resolve([]); });
+    vi.mocked(transcribeAudio).mockReturnValueOnce({ promise: late, cancel });
+    vi.mocked(extractAudio).mockResolvedValueOnce({ pcm: new Float32Array([1]), peaks: new Float32Array(1), duration: 1 });
+    captionThisVideo(video("talk.mp4"), { dimensions: { w: 640, h: 360, duration: 1 } });
+    await vi.waitFor(() => expect(vi.mocked(transcribeAudio).mock.results.at(-1)?.value.cancel).toBe(cancel));
+    skipPreviewCaptions();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(useStudio.getState().status.phase).toBe("idle");
+    await useStudio.getState().runTranscription();
+    await vi.waitFor(() => expect(useStudio.getState().status.phase).toBe("done"));
+    finish();
+    await late;
+    expect(useStudio.getState().words.map((w) => w.text)).toEqual(["hello"]);
   });
 });

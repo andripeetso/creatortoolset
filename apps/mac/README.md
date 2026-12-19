@@ -133,17 +133,17 @@ and opens `http://127.0.0.1:43128` once `/api/health` answers (polled every 200 
 2. Once `/api/health` answers, the app signs the window in by itself: `GET /api/auth/check` with the window's
    cookies, and if that isn't signed in, `POST /api/auth/login` as the owner. The cookie it gets goes into the
    window's WebKit store before the page loads, so the sign-in page never shows.
-3. This Mac pairs as the owner's AI device (`POST /api/devices`, see "Runs your AI") with no toggle. On a server
-   with `CT_LOCAL=1` the server puts the default Claude provider on the owner's first paired Mac, so the AI answers
-   once `claude` is installed and signed in.
-4. A new account opening Home sees **Make your first video**. Choose or drop a clip for captions,
-   try the included sample with timed words, or arrange several clips in the Editor. **Edit without captions**
-   opens a manual edit. **Start another way** offers the Media Library, phone, writing and connections.
-   **Explore Home** skips setup. Home can reopen the current workspace’s first project. Appearance,
-   work preferences and provider setup stay available separately, and opening a project link goes straight to it.
-   - For one clip, check the words or add a title. **Try captions** lets you choose a language and retry
-     if the first pass missed speech. **Export MP4** → **Export on this computer** opens the save panel.
+3. This Mac registers with the local account so it can report its folders. AI starts off. **Connect your AI**
+   starts the runner and helps you connect a provider when you choose to use one.
+4. An account with no workspaces and unfinished setup sees **Make your first video** on Home, even after
+   signing in from a browser. A project link opens that project directly. Choose **Try a sample** for a
+   12-second clip with editable words, **Write a script**, **Find ideas**, or **Explore Home** to skip setup.
+   **Start another way** offers the Media Library, phone and social accounts.
+   - Drop one video for automatic captions. The speech model downloads once (about 300 MB). Play the original
+     while it loads or choose **Continue without captions**. You can add a title and choose **Try captions**
+     to pick a language and retry. **Export MP4** → **Export on this computer** opens the save panel.
      Leave **Show in Finder after saving** on to locate the finished file.
+   - **Edit without captions** opens a manual edit for a single clip.
    - For several clips, arrange them before opening Editor. In the timeline, play the first cut,
      trim at the playhead and use Undo to restore it. **Export MP4** saves the edit and prepares its
      video. Once ready, use **Show in Finder** for a local render or **Download MP4** for a server copy.
@@ -151,11 +151,8 @@ and opens `http://127.0.0.1:43128` once `/api/health` answers (polled every 200 
      **Find missing files**. Check the destination if the last export was unconfirmed. Reopening the
      project does not start another export.
 
-The optional account sign-in is not part of this: the server on your Mac works without one.
-
-The app's window is the way in: it has no "open in browser". The server keeps one-time sign-in links
-(`POST /api/auth/link`, then `GET /api/auth/link/<code>` shows the page and `POST` on it signs in: one use, 60 s, memory only, never logged) for pairing a phone
-later; nothing in the app uses them yet.
+You can connect a Creator Toolset account later in Settings. For an iPhone, choose **From my phone** under
+**Start another way** or use **Settings → Computers → Create link**. The [iPhone app](../ios) uses the code once.
 
 ### Plug-ins
 
@@ -228,10 +225,10 @@ A plug-in is a folder the person's own AI writes into `~/Library/Application Sup
 
 ### Network access
 
-Off by default: the server listens on `127.0.0.1` only. The switch **This Mac → Network access** restarts the
-server on every interface (`HOST=0.0.0.0`); nothing is asked. Phones on this network then pair with a link made in
-Settings → Computers, or come through the account; none of them signs in with a password (macOS may ask to allow
-incoming connections for node: allow it, or phones on this network can't connect). The owner's password stays
+The server listens on `127.0.0.1` by default. **Turn on Network access** beside a phone link or use the
+**Network access** switch in **Settings → Computers**. This restarts the server on all interfaces
+(`HOST=0.0.0.0`). When the QR code appears, use **Other ways to connect** in the iPhone app on the same Wi-Fi.
+If macOS asks, allow incoming connections for Node. The owner's password stays
 `APP_SECRET` unless one was set before, and a username/password sign-in from any address but loopback is refused
 while it is (`CT_LOCAL=1`, `api/auth.ts`).
 
@@ -418,9 +415,9 @@ Closing the last window takes the app out of the Dock and the app switcher; it s
 
 ## Runs your AI
 
-Any signed-in account can use this Mac for its AI. With the server on this Mac it is on by itself (see "First
-run"); for another server, turn **Take work from this server** on (menu bar or This Mac). The first time, the app
-pairs this Mac with the account: `POST /api/devices` with the window's cookies, body `{name, version}`.
+Any signed-in account can use this Mac for its AI. Choose **Connect your AI** or turn on
+**Take work from this server** for the current server. If this Mac hasn’t registered yet, the app sends
+`POST /api/devices` with the window’s cookies and the computer’s name and version.
 The site returns a device token once. The token goes to the Keychain (service
 `com.creatortoolset.mac.device`, account = the site's host); the device id goes to
 UserDefaults. Turning it off stops the runner and keeps the pairing. **Remove this Mac from the account** also

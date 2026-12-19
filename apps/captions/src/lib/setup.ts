@@ -116,13 +116,17 @@ export function openSetupAt(step: SetupStep, alone = false): void {
   window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
 }
 
-/**
- * Whether setup opens by itself: only on an account's first sign-in (an account with more than one login never gets it,
- * whatever this browser remembers: a new address has no memory of it), and only once its projects have really loaded
- * and it has none. Recomputed on every change, so a project arriving closes it. Settings → Setup and ?setup= always open it.
- */
-export const setupOpensItself = (a: { logins: number | null | undefined; loaded: boolean; projects: number }): boolean =>
-  (a.logins ?? 0) <= 1 && a.loaded && a.projects === 0;
+/** Joining in a plain browser also counts as a login. Only saved setup and actual work count here. */
+export const setupOpensItself = (a: { loaded: boolean; projects: number }): boolean =>
+  a.loaded && a.projects === 0;
+
+export function setupFlag(user: string, flag: "explore" | "hide-ai") {
+  const key = "ct-setup:" + flag + ":" + user;
+  return {
+    get: () => read("local", key) === "1",
+    set: (on: boolean) => write("local", key, on ? "1" : ""),
+  };
+}
 
 /** The tool a page belongs to, by its path (App.tsx's routes), for the first-open checklist. */
 export function toolForPath(p: string): Tool | null {
@@ -379,7 +383,7 @@ export async function confirmHeavy(feature: Feature, count = 1): Promise<boolean
 export const JOB_SETUP: Record<Job, { name: string; tools: readonly Tool[] }> = {
   ideas: { name: "Find ideas in posts I like", tools: ["instagram"] },
   write: { name: "Write scripts and posts", tools: ["workshop"] },
-  edit: { name: "Edit my videos", tools: ["media", "editor"] },
+  edit: { name: "Edit my videos", tools: ["editor", "media"] },
   captions: { name: "Add captions to a video", tools: ["captions"] },
   look: { name: "Just look around", tools: [] },
 };

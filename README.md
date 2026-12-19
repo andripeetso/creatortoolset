@@ -135,10 +135,11 @@ The chat list keeps your last 100 chats, each marked with its workspace, and you
 ## Phone
 
 The iPhone app talks to any Creator Toolset server, your Mac included. Chat with the assistant, watch your edits and Review
-videos, upload from the camera roll (uploads keep going with the phone locked), and read your scripts while you film. Pair
-it in **Settings → Computers → Add phone**, which shows a QR code. A phone reaches your Mac only while the Mac app runs
-with **Network access** on. For now you build the app yourself in Xcode from
-[apps/ios](apps/ios).
+videos, upload from the camera roll (uploads keep going with the phone locked), and read your scripts while you film.
+Build [the iPhone app](apps/ios) in Xcode. On your Mac, choose **Start another way → From my phone** on the first
+screen or **Settings → Computers → Create link** later. For a local connection, use the same Wi-Fi network, turn
+on **Network access** when offered and keep the Mac app running. On the iPhone, choose **Other ways to connect**
+and scan the QR code.
 
 ## Workspaces and teams
 
@@ -226,7 +227,18 @@ menu to switch between This Mac and any server of yours (⌥⌘1 to ⌥⌘9), a 
 | Your own server | [SELF_HOSTING.md](SELF_HOSTING.md), the Docker kit | x86_64 Linux, 4 vCPU, 8 GB RAM, ports 80 and 443 open, a domain |
 | From source | The commands below | Node.js 22 or newer, pnpm 10, `ffmpeg` and `zip` |
 
-The first open shows a few setup screens, each one skippable. From source:
+### Start on your Mac
+
+Open **This Mac** and choose **Try a sample** to edit a 12-second video with captions right away.
+For your own footage, drop one clip for automatic captions (about 300 MB to download the speech model
+the first time). You can play the clip while it loads or **Continue without captions** and retry later.
+Choose **Edit without captions** or drop several clips to arrange a manual cut.
+
+**Write a script**, **Find ideas** and **Connect your AI** are on the same screen. You can write and edit
+by hand without an AI provider. **Explore Home** takes you to all your tools. On a server with sign-in,
+a plain browser lets you view work. Open the Mac app to create or edit.
+
+### Run from source
 
 ```sh
 git clone <this repository> creatortoolset
@@ -255,7 +267,7 @@ Your own computers can join one account through a Cloudflare Tunnel ([apps/relay
 
 - **The code is MIT.** Use it, change it, run it for your clients.
 - **You bring the AI and the keys.** The public code has no payment or billing.
-- **No account is needed for the Mac app.** Its first run offers Sign in with Apple or Google, and you can skip it.
+- **No outside account is needed for This Mac.** The app signs you in locally. You can connect an account later in Settings.
 - **Anonymous usage and crash reports** go from the downloaded Mac app to creatortoolset.com. They hold no name, account, file
   or content. Turn them off in **Settings → General → Usage and crash reports**.
 - **Creator Toolset Cloud is not open to add yet.** The Mac app shows it as "Coming soon".

@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { ConnectStepView, CONNECT_COMMAND, HERE, PhoneRowView, mintPhoneLink, type PhoneState } from "./ConnectStep";
+import { AgentsStepView } from "./AgentsStep";
 import { serverUrl } from "./computers";
 
 const base = {
@@ -81,6 +82,13 @@ it("never sends a person to Network access or a password first: the link is made
   }
 });
 
+it("only suggests scanning when there is an address and a QR code", () => {
+  const empty = phone({ ...made, urls: [] });
+  expect(empty).toContain("No address is available");
+  expect(empty).toContain("Xcode");
+  expect(empty).not.toMatch(/scan|QR code/i);
+});
+
 it("draws the live link as the pairing card, and offers Create link once it is gone", () => {
   const live = phone(made, { now: 1_000 });
   expect(live).toContain("Pairing link");
@@ -126,6 +134,12 @@ it("allows plain http only on this network, and refuses other schemes and empty 
   expect(serverUrl("javascript:alert(1)")).toBeNull();
   expect(serverUrl("ftp://studio.example.com")).toBeNull();
   expect(serverUrl("   ")).toBeNull();
+});
+
+it("offers the Mac’s runner inside the app on a hosted server, even before it has registered", () => {
+  const html = renderToStaticMarkup(<AgentsStepView here="This Mac" others={[]} picked={base.picked} hosted macApp mine={<p>Take work from this server</p>} />);
+  expect(html).toContain("Take work from this server");
+  expect(html).not.toContain("Download the Mac app");
 });
 
 it("on a hosted server: no row for this server and no add-a-computer form, the Mac app line instead", () => {
