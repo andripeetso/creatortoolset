@@ -8,9 +8,33 @@ Copies).
 The server hands these files out itself, at `<server>/helper/`, so the computer needs nothing but the server's
 address.
 
-## Install
+## Media Library and Editor work
 
-In Creator Toolset: Settings → Computers → Add computer → Linux. It shows a one-time code (10 minutes, works once) and
+For proxies, frame inspection and renders, choose Settings → Computers → Add computer → Linux → Media Library and Editor.
+For library jobs on network shares without Editor work, choose Media Library only. Both use the same video service.
+It runs separately from the speech helper. Each service needs its own one-time code.
+
+On the Linux computer, install Node 22, pnpm 10, FFmpeg and systemd. Under [Creator Toolset](https://creatortoolset.com/api/landing/github)
+→ Releases, download the source for the same version as the Mac app. Run these commands in its top folder as the user
+who will run the service.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter @creator-toolset/captions build
+```
+
+Then run the pairing command from Settings in the same folder. It gets the installer from the server over HTTPS. Keep the source folder in place. The service runs the build in that
+folder and stores its token in `~/.config/ct-library-worker.env` with owner-only permissions. Connect network shares
+on Linux so the service can see the same media as the other computers.
+
+To change work, use Settings → Computers → the computer’s menu → Set up → Change work. Run the command on Linux when
+the computer is idle. It restarts the service with the same pairing. Library-only work reads media on connected network
+shares and in its own cache and job folders. Editor work can use files the Linux user can read and takes one library
+job at a time. Load balancing preferences apply to the work the computer accepts.
+
+## Speech and copies
+
+Choose Settings → Computers → Add computer → Linux → Speech and copies. It shows a one-time code (10 minutes, works once) and
 this command, to run on the Linux computer as the user it should run under:
 
 ```sh

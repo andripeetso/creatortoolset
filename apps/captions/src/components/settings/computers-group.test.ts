@@ -54,6 +54,8 @@ describe("groupComputers", () => {
     const linux = mac({ owner: "andri" });
     const pc: Listed = { ...linux, report: { ...linux.report!, machine: { ...linux.report!.machine!, os: "linux" } } };
     expect(kindOf(pc)).toBeNull();
+    expect(kindOf({ ...pc, kinds: ["transcribe", "copy", "folder-list", "helper-check"] })).toBe("Speech and copies");
+    expect(kindOf({ ...pc, kinds: ["copy", "folder-list", "helper-check"] })).toBe("Copies");
     const work = { v: 1, steps: [], library: true as const };
     expect(kindOf({ ...pc, work: { ...work, libraryOnly: true } })).toBe("Media Library only");
     expect(kindOf({ ...pc, work })).toBe("Media Library and Editor");

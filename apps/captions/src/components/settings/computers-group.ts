@@ -1,3 +1,4 @@
+import { linuxRole } from "./linux-setup";
 import type { ProvidersView } from "@contracts/providers";
 
 export type Listed = ProvidersView["devices"][number];
@@ -39,6 +40,7 @@ export const kindOf = (d: Listed): string | null => {
   if (d.owner === "workspace") return "Editor";
   const os = d.report?.machine?.os;
   if (!os || os === "mac") return "Mac app";
+  if (os === "linux") return linuxRole(d);
   if (!d.work) return null;
   return d.work.library ? "Media Library and Editor" : "Editor";
 };

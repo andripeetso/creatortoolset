@@ -13,7 +13,8 @@ import { Button } from "@/components/ui/button";
 import { DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Switch } from "@/components/ui/switch";
-import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, markSave, Row, RowMenu, Section, Status } from "./ui";
+import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, markSave, Row, RowMenu, Section, SettingsSelect, Status } from "./ui";
+import { linuxCommand, linuxWork, workDetails, type LinuxWork } from "./linux-setup";
 import { CopyBox } from "./copy-box";
 import { fmtAgo } from "./helpers";
 import { groupComputers, kindOf, type ComputerGroup, type Listed, type ThisMacNames } from "./computers-group";
@@ -166,7 +167,7 @@ export function ComputersSection() {
         </Section>
       )}
 
-      <AddComputerDialog open={adding} onOpenChange={setAdding} macApp={inMac} computers={computers} />
+      <AddComputerDialog open={adding} onOpenChange={setAdding} macApp={inMac} version={bridge?.version} computers={computers} />
     </>
   );
 }
@@ -322,18 +323,11 @@ function OfflineRow({ group, preference, onChanged }: { group: ComputerGroup; pr
   );
 }
 
-/**
- * Add computer: the Mac app is the way that works today. In the Mac app, the Existing server row opens Add server on
- * its Servers page (a browser cannot list servers). The close X takes no focus on open.
- */
-/** The one command a Linux computer runs: the server hands out the helper (public/helper) and the computer swaps the code for its token. */
-export const linuxCommand = (url: string, code: string) => `curl -fsSL ${url}/helper/install.sh | sh -s -- ${url} ${code}`;
-
 /** A computer's Help screen (setup/HelperStep.tsx) in a dialog: its row's Set up. */
 function HelperDialog({ device, name, onClose }: { device: string; name: string; onClose: () => void }) {
   return (
     <SettingsDialog open onOpenChange={(o) => !o && onClose()}>
-      <SettingsDialogContent className="sm:max-w-xl" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
+      <SettingsDialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
         <DialogHeader>
           <DialogTitle>Set up {name}</DialogTitle>
         </DialogHeader>
@@ -391,7 +385,7 @@ function LibraryWork({ device }: { device: string }) {
   );
 }
 
-function AddComputerDialog({ open, onOpenChange, macApp, computers }: { open: boolean; onOpenChange: (o: boolean) => void; macApp: boolean; computers: Listed[] }) {
+function AddComputerDialog({ open, onOpenChange, macApp, version, computers }: { open: boolean; onOpenChange: (o: boolean) => void; macApp: boolean; version?: string; computers: Listed[] }) {
   const navigate = useNavigate();
   // the computers there when it opened: one added after is the new one, and its Help screen follows here
   const known = useRef<Set<string> | null>(null);
@@ -403,18 +397,19 @@ function AddComputerDialog({ open, onOpenChange, macApp, computers }: { open: bo
   if (fresh) {
     return (
       <SettingsDialog open={open} onOpenChange={onOpenChange}>
-        <SettingsDialogContent className="sm:max-w-xl" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
+        <SettingsDialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
           <DialogHeader>
             <DialogTitle>Set up {fresh.name}</DialogTitle>
           </DialogHeader>
           <HelperSetup device={fresh.id} />
+          <LibraryWork device={fresh.id} />
         </SettingsDialogContent>
       </SettingsDialog>
     );
   }
   return (
     <SettingsDialog open={open} onOpenChange={onOpenChange}>
-      <SettingsDialogContent className="sm:max-w-md" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
+      <SettingsDialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
         <DialogHeader>
           <DialogTitle>Add computer</DialogTitle>
         </DialogHeader>
@@ -450,7 +445,7 @@ function AddComputerDialog({ open, onOpenChange, macApp, computers }: { open: bo
             )}
           </TabsContent>
           <TabsContent value="linux" className="pt-2">
-            <LinuxSteps />
+            <LinuxSteps version={version} />
           </TabsContent>
         </Tabs>
         <p className="text-xs text-muted-foreground">Setup continues here once the computer is added.</p>
@@ -461,11 +456,9 @@ function AddComputerDialog({ open, onOpenChange, macApp, computers }: { open: bo
 
 type LinuxCode = { code: string; url: string | null; expiresAt: number };
 
-/**
- * A Linux computer (with or without a graphics card) runs speech models for this account: a one-time code (10 minutes,
- * works once) inside the one command to run there. Made when the tab opens, and again when it runs out.
- */
-function LinuxSteps() {
+/** A one-time code for either Linux service. Renew it while the user prepares the computer. */
+function LinuxSteps({ version }: { version?: string }) {
+  const [work, setWork] = useState<LinuxWork>("speech");
   const [code, setCode] = useState<LinuxCode | null | undefined>(undefined); // undefined: making one; null: couldn't
   const mint = useCallback(() => {
     setCode(undefined);
@@ -485,10 +478,31 @@ function LinuxSteps() {
   if (code === null) return <Card><ErrorRow title="Could not create a code" detail="Check the connection, then try again." retry={mint} /></Card>;
   // "Network access" is the switch's name in the Mac app
   if (!code.url) return <Status tone="attention">Needs Network access, in the Creator Toolset Mac app</Status>;
+  const server = new URL(code.url);
+  if (server.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(server.hostname)) {
+    return <Status tone="attention">Linux setup needs an HTTPS address. Open this server over HTTPS to add a computer.</Status>;
+  }
   return (
     <div className="space-y-3 text-sm">
-      <p>Run this on the Linux computer, as the user it should run under.</p>
-      <CopyBox text={linuxCommand(code.url, code.code)} />
+      <Card>
+        <Row title="Work" control={<SettingsSelect label="Work" value={work} onValueChange={(v) => setWork(v as LinuxWork)} options={linuxWork} />} />
+      </Card>
+      <p>{workDetails[work]}</p>
+      {work === "speech" ? (
+        <p>Run this on the Linux computer as the user who will run the service.</p>
+      ) : (
+        <>
+          <p>
+            On Linux with Node 22, pnpm 10, FFmpeg and systemd, open{" "}
+            <a className="underline" href="https://creatortoolset.com/api/landing/github" target="_blank" rel="noreferrer">Creator Toolset</a>
+            {" "}and download the source under Releases{version ? " for v" + version + " to match this Mac" : ""}.
+            Build once in the extracted folder.
+          </p>
+          <CopyBox text="pnpm install --frozen-lockfile && pnpm --filter @creator-toolset/captions build" />
+          <p>Then run this in the same folder.</p>
+        </>
+      )}
+      <CopyBox key={work + code.code} text={linuxCommand(code.url, code.code, work)} />
       <p className="text-xs text-muted-foreground">The code {code.code} works once, for 10 minutes.</p>
     </div>
   );

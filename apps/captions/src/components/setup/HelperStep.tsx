@@ -3,6 +3,8 @@ import { Check } from "lucide-react";
 import { HELPER_CHECK_KIND, TRANSCRIBE_KIND, type HelperCheck } from "@contracts/devices";
 import { DEFAULT_WEIGHT, LOAD_PREFERENCES, type Balance } from "@contracts/providers";
 import { connectFor, sourcesOf, STORAGE_ROLES, type StorageFolder, type StorageView } from "@contracts/storage";
+import { CopyBox } from "@/components/settings/copy-box";
+import { changeLinuxWork, linuxRole, workDetails } from "@/components/settings/linux-setup";
 import { Button } from "@/components/ui/button";
 import { Card, Row, SettingsSelect, Status } from "@/components/settings/ui";
 import { call, ConnectDialog, type Computer } from "@/components/settings/StorageRows";
@@ -24,12 +26,16 @@ import { openSetupAt } from "@/lib/setup";
 /** "A", "A and B", "A, B and C". */
 export const andList = (xs: string[]) => (xs.length < 2 ? (xs[0] ?? "") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
 
-/** What the computer takes, in words: a Mac draws and renders; a computer that only lists speech models takes transcripts. */
-export const workOf = (d: Pick<Computer, "kinds" | "report">): string =>
-  d.report?.machine?.os !== "mac" && (d.kinds ?? []).every((k) => k === TRANSCRIBE_KIND || k === HELPER_CHECK_KIND) ? "transcripts" : "drafts and renders";
+export function workOf(d: Pick<Computer, "kinds" | "report" | "work">): string {
+  if (d.report?.machine?.os === "linux") {
+    if (d.work) return d.work.libraryOnly ? "Media Library work" : "drafts and renders";
+    return d.kinds?.includes(TRANSCRIBE_KIND) ? "transcripts" : "copies";
+  }
+  return d.report?.machine?.os !== "mac" && (d.kinds ?? []).every((k) => k === TRANSCRIBE_KIND || k === HELPER_CHECK_KIND) ? "transcripts" : "drafts and renders";
+}
 
 /** What a test that went well ends on, the work this computer is used for; null while it has not, or a folder failed. */
-export function readyLine(d: Pick<Computer, "kinds" | "report">, check: HelperCheck | undefined): string | null {
+export function readyLine(d: Pick<Computer, "kinds" | "report" | "work">, check: HelperCheck | undefined): string | null {
   if (!check || !check.ffmpeg || !check.encode || check.folders.some((f) => !f.ok)) return null;
   const work = workOf(d);
   // transcripts come from the server, never from a folder
@@ -86,6 +92,7 @@ export function HelperSetup({ device }: { device: string }) {
   const os = d.report?.machine?.os;
   const check = d.check;
   const ready = readyLine(d, check);
+  const video = os === "linux" && d.work?.library;
   const updated = d.kinds?.includes(HELPER_CHECK_KIND);
   const names = new Map(view.devices.map((x) => [x.id, x.name]));
   const folders = sharedFolders(storage, device);
@@ -114,16 +121,22 @@ export function HelperSetup({ device }: { device: string }) {
   return (
     <div className="space-y-5">
       <Card>
-        <Row
-          title="Creator Toolset"
-          status={!d.online ? <Status tone="attention">Offline: open Creator Toolset on {d.name}</Status> : !updated ? <Status tone="attention">Update Creator Toolset on {d.name}</Status> : undefined}
-          control={d.online && updated ? ok : undefined}
-        />
-        <Row
-          title="Video renders"
-          status={check && !check.ffmpeg ? <Status tone="broken">{os === "linux" ? "Needs ffmpeg: sudo apt install ffmpeg" : "Needs ffmpeg"}</Status> : undefined}
-          control={check?.ffmpeg ? ok : undefined}
-        />
+        {video ? (
+          <LinuxVideoSetup computer={d} />
+        ) : (
+          <>
+            <Row
+              title="Creator Toolset"
+              status={!d.online ? <Status tone="attention">Offline: open Creator Toolset on {d.name}</Status> : !updated ? <Status tone="attention">Update Creator Toolset on {d.name}</Status> : undefined}
+              control={d.online && updated ? ok : undefined}
+            />
+            <Row
+              title={os === "linux" ? "Video tools" : "Video renders"}
+              status={check && !check.ffmpeg ? <Status tone="broken">{os === "linux" ? "Needs ffmpeg: sudo apt install ffmpeg" : "Needs ffmpeg"}</Status> : undefined}
+              control={check?.ffmpeg ? ok : undefined}
+            />
+          </>
+        )}
         {aiShown && (
           <Row
             title="AI"
@@ -157,24 +170,26 @@ export function HelperSetup({ device }: { device: string }) {
         </Card>
       )}
 
-      <Card>
-        <Row
-          title="Test run"
-          description={ready ?? "Reads a file in each folder and times a short video render."}
-          status={problem ? <Status tone="broken">{problem}</Status> : check?.ffmpeg && !check.encode ? <Status tone="broken">Video render failed on {d.name}</Status> : undefined}
-          control={
-            <Button size="sm" variant="outline" className="min-w-20" disabled={testing || !d.online || !updated} onClick={() => void test()}>
-              {testing ? "Testing…" : "Test"}
-            </Button>
-          }
-        />
-        {check && admin && weight !== null && (
+      {(!video || updated) && (
+        <Card>
           <Row
-            title="Heavy work share"
-            control={<SettingsSelect label="Heavy work share" value={String(weight)} onValueChange={pickWeight} options={LOAD_PREFERENCES.map((p) => ({ value: String(p.value), label: p.label }))} />}
+            title="Test run"
+            description={ready ?? "Reads a file in each folder and times a short video render."}
+            status={problem ? <Status tone="broken">{problem}</Status> : check?.ffmpeg && !check.encode ? <Status tone="broken">Video render failed on {d.name}</Status> : undefined}
+            control={
+              <Button size="sm" variant="outline" className="min-w-20" disabled={testing || !d.online || !updated} onClick={() => void test()}>
+                {testing ? "Testing…" : "Test"}
+              </Button>
+            }
           />
-        )}
-      </Card>
+          {check && admin && weight !== null && (
+            <Row
+              title="Heavy work share"
+              control={<SettingsSelect label="Heavy work share" value={String(weight)} onValueChange={pickWeight} options={LOAD_PREFERENCES.map((p) => ({ value: String(p.value), label: p.label }))} />}
+            />
+          )}
+        </Card>
+      )}
 
       {connect && connect.mount && (
         <ConnectDialog
@@ -188,6 +203,34 @@ export function HelperSetup({ device }: { device: string }) {
         />
       )}
     </div>
+  );
+}
+
+/** The video service reports work directly. Only the separate speech helper can run the setup test. */
+export function LinuxVideoSetup({ computer }: { computer: Computer }) {
+  const next = computer.work?.libraryOnly ? "editor" : "library";
+  const [requested, setRequested] = useState<typeof next | null>(null);
+  const changing = requested === next;
+  const server = window.location.origin;
+  return (
+    <>
+      <Row
+        title={linuxRole(computer)}
+        status={!computer.online ? <Status tone="attention">Offline</Status> : undefined}
+        control={<Button size="sm" variant="outline" aria-expanded={changing} onClick={() => setRequested(changing ? null : next)}>Change work</Button>}
+      />
+      {changing && (
+        <div className="space-y-2 p-3 text-sm">
+          <p>{next === "editor" ? "Add Editor work" : "Use Media Library only"}</p>
+          <p>{workDetails[next]}</p>
+          <p>
+            Run this on {computer.name} when it’s idle{server.startsWith("https://") ? "" : ", from the latest Creator Toolset source folder"}.
+            It restarts the service and keeps this computer connected to the account.
+          </p>
+          <CopyBox key={next} text={changeLinuxWork(next, server)} />
+        </div>
+      )}
+    </>
   );
 }
 

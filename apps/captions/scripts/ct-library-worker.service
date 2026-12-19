@@ -1,17 +1,7 @@
-# A Linux computer that takes Media Library work from a Creator Toolset server (api/work/computer.ts, CT_WORKER_KINDS=library):
-# proxies, waveforms, frame strips, fingerprints, transcripts and shot descriptions, reading each clip in place on the
-# network shares it has connected. A systemd --user unit; fill in the two paths, then:
-#
-#   cp ct-library-worker.service ~/.config/systemd/user/ && systemctl --user daemon-reload
-#   install -m 600 /dev/null ~/.config/ct-library-worker.env    # then write the two lines below into it
-#     CT_WORKER=https://your.server.example
-#     CT_DEVICE_TOKEN=ctd_...
-#   The token: a pair code from Settings → Computers → Add computer → Linux, then
-#     curl -s https://your.server.example/api/devices/pair -H 'content-type: application/json' \
-#       -d "{\"code\":\"<code>\",\"name\":\"$(hostname)\"}"            # answers {"token":"ctd_..."}
-#   systemctl --user enable --now ct-library-worker && loginctl enable-linger "$USER"
-#   cp ct-library-worker-env.path ct-library-worker-env.service ~/.config/systemd/user/ && systemctl --user daemon-reload
-#   systemctl --user enable --now ct-library-worker-env.path
+# Linux video work. Build the public source and use Settings → Computers → Add computer → Linux.
+# public/helper/setup-linux-worker.mjs installs this unit, the token watcher and the chosen work.
+# To change it later, use the command under the computer's Set up. To run while logged out:
+#   loginctl enable-linger "$USER"
 #
 # A token the server refuses (the computer removed, or added again elsewhere) for five minutes stops it with exit 78,
 # which is not restarted. Once it is added again and the new token is in the env file, ct-library-worker-env.path starts
