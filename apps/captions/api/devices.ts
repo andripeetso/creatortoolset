@@ -26,7 +26,7 @@ import { scanCursor, waitForScan } from "./library/scan-notices";
 import { readerKey, recordScan } from "./library/scans";
 import { filmedForDevice, indexForDevice, relayFolders } from "./library/report";
 import { parseFilmed, parseOnMac } from "./library/on-mac";
-import { deviceOf, deviceForToken, forViewer, isOnline, listDevices, mintPairCode, moveProviders, pairDevice, pairWithCode, renameDevice, revokeDevice, setDeviceKinds, setDeviceWork, touchDevice } from "./lib/devices";
+import { deviceOf, deviceForToken, forViewer, isOnline, listDevices, mintPairCode, moveProviders, noteWorkerRelease, pairDevice, pairWithCode, renameDevice, revokeDevice, setDeviceKinds, setDeviceWork, touchDevice } from "./lib/devices";
 import { clearTries, waitFor, wrongTry } from "./lib/sign-in-code";
 import { findUser } from "./users";
 import { resolveGranted } from "./lib/packs";
@@ -98,6 +98,20 @@ devicesApp.use("/relay/*", async (c, next) => {
     if (d) noteRunnerCall(d.id);
   }
   await next();
+});
+
+// An install check must not make a stopped worker appear online.
+devicesApp.get("/relay/identity", (c) => {
+  const d = deviceForToken(c.req.header("authorization"));
+  c.header("Cache-Control", "no-store");
+  return d ? c.json({ id: d.id }) : c.json({ error: "Unauthorized" }, 401);
+});
+
+devicesApp.put("/relay/worker-release", async (c) => {
+  const d = deviceForToken(c.req.header("authorization"));
+  if (!d) return c.json({ error: "Unauthorized" }, 401);
+  const body = await c.req.json().catch(() => null);
+  return noteWorkerRelease(d.id, body?.release) ? c.json({ ok: true }) : c.json({ error: "Invalid release" }, 400);
 });
 
 /** GET /api/devices/relay/folders → RelayFoldersAnswer: the Settings → Folders folders this computer holds, for its
@@ -568,6 +582,11 @@ devicesApp.post("/", async (c) => {
     await moveBalance(u.username, replaced, device.id);
   }
   return c.json({ device, token });
+});
+
+devicesApp.get("/worker-address", async (c) => {
+  if (!signedIn(c.get("user"))) return c.json({ error: "Not for guests" }, 403);
+  return c.json({ url: await phoneOrigin(c) });
 });
 
 devicesApp.post("/code", async (c) => {

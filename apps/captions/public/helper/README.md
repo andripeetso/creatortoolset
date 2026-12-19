@@ -14,32 +14,31 @@ For proxies, frame inspection and renders, choose Settings → Computers → Add
 For library jobs on network shares without Editor work, choose Media Library only. Both use the same video service.
 It runs separately from the speech helper. Each service needs its own one-time code.
 
-On the Linux computer, install Node 22, pnpm 10, FFmpeg and systemd. Under [Creator Toolset](https://creatortoolset.com/api/landing/github)
-→ Releases, download the source for the same version as the Mac app. Run these commands in its top folder as the user
-who will run the service.
+On Linux, install Node 22.13 or newer, pnpm 10, Git, curl, FFmpeg and systemd. Copy the command from Settings
+and run it as the Linux user who will do the work. The server needs an HTTPS address.
 
-```sh
-pnpm install --frozen-lockfile
-pnpm --filter @creator-toolset/captions build
-```
+The command downloads the public release matching the Mac app, checks its tag, and builds it under
+`~/.local/share/creator-toolset-worker/`. Without a Mac version it uses the latest public release.
+If the one-time code expires during the build, copy the refreshed command. Setup reuses the finished build.
+The pairing stays in `~/.config/ct-library-worker.env` with owner-only permissions.
 
-Then run the pairing command from Settings in the same folder. It gets the installer from the server over HTTPS. Keep the source folder in place. The service runs the build in that
-folder and stores its token in `~/.config/ct-library-worker.env` with owner-only permissions. Connect network shares
-on Linux so the service can see the same media as the other computers.
+Connect the network shares on Linux. Under Settings → Computers, choose the computer’s menu → Set up.
 
-To change work, use Settings → Computers → the computer’s menu → Set up → Change work. Run the command on Linux when
-the computer is idle. It restarts the service with the same pairing. Library-only work reads media on connected network
-shares and in its own cache and job folders. Editor work can use files the Linux user can read and takes one library
-job at a time. Load balancing preferences apply to the work the computer accepts.
+- **Change work** switches between Media Library only and Media Library and Editor. Library-only work reads media
+  on connected network shares and in its own cache and job folders. Editor work can use files the Linux user
+  can read and takes one library job at a time. Load balancing applies to the work the computer accepts.
+- **Match this Mac** installs the matching public release when the versions differ or the worker’s version is
+  unknown. It keeps the same connection, work settings and data. Older installations first report their version
+  after this update. Mac updates do not automatically restart the Linux service.
+
+Run the command on the selected computer when idle. It checks the server and computer before changing the service.
+If setup stops partway through, run the same command again. After removing the computer, use Add computer to connect it
+again. To keep the service running after logging out, run `loginctl enable-linger "$USER"`.
 
 ## Speech and copies
 
-Choose Settings → Computers → Add computer → Linux → Speech and copies. It shows a one-time code (10 minutes, works once) and
-this command, to run on the Linux computer as the user it should run under:
-
-```sh
-curl -fsSL <server>/helper/install.sh | sh -s -- <server> <code>
-```
+Choose Settings → Computers → Add computer → Linux → Speech and copies. Run the command on Linux as the user
+who will run the service. The one-time code lasts ten minutes.
 
 It needs Python 3 and curl (and `uv` or `python3-venv`). It puts everything in `~/.local/share/creator-toolset-helper`
 (`CT_HELPER_HOME` to change it), pairs this computer with your account, installs faster-whisper and onnx-asr in its own

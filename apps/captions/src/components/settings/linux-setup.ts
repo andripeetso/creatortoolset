@@ -22,13 +22,28 @@ export const workDetails = {
 };
 
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
-// The installer comes from the server, so a released copy predating the setup UI works too.
-export const changeLinuxWork = (mode: Exclude<LinuxWork, "speech">, server: string) => {
-  if (!server.startsWith("https://")) return "node apps/captions/public/helper/setup-linux-worker.mjs " + mode;
-  return "curl -fsSL " + quote(server + "/helper/setup-linux-worker.mjs") + " | node --input-type=module - " + mode;
-};
-export function linuxCommand(url: string, code: string, mode: LinuxWork = "speech") {
-  const server = url.replace(/\/$/, "");
-  const install = mode === "speech" ? "curl -fsSL " + quote(server + "/helper/install.sh") + " | sh -s --" : changeLinuxWork(mode, server);
-  return [install, quote(server), quote(code)].join(" ");
+
+// Download completely before executing. A failed curl in a pipe can otherwise look like a successful install.
+function command(server: string, speech: boolean, args: string[]) {
+  const file = speech ? "install.sh" : "setup-linux-worker.mjs";
+  const run = speech ? "sh" : "node";
+  const url = quote(server + "/helper/" + file);
+  return `(set -e; dir=$(mktemp -d); trap 'rm -rf -- "$dir"' EXIT; curl -fsSL ${url} -o "$dir/${file}"; ${run} "$dir/${file}" ${args.map(quote).join(" ")})`;
 }
+
+export function linuxCommand(url: string, code: string, mode: LinuxWork = "speech", version = "latest") {
+  const server = new URL(url).origin;
+  return mode === "speech" ? command(server, true, [server, code]) : command(server, false, ["pair", server, code, mode, version]);
+}
+
+export const changeLinuxWork = (mode: "library" | "editor", server: string, computer: string) =>
+  command(server, false, ["change", server, computer, mode]);
+
+export const updateLinuxWorker = (server: string, computer: string, version = "latest") =>
+  command(server, false, ["update", server, computer, "keep", version]);
+
+export const linuxVersionLine = (computer: Pick<Device, "workerRelease">, version?: string) => {
+  if (!computer.workerRelease) return "Linux version unknown";
+  const label = "Linux v" + computer.workerRelease;
+  return version && version !== computer.workerRelease ? label + " · This Mac v" + version : label;
+};

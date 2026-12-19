@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the Creator Toolset helper for this user and pairs it with your server:
-#   curl -fsSL <server>/helper/install.sh | sh -s -- <server> <code>
-# The code comes from Settings → Devices → Add a computer → Linux. Everything goes in $CT_HELPER_HOME
+#   sh install.sh <server> <code>
+# The code comes from Settings → Computers → Add computer → Linux. Everything goes in $CT_HELPER_HOME
 # (default ~/.local/share/creator-toolset-helper) plus one systemd --user unit, creator-toolset-helper.service.
 set -eu
 SERVER=${1:?usage: install.sh <server> <code>}

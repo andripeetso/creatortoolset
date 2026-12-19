@@ -389,7 +389,7 @@ describe("the claim loop never spins, hangs or loops for good (G4)", () => {
       await startComputerWorker({ ...o, lowDiskMs: 40, idleMs: 150 });
       expect(claimed.length).toBeGreaterThanOrEqual(2);
       expect(claimed.length).toBeLessThanOrEqual(5);
-      for (const b of claimed) expect(b).toEqual({ v: 1, steps: [], library: true, libraryOnly: true, lowDisk: true });
+      for (const b of claimed) expect(b).toMatchObject({ v: 1, steps: [], library: true, libraryOnly: true, lowDisk: true, machine: { os: expect.any(String) } });
     } finally {
       delete process.env.CT_WORKER_KINDS;
       delete process.env.CT_LIBRARY_SCRATCH_GB;

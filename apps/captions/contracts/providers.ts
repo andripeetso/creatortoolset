@@ -252,6 +252,8 @@ export interface Device {
   lastSeen?: number;
   /** the Mac app's version */
   version?: string;
+  /** Public Linux worker release, independent of the work package format. */
+  workerRelease?: string;
   /** the computer's own id, the same across pairings (the Mac's Keychain, the helper's config): a pairing that names it
    *  keeps this device's id (lib/devices.ts pairDevice) */
   machineId?: string;

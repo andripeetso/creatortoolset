@@ -11,27 +11,26 @@ const pc: Computer = {
   work: { v: 1, library: true, libraryOnly: true, steps: [] },
 };
 vi.mock("@/lib/providers", () => ({ useProviders: () => ({ data: { devices: [pc] } }) }));
-vi.mock("@/lib/local-cache", () => ({ useCachedLoad: () => ({ data: { folders: [] } }) }));
+vi.mock("@/lib/local-cache", () => ({ useCachedLoad: (path: string) => ({
+  data: path === "/api/devices/worker-address" ? { url: "https://studio.example.com" } : { folders: [] },
+}) }));
 vi.mock("@/lib/auth", () => ({ useAuth: () => ({ role: "member" }) }));
 const { HelperSetup, workOf } = await import("./HelperStep");
 
-it("uses the video worker's report instead of asking for a speech helper update or test", async () => {
+it("offers the right command for this computer and the public release on this Mac", async () => {
   const host = document.createElement("div");
   const root = createRoot(host);
-  const render = () => act(async () => root.render(<HelperSetup device="pc" />));
   try {
-    await render();
+    await act(async () => root.render(<HelperSetup device="pc" version="1.2.3" />));
     expect(host.textContent).toContain("Media Library only");
+    expect(host.textContent).toContain("Linux version unknown");
     expect(host.textContent).not.toMatch(/Test run|Update Creator Toolset/);
-    await act(async () => host.querySelector("button")!.click());
-    expect(host.querySelector("pre")?.textContent).toBe("node apps/captions/public/helper/setup-linux-worker.mjs editor");
+    const click = async (label: string) => act(async () => Array.from(host.querySelectorAll("button")).find((b) => b.textContent === label)!.click());
+    await click("Change work");
+    expect(host.querySelector("pre")?.textContent).toContain("'change' 'https://studio.example.com' 'pc' 'editor'");
+    await click("Match this Mac");
+    expect(host.querySelector("pre")?.textContent).toContain("'update' 'https://studio.example.com' 'pc' 'keep' '1.2.3'");
     expect(host.textContent).toContain("Media Library only");
-    pc.work = { library: true, v: 1, steps: ["render"] };
-    await render();
-    expect(host.textContent).toContain("Media Library and Editor");
-    expect(host.querySelector("pre")).toBeNull();
-    await act(async () => host.querySelector("button")!.click());
-    expect(host.querySelector("pre")?.textContent).toBe("node apps/captions/public/helper/setup-linux-worker.mjs library");
   } finally {
     await act(async () => root.unmount());
   }

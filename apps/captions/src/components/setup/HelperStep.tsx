@@ -4,7 +4,7 @@ import { HELPER_CHECK_KIND, TRANSCRIBE_KIND, type HelperCheck } from "@contracts
 import { DEFAULT_WEIGHT, LOAD_PREFERENCES, type Balance } from "@contracts/providers";
 import { connectFor, sourcesOf, STORAGE_ROLES, type StorageFolder, type StorageView } from "@contracts/storage";
 import { CopyBox } from "@/components/settings/copy-box";
-import { changeLinuxWork, linuxRole, workDetails } from "@/components/settings/linux-setup";
+import { changeLinuxWork, linuxRole, linuxVersionLine, updateLinuxWorker, workDetails } from "@/components/settings/linux-setup";
 import { Button } from "@/components/ui/button";
 import { Card, Row, SettingsSelect, Status } from "@/components/settings/ui";
 import { call, ConnectDialog, type Computer } from "@/components/settings/StorageRows";
@@ -60,7 +60,7 @@ export const skippedLine = (origin: string) => `Stays on ${origin}`;
 const STORAGE_ALL = "/api/devices/storage?all=1";
 const ok = <Check className="size-4 text-emerald-500" aria-label="Fine" />;
 
-export function HelperSetup({ device }: { device: string }) {
+export function HelperSetup({ device, version }: { device: string; version?: string }) {
   const me = useAuth((s) => s.me);
   const { data: view, refresh: refreshDevices } = useProviders();
   const { data: storage, refresh: refreshStorage } = useCachedLoad<StorageView>(STORAGE_ALL, () => call<StorageView>(STORAGE_ALL), { topic: "devices", own: true });
@@ -122,7 +122,7 @@ export function HelperSetup({ device }: { device: string }) {
     <div className="space-y-5">
       <Card>
         {video ? (
-          <LinuxVideoSetup computer={d} />
+          <LinuxVideoSetup key={JSON.stringify([device, d.work?.libraryOnly, d.workerRelease, version])} computer={d} version={version} />
         ) : (
           <>
             <Row
@@ -207,27 +207,44 @@ export function HelperSetup({ device }: { device: string }) {
 }
 
 /** The video service reports work directly. Only the separate speech helper can run the setup test. */
-export function LinuxVideoSetup({ computer }: { computer: Computer }) {
+function LinuxVideoSetup({ computer, version }: { computer: Computer; version?: string }) {
   const next = computer.work?.libraryOnly ? "editor" : "library";
-  const [requested, setRequested] = useState<typeof next | null>(null);
-  const changing = requested === next;
-  const server = window.location.origin;
+  const [action, setAction] = useState<"change" | "update" | null>(null);
+  const { data, error } = useCachedLoad<{ url: string | null }>(
+    action ? "/api/devices/worker-address" : null, () => call("/api/devices/worker-address"), { topic: [] },
+  );
+  const server = data?.url && new URL(data.url).origin;
+  const change = action === "change";
+  const update = action === "update";
+  const mismatch = !computer.workerRelease || (version && version !== computer.workerRelease);
   return (
     <>
       <Row
         title={linuxRole(computer)}
         status={!computer.online ? <Status tone="attention">Offline</Status> : undefined}
-        control={<Button size="sm" variant="outline" aria-expanded={changing} onClick={() => setRequested(changing ? null : next)}>Change work</Button>}
+        control={<Button size="sm" variant="outline" aria-expanded={change} onClick={() => setAction(change ? null : "change")}>Change work</Button>}
       />
-      {changing && (
+      <Row
+        title="Worker version"
+        description={linuxVersionLine(computer, version)}
+        control={mismatch ? <Button size="sm" variant="outline" aria-expanded={update} onClick={() => setAction(update ? null : "update")}>
+          {version ? "Match this Mac" : "Install latest"}
+        </Button> : undefined}
+      />
+      {action && (
         <div className="space-y-2 p-3 text-sm">
-          <p>{next === "editor" ? "Add Editor work" : "Use Media Library only"}</p>
-          <p>{workDetails[next]}</p>
-          <p>
-            Run this on {computer.name} when it’s idle{server.startsWith("https://") ? "" : ", from the latest Creator Toolset source folder"}.
-            It restarts the service and keeps this computer connected to the account.
-          </p>
-          <CopyBox key={next} text={changeLinuxWork(next, server)} />
+          {change ? (
+            <>
+              <p>{next === "editor" ? "Add Editor work" : "Use Media Library only"}</p>
+              <p>{workDetails[next]}</p>
+            </>
+          ) : (
+            <p>Builds {version ? "v" + version : "the latest public release"} with Git and pnpm 10. Keeps the same work settings.</p>
+          )}
+          <p>Run this on {computer.name} when it’s idle. It restarts the service and keeps this computer connected to the account.</p>
+          {error ? <Status tone="broken">{error}</Status> : !data ? <p>Getting server address…</p> :
+            !server?.startsWith("https://") ? <Status tone="attention">Open this server over HTTPS to manage Linux work.</Status> :
+            <CopyBox key={action} text={change ? changeLinuxWork(next, server, computer.id) : updateLinuxWorker(server, computer.id, version)} />}
         </div>
       )}
     </>

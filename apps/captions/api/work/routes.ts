@@ -9,7 +9,7 @@ import { parseMachine, type Device } from "../../contracts/providers";
 import { WORK_MIN, type MadeProxy, type WorkClaim, type WorkResult } from "../../contracts/work";
 import { beatForDevice, claimForComputer, failForDevice } from "../editor/worker";
 import { spending } from "../editor/store";
-import { deviceForToken, deviceOf, noteMachine, setDeviceWork, touchDevice } from "../lib/devices";
+import { deviceForToken, deviceOf, noteMachine, noteWorkerRelease, setDeviceWork, touchDevice } from "../lib/devices";
 import { onLeave } from "../lib/sync";
 import { libraryDb } from "../library/db";
 import { noteProxyCache } from "../library/places";
@@ -183,6 +183,7 @@ workApp.post("/claim", async (c) => {
   // its load and shares now: load balancing scores it, and a share it has connected gives it the folders on it
   const machine = parseMachine(b?.machine);
   if (machine) noteMachine(d.id, machine);
+  if (machine?.os === "linux" && b?.release) noteWorkerRelease(d.id, b.release);
   const prev = deviceOf(d.id)?.work;
   const now = Date.now();
   // Empty, the proxies kept offline and the cached ones to delete go with every answer (api/work/offline.ts)
@@ -190,7 +191,11 @@ workApp.post("/claim", async (c) => {
   // a library worker short of disk says so once a minute: noted on its row, and nothing else (no `at`, so it is no fresh
   // taker and outranks no other computer for the jobs it can't take now); the next claim without it drops the mark
   if (b?.lowDisk === true) {
-    setDeviceWork(d.id, { v, steps, ...prev, lowDisk: true, lowDiskAt: now });
+    // Keep the last successful claim times and cache, never a previous Editor role.
+    const { at, libraryAt, cache, empty, tooOld } = prev ?? {};
+    setDeviceWork(d.id, {
+      at, libraryAt, cache, empty, tooOld, v, steps: [], library: true, libraryOnly: true, lowDisk: true, lowDiskAt: now,
+    });
     return c.json({ pkg: null } satisfies WorkClaim);
   }
   // a package version this server found too old stays on the row until a claim comes with a newer one (work.tooOld)

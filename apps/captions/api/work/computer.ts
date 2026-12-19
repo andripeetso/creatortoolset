@@ -184,6 +184,9 @@ export async function startComputerWorker(o: WorkerOptions): Promise<"idle" | "u
 async function claimLoop(o: WorkerOptions, jobs: Set<Promise<unknown>>): Promise<"idle" | "update" | "refused"> {
   const c = client(o);
   const only = libraryOnly();
+  // The installer writes the tag beside the built worker. Older, unmanaged builds have no marker.
+  const marker = new URL("./worker-release", import.meta.url);
+  const release = process.platform === "linux" && existsSync(marker) ? readFileSync(marker, "utf8").trim() : undefined;
   const timeout = () => AbortSignal.timeout(o.claimTimeoutMs ?? CLAIM_TIMEOUT_MS);
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   await reportLeftover(o).catch((e) => console.warn("[work] leftover step:", e));
@@ -200,7 +203,7 @@ async function claimLoop(o: WorkerOptions, jobs: Set<Promise<unknown>>): Promise
       if (only && !(await scratchRoom())) {
         console.warn("[work] too little free disk for library work; asking again in a minute");
         // the server shows it on this computer's row; this claim takes nothing and keeps no job waiting for it
-        const told = await claimPost(c, "work/claim", { v: WORK_V, steps: [], library: true, libraryOnly: true, lowDisk: true }, timeout()).then(
+        const told = await claimPost(c, "work/claim", { v: WORK_V, steps: [], library: true, libraryOnly: true, lowDisk: true, machine: await machineNow(), release }, timeout()).then(
           () => true,
           (e) => {
             if (e instanceof Unauthorized) throw e;
@@ -227,6 +230,7 @@ async function claimLoop(o: WorkerOptions, jobs: Set<Promise<unknown>>): Promise
         "work/claim",
         {
           v: WORK_V,
+          release,
           steps: only ? [] : pluginEditorSteps().map((s) => s.id),
           cache: cacheReport(),
           library: true,

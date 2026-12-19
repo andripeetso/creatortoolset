@@ -295,20 +295,38 @@ export async function dropUserDevices(owner: string): Promise<void> {
   else announce(owner, "devices");
 }
 
+/** Older releases have no version in their claims. Their installer reports it after activation. */
+export function noteWorkerRelease(id: string, release: unknown): boolean {
+  const d = find(id);
+  if (!d || typeof release !== "string" || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(release)) return false;
+  if (d.workerRelease !== release) {
+    d.workerRelease = release;
+    persist();
+    tell(d.owner);
+  }
+  return true;
+}
+
 /** The editor step kinds a device declares (its claim). Written only when they change. */
 export function setDeviceKinds(id: string, kinds: string[]): void {
   const d = find(id);
   if (!d || JSON.stringify(d.kinds ?? []) === JSON.stringify(kinds)) return;
   d.kinds = kinds;
   persist();
+  tell(d.owner);
 }
 
 /** A computer's work package worker, by its last work claim (api/work/routes.ts). Written only when it changes. */
 export function setDeviceWork(id: string, work: NonNullable<Device["work"]>): void {
   const d = find(id);
   if (!d || JSON.stringify(d.work ?? null) === JSON.stringify(work)) return;
+  // Claims also carry timestamps and cache sizes. Refresh open settings only for a visible change.
+  const capabilities = (w: Device["work"]) => [w?.v, w?.library, w?.libraryOnly, w?.lowDisk, w?.tooOld,
+    w?.steps, w?.tasks, w?.libraryKinds, w?.pictures, w?.stills, w?.proof];
+  const changed = JSON.stringify(capabilities(d.work)) !== JSON.stringify(capabilities(work));
   d.work = work;
   persist();
+  if (changed) tell(d.owner);
 }
 
 /** The shot description sheets a Mac keeps for this server (library/mac-look.ts). Written only when they change. */

@@ -1,4 +1,4 @@
-# Linux video work. Build the public source and use Settings → Computers → Add computer → Linux.
+# Linux video work. Use Settings → Computers → Add computer → Linux.
 # public/helper/setup-linux-worker.mjs installs this unit, the token watcher and the chosen work.
 # To change it later, use the command under the computer's Set up. To run while logged out:
 #   loginctl enable-linger "$USER"
@@ -16,12 +16,11 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=%h/.config/ct-library-worker.env
-# For a computer that also runs Editor steps and frame inspections, set
-# CT_WORKER_KINDS=library,editor and restart the service. Prefer then applies to both.
+# Change work in Settings installs the chosen mode in a systemd drop-in.
 Environment=CT_WORKER_KINDS=library
 Environment=NODE_ENV=production
 Environment=DATA_DIR=%h/ct-library-data
-# The app's checkout, built (pnpm install && pnpm build in apps/captions)
+# The public release built by the installer
 WorkingDirectory=/path/to/creatortoolset/apps/captions
 # An absolute node 22, not a version manager's shim (`mise where node@22` + /bin/node)
 ExecStart=/path/to/node22/bin/node dist/boot.js

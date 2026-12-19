@@ -14,7 +14,7 @@ import { DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Switch } from "@/components/ui/switch";
 import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, markSave, Row, RowMenu, Section, SettingsSelect, Status } from "./ui";
-import { linuxCommand, linuxWork, workDetails, type LinuxWork } from "./linux-setup";
+import { linuxCommand, linuxVersionLine, linuxWork, workDetails, type LinuxWork } from "./linux-setup";
 import { CopyBox } from "./copy-box";
 import { fmtAgo } from "./helpers";
 import { groupComputers, kindOf, type ComputerGroup, type Listed, type ThisMacNames } from "./computers-group";
@@ -22,10 +22,9 @@ import { hasThisMac, SharedDrivesRow, tell, useThisMac, type ThisMacState } from
 import { HelperSetup, readyLine } from "@/components/setup/HelperStep";
 import { useCachedLoad } from "@/lib/local-cache";
 import { call } from "./StorageRows";
+import { LibraryWork } from "./LibraryWork";
 import { unreachedShares, type StorageView } from "@contracts/storage";
-import type { Balance, Device, DeviceWaits } from "@contracts/providers";
-import { listLibraries } from "@/lib/library";
-import type { LibrarySummary } from "@contracts/library";
+import type { Device, DeviceWaits } from "@contracts/providers";
 
 const STORAGE_ALL = "/api/devices/storage?all=1";
 const DEVICES = "/api/devices";
@@ -142,6 +141,7 @@ export function ComputersSection() {
               group={g}
               admin={me.role === "admin"}
               bridge={g.mine ? bridge : null}
+              version={bridge?.version}
               preference={balancing.preference(workIds(g), g.primary.name)}
               off={balancing.off(workIds(g))}
               onChanged={load}
@@ -172,8 +172,8 @@ export function ComputersSection() {
   );
 }
 
-function ComputerRow({ group, admin, bridge, preference, off, onChanged }: {
-  group: ComputerGroup; admin: boolean; bridge: ThisMacState | null; preference: ReactNode; off: boolean; onChanged: () => void;
+function ComputerRow({ group, admin, bridge, version, preference, off, onChanged }: {
+  group: ComputerGroup; admin: boolean; bridge: ThisMacState | null; version?: string; preference: ReactNode; off: boolean; onChanged: () => void;
 }) {
   const { primary, records, mine } = group;
   const Icon = primary.report?.machine?.os === "mac" || !primary.report?.machine ? Laptop : Monitor;
@@ -208,9 +208,16 @@ function ComputerRow({ group, admin, bridge, preference, off, onChanged }: {
       <Status tone="attention">{`Doesn't reach ${unreached.join(", ")}`}</Status>
     </button>
   ) : null;
+  const linux = primary.report?.machine?.os === "linux" && primary.work?.library;
+  const mismatch = linux && (!primary.workerRelease || (version && primary.workerRelease !== version));
+  const release = mismatch ? (
+    <button type="button" className="underline-offset-2 hover:underline" onClick={() => setSetUp(true)}>
+      <Status tone="attention">{linuxVersionLine(primary, version)}</Status>
+    </button>
+  ) : null;
   const subtitle = (
     <>
-      {[mine ? "This Mac" : null, kind, off ? OFF_LINE : null, state, hw ? <span className="hidden sm:inline">{hw}</span> : null].filter(Boolean).map((part, i) => (
+      {[mine ? "This Mac" : null, kind, off ? OFF_LINE : null, state, release, hw ? <span className="hidden sm:inline">{hw}</span> : null].filter(Boolean).map((part, i) => (
         <span key={i}>
           {i > 0 && " · "}
           {part}
@@ -264,7 +271,7 @@ function ComputerRow({ group, admin, bridge, preference, off, onChanged }: {
           </span>
         }
       />
-      {setUp && <HelperDialog device={primary.id} name={primary.name} onClose={() => setSetUp(false)} />}
+      {setUp && <HelperDialog version={version} device={primary.id} name={primary.name} onClose={() => setSetUp(false)} />}
     </>
   );
 }
@@ -324,64 +331,17 @@ function OfflineRow({ group, preference, onChanged }: { group: ComputerGroup; pr
 }
 
 /** A computer's Help screen (setup/HelperStep.tsx) in a dialog: its row's Set up. */
-function HelperDialog({ device, name, onClose }: { device: string; name: string; onClose: () => void }) {
+function HelperDialog({ device, name, version, onClose }: { device: string; name: string; version?: string; onClose: () => void }) {
   return (
     <SettingsDialog open onOpenChange={(o) => !o && onClose()}>
       <SettingsDialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
         <DialogHeader>
           <DialogTitle>Set up {name}</DialogTitle>
         </DialogHeader>
-        <HelperSetup device={device} />
+        <HelperSetup key={device} device={device} version={version} />
         <LibraryWork device={device} />
       </SettingsDialogContent>
     </SettingsDialog>
-  );
-}
-
-/**
- * Which Media Library work a computer takes (Settings → Computers, Set up): every library unless narrowed to some, and
- * whether it may download an original to make a proxy (until set: no on Linux or Windows, else yes). Only for a computer
- * whose worker takes library work.
- */
-function LibraryWork({ device }: { device: string }) {
-  const { data: view } = useProviders();
-  const [balance, setBalance] = useState<Balance | null>(null);
-  const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
-  const [problem, setProblem] = useState<string | null>(null);
-  useEffect(() => {
-    void call<Balance>("/api/devices/balance").then(setBalance, (e: Error) => setProblem(e.message));
-    void listLibraries().then((l) => setLibraries(l.filter((x) => !x.readOnly)), () => {});
-  }, []);
-  const d = view?.devices.find((x) => x.id === device);
-  if (!d?.work?.library || !balance) return null;
-  const only = balance.libraries?.[device];
-  const originals = balance.originals?.[device] ?? !["linux", "windows"].includes(d.report?.machine?.os ?? "");
-  const save = (body: Partial<Record<"libraries" | "originals", unknown>>) =>
-    markSave(call<Balance>("/api/devices/balance", "PUT", body)).then(setBalance, (e: Error) => setProblem(e.message));
-  const pick = (id: string, on: boolean) => {
-    const next = new Set(only ?? libraries.map((l) => l.id));
-    if (on) next.add(id);
-    else next.delete(id);
-    void save({ libraries: { [device]: [...next] } });
-  };
-  return (
-    <Card>
-      <Row
-        title="All libraries"
-        description="Media Library work: proxies, waveforms, frame strips, fingerprints and transcripts"
-        status={problem ? <Status tone="broken">{problem}</Status> : undefined}
-        control={<Switch checked={!only} aria-label="Media Library work for all libraries" onCheckedChange={(v) => void save({ libraries: { [device]: v ? null : libraries.map((l) => l.id) } })} />}
-      />
-      {only &&
-        libraries.map((l) => (
-          <Row key={l.id} title={l.name} control={<Switch checked={only.includes(l.id)} aria-label={`Media Library work for ${l.name}`} onCheckedChange={(v) => pick(l.id, v)} />} />
-        ))}
-      <Row
-        title="Download originals"
-        description="Makes the proxy of a phone or browser upload from its original"
-        control={<Switch checked={originals} aria-label="Download originals" onCheckedChange={(v) => void save({ originals: { [device]: v } })} />}
-      />
-    </Card>
   );
 }
 
@@ -394,19 +354,7 @@ function AddComputerDialog({ open, onOpenChange, macApp, version, computers }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only the list at the moment it opens
   }, [open]);
   const fresh = open && known.current ? computers.find((c) => !known.current!.has(c.id)) : undefined;
-  if (fresh) {
-    return (
-      <SettingsDialog open={open} onOpenChange={onOpenChange}>
-        <SettingsDialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
-          <DialogHeader>
-            <DialogTitle>Set up {fresh.name}</DialogTitle>
-          </DialogHeader>
-          <HelperSetup device={fresh.id} />
-          <LibraryWork device={fresh.id} />
-        </SettingsDialogContent>
-      </SettingsDialog>
-    );
-  }
+  if (fresh) return <HelperDialog device={fresh.id} name={fresh.name} version={version} onClose={() => onOpenChange(false)} />;
   return (
     <SettingsDialog open={open} onOpenChange={onOpenChange}>
       <SettingsDialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md" aria-describedby={undefined} onOpenAutoFocus={(e) => e.preventDefault()}>
@@ -488,21 +436,15 @@ function LinuxSteps({ version }: { version?: string }) {
         <Row title="Work" control={<SettingsSelect label="Work" value={work} onValueChange={(v) => setWork(v as LinuxWork)} options={linuxWork} />} />
       </Card>
       <p>{workDetails[work]}</p>
-      {work === "speech" ? (
-        <p>Run this on the Linux computer as the user who will run the service.</p>
-      ) : (
-        <>
-          <p>
-            On Linux with Node 22, pnpm 10, FFmpeg and systemd, open{" "}
-            <a className="underline" href="https://creatortoolset.com/api/landing/github" target="_blank" rel="noreferrer">Creator Toolset</a>
-            {" "}and download the source under Releases{version ? " for v" + version + " to match this Mac" : ""}.
-            Build once in the extracted folder.
-          </p>
-          <CopyBox text="pnpm install --frozen-lockfile && pnpm --filter @creator-toolset/captions build" />
-          <p>Then run this in the same folder.</p>
-        </>
+      <p>Run this on Linux as the user who will run the service.</p>
+      {work !== "speech" && (
+        <p>
+          Needs Node 22.13 or newer, pnpm 10, Git, curl, FFmpeg and systemd. Downloads and builds
+          {version ? " v" + version + " to match this Mac" : " the latest public release"}.
+          If the code expires during the build, copy the refreshed command. The build is saved.
+        </p>
       )}
-      <CopyBox key={work + code.code} text={linuxCommand(code.url, code.code, work)} />
+      <CopyBox key={work + code.code + version} text={linuxCommand(code.url, code.code, work, version)} />
       <p className="text-xs text-muted-foreground">The code {code.code} works once, for 10 minutes.</p>
     </div>
   );
