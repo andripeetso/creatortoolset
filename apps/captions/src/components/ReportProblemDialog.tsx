@@ -6,6 +6,8 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { msg } from "./settings/helpers";
+import { thisMacBridge } from "@/lib/thisMac";
+import { reportIncidents, type Incident } from "@contracts/incidents";
 
 const KINDS = [
   { id: "bug", label: "Something doesn't work" },
@@ -22,28 +24,42 @@ export function ReportProblemDialog({ onClose }: { onClose: () => void }) {
   const [kind, setKind] = useState<string>("bug");
   const [what, setWhat] = useState("");
   const [steps, setSteps] = useState("");
+  const [incidents, setIncidents] = useState<Incident[]>();
   const [details, setDetails] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
-    fetch("/api/bug-report")
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("Could not load the details"))))
-      .then((d) => live && setDetails(JSON.stringify({ page: pathname, ...d }, null, 2)), (e) => live && setDetails(msg(e)));
+    setDetails(null);
+    setIncidents(undefined);
+    void Promise.all([
+      fetch("/api/bug-report").then((r) => (r.ok ? r.json() : Promise.reject(new Error("Could not load the details")))),
+      thisMacBridge()?.postMessage("recent-incidents").catch(() => null),
+    ]).then(([d, mac]) => {
+      if (!live) return;
+      const rows = reportIncidents(d.incidents ?? [], mac && "incidents" in mac ? mac.incidents : undefined);
+      setDetails(JSON.stringify({ page: pathname, ...d, incidents: rows }, null, 2));
+      setIncidents(rows);
+    }, (e) => {
+      if (!live) return;
+      setDetails(msg(e));
+      setIncidents([]);
+    });
     return () => {
       live = false;
     };
   }, [pathname]);
 
   const send = async () => {
+    if (!incidents || sending) return;
     setSending(true);
     setError(null);
     try {
       const r = await fetch("/api/bug-report", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind, what, steps, page: pathname, send: true }),
+        body: JSON.stringify({ kind, what, steps, page: pathname, incidents, send: true }),
       });
       const j = (await r.json().catch(() => ({}))) as { error?: string; ref?: string };
       if (!r.ok) throw new Error(j.error ?? "Could not send the report");
@@ -88,6 +104,18 @@ export function ReportProblemDialog({ onClose }: { onClose: () => void }) {
             Steps
             <Textarea value={steps} onChange={(e) => setSteps(e.target.value)} maxLength={4000} rows={3} />
           </label>
+          {!!incidents?.length && (
+            <details className="text-xs">
+              <summary className="cursor-pointer text-muted-foreground">Recent activity</summary>
+              <ol className="mt-2 max-h-40 space-y-1 overflow-auto">
+                {incidents.map((e, i) => (
+                  <li key={i}>{[new Date(e.at).toLocaleString(), e.kind.replaceAll("-", " "), e.program, e.outcome,
+                    e.durationMs ? `${(e.durationMs / 1000).toFixed(1)} s` : "", e.status ? `status ${e.status}` : "",
+                    e.count ? `${e.count} in 5 min` : ""].filter(Boolean).join(" · ")}</li>
+                ))}
+              </ol>
+            </details>
+          )}
           <details className="text-xs">
             <summary className="cursor-pointer text-muted-foreground">What is sent</summary>
             <pre className="mt-2 max-h-60 overflow-auto rounded-md bg-muted p-2 text-[11px] whitespace-pre-wrap">{details ?? "Loading"}</pre>
@@ -97,7 +125,7 @@ export function ReportProblemDialog({ onClose }: { onClose: () => void }) {
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={sending}>
+            <Button type="submit" size="sm" disabled={sending || details === null}>
               {sending ? "Sending" : "Send"}
             </Button>
           </div>

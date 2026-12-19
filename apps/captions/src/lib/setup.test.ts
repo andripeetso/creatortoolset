@@ -179,6 +179,7 @@ describe("What do you want to do first?", () => {
   it("lists every row of a job's tools from the tools' own list: the AI first in every job, then required, then optional, each once, never the workspace", () => {
     const edit = jobRows("edit", all);
     // A library is required by Media Library. Editing by hand needs no AI or transcription key.
+    expect(edit[0]?.anyOf).toEqual(["editorAi"]);
     expect(edit.map((n) => [n.what, !!n.optional])).toEqual([
       ["An AI provider: automatic rough cuts", true],
       ["A Media Library", false],

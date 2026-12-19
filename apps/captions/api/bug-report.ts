@@ -2,11 +2,13 @@ import { randomBytes } from "node:crypto";
 import { homedir, release } from "node:os";
 import { Hono, type MiddlewareHandler } from "hono";
 import type { ProvidersView } from "../contracts/providers";
+import { reportIncidents, type Incident } from "../contracts/incidents";
 import type { AuthVars } from "./auth";
 import { viewFor } from "./providers";
 import { isCloud, serverKind } from "./lib/env";
 import { lastSignIns } from "./lib/local-ai";
 import { matchedRoutes } from "hono/route";
+import { incidentsFor } from "./lib/incidents";
 import { base, noteAction, pingUrl, recentErrors, scrub } from "./lib/telemetry";
 import { failuresOf, noteFailure } from "./lib/failures";
 import { libraryDb } from "./library/db";
@@ -79,7 +81,7 @@ export function diagnosticsOf(view: ProvidersView, username: string, owner: bool
     output: unhome(s.out).trim(),
   }));
   const errors = (owner ? recentErrors : []).map((e) => ({ minutesAgo: Math.round((now - e.at) / 60_000), where: e.where, message: e.message, ...(e.stack ? { stack: e.stack } : {}) }));
-  return { providers, using: view.using, computers: devices, signIns, errors, failedRequests: failuresOf(username, "request", now), failedWork: failuresOf(username, "work", now) };
+  return { incidents: incidentsFor(username, owner), providers, using: view.using, computers: devices, signIns, errors, failedRequests: failuresOf(username, "request", now), failedWork: failuresOf(username, "work", now) };
 }
 
 /** Mounted after the account gate (boot.ts): each signed-in request answered 400 or more, with its error line. */
@@ -131,7 +133,7 @@ async function detailsFor(u: SessionUser) {
   return { ...base(), system: release(), server: serverKind(), role: u.role, ...diagnosticsOf(await viewFor(u), u.username, owner), failedJobs: failedJobsOf(u.username, owner) };
 }
 
-type Body = { kind?: unknown; title?: unknown; what?: unknown; steps?: unknown; expected?: unknown; context?: unknown; page?: unknown; chat?: unknown; send?: unknown };
+type Body = { kind?: unknown; title?: unknown; what?: unknown; steps?: unknown; expected?: unknown; context?: unknown; page?: unknown; chat?: unknown; incidents?: unknown; send?: unknown };
 
 /** The report as it would be sent, or the sentence that says what is missing or too long. */
 export function reportOf(b: Body, details: object, ref: string) {
@@ -146,6 +148,13 @@ export function reportOf(b: Body, details: object, ref: string) {
     text[k] = v.trim();
   }
   if (!text.what) return "what is required: the person's own words";
+  // The dialog supplies the previewed snapshot. Only the Mac's fixed summaries can come from the page.
+  if (Array.isArray(b.incidents)) {
+    const shown = b.incidents.slice(-30);
+    const known = (details as { incidents?: Incident[] }).incidents ?? [];
+    const selected = known.filter((e) => shown.some((r) => r?.at === e.at && r?.kind === e.kind));
+    details = { ...details, incidents: reportIncidents(selected, shown) };
+  }
   const chat = Array.isArray(b.chat)
     ? b.chat.slice(-CHAT_MESSAGES).flatMap((m) => {
         const { role, text: t } = (m ?? {}) as { role?: unknown; text?: unknown };
@@ -163,7 +172,7 @@ export function reportOf(b: Body, details: object, ref: string) {
 }
 
 /** The lists a report gives up first when it is too big for the site, the oldest of the biggest one at a time. */
-const TRIM = ["chat", "errors", "failedRequests", "failedWork", "failedJobs", "signIns"] as const;
+const TRIM = ["chat", "incidents", "errors", "failedRequests", "failedWork", "failedJobs", "signIns"] as const;
 
 /** The report as JSON within MAX_BYTES: the details are cut (marked `trimmed`), never the person's words; null when those alone are too long. */
 export function fit(report: Record<string, unknown>, max = MAX_BYTES): string | null {

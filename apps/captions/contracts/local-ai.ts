@@ -26,7 +26,18 @@ export const INSTALL_LINE: Record<CliId, string> = {
 };
 export type LocalAiId = CliId;
 
-export interface LocalAiRow {
+export type UpdateSource = {
+  manager: "Homebrew" | "npm" | "Creator Toolset" | "App" | "Vendor";
+  /** The containing app, never its path. */
+  skipped?: string;
+};
+export type UpdateResult = SignInResult & Partial<UpdateSource> & {
+  before?: string;
+  after?: string;
+  category?: "missing" | "updater" | "verification" | "timeout" | "interrupted";
+};
+
+export interface LocalAiRow extends Partial<UpdateSource> {
   id: LocalAiId;
   name: string; // "Claude Code" | "Codex" | "Gemini"
   kind: "cli";

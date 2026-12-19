@@ -307,7 +307,7 @@ function Reports() {
     <Row
       id="usage-reports"
       title="Usage and crash reports"
-      description="Sends the pages opened, the AI providers set up and error messages, under a random id."
+      description="Sends page visits, provider setup and updates, crash summaries, restarts and errors under a random ID."
       control={<Switch checked={state.on} aria-label="Usage and crash reports" onCheckedChange={(on) => void toggle(on)} />}
     />
   );

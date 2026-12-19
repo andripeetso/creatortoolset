@@ -460,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor func applicationDidFinishLaunching(_ notification: Notification) {
+        MacIncidents.onLaunch()
         QuitGuard.shared.install()
         let stayQuiet = Self.quietLaunch || launchedAsLoginItem()
         if stayQuiet {

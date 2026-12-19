@@ -1,16 +1,17 @@
 import { Hono } from "hono";
-import type { ModelInfo, ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope, Selection } from "../contracts/providers";
-import { autoTestDue, effectiveSelection, isDefaultHome, runsOn, sameProviderLaunch } from "../contracts/providers";
+import type { JobId, ModelInfo, ProviderCheck, ProviderInstance, ProviderSettings, ProvidersView, Scope, Selection } from "../contracts/providers";
+import { JOBS, autoTestDue, effectiveSelection, isDefaultHome, runsOn, samePick, sameProviderLaunch, usesJobKey } from "../contracts/providers";
 import type { AuthVars } from "./auth";
 import { limitLine } from "../contracts/plans";
 import { TEAM_AI_TOOLS } from "../contracts/workspaces";
 import { MacClaudeError, requestDeviceReport, streamMacClaude, macUsageLines } from "./lib/mac-claude";
 import { deviceOf, forViewer, isOnline, listDevices } from "./lib/devices";
-import { deviceIdOf, driverCatalog, dropOwnSettings, instanceIn, liveModelInfoFor, liveModelsFor, ownSettings, parseSettings, providerChecks, providerSettings, recordCheck, routeFor, runFields, saveSettings } from "./lib/providers";
+import { currentCheck, instanceIssue, jobChecksFor, limitFallbacks, deviceIdOf, driverCatalog, dropOwnSettings, instanceIn, liveModelInfoFor, liveModelsFor, ownSettings, parseSettings, providerChecks, providerSettings, recordCheck, recordJobCheck, routeFor, runFields, saveSettings } from "./lib/providers";
+import { remember } from "./lib/incidents";
 import { limitsFor, type LimitRef } from "./lib/limits";
 import { hasTeam } from "./lib/env";
 import { budgetLeft, spentThisMonth } from "./lib/workspaces";
-import { teamAiKey } from "./my-keys";
+import { myKeys, teamAiKey } from "./my-keys";
 import { findUser, type SessionUser } from "./users";
 
 /**
@@ -65,7 +66,7 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   const modelInfo: Record<string, ModelInfo[]> = Object.fromEntries(resolvedModels);
 
   // only existing instances (never removed ones); disabled instances drop any plan-limit note so the top bar stays quiet
-  const mem = providerChecks();
+  const fallbacks: Record<string, string[]> = {};
   const checks: Record<string, ProviderCheck> = {};
   const sets: Array<[Scope, ProviderSettings | null]> = [
     [u.username, own],
@@ -74,7 +75,13 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   for (const [scope, set] of sets)
     for (const i of set?.instances ?? []) {
       const k = `${scope}:${i.id}`;
-      const c = mem[k] ?? i.lastCheck;
+      const c = currentCheck(scope, i);
+      const selected = effectiveSelection(set, i, models[k] ?? []);
+      if (i.enabled && instanceIssue(scope, i, selected.model)) {
+        const eligible = limitFallbacks(scope, i, selected.model, u.username)
+          .filter((f) => !instanceIssue(scope, f.instance, f.model)).map((f) => f.instance.name);
+        if (eligible.length) fallbacks[k] = eligible;
+      }
       if (!c) continue;
       if (!i.enabled && c.note) {
         const { note: _, ...rest } = c;
@@ -109,7 +116,8 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   const left = admin ? null : budgetLeft(u.username);
   const teamAi = left === null ? null : { budgetUsd: left + spentThisMonth(u.username), spentUsd: spentThisMonth(u.username), left, ready: hasTeam() && TEAM_AI_TOOLS.some((t) => !!teamAiKey(u.username, t).key) };
 
-  return { workspace, own: own && forPage(own), using, devices, checks, models, modelInfo, usage, limits, teamAi };
+  const jobChecks = Object.fromEntries(sets.flatMap(([scope, s]) => s ? [[scope, jobChecksFor(scope, s)]] : []));
+  return { workspace, own: own && forPage(own), using, devices, checks, jobChecks, fallbacks, models, modelInfo, usage, limits, teamAi };
 }
 
 const findAdmin = (owner: string) => findUser(owner)?.role === "admin";
@@ -153,17 +161,22 @@ const testing = new Map<string, { inst: ProviderInstance; selection: Omit<Select
  * One line through the instance's device, like the status check on the Mac: does it answer, with what model, how fast.
  * Settings keeps the result on the instance. Setup saves a passing check with the new connection.
  */
-export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null): Promise<ProviderCheck> {
+export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null, job?: JobId): Promise<ProviderCheck> {
   const models = inst.model === undefined && s?.default.instance !== inst.id
     ? await liveModelsFor(inst, { allowServerLocal: scope === "workspace" || findAdmin(scope) })
     : [];
-  const selection = effectiveSelection(s, inst, models);
-  const key = `${scope}:${inst.id}`;
+  const override = job && s?.jobs[job];
+  const selection = override || effectiveSelection(s, inst, models);
+  const key = `${scope}:${inst.id}` + (job ? ":" + job : "");
   const running = testing.get(key);
-  if (running && sameProviderLaunch(running.inst, inst) && running.selection.model === selection.model &&
-      running.selection.effort === selection.effort && running.selection.mode === selection.mode) return running.result;
+  if (running && sameProviderLaunch(running.inst, inst) && samePick(running.selection, selection)) return running.result;
   const beforeTest = providerChecks()[key];
   const result = probeInstance(scope, inst, selection).then(async (check) => {
+    // A job override is a separate selection. Its result must never replace the default model's status.
+    if (job && override) {
+      await recordJobCheck(scope, inst, job, override, check);
+      return check;
+    }
     const newer = await recordCheck(key, check, { login: inst, tested: selection, beforeTest });
     return newer ?? check;
   });
@@ -190,7 +203,7 @@ export async function probeInstance(scope: Scope, inst: ProviderInstance, select
   } catch (e) {
     const error = (e instanceof Error ? e.message : String(e)).slice(0, 300);
     return e instanceof MacClaudeError && e.kind === "limit"
-        ? { ok: true, ms: Date.now() - started, model, note: limitLine(error), at: Date.now() }
+        ? { ok: true, ms: Date.now() - started, model, note: limitLine(error), resetAt: e.limited?.until ?? undefined, at: Date.now() }
         : { ok: false, ms: Date.now() - started, model, error, at: Date.now() };
   }
 }
@@ -217,7 +230,15 @@ providersApp.post("/:scope/:id/check", async (c) => {
       installed: driver?.installed, signedIn: defaultLogin ? driver?.signedIn : undefined, check: last,
     })) return c.json(null);
   }
-  return c.json(await checkInstance(scope, inst, s));
+  const wanted = c.req.query("job");
+  const job = JOBS.find((j) => j.id === wanted)?.id;
+  if (wanted !== undefined && (!job || !s || !inst.enabled || s.jobs[job]?.instance !== inst.id ||
+      usesJobKey(s, job, scope !== "workspace" && !!myKeys(scope).ANTHROPIC_API_KEY)))
+    return c.json({ error: "The job assignment changed. Test again." }, 409);
+  const check = await checkInstance(scope, inst, s, job);
+  remember({ at: check.at, kind: "provider-test", account: u.username, durationMs: check.ms,
+    outcome: check.note ? "limited" : check.ok ? "answered" : "failed" });
+  return c.json(check);
 });
 
 /** Re-probes a provider's live models (local probe on This Mac, and wakes a remote paired Mac to re-report). */

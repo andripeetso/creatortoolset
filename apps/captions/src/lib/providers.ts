@@ -4,9 +4,12 @@
  */
 import {
   DRIVER_MODELS,
+  effectiveSelection,
+  samePick,
   EFFORTS,
   SIGN_IN_ERROR_RE,
   type Effort,
+  type JobId,
   type ModelInfo,
   type ProviderCheck,
   type ProviderInstance,
@@ -15,6 +18,7 @@ import {
   type Scope,
   type Selection,
 } from "@contracts/providers";
+import { useEffect } from "react";
 import { useCachedLoad } from "./local-cache";
 
 export type UsageRow = ProvidersView["usage"][number];
@@ -34,12 +38,49 @@ const jsonInit = (body: unknown, method = "POST"): RequestInit => ({
 
 export const getProviders = () => fetch("/api/providers").then((r) => json<ProvidersView>(r));
 
+export function checkForJob(view: ProvidersView, scope: Scope, set: ProviderSettings, i: ProviderInstance, job?: JobId) {
+  const latest = view.checks[`${scope}:${i.id}`];
+  const pick = job && set.jobs[job];
+  if (!pick || pick.instance !== i.id) return latest;
+  const main = effectiveSelection(set, i, modelsOf(view, i));
+  if (samePick(pick, main)) return latest;
+  const tested = view.jobChecks?.[scope]?.find((r) => r.selection.instance === i.id && samePick(r.selection, pick))?.check;
+  // A real call to the job's own model can supersede a test. A different effort on the default cannot.
+  return main.model !== pick.model && latest?.model === pick.model && (!tested || latest.at > tested.at) ? latest : tested;
+}
+
+export function nextProviderReset(view: ProvidersView, now: number) {
+  const times = [...Object.values(view.checks), ...Object.values(view.jobChecks ?? {}).flat().map((r) => r.check)]
+    .map((c) => c.resetAt ?? 0).filter((at) => at > now);
+  return Math.min(...times);
+}
+
 /**
  * The providers view for every Settings page that shows it (Providers, Usage, Devices, Storage, Scheduled tasks): the
  * saved copy at once, read again when the AIs or the computers change (it carries both). `own`: this window's own saves
  * count too, so the read after a save is never the one that was already on its way before it.
  */
-export const useProviders = (enabled = true) => useCachedLoad<ProvidersView>(enabled ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
+export function useProviders(enabled = true) {
+  const view = useCachedLoad<ProvidersView>(enabled ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
+  useEffect(() => {
+    const data = view.data;
+    if (!enabled || !data) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      const now = Date.now();
+      const reset = nextProviderReset(data, now);
+      if (!Number.isFinite(reset)) return;
+      // Long monthly windows can exceed a single timer. Keep later deadlines even if this read fails.
+      timer = setTimeout(() => {
+        if (Date.now() >= reset) void view.refresh().catch(() => {});
+        schedule();
+      }, Math.min(reset - now + 250, 2_147_483_647));
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  }, [enabled, view.data, view.refresh]);
+  return view;
+}
 
 /** Admins: the workspace's set (answers the admins, background work, and the team while shared). */
 export const saveWorkspace = (settings: ProviderSettings) =>
@@ -52,7 +93,7 @@ export const saveOwn = (settings: ProviderSettings | null) =>
 /** One short question through the instance's computer. A retry can be skipped if it already recovered. */
 const providerTest = (scope: Scope, id: string, query = "") =>
   fetch(`/api/providers/${encodeURIComponent(scope)}/${encodeURIComponent(id)}/check${query}`, { method: "POST", signal: AbortSignal.timeout(90_000) });
-export const checkProvider = (scope: Scope, id: string) => providerTest(scope, id).then(json<ProviderCheck>);
+export const checkProvider = (scope: Scope, id: string, job?: JobId) => providerTest(scope, id, job ? `?job=${job}` : "").then(json<ProviderCheck>);
 export const retryFailedProvider = (scope: Scope, id: string, at: number) =>
   providerTest(scope, id, `?retry=${at}`).then(json<ProviderCheck | null>);
 
@@ -226,7 +267,7 @@ export { SIGN_IN_ERROR_RE };
 /** Real calls also set the dot. Only a timed probe is known to have been a test. */
 export function failedCheckReason(check: ProviderCheck) {
   if (/did not pick up|is offline|stopped answering/i.test(check.error ?? "")) return "Computer offline";
-  if (SIGN_IN_ERROR_RE.test(check.error ?? "")) return "Needs sign-in";
+  if (check.needsLogin || SIGN_IN_ERROR_RE.test(check.error ?? "")) return "Needs sign-in";
   return check.ms ? "Test failed" : "Request failed";
 }
 

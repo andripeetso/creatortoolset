@@ -402,7 +402,12 @@ export function jobRows(job: Job | null | undefined, mine: readonly Tool[]): Nee
   if (!job) return [];
   const all = JOB_SETUP[job].tools.filter((t) => mine.includes(t)).flatMap((t) => TOOL_NEEDS[t]).filter((n) => n.form !== "project" && !(n.optional && n.form === "keys"));
   const seen = new Set<string>();
-  const rows = [...all.filter((n) => !n.optional), ...all.filter((n) => n.optional)].filter((n) => !seen.has(n.anyOf.join()) && !!seen.add(n.anyOf.join()));
+  const rows = [...all.filter((n) => !n.optional), ...all.filter((n) => n.optional)].filter((n) => {
+    const id = n.form === "ai" ? "ai" : n.anyOf.join();
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
   return [...rows.filter((n) => n.form === "ai"), ...rows.filter((n) => n.form !== "ai")];
 }
 

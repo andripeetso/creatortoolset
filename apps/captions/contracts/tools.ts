@@ -92,6 +92,10 @@ export const onHome = (hidden: readonly HomeTile[] | null | undefined, t: HomeTi
 export const NEED_SENTENCE: Record<Have, string> = {
   project: "A workspace keeps this tool's work together. Making one takes a moment.",
   ai: "ChatGPT, Claude or another AI plan you already have.",
+  editorAi: "The AI provider selected for Editor.",
+  captionsAi: "The AI provider selected for Caption Studio.",
+  analyzerAi: "The AI provider selected for Content Analyzer.",
+  libraryAi: "The AI provider selected for descriptions.",
   ownAi: "ChatGPT, Claude or another AI plan you already have.",
   library: "Where your videos are kept.",
   instagram: "Lets this tool read your own Instagram posts. You sign in yourself.",
@@ -120,7 +124,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
  * editor transcripts made on a non-Mac computer with Parakeet (api/lib/speech.ts),
  * and each key keyFor (api/my-keys.ts) finds for them.
  */
-export type Have = "project" | "ai" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | "computerTranscripts" | "editorDeviceTranscripts" | "deviceSearch" | MyKeyEnv | NeedWay["have"];
+export type Have = "project" | "ai" | "editorAi" | "captionsAi" | "analyzerAi" | "libraryAi" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | "computerTranscripts" | "editorDeviceTranscripts" | "deviceSearch" | MyKeyEnv | NeedWay["have"];
 
 /**
  * A plug-in's other way to meet a tool's required row (ServerPlugin.needs, api/lib/plugin.ts): the row reads "An audio cleanup key
@@ -166,7 +170,7 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   instagram: [
     { what: "A workspace", anyOf: ["project"], form: "project" },
     { what: "An Instagram sign-in or an Apify key", anyOf: ["apify", "instagram"], form: "apify" },
-    { what: "An AI provider: reads posts and slides", anyOf: ["ai"], form: "ai", optional: true },
+    { what: "An AI provider: reads posts and slides", anyOf: ["analyzerAi"], form: "ai", optional: true },
     // a post's sound is never written by the server's own small model (api/instagram.ts: wavBlock): a model the person
     // downloaded to a computer, or a key
     { what: "A transcription key: what is said in a post", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["computerTranscripts"], form: "keys", optional: true },
@@ -180,18 +184,18 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   enhance: [{ what: "An audio cleanup key", anyOf: ["ELEVENLABS_API_KEY", "NVIDIA_API_KEY"], form: "keys" }],
   captions: [
     { what: "A transcription key: faster transcripts than this computer makes by itself", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], form: "keys", optional: true },
-    { what: "An AI provider: Match cadence", anyOf: ["ai"], form: "ai", optional: true },
+    { what: "An AI provider: Match cadence", anyOf: ["captionsAi"], form: "ai", optional: true },
   ],
   review: [],
   media: [
     { what: "A Media Library", anyOf: ["library"], form: "library" },
     { what: "A transcription key: a transcript of each clip", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys", optional: true },
     { what: "An OpenAI key: search by meaning", anyOf: ["OPENAI_API_KEY"], alsoMetBy: ["deviceSearch"], form: "keys", optional: true },
-    { what: "An AI provider: descriptions", anyOf: ["ai"], form: "ai", optional: true },
+    { what: "An AI provider: descriptions", anyOf: ["libraryAi"], form: "ai", optional: true },
     { what: "A Gemini key: video breakdowns that hear the clip", anyOf: ["GEMINI_API_KEY"], form: "keys", optional: true },
   ],
   editor: [
-    { what: "An AI provider: automatic rough cuts", anyOf: ["ai"], form: "ai", optional: true },
+    { what: "An AI provider: automatic rough cuts", anyOf: ["editorAi"], form: "ai", optional: true },
     { what: "A Media Library: clips for your edits", anyOf: ["library"], form: "library", optional: true },
     // an edit's takes are heard by the library's own engine (api/library/transcribe.ts versionRoute): a speech model on
     // the person's computer writes them with no key

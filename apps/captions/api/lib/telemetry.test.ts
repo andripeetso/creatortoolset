@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -33,6 +33,74 @@ afterEach(() => {
 });
 
 describe("usage and crash reports", () => {
+  it("imports only known native events once and does not replay incidents collected with reporting off", async () => {
+    vi.stubEnv("CT_CHANNEL", "release");
+    vi.stubEnv("CT_SERVER", "mac");
+    vi.stubEnv("CT_APP_FOLDER", process.env.DATA_DIR!);
+    const { incidentsFor } = await import("./incidents");
+    const record = (kind: string, at: number, enabled = true) => ({ kind, at, enabled, status: 9, count: 2, raw: "private" });
+    const rows = [record("web-terminated", 1), record("mac-crash", 2, false), record("unknown", 3)];
+    const file = path.join(process.env.DATA_DIR!, "mac-incidents.json");
+    try {
+      writeFileSync(file, JSON.stringify(rows));
+      t.readMacIncidents();
+      t.readMacIncidents();
+      await t.sendEvents();
+      expect(sent.filter((r) => r.url.endsWith("/crash")).map((r) => r.body.message)).toEqual(["web-terminated"]);
+      expect(JSON.stringify(sent)).not.toMatch(/private|unknown|mac-crash/);
+      expect(incidentsFor("ana", false)).toHaveLength(0);
+      expect(incidentsFor("ana", true).map((e) => e.kind)).toEqual(["web-terminated", "mac-crash"]);
+      sent.length = 0;
+      await req("PUT", "/api/telemetry", { on: false });
+      writeFileSync(file, JSON.stringify([...rows, record("server-signal", 4)]));
+      t.readMacIncidents();
+      await req("PUT", "/api/telemetry", { on: true });
+      t.readMacIncidents();
+      await t.sendEvents();
+      expect(sent).toHaveLength(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("migrates reordered rows, retries a blocked cursor write and emits distinct IDs only once", async () => {
+    const folder = mkdtempSync(path.join(process.env.DATA_DIR!, "native-"));
+    vi.stubEnv("CT_SERVER", "mac");
+    vi.stubEnv("CT_APP_FOLDER", folder);
+    try {
+      const { consumeMacIncidents } = await import("./incidents");
+      const cursor = path.join(folder, "mac-incidents-seen");
+      const file = path.join(folder, "mac-incidents.json");
+      const old = { at: 1, kind: "web-terminated", enabled: true };
+      const item = { ...old, id: "first", at: 2 };
+      writeFileSync(cursor, JSON.stringify(old));
+      writeFileSync(file, JSON.stringify([{ kind: old.kind, enabled: true, at: 1 }, item]));
+      mkdirSync(cursor + ".tmp");
+      const emit = vi.fn();
+      consumeMacIncidents(emit);
+      consumeMacIncidents(emit);
+      expect(emit).toHaveBeenCalledTimes(1);
+      rmdirSync(cursor + ".tmp");
+      consumeMacIncidents(emit);
+      expect(readFileSync(cursor, "utf8")).toBe("first");
+      writeFileSync(file, JSON.stringify([{ id: "first", ...old, at: 2 }, { ...item, id: "second" }]));
+      consumeMacIncidents(emit);
+      expect(emit).toHaveBeenCalledTimes(2);
+      expect(readFileSync(cursor, "utf8")).toBe("second");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("keeps update outcomes scoped to the reporter, and sends only the program, duration and category", async () => {
+    process.env.CT_CHANNEL = "release";
+    const { incidentsFor } = await import("./incidents");
+    const post = (outcome: string) => req("POST", "/api/telemetry/provider-update", { program: "claude", outcome, durationMs: 120, raw: "private" });
+    expect((await post("unknown")).status).toBe(400);
+    expect((await post("interrupted")).status).toBe(204);
+    await t.sendEvents();
+    expect(sent.at(-1)?.body.events).toMatchObject([{ name: "provider update", props: { program: "claude", outcome: "interrupted", durationMs: 120 } }]);
+    expect(JSON.stringify(sent)).not.toContain("private");
+    expect(incidentsFor("ana", false).at(-1)?.outcome).toBe("interrupted");
+    expect(incidentsFor("someone", false)).toHaveLength(0);
+  });
+
   it("send nothing outside a release build", async () => {
     t.notePage("workshop");
     await t.sendCheckin();

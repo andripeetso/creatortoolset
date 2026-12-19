@@ -4,11 +4,11 @@ import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, 
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult, type UpdateId } from "../../contracts/local-ai";
+import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type McpResult, type SignInResult, type UpdateResult, type UpdateSource, type UpdateId } from "../../contracts/local-ai";
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
 import { addInstanceTo, DRIVERS, effectiveSelection, EFFORTS, isDefaultHome, MAX_REPORTED_MODELS, MODE_RE, MODEL_RE, type Driver, type Effort, type ModelInfo, type ModelMode, type ProviderInstance } from "../../contracts/providers";
 import { probeInstance } from "../providers";
-import { instanceIssue, liveModelsFor, ownSettings, parseSettings, saveConnection } from "./providers";
+import { connectedForSetup, instanceIssue, liveModelsFor, ownSettings, parseSettings, saveConnection } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
 import { deviceOf, isOnline, listDevices } from "./devices";
 import { reportedPlan } from "./limits";
@@ -297,9 +297,10 @@ export function plainError(raw: string): { state: "signin" | "missing" | "failed
   return { state: "failed", message: "It didn't answer. Try again." };
 }
 
-/** Homebrew installs update with brew; anything else with npm. */
-export function codexUpdateCommand(bin: string, real = bin): string {
-  return /\/Cellar\/|\/Caskroom\//.test(real) || (bin.startsWith("/opt/homebrew/") && !real.includes("/node_modules/")) ? "brew upgrade codex" : "npm install -g @openai/codex@latest";
+/** A standalone binary has no package manager we can safely infer from PATH. */
+export function codexUpdateCommand(bin: string, real = bin): string | undefined {
+  const { manager } = updateSource("codex", bin, real);
+  return packageCommand("codex", manager);
 }
 
 /** The `~/.claude-*` folders that hold a Claude sign-in (existence only; the CLI reads its own files). */
@@ -568,7 +569,7 @@ export async function localAiView(username: string, mcpTo: CliId[], fresh = fals
   const plans = knownPlans(username);
   const connected = (id: string) => {
     const inst = own.find((i) => i.id === `local-${id}`);
-    return !!inst && !instanceIssue(username, inst, inst.model);
+    return !!inst && connectedForSetup(username, inst);
   };
   const rows: LocalAiRow[] = [];
   for (const p of probed) {
@@ -586,13 +587,14 @@ export async function localAiView(username: string, mcpTo: CliId[], fresh = fals
       kind: "cli",
       found: true,
       version: p.version,
+      ...(p.bin ? updateSource(p.id, p.bin, p.real) : {}),
       signedIn: p.signedIn,
       ...((p.plan ?? plans[p.id]) ? { plan: p.plan ?? plans[p.id] } : {}),
       connected: p.signedIn !== false && connected(p.id),
       ...(inst ? { issue: instanceIssue(username, inst, inst.model) ?? undefined } : {}),
       ...(lastCheck ? { lastCheck } : {}),
       mcp,
-      ...(mcp === "update" ? { updateCommand: codexUpdateCommand(p.bin ?? "", p.real) } : {}),
+      ...(mcp === "update" && !bundledApp(p.real ?? p.bin ?? "") ? { updateCommand: codexUpdateCommand(p.bin ?? "", p.real) } : {}),
     });
   }
   const others = (Object.keys(OTHER_AIS) as Driver[]).filter((id) => setsUp(id) || found.some((f) => f.id === id));
@@ -1477,34 +1479,71 @@ export async function addMcp(username: string, id: CliId, mcpTo: CliId[], port: 
 }
 
 /** Update the copy the computer actually runs. Only the program id comes from the page. */
-export async function updateCli(id: UpdateId): Promise<SignInResult> {
+const bundledApp = (real: string) => /(?:^|\/)([^/]+\.app)\/Contents\//i.exec(real)?.[1];
+const packages: Record<CliId, { brew: string; npm: string }> = {
+  codex: { brew: "codex", npm: "@openai/codex" },
+  claude: { brew: "claude-code", npm: "@anthropic-ai/claude-code" },
+  gemini: { brew: "gemini-cli", npm: "@google/gemini-cli" },
+};
+function packageCommand(id: CliId, manager: UpdateSource["manager"]) {
+  const pkg = packages[id];
+  return manager === "Homebrew" ? `brew upgrade ${pkg.brew}` : manager === "npm" ? `npm install -g ${pkg.npm}@latest` : undefined;
+}
+
+export function updateSource(id: UpdateId, bin: string, real = bin): UpdateSource {
+  const skipped = bundledApp(real);
+  if (skipped) return { manager: "App", skipped };
+  if (id === "antigravity" || (id === "gemini" && bin === geminiBin()) ||
+      (id === "codex" && bin === path.join(localBin(), id) && real === bin)) return { manager: "Creator Toolset" };
+  if (/\/(Cellar|Caskroom)\//.test(real)) return { manager: "Homebrew" };
+  if (isCli(id) && real.includes(`/node_modules/${packages[id].npm}/`)) return { manager: "npm" };
+  return { manager: "Vendor" };
+}
+
+export async function updateCli(id: UpdateId): Promise<UpdateResult> {
   const name = nameOf(id);
   const success = { ok: true, message: `${name} is updated.` };
   if (id === "antigravity") {
     const installed = agyInstalled();
     if (!installed) return { ok: false, message: "Install Antigravity from Providers to manage its updates." };
-    return installed.version === AGY_VERSION ? success : installCli(id);
+    const r = installed.version === AGY_VERSION ? success : await installCli(id);
+    const after = agyInstalled()?.version;
+    return { ...r, manager: "Creator Toolset", before: installed.version, after };
   }
+  shellSaid.clear();
+  if (isCli(id)) forgetCli(id);
   const bin = isCli(id) ? (await probe(id, true)).bin : (await otherAis()).find((a) => a.id === id)?.bin;
-  if (!bin) return { ok: false, message: MISSING };
+  if (!bin) return { ok: false, category: "missing", message: MISSING };
   const real = safeReal(bin) ?? bin;
-  if (real.includes(".app/Contents/")) return { ok: false, message: `Update the app that includes ${name}, then test again.` };
+  const v = await versionOut(bin);
+  const info = { ...updateSource(id, bin, real), before: v.code === 0 ? parseVersion(v.stdout || v.stderr) : undefined };
+  if (info.skipped) return { ...info, ok: true, message: `Update ${info.skipped} to update ${name}.` };
   const vendor = VENDOR_AIS[id];
-  if (vendor && bin !== vendor.bin(os.homedir())) return { ok: false, message: `Update ${name} with its original installer.` };
-  if (vendor || (id === "gemini" && bin === geminiBin()) ||
-      (id === "codex" && bin === path.join(localBin(), id) && real === bin)) {
+  if (vendor && bin !== vendor.bin(os.homedir())) return { ...info, ok: false, category: "updater", message: `Update ${name} with its original installer.` };
+  if (vendor || info.manager === "Creator Toolset") {
     versions.delete(bin);
     if (id === "codex") codexUrl = undefined;
-    return installCli(id);
+    const r = await installCli(id);
+    if (!r.ok) return { ...info, ...r, category: "updater" };
+    return verifyUpdate(id, bin, info);
   }
 
-  const brew = /\/(Cellar|Caskroom)\//.test(real);
-  const command = id === "codex" ? codexUpdateCommand(bin, real)
-    : id === "gemini" ? (brew ? "brew upgrade gemini-cli" : "npm install -g @google/gemini-cli@latest")
-    : id === "claude" && brew ? "brew upgrade claude-code"
-    : id === "claude" && real.includes("/node_modules/") ? "npm install -g @anthropic-ai/claude-code@latest"
-    : undefined;
   const env = { ...process.env, PATH: toolPath(bin) };
+  const command = isCli(id) ? packageCommand(id, info.manager) : undefined;
+  let packageDir: string | undefined;
+  if (isCli(id) && command) {
+    const brew = info.manager === "Homebrew";
+    const source = await run("/bin/zsh", ["-lc", brew ? "brew --prefix" : "npm root -g"], { env, timeout: 10_000 });
+    const root = source.stdout.trim().split("\n").at(-1) ?? "";
+    const dir = safeReal(root) ?? root;
+    const pkg = packages[id];
+    const roots = brew ? ["Cellar", "Caskroom"].map((folder) => path.join(dir, folder, pkg.brew)) : [path.join(dir, pkg.npm)];
+    packageDir = roots.find((p) => real.startsWith(p + "/"));
+    if (source.code !== 0 || !path.isAbsolute(dir) || !packageDir)
+      return { ...info, ok: false, category: "verification", message: `Could not confirm that ${info.manager} manages this copy of ${name}. Use its original installer.` };
+  } else if (id === "codex" || id === "gemini") {
+    return { ...info, ok: true, skipped: "Use the original installer", message: `Update ${name} with its original installer.` };
+  }
   const out = command
     ? await run("/bin/zsh", ["-lc", command], { env, timeout: STEP_MS })
     : await run(bin, [id === "opencode" ? "upgrade" : "update"], { env, timeout: STEP_MS });
@@ -1514,8 +1553,26 @@ export async function updateCli(id: UpdateId): Promise<SignInResult> {
   if (id === "codex") codexUrl = undefined;
   if (id === "claude") clearClaudeModelsCache();
   if (id === "opencode") clearOpencodeModelsCache();
-  if (out.code !== 0) return { ok: false, message: `${name} didn't update. Try its own updater.`, raw: tailOf(out) };
-  if ((await versionOut(bin)).code !== 0) return { ok: false, message: `${name} didn't start after updating. Reinstall it.` };
-  if (id === "codex" && !(await probe(id, true)).supportsUrl) return { ok: false, message: "Codex updated, but it is still too old for this." };
-  return success;
+  if (out.code !== 0) return { ...info, ok: false, category: out.code === null ? "timeout" : "updater", message: `${name} didn't update. Try its own updater.`, raw: tailOf(out) };
+  return verifyUpdate(id, bin, info, packageDir);
+}
+
+async function verifyUpdate(id: UpdateId, bin: string, info: UpdateSource & { before?: string }, packageDir?: string): Promise<UpdateResult> {
+  const name = nameOf(id);
+  versions.delete(bin);
+  const active = isCli(id) ? await binFor(id) : (await otherAis()).find((a) => a.id === id)?.bin;
+  const real = active && (safeReal(active) ?? active);
+  if (!active || !real || (packageDir ? !real.startsWith(packageDir + "/") : real !== (safeReal(bin) ?? bin)))
+    return { ...info, ok: false, category: "verification", message: `The active copy of ${name} changed. Check its version.` };
+  versions.delete(active);
+  const out = await versionOut(active);
+  if (out.code !== 0) return { ...info, ok: false, category: "verification", message: `${name} didn't start after updating. Reinstall it.` };
+  const after = parseVersion(out.stdout || out.stderr);
+  const beforeVersion = versionNumbers(info.before ?? "");
+  const afterVersion = versionNumbers(after ?? "");
+  if (!afterVersion.length || olderThan(afterVersion, beforeVersion))
+    return { ...info, after, ok: false, category: "verification", message: `Could not verify the new version of ${name}.` };
+  if (id === "codex" && !(await probe(id, true)).supportsUrl) return { ...info, after, ok: false, category: "verification", message: "Codex updated, but it is still too old for this." };
+  const current = beforeVersion.length && !olderThan(beforeVersion, afterVersion);
+  return { ...info, ok: true, after, message: current ? `${name} is already up to date.` : `${name} is updated.` };
 }

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { addInstanceTo, driverFields, removeInstanceFrom, type ProviderInstance, type ProviderSettings, type ProvidersView } from "@contracts/providers";
+import { addInstanceTo, driverFields, removeInstanceFrom, retainedJobChecks, type ProviderInstance, type ProviderSettings, type ProvidersView } from "@contracts/providers";
 import {
   autoTestDue,
+  checkForJob,
+  nextProviderReset,
   effectiveSelection,
   groupModelsByProvider,
   modelChoices,
@@ -155,6 +157,28 @@ describe("modelsOf: reads scoped live model lists from ProvidersView", () => {
     limits: [],
     teamAi: null,
     ...over,
+  });
+
+  it("advances to the next future reset even if an earlier check is still present", () => {
+    const check = { ok: true, at: 10, ms: 0 };
+    const view = baseView({ checks: { first: { ...check, resetAt: 100 }, second: { ...check, resetAt: 200 } } });
+    expect(nextProviderReset(view, 99)).toBe(100);
+    expect(nextProviderReset(view, 100)).toBe(200);
+    expect(nextProviderReset(view, 201)).toBe(Infinity);
+  });
+
+  it("shows the exact job test in the picker without overwriting the default", () => {
+    const i = agy("one");
+    const selection = { instance: i.id, model: "model", effort: "low" as const, mode: "build" };
+    const own: ProviderSettings = { instances: [i], default: { ...selection, effort: "high" }, jobs: { editor: selection } };
+    const check = { model: "model", ok: false, at: 100, ms: 10 };
+    const view = baseView({ own, checks: { "sam:one": { ...check, ok: true } }, jobChecks: { sam: [{ selection, check }] } });
+    expect(checkForJob(view, "sam", own, i, "editor")).toEqual(check);
+    expect(checkForJob(view, "sam", own, i)?.ok).toBe(true);
+    const replaced = { ...own, instances: [{ ...i, home: "/Users/tiny/second" }] };
+    expect(retainedJobChecks([{ selection, check }], [i], replaced)).toEqual([]);
+    own.jobs.editor = { ...selection, mode: "plan" };
+    expect(checkForJob(view, "sam", own, i, "editor")).toBeUndefined();
   });
 
   it("matches `${scope}:${id}` for own and workspace instances even when both share an id", () => {

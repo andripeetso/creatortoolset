@@ -9,7 +9,7 @@ import Foundation
 /// "dropped" is answered by the window itself (AppWebView.dragItems). These have parts of their own:
 /// "install:<claude|codex>:<key>" (installAsk), "ai-install:<id>" (aiInstallAsk), "native-editor:…" (NativeEditorBridge.swift),
 /// and the Media Library's "import:…" (Import.swift).
-let thisMacAsks = ["state", "start", "access", "access:off", "folder", "folder:copy", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "picked", "connect", "connect.link", "connect.unlink", "ai-install-progress", "pair"]
+let thisMacAsks = ["state", "start", "access", "access:off", "folder", "folder:copy", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "picked", "connect", "connect.link", "connect.unlink", "ai-install-progress", "disk-space", "recent-incidents", "pair"]
 
 /// The files picked in this app's open panel for the page (Shell runOpenPanelWith), newest first, each once, at most
 /// `cap` unless the current pick alone is larger. A second pick must not lose the first's while that
@@ -349,7 +349,12 @@ func aiInstallOutput(_ text: String) -> (progress: [String: Any]?, reply: [Strin
     for line in text.split(separator: "\n") {
         guard let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
         if let ok = o["ok"] as? Bool {
-            reply = ok ? ["ok": true] : ["ok": false, "problem": o["message"] as? String ?? "Could not install it."]
+            var result: [String: Any] = ["ok": ok]
+            if !ok { result["problem"] = o["message"] as? String ?? "Could not install it." }
+            for key in ["before", "after", "manager", "skipped", "category"] {
+                if let value = o[key] as? String { result[key] = value }
+            }
+            reply = result
         } else if o["done"] != nil, o["total"] != nil {
             var p: [String: Any] = ["done": o["done"]!, "total": o["total"]!]
             if let phase = o["phase"] as? String { p["phase"] = phase }

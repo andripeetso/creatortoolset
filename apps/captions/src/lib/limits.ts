@@ -152,7 +152,7 @@ export function planAlert(view: ProvidersView, now: number, dismissed: Record<st
     if (!c.note || isDisabled(key) || put(key) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
     // "Your Claude plan's weekly limit is reached; it resets 5pm." → "Claude weekly limit reached · resets 5pm"; a reset
     // said as a span ("in 3 days, 18 hours") counts down from the check, and once it has passed the plan is back
-    const until = limitResetAt(c.note, c.at);
+    const until = c.resetAt ?? limitResetAt(c.note, c.at);
     if (until !== null && until <= now) continue;
     const m = /^Your (.+?) plan's (.+?) is reached(?:; it resets (.+?))?\.$/.exec(c.note);
     const reset = until !== null ? (until - now < MINUTE ? "resets in under a minute" : `resets in ${formatDuration(until - now)}`) : m?.[3] && `resets ${m[3]}`;

@@ -3,6 +3,29 @@ import XCTest
 @testable import CreatorToolsetMac
 
 final class ThisMacAsksTests: XCTestCase {
+    func testIncidentEligibilityAtCapture() {
+        XCTAssertTrue(thisMacAsks.contains("recent-incidents"))
+        XCTAssertTrue(MacIncidents.mayReport(release: true, telemetry: nil, optedOut: false))
+        XCTAssertFalse(MacIncidents.mayReport(release: false, telemetry: nil, optedOut: false))
+        XCTAssertFalse(MacIncidents.mayReport(release: true, telemetry: "0", optedOut: false))
+        XCTAssertFalse(MacIncidents.mayReport(release: true, telemetry: nil, optedOut: true))
+    }
+
+    func testOnlyThisAppsCrashHeaderCounts() {
+        let data = Data("{\"bundleID\":\"tiny\",\"bug_type\":\"309\"}\nnot JSON".utf8)
+        XCTAssertTrue(MacIncidents.isCrash(data, bundle: "tiny"))
+        XCTAssertFalse(MacIncidents.isCrash(data, bundle: "different"))
+        XCTAssertFalse(MacIncidents.isCrash(Data("{\"bundleID\":\"tiny\",\"bug_type\":\"210\"}".utf8), bundle: "tiny"))
+        XCTAssertFalse(MacIncidents.isCrash(Data(), bundle: "tiny"))
+    }
+
+    func testInstallerKeepsVersionsAndBundledApp() {
+        let output = aiInstallOutput(#"{"ok":true,"manager":"App","before":"1.0","skipped":"Tiny.app","raw":"ignored"}"#)
+        XCTAssertEqual(output.reply?["skipped"] as? String, "Tiny.app")
+        XCTAssertEqual(output.reply?["before"] as? String, "1.0")
+        XCTAssertNil(output.reply?["raw"])
+    }
+
     func testThePageMayAskOnlyTheQuestionsItNeeds() {
         // the Access button sends "access"; the AI questions stay as they were; anything else is answered as off
         XCTAssertTrue(thisMacAsks.contains("access"))

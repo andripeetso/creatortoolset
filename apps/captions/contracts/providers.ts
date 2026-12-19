@@ -167,7 +167,7 @@ export interface ProviderInstance {
   /** the plug-in preset it was added from; its endpoint comes from that preset on the server, never from this file */
   preset?: string;
   /** the last check that ran on it (written by the check, kept across restarts); setup's "Connected" is this passing */
-  lastCheck?: Pick<ProviderCheck, "ok" | "at" | "ms" | "model" | "note">;
+  lastCheck?: Pick<ProviderCheck, "ok" | "at" | "ms" | "model" | "note" | "resetAt" | "answeredAt" | "needsLogin" | "loginVerified">;
 }
 
 /** A command the Mac starts to run an ACP agent over stdio, and its arguments. */
@@ -220,6 +220,12 @@ export const JOBS: readonly { id: "workshop" | "captions" | "analyzer" | "notes"
   },
 ];
 export type JobId = (typeof JOBS)[number]["id"];
+
+export const usesJobKey = (set: ProviderSettings | null | undefined, job: JobId, hasOwnKey: boolean) =>
+  hasOwnKey && job !== "workshop" && !!set?.keyJobs?.includes(job);
+
+export const samePick = (a: Omit<Selection, "instance">, b: Omit<Selection, "instance">) =>
+  a.model === b.model && a.effort === b.effort && a.mode === b.mode;
 
 /**
  * One set of providers. The workspace's (the admins', $DATA_DIR/ai-providers.json) answers admins and background
@@ -429,6 +435,11 @@ export function autoTestDue(o: {
 
 /** A provider's check (POST /api/providers/:id/check): a one-line prompt through the Mac. */
 export interface ProviderCheck {
+  /** A different model on this login may have worked. It does not prove this model can answer. */
+  loginVerified?: boolean;
+  answeredAt?: number;
+  resetAt?: number;
+  needsLogin?: boolean;
   ok: boolean;
   ms: number;
   model?: string;
@@ -450,7 +461,7 @@ export function providerIssue(instance: ProviderInstance, computer: (Pick<Device
     if (driver.signedIn === false) return "Sign in on this computer.";
   }
   if (!check || model && check.model && model !== check.model) return "Check this model in Settings → Providers.";
-  if (!check.ok) return SIGN_IN_ERROR_RE.test(check.error ?? "") ? "Sign in on this computer." : "The last check failed. Try again.";
+  if (!check.ok) return check.needsLogin || SIGN_IN_ERROR_RE.test(check.error ?? "") ? "Sign in on this computer." : "The last check failed. Try again.";
   return check.note || null;
 }
 
@@ -561,6 +572,22 @@ export interface DeviceWaits {
   tone: "stuck" | "needs";
 }
 
+export type JobCheck = { selection: Selection; check: ProviderCheck };
+
+export function withJobCheck(rows: JobCheck[], selection: Selection, check: ProviderCheck): JobCheck[] {
+  return [...rows.filter((r) => r.selection.instance !== selection.instance || !samePick(r.selection, selection)), { selection, check }];
+}
+
+/** Apply the same invalidation to an optimistic edit in Settings and to the saved settings. */
+export function retainedJobChecks(rows: JobCheck[], previous: ProviderInstance[], settings: ProviderSettings): JobCheck[] {
+  return rows.filter(({ selection }) => {
+    const next = settings.instances.find((i) => i.id === selection.instance);
+    const old = previous.find((i) => i.id === selection.instance);
+    return old && next?.enabled && sameProviderLaunch(old, next) && (selection.mode ?? old.mode) === (selection.mode ?? next.mode) &&
+      Object.values(settings.jobs).some((s) => s?.instance === next.id && samePick(selection, s));
+  });
+}
+
 export interface ProvidersView {
   /** admins: editable; other accounts: shown (read-only) while an admin shares them with it, else null */
   workspace: { settings: ProviderSettings; editable: boolean } | null;
@@ -572,6 +599,10 @@ export interface ProvidersView {
   devices: Array<Device & { online: boolean }>;
   /** by `${scope}:${instanceId}` */
   checks: Record<string, ProviderCheck>;
+  /** Explicit job tests by scope. These never replace the default model's result. */
+  jobChecks?: Record<string, JobCheck[]>;
+  /** Other verified providers eligible if this model hits a plan limit, by provider key. */
+  fallbacks?: Record<string, string[]>;
   models: Record<string, string[]>;
   /** Rich per-model metadata (display name, sub-provider, supported efforts, modes, legacy flag) by `${scope}:${instanceId}`. */
   modelInfo?: Record<string, ModelInfo[]>;

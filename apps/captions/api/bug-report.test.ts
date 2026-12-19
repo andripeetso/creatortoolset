@@ -24,6 +24,17 @@ const view = {
 } as unknown as ProvidersView;
 
 describe("bug report", () => {
+  it("includes only previewed activity and fixed Mac summaries, even on a remote server", () => {
+    const mac = { at: 12, kind: "web-terminated", status: 0, count: 0 };
+    const shown = { at: 11, kind: "provider-test", outcome: "answered" };
+    const body = { what: "Page reloaded", incidents: [shown, { ...mac, id: "local", enabled: false, raw: "private" }, { at: 13, kind: "extra" }] };
+    for (const incidents of [[shown], [shown, mac, { at: 14, kind: "server-restart" }]]) {
+      const result = reportOf(body, { incidents }, "ab");
+      expect(result).toMatchObject({ incidents: [shown, mac] });
+      expect(JSON.stringify(result)).not.toMatch(/private|enabled|local|extra/);
+    }
+  });
+
 
   it("carries each provider's last test and its computer, never a name or a path outside ~", () => {
     const d = diagnosticsOf(view, "tiny", true, NOW);

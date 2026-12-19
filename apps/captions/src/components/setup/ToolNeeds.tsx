@@ -52,7 +52,7 @@ function NeedForm({ need }: { need: Need }) {
   return (
     <>
       <ProvidersSection />
-      {need.anyOf.includes("ai") && (
+      {!need.anyOf.includes("ownAi") && (
         <>
           <h4 className="mb-2 mt-4 text-xs font-medium">Or an API key of your own</h4>
           <MyKeysSection only={["ANTHROPIC_API_KEY"]} />
