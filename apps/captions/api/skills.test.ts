@@ -149,7 +149,9 @@ describe("built-in video skills", () => {
     expect((await guide()).skill.cut).toBe(patch.cut);
     await call(me, path + "/slideshow", "PATCH", { on: false });
     await call(me, doc, "DELETE");
-    expect(await guide()).toEqual(original);
+    const restored = await guide();
+    expect(restored.context.references).toMatchObject([{ id: own.id }]);
+    expect({ ...restored, context: { ...restored.context, references: [] } }).toEqual(original);
     expect(await videoSettings("ana")).toEqual({ slideshow: { on: false } });
     expect((await call(me, path, "DELETE")).body).toEqual({});
     expect((await mine()).map(s => s.id)).toEqual([own.id]);
@@ -296,6 +298,40 @@ describe("where a skill reaches", () => {
     await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: null });
   });
 
+  it("loads current references on another computer and isolates disabled, foreign and out-of-workspace skills", async () => {
+    await clear();
+    const a = await workshop("Tiny Stories");
+    const b = await workshop("Tiny Shorts");
+    const skill = await add({ ...HOOKS, projectIds: [a.project] });
+    const { addWorkspaceSkill, addSkill, removeSkill } = await import("./lib/skills");
+    const shared = await addWorkspaceSkill(a.project, { name: "Series style", when: "For a series", body: "Show real action" });
+    const foreign = await addSkill("nico", { ...HOOKS, body: "Other account" });
+    const read = (workspace: string, skills: string[] = []) =>
+      tool(fullKey, "editor_guide", { workspace, brief: "Make a video", skills, history: true });
+    await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: a.project });
+    const initial = (await rpc(fullKey, "initialize")).result as { instructions: string };
+    expect(initial.instructions).toContain(HOOKS.when);
+    expect(initial.instructions).not.toContain(HOOKS.body);
+    const manifest = JSON.parse((await read(a.project)).text).context;
+    expect(manifest.references).toMatchObject([{ id: skill.id, scope: "personal" }, { id: shared.id, scope: "workspace" }]);
+    expect(manifest.references[0]).not.toHaveProperty("text");
+    expect(manifest.reviews).toEqual([]);
+    const changed = (await call<Skill>(me, "/api/skills/" + skill.id, "PATCH", { body: "Keep the original sound." })).body;
+    await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: b.project });
+    const other = (await rpc(fullKey, "initialize")).result as { instructions: string };
+    expect(other.instructions).not.toContain(HOOKS.when);
+    const refreshed = await read(a.project, [skill.id, shared.name]);
+    expect(JSON.parse(refreshed.text).context.references).toMatchObject([
+      { text: "Keep the original sound.", revision: changed.updatedAt }, { text: "Show real action" },
+    ]);
+    expect((await read(b.project, [skill.id])).error).toBe(true);
+    expect((await read("unknown")).error).toBe(true);
+    await removeSkill("nico", foreign.id);
+    await call(me, "/api/skills/" + skill.id, "PATCH", { on: false });
+    expect((await read(a.project, [skill.id])).error).toBe(true);
+    await call(me, "/api/workshop/workspace", "PATCH", { currentProjectId: null });
+  });
+
   it("a scheduled run, where nobody is there, gets no skill line and no skill tool", async () => {
     await clear();
     await add(HOOKS);
@@ -305,6 +341,8 @@ describe("where a skill reaches", () => {
     expect(job.system).not.toContain("[Skill ");
     expect((await toolsOf(`Bearer ${job.mcp!.token}`)).filter(t => String(t.name).startsWith("skill_"))).toEqual([]);
     expect((await tool(`Bearer ${job.mcp!.token}`, "skill_create", { ...HOOKS, quote: "Three hooks." })).error).toBe(true);
+    const scheduled = await tool(`Bearer ${job.mcp!.token}`, "editor_guide", { brief: "Hook rules", skills: ["Hook rules"] });
+    expect(scheduled.text).not.toContain(HOOKS.body);
     // not listed, and called by its name anyway it opens nothing
     expect(await tool(`Bearer ${job.mcp!.token}`, "skill_read", { name: "Hook rules" })).toEqual({ error: true, text: "A scheduled run reads no skills: carry on without one." });
     await relay(`${job.id}/done`, { text: "Done." });

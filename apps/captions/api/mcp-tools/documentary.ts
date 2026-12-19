@@ -203,7 +203,7 @@ async function run(a: Args, ctx: ToolContext) {
       read_this_turn: guidance(ctx),
       enabled_skills: (await dockSkills(actor, workspace)).map((s) => s.name),
       next: [
-        "Read the Director and style with skill_read and call editor_guide with format documentary. Run destinations again to verify read_this_turn.",
+        "Call editor_guide with format documentary, history=true and matching skills by name. Its context shows the workspace, revisions and actual text retrieved. In chat, read_this_turn also records guide calls.",
         "Bind the chosen top-level group ID once. Use project with name for a project_folder ID. Use an existing category ID from this list.",
         "Save script with complete text and separate performance. Return its revision and digest for review. approve_script, production and record require separate consent. Pass revision and digest every time.",
         "Run local with query, then search YouTube or archive with query and computer for gaps. Use status with job. Exclude known published copies by source_id.",
@@ -248,7 +248,7 @@ async function run(a: Args, ctx: ToolContext) {
   if (action === "credits" && meta && edit) {
     const draft = readDraft(edit, string(a.variant) ?? "v1");
     if (!draft) throw new ToolError("Draft not found");
-    return filmReport(d, ownerOf(meta), workspace ?? "", edit, draft.timeline);
+    return filmReport(d, ownerOf(meta), workspace ?? "", edit, draft.timeline, string(a.variant) ?? "v1");
   }
   if (action === "exclude") {
     const id = required(a.source_id, "the published source ID");

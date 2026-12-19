@@ -80,8 +80,8 @@ await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "cl
 
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
 /** One tool call through POST /api/mcp, against the app's real routes. */
-const tool = async (authorization: string, name: string, args: Record<string, unknown> = {}) => {
-  const r = ((await (await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { authorization }) })).json()) as { result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean } }).result;
+const tool = async (authorization: string, name: string, args: Record<string, unknown> = {}, computer?: string) => {
+  const r = ((await (await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { authorization, ...(computer ? { "X-CT-Computer": computer } : {}) }) })).json()) as { result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean } }).result;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return { error: !!r.isError, text: r.content[0]!.text ?? "", content: r.content, get value(): any { return JSON.parse(r.content[0]!.text!); } };
 };
@@ -285,6 +285,14 @@ describe("media_get", () => {
       place.run("clip-broll-v1", mac.device.id, "/Users/ana/Source media/Beach waves.mp4");
       expect((await tool(key, "media_get", { id: "clip-broll" })).value).toMatchObject({ local_path: "/Users/ana/Source media/Beach waves.mp4", on_computer: "Ana's Mac" });
       expect((await tool(key, "media_inspect", { version_ids: ["clip-broll-v1"] })).value.clips[0]).toMatchObject({ local_path: "/Users/ana/Source media/Beach waves.mp4", on_computer: "Ana's Mac" });
+      const second = pairDevice("ana", "Studio");
+      const read = async (computer: string) => (await tool(key, "media_get", { id: "clip-broll" }, computer)).value;
+      const away = await read(second.device.id);
+      expect(away.local_path).toBeUndefined();
+      expect(away.originals).toEqual([{ device: mac.device.id, computer: "Ana's Mac", path: "/Users/ana/Source media/Beach waves.mp4" }]);
+      place.run("clip-broll-v1", second.device.id, "/media/waves.mp4");
+      expect(await read(second.device.id)).toMatchObject({ local_path: "/media/waves.mp4", on_computer: "Studio" });
+      expect((await read(mac.device.id)).on_computer).toBe("Ana's Mac");
     } finally {
       libraryDb().prepare("DELETE FROM version_places WHERE version_id = 'clip-broll-v1'").run();
       if (was === undefined) delete process.env.CT_SERVER;

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import type { AuthVars } from "../auth";
@@ -75,15 +76,34 @@ const GONE_AT = `(SELECT max(gp.gone_at) FROM version_places gp WHERE gp.version
 export const cachedOn = (device: string): string[] =>
   (libraryDb().prepare("SELECT version_id FROM version_places WHERE device = ? AND kind = 'proxy' AND state IN ('verified','found')").all(device) as { version_id: string }[]).map((r) => r.version_id);
 
-/** Where one of `owner`'s computers holds a Media Library version's original (version_places), best place first. */
-export function heldOn(versionId: string, owner: string): { device: string; path: string } | undefined {
+/** The computer a connected editor is working on. Never use it as authorization. */
+export const editingComputer = new AsyncLocalStorage<string>();
+
+export function originalLocations(versionId: string, owner: string) {
   const rows = libraryDb()
     .prepare(
       `SELECT device, path FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone'
-       ORDER BY CASE state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 ELSE 2 END`,
+       ORDER BY CASE state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 ELSE 2 END, checked_at DESC, device, path`,
     )
     .all(versionId) as { device: string; path: string }[];
-  return rows.find((r) => deviceOf(r.device)?.owner === owner);
+  return rows.flatMap(r => {
+    const computer = deviceOf(r.device);
+    return computer?.owner === owner ? [{ ...r, computer: computer.name }] : [];
+  });
+}
+
+/** Older clients do not identify their computer, so give the best named place.
+ * A client that does identify itself only gets a local path for that computer. */
+export function editingLocations(versionId: string, owner: string) {
+  const locations = originalLocations(versionId, owner);
+  const id = editingComputer.getStore();
+  const local = id ? locations.find(r => r.device === id) : locations[0];
+  return { local, locations };
+}
+
+export function heldOn(versionId: string, owner: string): { device: string; path: string } | undefined {
+  const hit = originalLocations(versionId, owner)[0];
+  return hit && { device: hit.device, path: hit.path };
 }
 
 /**

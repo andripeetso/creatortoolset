@@ -575,6 +575,17 @@ describe("Creator Toolset as a remote MCP server", () => {
     expect(res.result.isError).toBeUndefined();
     const images = res.result.content.filter((c) => c.type === "image");
     // Only c_ok produces an image block — never base64-encoded JSON from 503/409/500/202/json-200
+    expect(JSON.parse(res.result.content[0]!.text!).frame_coverage).toMatchObject({
+      eligible: 6, returned: ["c_ok"], unavailable: ["c_503", "c_409", "c_500", "c_202", "c_json200"], next_offset: null,
+    });
+    const later = await handle(call, new Headers({ authorization: full }), {
+      jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 1, frame_offset: 3, checks: [{ output: "clean", comments: ["c_ok", "c_ok", "other"] }, { output: "captions", comments: [] }] } },
+    }, "https://tools.example.com", user) as { result: { content: { text: string }[] } };
+    expect(JSON.parse(later.result.content[0]!.text).reported_coverage).toMatchObject([
+      { output: "clean", total: 6, reported_checked: 1, unknown: ["other"], missing: ["c_503", "c_409", "c_500", "c_202", "c_json200"] },
+      { output: "captions", total: 6, reported_checked: 0 },
+    ]);
+    expect(JSON.parse(later.result.content[0]!.text).frame_coverage).toMatchObject({ offset: 3, unavailable: ["c_500"], next_offset: 4 });
     expect(images).toHaveLength(1);
     expect(images[0]).toEqual({ type: "image", mimeType: "image/jpeg", data: Buffer.from(fakeJpeg).toString("base64") });
 

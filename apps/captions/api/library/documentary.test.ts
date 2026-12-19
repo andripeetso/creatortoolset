@@ -115,6 +115,13 @@ it("counts crops in original seconds, detects ordered repeats despite an insert 
   expect(first.usage[0]!.origin?.event).toBeUndefined();
   expect(first.usage.map((x) => x.version)).not.toContain("unused");
   expect(first.history).toBe("unverified");
+  const sibling = fileReport(d, "ana", "ws", "edit", "v2", "second", 1, tl, "second-1");
+  expect(sibling.reuse.other_versions.pictures).toMatchObject({ screen_s: 9 });
+  expect(sibling.reuse.other_edits.pictures.status).toBe("no_reference");
+  const later = fileReport(d, "ana", "ws", "later", "v1", "third", 1, tl, "third-1");
+  expect(later.reuse.other_edits.pictures).toMatchObject({ screen_s: 9 });
+  expect(fileReport(d, "ana", "other", "later", "v1", "other", 1, tl, "other-1").history).toBe("unverified");
+
   expect(first.issues).toHaveLength(1);
   const wall = first.usage.find(u => u.track === "V1" && u.rec === 0)!;
   expect(wall).toMatchObject({

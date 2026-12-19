@@ -197,6 +197,28 @@ export function takeMap(raw: RawScript, sentences: Sentence[], count: number, la
   return { lines, versions, notes };
 }
 
+const overlaps = (a: Take, b: Take) => a.first <= b.last && a.last >= b.first;
+
+// Earliest finish gives the maximum number of disjoint readings. Keep the
+// highest-ranked choice that still leaves enough for the remaining versions.
+function independentTake(pool: Take[], reserved: Take[], wanted: number) {
+  const free = pool.filter(t => !reserved.some(u => overlaps(u, t)));
+  if (wanted <= 1 || free.length < 2) return free[0];
+  const ordered = [...free].sort((a, b) => a.last - b.last);
+  const capacity = (exclude?: Take) => {
+    let count = 0, end = -Infinity;
+    for (const t of ordered) {
+      if (t.first <= end || (exclude && overlaps(t, exclude))) continue;
+      end = t.last;
+      count++;
+      if (count >= wanted) break;
+    }
+    return count;
+  };
+  const needed = Math.min(wanted, capacity());
+  return free.find(t => 1 + capacity(t) >= needed);
+}
+
 /**
  * Hands out takes: each version in order gets, per line, the best take no earlier version used (scored USABLE or more
  * when the line has one), so versions share no voice while lines have spare takes. A line out of takes reuses its best,
@@ -210,12 +232,18 @@ export function allocate(lines: Line[], versions: Mapped["versions"], last: Last
   const pin = (v: Mapped["versions"][number], line: Line) => was(v)?.lines.find((l) => l.id === line.id && l.text.trim() === line.text.trim())?.take;
   // pinned takes are held back from the other versions, so none takes a kept line's voice
   const used = new Map<string, Take[]>();
+  const remaining = new Map<string, number>();
+  const notes: string[] = [];
   for (const v of versions)
     for (const id of v.lines) {
       const t = pin(v, byId.get(id)!);
-      if (t) used.set(id, [...(used.get(id) ?? []), t]);
+      if (!t) remaining.set(id, (remaining.get(id) ?? 0) + 1);
+      else {
+        const reserved = used.get(id) ?? [];
+        if (reserved.some(u => overlaps(u, t))) notes.push(`${v.title} keeps a shared reading of line ${id} (${t.first}-${t.last}) from the previous cut`);
+        used.set(id, [...reserved, t]);
+      }
     }
-  const notes: string[] = [];
   const plans = versions.map((v) => ({
     name: v.name,
     title: v.title,
@@ -226,10 +254,12 @@ export function allocate(lines: Line[], versions: Mapped["versions"], last: Last
       const good = line.takes.filter((t) => t.score >= USABLE);
       const pool = good.length ? good : line.takes;
       const taken = used.get(id) ?? [];
-      let take = pool.find((t) => !taken.some((u) => same(u, t)));
+      const wanted = remaining.get(id)!;
+      remaining.set(id, wanted - 1);
+      let take = independentTake(pool, taken, wanted);
       if (!take) {
         take = pool[0]!;
-        notes.push(`${v.title} reuses line ${id}'s take ${take.first}-${take.last}: it has no other`);
+        notes.push(`${v.title} reuses line ${id}'s take ${take.first}-${take.last}. No independent reading remains in the usable takes`);
       }
       used.set(id, [...taken, take]);
       return { line: id, take };

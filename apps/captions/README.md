@@ -36,6 +36,17 @@ The built-in processes in `contracts/video-skills.ts` are available without an i
 skill slots. The Assistant opens the matching process through `editor_guide`. The Editor uses the cut guidance
 when choosing takes and shots, and the review criteria when checking a first cut. Personal skills still apply.
 
+### Continuing an edit on another computer
+
+Use the same server, account and workspace on both computers. Save reusable guidance in **Settings → Skills**.
+The Assistant and connected editors with Full access can read the enabled Assistant references from that server.
+The server does not install files on another computer or import private instructions from an unrelated folder.
+
+- Connected editors receive reference names and usage hints at connection time. Call `editor_guide` with the original brief and matching `skills` to get current text and revisions. Use `edit` to bring back saved direction and feedback, and `history: true` to find earlier Review cards. Pass the workspace id or send `X-CT-Workspace` to keep a particular workspace selected.
+- For media stored on several computers, `media_get`, `media_inspect` and `editor_pack` list the account’s indexed originals. Assistant uses the computer running the reply. Outside clients can send its id in `X-CT-Computer`. Without that header, check which computer holds the suggested path.
+- Use `editor_coverage` with `previous` and `voice` to compare original ranges. Include input times for moving graphics. Supply `captions`, `labels` and `fps` to check intersections over the supplied intervals. For app edits, `editor_delivery` reports reuse against filed cuts and `editor_pack` and `render_check` flag speech trims against available source words.
+- Use `get_review` with `frame_offset` to continue through timed comments. Its optional `checks` list counts unique comment ids per output and names missing ones. These are reported checks. Listen across joins and inspect the actual exported transitions.
+
 ## Personal skills in Assistant
 
 Ask Assistant to save a reusable method, for example “Save this as a skill for how I open a film.”

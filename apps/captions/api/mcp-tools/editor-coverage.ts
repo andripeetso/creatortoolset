@@ -1,3 +1,4 @@
+import { cutChecks as checkCut, cutFields } from "./cut-checks";
 import { pictureUse, type Picture } from "../editor/picture-use";
 import { ToolError, type Args, type ToolDef } from "./types";
 
@@ -6,10 +7,11 @@ const kinds = ["video", "site", "still", "graphic", "gap"];
 const seconds = { type: "number", exclusiveMinimum: 0 };
 export const coverageTool: ToolDef = {
   name: "editor_coverage",
-  description: "Check a picture sequence for gaps, generated material, returning sources and replays. Review cut_checks at adjacent uses of the same source, label actions across takes and include pauses to check cue timing. Inspect the actual footage separately.",
+  description: "Check runtime, footage, replay time, previous cuts, voice takes and word trims. Supply captions, labels and fps to check every timed rectangle overlap. Inspect the actual footage separately.",
   inputSchema: {
     type: "object",
     properties: {
+      ...cutFields,
       documentary: { type: "boolean", description: "Check source variety, opening pace and long runs of pages and stills. Advisory only. Mark page recordings as site." },
       look: { type: "object", description: "Short labels for palette, titles, motion and opening. Compare with previous_look.", properties: lookFields },
       previous_look: { type: "object", description: "The last documentary’s palette, titles, motion and opening, using the same labels as look.", properties: lookFields },
@@ -40,7 +42,7 @@ export const coverageTool: ToolDef = {
             source: { type: "string", description: "Same original ID across crops and exports. For gaps, describe the missing shot." },
             original: { type: "string", description: "Original recording ID when source is a renamed take or export. Use its original in_s and source_s." },
             action: { type: "string", description: "What viewers see, e.g. walking through town. Reuse the same short label across files, angles and takes of the same action. Only matching labels are grouped." },
-            in_s: { type: "number", minimum: 0, description: "Required for video and site, in the original file." },
+            in_s: { type: "number", minimum: 0, description: "Required for video, site and timed graphics in the original file. Omit for static graphics." },
             source_s: { ...seconds, description: "Source time consumed if retimed." },
             must_show: { type: "array", items: { type: "string" }, description: "Specific facts or actions this shot needs to show, one label each. Include version or date when relevant." },
             seen: { type: "array", items: { type: "string" }, description: "Only labels confirmed by inspecting the chosen frames. Use the same wording as must_show." },
@@ -121,7 +123,9 @@ function documentaryReview(look: unknown, previous: unknown) {
   };
 }
 
-export function coverageOfPlan({ target_s, shots, pauses, documentary, look, previous_look }: Args) {
+export function coverageOfPlan(args: Args) {
+  const { target_s, shots, pauses, documentary, look, previous_look } = args;
+  const untimed: number[] = [];
   const variety = documentary === true ? documentaryReview(look, previous_look) : null;
   if (!positive(target_s) || !Array.isArray(shots)) throw new ToolError("Give a positive target_s and the shots in playback order.");
   const pictures: Picture[] = [];
@@ -159,11 +163,12 @@ export function coverageOfPlan({ target_s, shots, pauses, documentary, look, pre
         generatedS += duration_s;
       }
       if (kind === "graphic") graphicS += duration_s;
+      if (kind === "graphic" && in_s === undefined && source_s === undefined) untimed.push(round(at));
       else if (kind === "still") pictures.push({ at, src });
       else {
         if (typeof in_s !== "number" || !Number.isFinite(in_s) || in_s < 0 || (source_s !== undefined && !positive(source_s)))
           throw new ToolError(`Video shot ${i + 1} needs a nonnegative in_s and, if retimed, a positive source_s.`);
-        pictures.push({ at, src, from: in_s, span: source_s ?? duration_s });
+        pictures.push({ at, src, from: in_s, span: source_s ?? duration_s, duration: duration_s });
       }
     }
     at += duration_s;
@@ -181,6 +186,8 @@ export function coverageOfPlan({ target_s, shots, pauses, documentary, look, pre
         .map(group => ({ ...group, duration_s: round(group.duration_s) })),
     } : {}),
     ...(pauses === undefined ? {} : { pause_notes: pauseNotes(pauses, target_s) }),
+    ...(untimed.length ? { untimed_graphics_at: untimed, scope: "Graphics without an input range are excluded. Give in_s for each moving graphic." } : {}),
     ...pictureUse(pictures),
+    ...checkCut(args, pictures),
   };
 }

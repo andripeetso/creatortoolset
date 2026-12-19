@@ -80,7 +80,19 @@ describe("AI Editor script: takes", () => {
     expect(takes(0)).toEqual(["L1:1-1", "L2:2-3"]);
     expect(takes(1)).toEqual(["L2:5-6", "L1:4-4"]);
     expect(takes(2)).toEqual(["L1:1-1"]);
-    expect(notes).toEqual(["Extra reuses line L1's take 1-1: it has no other"]);
+    expect(notes).toEqual(["Extra reuses line L1's take 1-1. No independent reading remains in the usable takes"]);
+  });
+
+  it("reserves independent readings even when the highest score straddles both", () => {
+    const takes = [{ first: 2, last: 3, score: 1 }, { first: 1, last: 2, score: 0.9 }, { first: 3, last: 4, score: 0.8 }];
+    const line = { id: "body", text: "Open the gate", takes };
+    const versions = ["v1", "v2"].map(name => ({ name, title: name, lines: ["body"] }));
+    const { plans, notes } = allocate([line], versions);
+    expect(plans.map(p => p.lines[0]!.take.first)).toEqual([1, 3]);
+    expect(notes).toEqual([]);
+    expect(allocate([line], versions.slice(0, 1)).plans[0]!.lines[0]!.take).toEqual(takes[0]);
+    const prior = versions.map(v => ({ ...v, lines: [{ ...line, take: takes[0]! }] }));
+    expect(allocate([line], versions, prior).notes).toEqual([expect.stringContaining("shared reading of line body")]);
   });
 
   it("a revise keeps the take each unchanged line had, whatever the AI scored; a changed line gets a new pick", () => {

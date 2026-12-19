@@ -47,6 +47,7 @@ describe("Edit Workspace Pack (load by path)", () => {
     const edit = await createEdit("alex", {
       name: "Demo Cut",
       brief: "Tight energetic intro",
+      targetS: 12,
       sources: ["v1_src"],
       mode: "agent",
     });
@@ -119,6 +120,8 @@ describe("Edit Workspace Pack (load by path)", () => {
 
     const withDraft = buildEditPack(edit!.id);
     expect(withDraft?.version).toBe("v1");
+    expect(withDraft?.runtime).toEqual({ duration_s: 2, target_s: 12, difference_s: -10 });
+    expect(withDraft?.speechEdges?.ending?.last_words).toBe("Hello world");
     expect(withDraft?.files.timeline && existsSync(withDraft.files.timeline)).toBe(true);
     expect(withDraft?.files.timelineWords && existsSync(withDraft.files.timelineWords)).toBe(true);
     expect(withDraft?.timelineWordCount).toBe(2);
@@ -155,6 +158,42 @@ describe("Edit Workspace Pack (load by path)", () => {
 
     const onDemandWords = packContent(withDraft!, "alex", "timeline-words") as { wordCount: number } | null;
     expect(onDemandWords?.wordCount).toBe(2);
+
+    const { editingComputer } = await import("../library/places");
+    const away = editingComputer.run("another-computer", () => packContent(withDraft!, "alex", "timeline")) as typeof onDemandTl;
+    expect(away?.timeline.sources.v1_src?.localPath).toBeUndefined();
+    const { readDraft } = await import("./store");
+    await saveDraft(edit!.id, "v2", readDraft(edit!.id, "v1")!);
+    expect(buildEditPack(edit!.id, "v2")?.otherDrafts).toMatchObject({
+      versions: ["v1"], reuse: { voice: { screen_s: 2 }, pictures: { screen_s: 2 } },
+    });
+  });
+
+  it("preserves human corrections from earlier filed cuts and attributes a decision to the right version", async () => {
+    const { saveStep, saveFiled } = await import("./store");
+    const { randomUUID } = await import("node:crypto");
+    const edit = await createEdit("alex", { name: "History", brief: "New takes", sources: ["v1_src"], mode: "agent" });
+    await saveEdit(edit!);
+    const assetId = randomUUID();
+    const dir = path.join(process.env.DATA_DIR!, "review", assetId);
+    mkdirSync(dir, { recursive: true });
+    await saveStep(edit!.id, "review", { v1: { assetId, n: 3 } });
+    await saveFiled(edit!.id, assetId, 1, { variant: "v1", timeline: {} as import("../../contracts/editor").Timeline });
+    writeFileSync(path.join(dir, "meta.json"), JSON.stringify({
+      versions: [1, 2, 3].map(n => ({ n, createdAt: n })), approval: { of: 1, status: "rejected" },
+    }));
+    writeFileSync(path.join(dir, "comments.json"), JSON.stringify([
+      { version: 1, text: "Remove the outline" }, { version: 1, ai: true, text: "Keep it" },
+      { version: 2, text: "Another edit" }, { version: 3, text: "Fix the ending" },
+    ]));
+    const pack = buildEditPack(edit!.id)!;
+    const notes = JSON.parse(readFileSync(pack.files.reviewNotes, "utf8"));
+    expect(notes.reviews).toMatchObject([
+      { current: false, approval: "rejected", comments: [{ text: "Remove the outline" }] },
+      { current: true, comments: [{ text: "Fix the ending" }] },
+    ]);
+    expect(notes.reviews[1]).not.toHaveProperty("approval");
+    expect(pack.openCommentCount).toBe(1);
   });
 
   it("reports near-static holds in runRenderCheck advisory notes without failing ok", async () => {

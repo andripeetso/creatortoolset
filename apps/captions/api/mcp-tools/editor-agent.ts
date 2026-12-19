@@ -2022,7 +2022,7 @@ export const editorAgentTools: ToolModule = {
         return { edit: res.edit, name: res.name, version: res.version, chapter_count: res.chapterCount, chapters_txt: res.chaptersTxt, chapters: res.chapters };
       }
       if (format === "credits") {
-        return { edit: res.edit, name: res.name, version: res.version, credit_count: res.creditCount, credits_csv: res.creditsCsv, usage: res.usage };
+        return { edit: res.edit, name: res.name, version: res.version, credit_count: res.creditCount, credits_csv: res.creditsCsv, usage: res.usage, reuse: res.reuse };
       }
       return {
         edit: res.edit,
@@ -2034,6 +2034,7 @@ export const editorAgentTools: ToolModule = {
         srt: res.srt,
         chapters_txt: res.chaptersTxt,
         credits_csv: res.creditsCsv,
+        reuse: res.reuse,
         ...(Array.isArray(res.issues) && res.issues.length ? { issues: res.issues } : {}),
       };
     },

@@ -2244,6 +2244,10 @@ async function workspaceNow(username: string, find: () => Chat | null | undefine
 export const workspaceOfTurn = async (username: string, turn: string | null): Promise<string | undefined> =>
   turn ? workspaceNow(username, () => chatWithTurn(username, turn)) : undefined;
 
+/** A fallback or resumed turn can be running on a different computer from the one that started the chat. */
+export const computerOfTurn = (username: string, turn: string | null): string | undefined =>
+  turn ? messageOf(username, turn)?.runner?.computer : undefined;
+
 /** Active turn AI overrides (e.g. a scheduled task continuing an existing chat with a different AI), by reply id. */
 const runAi = new Map<string, Selection | undefined>();
 

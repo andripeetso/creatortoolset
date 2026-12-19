@@ -10,13 +10,12 @@ import type { FrameInput } from "../work/tasks/review";
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
 import { SFX_TYPES } from "../../contracts/sfx";
-import { deviceOf } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { blobs, libraryDb } from "../library/db";
 import { FINISHED, KNOWN, parseProbeMeta, probeMetaForVersions, type ProbeMeta } from "../library/query";
 import { readerOf } from "../library/reader";
 import { mediaFile, serveGate } from "../library/routes";
-import { heldOn } from "../library/places";
+import { editingLocations, heldOn } from "../library/places";
 import { FILE_DATE } from "../library/shoots";
 import { assetRef, canSee } from "../library/sources";
 import { stretchesOf } from "../library/stretches";
@@ -58,10 +57,13 @@ const workspaceLibraries = async (ctx: ToolContext): Promise<string[]> => {
  * Where a clip's file is for an AI working on the user's computer: on This Mac its source path; on a server, its path on one
  * of the user's own computers and that computer's name (the AI checks it is there), never a server path.
  */
-export function fileOf(versionId: string, owner: string, sourcePath?: string | null): { local_path?: string; on_computer?: string } {
+export function fileOf(versionId: string, owner: string, sourcePath?: string | null) {
   if (serverKind() === "mac") return sourcePath ? { local_path: sourcePath } : {};
-  const held = heldOn(versionId, owner);
-  return held ? { local_path: held.path, on_computer: deviceOf(held.device)?.name ?? "the user's computer" } : {};
+  const { local, locations } = editingLocations(versionId, owner);
+  return {
+    ...(local ? { local_path: local.path, on_computer: local.computer } : {}),
+    ...(locations.length ? { originals: locations } : {}),
+  };
 }
 
 /** The account's own Media Library (the first one), the one media_search reads. */

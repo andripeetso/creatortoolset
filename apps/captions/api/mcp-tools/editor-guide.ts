@@ -16,11 +16,15 @@ export function requestedFormat(value: unknown): EditFormat | undefined {
 
 export const guideTool: ToolDef = {
   name: "editor_guide",
-  description: "Optional production guidance for the intended output. Use when the creator requests a skill or when its advice would help.",
+  description: "Get optional production guidance and current server skills on any computer. Resume with edit, history and matching skills.",
   inputSchema: {
     type: "object",
     properties: {
       brief: { type: "string", description: "The original request in the creator’s own words, including constraints." },
+      workspace: { type: "string", description: "Workspace id from workshop_projects. Defaults to this chat, edit or current workspace." },
+      edit: { type: "string", description: "Resume an edit with its saved brief, target and dated feedback." },
+      skills: { type: "array", items: { type: "string" }, description: "Enabled reference names or ids to open in full. Omit to list them. Names in the brief open automatically." },
+      history: { type: "boolean", description: "Include this workspace’s Review index to find earlier episodes and feedback." },
       format: editFormatArg,
       target_s: { type: "number", minimum: 0 },
       passes: { type: "boolean", description: "Opt into detailed guidance for multi-pass work. Defaults to false. Does not request approval or start work." },

@@ -3,7 +3,7 @@ import { isStillSource, trackIdsOf, type Timeline } from "../../contracts/editor
 import type { Moment, Origin } from "../library/documentary";
 import { wordsOf } from "../library/transcribe";
 import { timelineWords, speechPhrases } from "./rhythm";
-import { pictureUse } from "./picture-use";
+import { compareRanges, pictureUse } from "./picture-use";
 import { sourceSpan } from "./plan";
 import { actionLabel, byMoment, recurringActions } from "./film-revisions";
 
@@ -141,6 +141,15 @@ export function shots(d: DatabaseSync, tl: Timeline, edit: string) {
 const matches = (a: Usage, b: Usage) =>
   (a.src === b.src && (!a.span || !b.span || Math.min(a.from + a.span, b.from + b.span) > Math.max(a.from, b.from))) ||
   (!!a.action && a.action.trim().toLowerCase() === b.action?.trim().toLowerCase());
+export function reuseAgainst(current: Usage[], previous: Usage[][]) {
+  const pictures = (s: Usage[]) => s.filter(x => x.track.startsWith("V"));
+  const voice = (s: Usage[]) => s.filter(x => x.track === "A1");
+  return {
+    pictures: compareRanges(pictures(current), previous.flatMap(pictures)),
+    voice: compareRanges(voice(current), previous.flatMap(voice)),
+  };
+}
+
 export function compareUses(current: Usage[], previous: Usage[][]) {
   const pictures = (s: Usage[]) => s.filter((x) => x.track.startsWith("V"));
   const physical = pictures(current);
@@ -201,13 +210,21 @@ export function currentShots(d: DatabaseSync, tl: Timeline, edit: string, words 
   return usage;
 }
 
-function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, words: ReturnType<typeof projectedWords>) {
+function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, words: ReturnType<typeof projectedWords>, variant?: string) {
   const usage = currentShots(d, tl, edit, words);
-  const history = d
-    .prepare(`SELECT COALESCE(v.asset_id,s.review) AS review, COALESCE(v.n,s.n) AS n, s.data FROM filed_shots s
-      LEFT JOIN output_versions v ON v.id=s.version_id WHERE s.owner=? AND s.workspace=? AND s.edit<>? ORDER BY review,n`)
-    .all(owner, workspace, edit)
-    .map(x => ({ review: String(x.review), n: Number(x.n), usage: JSON.parse(String(x.data)).usage as Usage[] }));
+  const filed = d
+    .prepare(`SELECT s.edit, s.variant, COALESCE(v.asset_id,s.review) AS review, COALESCE(v.n,s.n) AS n, s.data FROM filed_shots s
+      LEFT JOIN output_versions v ON v.id=s.version_id WHERE s.owner=? AND s.workspace=? AND (s.edit<>? OR s.variant<>?) ORDER BY review,n`)
+    .all(owner, workspace, edit, variant ?? "")
+    .map(x => ({ edit: String(x.edit), variant: String(x.variant), review: String(x.review), n: Number(x.n), usage: JSON.parse(String(x.data)).usage as Usage[] }));
+  const history = filed.filter(x => x.edit !== edit);
+  const siblings = variant ? filed.filter(x => x.edit === edit) : [];
+  const reuse = {
+    other_edits: reuseAgainst(usage, history.map(x => x.usage)),
+    other_versions: reuseAgainst(usage, siblings.map(x => x.usage)),
+    versions: siblings.map(({ variant, review, n }) => ({ variant, review, n })),
+    scope: "Filed cuts in this workspace, by original id and time range. Voice covers A1. Stills and holds have no timed range.",
+  };
   const captions = speechPhrases(words, words.at(-1)?.end ?? 0)
     .map((p) => ({ start: p.from, end: p.to, text: p.text.replace(/\p{P}/gu, "") }))
     .filter((x) => x.text.trim());
@@ -216,7 +233,7 @@ function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit
     .all(edit)
     .map((x) => ({ beat: x.beat, ...JSON.parse(String(x.data)) }));
   return {
-    usage,
+    usage, reuse,
     fps: tl.fps,
     repeated_actions: recurringActions(usage, history),
     chapters: tl.markers.map((x) => ({ at: x.rec / tl.fps, title: x.name })),
@@ -230,8 +247,8 @@ function buildFilmReport(d: DatabaseSync, owner: string, workspace: string, edit
   };
 }
 
-export function filmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline) {
-  return buildFilmReport(d, owner, workspace, edit, tl, projectedWords(d, tl));
+export function filmReport(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, variant?: string) {
+  return buildFilmReport(d, owner, workspace, edit, tl, projectedWords(d, tl), variant);
 }
 export function fileReport(
   d: DatabaseSync,
@@ -244,7 +261,7 @@ export function fileReport(
   tl: Timeline,
   versionId: string,
 ) {
-  const data = filmReport(d, owner, workspace, edit, tl);
+  const data = filmReport(d, owner, workspace, edit, tl, variant);
   d.prepare("INSERT INTO filed_shots VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(version_id) DO NOTHING")
     .run(owner, workspace, edit, variant, review, n, JSON.stringify(data), versionId);
   return data;
@@ -371,9 +388,9 @@ export function formatCreditsCsv(usage: readonly Usage[]): string {
 }
 
 /** Builds a complete delivery bundle (`srt`, `chaptersTxt`, `creditsCsv`, and structured `report`) from a timeline. */
-export function deliveryBundle(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline) {
+export function deliveryBundle(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, variant?: string) {
   const words = projectedWords(d, tl);
-  const report = buildFilmReport(d, owner, workspace, edit, tl, words);
+  const report = buildFilmReport(d, owner, workspace, edit, tl, words, variant);
   const srt = srtFromTimelineWords(words);
   const chaptersTxt = formatChaptersTxt(report.chapters);
   const creditsCsv = formatCreditsCsv(report.usage);

@@ -29,7 +29,7 @@ import { readConnectors } from "./lib/connectors/store";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { myKeys } from "./my-keys";
 import { aiFor, aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, chatHistoryPage, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteVideoStart, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, computerOfTurn, askConfirm, askFolder, chatBefore, chatHistoryPage, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, MAX_SHOWN, noteChoices, presentEditPlan, noteVideoStart, saveWorkCheckpoint, noteMedia, notePicture, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { pictureAt } from "./picture-link";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
@@ -57,6 +57,8 @@ import { readEdit } from "./editor/store";
 import { editProposalTool } from "./mcp-tools/edit-proposal";
 import { localDelivery } from "./editor/local-review";
 import { EDIT_START } from "./editor/house";
+import { editingComputer } from "./library/places";
+import { editContext, referenceHint } from "./mcp-tools/edit-context";
 import { editFormatArg, guideFor, guideTool, requestedFormat } from "./mcp-tools/editor-guide";
 import { mainSourceFor } from "./library/access";
 import { setupNeeded } from "./library/access";
@@ -291,7 +293,9 @@ export const TOOLS = [
   {
     name: "get_review",
     description: "One review (its link or id, or a share link): each version, and every comment with its time, text, author, replies, resolved, drawing and references, plus the frames the open timed comments point at (drawing painted on).",
-    inputSchema: { type: "object", properties: { link: str, version: { type: "integer" }, frames: { type: "integer", description: "how many comment frames to show (default 4, max 12)" } }, required: ["link"] },
+    inputSchema: { type: "object", properties: { link: str, version: { type: "integer" }, frames: { type: "integer", description: "how many comment frames to show (default 4, max 12)" }, frame_offset: { type: "integer", minimum: 0, description: "Continue from frame_coverage.next_offset for later open comments." },
+      checks: { type: "array", description: "Compare checked comment ids against all notes for each output, including clean and captioned copies. Does not resolve comments.",
+        items: { type: "object", properties: { output: str, comments: { type: "array", items: str } }, required: ["output", "comments"] } } }, required: ["link"] },
   },
   {
     name: "resolve_comment",
@@ -1138,16 +1142,28 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
           const fps = Number(versions.get(c.version as number)?.fps) || 0;
           const points = ((c.drawing as Args[] | undefined) ?? []).flatMap((s) => (s.points as number[][] | undefined) ?? []);
           return {
-            ...pick(c, ["id", "version", "text", "author", "resolved", "anchor", "anchors"]),
+            ...pick(c, ["id", "version", "text", "author", "ai", "resolved", "anchor", "anchors"]),
             when: when(c.createdAt),
             ...(typeof c.t === "number" ? { at: clock(c.t) + (typeof c.tEnd === "number" ? `–${clock(c.tEnd)}` : ""), start: c.t, end: c.tEnd, ...(fps ? { frame: Math.round(c.t * fps) } : {}) } : {}),
             ...(points.length ? { drawing_box: [Math.min(...points.map((p) => p[0]!)), Math.min(...points.map((p) => p[1]!)), Math.max(...points.map((p) => p[0]!)), Math.max(...points.map((p) => p[1]!))] } : {}),
             ...((c.refs as Args[] | undefined)?.length ? { references: (c.refs as Args[]).map((r) => pick(r, ["id", "name", "kind"])) } : {}),
-            replies: all.filter((r) => r.parentId === c.id).map((r) => ({ author: r.author, text: r.text, when: when(r.createdAt) })),
+            replies: all.filter((r) => r.parentId === c.id).map((r) => ({ author: r.author, text: r.text, ...(r.ai ? { ai: true } : {}), when: when(r.createdAt) })),
           };
         });
+      const noteIds = new Set(threads.filter(t => !t.ai).map(t => String(t.id)));
+      const reported = a.checks;
+      if (reported !== undefined && !Array.isArray(reported)) throw new ToolError("Give checks as a list.");
+      const coverage = reported?.map(row => {
+        if (!row || typeof row.output !== "string" || !Array.isArray(row.comments) || !row.comments.every((id: unknown) => typeof id === "string"))
+          throw new ToolError("Give an output and a list of checked comment ids for each copy.");
+        const ids = new Set<string>(row.comments);
+        const missing = [...noteIds].filter(id => !ids.has(id));
+        return { output: row.output, total: noteIds.size, reported_checked: noteIds.size - missing.length, missing,
+          unknown: [...ids].filter(id => !noteIds.has(id)) };
+      });
       const shaped = {
         ...pick(asset, ["id", "name"]),
+        ...(coverage ? { reported_coverage: coverage } : {}),
         link: `${origin}/review/${asset.id}`,
         approval: (asset.approval as Args | undefined)?.status,
         versions: [...versions.values()].map((v) => ({
@@ -1159,9 +1175,13 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         open_comments: threads.filter((t) => !t.resolved).length,
         comments: threads,
       };
-      const out: Content[] = [{ type: "text", text: JSON.stringify(shaped, null, 1) }];
+      const out: Content[] = [];
       const timed = threads.filter((t) => "start" in t && !t.resolved && !versions.get(t.version as number)?.removed);
-      for (const t of timed.slice(0, Math.max(0, Math.min(Number(a.frames ?? 4), 12)))) {
+      const offset = Number(a.frame_offset ?? 0);
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new ToolError("Give a nonnegative frame_offset.");
+      const batch = timed.slice(offset, offset + Math.max(0, Math.min(Number(a.frames ?? 4), 12)));
+      const returned: string[] = [];
+      for (const t of batch) {
         const headers = new Headers();
         for (const h of ["authorization", "cookie"]) if (auth.get(h)) headers.set(h, auth.get(h)!);
         const r = await call(`${path}/v/${t.version}/frame?c=${encodeURIComponent(String(t.id))}`, { method: "GET", headers }).catch(() => null);
@@ -1187,8 +1207,16 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
           out.push({ type: "text", text: `Frame at ${t.at} unavailable (HTTP ${r.status})` });
           continue;
         }
+        returned.push(String(t.id));
         out.push({ type: "image", mimeType: "image/jpeg", data: buf.toString("base64") });
       }
+      const next = offset + batch.length;
+      const frame_coverage = {
+        eligible: timed.length, offset, returned, unavailable: batch.map(t => String(t.id)).filter(id => !returned.includes(id)),
+        next_offset: batch.length && next < timed.length ? next : null,
+        scope: "Frames supplied for open timed comments on available versions. A still does not verify a fix. Check the transition and sound in every affected output.",
+      };
+      out.unshift({ type: "text", text: JSON.stringify({ ...shaped, frame_coverage }, null, 1) });
       return out;
     },
     resolve_comment: async (a) => {
@@ -1341,7 +1369,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const saidIn = (plan: Args | undefined) => (e.moments && plan ? (words.get(String(((plan.lines as Args[] | undefined) ?? [])[0]?.line)) ?? "") : "");
       const anim = e.animation === null ? undefined : (e.animation ?? (e.style as Args | undefined)?.animation);
       return {
-        ...pick(e, ["id", "name", "brief", "script", "versions", "notes"]),
+        ...pick(e, ["id", "name", "projectId", "brief", "targetS", "script", "versions", "notes", "feedback"]),
         ...(anim ? { animation_style: anim } : {}),
         // each draft with where its preview is: "in Review" plays with show_video (edit + draft) and opens at review
         drafts: ((e.drafts as string[] | undefined) ?? []).map((name) => {
@@ -1384,9 +1412,10 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     editor_guide: async (a) => {
       const guide = guideFor(a, await videoSettings(user.username));
       const turn = jobTurn(auth.get("authorization") ?? undefined);
+      const context = isJob(auth) && (!turn || unattended(user.username, turn)) ? undefined : await editContext(a, user, json);
       // Keep ongoing documentary briefs available across turns independently of the length of the guide.
       if (turn) noteVideoStart(user.username, turn, guide.staged || (a.passes === undefined && guide.format === "documentary" && !!guide.skill));
-      return guide;
+      return { ...guide, ...(context ? { context } : {}) };
     },
     editor_create: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);
@@ -2394,7 +2423,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         capabilities: isJob(auth) ? { tools: {} } : { tools: {}, resources: {} },
         serverInfo: { name: "creator-toolset", version: "1.0.0" },
         // a plug-in's paragraph stays last: it speaks for this install
-        instructions: [INSTRUCTIONS, pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
+        instructions: [INSTRUCTIONS, isJob(auth) || pluginReplaces("/api/editor") ? "" : await referenceHint(user), pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
       });
     case "ping":
       return ok({});
@@ -2515,7 +2544,9 @@ export function mcpApp(call: Call, plugins: ServerPlugin[] = []) {
     const turnAi = aiOfTurn(user.username, turn);
     const inCtx = <T,>(fn: () => Promise<T>) => {
       const inWs = () => (ws ? workspaceScope.run({ id: ws, turn: turn! }, fn) : fn());
-      return turnAi ? aiScope.run(turnAi, inWs) : inWs();
+      const here = computerOfTurn(user.username, turn) ?? auth.get("x-ct-computer");
+      const onComputer = () => here ? editingComputer.run(here, inWs) : inWs();
+      return turnAi ? aiScope.run(turnAi, onComputer) : onComputer();
     };
     if (Array.isArray(body)) {
       const out = (await inCtx(() => Promise.all(body.map((m) => handle(inner, auth, m, origin, user, plugged))))).filter(Boolean);

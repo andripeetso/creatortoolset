@@ -2,13 +2,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import path from "node:path";
 import type { EditFeedback, Timeline } from "../../contracts/editor";
 import { resolveEditPolicy } from "../../contracts/editor-policy";
-import { deviceOf } from "../lib/devices";
+import { reuseAgainst, shots } from "./film-credits";
+import { timelineEdges } from "./cut-boundaries";
 import { serverKind } from "../lib/env";
 import { libraryDb } from "../library/db";
 import { checkRender, detectVideoAnomalies, probe, type ProbeSummary, type RenderCheck, type VideoAnomalyReport } from "../library/media/probe";
 import { comparePictures, formatStillSummary, sampleArgs } from "../../public/helper/film-check.mjs";
 import { runMediaBuffer } from "../library/media/run";
-import { heldOn } from "../library/places";
+import { editingComputer, editingLocations } from "../library/places";
 import { parseProbeMeta } from "../library/query";
 import { segmentsOf, wordsOf } from "../library/transcribe";
 import { readCommentsSync, readMetaSync } from "../review";
@@ -18,7 +19,7 @@ import { stretchesOf } from "../library/stretches";
 import { energyFile } from "./analyze";
 import { speechPhrases, timelineWords, type SpeechPhrase, type TimelineWord } from "./rhythm";
 import type { SourceSound } from "./sound";
-import { draftNames, editDir, newestDraft, ownerOf, readDraft, readEdit, readStep, redactLocalPaths, type EditMeta } from "./store";
+import { draftNames, editDir, newestDraft, ownerOf, readDraft, readEdit, readFiled, readStep, redactLocalPaths, type EditMeta } from "./store";
 
 /**
  * Edit Workspace Pack ("load by path") + local deterministic render QC (`render_check`).
@@ -70,6 +71,9 @@ export interface EditPackResult {
   clipCount: number;
   transcriptCount: number;
   timelineWordCount?: number;
+  speechEdges?: ReturnType<typeof timelineEdges>;
+  runtime?: { duration_s: number; target_s?: number; difference_s?: number };
+  otherDrafts?: { versions: string[]; reuse: ReturnType<typeof reuseAgainst> };
   openCommentCount: number;
   rejectedCount: number;
 }
@@ -92,7 +96,15 @@ export function packContent(pack: EditPackResult, owner: string, transcript?: st
   const readTimelineJson = (file: string): Record<string, unknown> => {
     const raw = json<Record<string, unknown>>(file);
     if (raw.timeline && typeof raw.timeline === "object") {
-      return { ...raw, timeline: redactLocalPaths(raw.timeline as Timeline, isOwner) };
+      const named = editingComputer.getStore();
+      const timeline = redactLocalPaths(raw.timeline as Timeline, isOwner && !named);
+      if (named) {
+        for (const [key, source] of Object.entries(timeline.sources)) {
+          const { local } = editingLocations(source.versionId || key, owner);
+          if (local) source.localPath = local.path;
+        }
+      }
+      return { ...raw, timeline };
     }
     return raw;
   };
@@ -123,11 +135,12 @@ export function packContent(pack: EditPackResult, owner: string, transcript?: st
     onServer: true,
     note: "This pack's folder is on the server, not on your computer: its content is in this answer. A clip's localPath is its file on the user's computer (onComputer names it); a clip with transcript: true gives its full word-level transcript when you call editor_pack again with transcript = its versionId (or transcript = 'timeline' / 'timeline-words').",
     brief: json(files.brief),
-    footage: clips.map(({ transcriptFile, ...clip }) => {
-      const held = heldOn(clip.versionId, owner);
+    footage: clips.map(({ transcriptFile, localPath: _path, ...clip }) => {
+      const { local, locations } = editingLocations(clip.versionId, owner);
       return {
         ...clip,
-        ...(held ? { localPath: held.path, onComputer: deviceOf(held.device)?.name ?? "the user's computer" } : {}),
+        ...(local ? { localPath: local.path, onComputer: local.computer } : {}),
+        ...(locations.length ? { originals: locations } : {}),
         ...(transcriptFile ? { transcript: true } : {}),
       };
     }),
@@ -275,40 +288,35 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
 
   // Gather Review comments & rejected versions across all filed previews of this edit
   const reviews = readStep(editId, "review") ?? {};
-  const reviewNotes: Array<{
-    variant: string;
-    assetId: string;
-    versionN: number;
-    approval?: string;
-    comments: Array<{ id: string; t: number | null; text: string; author?: string; resolved: boolean }>;
-  }> = [];
+  const reviewNotes = [];
   const rejectedLines: string[] = [];
   let openCommentCount = 0;
-  for (const [vName, rev] of Object.entries(reviews)) {
-    const meta = readMetaSync(rev.assetId);
-    const ver = meta?.versions.find((x) => x.n === rev.n);
-    const comments = readCommentsSync(rev.assetId)
-      .filter((c) => !c.ai && (c.version === undefined || c.version === rev.n))
-      .map((c) => ({
-        id: c.id,
-        t: typeof c.t === "number" ? c.t : null,
-        text: c.text,
-        ...(c.author ? { author: c.author } : {}),
-        resolved: !!c.resolved,
+  for (const assetId of new Set(Object.values(reviews).map(r => r.assetId))) {
+    const meta = readMetaSync(assetId);
+    const approval = meta?.approval;
+    const decision = approval?.of !== undefined
+      ? meta?.versions.find(v => v.createdAt === approval.of)
+      : meta?.versions.filter(v => v.createdAt <= (approval?.at ?? Infinity)).at(-1);
+    const notes = readCommentsSync(assetId).filter(c => !c.ai);
+    const current = Object.entries(reviews).filter(([, r]) => r.assetId === assetId);
+    const versions = new Set([...current.map(([, r]) => r.n), ...notes.map(c => c.version), ...(decision ? [decision.n] : [])]);
+    for (const n of [...versions].sort((a, b) => a - b)) {
+      const latest = current.find(([, r]) => r.n === n)?.[0];
+      // Avoid pulling in versions from another edit filed on the same card.
+      const variant = latest ?? readFiled(editId, assetId, n)?.variant;
+      if (!variant) continue;
+      const comments = notes.filter(c => c.version === n || (c.version === undefined && latest)).map(c => ({
+        id: c.id, parentId: c.parentId, at: c.createdAt, t: c.t ?? null, tEnd: c.tEnd,
+        text: c.text, author: c.author, resolved: !!c.resolved,
       }));
-    openCommentCount += comments.filter((c) => !c.resolved).length;
-    const approvalStatus = meta?.approval?.status;
-    if (approvalStatus === "rejected") {
-      const why = comments.map((c) => c.text).join("; ");
-      rejectedLines.push(`${vName} (Review v${rev.n}) was REJECTED${why ? `: ${why}` : ""}`);
+      if (latest) openCommentCount += comments.filter(c => !c.parentId && !c.resolved).length;
+      const status = decision?.n === n ? approval?.status : undefined;
+      if (status === "rejected") {
+        const why = comments.map(c => c.text).join("; ");
+        rejectedLines.push(`${variant} (Review v${n}) was REJECTED${why ? `: ${why}` : ""}`);
+      }
+      reviewNotes.push({ variant, assetId, versionN: n, current: !!latest, approval: status, comments });
     }
-    reviewNotes.push({
-      variant: vName,
-      assetId: rev.assetId,
-      versionN: rev.n,
-      ...(approvalStatus ? { approval: approvalStatus } : {}),
-      comments,
-    });
   }
 
   const policy = resolveEditPolicy(edit);
@@ -323,7 +331,7 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
     song: edit.song ?? null,
     policy,
     feedback: (edit.feedback ?? []) as EditFeedback[],
-    previews: reviews,
+    previews: Object.fromEntries(Object.entries(reviews).map(([key, r]) => [key, { assetId: r.assetId, n: r.n }])),
   });
 
   const footageFile = path.join(dir, "footage.json");
@@ -350,9 +358,28 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
   let timelineFile: string | undefined;
   let timelineWordsFile: string | undefined;
   let timelineWordCount: number | undefined;
+  let speechEdges: EditPackResult["speechEdges"];
+  let runtime: EditPackResult["runtime"];
+  let otherDrafts: EditPackResult["otherDrafts"];
   if (tl && activeVariant) {
     const speech = timelineSpeechInfo(tl, db);
+    speechEdges = speech.edges;
     const durationS = Math.round(speech.durationS * 100) / 100;
+    runtime = {
+      duration_s: durationS,
+      ...(edit.targetS > 0 ? { target_s: edit.targetS, difference_s: +(durationS - edit.targetS).toFixed(2) } : {}),
+    };
+    const siblings = draftNames(editId).flatMap(version => {
+      if (version === activeVariant || edit.marks?.[version]?.trashedAt) return [];
+      const draft = readDraft(editId, version);
+      return draft?.timeline ? [{ version, usage: shots(db, draft.timeline, editId) }] : [];
+    });
+    if (siblings.length) {
+      otherDrafts = {
+        versions: siblings.map(s => s.version),
+        reuse: reuseAgainst(shots(db, tl, editId), siblings.map(s => s.usage)),
+      };
+    }
     timelineFile = path.join(dir, "timeline.json");
     writeJsonSync(timelineFile, {
       editId: edit.id,
@@ -392,6 +419,8 @@ export function buildEditPack(editId: string, variant?: string): EditPackResult 
     clipCount: footage.length,
     transcriptCount,
     ...(timelineWordCount !== undefined ? { timelineWordCount } : {}),
+    ...(speechEdges ? { speechEdges, runtime } : {}),
+    ...(otherDrafts ? { otherDrafts } : {}),
     openCommentCount,
     rejectedCount: rejectedLines.length,
   };
@@ -509,7 +538,7 @@ export function compareScriptWords(
 export function timelineSpeechInfo(
   tl: Timeline,
   db = libraryDb(),
-): { words: TimelineWord[]; phrases: SpeechPhrase[]; speechSpans: Array<[number, number]>; durationS: number } {
+): { words: TimelineWord[]; phrases: SpeechPhrase[]; speechSpans: Array<[number, number]>; durationS: number; edges: ReturnType<typeof timelineEdges> } {
   const fps = tl.fps > 0 ? tl.fps : 30;
   let maxFrame = 0;
   for (const tr of Object.values(tl.tracks)) {
@@ -519,27 +548,29 @@ export function timelineSpeechInfo(
     }
   }
   const durationS = maxFrame / fps;
-  if (tl.tracks.A1?.mute) return { words: [], phrases: [], speechSpans: [], durationS };
+  if (tl.tracks.A1?.mute || tl.tracks.A1?.hidden) return { words: [], phrases: [], speechSpans: [], durationS, edges: timelineEdges(tl, {}) };
   const a1Items = (tl.tracks.A1?.items ?? []).filter((item) => item.enabled !== false && item.len > 0);
-  if (!a1Items.length) return { words: [], phrases: [], speechSpans: [], durationS };
+  if (!a1Items.length) return { words: [], phrases: [], speechSpans: [], durationS, edges: timelineEdges(tl, {}) };
   const a1Keys = [...new Set(a1Items.map((item) => item.src))];
   const spoken = Object.fromEntries(
     a1Keys.map((key) => [key, wordsOf(db, tl.sources[key]?.versionId || key) ?? []]),
   );
+  const edges = timelineEdges(tl, spoken);
   const words = timelineWords(tl, spoken);
   if (words.length > 0) {
     const phrases = speechPhrases(words, durationS);
     const speechSpans: Array<[number, number]> = phrases.length
       ? phrases.map((p) => [p.from, p.to])
       : words.map((w) => [w.at, w.end]);
-    return { words, phrases, speechSpans, durationS };
+    return { words, phrases, speechSpans, durationS, edges };
   }
   // Fallback when A1 clips have no transcript yet: use unmuted A1 clip intervals so speechVsBed still works.
   const speechSpans: Array<[number, number]> = a1Items.map((item) => [item.rec / fps, (item.rec + item.len) / fps]);
-  return { words: [], phrases: [], speechSpans, durationS };
+  return { words: [], phrases: [], speechSpans, durationS, edges };
 }
 
 export interface LocalRenderCheckResult {
+  scope?: { sampled_s: number[]; script: string; limits: string };
   pictures?: ReturnType<typeof comparePictures>;
   ok: boolean;
   path: string;
@@ -640,6 +671,8 @@ export async function runRenderCheck(
   let scriptCoverage: ScriptCoverageReport | undefined;
   if (opts.expectedScript?.trim() && opts.actualWords?.length) {
     scriptCoverage = compareScriptWords(opts.expectedScript, opts.actualWords);
+    if (scriptCoverage.missingWords.length || scriptCoverage.extraWords.length)
+      notes.push("Script differs from projected words. Check each difference against the exported sound, including the ending.");
     if (scriptCoverage.coveragePct < 90) {
       const preview = scriptCoverage.missingWords.slice(0, 12).join(", ");
       issues.push(
@@ -682,6 +715,11 @@ export async function runRenderCheck(
 
   return {
     ok: issues.length === 0,
+    scope: {
+      sampled_s: frames?.map(f => f.timeS) ?? [],
+      script: scriptCoverage ? "Projected timeline words" : "Unchecked",
+      limits: "Technical checks only. Samples do not verify playback, final pronunciation, transitions, caption placement or review changes.",
+    },
     pictures,
     path: filePath,
     ...(opts.version ? { version: opts.version } : {}),

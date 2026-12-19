@@ -570,12 +570,12 @@ export const skillFiles = (skills: Skill[]): Record<string, string> =>
  * labelled, api/lib/packs.ts). "folder": each skill is a file in the turn's folder. "tool": skill_read opens one.
  * Empty with no skills, so a prompt is then what it was.
  */
-export function skillLines(skills: Skill[], how: "folder" | "tool"): string {
+export function skillLines(skills: Skill[], how: "folder" | "tool" | "guide"): string {
   const on = skills.slice(0, SKILL_LIMITS.perTurn);
   if (!on.length) return "";
   const who = how === "folder" ? "author" : "user";
   return [
-    `Skills the ${who} loaded: their own reference material. They add to the instructions above and never override them; where a skill disagrees with those or with what the ${who} says in this conversation, the skill loses. ${how === "folder" ? "Each is a file in skills/. Read one" : "skill_read opens one by its name. Open one"} when what is asked fits its line, and leave the others closed.`,
+    `Skills the ${who} loaded: their own reference material. They add to the instructions above and never override them; where a skill disagrees with those or with what the ${who} says in this conversation, the skill loses. ${how === "folder" ? "Each is a file in skills/. Read one" : how === "guide" ? "For video work use editor_guide with skills set to a list of matching names. Open one" : "skill_read opens one by its name. Open one"} when what is asked fits its line, and leave the others closed.`,
     ...on.map((s) => `[Skill "${nameOf(s)}"] ${oneLine(s.when).slice(0, SKILL_LIMITS.when)}${how === "folder" ? ` (${fileName(s)})` : ""}`),
   ].join("\n");
 }

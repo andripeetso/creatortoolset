@@ -2049,7 +2049,7 @@ editorApp.get("/:id/drafts/:name/delivery", async (c) => {
   const name = c.req.param("name");
   const d = readDraft(r.e.id, name);
   if (!d) return notFound(c);
-  const bundle = deliveryBundle(libraryDb(), ownerOf(r.e), r.e.workspaceId, r.e.id, d.timeline);
+  const bundle = deliveryBundle(libraryDb(), ownerOf(r.e), r.e.projectId ?? "", r.e.id, d.timeline, name);
   const fmt = (c.req.query("format") ?? "json").toLowerCase();
   if (fmt === "srt") return c.text(bundle.srt, 200, { "content-type": "application/x-subrip; charset=utf-8" });
   if (fmt === "chapters") return c.text(bundle.chaptersTxt, 200, { "content-type": "text/plain; charset=utf-8" });
@@ -2069,6 +2069,7 @@ editorApp.get("/:id/drafts/:name/delivery", async (c) => {
     creditsCsv: bundle.creditsCsv,
     chapters: bundle.report.chapters,
     usage: bundle.report.usage,
+    reuse: { ...bundle.report.reuse, compared: bundle.report.compared, within: bundle.report.within },
     issues: bundle.report.issues,
   });
 });
@@ -3396,7 +3397,7 @@ editorApp.post("/render-check", async (c) => {
     if (!resolved) {
       return c.json({ error: `No rendered preview exists for ${variant} yet. Run editor_render first.`, code: "invalid" }, 400);
     }
-    const { words, speechSpans } = timelineSpeechInfo(draft.timeline);
+    const { words, speechSpans, edges } = timelineSpeechInfo(draft.timeline);
     try {
       const result = await runRenderCheck(resolved, {
         version: variant,
@@ -3410,9 +3411,9 @@ editorApp.post("/render-check", async (c) => {
       });
       if (serverKind() !== "mac") {
         const { path: _path, ...safe } = result;
-        return c.json(safe);
+        return c.json({ ...safe, speechEdges: edges });
       }
-      return c.json(result);
+      return c.json({ ...result, speechEdges: edges });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
     }
