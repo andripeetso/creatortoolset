@@ -23,6 +23,9 @@ import {
   SIGN_IN_ERROR_RE,
   runsOn,
   sameProviderLaunch,
+  samePick,
+  retainedJobChecks,
+  withJobCheck,
   providerIssue,
   type Device,
   type Driver,
@@ -31,6 +34,7 @@ import {
   type DriverEntry,
   type Effort,
   type JobId,
+  type JobCheck,
   type ModelInfo,
   type ProviderCheck,
   type ProviderInstance,
@@ -76,6 +80,7 @@ const FILE = (scope: Scope) => {
 
 const saved = new Map<Scope, ProviderSettings | null>();
 const checks: Record<string, ProviderCheck> = {};
+const jobChecks = new Map<Scope, JobCheck[]>();
 
 const readJson = <T>(file: string): T | null => {
   try {
@@ -157,14 +162,16 @@ async function persistSettings(s: ProviderSettings, scope: Scope): Promise<void>
   };
   await writeAtomic(FILE(scope), stored);
   saved.set(scope, stored);
+  const entries = jobChecks.get(scope);
+  if (entries) jobChecks.set(scope, retainedJobChecks(entries, prev, stored));
   const keptIds = new Set(stored.instances.filter((i) => i.lastCheck).map((i) => i.id));
   for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`) && !keptIds.has(k.slice(scope.length + 1))) delete checks[k];
 }
 
 // Keep the tested model and plan notice across restarts. The reply and error stay in memory.
-function savedCheck({ ok, at, ms, model, note, resetAt, answeredAt, needsLogin }: ProviderCheck) {
+function savedCheck({ ok, at, ms, model, note, resetAt, answeredAt, needsLogin, loginVerified }: ProviderCheck) {
   return { ok, at, ms, model, ...(note ? { note: note.slice(0, 200), resetAt } : {}),
-    ...(answeredAt ? { answeredAt } : {}), ...(needsLogin ? { needsLogin } : {}) };
+    ...(answeredAt ? { answeredAt } : {}), ...(needsLogin ? { needsLogin } : {}), ...(loginVerified ? { loginVerified } : {}) };
 }
 
 /** Setup can take a while to test a login. Merge it into the latest set only if that provider is still wanted. */
@@ -207,6 +214,7 @@ function dropSettings(scope: Scope): Promise<void> {
 async function removeSettings(scope: Scope): Promise<void> {
   await rm(FILE(scope), { force: true });
   saved.delete(scope);
+  jobChecks.delete(scope);
   for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`)) delete checks[k];
 }
 
@@ -245,13 +253,20 @@ export function moveProviders(owner: string, from: string[], to: string | null):
 /** The CLI's precise reset time, or a newer reading from the same login. A limit expiring is not an answer. */
 export function currentCheck(scope: Scope, i: ProviderInstance, now = Date.now()): ProviderCheck | undefined {
   const key = scope + ":" + i.id;
-  const c = checks[key] ?? i.lastCheck;
+  return resolveLimit(key, i, checks[key] ?? i.lastCheck, now);
+}
+
+function resolveLimit(key: string, i: ProviderInstance, c: ProviderCheck | undefined, now: number) {
   if (!c?.note) return c;
   const reading = !i.binaryPath && !i.preset && limitsFor([{ key, driver: i.driver, device: deviceIdOf(i), home: i.home }], isOnline)[0];
   const reset = c.resetAt ?? limitResetAt(c.note, c.at);
   const fresh = reading && reading.at > c.at && reading.state === "ok" && reading.windows.length ? reading : undefined;
-  if (fresh?.windows.some((w) => w.usedPercent >= 100 && (!w.resetsAt || w.resetsAt > now))) return c;
-  if (reset != null ? reset > now : !fresh) return c;
+  const exhausted = fresh?.windows.filter((w) => w.usedPercent >= 100 && (!w.resetsAt || w.resetsAt > now)) ?? [];
+  if (exhausted.length) {
+    const next = Math.max(reset ?? 0, ...exhausted.map((w) => w.resetsAt ?? 0));
+    return { ...c, resetAt: next > now ? next : undefined };
+  }
+  if (reset != null ? reset > now : !fresh) return reset ? { ...c, resetAt: reset } : c;
   return c.answeredAt ? { ok: true, at: c.answeredAt, ms: 0, model: c.model, answeredAt: c.answeredAt } : undefined;
 }
 
@@ -264,7 +279,7 @@ export function connectedForSetup(scope: Scope, i: ProviderInstance) {
   const driver = !i.binaryPath && !i.preset && (!i.home || isDefaultHome(i.driver, i.home))
     ? report?.drivers.find((d) => d.driver === i.driver) : undefined;
   if (driver && (!driver.installed || driver.signedIn === false) && !(c?.ok && c.at >= report!.at)) return false;
-  return !!(c?.ok || c?.answeredAt || driver?.signedIn);
+  return !!(c?.ok || c?.loginVerified || c?.answeredAt || driver?.signedIn);
 }
 
 export function instanceIssue(scope: Scope, instance: ProviderInstance, model?: string): string | null {
@@ -283,6 +298,27 @@ export async function dropOwnSettings(username: string): Promise<void> {
 }
 
 export const providerChecks = () => checks;
+
+export function jobChecksFor(scope: Scope, s: ProviderSettings): JobCheck[] {
+  return (jobChecks.get(scope) ?? []).flatMap(({ selection, check }) => {
+    const i = s.instances.find((p) => p.id === selection.instance);
+    const current = i && resolveLimit(scope + ":" + i.id, i, check, Date.now());
+    return current ? [{ selection, check: current }] : [];
+  });
+}
+
+export function recordJobCheck(scope: Scope, i: ProviderInstance, job: JobId, pick: Selection, check: ProviderCheck) {
+  return queueWrite(async () => {
+    const s = scope === "workspace" ? providerSettings() : savedFor(scope);
+    const current = s?.instances.find((p) => p.id === i.id);
+    const selected = s?.jobs[job];
+    if (!current?.enabled || !sameProviderLaunch(i, current) || selected?.instance !== i.id || !samePick(selected, pick) ||
+        (selected.mode ?? current.mode) !== (pick.mode ?? i.mode)) return;
+    jobChecks.set(scope, withJobCheck(jobChecks.get(scope) ?? [], pick, check));
+    if (scope === "workspace" || WS_SCOPE_RE.test(scope)) announceAdmins("providers");
+    else announce(scope, "providers");
+  });
+}
 
 /** A recorded call outcome stands this long before a call with the same result rewrites the saved file. */
 const NOTE_MS = 10 * 60_000;
@@ -320,10 +356,11 @@ export function recordCheck(key: string, c: ProviderCheck, options: { login?: Ch
     const was = current.lastCheck;
     const previous = checks[key] ?? was;
     if (c.ok && !c.note) c.answeredAt = c.at;
-    else if (previous && previous.model === c.model) {
-      c.answeredAt = previous.ok && !previous.note ? previous.at : previous.answeredAt;
+    else if (!c.ok && (previous?.needsLogin || SIGN_IN_ERROR_RE.test(c.error ?? ""))) c.needsLogin = true;
+    else if (previous) {
+      if (previous.model === c.model) c.answeredAt = previous.ok && !previous.note ? previous.at : previous.answeredAt;
+      if (!c.ok && (previous.ok || previous.answeredAt || previous.loginVerified)) c.loginVerified = true;
     }
-    if (!c.ok && SIGN_IN_ERROR_RE.test(c.error ?? "")) c.needsLogin = true;
     if (c.note) c.resetAt ??= limitResetAt(c.note, c.at) ?? undefined;
     if (fromCall) {
       // Compare with the preceding queued result, including a failure still being written when this call finished.
@@ -339,7 +376,7 @@ export function recordCheck(key: string, c: ProviderCheck, options: { login?: Ch
     await persistSettings({ ...s, instances }, scope);
     checks[key] = c;
     // Refresh Settings, setup and Home only for a change in model, availability or plan limit.
-    if (was?.ok === c.ok && was.model === c.model && was.resetAt === c.resetAt && (was.note ?? "") === (c.note ?? "")) return;
+    if (was?.ok === c.ok && was.needsLogin === c.needsLogin && was.model === c.model && was.resetAt === c.resetAt && (was.note ?? "") === (c.note ?? "")) return;
     if (scope === "workspace" || WS_SCOPE_RE.test(scope)) announceAdmins("providers");
     else announce(scope, "providers");
   });
@@ -360,7 +397,7 @@ export function clearSignInChecks(deviceId: string, owner: string, drivers: Read
       if (i.device !== deviceId || !drivers.has(i.driver) || i.home) return i;
       const key = `${scope}:${i.id}`;
       const mem = checks[key];
-      const signInFailure = mem ? !mem.ok && SIGN_IN_ERROR_RE.test(mem.error ?? "") : i.lastCheck?.ok === false;
+      const signInFailure = mem ? mem.needsLogin || !mem.ok && SIGN_IN_ERROR_RE.test(mem.error ?? "") : i.lastCheck?.ok === false;
       if (!signInFailure) return i;
       if (mem) delete checks[key];
       if (!i.lastCheck) return i;

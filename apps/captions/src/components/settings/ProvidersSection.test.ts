@@ -243,7 +243,8 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     const inst = { id: "one", driver: "codex", name: "First", enabled: true, device: mac.id };
     const main = { instance: inst.id, model: "main", effort: "high" };
     const editor = { ...main, model: "video" };
-    const own = { instances: [inst], default: main, jobs: { notes: main, editor, library: editor } };
+    // Removing a key leaves the switch saved. Both jobs now use the Mac again.
+    const own = { instances: [inst], default: main, jobs: { notes: main, editor, library: editor }, keyJobs: ["editor", "library"] };
     const calls: string[] = [];
     await openSettings("team", { own, using: "own" }, async (url) => {
       if (!url.includes("/check")) return;

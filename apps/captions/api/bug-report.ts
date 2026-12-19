@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { homedir, release } from "node:os";
 import { Hono, type MiddlewareHandler } from "hono";
 import type { ProvidersView } from "../contracts/providers";
+import { reportIncidents, type Incident } from "../contracts/incidents";
 import type { AuthVars } from "./auth";
 import { viewFor } from "./providers";
 import { isCloud, serverKind } from "./lib/env";
@@ -132,7 +133,7 @@ async function detailsFor(u: SessionUser) {
   return { ...base(), system: release(), server: serverKind(), role: u.role, ...diagnosticsOf(await viewFor(u), u.username, owner), failedJobs: failedJobsOf(u.username, owner) };
 }
 
-type Body = { kind?: unknown; title?: unknown; what?: unknown; steps?: unknown; expected?: unknown; context?: unknown; page?: unknown; chat?: unknown; send?: unknown };
+type Body = { kind?: unknown; title?: unknown; what?: unknown; steps?: unknown; expected?: unknown; context?: unknown; page?: unknown; chat?: unknown; incidents?: unknown; send?: unknown };
 
 /** The report as it would be sent, or the sentence that says what is missing or too long. */
 export function reportOf(b: Body, details: object, ref: string) {
@@ -147,6 +148,13 @@ export function reportOf(b: Body, details: object, ref: string) {
     text[k] = v.trim();
   }
   if (!text.what) return "what is required: the person's own words";
+  // The dialog supplies the previewed snapshot. Only the Mac's fixed summaries can come from the page.
+  if (Array.isArray(b.incidents)) {
+    const shown = b.incidents.slice(-30);
+    const known = (details as { incidents?: Incident[] }).incidents ?? [];
+    const selected = known.filter((e) => shown.some((r) => r?.at === e.at && r?.kind === e.kind));
+    details = { ...details, incidents: reportIncidents(selected, shown) };
+  }
   const chat = Array.isArray(b.chat)
     ? b.chat.slice(-CHAT_MESSAGES).flatMap((m) => {
         const { role, text: t } = (m ?? {}) as { role?: unknown; text?: unknown };

@@ -7,7 +7,7 @@ export function diskWarning({ system, data, same }: Space) {
   const low = (bytes?: number) => bytes !== undefined && bytes < 20e9;
   if (!low(system) && !low(data)) return;
   const name = same ? "System and data disk" : low(system) && low(data) ? "System disk and data disk" : low(system) ? "System disk" : "Data disk";
-  const sizes = (same ? [system ?? data] : [system, data]).filter(low).map((n) => `${(n! / 1e9).toFixed(1)} GB`);
+  const sizes = (same ? [Math.min(system ?? Infinity, data ?? Infinity)] : [system, data]).filter(low).map((n) => `${(n! / 1e9).toFixed(1)} GB`);
   return `${name} · ${sizes.join(" and ")} free`;
 }
 

@@ -4,6 +4,8 @@
  */
 import {
   DRIVER_MODELS,
+  effectiveSelection,
+  samePick,
   EFFORTS,
   SIGN_IN_ERROR_RE,
   type Effort,
@@ -36,6 +38,23 @@ const jsonInit = (body: unknown, method = "POST"): RequestInit => ({
 
 export const getProviders = () => fetch("/api/providers").then((r) => json<ProvidersView>(r));
 
+export function checkForJob(view: ProvidersView, scope: Scope, set: ProviderSettings, i: ProviderInstance, job?: JobId) {
+  const latest = view.checks[`${scope}:${i.id}`];
+  const pick = job && set.jobs[job];
+  if (!pick || pick.instance !== i.id) return latest;
+  const main = effectiveSelection(set, i, modelsOf(view, i));
+  if (samePick(pick, main)) return latest;
+  const tested = view.jobChecks?.[scope]?.find((r) => r.selection.instance === i.id && samePick(r.selection, pick))?.check;
+  // A real call to the job's own model can supersede a test. A different effort on the default cannot.
+  return main.model !== pick.model && latest?.model === pick.model && (!tested || latest.at > tested.at) ? latest : tested;
+}
+
+export function nextProviderReset(view: ProvidersView, now: number) {
+  const times = [...Object.values(view.checks), ...Object.values(view.jobChecks ?? {}).flat().map((r) => r.check)]
+    .map((c) => c.resetAt ?? 0).filter((at) => at > now);
+  return Math.min(...times);
+}
+
 /**
  * The providers view for every Settings page that shows it (Providers, Usage, Devices, Storage, Scheduled tasks): the
  * saved copy at once, read again when the AIs or the computers change (it carries both). `own`: this window's own saves
@@ -43,12 +62,23 @@ export const getProviders = () => fetch("/api/providers").then((r) => json<Provi
  */
 export function useProviders(enabled = true) {
   const view = useCachedLoad<ProvidersView>(enabled ? "/api/providers" : null, getProviders, { topic: ["providers", "devices"], own: true });
-  const reset = Math.min(...Object.values(view.data?.checks ?? {}).map((c) => c.resetAt ?? Infinity));
   useEffect(() => {
-    if (!enabled || !Number.isFinite(reset)) return;
-    const timer = setTimeout(() => void view.refresh().catch(() => {}), Math.max(0, reset - Date.now() + 250));
+    const data = view.data;
+    if (!enabled || !data) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      const now = Date.now();
+      const reset = nextProviderReset(data, now);
+      if (!Number.isFinite(reset)) return;
+      // Long monthly windows can exceed a single timer. Keep later deadlines even if this read fails.
+      timer = setTimeout(() => {
+        if (Date.now() >= reset) void view.refresh().catch(() => {});
+        schedule();
+      }, Math.min(reset - now + 250, 2_147_483_647));
+    };
+    schedule();
     return () => clearTimeout(timer);
-  }, [enabled, reset, view.refresh]);
+  }, [enabled, view.data, view.refresh]);
   return view;
 }
 

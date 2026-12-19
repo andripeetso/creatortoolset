@@ -9,7 +9,7 @@ import Foundation
 /// "dropped" is answered by the window itself (AppWebView.dragItems). These have parts of their own:
 /// "install:<claude|codex>:<key>" (installAsk), "ai-install:<id>" (aiInstallAsk), "native-editor:…" (NativeEditorBridge.swift),
 /// and the Media Library's "import:…" (Import.swift).
-let thisMacAsks = ["state", "start", "access", "access:off", "folder", "folder:copy", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "picked", "connect", "connect.link", "connect.unlink", "ai-install-progress", "disk-space", "pair"]
+let thisMacAsks = ["state", "start", "access", "access:off", "folder", "folder:copy", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "picked", "connect", "connect.link", "connect.unlink", "ai-install-progress", "disk-space", "recent-incidents", "pair"]
 
 /// The files picked in this app's open panel for the page (Shell runOpenPanelWith), newest first, each once, at most
 /// `cap` unless the current pick alone is larger. A second pick must not lose the first's while that

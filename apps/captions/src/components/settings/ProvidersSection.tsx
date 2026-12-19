@@ -1,5 +1,5 @@
 import "./provider-settings.css";
-import { clearUpdates, samePick, testTargets, updatePrograms, useUpdates } from "./provider-updates";
+import { clearUpdates, testTargets, updatePrograms, useUpdates } from "./provider-updates";
 import { groupComputers } from "./computers-group";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
@@ -11,8 +11,12 @@ import {
   isDefaultHome,
   type MacReport,
   removeInstanceFrom,
+  retainedJobChecks,
   runsOn,
+  samePick,
   sameProviderLaunch,
+  usesJobKey,
+  withJobCheck,
   type Driver,
   type ModelInfo,
   type ProviderCheck,
@@ -26,7 +30,7 @@ import { canUpdateProgram, type CliId, type UpdateId } from "@contracts/local-ai
 import { readCached } from "@/lib/local-cache";
 import { hasTeam, useAuth } from "@/lib/auth";
 import { aiInstallProgressOnMac, installAiOnMac, type InstallProgress } from "@/lib/thisMac";
-import { autoTestDue, checkProvider, deviceOf, effectiveSelection, modelDisplayName, modelInfoOf, modelsOf, refreshProviderModels, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
+import { autoTestDue, checkForJob, checkProvider, deviceOf, effectiveSelection, modelDisplayName, modelInfoOf, modelsOf, refreshProviderModels, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
@@ -116,7 +120,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const [batch, setBatch] = useState<{ running?: "test"; text: string; issues?: string[] } | null>(null);
   const updatesState = useUpdates((s) => s.batch);
   const batching = !!batch?.running || !!updatesState?.running;
-  const targets = useRef<{ scope: Scope; view: ProvidersView; tests: ProviderInstance[]; updates: UpdateId[] } | null>(null);
+  const targets = useRef<{ scope: Scope; view: ProvidersView; tests: ProviderInstance[]; updates: UpdateId[]; hasKey: boolean } | null>(null);
   useEffect(() => () => { targets.current = null; }, []);
   useEffect(() => setBatch(null), [me?.username]);
   const saveQueue = useRef(Promise.resolve());
@@ -368,7 +372,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       const current = settings.instances.find((i) => i.id === old.id);
       if (!current || !sameProviderLaunch(old, current)) delete checks[`${scope}:${old.id}`];
     }
-    return toOwn ? { ...v, own: settings, checks } : v.workspace ? { ...v, workspace: { ...v.workspace, settings }, checks } : v;
+    const kept = retainedJobChecks(v.jobChecks?.[scope] ?? [], previous?.instances ?? [], settings);
+    const updated = { ...v, checks, jobChecks: { ...v.jobChecks, [scope]: kept } };
+    return toOwn ? { ...updated, own: settings } : v.workspace ? { ...updated, workspace: { ...v.workspace, settings } } : v;
   };
 
   // Saves the whole set and shows the change at once. Throws a sentence when it can't save; reverts first.
@@ -807,7 +813,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   }
                   listModels={(i) => modelsOf(view, i)}
                   listModelInfo={(i) => modelInfoOf(view, i)}
-                  checkOf={lastCheck}
+                  checkOf={(i) => checkForJob(view, scope, editing, i, j.id)}
                   deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
                   onChange={(v) => {
                     const jobs = { ...editing.jobs };
@@ -851,14 +857,15 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const updateLogins = enabled.filter((i) => desktop && usesReportedTool(i) && onThisMac(i.device) &&
     reportOf(i)?.drivers.some((d) => d.driver === i.driver && d.installed));
   const updates = [...new Set(updateLogins.map((i) => i.driver).filter(canUpdateProgram))];
-  targets.current = { scope, view, tests, updates };
+  const hasKey = toOwn && ownAnthropicKey;
+  targets.current = { scope, view, tests, updates, hasKey };
   const busy = batching || !!checking || !!pending || readingStatus || !!refreshingModels || Object.keys(installs).length > 0;
   const canUpdate = updates.length > 0 && (localHere || macUpdate);
   const testing = enabled.find((i) => checking === `${scope}:${i.id}`);
   const runTests = async () => {
     if (busy || !editing) return;
     clearUpdates();
-    const items = testTargets(editing, tests, (i) => modelsOf(view, i));
+    const items = testTargets(editing, tests, (i) => modelsOf(view, i), hasKey);
     const issues: string[] = [];
     const limits: string[] = [];
     let passed = 0;
@@ -871,9 +878,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
         const set = editingRef.current;
         if (!set || targets.current?.scope !== scope) return false;
         const current = targets.current.tests.find((i) => i.id === inst.id);
-        if (!current || !sameProviderLaunch(current, inst)) return false;
+        if (!current || !sameProviderLaunch(current, inst) || (!pick.mode && current.mode !== inst.mode)) return false;
         const selection = job ? set.jobs[job] : effectiveSelection(set, current, modelsOf(targets.current.view, current));
-        return !!selection && (!job || (set.jobs[job]?.instance === inst.id && !set.keyJobs?.includes(job))) && samePick(selection, pick);
+        return !!selection && (!job || (set.jobs[job]?.instance === inst.id && !usesJobKey(set, job, targets.current.hasKey))) && samePick(selection, pick);
       };
       if (!stillSelected()) { skipped++; continue; }
       setBatch({ running: "test", text: `Testing ${name} · ${index + 1} of ${items.length}` });
@@ -883,6 +890,11 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       if (job) {
         try {
           const r = await checkProvider(scope, inst.id, job);
+          if (!stillSelected() || r.model !== pick.model) { skipped++; continue; }
+          const selection = { ...pick, instance: inst.id };
+          setView((v) => v && stillSelected() ? { ...v, jobChecks: {
+            ...v.jobChecks, [scope]: withJobCheck(v.jobChecks?.[scope] ?? [], selection, r),
+          } } : v);
           result = !r.ok ? r.error || "Test failed" : r.note ? { note: r.note } : true;
         } catch (e) { result = msg(e); }
       } else result = await testOne(scope, inst.id, true);
@@ -944,7 +956,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
         <ul className="basis-full space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
           {steps.map(({ id, result: r, progress: status, refreshFailed }) => {
             const name = DRIVERS.find((d) => d.id === id)?.label ?? id;
-            const version = [shortVersion(r?.before), shortVersion(r?.after)].filter(Boolean).join(" → ");
+            const version = [...new Set([shortVersion(r?.before), shortVersion(r?.after)].filter(Boolean))].join(" → ");
             const detail = r?.skipped ? r.message ?? (r.manager === "App" ? `Update ${r.skipped} to update ${name}` : r.skipped) : r?.ok === false ? r.message || "Could not update" : status;
             return <li key={id} className={r?.ok === false ? "text-destructive" : undefined}>
               {[name, detail, r?.manager, version, refreshFailed && "Could not refresh models"].filter(Boolean).join(" · ")}

@@ -88,6 +88,33 @@ describe("calls completing close together", () => {
 });
 
 describe("retrying a red default in the picker", () => {
+  it("allows the saved job model to be tested again after the personal key is removed", async () => {
+    const { pairDevice, touchDevice } = await import("./lib/devices");
+    const { relayRoutes } = await import("./lib/mac-claude");
+    const { saveMyKey } = await import("./my-keys");
+    const { device } = pairDevice("ana", "Studio");
+    touchDevice(device.id);
+    const relay = relayRoutes(() => device.id);
+    const prior = ownSettings("ana")!;
+    const inst = { id: "personal", driver: "codex", name: "Codex", enabled: true, device: device.id };
+    const selection = { instance: inst.id, model: "video", effort: "low" as const };
+    const test = () => app.request("/api/providers/ana/personal/check?job=editor", { method: "POST" });
+    try {
+      await saveSettings({ ...prior, instances: [...prior.instances, inst], jobs: { editor: selection }, keyJobs: ["editor"] }, "ana");
+      saveMyKey("ana", "ANTHROPIC_API_KEY", "own-test-key");
+      expect((await test()).status).toBe(409);
+      saveMyKey("ana", "ANTHROPIC_API_KEY", null);
+      const result = test();
+      const request = await (await relay.request("/wait", { method: "POST" })).json() as { id: string; model: string };
+      expect(request.model).toBe("video");
+      await relay.request(`/${request.id}/done`, { method: "POST", body: JSON.stringify({ text: "ready" }), headers: { "Content-Type": "application/json" } });
+      expect(await (await result).json()).toMatchObject({ ok: true, model: "video" });
+    } finally {
+      saveMyKey("ana", "ANTHROPIC_API_KEY", null);
+      await saveSettings(prior, "ana");
+    }
+  });
+
   it("rechecks only the current failure after a newer report and skips another window's stale retry", async () => {
     const { pairDevice, saveReport, touchDevice } = await import("./lib/devices");
     const { relayRoutes } = await import("./lib/mac-claude");

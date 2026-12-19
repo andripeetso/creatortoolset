@@ -19,6 +19,7 @@ import {
 } from "@contracts/providers";
 import { useAuth } from "@/lib/auth";
 import {
+  checkForJob,
   effectiveSelection,
   effortLabel,
   groupModelsByProvider,
@@ -870,7 +871,7 @@ export function JobAiSwitcher({
       listModels={(i) => modelsOf(view, i)}
       listModelInfo={(i) => modelInfoOf(view, i)}
       checkOf={(i) => {
-        const check = view.checks[`${scope}:${i.id}`];
+        const check = checkForJob(view, scope, editing, i, job);
         const computer = view.devices.find((d) => d.id === i.device);
         const issue = providerIssue(i, computer, check);
         if (issue && i.enabled && (!computer?.online || check?.ok && !check.note))

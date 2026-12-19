@@ -5,16 +5,37 @@ enum MacIncidents {
     private static let queue = DispatchQueue(label: "MacIncidents", qos: .utility)
     private static let file = appSupport.appendingPathComponent("mac-incidents.json")
 
-    static func record(_ kind: String, status: Int32 = 0, count: Int = 0, at: Date = Date()) {
+    static func mayReport(release: Bool, telemetry: String?, optedOut: Bool) -> Bool {
+        release && telemetry != "0" && !optedOut
+    }
+
+    private static var enabled: Bool {
+        mayReport(release: releaseEnv(Bundle.main.infoDictionary)["CT_CHANNEL"] == "release",
+                  telemetry: ProcessInfo.processInfo.environment["CT_TELEMETRY"],
+                  optedOut: FileManager.default.fileExists(atPath: LocalServer.currentDataDir.appendingPathComponent("no-ping").path))
+    }
+
+    private static func rows() -> [[String: Any]] {
+        (try? JSONSerialization.jsonObject(with: Data(contentsOf: file))) as? [[String: Any]] ?? []
+    }
+
+    static func record(_ kind: String, status: Int32 = 0, count: Int = 0, at: Date = Date(), eligible: Bool = true) {
         guard !AppLog.underTests else { return }
-        let data = LocalServer.currentDataDir
+        let allowed = eligible && enabled
         queue.async {
-            let previous = (try? JSONSerialization.jsonObject(with: Data(contentsOf: file))) as? [[String: Any]] ?? []
-            let event: [String: Any] = ["at": Int64(at.timeIntervalSince1970 * 1000), "kind": kind,
-                                        "status": Int(status), "count": count,
-                                        "enabled": !FileManager.default.fileExists(atPath: data.appendingPathComponent("no-ping").path)]
+            let previous = rows()
+            let event: [String: Any] = ["id": UUID().uuidString, "at": Int64(at.timeIntervalSince1970 * 1000), "kind": kind,
+                                        "status": Int(status), "count": count, "enabled": allowed]
             try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
             try? JSONSerialization.data(withJSONObject: Array(previous.suffix(39)) + [event]).write(to: file, options: .atomic)
+        }
+    }
+
+    /// A manual report also works while the window uses a remote server. Keep IDs and consent local.
+    static func recent(_ done: @escaping @MainActor @Sendable ([String: Any]) -> Void) {
+        queue.async {
+            let items = rows().suffix(30).map { $0.filter { ["at", "kind", "status", "count"].contains($0.key) } }
+            DispatchQueue.main.async { done(["incidents": items]) }
         }
     }
 
@@ -31,6 +52,8 @@ enum MacIncidents {
             let key = "lastCrashScan"
             let now = Date()
             let since = UserDefaults.standard.object(forKey: key) as? Date
+            let previousLaunchAllowed = UserDefaults.standard.bool(forKey: "lastCrashScanEnabled")
+            UserDefaults.standard.set(enabled, forKey: "lastCrashScanEnabled")
             UserDefaults.standard.set(now, forKey: key)
             guard let since else { return }
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
@@ -41,7 +64,7 @@ enum MacIncidents {
                       date > since, date <= now, let handle = try? FileHandle(forReadingFrom: url) else { continue }
                 defer { try? handle.close() }
                 if let bytes = try? handle.read(upToCount: 8192), isCrash(bytes, bundle: AppIdentity.bundleID) {
-                    record("mac-crash", at: date)
+                    record("mac-crash", at: date, eligible: previousLaunchAllowed)
                 }
             }
         }

@@ -13,7 +13,6 @@ const { saveSettings, recordCheck, noteCallOutcome, currentCheck, providerChecks
 const { saveLimits } = await import("./lib/limits");
 const { viewFor, checkInstance } = await import("./providers");
 const { relayRoutes } = await import("./lib/mac-claude");
-const { aiFor, readyFor } = await import("./ai-complete");
 
 function fixture(username: string) {
   const user = { username, role: "team" as const, cloud: true, off: [] };
@@ -38,19 +37,37 @@ it("uses Editor's own provider and keeps setup complete through failed requests 
   for (const i of settings.instances) await noteCallOutcome(scope, i.id, true, undefined, undefined, i);
   const complete = async () => readiness("editor", [...await haveFor(user), "library", "deviceTranscripts"]).ready;
   await noteCallOutcome(scope, notes.id, false, "Timed out", undefined, notes);
-  expect(readyFor(aiFor(user, "notes", "check"))).toBe(false);
-  expect(readyFor(aiFor(user, "editor", "check"))).toBe(true);
   expect(await complete()).toBe(true);
   const view = await viewFor(user);
+  expect(view.checks["tiny:codex"]?.ok).toBe(false);
+  expect(view.checks["tiny:claude"]?.ok).toBe(true);
   expect(view.fallbacks?.["tiny:codex"]).toEqual(["claude"]);
   expect(view.checks["tiny:codex"]?.answeredAt).toBeGreaterThan(0);
   await noteCallOutcome(scope, notes.id, true, undefined, undefined, notes);
   await noteCallOutcome(scope, editor.id, false, "Timed out", undefined, editor);
   expect(await complete()).toBe(true);
-  expect(readyFor(aiFor(user, "editor", "check"))).toBe(false);
+  expect((await viewFor(user)).checks["tiny:claude"]?.ok).toBe(false);
   report(false);
   expect(await complete()).toBe(false);
   expect(await haveFor(user)).toContain("ai");
+});
+
+it("keeps a custom login through a different model's timeout until an actual sign-in failure", async () => {
+  const scope = "separate";
+  const { user, notes, settings } = fixture(scope);
+  const i = { ...notes, home: "/Users/tiny/.codex-work" };
+  const editor = { ...settings.default, model: "video" };
+  await saveSettings({ ...settings, instances: [i], jobs: { editor } }, scope);
+  await noteCallOutcome(scope, i.id, true, undefined, undefined, i);
+  await noteCallOutcome(scope, i.id, false, "Timed out", undefined, { ...i, model: editor.model });
+  delete providerChecks()[scope + ":" + i.id];
+  expect(await haveFor(user)).toEqual(expect.arrayContaining(["ai", "editorAi"]));
+  const failed = (await viewFor(user)).checks[scope + ":" + i.id];
+  expect(failed?.ok).toBe(false);
+  expect(failed?.answeredAt).toBeUndefined();
+  await noteCallOutcome(scope, i.id, false, "Not signed in", undefined, i);
+  await noteCallOutcome(scope, i.id, false, "Timed out", undefined, i);
+  expect(await haveFor(user)).not.toContain("editorAi");
 });
 
 it("uses a reset deadline or a fresh reading for this login without inventing a successful answer", async () => {
@@ -74,6 +91,9 @@ it("uses a reset deadline or a fresh reading for this login without inventing a 
   expect(currentCheck(scope, saved, 210)?.note).toBe("Plan limit");
   reading(100, true);
   expect(currentCheck(scope, saved, 210)?.note).toBe("Plan limit");
+  await recordCheck(key, { ...check, at: 202, resetAt: 209 });
+  expect(currentCheck(scope, saved, 210)?.resetAt).toBe(500);
+  expect(currentCheck(scope, saved, 500)?.note).toBeUndefined();
   reading(2, true);
   expect(currentCheck(scope, saved, 210)).toMatchObject({ ok: true, at: 201 });
   expect(currentCheck(scope, saved, 210)?.note).toBeUndefined();
@@ -81,7 +101,7 @@ it("uses a reset deadline or a fresh reading for this login without inventing a 
 
 it("sends the exact job model and effort to the Mac without replacing the login's default check", async () => {
   const scope = "jobtest";
-  const { device, notes, settings } = fixture(scope);
+  const { user, device, notes, settings } = fixture(scope);
   const s = { ...settings, jobs: { editor: { instance: notes.id, model: "video-model", effort: "low" as const } } };
   await saveSettings(s, scope);
   await noteCallOutcome(scope, notes.id, true, undefined, undefined, notes);
@@ -92,4 +112,7 @@ it("sends the exact job model and effort to the Mac without replacing the login'
   await relay.request("/" + request.id + "/done", { method: "POST", body: JSON.stringify({ text: "ready" }), headers: { "Content-Type": "application/json" } });
   expect(await result).toMatchObject({ ok: true, model: "video-model" });
   expect(providerChecks()["jobtest:codex"]?.model).toBe(notes.model);
+  expect((await viewFor(user)).jobChecks?.[scope]).toMatchObject([{ selection: s.jobs.editor, check: { ok: true } }]);
+  await saveSettings({ ...s, jobs: { editor: { ...s.jobs.editor, effort: "high" } } }, scope);
+  expect((await viewFor(user)).jobChecks?.[scope]).toEqual([]);
 });

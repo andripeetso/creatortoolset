@@ -1,24 +1,21 @@
 import { create } from "zustand";
 import type { UpdateId, UpdateResult } from "@contracts/local-ai";
-import { JOBS, effectiveSelection, type JobId, type ProviderInstance, type ProviderSettings, type Selection } from "@contracts/providers";
+import { JOBS, effectiveSelection, samePick, usesJobKey, type JobId, type ProviderInstance, type ProviderSettings, type Selection } from "@contracts/providers";
 import { useAuth } from "@/lib/auth";
 import { aiInstallProgressOnMac, updateAiOnMac } from "@/lib/thisMac";
 import { refreshProviderModels } from "@/lib/providers";
 import { localUpdate } from "./AiSetup";
 
 export type TestTarget = { instance: ProviderInstance; job?: JobId; pick: Omit<Selection, "instance">; name: string };
-export function samePick(a: TestTarget["pick"], b: TestTarget["pick"]) {
-  return a.model === b.model && a.effort === b.effort && a.mode === b.mode;
-}
 
 /** Test every login, then each different model, effort or mode a job actually uses. */
-export function testTargets(set: ProviderSettings, instances: ProviderInstance[], models: (i: ProviderInstance) => string[]) {
+export function testTargets(set: ProviderSettings, instances: ProviderInstance[], models: (i: ProviderInstance) => string[], hasKey: boolean) {
   const targets: TestTarget[] = [];
   for (const instance of instances) {
     targets.push({ instance, pick: effectiveSelection(set, instance, models(instance)), name: instance.name });
     for (const { id, label } of JOBS) {
       const pick = set.jobs[id];
-      if (!pick || pick.instance !== instance.id || set.keyJobs?.includes(id)) continue;
+      if (!pick || pick.instance !== instance.id || usesJobKey(set, id, hasKey)) continue;
       if (targets.some((t) => t.instance === instance && samePick(t.pick, pick))) continue;
       targets.push({ instance, job: id, pick, name: `${label} · ${pick.model || instance.name}` });
     }

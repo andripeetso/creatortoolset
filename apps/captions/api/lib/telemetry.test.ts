@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -58,6 +58,33 @@ describe("usage and crash reports", () => {
       t.readMacIncidents();
       await t.sendEvents();
       expect(sent).toHaveLength(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("migrates reordered rows, retries a blocked cursor write and emits distinct IDs only once", async () => {
+    const folder = mkdtempSync(path.join(process.env.DATA_DIR!, "native-"));
+    vi.stubEnv("CT_SERVER", "mac");
+    vi.stubEnv("CT_APP_FOLDER", folder);
+    try {
+      const { consumeMacIncidents } = await import("./incidents");
+      const cursor = path.join(folder, "mac-incidents-seen");
+      const file = path.join(folder, "mac-incidents.json");
+      const old = { at: 1, kind: "web-terminated", enabled: true };
+      const item = { ...old, id: "first", at: 2 };
+      writeFileSync(cursor, JSON.stringify(old));
+      writeFileSync(file, JSON.stringify([{ kind: old.kind, enabled: true, at: 1 }, item]));
+      mkdirSync(cursor + ".tmp");
+      const emit = vi.fn();
+      consumeMacIncidents(emit);
+      consumeMacIncidents(emit);
+      expect(emit).toHaveBeenCalledTimes(1);
+      rmdirSync(cursor + ".tmp");
+      consumeMacIncidents(emit);
+      expect(readFileSync(cursor, "utf8")).toBe("first");
+      writeFileSync(file, JSON.stringify([{ id: "first", ...old, at: 2 }, { ...item, id: "second" }]));
+      consumeMacIncidents(emit);
+      expect(emit).toHaveBeenCalledTimes(2);
+      expect(readFileSync(cursor, "utf8")).toBe("second");
     } finally { vi.unstubAllEnvs(); }
   });
 

@@ -377,6 +377,7 @@ final class Shell: NSObject, ObservableObject {
                 guard agreed else { return done(self.thisMacState()) }
                 Task { done(await self.startThisMac()) }
             }
+            case "recent-incidents": MacIncidents.recent(done)
             case "disk-space":
                 DispatchQueue.global(qos: .utility).async {
                     let disks = MacIncidents.disks()

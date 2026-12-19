@@ -2,13 +2,13 @@ import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { env, serverKind } from "./env";
 import { canUpdateProgram } from "../../contracts/local-ai";
+import { nativeIncident, type Incident } from "../../contracts/incidents";
 
-const nativeKinds = ["mac-crash", "web-terminated", "server-exit", "server-signal", "server-timeout", "server-restart"];
-type Incident = { at: number; kind: string; status?: number; count?: number; program?: string; durationMs?: number; outcome?: string; account?: string };
-let recent: Incident[] | undefined;
+type StoredIncident = Incident & { account?: string; id?: string; enabled?: boolean };
+let recent: StoredIncident[] | undefined;
 const file = () => path.join(env.dataDir, "recent-incidents.json");
 const local = () => serverKind() === "mac";
-const read = (name: string): Incident[] => {
+const read = (name: string): StoredIncident[] => {
   try {
     const data = JSON.parse(readFileSync(name, "utf8"));
     return Array.isArray(data) ? data.filter((e) => e && Number.isFinite(e.at) && typeof e.kind === "string") : [];
@@ -20,7 +20,7 @@ function history() {
 }
 
 /** Only fixed event names, program ids and numbers. No paths, report bodies, prompts or command output. */
-export function remember(e: Incident) {
+export function remember(e: Incident & { account?: string }) {
   const rows = history();
   rows.push(e);
   if (rows.length > 60) rows.shift();
@@ -46,6 +46,10 @@ export function updateIncident(body: unknown, account: string) {
   return props;
 }
 
+// Older app versions saved the whole last row. Its field order can change on every native write.
+const eventId = (r: StoredIncident) => r.id ?? [r.at, r.kind, r.status, r.count, r.enabled].join("|");
+let position: { cursor: string; seen: string; dirty: boolean } | undefined;
+
 /** One writer (the app), one reader (its bundled server). Advance even with reports off. */
 export function consumeMacIncidents(emit: (kind: string, at: number, status: number, count: number) => void) {
   const folder = process.env.CT_APP_FOLDER;
@@ -54,16 +58,26 @@ export function consumeMacIncidents(emit: (kind: string, at: number, status: num
   const rows = read(path.join(folder, "mac-incidents.json"));
   if (!rows.length) return;
   try {
-    const seen = existsSync(cursor) ? readFileSync(cursor, "utf8") : "";
-    const index = rows.map((r) => JSON.stringify(r)).lastIndexOf(seen);
-    if (index === rows.length - 1) return;
-    for (const row of rows.slice(index + 1)) {
-      if (!nativeKinds.includes(row.kind)) continue;
-      const status = Number.isSafeInteger(row.status) ? row.status! : 0;
-      const count = Number.isSafeInteger(row.count) ? row.count! : 0;
-      remember({ at: row.at, kind: row.kind, status, count });
-      if ((row as { enabled?: boolean }).enabled === true) emit(row.kind, row.at, status, count);
+    if (position?.cursor !== cursor) {
+      const saved = existsSync(cursor) ? readFileSync(cursor, "utf8") : "";
+      let seen = saved;
+      if (saved.startsWith("{")) {
+        try { seen = eventId(JSON.parse(saved)); } catch { seen = ""; }
+      }
+      position = { cursor, seen, dirty: false };
     }
-    writeFileSync(cursor, JSON.stringify(rows.at(-1)), { mode: 0o600 });
+    const index = rows.map(eventId).lastIndexOf(position.seen);
+    for (const row of rows.slice(index + 1)) {
+      position.seen = eventId(row);
+      position.dirty = true;
+      const e = nativeIncident(row);
+      if (!e) continue;
+      remember(e);
+      if (row.enabled === true) emit(e.kind, e.at, e.status, e.count);
+    }
+    if (!position.dirty) return;
+    writeFileSync(cursor + ".tmp", position.seen, { mode: 0o600 });
+    renameSync(cursor + ".tmp", cursor);
+    position.dirty = false;
   } catch { /* Diagnostic storage may be unavailable. */ }
 }

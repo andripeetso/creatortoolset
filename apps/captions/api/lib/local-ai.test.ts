@@ -112,9 +112,9 @@ describe("reading what the CLIs say", () => {
   });
 
   it("says how to update Codex from how it was installed", () => {
-    expect(codexUpdateCommand("/opt/homebrew/bin/codex")).toBe("brew upgrade codex");
+    expect(codexUpdateCommand("/opt/homebrew/bin/codex")).toBeUndefined();
     expect(codexUpdateCommand("/usr/local/bin/codex", "/usr/local/Cellar/codex/0.39/bin/codex")).toBe("brew upgrade codex");
-    expect(codexUpdateCommand("/Users/x/.nvm/versions/node/v22/bin/codex")).toBe("npm install -g @openai/codex@latest");
+    expect(codexUpdateCommand("/Users/x/.nvm/versions/node/v22/bin/codex", "/fake/lib/node_modules/@openai/codex/bin/codex.js")).toBe("npm install -g @openai/codex@latest");
   });
 
   it("lists the Claude folders that hold a sign-in, and no others", () => {
@@ -260,7 +260,7 @@ describe("connect your AI", () => {
     expect(await local.binFor("codex")).toBe(inApp);
     expect(await local.updateCli("codex")).toMatchObject({ ok: true, skipped: "ChatGPT.app", manager: "App" });
     expect(local.updateSource("claude", "/opt/homebrew/bin/claude", "/opt/homebrew/Cellar/claude/cli")).toEqual({ manager: "Homebrew" });
-    expect(local.updateSource("gemini", "/bin/gemini", "/node_modules/gemini/cli")).toEqual({ manager: "npm" });
+    expect(local.updateSource("gemini", "/bin/gemini", "/node_modules/@google/gemini-cli/cli")).toEqual({ manager: "npm" });
     expect(local.updateSource("codex", path.join(os.homedir(), ".local/bin/codex"))).toEqual({ manager: "Creator Toolset" });
   });
 
@@ -544,7 +544,7 @@ describe("the list setup shows", () => {
       ["codex", "update", true],
     ]);
     expect(cli[0]?.plan).toBe("claude_pro");
-    expect(cli[1]?.updateCommand).toBe("npm install -g @openai/codex@latest");
+    expect(cli[1]?.updateCommand).toBeUndefined();
   });
 });
 
@@ -663,7 +663,7 @@ describe("Creator Toolset in each CLI", () => {
 
   it("updates an installed native Claude and verifies the program starts again", async () => {
     const calls = world(["claude"], claudeVersion);
-    expect(await local.updateCli("claude")).toMatchObject({ ok: true });
+    expect(await local.updateCli("claude")).toMatchObject({ ok: true, message: "Claude Code is already up to date." });
     expect(calls).toContain("/fake/bin/claude update");
     expect(calls.at(-1)).toBe("/fake/bin/claude --version");
   });
@@ -684,24 +684,43 @@ describe("Creator Toolset in each CLI", () => {
     expect(calls.join(" ")).not.toContain("npm install");
   });
 
-  it("Update runs Codex's own update here, then Codex takes the address", async () => {
+  it.each(["codex", "gemini"] as const)("leaves a standalone %s alone instead of installing a second copy", async (id) => {
+    const calls = world([id], () => ({ stdout: "1.0.0" }));
+    expect(await local.updateCli(id)).toMatchObject({ skipped: "Use the original installer" });
+    expect(calls.join(" ")).not.toContain("npm");
+  });
+
+  it.each(["different root", "different active copy", "downgrade", "missing version", "updated"])("verifies the actual npm install after Update — %s", async (scenario) => {
     let updated = false;
-    const calls = world(["codex"], (_f, args) => {
-      if (args.join(" ") === "mcp add --help") return { stdout: updated ? "--url" : "Usage: codex mcp add <NAME> [COMMAND]" };
-      return undefined;
-    });
-    local.setRunnerForTests(async (file, args, opt) => {
+    const calls: string[] = [];
+    const reply = (stdout: string) => ({ stdout, stderr: "", code: 0 });
+    local.setRunnerForTests(async (file, args) => {
       if (file === "/bin/zsh" && args[0] === "-lc") {
+        if (args[1] === "npm root -g") return reply(scenario === "different root" ? "/other/node_modules" : "/fake/lib/node_modules");
         calls.push(args[1] as string);
         updated = true;
-        return { stdout: "", stderr: "", code: 0 };
+        return reply("");
       }
-      if (file === "/bin/zsh") return { stdout: "/fake/bin/codex\n", stderr: "", code: 0 };
-      return { stdout: args.join(" ") === "mcp add --help" ? (updated ? "--url" : "Usage") : "", stderr: "", code: 0 };
+      if (file === "/bin/zsh") return reply(updated && scenario === "different active copy" ? "/other/codex" : "/fake/lib/node_modules/@openai/codex/bin/codex.js");
+      if (args[0] === "--version") return reply(!updated ? "1.0.0" : scenario === "downgrade" ? "0.9.0" : scenario === "missing version" ? "" : "1.1.0");
+      return reply(args.join(" ") === "mcp add --help" && updated ? "--url" : "");
     });
-    local.forgetCli("codex");
-    expect(await local.updateCli("codex")).toMatchObject({ ok: true, message: "Codex is updated.", manager: "npm" });
-    expect(calls).toContain("npm install -g @openai/codex@latest");
+    const result = await local.updateCli("codex");
+    if (scenario === "updated") expect(result).toMatchObject({ ok: true, before: "1.0.0", after: "1.1.0", manager: "npm" });
+    else expect(result).toMatchObject({ ok: false, category: "verification" });
+    expect(calls).toEqual(scenario === "different root" ? [] : ["npm install -g @openai/codex@latest"]);
+  });
+
+  it("checks the new versioned Homebrew path after the previous one disappeared", async () => {
+    let updated = false;
+    local.setRunnerForTests(async (file, args) => {
+      const version = updated ? "2.0.0" : "1.0.0";
+      const bin = "/fake/Cellar/gemini-cli/" + version + "/bin/gemini";
+      if (args[1] === "brew upgrade gemini-cli") updated = true;
+      const stdout = file === bin ? version : args[1] === "brew --prefix" ? "/fake" : bin;
+      return { stdout, stderr: "", code: file === "/bin/zsh" || file === bin ? 0 : 1 };
+    });
+    expect(await local.updateCli("gemini")).toMatchObject({ ok: true, before: "1.0.0", after: "2.0.0" });
   });
 
   it("writes the entry's header with the key in it, and Codex's key header under the entry", () => {

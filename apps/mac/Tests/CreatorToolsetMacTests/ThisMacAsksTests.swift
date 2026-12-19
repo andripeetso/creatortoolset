@@ -3,6 +3,14 @@ import XCTest
 @testable import CreatorToolsetMac
 
 final class ThisMacAsksTests: XCTestCase {
+    func testIncidentEligibilityAtCapture() {
+        XCTAssertTrue(thisMacAsks.contains("recent-incidents"))
+        XCTAssertTrue(MacIncidents.mayReport(release: true, telemetry: nil, optedOut: false))
+        XCTAssertFalse(MacIncidents.mayReport(release: false, telemetry: nil, optedOut: false))
+        XCTAssertFalse(MacIncidents.mayReport(release: true, telemetry: "0", optedOut: false))
+        XCTAssertFalse(MacIncidents.mayReport(release: true, telemetry: nil, optedOut: true))
+    }
+
     func testOnlyThisAppsCrashHeaderCounts() {
         let data = Data("{\"bundleID\":\"tiny\",\"bug_type\":\"309\"}\nnot JSON".utf8)
         XCTAssertTrue(MacIncidents.isCrash(data, bundle: "tiny"))
