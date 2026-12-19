@@ -35,6 +35,7 @@ enum LaunchAgent {
         process.arguments = args
         process.standardOutput = FileHandle.nullDevice
         let errors = Pipe()
+        defer { try? errors.fileHandleForReading.close() }  // macOS leaves a pipe's read end open after the run: close it, or every run leaks one
         process.standardError = errors
         do { try process.run() } catch { return "launchctl: \(error.localizedDescription)" }
         let text = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)

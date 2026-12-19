@@ -951,6 +951,7 @@ final class MuseLogin {
                     found(got.page, got.code)
                 }
             }
+            try? out.fileHandleForReading.close()
             if !told { AppLog.write("sign in: muse login ended without a page: \(String(text.suffix(300)))") }
         }.start()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30 * 60) { if p.isRunning { p.terminate() } }

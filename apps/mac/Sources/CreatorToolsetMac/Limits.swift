@@ -164,6 +164,7 @@ private func keychainJSON(service: String) -> [String: Any]? {
     process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
     process.arguments = ["find-generic-password", "-s", service, "-w"]
     let out = Pipe()
+    defer { try? out.fileHandleForReading.close() }  // macOS leaves a pipe's read end open after the run: close it, or every run leaks one
     process.standardOutput = out
     process.standardError = FileHandle.nullDevice
     process.standardInput = FileHandle.nullDevice

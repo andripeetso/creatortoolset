@@ -531,7 +531,7 @@ final class LocalServer: ObservableObject {
         p.standardError = output
         output.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil } else { ServerLog.append(data) }
+            if data.isEmpty { handle.readabilityHandler = nil; try? handle.close() } else { ServerLog.append(data) }
         }
         p.terminationHandler = { [weak self] ended in
             Task { @MainActor in self?.ended(ended) }

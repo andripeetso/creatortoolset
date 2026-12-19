@@ -418,6 +418,7 @@ final class AiInstall: @unchecked Sendable {
                 return self.lock.unlock()
             }
             handle.readabilityHandler = nil
+            try? handle.close()
             let reply = aiInstallOutput(self.output).reply ?? ["ok": false, "problem": "Could not install it. Try again."]
             self.process = nil
             self.lock.unlock()

@@ -151,7 +151,7 @@ final class Worker: ObservableObject {
         nonisolated(unsafe) var rest = Data()   // the handler runs one call at a time
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
+            if data.isEmpty { handle.readabilityHandler = nil; try? handle.close(); return }
             rest.append(data)
             Task { @MainActor in if self?.process === p { self?.lastOutput = Date() } }
             while let nl = rest.firstIndex(of: UInt8(ascii: "\n")) {

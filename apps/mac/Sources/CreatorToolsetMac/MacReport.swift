@@ -150,6 +150,7 @@ func runResult(_ path: String, _ args: [String], seconds: Double) -> (status: In
     process.environment = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
     let out = Pipe()
     let err = Pipe()
+    defer { try? out.fileHandleForReading.close(); try? err.fileHandleForReading.close() }  // macOS leaves a pipe's read end open after the run: close it, or every run leaks one
     process.standardOutput = out
     process.standardError = err
     process.standardInput = FileHandle.nullDevice
@@ -356,6 +357,7 @@ private func probeClaudeModelInfo(binary path: String, home: URL?) -> [[String: 
     var found: [[String: Any]] = []
     Thread {
         let reader = output.fileHandleForReading
+        defer { try? reader.close() }  // macOS leaves a pipe's read end open after the run: close it, or every run leaks one
         var buf = Data()
         var signalled = false
         while true {
@@ -552,6 +554,7 @@ private func probeOpencodeModels(binary path: String) -> [String] {
     process.arguments = ["models"]
     process.environment = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
     let output = Pipe()
+    defer { try? output.fileHandleForReading.close() }  // macOS leaves a pipe's read end open after the run: close it, or every run leaks one
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
