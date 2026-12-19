@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { defaultPolicyFor } from "../../contracts/editor-policy";
 import type { Edit } from "../../contracts/editor";
 import { directorDue, revisePrompt } from "../editor/chat";
 import type { ReviseComment } from "../editor/revise";
@@ -134,11 +135,12 @@ describe("notes: kept by editor_feedback, and only editor_rebuild makes a versio
 });
 
 describe("editor_view: what the chat reads before a note", () => {
-  it("lists the notes with the newest marked, the timeline by track, and the house defaults", async () => {
+  it("lists the notes with the newest marked, the timeline by track, without attaching creative instructions", async () => {
     const edit = {
       id: EDIT,
       name: "Tiny",
       brief: "Three tips",
+      policy: defaultPolicyFor("short_talking"),
       drafts: ["v1"],
       feedback: [{ text: "Cover the last shot with an animation." }, { text: "Add a whoosh on the cut." }],
       previews: { v1: { assetId: "ast", n: 1 } },
@@ -155,7 +157,8 @@ describe("editor_view: what the chat reads before a note", () => {
     expect(text).toContain("V1: V1:0 0:00.00 300f");
     expect(text).toContain("A cutaway is too long");
     expect(text).toContain("Face refinement");
-    expect(text).toContain("Brief-first editing defaults");
+    expect(text).toContain("format=short_talking");
+    expect(text).not.toMatch(/Brief-first editing defaults|alternating punch-ins|open with the face/);
     expect(text).toContain("l1 (2 takes)");
   });
 });
@@ -176,6 +179,7 @@ describe("the director's pass and the revise turn: when, and what they say", () 
     const text = revisePrompt("Tiny", "v1", view as never, [comment]);
     expect(text).toContain("editor_answer");
     expect(text).toContain("c-17");
+    expect(text).not.toMatch(/Brief-first editing defaults|editor_critique|alternating punch-ins/);
     expect(text).toContain("Cut this shot shorter");
   });
 });

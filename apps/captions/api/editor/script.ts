@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { resolveEditPolicy, type EditChronology, type EditFeedback, type Line, type Sentence, type Take, type Timeline, type VersionPlan } from "../../contracts/editor";
+import { resolveEditPolicy, type EditChronology, type EditFeedback, type EditPolicy, type Line, type Sentence, type Take, type Timeline, type VersionPlan } from "../../contracts/editor";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { MacClaudeError } from "../lib/mac-claude";
@@ -34,7 +34,7 @@ const SYSTEM = `You plan the edit of a video from its raw footage. The footage i
 
 Group the sentences into lines: a line is one thing the finished video says. A line's text is the words its best take speaks, not a summary: the cut keeps the words of each take that match it. Omit \`text\` when the top take's sentence(s) are already clean end-to-end (the server fills it in automatically). Include \`text\` ONLY when trimming a false start, stumble, filler, or keeping only part of a sentence. For each line, list every take of it in the footage. A take is a run of consecutive sentences, first..last, from one source file, with a score from 0 to 1 for how usable it is. Sentences the video does not need belong to no line.
 
-When scoring takes for a line, strongly prefer clean, confident, stumble-free on-camera takes with direct eye contact over takes read off a phone or notes (marked [looking away]) or visually flawed takes, even if the on-camera take paraphrases slightly. Among equally clean on-camera takes of the same line, prefer a later confident reading over an early warmup or false start. Only score an off-camera / [looking away] take highest when no clean on-camera take covers that line (list it as a lower-scored fallback otherwise, since B-roll only covers occasional look-aways). When a script is given, cover every line of it that has a take in the footage in script order unless the brief asks to cut it; among equally clean on-camera takes, prefer the one closest to the script's wording.
+Score takes for the brief using the supplied words, timing, notes and observations. Gaze describes where someone looked. It cannot tell you why, or how a delivery sounded. Preserve intentional hesitations and reactions. When a script is given, cover each recorded line in script order unless the brief asks otherwise. Prefer wording that matches the script when other considerations are equal.
 
 Then plan the versions asked for: each version is an order of line ids that makes a whole video. Versions may use different lines and orders. Follow the user's brief.
 
@@ -296,7 +296,7 @@ function titlesOf(edit: EditMeta, sentences: Sentence[]): Record<string, string>
  * - Visual flaws (blurry, too dark, shaky, etc.) from the library's `stretches` table.
  * Returns empty objects when nothing is measured so unmeasured edits keep identical prompts.
  */
-export function deliveryCues(sentences: Sentence[]): { sourceCues: Record<string, string>; cues: Record<number, string> } {
+export function deliveryCues(sentences: Sentence[], policy: Pick<EditPolicy, "lookawayCover">): { sourceCues: Record<string, string>; cues: Record<number, string> } {
   const sourceCues: Record<string, string> = {};
   const perSentence = new Map<number, Set<string>>();
   const add = (n: number, label: string) => {
@@ -307,14 +307,14 @@ export function deliveryCues(sentences: Sentence[]): { sourceCues: Record<string
 
   const srcs = [...new Set(sentences.map((s) => s.src))];
   for (const src of srcs) {
-    const g = readGaze(src);
+    const g = policy.lookawayCover ? readGaze(src) : undefined;
     if (!g || !g.fps || !g.samples.length) continue;
-    const spans = gazeStretches(g).map(([a, b]): [number, number] => [a / g.fps, b / g.fps]);
+    const spans = gazeStretches(g, policy).map(([a, b]): [number, number] => [a / g.fps, b / g.fps]);
     if (!spans.length) continue;
     const totalS = (g.samples.length * g.step) / g.fps;
     const awayS = spans.reduce((sum, [a, b]) => sum + Math.max(0, b - a), 0);
     if (totalS > 0 && awayS / totalS >= 0.5) {
-      sourceCues[src] = `looking away ~${Math.round((awayS / totalS) * 100)}% (reading off-camera)`;
+      sourceCues[src] = `looking away ~${Math.round((awayS / totalS) * 100)}%`;
     }
     for (const s of sentences) {
       if (s.src !== src) continue;
@@ -863,9 +863,9 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
     return;
   }
   const last = edit.feedback?.length ? lastVersions(readStep(edit.id, "plan"), analysis.sentences, (name) => readDraft(edit.id, name)?.timeline) : null;
-  const { sourceCues, cues } = deliveryCues(analysis.sentences);
   const titles = titlesOf(edit, analysis.sentences);
   const policy = resolveEditPolicy(edit, { totalSourceDurationS: transcriptDurationS(analysis.sentences) });
+  const { sourceCues, cues } = deliveryCues(analysis.sentences, policy);
   // an edit made with an editing style: the person's own notes, after the packs' text (styles.ts), then the one skill
   // the style names (api/lib/skills.ts, cut there); no style adds nothing
   const packText = [await videoCut(job.actor!, policy.format), workspace, await packInstructions(job.actor!, "editor.script", null, { ai: route }), await styleBlock(edit.style, edit), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n");

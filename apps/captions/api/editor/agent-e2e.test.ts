@@ -291,7 +291,8 @@ describe.skipIf(rootReplaced)("Editor V2 + Agent Core E2E Suite", () => {
     const id = await createEditApi(["ver_talk1"], { brief: "Use the podcast interview", mode: "agent", policy: { format: "documentary" } });
     expect(readEdit(id)!.policy?.format).toBe("documentary");
     const result = await editorAgentTools.handlers.editor_view!({ edit: id }, realToolCtx()) as { view: string };
-    expect(result.view).toContain("Format defaults (documentary)");
+    expect(result.view).toContain("format=documentary");
+    expect(result.view).not.toContain("Format defaults");
     expect(jobsOf(id)).toEqual([]);
   });
 

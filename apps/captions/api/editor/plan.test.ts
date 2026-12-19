@@ -183,6 +183,10 @@ describe("the plan: checked and repaired, never trusted", () => {
     const demo = planPrompt({ ...input, policy: defaultPolicyFor("screen_demo") });
     expect(demo.system).toContain(VIDEO_SKILLS.screen_demo.cut);
     expect(demo.system).not.toContain(VIDEO_SKILLS.documentary.cut);
+    const off = planPrompt({ ...input, policy: defaultPolicyFor("documentary"), videoCut: "" });
+    expect(off.system).toContain(input.packText);
+    expect(off.system).not.toContain(VIDEO_SKILLS.documentary.cut);
+    expect(off.system).not.toMatch(/Hook \/ Establish|3–6 s holds|feels punchier/);
   });
 
   it("asks with the brief, the setup, every source by tag and the song's beats in the edit's time", () => {

@@ -119,7 +119,7 @@ const WRITING = { ...HOOKS, place: "workshop.write" };
 describe("built-in video skills", () => {
   const path = "/api/skills/video";
   const doc = path + "/documentary";
-  const guide = async () => JSON.parse((await tool(fullKey, "editor_guide", { brief: "A documentary" })).text);
+  const guide = async () => JSON.parse((await tool(fullKey, "editor_guide", { brief: "A documentary", passes: true })).text);
 
   it("uses defaults without an install, scopes edits to the account and resets one or all without touching personal skills", async () => {
     const { VIDEO_SKILLS } = await import("../contracts/video-skills");

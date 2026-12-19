@@ -286,7 +286,7 @@ export function refsSaid(refs: AssistantRef[]): string {
   for (const ref of refs) {
     const video = ref.kind === "skill" && videoSkillById(ref.id);
     if (video) lines.push(
-      `The user selected the built-in ${quote(video.name)} skill. Call editor_guide with format=${quote(video.format)} and the original brief. Apply only the requested part of the process. Use passes=false for a focused task. Keep the creator’s style choices.`,
+      `The user selected the built-in ${quote(video.name)} skill. Call editor_guide with format=${quote(video.format)} and the original brief. Apply only the requested part of the process. Use passes=true for detailed production guidance. Keep the creator’s style choices.`,
     );
   }
   if (skills.length) {

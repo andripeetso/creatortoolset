@@ -297,8 +297,8 @@ describe("AI Editor script: the step", () => {
     expect(scriptJob().error).toBe("The model returned an empty answer");
   });
 
-  it("surfaces cached gaze look-aways and measured visual flaws in scriptPrompt and prioritizes clean on-camera takes", () => {
-    // Source ver_phone: 4s @ 20fps (step 5 = 4 samples/s), all samples pitched down reading a phone
+  it("reports gaze only where relevant, without inferring intent or discarding other observations", () => {
+    // Source ver_phone: 4s @ 20fps (step 5 = 4 samples/s), all samples pitched down
     const gf = gazeFile("ver_phone");
     mkdirSync(path.dirname(gf), { recursive: true });
     writeFileSync(
@@ -326,8 +326,9 @@ describe("AI Editor script: the step", () => {
       { n: 2, src: "ver_cam", text: "Clean eye contact take.", s: 0.2, e: 1.8, w0: 0, w1: 3 },
       { n: 3, src: "ver_cam", text: "Blurry second half.", s: 2.2, e: 3.8, w0: 4, w1: 6 },
     ];
-    const { sourceCues, cues } = deliveryCues(sents);
-    expect(sourceCues.ver_phone).toMatch(/looking away ~\d+% \(reading off-camera\)/);
+    expect(deliveryCues(sents, { lookawayCover: false })).toEqual({ sourceCues: {}, cues: { 3: "blurry" } });
+    const { sourceCues, cues } = deliveryCues(sents, { lookawayCover: true });
+    expect(sourceCues.ver_phone).toMatch(/^looking away ~\d+%$/);
     expect(sourceCues.ver_cam).toBeUndefined();
     expect(cues[1]).toBe("looking away");
     expect(cues[2]).toBeUndefined();
@@ -343,8 +344,8 @@ describe("AI Editor script: the step", () => {
       sourceCues,
       cues,
     });
-    expect(prompt.system).toMatch(/direct eye contact/i);
-    expect(prompt.system).toMatch(/\[looking away\]/);
+    expect(prompt.system).not.toMatch(/direct eye contact|reading off-camera|more confident/i);
+    expect(prompt.system).toContain("Gaze describes where someone looked");
     expect(prompt.user).toContain('S1 = "Phone read" [looking away');
     expect(prompt.user).toContain("1 S1 0.5-2.5 [looking away] Read exact script off phone.");
     expect(prompt.user).toContain("2 S2 0.2-1.8 Clean eye contact take.");

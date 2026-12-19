@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildEvaluatorPrompt, detectLoopExit, EVAL_MIN_SCORE, parseEvaluatorVerdict } from "./evaluator";
+import { buildEvaluatorPrompt, detectLoopExit, parseEvaluatorVerdict } from "./evaluator";
 
 describe("Independent L2 Skeptical Evaluator", () => {
   it("enforces 3 honest loop exits: pass, budget, and stall", () => {
@@ -47,7 +47,7 @@ describe("Independent L2 Skeptical Evaluator", () => {
     ).toBe("budget");
   });
 
-  it("forces pass=false when any score is below EVAL_MIN_SCORE or any blocker finding exists", () => {
+  it("respects the verdict and blockers while keeping scores advisory", () => {
     const withBlocker = parseEvaluatorVerdict(
       JSON.stringify({
         pass: true,
@@ -62,12 +62,14 @@ describe("Independent L2 Skeptical Evaluator", () => {
     const lowScore = parseEvaluatorVerdict(
       JSON.stringify({
         pass: true,
-        scores: { brief: 8, originality: EVAL_MIN_SCORE - 1, craft: 8, pacing: 8, audio: 8 },
+        scores: { brief: 8, originality: 6, craft: 8, pacing: 8, audio: 8 },
         findings: [],
         summary: "Generic template look",
       }),
     );
-    expect(lowScore.pass).toBe(false);
+    expect(lowScore.pass).toBe(true);
+    expect(lowScore.scores.originality).toBe(6);
+    expect(parseEvaluatorVerdict(JSON.stringify({ ...lowScore, pass: false })).pass).toBe(false);
 
     const passing = parseEvaluatorVerdict(
       JSON.stringify({

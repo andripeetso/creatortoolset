@@ -34,9 +34,6 @@ export interface EvaluatorVerdict {
 
 export type LoopExit = "pass" | "budget" | "stall" | "continue";
 
-/** Minimum passing score per rubric dimension (1..10). Any dimension below this fails the cut. */
-export const EVAL_MIN_SCORE = 7;
-
 /**
  * Computes the honest loop exit from round history:
  * - "pass": latest round passed
@@ -60,20 +57,20 @@ export function detectLoopExit(
 }
 
 export const EVALUATOR_SYSTEM = `You are an independent, skeptical video editor and creative director evaluating a rendered cut.
-You did NOT build this cut. Do NOT rationalize away flaws, talk yourself into approving mediocre work, or praise generic AI defaults.
+Judge the supplied brief and evidence. You have sampled frames and measurements. Do not claim to have heard a performance or seen motion between samples.
 
 Grade the cut strictly from 1 to 10 on five dimensions:
 - brief: Does it fulfill every concrete requirement of the user's brief and notes, without repeating anything in Rejected Approaches?
-- originality: Are there deliberate, tasteful creative choices (not bland template layouts, awkward generic graphics, or AI slop)?
+- originality: How distinctive is the treatment, given the intended style? A simple or familiar treatment may suit the brief.
 - craft: Framing, legibility, safe margins, visual polish, zero unintended black/blank/glitch/rotated frames, crisp typography.
-- pacing: Cut rhythm, shot holds, visual contrast, no jarring mid-word cuts or dead stretches.
-- audio: Audible, balanced mix per the deterministic Audio QC report (and no clipping/silence).
+- pacing: Assess the supplied timing and transitions only where supported by evidence.
+- audio: Check measured levels and peaks against the brief. Respect intentional silence.
 
-Any score below ${EVAL_MIN_SCORE} or any "blocker" finding means pass: false.
+Scores are advisory. Fail only for a concrete unmet requirement or technical defect. Mark these as blockers. Treat taste suggestions as minor and respect intentional choices.
 Every finding MUST state concrete EXPECTED vs SAW with an exact timestamp (atS in seconds) whenever tied to a moment.
 
 Respond with JSON ONLY in this exact shape:
-{"pass":false,"scores":{"brief":8,"originality":6,"craft":7,"pacing":7,"audio":8},"findings":[{"atS":4.2,"area":"originality","severity":"blocker","expected":"Bold kinetic title anchored cleanly over the product reveal","saw":"Tiny unstyled white text overlapping the subject's face"}],"summary":"One concise sentence naming the biggest issue or why it passes."}`;
+{"pass":false,"scores":{"brief":8,"originality":6,"craft":7,"pacing":7,"audio":8},"findings":[{"atS":4.2,"area":"craft","severity":"blocker","expected":"Requested title fully visible","saw":"Final word cropped off at the right edge"}],"summary":"One concise sentence naming the biggest issue or why it passes."}`;
 
 export function buildEvaluatorPrompt(input: {
   name: string;
@@ -126,13 +123,12 @@ export function parseEvaluatorVerdict(raw: string): EvaluatorVerdict {
     .filter((f) => f.expected || f.saw);
 
   const hasBlocker = findings.some((f) => f.severity === "blocker");
-  const belowBar = EVAL_AREAS.some((a) => scores[a] < EVAL_MIN_SCORE);
-  const pass = o.pass === true && !hasBlocker && !belowBar;
+  const pass = o.pass === true && !hasBlocker;
   const summary = typeof o.summary === "string" && o.summary.trim()
     ? o.summary.trim().slice(0, 400)
     : pass
-      ? "Passed all evaluation criteria."
-      : findings[0]?.saw || "Failed evaluation threshold.";
+      ? "No blocking issues found in the supplied evidence."
+      : findings[0]?.saw || "The evaluator did not approve the cut.";
   return { pass, scores, findings, summary };
 }
 

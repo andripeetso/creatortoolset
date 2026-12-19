@@ -5,7 +5,6 @@ import { coverageOfPlan, coverageTool } from "./editor-coverage";
 import { timelineReplays } from "../editor/picture-use";
 import { localDelivery, reviewHelp, reviewScript, reviewSource } from "../editor/local-review";
 import { serverKind } from "../lib/env";
-import { houseRulesFor } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
 import type { SourceSound } from "../editor/sound";
 import { describeEdits } from "../../contracts/edit-summary";
@@ -19,6 +18,7 @@ import { clock, pick, str, ToolError, when, type Args, type ToolContext, type To
 const SFX_BUDGET_MS = 40_000;
 
 const edit = { type: "string", description: "the edit's id" };
+const stageArg = { type: "boolean", description: "When rendering, true requests AI critique and a possible revision before Review. False cancels pending critique. Omit to keep the existing choice." };
 const version = { type: "string", description: "the version's name as editor_view lists it (v1, v2, m1, s1)" };
 const renderOpt = { type: "boolean", description: "default true; false stages the change without rendering yet so you can combine calls before editor_render" };
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -273,6 +273,7 @@ async function patch(
     ...(Array.isArray(made.sanitizeNotes) && made.sanitizeNotes.length ? { sanitize_notes: made.sanitizeNotes } : {}),
     ...(Array.isArray(made.handNotes) && made.handNotes.length ? { user_edits: made.handNotes } : {}),
     ...(!render ? { staged: true } : {}),
+    ...(made.stage === true ? { stage: true } : {}),
     ...(directorOff ? { director: false } : {}),
     note: !changed.length
       ? "Nothing changed on the cut: the edits made no difference. Read the timeline (editor_view) before trying again."
@@ -601,7 +602,6 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       ...shownLines.map((l) => `- ${l.id} (${l.takes.length} takes) "${l.text.slice(0, 70)}"`),
     );
   }
-  out.push(houseRulesFor(e.policy));
   return { view: out.join("\n") };
 }
 
@@ -674,7 +674,7 @@ export const editorAgentTools: ToolModule = {
             items: { type: "object", properties: { track: str, rec: { type: "integer" }, expected_src: str, src: str, in: { type: "integer", minimum: 0 } }, required: ["track", "rec", "expected_src", "src"] },
           },
           render: renderOpt,
-          stage: { type: "boolean", description: "Optional: false files directly to Review without critique staging; true stages through round-1 AI critique before filing" },
+          stage: stageArg,
         },
         required: ["edit"],
       },
@@ -691,7 +691,7 @@ export const editorAgentTools: ToolModule = {
           edits: { type: "array", items: { type: "object" } },
           sources: { type: "array", items: str },
           render: renderOpt,
-          stage: { type: "boolean", description: "Optional: false files directly to Review without critique staging; true stages through round-1 AI critique before filing" },
+          stage: stageArg,
         },
         required: ["edit", "version", "edits"],
       },
@@ -790,13 +790,13 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_render",
       description:
-        "Render a version's staged changes (from editor_patch, card_make, sfx_add, or editor_restore called with render=false) in one pass and file it in Review. Pass stage=true to run round-1 AI critique/self-fix (due: 1) before filing to Review. All-black renders are rejected and deterministic Audio QC runs before Review — ensure audio-only timelines have visuals covering the cut, and verify rendered frames with editor_look before calling it done.",
+        "Render a version's staged changes in one pass and file it in Review. The black-frame and audio checks run independently of optional AI critique.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version,
-          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
+          stage: stageArg,
         },
         required: ["edit"],
       },
@@ -844,7 +844,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_critique",
       description:
-        "The verdict on a version's cut (what the look found wrong, with times), or it queues one when there is none for the cut as it is. Fix what it finds with editor_patch, card_make, sfx_add, or timeline_audio_mix. Do not dismiss a flagged issue without verifying its exact timestamps in editor_look; if inspecting it shows it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to.",
+        "Optional second opinion on a cut. Returns existing findings or queues a check of sampled frames and measurements. Compare findings with the brief and the actual media before deciding what to change.",
       inputSchema: { type: "object", properties: { edit, version }, required: ["edit", "version"] },
     },
     {
@@ -895,7 +895,7 @@ export const editorAgentTools: ToolModule = {
           tracks: { type: "array", items: str },
           faceTrack: { type: "boolean" },
           render: renderOpt,
-          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
+          stage: stageArg,
         },
         required: ["edit", "version", "mode"],
       },
@@ -913,7 +913,7 @@ export const editorAgentTools: ToolModule = {
           duckMusic: { type: "boolean" },
           cleanTracks: { type: "boolean" },
           render: renderOpt,
-          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
+          stage: stageArg,
         },
         required: ["edit", "version"],
       },
@@ -928,7 +928,7 @@ export const editorAgentTools: ToolModule = {
           version,
           sections: { type: "array", items: str },
           render: renderOpt,
-          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
+          stage: stageArg,
         },
         required: ["edit", "version", "sections"],
       },
@@ -977,7 +977,7 @@ export const editorAgentTools: ToolModule = {
           },
           title: { type: "string", description: "Optional title for the branched timeline (and new edit when target_edit='new')" },
           render: { type: "boolean", description: "Default false (stage branch without rendering); pass true to render immediately" },
-          stage: { type: "boolean", description: "Default false; pass true with render: true to run round-1 AI critique/self-fix before filing" },
+          stage: stageArg,
         },
         required: ["edit", "ranges"],
       },
@@ -1066,7 +1066,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_evaluate",
       description:
-        "Run an independent, fresh-context L2 Skeptical Evaluator over a rendered cut (either a filed version or a local rendered MP4 path) against the brief, rejected approaches, deterministic QC, and high-res frames. Returns structured EXPECTED vs SAW findings, rubric scores, and honest loop exit (pass | continue | stall | budget).",
+        "Optional independent review of a filed version or local render using the brief, previous rejections, sampled frames and technical checks. Returns findings, advisory scores and status (pass, continue, stall or budget).",
       inputSchema: {
         type: "object",
         properties: {
@@ -1234,6 +1234,7 @@ export const editorAgentTools: ToolModule = {
         changed,
         queued,
         ...(!queued ? { staged: true } : {}),
+        ...(made.stage === true ? { stage: true } : {}),
         ...(directorOff ? { director: false } : {}),
         link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
         note: made.local_unprocessed
@@ -1607,8 +1608,8 @@ export const editorAgentTools: ToolModule = {
       const e = await ctx.json<Edit>(path);
       const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
       if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
-      const stage = a.stage === true;
-      const made = await ctx.json<Args>(`${draftOf(path, draft)}/render`, "POST", stage ? { stage: true } : {});
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/render`, "POST", typeof a.stage === "boolean" ? { stage: a.stage } : {});
+      const stage = made.stage === true;
       const p = e.previews?.[draft];
       const directorOff = e.flags?.director === false;
       const where = stage
@@ -2196,7 +2197,7 @@ export const editorAgentTools: ToolModule = {
       const draft = String(r.draft);
       return {
         card: { ...card(`${draft}:critique${jobSuffix}`, "Looking at the cut"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        resume: `The look at ${draft} is done. Read its verdict with editor_critique. Address every flagged issue with editor_patch, card_make, sfx_add, or timeline_audio_mix. Never dismiss a flagged issue without verifying its exact timestamps with editor_look; if inspecting it reveals it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to. Report what you fixed or verified.`,
+        resume: `The look at ${draft} is done. Read editor_critique and verify relevant findings against the media and brief. Correct confirmed problems within scope and preserve intentional choices.`,
       };
     }
     if (name === "editor_step_use" && r.queued === true) {

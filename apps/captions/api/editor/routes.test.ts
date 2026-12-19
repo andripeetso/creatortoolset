@@ -1645,16 +1645,21 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(readDraft(id, "v1")?.due).toBe(1);
     settle(id);
     const { innerCall } = await import("../auth");
-    const toolRenderRes = await innerCall.run({ user: "maker" } as never, () =>
-      call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, {}),
+    const render = (args: { stage?: boolean }) => editorAgentTools.handlers.editor_render!(
+      { edit: id, version: "v1", ...args },
+      {
+        origin: "http://localhost",
+        json: async (url: string, method = "GET", body?: unknown) => {
+          const res = await innerCall.run({ user: "maker" } as never, () => call("maker", method, url, body));
+          expect(res.status).toBe(200);
+          return json(res);
+        },
+      } as never,
     );
-    expect(toolRenderRes.status).toBe(200);
+    expect(await render({})).toMatchObject({ stage: true });
     expect(readDraft(id, "v1")?.due).toBe(1);
     settle(id);
-    const toolUnstageRes = await innerCall.run({ user: "maker" } as never, () =>
-      call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, { stage: false }),
-    );
-    expect(toolUnstageRes.status).toBe(200);
+    expect(await render({ stage: false })).not.toMatchObject({ stage: true });
     expect(readDraft(id, "v1")?.due).toBeUndefined();
     settle(id);
 

@@ -1139,24 +1139,16 @@ async function clearCritiqueOnly(editId: string, name: string): Promise<void> {
  * any stranded `critiqueOnly`; when `stage` is `false` (explicit unstage, manual human render, or stopEdit), clears
  * both `critiqueOnly` and `due` so manual renders file directly to Review after deterministic QC.
  */
-async function prepareRenderStaging(editId: string, name: string, stage: boolean | undefined, byTool = false): Promise<void> {
+async function prepareRenderStaging(editId: string, name: string, stage: boolean | undefined, byTool = false): Promise<boolean> {
   if (byTool) await cardsKeepNotes(editId, name);
   const d = readDraft(editId, name);
-  if (!d) return;
-  if (stage === true) {
-    const { critiqueOnly: _co, audioQcRetried: _aqr, ...rest } = d;
-    await markDraft(editId, name, { ...rest, due: 1 });
-    return;
+  if (!d) return false;
+  const due = stage === undefined ? d.due : stage ? 1 : undefined;
+  if (due !== d.due || d.critiqueOnly || d.audioQcRetried) {
+    const { critiqueOnly: _co, due: _due, audioQcRetried: _aqr, ...rest } = d;
+    await markDraft(editId, name, due ? { ...rest, due } : rest);
   }
-  if (stage === undefined) {
-    if (!d.critiqueOnly && !d.audioQcRetried) return;
-    const { critiqueOnly: _co, audioQcRetried: _aqr, ...rest } = d;
-    await markDraft(editId, name, rest);
-    return;
-  }
-  if (!d.critiqueOnly && !d.due && !d.audioQcRetried) return;
-  const { critiqueOnly: _co, due: _due, audioQcRetried: _aqr, ...rest } = d;
-  await markDraft(editId, name, rest);
+  return !!due;
 }
 
 /** Each named version's cards run again (cards → post → sound/preview → Review), keeping V1 and V2 as they are. */
@@ -1692,13 +1684,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
           (u) => `Note: reviewer's timeline edits on comment ${u.comment} could not be applied (${JSON.stringify(u.error.replace(/[\r\n]+/g, " ").trim())}); leave it open or explain in your reply.`,
         ),
       ];
-      const tlEnd = Math.max(0, ...Object.values(applied.timeline.tracks).flatMap((tr) => tr?.items.map((i) => i.rec + i.len) ?? []));
-      const revPolicy = resolveEditPolicy(r.e, {
-        plan: Boolean(applied.timeline.plan),
-        portrait: applied.timeline.height > applied.timeline.width,
-        ...(applied.timeline.fps > 0 && tlEnd > 0 ? { totalSourceDurationS: tlEnd / applied.timeline.fps } : {}),
-      });
-      const prompt = revisePrompt(r.e.name, name, view, promptComments, shown, { hadAppliedEdits: applied.changed, policy: revPolicy });
+      const prompt = revisePrompt(r.e.name, name, view, promptComments, shown, { hadAppliedEdits: applied.changed });
       const prevCards = needsSave ? readCards(r.e.id, name) : null;
       if (needsSave) {
         const count = `${applied.appliedCount} timeline edit${applied.appliedCount === 1 ? "" : "s"}`;
@@ -1865,8 +1851,8 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       }
     }
     const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
+    const stage = render && await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
     if (render) {
-      await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -1876,7 +1862,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       ...view,
       rev,
       ...(render ? {} : { staged: true }),
-      ...(render && stageArg === true ? { stage: true } : {}),
+      ...(stage ? { stage: true } : {}),
       ...(sanitizeNotes.length || handNotes.length ? { notes: [...view.notes, ...sanitizeNotes, ...handNotes] } : {}),
       ...(sanitizeNotes.length ? { sanitizeNotes } : {}),
       ...(handNotes.length ? { handNotes } : {}),
@@ -1900,9 +1886,9 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-    await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
+    const stage = await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
     const kind = await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
-    return c.json({ ...viewFor(r), step: kind, ...(stageArg === true ? { stage: true } : {}) });
+    return c.json({ ...viewFor(r), step: kind, ...(stage ? { stage: true } : {}) });
   });
 });
 
@@ -1956,8 +1942,8 @@ async function runIntentDraft(
     }
     await syncCardsAfterCut(r.e.id, name, result.timeline);
     const shouldRender = render && !hasLocalSources(result.timeline);
+    const stage = shouldRender && await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
     if (shouldRender) {
-      await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -1968,7 +1954,7 @@ async function runIntentDraft(
       ...result.extra,
       summary: result.summary,
       ...(shouldRender ? {} : { staged: true }),
-      ...(shouldRender && stageArg === true ? { stage: true } : {}),
+      ...(stage ? { stage: true } : {}),
     });
   });
 }
@@ -2542,14 +2528,14 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
     const local = hasLocalSources(timeline);
     const queued = render && !local;
+    const stage = queued && await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
     if (queued) {
-      await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
       await queueRender(db, r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
     return c.json({ ...viewFor(r), rev, queued, ...(!queued ? { staged: true } : {}),
-      ...(local ? { local_unprocessed: true } : {}), ...(queued && stageArg === true ? { stage: true } : {}) });
+      ...(local ? { local_unprocessed: true } : {}), ...(stage ? { stage: true } : {}) });
   });
 });
 
@@ -3256,8 +3242,9 @@ editorApp.post("/:id/branch", async (c) => {
         }
       }
     }
-    if (render && !hasLocalSources(branched.timeline)) {
-      await prepareRenderStaging(targetEdit.id, targetVersion, stageArg, viaTool(c));
+    const queued = render && !hasLocalSources(branched.timeline);
+    const stage = queued && await prepareRenderStaging(targetEdit.id, targetVersion, stageArg, viaTool(c));
+    if (queued) {
       await queueRender(libraryDb(), targetEdit.workspaceId, targetEdit.id, targetVersion, r.user);
     }
     const rev = draftRev(targetEdit.id, targetVersion);
@@ -3282,7 +3269,7 @@ editorApp.post("/:id/branch", async (c) => {
       summary: branched.summary,
       rev,
       ...(render ? {} : { staged: true }),
-      ...(render && stageArg === true ? { stage: true } : {}),
+      ...(stage ? { stage: true } : {}),
     });
   });
 });

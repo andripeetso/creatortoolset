@@ -124,23 +124,18 @@ describe("AI Editor chat", () => {
     expect(promptMsg?.text).toContain("Tiny Acrobatics turns rugs into playgrounds.");
   });
 
-  it("directorPrompt adapts its checklist and house rules to EditPolicy format", async () => {
+  it("the Director respects edited and disabled skills without adding another set of creative defaults", async () => {
     const { directorPrompt } = await import("./chat");
     const { defaultPolicyFor } = await import("../../contracts/editor-policy");
-
-    const vlogPrompt = directorPrompt("POV Shopping Vlog", "v1", undefined, undefined, defaultPolicyFor("vlog_pov"));
-    expect(vlogPrompt).toContain("vlog_pov");
-    expect(vlogPrompt).toMatch(/chronological story flow/i);
-    expect(vlogPrompt).not.toContain("open with the face on camera in the first 1.5 s");
-
-    const shortPrompt = directorPrompt("Quick Hook Reel", "v1", undefined, undefined, defaultPolicyFor("short_talking"));
-    expect(shortPrompt).toContain("short_talking");
-    expect(shortPrompt).toContain("first-1.5 s face hook");
-    expect(shortPrompt).toContain("open with the face on camera in the first 1.5 s");
-
-    const demoPrompt = directorPrompt("SaaS Walkthrough", "v1", undefined, undefined, defaultPolicyFor("screen_demo"));
-    expect(demoPrompt).toContain("screen_demo");
-    expect(demoPrompt).toMatch(/UI never cropped/i);
+    const { VIDEO_SKILLS } = await import("../../contracts/video-skills");
+    const policy = defaultPolicyFor("short_talking");
+    const off = directorPrompt("Reel", "v1", undefined, undefined, policy, { short_talking: { on: false } });
+    expect(off).toContain("short_talking");
+    expect(off).not.toContain(VIDEO_SKILLS.short_talking.check);
+    expect(off).not.toMatch(/face hook|open with the face|punch-ins|editor_critique/);
+    const custom = directorPrompt("Reel", "v1", undefined, undefined, policy, { short_talking: { check: "Leave room for reactions." } });
+    expect(custom).toContain("Leave room for reactions.");
+    expect(custom).not.toContain(VIDEO_SKILLS.short_talking.check);
   });
 
   it("enforces per-edit workspace RBAC on GET, POST, and DELETE /api/editor/chat regardless of active workspace", async () => {

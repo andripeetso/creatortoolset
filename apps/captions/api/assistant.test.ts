@@ -1377,7 +1377,7 @@ describe("edit planning in the Assistant", () => {
       looks: [{ name: "Paper", treatment: "Follow the ticket across an old poster." }, { name: "Film", treatment: "Start inside the auditorium." }],
     };
     const first = await send("Make a documentary from my script.");
-    const guide = await toolOf(first.mcp.token, "editor_guide", { brief: "A documentary with an interview" });
+    const guide = await toolOf(first.mcp.token, "editor_guide", { brief: "A documentary with an interview", passes: true });
     expect(guide.error).toBe(false);
     expect(JSON.parse(guide.text)).toMatchObject({ format: "documentary", workflow: expect.stringContaining("one representative sequence") });
     const present = async (token: string, story: string, durations?: { target_s: number; covered_s: number }) => {

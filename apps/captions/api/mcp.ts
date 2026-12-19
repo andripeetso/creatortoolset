@@ -190,7 +190,7 @@ official login), instagram_posts lists its posts since a date and the state of i
 posts the user saved by words, instagram_post reads one (what is said in it, the text on screen, the idea) and
 instagram_save saves a post by its link.
 
-For documentaries use documentary_sources destinations for the Director workflow. Read the active skills, review the exact script revision and separate performance plan, get production and recording permissions separately, search local originals then providers, inspect and file verified ranges. Use record for authorized takes and credits for filed revisions. Leave previous exports closed.
+For a documentary using the Director workflow, documentary_sources lists destinations. Respect the agreed script revision, separate production and recording permissions, and file verified ranges. Use record for authorized takes and credits for filed revisions. Leave previous exports closed.
 Media Library: the user's footage, their raw material. media_import_folder brings a folder on this computer in (and
 reads the script files there), media_search finds files by what they show or say, media_folders lists the folders.
 media_search looks in the library and in every source a plug-in adds to it: a hit then names its source, and the answer
@@ -202,8 +202,7 @@ B-roll (the rest); nobody sets that by hand. After adding files, tell the user t
 Editor: edits made from footage in the Media Library; each runs steps (analyze, script, draft) into drafts,
 one per version, and the run files each draft's preview in Review by itself. editor_create makes a new one from the takes' version ids and starts it:
 "edit what I put in this folder today" = media_import_folder (since today), then editor_create with its version ids and
-the script file's text. Asked to edit a folder, first say which video it looks like (its script file, a Workshop project
-that fits its name) and ask once, in one short question, whether that's right and whether to use the usual setup.
+the script file's text. Use the script, existing edits and Workshop pieces to identify the video. Ask only if the intended edit is unclear.
 
 Instagram comments: instagram_comments reads what people write under an account's posts (the user's, or another
 creator's added with instagram_add_account), to find the questions they ask most.
@@ -1385,7 +1384,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     editor_guide: async (a) => {
       const guide = guideFor(a, await videoSettings(user.username));
       const turn = jobTurn(auth.get("authorization") ?? undefined);
-      if (turn) noteVideoStart(user.username, turn, guide.staged);
+      // Keep ongoing documentary briefs available across turns independently of the length of the guide.
+      if (turn) noteVideoStart(user.username, turn, guide.staged || (a.passes === undefined && guide.format === "documentary" && !!guide.skill));
       return guide;
     },
     editor_create: async (a) => {

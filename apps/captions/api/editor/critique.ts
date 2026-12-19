@@ -804,26 +804,23 @@ const spokenOf = async (tl: Timeline): Promise<Record<string, { w: string; s: nu
     ? ask("editorWords")
     : Object.fromEntries([...new Set([...tl.tracks.A1.items, ...tl.tracks.V1.items].map((i) => i.src))].filter((id) => !tl.sources[id]?.file).map((id) => [id, wordsOf(libraryDb(), id) ?? []]));
 
-export const CRITIQUE_SYSTEM = `You watch a cut of a video before the person who asked for it does. You get what they asked for (the brief), their own words on earlier versions when there are any, the editing style, a line for each shot (when it plays, which footage it is and where in it, what that stretch of footage is described as, and why it was picked), and pictures of the cut: two frames of each short shot, and multiple evenly-spaced frames across longer shots and animated cards.
+export const CRITIQUE_SYSTEM = `Review the supplied shot descriptions and sampled frames against the brief, style and creator's latest notes. The samples cannot establish what audio sounded like or what happened between frames. Report only problems supported by the evidence. Preserve intentional pauses, repetition, framing and pacing.
 
-Evaluate BOTH individual shot quality AND narrative flow as a viewer watches from start to finish:
-- Opening hook & establishing context: does the cut open cleanly and pull the viewer in?
-- Causal & chronological flow: does the story progress naturally, or jump around confusingly (effect before cause, jarring time jumps)?
-- Visual variety: flag adjacent jump cuts, duplicate framings of the same beat or action, or jarring camera-movement clashes across cuts (e.g. a dolly-out cutting into a closer dolly-out).
-- Clean footage: flag shaky/camera-drop tails, obstructed/blurry/dark frames, menus/junk, or stretches of dead air where nothing happens.
-- B-roll fit & framing (when cutaways play over speech): flag cutaways that contradict or fail to match what is being said (including showing an activity the speaker says does not happen, or wrong subject/age), black letterbox/pillarbox bars from uncropped landscape footage in a vertical frame, or jarring sub-second flashes. Use "fix": "drop" when returning to the speaker is better than forcing bad B-roll, or "fix": "replace" with a specific "want" when a different clip is needed.
-- Editing rhythm & pacing: flag flat metronomic runs where consecutive shots all have nearly identical duration, jarring mid-word visual cuts, or stretches where visuals stall while the voice moves through multiple beats. For animated cards with multiple sampled frames, judge actual visual progression across their frames: flag genuinely blank/empty openings, tiny/unreadable text, or key visual beats that vanish too briefly, and do NOT call a card frozen if its frames clearly progress across beats.
-- Clean ending / payoff: does the cut land on a satisfying beat rather than cutting off abruptly mid-action or ending on a camera drop?
+Check individual shots and how they fit together:
+- Flag confusing order, unintended jumps, measured camera-movement clashes, obstructed shots or camera drops when they interfere with the brief.
+- B-roll fit & framing (when cutaways play over speech): flag cutaways that contradict or fail to match what is being said (including showing an activity the speaker says does not happen, or wrong subject/age), unintended bars or cropping, or jarring sub-second flashes. Use "fix": "drop" when returning to the speaker is better than forcing bad B-roll, or "fix": "replace" with a specific "want" when a different clip is needed.
+- Editing rhythm & pacing: check for an interrupted action or text that disappears before it can be read. For animated cards with multiple sampled frames, judge actual visual progression across their frames: flag genuinely blank/empty openings, tiny/unreadable text, or key visual beats that vanish too briefly, and do NOT call a card frozen if its frames clearly progress across beats.
+- Clean ending / payoff: does the ending cut off requested material?
 
 Name only the shots that fail, by number, each with:
-- "why": one short reason in plain words, under ten words, about what is seen ("walking through town, nothing happens")
+- "why": one short reason in plain words, under ten words, about what is seen ("title cut off on the right")
 - "fix": optional "replace" | "drop" | "reorder"
 - "want": optional short note on what shot should replace it or how to adjust
 If the overall sequence/narrative flow breaks down, also include a short "flow" note. When every shot and the flow hold up, name none.
 
 ${RULE}
 
-Answer with JSON only: {"ok": true, "fails": []}, or {"ok": false, "flow": "short narrative flow note if flow breaks", "fails": [{"n": 7, "why": "walking through town, nothing happens", "fix": "replace", "want": "action shot from the arena"}]}`;
+Answer with JSON only: {"ok": true, "fails": []}, or {"ok": false, "flow": "short narrative flow note if flow breaks", "fails": [{"n": 7, "why": "title cut off on the right", "fix": "replace", "want": "uncropped title"}]}`;
 
 /**
  * Builds a policy-aware critique system prompt so format-appropriate choices (documentary long holds, moody low-light
@@ -849,9 +846,8 @@ export function critiqueSystem(policy?: EditPolicy): string {
     rules.push(`Framing mode is "${policy.framingMode}" — do NOT flag letterbox/pillarbox or blurred-background framing as a defect.`);
   }
   if (policy.format === "documentary") {
-    rules.push("Documentary format: respect chronological storytelling, atmospheric/moody low-light scenes, and long observational holds.");
-    rules.push("Compare the last and first frames across consecutive shot numbers only. On the same page, face or scene, flag a tiny framing reset that reads as a stutter. Suggest holding the frame and changing the highlight, continuing the move, or cutting clearly closer to the next detail. Preserve intentional matches and continuous action.");
-    rules.push("When timing evidence is available, check what draws attention during each narration pause. Flag a reveal that arrives too late to read, or zooms that reverse direction or interrupt reading. A reaction or a held detail can give a pause its purpose. Preserve smooth pushes toward a detail. Look for the same visible action across different takes, or a stalled passage followed by rushed steps. Never infer motion or speech timing from a single frame. Only flag competing music when you have audio evidence.");
+    rules.push("Compare the last and first frames across consecutive shot numbers only. Check for unintended framing resets on the same page, face or scene. Preserve intentional matches and continuous action.");
+    rules.push("Where timing is known, check for overlays that interrupt reading during each narration pause and unintended repeats of the same visible action across different takes. Only flag competing music with audio evidence.");
   } else if (policy.format === "vlog_pov") {
     rules.push("Vlog/POV format: natural handheld motion, ambient silence, and chronological real-time moments are expected — only flag truly accidental pocket/floor shots or broken cuts.");
   } else if (policy.format === "visualizer_graphic") {
