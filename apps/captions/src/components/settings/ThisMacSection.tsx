@@ -84,6 +84,8 @@ export type DictationState = {
   server?: string;
   /** whether that server answered its last check; null with none set or before the first check; missing in older Mac apps */
   serverAnswers?: boolean | null;
+  /** Model reported by the speech server, independent of the model downloaded on this Mac. */
+  serverModel?: string | null;
   /** the key's service the server's engine writes with, as `engine/model` ("deepgram/nova-3"; "" = the server's own choice), set with `dictation:service:<it>`; missing in older Mac apps */
   service?: string;
   /** the languages dictation listens for, as codes, set with `dictation:languages:en,et` (none = the Voice ones, else the Mac's); missing in older Mac apps */

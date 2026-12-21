@@ -551,13 +551,17 @@ ML compiles it, then about 2 s).
   Settings pane, and the download's progress. Before Accessibility no key tap can exist, so the keys are Carbon
   hotkeys and the hold key is read from the modifier state ten times a second (a hold of 1 s with no other key counts
   as the first press). Switching dictation off stops a download in progress.
-- A speech server of the person's own (Settings → Speech server, empty by default; the earlier dictation app's is
-  taken over once): each recording is POSTed to it as a WAV and its `{"text"}` used; when it doesn't answer in
-  4 s plus a quarter of the recording's length, this Mac's model writes it down. With no model on this Mac, nothing
-  downloads then: the recording waits in History. While the model is still loading, the pill says "Getting the speech
-  model ready" instead of counting seconds.
-- Speech becomes text on this Mac with Whisper (WhisperKit, Core ML); the default model is Whisper Large v3 Turbo
-  (1.6 GB) in `~/Library/Application Support/Creator Toolset/dictation/models`. A complete copy in the earlier
+- Dictation boosts quiet speech by up to 18 dB before transcription. It leaves headroom for loud peaks and keeps
+  the original recording in History. Retrying from History applies the same adjustment to the original.
+- A speech server in Settings → Dictation gets each recording first as a WAV. The header `X-Dictation-Leveled: 1`
+  tells the server it can skip its own gain adjustment. If the server reports a `model` at `/health`, Settings shows
+  it beside the server. The model selected on this Mac is the backup. Clear the address to use this Mac alone.
+  The field starts empty unless imported from the earlier dictation app.
+- If the server fails or takes longer than 4 s plus a quarter of the recording's length, this Mac's model writes
+  it down. Without a downloaded model the recording waits in History. While the model loads the pill says
+  "Getting the speech model ready".
+- This Mac runs Parakeet or Whisper. The default for English alone is Parakeet v3. Otherwise it is Whisper Large
+  v3 Turbo. Downloads live in `~/Library/Application Support/Creator Toolset/dictation/models`. A complete copy in the earlier
   dictation app's models folder is loaded where it is, never downloaded again or removed. Whisper is told the
   languages picked on the setup page or in Settings → Dictation (`dictation:languages:en,et`), else the ones from the
   server's Voice settings (`GET /api/voice-prefs`) when it has them, else it chooses among the Mac's own languages.

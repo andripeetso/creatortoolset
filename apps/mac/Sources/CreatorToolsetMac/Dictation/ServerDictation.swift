@@ -132,12 +132,25 @@ struct SpeechServerTranscriber: Transcriber {
     /// The server's /health, next to its /api/transcribe.
     var health: URL { endpoint.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("health") }
 
-    /// Whether the server answers at all within 3 s (any HTTP answer: a server without /health is still up), for
-    /// Settings' Speech server row.
-    func answers() async -> Bool {
+    /// Some speech servers name their model. A server without /health can still transcribe.
+    struct Status: Sendable {
+        let answers: Bool
+        let model: String?
+    }
+
+    func check() async -> Status {
         var request = URLRequest(url: health)
         request.timeoutInterval = 3
-        return (try? await URLSession.shared.data(for: request))?.1 is HTTPURLResponse
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse else { return Status(answers: false, model: nil) }
+        struct Health: Decodable {
+            let ok: Bool?
+            let model: String?
+        }
+        let info = http.statusCode == 200 ? try? JSONDecoder().decode(Health.self, from: data) : nil
+        guard http.statusCode < 500, info?.ok != false else { return Status(answers: false, model: nil) }
+        return Status(answers: true, model: info?.model?.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     /// Opens the connection early (its /health), so the first dictation doesn't pay for it.
@@ -158,6 +171,8 @@ struct SpeechServerTranscriber: Transcriber {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+        // A server that also boosts quiet microphones can skip its second pass.
+        request.setValue("1", forHTTPHeaderField: "X-Dictation-Leveled")
         request.timeoutInterval = Self.timeout(seconds: Double(audio.count) / AudioCapture.targetSampleRate)
         let body = WAVWriter.data(samples: audio, sampleRate: Int(AudioCapture.targetSampleRate))
         let (data, response) = try await URLSession.shared.upload(for: request, from: body)

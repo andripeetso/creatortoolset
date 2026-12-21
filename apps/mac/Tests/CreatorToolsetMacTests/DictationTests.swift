@@ -431,6 +431,24 @@ final class DictationControllerTests: XCTestCase {
     }
 }
 
+final class DictationLevelTests: XCTestCase {
+    func testOneGainPreservesTimingAndLeavesRoomForPeaks() {
+        let quiet: [Float] = [0.002, 0, -0.003]
+        XCTAssertEqual(DictationLevel.prepare(quiet), [0.016, 0, -0.024])
+        XCTAssertEqual(DictationLevel.prepare([0.025, -0.025]), [0.05, -0.05])
+        let click: [Float] = [-0.5] + Array(repeating: 0.003, count: 16_000)
+        let result = DictationLevel.prepare(click)
+        XCTAssertEqual(result.count, click.count)
+        XCTAssertEqual(result[0], -0.85, accuracy: 0.00001)
+        XCTAssertEqual(result[1], 0.0051, accuracy: 0.00001)
+    }
+
+    func testLeavesSilenceRoomNoiseAndStrongSpeechAlone() {
+        let recordings: [[Float]] = [[], [0, 0], [0.0004, -0.0005], [0.1, -0.07], [0.98] + Array(repeating: 0, count: 800)]
+        for samples in recordings { XCTAssertEqual(DictationLevel.prepare(samples), samples) }
+    }
+}
+
 /// The person's own speech server first, this Mac's model when it doesn't answer, and the pill while the model loads.
 @MainActor
 final class SpeechServerTests: XCTestCase {
@@ -439,7 +457,7 @@ final class SpeechServerTests: XCTestCase {
         func start() throws { recording = true }
         func finish() throws -> [Float] {
             defer { recording = false }
-            return recording ? [Float](repeating: 0.1, count: 16_000) : []
+            return recording ? [Float](repeating: 0.002, count: 16_000) : []
         }
         func stop() -> [Float] { (try? finish()) ?? [] }
     }
@@ -456,6 +474,7 @@ final class SpeechServerTests: XCTestCase {
         private var isLoaded: Bool
         private var waiting: [CheckedContinuation<Void, Never>] = []
         private(set) var calls = 0
+        private(set) var firstSample: Float?
         init(loaded: Bool = true, onDisk: Bool = true) { isLoaded = loaded; self.onDisk = onDisk }
         func loaded() async -> Bool { isLoaded }
         func unload() async { isLoaded = false }
@@ -467,6 +486,7 @@ final class SpeechServerTests: XCTestCase {
         var loading: Bool { !waiting.isEmpty }
         func transcribe(_ audio: [Float], context: TranscriptionContext) async throws -> Transcript {
             calls += 1
+            firstSample = audio.first
             return Transcript(text: "from this Mac")
         }
     }
@@ -521,16 +541,22 @@ final class SpeechServerTests: XCTestCase {
         XCTAssertEqual(request.method, "POST")
         XCTAssertEqual(request.path, "/api/transcribe")
         XCTAssertEqual(request.headers.first { $0.key.lowercased() == "content-type" }?.value, "audio/wav")
-        XCTAssertEqual(String(decoding: request.body.prefix(4), as: UTF8.self), "RIFF")
+        XCTAssertEqual(request.headers.first { $0.key.lowercased() == "x-dictation-leveled" }?.value, "1")
+        XCTAssertEqual(request.body, WAVWriter.data(samples: Array(repeating: 0.016, count: 16_000), sampleRate: 16_000))
+        let original = try XCTUnwrap(DictationRecordings(directory: dir).recent().first?.wav)
+        XCTAssertEqual(try Data(contentsOf: original), WAVWriter.data(samples: Array(repeating: 0.002, count: 16_000), sampleRate: 16_000))
     }
 
     @MainActor
     func testAServerThatFailsOrIsOffFallsBackToThisMac() async throws {
         let site = FakeSite()
         site.answer = { _ in (500, #"{"error":"busy"}"#) }
-        let (c, delivered) = await dictate(local: LocalModel(), server: site.url.appendingPathComponent("api/transcribe"))
+        let local = LocalModel()
+        let (c, delivered) = await dictate(local: local, server: site.url.appendingPathComponent("api/transcribe"))
         await waitFor { c.state == .idle }
         XCTAssertEqual(delivered.texts, ["from this Mac"])
+        let sample = await local.firstSample
+        XCTAssertEqual(sample, 0.016, "a retry applies the gain exactly once")
         // nothing listens there at all
         let off = URL(string: "http://127.0.0.1:9/api/transcribe")!
         let (c2, delivered2) = await dictate(local: LocalModel(), server: off)
@@ -591,10 +617,27 @@ final class SpeechServerTests: XCTestCase {
                        "http://tiny-acrobatics.example:7886/health")
     }
 
+    func testHealthReportsTheServersOwnModelWhenAvailable() async {
+        let site = FakeSite()
+        site.answer = { _ in (200, #"{"ok":true,"model":"parakeet-tdt-0.6b-v2"}"#) }
+        let server = SpeechServerTranscriber(endpoint: site.url.appendingPathComponent("api/transcribe"))
+        let status = await server.check()
+        XCTAssertTrue(status.answers)
+        XCTAssertEqual(status.model, "parakeet-tdt-0.6b-v2")
+        site.answer = { _ in (200, #"{"ok":false,"model":"not-ready"}"#) }
+        let unavailable = await server.check()
+        XCTAssertFalse(unavailable.answers)
+        XCTAssertNil(unavailable.model)
+        site.answer = { _ in (404, "") }
+        let legacy = await server.check()
+        XCTAssertTrue(legacy.answers)
+        XCTAssertNil(legacy.model)
+    }
+
     func testAServerThatDoesNotAnswerSaysSo() async {
         // nothing listens on port 9 of this Mac
-        let off = await SpeechServerTranscriber(endpoint: URL(string: "http://127.0.0.1:9/api/transcribe")!).answers()
-        XCTAssertFalse(off)
+        let off = await SpeechServerTranscriber(endpoint: URL(string: "http://127.0.0.1:9/api/transcribe")!).check()
+        XCTAssertFalse(off.answers)
     }
 }
 

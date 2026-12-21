@@ -300,6 +300,7 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
   const open = (what: string, label: string) => <Button size="sm" variant="outline" aria-label={label} onClick={() => set(what)}>Open</Button>;
   // the app downloads one model at a time
   const downloading = d.models.some((m) => m.progress !== null);
+  const serverModel = d.models.find((m) => m.id === d.serverModel)?.name ?? d.serverModel;
   const keep = KEEP.includes(d.keep) ? KEEP : [...KEEP, d.keep].sort((a, b) => a - b);
   return (
     <>
@@ -393,9 +394,12 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
                   <Row
                     id="dictation-server"
                     title="Speech server"
-                    description={d.server ? undefined : "The address of a speech server of your own, tried before this Mac."}
+                    description={d.server
+                      ? "Dictation goes to this server first. Clear the address to use this Mac alone."
+                      : "The address of a speech server of your own, tried before this Mac."}
                     status={d.server && d.serverAnswers === false
                       ? <Status tone="attention">{d.models.find((m) => m.id === d.model)?.here ? "Offline · transcribed on this Mac" : "Offline · recordings kept in History"}</Status>
+                      : d.server && d.serverAnswers && serverModel ? <Status tone="ok">{serverModel}</Status>
                       : undefined}
                     control={<ServerField value={d.server} save={(v) => set("server", v)} />}
                   />
@@ -406,7 +410,7 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
         </>
       )}
       {d.on && d.engine !== "server" && (
-        <Section id="dictation-model" title="Model">
+        <Section id="dictation-model" title={d.server ? "Backup model on this Mac" : "Model"}>
           <Card>
             {d.models.map((m) => {
               const chosen = m.id === d.model;
@@ -425,8 +429,12 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
                       {m.progress !== null && d.cancel && (
                         <Button size="sm" variant="ghost" aria-label={`Cancel the download of ${m.name}`} onClick={() => set("cancel", m.id)}>Cancel</Button>
                       )}
-                      {chosen && m.here && <InUse>In use</InUse>}
-                      {!chosen && m.here && <Button size="sm" variant="outline" aria-label={`Use ${m.name}`} onClick={() => set("model", m.id)}>Use</Button>}
+                      {chosen && m.here && (d.server ? <Status>Backup</Status> : <InUse>In use</InUse>)}
+                      {!chosen && m.here && (
+                        <Button size="sm" variant="outline" aria-label={d.server ? `Use ${m.name} as backup` : `Use ${m.name}`} onClick={() => set("model", m.id)}>
+                          {d.server ? "Set as backup" : "Use"}
+                        </Button>
+                      )}
                       {!m.here && m.progress === null && (
                         <Button size="sm" variant="outline" aria-label={`Download ${m.name}`} disabled={downloading} onClick={() => set("download", m.id)}>Download</Button>
                       )}

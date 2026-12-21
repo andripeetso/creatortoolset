@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CoreAudio
 import Darwin
@@ -228,6 +229,22 @@ func computeRMS<C: Collection>(_ samples: C) -> Float where C.Element == Float {
     var sum: Double = 0
     for s in samples { sum += Double(s * s) }
     return Float((sum / Double(samples.count)).squareRoot())
+}
+
+/// One gain per dictation, before WAV quantization or inference. A pause between
+/// words keeps its original level relative to the speech on either side of it.
+enum DictationLevel {
+    static func prepare(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return samples }
+        let peak = vDSP.maximumMagnitude(samples)
+        // Leave near-silence and recordings with loud peaks alone. Aim for
+        // -26 dBFS RMS, with at most +18 dB of gain and headroom for peaks.
+        guard peak >= 0.001, peak < 0.85 else { return samples }
+        let rms = vDSP.rootMeanSquare(samples)
+        guard rms > 0, rms < 0.05 else { return samples }
+        let gain = min(8, 0.05 / rms, 0.85 / peak)
+        return vDSP.multiply(gain, samples)
+    }
 }
 
 /// Where an input delivers what it captures. Called on the input's own

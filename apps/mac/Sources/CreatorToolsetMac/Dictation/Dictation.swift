@@ -433,24 +433,23 @@ final class Dictation: ObservableObject {
     /// The person's own speech server, or nil when none is set.
     var speechServer: SpeechServerTranscriber? { SpeechServerTranscriber.url(prefs.server).map(SpeechServerTranscriber.init) }
 
-    /// The last check of the speech server, for its Settings row: the address checked, whether it answered (nil while
-    /// the first check runs), and when it was asked.
-    private var serverCheck: (address: String, answers: Bool?, at: Date)?
+    /// Settings shows only the check for the current address, once it has answered.
+    private var serverCheck: (address: String, status: SpeechServerTranscriber.Status?, at: Date)?
 
-    /// Whether the speech server answers, or nil (none set, or not checked yet). Asked only while Settings shows the
-    /// row (every `bridgeState`), at most every 15 s; the answer shows on the page's next poll.
-    private func serverAnswers() -> Bool? {
-        guard let server = speechServer else { return nil }
+    /// Poll at most every 15 s while Settings shows the row.
+    private func serverStatus() -> SpeechServerTranscriber.Status? {
+        guard prefs.engine == .thisMac, let server = speechServer else { return nil }
         let address = prefs.server
         let last = serverCheck?.address == address ? serverCheck : nil
         if last == nil || Date().timeIntervalSince(last!.at) > 15 {
-            serverCheck = (address, last?.answers, Date())
+            let started = Date()
+            serverCheck = (address, last?.status, started)
             Task {
-                let answers = await server.answers()
-                if self.serverCheck?.address == address { self.serverCheck = (address, answers, Date()) }
+                let status = await server.check()
+                if self.serverCheck?.at == started { self.serverCheck = (address, status, Date()) }
             }
         }
-        return last?.answers
+        return last?.status
     }
 
     private func update(_ change: (inout DictationPrefs) -> Void) {
@@ -464,6 +463,7 @@ final class Dictation: ObservableObject {
         modelChanged()
         if prefs.engine != old.engine || prefs.service != old.service { controllerStore?.replaceTranscriber(engineTranscriber()) }
         if prefs.server != old.server || prefs.engine != old.engine {
+            serverCheck = nil
             controllerStore?.remote = prefs.engine == .thisMac ? speechServer : nil
             warm()
         }
@@ -1047,6 +1047,7 @@ final class Dictation: ObservableObject {
 
     /// Settings → AI → Voice → Dictation, as the page shows it.
     func bridgeState() -> [String: Any] {
+        let status = serverStatus()
         // read off this thread, the main one: a sound system that has stopped answering froze every launch here
         let mics = AudioAsk.shared.read { (standard: AVCaptureDevice.default(for: .audio)?.uniqueID ?? "", all: InputDevice.inputs()) }
         return [
@@ -1077,7 +1078,8 @@ final class Dictation: ObservableObject {
             "defaultMic": mics?.standard ?? "",
             "mics": (mics?.all ?? []).map { ["id": $0.id, "name": $0.name] },
             "server": prefs.server,
-            "serverAnswers": serverAnswers() ?? NSNull(),
+            "serverAnswers": status?.answers ?? NSNull(),
+            "serverModel": status?.model ?? NSNull(),
             // the key's service the server's engine writes with ("" = the server's own choice); Settings may pick one
             "service": prefs.service,
             // what dictation listens for: the picked ones, else the server's Voice languages, else the Mac's

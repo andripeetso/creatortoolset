@@ -162,7 +162,9 @@ final class DictationController {
             let outcome: Result<Transcript, Error>
             do {
                 // The transcriber is an actor; this await runs off the main actor.
-                let transcript = try await transcribe(samples, context: context, local: transcriber, remote: remote, id: id)
+                // Keep the original in History. Both attempts hear the same leveled speech.
+                let speech = DictationLevel.prepare(samples)
+                let transcript = try await transcribe(speech, context: context, local: transcriber, remote: remote, id: id)
                 // Never log the transcript itself: the agent's log is a file on disk.
                 DictationLog.info(String(format: "→ %.2fs · %d chars", CFAbsoluteTimeGetCurrent() - started, transcript.text.count))
                 if let saved { recordings.saveTranscript(transcript.text, for: saved) }
@@ -231,7 +233,7 @@ final class DictationController {
 
     /// A saved recording or a dropped file, on this Mac with the current model.
     func transcribeOnDevice(_ samples: [Float]) async throws -> String {
-        try await transcriber.transcribe(samples, context: context()).text
+        try await transcriber.transcribe(DictationLevel.prepare(samples), context: context()).text
     }
 
     /// The gesture discarded this recording (a short tap, a chord, or a
